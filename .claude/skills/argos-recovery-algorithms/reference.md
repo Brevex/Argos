@@ -449,14 +449,11 @@ For candidates with > 2 fragments:
   the true continuation, which at three fragments happens often enough to cost most of them. Each
   step instead keeps the `MAX_BRANCH` furthest-reaching and tries each in turn, depth first, under
   the one shared hypothesis ceiling.
-- **How deep it may reconsider is a question about the oracle, not the budget.** Every branch is
-  another chance for an assembly that decodes and whose seams look like a photograph's to be the
-  wrong one. Measured against planted ground truth, three fragments is where the seam check holds —
-  87% recovered, nothing fabricated, against 25% before. At four it does not: the suite produced an
-  assembly of the right length, decoding end to end, whose three seams all passed, and which was
-  not the planted bytes. No seam threshold separated that case without refusing a third of the true
-  recoveries with it. So the search stops reconsidering where it can still tell the difference, and
-  past that depth commits greedily as before.
+- **How deep it may reconsider is settled by measurement.** Against planted ground truth, three
+  fragments recovers every planted layout of two and three fragments with nothing fabricated.
+  Reconsidering to four costs twice the hypotheses — 67k to 117k on the three-fragment pattern, 55k
+  to 104k on the four — and recovers nothing more at either depth. So the bound stays at three:
+  past it the walk commits its best candidate and does not look back.
 - Progress and offsets inside a path are measured in the **assembled** stream, which is a
   different coordinate system from the medium once a path has more than one fragment.
 
@@ -469,11 +466,27 @@ medium for this tool. What separates them is the picture at the splice:
 
 - The entropy decoder reports which MCU it was on when it crossed the fragment boundary, which
   fixes the **stitch row** exactly.
-- That row's mean luminance difference is compared against the frame's **median** row difference,
-  so the measure is scale-free — a busy photograph and a smooth one both score near `1.0` with no
-  seam.
-- Above `MAX_SEAM_RATIO` the assembly is refused. So is one whose frame is too small to have a
-  meaningful median: refusing beats guessing.
+- A row's difference from the row above is the **trimmed mean** of its columns' absolute luminance
+  differences, over the middle half. Mean and median both fail here, in opposite directions: an
+  edge in the picture raises a few columns a lot, a splice raises every column a little, and a mean
+  cannot tell those apart while a bare median is too coarse to resolve a low-contrast frame.
+  Trimming discards the tail an edge lives in and keeps the middle a splice moves.
+- That difference is compared against the median difference of the frame's **other block-boundary
+  rows**, not of every row. A seam always lands on a block boundary, and JPEG quantizes each 8x8
+  block on its own, so a boundary row is sharper than a row inside a block — by a factor that
+  follows the encoder's quality setting and was measured to range over 7x across a fixture sweep.
+  Normalizing against all rows puts that factor in the score, so one threshold means different
+  things on a lightly and a heavily compressed frame: it refuses correct assemblies on the heavily
+  compressed ones and admits splices on the light ones.
+- So normalized, a seamless frame scores `1.0` whatever its content and quantization. Above
+  `MAX_SEAM_RATIO` the assembly is refused, as is one whose frame holds too few block boundaries to
+  have a median: refusing beats guessing.
+- **The layout is checked as well as the picture**, because the two failures are different. Two
+  extents that meet on the medium were one free run when the file was written, and an allocator
+  fills a run forwards — so a run split across an assembly must keep its pieces in run order and
+  together. An assembly built from the right blocks in the wrong order satisfies the decoder (the
+  bytes decode) and satisfies the picture (JPEG's differential DC coding leaves no step at the
+  join); it fails only here.
 - Outputs tier `Reassembled`, with every extent recorded per `A-PROVENANCE`.
 - References: Pal & Memon, IEEE SPM 2009; Pal, Sencar & Memon, DFRWS 2008; Uzun & Sencar 2015.
 

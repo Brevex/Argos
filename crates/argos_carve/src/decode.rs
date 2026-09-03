@@ -43,6 +43,19 @@ pub(crate) const MAX_PIXELS: usize = 512 * 1024 * 1024;
 /// handful of rows has no reliable median to compare with.
 const MIN_ROWS_FOR_SEAM: usize = 16;
 
+/// Rows in a JPEG DCT block, and therefore the spacing of the boundaries a
+/// fragment splice can land on. Fixed by the format at 8 for every baseline
+/// and extended sequential frame.
+const DCT_BLOCK_ROWS: usize = 8;
+
+/// Block boundaries a frame must hold before a seam can be judged against
+/// them.
+///
+/// [`MIN_ROWS_FOR_SEAM`] rows hold this many boundaries, so the two bounds
+/// admit the same frames; stated separately because they count different
+/// things.
+const MIN_BOUNDARIES_FOR_SEAM: usize = MIN_ROWS_FOR_SEAM / DCT_BLOCK_ROWS;
+
 /// A decoded image, reduced to what reassembly needs to judge it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
@@ -61,14 +74,22 @@ impl Decoded {
     /// what a whole-frame average cannot do. Two photographs from one camera
     /// share Huffman tables, so a splice from one scan into the other decodes
     /// cleanly — the entropy decoder cannot tell them apart. What gives it away
-    /// is the picture: the DC predictor carries across the splice, so the rows
-    /// after it sit at the wrong brightness and the seam shows as one row far
-    /// sharper than its neighbours.
+    /// is the picture: the coefficients after a splice are decoded against the
+    /// wrong predecessor, so the whole row moves.
     ///
-    /// The result is the seam's row difference divided by the frame's median
-    /// row difference, so it is scale-free: a busy photograph and a smooth one
-    /// both score near `1.0` when there is no seam. `None` when the row is not
-    /// in the frame or the frame is too small to have a median.
+    /// The result is the seam's row difference over the median row difference
+    /// **of the frame's other block-boundary rows**, so a seamless frame scores
+    /// `1.0` whatever its content and whatever it was quantized with. `None`
+    /// when the row is not in the frame or the frame holds too few block
+    /// boundaries to have a median.
+    ///
+    /// The comparison set is block boundaries rather than every row because a
+    /// seam always lands on one, and JPEG quantizes each 8x8 block
+    /// independently: the step between two blocks is larger than the step
+    /// inside one, by a factor that follows the encoder's quality setting and
+    /// was measured to range over 7x across a fixture sweep. Against a median
+    /// over all rows that factor lands in the score, so one threshold means
+    /// different things on a lightly and a heavily compressed frame.
     #[must_use]
     pub(crate) fn seam_ratio(&self, row: u32) -> Option<f32> {
         let width = self.width as usize;
@@ -76,11 +97,12 @@ impl Decoded {
         if width == 0 || height < MIN_ROWS_FOR_SEAM || row == 0 || row as usize >= height {
             return None;
         }
+        let seam = self.row_difference(row as usize)?;
         let mut differences: Vec<f32> = (1..height)
+            .filter(|index| index.is_multiple_of(DCT_BLOCK_ROWS) && *index != row as usize)
             .filter_map(|index| self.row_difference(index))
             .collect();
-        let seam = self.row_difference(row as usize)?;
-        if differences.len() < MIN_ROWS_FOR_SEAM {
+        if differences.len() < MIN_BOUNDARIES_FOR_SEAM {
             return None;
         }
         differences.sort_by(f32::total_cmp);
@@ -92,21 +114,45 @@ impl Decoded {
         Some(seam / median)
     }
 
-    /// Mean absolute luminance difference between row `row` and the one above.
+    /// Median absolute luminance difference between row `row` and the one
+    /// above, over the row's columns.
+    ///
+    /// Median rather than mean because the two things this has to tell apart
+    /// differ in how many columns they touch. An edge in the picture is
+    /// somewhere: it raises the difference in the columns it crosses and
+    /// leaves the rest alone. A splice is everywhere: the coefficients after it
+    /// are decoded against the wrong predecessor, so every column of the row
+    /// moves. A mean cannot separate a large local change from a small global
+    /// one; a median answers the question that matters, which is whether most
+    /// of the row moved.
     fn row_difference(&self, row: usize) -> Option<f32> {
         let width = self.width as usize;
         let above = self.luma.get((row - 1) * width..row * width)?;
         let here = self.luma.get(row * width..(row + 1) * width)?;
-        let total: u64 = above
+        let mut differences: Vec<u8> = above
             .iter()
             .zip(here)
-            .map(|(a, b)| u64::from(a.abs_diff(*b)))
-            .sum();
+            .map(|(a, b)| a.abs_diff(*b))
+            .collect();
+        if differences.is_empty() {
+            return None;
+        }
+        differences.sort_unstable();
+        // Trimmed mean over the middle half: an edge in the picture lands in
+        // the top tail and is trimmed away, while a splice moves every column
+        // and therefore moves the middle too. Continuous where a bare median
+        // is not, so a low-contrast frame still resolves.
+        let quarter = differences.len() / 4;
+        let middle = differences.get(quarter..differences.len() - quarter)?;
+        if middle.is_empty() {
+            return None;
+        }
+        let total: u32 = middle.iter().map(|d| u32::from(*d)).sum();
         #[expect(
             clippy::cast_precision_loss,
             reason = "a mean of byte differences needs no more than f32 precision"
         )]
-        let mean = total as f32 / width as f32;
+        let mean = total as f32 / middle.len() as f32;
         Some(mean)
     }
 
@@ -383,4 +429,68 @@ pub fn decode_jpeg_luma(bytes: &[u8]) -> Option<Decoded> {
         height: u32::try_from(height).ok()?,
         luma,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seamless frame's block boundaries, across encoder qualities.
+    fn seamless_scores() -> Vec<f32> {
+        let mut scores = Vec::new();
+        for sample in 0..8_u64 {
+            let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
+            let mut frames = Vec::new();
+            for quality in [50_u8, 70, 85, 95] {
+                frames.push(crate::fixture::photo_jpeg_quality(640, 480, seed, quality));
+            }
+            frames.push(crate::fixture::photo_jpeg_rgb(512, 384, seed));
+            for bytes in frames {
+                let Some(frame) = decode_jpeg_luma(&bytes) else {
+                    continue;
+                };
+                scores.extend(
+                    (1..frame.height)
+                        .filter(|row| row.is_multiple_of(8))
+                        .filter_map(|row| frame.seam_ratio(row)),
+                );
+            }
+        }
+        scores
+    }
+
+    /// A frame with no splice in it must not look spliced at any of its block
+    /// boundaries, whatever the encoder quantized it with.
+    ///
+    /// This is the property the seam measure exists to have and the one it did
+    /// not have: judged against a median over every row, a seamless frame
+    /// scored up to 7.1 here, because a block boundary is a sharper row than a
+    /// row inside a block and heavier quantization makes it sharper still. Any
+    /// threshold clearing that also clears a real splice, and every threshold
+    /// below it refuses correct assemblies — which is what the search was
+    /// doing to one candidate in eight.
+    #[test]
+    fn a_frame_with_no_splice_does_not_look_spliced_at_any_block_boundary() {
+        let mut scores = seamless_scores();
+        assert!(
+            scores.len() > 1000,
+            "the sweep must produce enough boundaries to mean something, got {}",
+            scores.len()
+        );
+        scores.sort_by(f32::total_cmp);
+        let worst = scores[scores.len() - 1];
+        assert!(
+            worst < crate::reassemble::MAX_SEAM_RATIO,
+            "a seamless frame reached {worst}, at or above the {} a splice is \
+             refused at: the measure cannot tell the picture's own edges from a \
+             join, so correct assemblies are being refused",
+            crate::reassemble::MAX_SEAM_RATIO
+        );
+        let median = scores[scores.len() / 2];
+        assert!(
+            (0.8..=1.25).contains(&median),
+            "a seamless boundary should measure like the boundaries it is \
+             compared against, so the median should sit at 1.0, not {median}"
+        );
+    }
 }

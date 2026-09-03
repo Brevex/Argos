@@ -14,6 +14,12 @@
 //! how wide the search may go: widening it past three fragments raised the
 //! rates here and fabricated an answer, which is how the bound on it was
 //! chosen.
+//!
+//! **What each pattern cost is printed beside what it recovered.** A rate on
+//! its own cannot separate a search that reaches further from one that is
+//! simply allowed to spend more, and the two call for opposite changes. The
+//! cost is decode attempts — the quantity the stage's budget is denominated in
+//! — counted whether or not the search found anything.
 
 use std::fmt::Write as _;
 
@@ -38,30 +44,36 @@ impl Case {
     /// Runs both reassembly techniques the way the engine does — gap search
     /// first, graph walk for what it cannot complete.
     ///
-    /// Returns `Some` only when something was reported, whether right or
-    /// wrong; the caller decides which it was.
-    fn attempt(&self) -> Option<Vec<u8>> {
+    /// The bytes are `Some` only when something was reported, whether right or
+    /// wrong; the caller decides which it was. The hypothesis count is returned
+    /// either way, because what a search costs when it finds nothing is most of
+    /// what it costs on a real medium.
+    fn attempt(&self) -> (Option<Vec<u8>>, u32) {
         let mut src = self.layout.source();
         let mut scratch = Scratch::new();
         let medium_len = self.layout.disk.len() as u64;
         let header = ByteOffset::new(self.layout.extents[0].start.get());
 
-        let broken =
+        let Some(broken) =
             reassemble::locate_break(&mut src, header, Format::Jpeg, medium_len, &mut scratch)
-                .expect("in-memory read")?;
+                .expect("in-memory read")
+        else {
+            return (None, 0);
+        };
 
-        let recovered = reassemble::bifragment(
+        let gap = reassemble::bifragment(
             &mut src,
             broken,
             medium_len,
             Limits::default(),
             &mut scratch,
         )
-        .expect("in-memory read")
-        .reassembly
-        .or_else(|| {
+        .expect("in-memory read");
+        let mut spent = gap.hypotheses;
+
+        let recovered = gap.reassembly.or_else(|| {
             let blocks = self.candidate_blocks();
-            reassemble::parallel_unique_path(
+            let walk = reassemble::parallel_unique_path(
                 &mut src,
                 &[broken],
                 &blocks,
@@ -70,12 +82,16 @@ impl Case {
                 Limits::default(),
                 &mut scratch,
             )
-            .expect("in-memory read")
-            .assembled
-            .into_iter()
-            .next()
-            .map(|(_, reassembly)| reassembly)
-        })?;
+            .expect("in-memory read");
+            spent += walk.hypotheses;
+            walk.assembled
+                .into_iter()
+                .next()
+                .map(|(_, reassembly)| reassembly)
+        });
+        let Some(recovered) = recovered else {
+            return (None, spent);
+        };
 
         let mut bytes = Vec::with_capacity(usize::try_from(recovered.length).unwrap_or(0));
         for extent in &recovered.extents {
@@ -83,7 +99,7 @@ impl Case {
             let len = usize::try_from(extent.len).expect("fixture lengths fit usize");
             bytes.extend_from_slice(&self.layout.disk[start..start + len]);
         }
-        Some(bytes)
+        (Some(bytes), spent)
     }
 
     fn candidate_blocks(&self) -> Vec<Candidate> {
@@ -106,6 +122,8 @@ struct Rate {
     recovered: usize,
     fabricated: usize,
     total: usize,
+    /// Decode attempts spent across every sample, found or not.
+    hypotheses: u64,
 }
 
 impl Rate {
@@ -115,6 +133,39 @@ impl Rate {
         }
         self.recovered * 100 / self.total
     }
+
+    /// Decode attempts spent per image actually recovered.
+    ///
+    /// The rate alone cannot compare two searches: one that recovers as much
+    /// while spending half the ceiling has room to search deeper, and one that
+    /// matches it by spending everything does not. `None` when nothing was
+    /// recovered, because a cost per recovery needs a recovery.
+    fn per_recovery(&self) -> Option<u64> {
+        (self.recovered > 0).then(|| self.hypotheses / self.recovered as u64)
+    }
+}
+
+/// One line per pattern: what it recovered, and what that cost.
+fn render(rates: &[Rate]) -> String {
+    let mut table = String::from("\nrecovery rate by fragmentation pattern\n");
+    for rate in rates {
+        let cost = rate
+            .per_recovery()
+            .map_or_else(|| "-".to_owned(), |per| per.to_string());
+        let _ = writeln!(
+            table,
+            "  {:<30} {:>3}%   ({}/{} recovered, {} fabricated)   \
+             {:>9} hypotheses, {:>8} per recovery",
+            rate.pattern,
+            rate.percent(),
+            rate.recovered,
+            rate.total,
+            rate.fabricated,
+            rate.hypotheses,
+            cost
+        );
+    }
+    table
 }
 
 /// Fills a layout's unused space with a *different* photograph from the same
@@ -148,6 +199,7 @@ fn with_competing_photo(mut layout: Fragmented, seed: u64) -> Fragmented {
 fn measure(pattern: &'static str, layout_of: impl Fn(&[u8], usize) -> Fragmented) -> Rate {
     let mut recovered = 0;
     let mut fabricated = 0;
+    let mut hypotheses = 0_u64;
     for sample in 0..SAMPLES {
         // A different image per sample, so a rate is not one image's luck.
         let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1);
@@ -162,7 +214,9 @@ fn measure(pattern: &'static str, layout_of: impl Fn(&[u8], usize) -> Fragmented
         let case = Case {
             layout: layout_of(&image, sample),
         };
-        match case.attempt() {
+        let (outcome, spent) = case.attempt();
+        hypotheses += u64::from(spent);
+        match outcome {
             None => {}
             Some(bytes) if bytes == case.layout.planted_bytes() => recovered += 1,
             // Reported something that is not what was planted. This is the
@@ -189,6 +243,7 @@ fn measure(pattern: &'static str, layout_of: impl Fn(&[u8], usize) -> Fragmented
         recovered,
         fabricated,
         total: SAMPLES,
+        hypotheses,
     }
 }
 
@@ -263,18 +318,7 @@ fn recovery_rates_per_fragmentation_pattern() {
         }),
     ];
 
-    let mut table = String::from("\nrecovery rate by fragmentation pattern\n");
-    for rate in &rates {
-        let _ = writeln!(
-            table,
-            "  {:<30} {:>3}%   ({}/{} recovered, {} fabricated)",
-            rate.pattern,
-            rate.percent(),
-            rate.recovered,
-            rate.total,
-            rate.fabricated
-        );
-    }
+    let table = render(&rates);
     println!("{table}");
 
     // The absolute requirement: nothing reported that was not planted.
@@ -290,27 +334,21 @@ fn recovery_rates_per_fragmentation_pattern() {
     // The measured floors, recorded so a regression in the search fails here
     // rather than quietly shipping worse output.
     //
-    // Two and three fragments are covered, forwards or backwards: the walk
-    // reconsiders its steps up to `MAX_BRANCHING_FRAGMENTS`, so a step whose
-    // best candidate is not the true continuation no longer loses the path.
+    // Two and three fragments are covered completely, forwards or backwards:
+    // the walk reconsiders its steps up to `MAX_BRANCHING_FRAGMENTS`, so a step
+    // whose best candidate is not the true continuation no longer loses the
+    // path, and the seam measure no longer refuses the correct assembly when
+    // the splice lands on an edge in the picture.
     //
-    // Past that depth it commits and does not look back, and the reason is the
-    // oracle rather than the budget. Branching at four fragments recovered more
-    // and produced an assembly of the right length, decoding end to end, whose
-    // three seams all passed, and which was not the planted bytes. No seam
-    // threshold separated that case without refusing a third of the true
-    // recoveries with it, so the search stops where it can still tell the
-    // difference.
+    // Past that depth the walk commits and does not look back. Branching at
+    // four costs twice the hypotheses and recovers nothing more, so the bound
+    // stays where it is.
     let floor_for = |pattern: &str| match pattern {
-        // The seam gate refuses an assembly it cannot judge as readily as one
-        // it judges badly, so a little recall is traded for the zero above.
-        // That is the right direction for a tool whose wrong answers are worse
-        // than its missing ones.
         "2 fragments, small gap"
         | "2 fragments, large gap"
         | "2 fragments, stored backwards"
         | "2 fragments, competing photo"
-        | "3 fragments" => 85,
+        | "3 fragments" => 100,
         // Reached only by the greedy tail of the walk, so it is the pattern
         // this suite covers least — held at what it measures so a regression
         // shows, not at zero.
