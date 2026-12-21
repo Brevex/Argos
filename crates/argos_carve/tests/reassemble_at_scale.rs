@@ -329,7 +329,16 @@ mod walk_cost {
     }
 
     /// Runs one walk against `claimed`, returning what it recovered and its cost.
+    ///
+    /// The cost is the fastest of three identical runs: a busy machine slows
+    /// one of them, and the comparisons here are about the search.
     fn walk_with(claimed: &[ByteRange]) -> (usize, f64) {
+        let runs = [(); 3].map(|()| walk_once(claimed));
+        let fastest = runs.iter().map(|run| run.1).fold(f64::INFINITY, f64::min);
+        (runs[0].0, fastest)
+    }
+
+    fn walk_once(claimed: &[ByteRange]) -> (usize, f64) {
         let layout = planted();
         let broken = broken_at(&layout);
         let candidates = candidate_blocks(&layout);

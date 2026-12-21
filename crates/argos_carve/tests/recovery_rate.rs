@@ -319,21 +319,21 @@ fn with_competing_photo(mut layout: Fragmented, decoy: &[u8], at: usize) -> Frag
 /// restart markers is the encoder's choice and not the medium's, and what that
 /// choice is worth to a recovery is something this suite measures rather than
 /// assumes.
+///
+/// Each sample searches a disk of its own, so they run side by side and are
+/// scored in sample order.
 fn measure(
     pattern: &'static str,
     restarts: u16,
-    layout_of: impl Fn(&[u8], usize) -> Fragmented,
+    layout_of: impl Fn(&[u8], usize) -> Fragmented + Sync,
 ) -> Rate {
-    let mut recovered = 0;
-    let mut fabricated = 0;
-    let mut cost = Cost::default();
-    for sample in 0..SAMPLES {
+    let attempt = |sample: usize| {
         // A different image per sample, so a rate is not one image's luck.
         let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1);
         // Large enough that the deepest pattern still gives every fragment a
         // whole block, and alternating colour models so a rate is not one
         // encoder path's luck.
-        let image = match (restarts, sample % 2 == 0) {
+        let image = match (restarts, sample.is_multiple_of(2)) {
             (0, true) => photo_jpeg(FRAME.0, FRAME.1, seed),
             (0, false) => photo_jpeg_rgb(FRAME_RGB.0, FRAME_RGB.1, seed),
             (interval, true) => photo_jpeg_with_restarts(FRAME.0, FRAME.1, seed, interval),
@@ -343,14 +343,30 @@ fn measure(
             layout: layout_of(&image, sample),
         };
         let (outcome, spent) = case.attempt();
+        (outcome, case.layout.planted_bytes(), spent)
+    };
+    let attempts: Vec<_> = std::thread::scope(|scope| {
+        let attempt = &attempt;
+        let running: Vec<_> = (0..SAMPLES)
+            .map(|sample| scope.spawn(move || attempt(sample)))
+            .collect();
+        running
+            .into_iter()
+            .map(|sample| sample.join().expect("a sample must not panic"))
+            .collect()
+    });
+
+    let mut recovered = 0;
+    let mut fabricated = 0;
+    let mut cost = Cost::default();
+    for (sample, (outcome, planted, spent)) in attempts.into_iter().enumerate() {
         cost.merge(spent);
         match outcome {
             None => {}
-            Some(bytes) if bytes == case.layout.planted_bytes() => recovered += 1,
+            Some(bytes) if bytes == planted => recovered += 1,
             // Reported something that is not what was planted. This is the
             // outcome the whole design exists to make impossible.
             Some(bytes) => {
-                let planted = case.layout.planted_bytes();
                 let common = bytes
                     .iter()
                     .zip(&planted)

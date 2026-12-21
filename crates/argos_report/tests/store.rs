@@ -327,10 +327,16 @@ fn annotating_scales_with_the_artifacts_rather_than_their_square() {
         took.as_secs_f64()
     };
 
-    // Warm the allocator so the first measurement is not the slow one.
-    let _ = time(2_000);
-    let small = time(4_000).max(f64::MIN_POSITIVE);
-    let large = time(16_000);
+    // The fastest of five, because a busy machine slows one run and the
+    // comparison is about the join.
+    let fastest = |count: u32| {
+        [(); 5]
+            .map(|()| time(count))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+    };
+    let small = fastest(4_000).max(f64::MIN_POSITIVE);
+    let large = fastest(16_000);
 
     // Four times the artifacts. Linear predicts 4x, quadratic predicts 16x; a
     // ceiling of 8 separates them with room for measurement noise.

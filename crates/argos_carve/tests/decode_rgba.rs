@@ -101,17 +101,20 @@ fn peak_reserved_kb() -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn refusing_an_oversized_frame_reserves_no_memory_for_it() {
+    let side = 32768;
     let before = peak_reserved_kb();
-    let hostile = png_claiming(32768, 32768, 6, 16);
+    let hostile = png_claiming(side, side, 6, 16);
     assert_eq!(decode::decode_rgba(Format::Png, &hostile), None);
     let after = peak_reserved_kb();
 
-    // The frame would need 8.6 GB. Allow a generous megabyte of ordinary
-    // churn; anything near the frame's size means the decoder was let at it.
+    // The peak is the whole process', and the tests running beside this one
+    // reserve an allocator arena of up to 128 MB each. Half the frame is far
+    // above all of them together and out of reach without the frame.
+    let frame_kb = u64::from(side) * u64::from(side) * 8 / 1024;
     let grew = after.saturating_sub(before);
     assert!(
-        grew < 64 * 1024,
-        "refusing a 32768x32768 frame still reserved {grew} kB — the bound is being applied \
+        grew < frame_kb / 2,
+        "refusing a {side}x{side} frame still reserved {grew} kB — the bound is being applied \
          after the decoder sizes its buffer, not before"
     );
 }
