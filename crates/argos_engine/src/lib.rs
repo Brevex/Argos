@@ -48,7 +48,7 @@ pub use annotate::TriageOutcome;
 /// The fragmentation and filesystem vocabulary a [`ScanReport`] speaks,
 /// re-exported so callers need no direct dependency on the crates that define
 /// it (`M-FOREIGN-REEXPORTS`).
-pub use argos_carve::reassemble::Broken;
+pub use argos_carve::reassemble::{Broken, Cost};
 pub use argos_fs::{FsKind, Origin, Volume};
 pub use config::{
     DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, ScanConfig, ScanConfigBuilder, Stages,

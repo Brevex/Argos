@@ -36,7 +36,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use argos_carve::reassemble::{self, Broken, Limits};
+use argos_carve::reassemble::{self, Broken, Cost, Limits};
 use argos_carve::{Format, Scratch};
 use argos_core::ByteOffset;
 
@@ -62,7 +62,8 @@ struct Timing {
     declared: Option<(u32, u32)>,
     /// MCUs the candidate's prefix accounted for — the queue's sort key.
     decoded: u32,
-    hypotheses: u32,
+    /// What the search spent, by the kind of work it spent it on.
+    cost: Cost,
     elapsed: Duration,
     /// Whether the search assembled anything, which the field case does not.
     assembled: bool,
@@ -70,10 +71,10 @@ struct Timing {
 
 impl Timing {
     fn per_hypothesis(&self) -> f64 {
-        if self.hypotheses == 0 {
+        if self.cost.hypotheses == 0 {
             return 0.0;
         }
-        self.elapsed.as_secs_f64() / f64::from(self.hypotheses)
+        self.elapsed.as_secs_f64() / f64::from(self.cost.hypotheses)
     }
 
     /// What one item would cost at the shipped ceiling, if cost per hypothesis
@@ -150,7 +151,7 @@ fn main() {
             "{:<38} {declared:>11} {:>8} {:>12} {:>12.3}s {:>9.1}us{}",
             timing.stratum,
             timing.decoded,
-            timing.hypotheses,
+            timing.cost.hypotheses,
             timing.elapsed.as_secs_f64(),
             timing.per_hypothesis() * 1e6,
             if timing.assembled {
@@ -173,8 +174,39 @@ fn main() {
         );
     }
 
+    breakdown(&timings);
     linearity(&photos, &region, ceiling);
     scaling(&photos, &region, ceiling);
+}
+
+/// What the wall clock above was spent on, by kind of work.
+///
+/// The per-hypothesis figure treats a search as a stream of equal probes. It is
+/// not: a probe costs the bytes of the continuation it appends, while three
+/// other things cost the whole *image* — a path decoded from `SOI` to prepare
+/// an oracle, a complete assembly re-decoded so every splice is judged, and a
+/// frame rendered to pixels for the seam check. At 320x240 the difference is
+/// invisible. This is the table that says what it is at 4128x3096, and
+/// therefore which of the three is worth attacking.
+fn breakdown(timings: &[Timing]) {
+    println!(
+        "\n{:<38} {:>10} {:>7} {:>10} {:>7} {:>11} {:>7} {:>9}",
+        "stratum", "probe MiB", "paths", "path MiB", "exact", "exact MiB", "frames", "Mpixels"
+    );
+    for timing in timings {
+        let cost = timing.cost;
+        println!(
+            "{:<38} {:>10} {:>7} {:>10} {:>7} {:>11} {:>7} {:>9}",
+            timing.stratum,
+            cost.probe_bytes / (1024 * 1024),
+            cost.path_decodes,
+            cost.path_bytes / (1024 * 1024),
+            cost.exact_decodes,
+            cost.exact_bytes / (1024 * 1024),
+            cost.pixel_decodes,
+            cost.pixels / 1_000_000,
+        );
+    }
 }
 
 /// Throughput as workers are added, over one shared region.
@@ -239,7 +271,7 @@ fn linearity(photos: &[Vec<u8>], region: &[u8], ceiling: u32) {
     let Some(high) = time_stratum("linearity/2x", photos, 0, region, ceiling * 2) else {
         return;
     };
-    let hyp_ratio = f64::from(high.hypotheses) / f64::from(low.hypotheses.max(1));
+    let hyp_ratio = f64::from(high.cost.hypotheses) / f64::from(low.cost.hypotheses.max(1));
     let time_ratio = high.elapsed.as_secs_f64() / low.elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
     println!(
         "\nlinearity  {}x the hypotheses cost {:.3}x the time  ({:.1}us vs {:.1}us per hypothesis)",
@@ -272,7 +304,7 @@ fn time_stratum(
             stratum: format!("{stratum} / gap search"),
             declared: broken.declared,
             decoded: broken.decoded,
-            hypotheses: attempt.hypotheses,
+            cost: attempt.cost,
             elapsed,
             assembled: attempt.reassembly.is_some(),
         }
@@ -312,7 +344,7 @@ fn time_walk(
             stratum: format!("{stratum} / graph walk"),
             declared: broken.declared,
             decoded: broken.decoded,
-            hypotheses: walk.hypotheses,
+            cost: walk.cost,
             elapsed,
             assembled: !walk.assembled.is_empty(),
         }

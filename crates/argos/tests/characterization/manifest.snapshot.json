@@ -209,6 +209,16 @@
     "partial_prefixes": 1,
     "reassembled": 0,
     "reassembly_attempted": 1,
+    "reassembly_cost": {
+      "exact_bytes": 0,
+      "exact_decodes": 0,
+      "hypotheses": 99323,
+      "path_bytes": 1151171,
+      "path_decodes": 56,
+      "pixel_decodes": 0,
+      "pixels": 0,
+      "probe_bytes": 493038040
+    },
     "reassembly_skipped_small": 0,
     "residue_census": {
       "distinct_instants": 0,
@@ -242,7 +252,8 @@
       "decoded_end": 4244630,
       "format": "jpeg",
       "offset": 4194304,
-      "required": 4800
+      "required": 4800,
+      "restarts": 0
     }
   ],
   "rejected_candidates": 1,

@@ -34,6 +34,7 @@ fuzz_target!(|data: &[u8]| {
         declared: None,
         decoded: 0,
         required: 0,
+        restarts: 0,
         decoded_end: ByteOffset::new(break_at),
     };
     // A small budget keeps each case fast while still exercising the loops;

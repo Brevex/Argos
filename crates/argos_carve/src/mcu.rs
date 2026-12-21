@@ -132,6 +132,16 @@ pub struct ScanOutcome {
     pub settled: ByteOffset,
     /// Why it stopped.
     pub stop: ScanStop,
+    /// MCUs between the restart markers the frame declared, or zero when it
+    /// declared none.
+    ///
+    /// A restart marker resets the DC predictors and carries a three-bit
+    /// counter, so a fragment beginning after one can be decoded without the
+    /// fragment before it (Uzun & Sencar, 2015). Whether a frame carries them
+    /// is a property of the encoder that wrote it, and reporting it is what
+    /// lets a run say how much of a medium a technique that depends on them
+    /// could ever reach.
+    pub restart_interval: u16,
 }
 
 impl ScanOutcome {
@@ -170,6 +180,7 @@ impl ScanOutcome {
             end: ByteOffset::new(end),
             settled: ByteOffset::new(end),
             stop,
+            restart_interval: 0,
         }
     }
 }
@@ -275,6 +286,25 @@ impl Resume {
     pub fn dimensions(&self) -> (u32, u32) {
         (self.header.width, self.header.height)
     }
+
+    /// The same decode carried on to `reached`, keeping the tables it built.
+    ///
+    /// `base` is where the resumed stream's coordinates began, stated in the
+    /// coordinates the new [`Resume`] must speak: a decode that resumed at
+    /// offset `base` and reached `at` within its own stream stands at
+    /// `base + at`.
+    ///
+    /// This is the whole of what carrying a decode down a search costs — one
+    /// clone of the tables per fragment committed, against re-parsing the
+    /// header and re-decoding every byte before it.
+    #[must_use]
+    pub fn carry(&self, reached: Reached, base: u64) -> Self {
+        Self {
+            header: self.header.clone(),
+            cursor: reached.cursor,
+            replay_from: base.saturating_add(reached.at),
+        }
+    }
 }
 
 /// Decodes the candidate at `start` up to `until`, keeping the position.
@@ -315,6 +345,11 @@ pub fn resume_at<R: Read + Seek>(
 /// what the prefix already accounted for, so a caller compares them against
 /// [`ScanOutcome::mcus_required`] exactly as an unresumed scan's.
 ///
+/// The second half of the answer is where the decode got to, which is what
+/// lets a caller that commits this continuation carry on from here instead of
+/// decoding the whole path again. `None` when no MCU boundary was passed, so
+/// the position to carry on from is still the one this resumed at.
+///
 /// # Errors
 ///
 /// Fails only when reading or seeking `src` fails.
@@ -324,11 +359,15 @@ pub fn scan_resumed<R: Read + Seek>(
     limit: u64,
     watch: &[u64],
     scratch: &mut Scratch,
-) -> Result<ScanOutcome, CarveError> {
+) -> Result<(ScanOutcome, Option<Reached>), CarveError> {
     let Scratch { stream, .. } = scratch;
     let mut bytes = Bytes::new(src, 0, limit, stream);
-    let (outcome, _) = decode_scan(&mut bytes, &resume.header, resume.cursor, watch, 0)?;
-    Ok(outcome)
+    let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, watch, 0)?;
+    let reached = snapshot.map(|snapshot| Reached {
+        cursor: snapshot.cursor,
+        at: snapshot.at,
+    });
+    Ok((outcome, reached))
 }
 
 /// What the frame headers settled, and what every hypothesis resuming inside
@@ -361,6 +400,23 @@ struct Cursor {
     /// How many of `accumulator`'s low bits are valid.
     bits: u32,
     halt: Halt,
+}
+
+/// How far a resumed decode got, for carrying it on again from there.
+///
+/// Small and `Copy` on purpose. The expensive half of a [`Resume`] is the
+/// Huffman tables it built, and those do not change as the decode advances, so
+/// a search that commits a fragment and goes a level deeper needs the position
+/// and nothing else. Rebuilding the whole [`Resume`] from the start of the
+/// image instead is a decode of everything already decoded, which is what made
+/// the graph walk cost the path at every node rather than the fragment it
+/// added.
+#[derive(Clone, Copy, Debug)]
+pub struct Reached {
+    cursor: Cursor,
+    /// First byte the decode had not consumed, in the resumed stream's own
+    /// coordinates.
+    at: u64,
 }
 
 /// A decode position at an MCU boundary, and where on the medium it sits.
@@ -1057,6 +1113,7 @@ fn decode_scan<R: Read + Seek>(
                 mcus_required: geometry.total,
                 mcus_across: geometry.across,
                 mcu_rows: geometry.rows,
+                restart_interval,
                 width,
                 height,
                 seam_mcus,

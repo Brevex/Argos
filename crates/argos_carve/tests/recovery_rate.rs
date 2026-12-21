@@ -23,8 +23,10 @@
 
 use std::fmt::Write as _;
 
-use argos_carve::fixture::{Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb};
-use argos_carve::reassemble::{self, Candidate, Limits};
+use argos_carve::fixture::{
+    Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
+};
+use argos_carve::reassemble::{self, Candidate, Cost, Limits};
 use argos_carve::{Format, Scratch};
 use argos_core::ByteOffset;
 
@@ -34,6 +36,28 @@ const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
 /// Distinct seeded images per pattern. Enough that a rate means something
 /// without making the suite slow.
 const SAMPLES: usize = 8;
+
+/// Frame the samples are encoded at, and its alternate colour model's.
+///
+/// Camera sizes, not fixture sizes. Three of the search's costs scale with the
+/// frame rather than with the continuation being tested — a path decoded from
+/// `SOI`, a complete assembly re-decoded, a frame rendered to pixels — and at
+/// 640x480 all three are a rounding error. The seam measure that this suite's
+/// zero-fabrication guarantee rests on has never been exercised at the
+/// megapixel counts a real queue is made of, and a guarantee measured only
+/// where the measure is cheap is a guarantee about the fixture.
+const FRAME: (u16, u16) = (2048, 1536);
+
+/// The alternate colour model's frame, a second real camera size so a rate is
+/// not one geometry's luck.
+const FRAME_RGB: (u16, u16) = (1600, 1200);
+
+/// Free space beyond the last fragment, in blocks.
+///
+/// This is what the forward gap sweep spends its budget walking through when
+/// the continuation is behind it rather than ahead, so a layout without it does
+/// not pose the cost the field poses.
+const TRAILING_BLOCKS: usize = 64;
 
 /// One layout to attempt, and the ground truth to check any answer against.
 struct Case {
@@ -45,10 +69,10 @@ impl Case {
     /// first, graph walk for what it cannot complete.
     ///
     /// The bytes are `Some` only when something was reported, whether right or
-    /// wrong; the caller decides which it was. The hypothesis count is returned
-    /// either way, because what a search costs when it finds nothing is most of
-    /// what it costs on a real medium.
-    fn attempt(&self) -> (Option<Vec<u8>>, u32) {
+    /// wrong; the caller decides which it was. The cost is returned either way,
+    /// because what a search costs when it finds nothing is most of what it
+    /// costs on a real medium.
+    fn attempt(&self) -> (Option<Vec<u8>>, Cost) {
         let mut src = self.layout.source();
         let mut scratch = Scratch::new();
         let medium_len = self.layout.disk.len() as u64;
@@ -58,7 +82,7 @@ impl Case {
             reassemble::locate_break(&mut src, header, Format::Jpeg, medium_len, &mut scratch)
                 .expect("in-memory read")
         else {
-            return (None, 0);
+            return (None, Cost::default());
         };
 
         let gap = reassemble::bifragment(
@@ -69,7 +93,7 @@ impl Case {
             &mut scratch,
         )
         .expect("in-memory read");
-        let mut spent = gap.hypotheses;
+        let mut spent = gap.cost;
 
         let recovered = gap.reassembly.or_else(|| {
             let blocks = self.candidate_blocks();
@@ -83,7 +107,7 @@ impl Case {
                 &mut scratch,
             )
             .expect("in-memory read");
-            spent += walk.hypotheses;
+            spent.merge(walk.cost);
             walk.assembled
                 .into_iter()
                 .next()
@@ -122,8 +146,8 @@ struct Rate {
     recovered: usize,
     fabricated: usize,
     total: usize,
-    /// Decode attempts spent across every sample, found or not.
-    hypotheses: u64,
+    /// What the searches spent across every sample, found or not.
+    cost: Cost,
 }
 
 impl Rate {
@@ -141,8 +165,13 @@ impl Rate {
     /// matches it by spending everything does not. `None` when nothing was
     /// recovered, because a cost per recovery needs a recovery.
     fn per_recovery(&self) -> Option<u64> {
-        (self.recovered > 0).then(|| self.hypotheses / self.recovered as u64)
+        (self.recovered > 0).then(|| u64::from(self.cost.hypotheses) / self.recovered as u64)
     }
+}
+
+/// Bytes rendered as whole mebibytes, for a table a person reads.
+fn mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
 }
 
 /// One line per pattern: what it recovered, and what that cost.
@@ -161,11 +190,100 @@ fn render(rates: &[Rate]) -> String {
             rate.recovered,
             rate.total,
             rate.fabricated,
-            rate.hypotheses,
+            rate.cost.hypotheses,
             cost
         );
     }
     table
+}
+
+/// Where the time went, which the hypothesis count alone cannot say.
+///
+/// A hypothesis is a resumed probe over the bytes of one continuation. The
+/// other three columns are the work that scales with the *image*: a path
+/// decoded from `SOI` to prepare an oracle, a complete assembly re-decoded so
+/// every splice is judged, and a frame rendered to pixels for the seam check.
+/// On a small fixture they are a rounding error; the question this table exists
+/// to answer is what they are at the size a real queue is made of.
+fn render_cost(rates: &[Rate]) -> String {
+    let mut table = String::from("\nwhere the search spent it\n");
+    let _ = writeln!(
+        table,
+        "  {:<30} {:>10} {:>9} {:>7} {:>8} {:>7} {:>9} {:>7} {:>8}",
+        "pattern",
+        "hypoth",
+        "probe MiB",
+        "paths",
+        "path MiB",
+        "exact",
+        "exact MiB",
+        "frames",
+        "Mpixels"
+    );
+    for rate in rates {
+        let _ = writeln!(
+            table,
+            "  {:<30} {:>10} {:>9} {:>7} {:>8} {:>7} {:>9} {:>7} {:>8}",
+            rate.pattern,
+            rate.cost.hypotheses,
+            mib(rate.cost.probe_bytes),
+            rate.cost.path_decodes,
+            mib(rate.cost.path_bytes),
+            rate.cost.exact_decodes,
+            mib(rate.cost.exact_bytes),
+            rate.cost.pixel_decodes,
+            rate.cost.pixels / 1_000_000,
+        );
+    }
+    table
+}
+
+/// Blocks one fragment takes, matching how [`fragmented`] divides an image.
+fn piece_blocks(image: &[u8], pieces: usize) -> usize {
+    (image.len() / pieces / BLOCK).max(1)
+}
+
+/// Blocks the final fragment takes, which holds whatever the division left.
+fn tail_blocks(image: &[u8], pieces: usize) -> usize {
+    let per = piece_blocks(image, pieces) * BLOCK;
+    (image.len() - per * (pieces - 1)).div_ceil(BLOCK)
+}
+
+/// A disk length and fragment starts for a layout laid out in file order.
+///
+/// `gaps` is the free space between consecutive fragments, in blocks, and it is
+/// deliberately **not** scaled with the frame: how far apart an allocator left
+/// two pieces is a property of the medium, not of the file it split. Holding it
+/// fixed is what makes a larger frame show up as a costlier hypothesis rather
+/// than as more of them, which is the whole point of measuring at this size.
+fn forward(image: &[u8], lead: usize, gaps: &[usize]) -> (usize, Vec<usize>) {
+    assert!(
+        gaps.iter().all(|gap| *gap > 0),
+        "a gap of zero blocks lays the file down contiguously, which is not a \
+         fragmentation pattern: the validation pass would carve it whole and \
+         reassembly would never see it"
+    );
+    let pieces = gaps.len() + 1;
+    let piece = piece_blocks(image, pieces);
+    let mut starts = Vec::with_capacity(pieces);
+    let mut block = lead;
+    for gap in gaps {
+        starts.push(block * BLOCK);
+        block += piece + gap;
+    }
+    starts.push(block * BLOCK);
+    let end = block + tail_blocks(image, pieces) + TRAILING_BLOCKS;
+    (end * BLOCK, starts)
+}
+
+/// A two-fragment layout whose *second* fragment sits before the first on the
+/// medium — the case a forward gap search cannot reach at all.
+fn backwards(image: &[u8], lead: usize, gap: usize) -> (usize, Vec<usize>) {
+    let piece = piece_blocks(image, 2);
+    let second = lead;
+    let first = second + tail_blocks(image, 2) + gap;
+    let end = first + piece + TRAILING_BLOCKS;
+    (end * BLOCK, vec![first * BLOCK, second * BLOCK])
 }
 
 /// Fills a layout's unused space with a *different* photograph from the same
@@ -177,45 +295,55 @@ fn render(rates: &[Rate]) -> String {
 /// another therefore decodes cleanly and reaches the right MCU count. Only the
 /// picture at the splice separates them, so a suite that plants one image in
 /// noise is not testing the guarantee it asserts.
-fn with_competing_photo(mut layout: Fragmented, seed: u64) -> Fragmented {
-    let decoy = photo_jpeg(640, 480, seed ^ 0xFFFF_FFFF_FFFF_FFFF);
-    // Drop it into the gap between the planted fragments, block-aligned like a
-    // neighbouring file would be.
-    let gap = 24 * BLOCK;
-    if gap + decoy.len() <= layout.disk.len() {
-        let clashes = layout.extents.iter().any(|extent| {
-            let start = usize::try_from(extent.start.get()).unwrap_or(0);
-            let len = usize::try_from(extent.len).unwrap_or(0);
-            start < gap + decoy.len() && gap < start + len
-        });
-        if !clashes {
-            layout.disk[gap..gap + decoy.len()].copy_from_slice(&decoy);
-        }
-    }
+fn with_competing_photo(mut layout: Fragmented, decoy: &[u8], at: usize) -> Fragmented {
+    let clashes = layout.extents.iter().any(|extent| {
+        let start = usize::try_from(extent.start.get()).unwrap_or(0);
+        let len = usize::try_from(extent.len).unwrap_or(0);
+        start < at + decoy.len() && at < start + len
+    });
+    assert!(
+        !clashes && at + decoy.len() <= layout.disk.len(),
+        "the decoy must fit in the gap between the fragments, or the pattern is \
+         not posing the case it claims: {} bytes at {at} in a {}-byte disk",
+        decoy.len(),
+        layout.disk.len()
+    );
+    layout.disk[at..at + decoy.len()].copy_from_slice(decoy);
     layout
 }
 
 /// Runs `SAMPLES` seeded layouts of one shape and scores them.
-fn measure(pattern: &'static str, layout_of: impl Fn(&[u8], usize) -> Fragmented) -> Rate {
+///
+/// `restarts` is the encoder's restart interval in MCU rows, or zero for a
+/// frame that declares none. It is a parameter because whether a frame carries
+/// restart markers is the encoder's choice and not the medium's, and what that
+/// choice is worth to a recovery is something this suite measures rather than
+/// assumes.
+fn measure(
+    pattern: &'static str,
+    restarts: u16,
+    layout_of: impl Fn(&[u8], usize) -> Fragmented,
+) -> Rate {
     let mut recovered = 0;
     let mut fabricated = 0;
-    let mut hypotheses = 0_u64;
+    let mut cost = Cost::default();
     for sample in 0..SAMPLES {
         // A different image per sample, so a rate is not one image's luck.
         let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1);
         // Large enough that the deepest pattern still gives every fragment a
         // whole block, and alternating colour models so a rate is not one
         // encoder path's luck.
-        let image = if sample % 2 == 0 {
-            photo_jpeg(640, 480, seed)
-        } else {
-            photo_jpeg_rgb(512, 384, seed)
+        let image = match (restarts, sample % 2 == 0) {
+            (0, true) => photo_jpeg(FRAME.0, FRAME.1, seed),
+            (0, false) => photo_jpeg_rgb(FRAME_RGB.0, FRAME_RGB.1, seed),
+            (interval, true) => photo_jpeg_with_restarts(FRAME.0, FRAME.1, seed, interval),
+            (interval, false) => photo_jpeg_with_restarts(FRAME_RGB.0, FRAME_RGB.1, seed, interval),
         };
         let case = Case {
             layout: layout_of(&image, sample),
         };
         let (outcome, spent) = case.attempt();
-        hypotheses += u64::from(spent);
+        cost.merge(spent);
         match outcome {
             None => {}
             Some(bytes) if bytes == case.layout.planted_bytes() => recovered += 1,
@@ -243,7 +371,7 @@ fn measure(pattern: &'static str, layout_of: impl Fn(&[u8], usize) -> Fragmented
         recovered,
         fabricated,
         total: SAMPLES,
-        hypotheses,
+        cost,
     }
 }
 
@@ -252,74 +380,62 @@ fn recovery_rates_per_fragmentation_pattern() {
     let rates = vec![
         // Two fragments, the remainder landing just past the first — what an
         // allocator does when a short run was free nearby.
-        measure("2 fragments, small gap", |image, sample| {
-            fragmented(
-                96 * BLOCK,
-                image,
-                &[4 * BLOCK, (10 + sample) * BLOCK],
-                BLOCK,
-            )
+        measure("2 fragments, small gap", 0, |image, sample| {
+            let (len, starts) = forward(image, 4, &[1 + sample]);
+            fragmented(len, image, &starts, BLOCK)
         }),
         // Two fragments far apart, the remainder in a different region.
-        measure("2 fragments, large gap", |image, sample| {
-            fragmented(
-                160 * BLOCK,
-                image,
-                &[4 * BLOCK, (60 + sample * 4) * BLOCK],
-                BLOCK,
-            )
+        measure("2 fragments, large gap", 0, |image, sample| {
+            let (len, starts) = forward(image, 4, &[50 + sample * 4]);
+            fragmented(len, image, &starts, BLOCK)
         }),
         // Three fragments, forward order.
-        measure("3 fragments", |image, sample| {
-            fragmented(
-                160 * BLOCK,
-                image,
-                &[4 * BLOCK, (20 + sample) * BLOCK, (44 + sample * 2) * BLOCK],
-                BLOCK,
-            )
+        measure("3 fragments", 0, |image, sample| {
+            let (len, starts) = forward(image, 4, &[12 + sample, 20 + sample]);
+            fragmented(len, image, &starts, BLOCK)
         }),
         // Four fragments, forward order.
-        measure("4 fragments", |image, sample| {
-            fragmented(
-                200 * BLOCK,
-                image,
-                &[
-                    4 * BLOCK,
-                    (16 + sample) * BLOCK,
-                    (40 + sample) * BLOCK,
-                    (70 + sample) * BLOCK,
-                ],
-                BLOCK,
-            )
+        measure("4 fragments", 0, |image, sample| {
+            let (len, starts) = forward(image, 4, &[9 + sample, 21, 27]);
+            fragmented(len, image, &starts, BLOCK)
         }),
         // The remainder stored *before* the header, which a forward gap search
         // cannot reach and only the graph walk can.
-        measure("2 fragments, stored backwards", |image, sample| {
-            fragmented(
-                96 * BLOCK,
-                image,
-                &[(60 + sample) * BLOCK, 8 * BLOCK],
-                BLOCK,
-            )
+        measure("2 fragments, stored backwards", 0, |image, sample| {
+            let (len, starts) = backwards(image, 8, 45 + sample);
+            fragmented(len, image, &starts, BLOCK)
+        }),
+        // The same four-fragment layout, from an encoder that writes restart
+        // markers. Whether one does is not the medium's choice, so this is not
+        // an alternative to the pattern above but a measurement of what that
+        // choice is worth: a marker resets the predictors and carries a cyclic
+        // index, so a wrong splice is refused at the next interval boundary
+        // instead of decoding on through whatever followed it on the medium.
+        measure("4 fragments, restart markers", 4, |image, sample| {
+            let (len, starts) = forward(image, 4, &[9 + sample, 21, 27]);
+            fragmented(len, image, &starts, BLOCK)
         }),
         // The hard case: another photograph from the same encoder sits between
         // the fragments, sharing Huffman tables, so a wrong splice decodes.
-        measure("2 fragments, competing photo", |image, sample| {
+        // The gap is sized to hold it, because that is what a gap between two
+        // fragments of one file holds on a used medium: another file.
+        measure("2 fragments, competing photo", 0, |image, sample| {
             let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1);
+            let decoy = photo_jpeg(FRAME.0, FRAME.1, seed ^ 0xFFFF_FFFF_FFFF_FFFF);
+            let gap = decoy.len().div_ceil(BLOCK) + 8;
+            let (len, starts) = forward(image, 4, &[gap]);
+            let after_first = starts[0] + piece_blocks(image, 2) * BLOCK;
             with_competing_photo(
-                fragmented(
-                    160 * BLOCK,
-                    image,
-                    &[4 * BLOCK, (60 + sample * 4) * BLOCK],
-                    BLOCK,
-                ),
-                seed,
+                fragmented(len, image, &starts, BLOCK),
+                &decoy,
+                after_first + 4 * BLOCK,
             )
         }),
     ];
 
     let table = render(&rates);
     println!("{table}");
+    println!("{}", render_cost(&rates));
 
     // The absolute requirement: nothing reported that was not planted.
     for rate in &rates {
@@ -332,27 +448,35 @@ fn recovery_rates_per_fragmentation_pattern() {
     }
 
     // The measured floors, recorded so a regression in the search fails here
-    // rather than quietly shipping worse output.
+    // rather than quietly shipping worse output. They are what the shipped
+    // settings achieve at [`FRAME`], and they are lower than the same suite
+    // reported at 640x480 — which is the point of measuring here.
     //
-    // Two and three fragments are covered completely, forwards or backwards:
-    // the walk reconsiders its steps up to `MAX_BRANCHING_FRAGMENTS`, so a step
-    // whose best candidate is not the true continuation no longer loses the
-    // path, and the seam measure no longer refuses the correct assembly when
-    // the splice lands on an edge in the picture.
+    // Two fragments is covered completely either way, forwards or backwards,
+    // and the competing photograph does not defeat it: the seam measure holds
+    // at camera resolution.
     //
-    // Past that depth the walk commits and does not look back. Branching at
-    // four costs twice the hypotheses and recovers nothing more, so the bound
-    // stays where it is.
+    // Three and four both reach 87% at this frame, which took two changes and
+    // neither was the seam check. Widening [`MAX_BRANCH`] to five is what
+    // recovers them — at 640x480 three sufficed, and at camera resolution the
+    // true continuation is crowded out of three by candidates from inside the
+    // file's own other fragments. Carrying the decoder down the walk instead of
+    // rebuilding it per node is what made five affordable: it re-decodes fewer
+    // bytes at five than three did before.
+    //
+    // Neither pattern is complete, and the eighth sample of each is where the
+    // walk still commits a wrong continuation past the depth it reconsiders.
     let floor_for = |pattern: &str| match pattern {
         "2 fragments, small gap"
         | "2 fragments, large gap"
         | "2 fragments, stored backwards"
         | "2 fragments, competing photo"
-        | "3 fragments" => 100,
-        // Reached only by the greedy tail of the walk, so it is the pattern
-        // this suite covers least — held at what it measures so a regression
-        // shows, not at zero.
-        _ => 20,
+        // Complete, where the identical layout from an encoder that writes no
+        // restart markers reaches 87% for ten times the bytes decoded.
+        | "4 fragments, restart markers" => 100,
+        // Three and four fragments alike: the depth the walk reconsiders to is
+        // what separates them now, and it stops at three either way.
+        _ => 87,
     };
     for rate in &rates {
         assert!(

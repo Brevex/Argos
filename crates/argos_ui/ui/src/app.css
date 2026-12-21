@@ -35,6 +35,24 @@
   font-display: block;
 }
 
+/*
+ * IBM Plex Mono, bundled for the Retro theme.
+ *
+ * A terminal's letters from the company that made the terminal, drawn for
+ * screens. The Medium cut, because a stroke one pixel wide does not survive
+ * green on black at the size of this interface's body. No platform ships it,
+ * and the monospace each one falls back to is a different one on every system.
+ * This is the published file, unmodified; its licence is beside it, in
+ * `fonts/LICENSE-IBMPlexMono.txt`.
+ */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('./fonts/IBMPlexMono-Medium.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
 *,
 *::before,
 *::after {
@@ -49,38 +67,44 @@ body {
 }
 
 /*
- * The scale of the whole interface, in one number.
+ * The scale of the whole interface.
  *
- * Every length in this application is a `rem`, so the layout is this value
- * multiplied out. That is what makes a smaller window show the same picture
- * smaller rather than a differently proportioned one.
- *
- * The screen is about 46rem tall, or 50rem with an error message under the
- * statistics, so 1.98vh fits the second case at the smallest window this one
- * opens at and leaves the first case room to breathe. The `vw` term is the
- * guard for a window narrower than it is tall; the bounds keep text readable
- * at the smallest window and stop the layout inflating on a large display.
+ * Every length here is a `rem`, so a larger window shows the same picture
+ * larger, up to the ceiling. It never goes the other way: 14px is the floor,
+ * and on a small window the gaps and the rings give up room before a letter
+ * does.
  */
 html {
-  font-size: clamp(11px, min(1.9vw, 1.98vh), 17px);
+  font-size: clamp(14px, min(1.9vw, 1.98vh), 17px);
 
   /*
-   * The type scale, and the only sizes this interface uses.
-   *
-   * Eight steps on a ratio near 1.12, named for what they are rather than for
-   * where they are used, so a size is chosen from a list instead of invented
-   * per component. `md` is the body; `2xl` and `3xl` exist for the two places
-   * a figure is the thing being read — the statistics strip and the middle of
-   * a progress ring.
+   * The type scale, and the only sizes this interface uses. At the floor they
+   * are 11, 12, 14, 16, 22 and 27 pixels: far enough apart that two of them
+   * side by side always read as two levels. `sm` is the body.
    */
-  --type-2xs: 0.7rem;
-  --type-xs: 0.75rem;
-  --type-sm: 0.8rem;
-  --type-md: 0.85rem;
-  --type-lg: 0.94rem;
-  --type-xl: 1.06rem;
-  --type-2xl: 1.56rem;
-  --type-3xl: 1.9rem;
+  --type-xs: 0.786rem;
+  --type-sm: 0.857rem;
+  --type-md: 1rem;
+  --type-lg: 1.143rem;
+  --type-xl: 1.571rem;
+  --type-2xl: 1.929rem;
+
+  /* The spacing scale: 2, 4, 8, 12, 16, 20 and 24 pixels at the floor. */
+  --space-1: 0.143rem;
+  --space-2: 0.286rem;
+  --space-3: 0.571rem;
+  --space-4: 0.857rem;
+  --space-5: 1.143rem;
+  --space-6: 1.429rem;
+  --space-7: 1.714rem;
+
+  /*
+   * The two measures that give way first on a short window: the caption's
+   * height and the padding of the large controls. Steep, so they are at their
+   * full size a little above the smallest window and out of the way at it.
+   */
+  --caption-height: clamp(2.3rem, 10vh - 31px, 2.9rem);
+  --control-pad: clamp(0.5rem, 4vh - 17px, 0.857rem);
 
   /* Prose stops here. Longer lines are read by returning to the wrong one. */
   --measure: 65ch;
@@ -97,10 +121,15 @@ body {
   background: transparent;
   color: var(--text);
   font-family: var(--font);
-  font-size: var(--type-md);
+  font-size: var(--type-sm);
   line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
+}
+
+/* The browser gives a control its own face. Here a control is set in the same
+   type as the words around it. */
+button,
+input {
+  font: inherit;
 }
 
 #app {

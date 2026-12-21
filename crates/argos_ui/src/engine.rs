@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use argos_ipc::wire::{Call, Outcome, Reply, Request, Response};
+use argos_ipc::wire::{Call, Notification, Outcome, Reply, Request, Response};
 use argos_ipc::{SCHEMA_VERSION, dto};
 use tauri::{AppHandle, Emitter};
 
@@ -190,6 +190,10 @@ impl Drop for Engine {
 /// emitted to the frontend. A line that is neither is dropped: it came from a
 /// version this one does not know, and inventing a meaning for it would be
 /// worse than ignoring it.
+///
+/// The end of the output is itself reported. An engine that is killed says
+/// nothing on its way out, and a window that was not told would show a run
+/// under way for ever.
 fn read_loop(
     app: &AppHandle,
     output: BufReader<impl std::io::Read>,
@@ -218,6 +222,21 @@ fn read_loop(
     // The engine is gone. Nothing else will answer these, and a call blocked
     // forever is a window that never responds again.
     lock(waiting).clear();
+    // In the engine's own vocabulary, so the window has one way for a run to
+    // fail rather than two. Emitting can only fail when the window has gone,
+    // and then there is nobody to tell.
+    let _ = app.emit(
+        EVENT,
+        Notification::Warning(dto::Warning {
+            text: "the recovery engine stopped unexpectedly".to_owned(),
+        }),
+    );
+    let _ = app.emit(
+        EVENT,
+        Notification::State(dto::State {
+            state: "failed".to_owned(),
+        }),
+    );
 }
 
 /// Where the engine binary is.

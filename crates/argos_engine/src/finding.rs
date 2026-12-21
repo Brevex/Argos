@@ -215,6 +215,15 @@ pub struct ScanReport {
     pub reassembled: u64,
     /// Broken candidates reassembly was offered.
     pub reassembly_attempted: u64,
+    /// What the searches spent, by the kind of work they spent it on.
+    ///
+    /// The stage is where a scan of a large medium spends most of its hours,
+    /// and the hypothesis count alone cannot say what those hours went on: a
+    /// hypothesis is a resumed probe over one continuation's bytes, while
+    /// preparing a path, re-decoding a complete assembly and rendering a frame
+    /// each cost the whole image. Without this a finished run reports how long
+    /// it took and nothing about what it was doing.
+    pub reassembly_cost: crate::Cost,
     /// Images reported as the part of themselves that decodes, because their
     /// remainder is not on the medium to be found.
     pub partial_prefixes: u64,

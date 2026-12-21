@@ -7,7 +7,7 @@
  * own, no behaviour, and no access to anything the engine said.
  *
  * **A theme declares form, not only colour.** A token here can carry a
- * gradient, a bevel, a corner, a specular band, a texture or a shape — which
+ * gradient, a bevel, a corner, a texture or a shape — which
  * is what lets one set of components read as three different generations of
  * interface rather than as one component set repainted. Where two idioms
  * disagree about the *kind* of control rather than its colour, the theme says
@@ -47,15 +47,8 @@ export const THEME_TOKENS = [
   // its client area, which the title bar is part of rather than sitting on
   // top of. Where a theme leaves it translucent, the real desktop shows
   // through it, because the window is transparent outside what it paints.
-  //
-  // `--backdrop-noise` is the grain of the material. A pane of glass is not
-  // a flat wash of colour, and the difference between a translucent rectangle
-  // and something that reads as glass is mostly this: a texture fine enough
-  // not to be seen as a pattern. `none` for a theme whose surfaces are just
-  // surfaces.
   '--backdrop',
   '--backdrop-glow',
-  '--backdrop-noise',
 
   // The window's own edge: the bright line just inside it, the dark line that
   // separates it from the desktop, its corner and the shadow it casts.
@@ -106,10 +99,6 @@ export const THEME_TOKENS = [
   '--winbtn-border',
   '--winbtn-radius',
   '--winbtn-gap',
-  // How far the group rises above the title strip's own padding when a dialog
-  // carries one, so a frame that hangs its buttons from the window's edge does
-  // the same inside a dialog and one that centres them stays centred.
-  '--winbtn-group-pull',
   '--winbtn-group',
   '--winbtn-group-border',
   '--winbtn-group-radius',
@@ -141,14 +130,12 @@ export const THEME_TOKENS = [
   '--winbtn-group-border-off',
   '--winbtn-divider-off',
 
-  // `--pane` is a fill; `--pane-blur` is the backdrop filter behind it. A
-  // theme with no translucency sets the fill opaque and the blur to `none`,
-  // and the layout is unchanged.
+  // A panel: the strip the figures sit in, and the inside of a dialog.
   '--pane',
-  '--pane-blur',
   '--pane-border',
   '--pane-shadow',
   '--pane-radius',
+  // What lies over the main window while a dialog is in front of it.
   '--scrim',
 
   // The sheet the drive table and the destination field share.
@@ -161,40 +148,38 @@ export const THEME_TOKENS = [
   '--form-pane-border',
   '--form-pane-shadow',
 
-  // A settings window is a window. `--dialog-strip` is the material its frame
-  // is made of — the band its title sits on and, where `--dialog-inset` gives
-  // it width, the border around its panel as well. On a system whose windows
-  // are framed in glass, that material is the glass and the dialog is a small
-  // copy of the main window; on one whose window is a single unbroken surface,
-  // it is the panel's own fill and there is no frame to see.
+  // A dialog is a window. `--dialog-frame` is the material its frame is made
+  // of, the band its title sits on and, where `--window-inset` gives it width,
+  // the border around its panel as well.
   //
   // This is the only glass in the application that can be real. The window's
   // own frame sits over the desktop, which no filter here can reach; a dialog
-  // sits over the window, which is this page — so a blur behind it blurs
+  // sits over the window, which is this page, so a blur behind it blurs
   // something.
-  '--dialog-strip',
-  '--dialog-strip-height',
-  '--dialog-inset',
+  '--dialog-frame',
   '--dialog-blur',
 
-  // Rows in the drive table, and the one that is selected.
+  // Rows in the drive table, and the one that is selected. Everything on that
+  // one is set in `--row-selected-text`, so a theme may invert it.
   '--row',
   '--row-hover',
+  '--row-hover-border',
   '--row-selected',
+  '--row-selected-text',
   '--row-selected-border',
   '--row-selected-shadow',
   '--row-radius',
 
   // The one-of-many control on each row. `--choice-mark` is what fills it
-  // when the row is the chosen one; a theme that shows nothing on the others
-  // gives the face and the border no colour.
+  // when the row is the chosen one, and the border is what shows that the
+  // others can be.
   '--choice',
   '--choice-border',
   '--choice-border-selected',
   '--choice-mark',
   '--choice-shadow',
 
-  // Inset surfaces: the destination field, the job cards, the progress track.
+  // Inset surfaces: the drive table, the job cards, the progress track.
   // `--inset-shadow` is the sunken bevel — the dark line along the top inside
   // edge and the light one along the bottom that make a surface read as cut
   // into the sheet rather than laid on it.
@@ -208,10 +193,23 @@ export const THEME_TOKENS = [
   '--inset-border-hover',
   '--inset-shadow',
   '--input-radius',
+
+  // A box that takes typing. Separate from the surfaces above because one of
+  // these desktops edges a text field differently on each of its four sides,
+  // so the borders are whole `border-color` values.
+  '--field-border',
+  '--field-border-hover',
+  '--field-border-focus',
+  '--field-focus-shadow',
+  '--field-radius',
+
+  // The line between two things that are not controls: figures in the strip,
+  // rows of settings. Quieter than any edge a control has to be found by.
+  '--rule',
+
   '--track',
   '--track-edge',
   '--track-lit',
-  '--track-shadow',
 
   // Three kinds, and the layout uses no others: the button that runs the job,
   // the ordinary button, and the one that is a word rather than an object.
@@ -229,6 +227,10 @@ export const THEME_TOKENS = [
   '--action-border',
   '--action-shadow',
   '--action-shadow-active',
+  // The shadow the action breathes towards, and how long a breath takes. `0s`
+  // for a theme whose buttons hold still.
+  '--action-pulse',
+  '--action-pulse-duration',
   '--button',
   '--button-hover',
   '--button-active',
@@ -238,6 +240,8 @@ export const THEME_TOKENS = [
   '--button-border-hover',
   '--button-shadow',
   '--button-shadow-active',
+  '--button-disabled',
+  '--button-border-disabled',
   '--button-radius',
   '--link',
   '--link-hover',
@@ -255,16 +259,15 @@ export const THEME_TOKENS = [
   '--focus-outline',
   '--focus-offset',
 
-  // What the arcs are made of. `--ring` is set by the layout from the state
-  // of the run and read by everything else here, so a theme can derive the
-  // rest from whatever colour the state put there.
+  // What the arcs are made of. The colour itself is the state's, below; these
+  // say how much of it survives in each part, and are shares rather than
+  // colours because a colour mixed here would be mixed before there was a
+  // state to mix from.
   //
   // The arc is banded across its width rather than shaded along its length:
-  // `--ring-highlight` is the light band along its inner edge and
-  // `--ring-edge` the one along its outer edge, which is how a fill of this
-  // kind is actually built — light at the top, saturated through the middle,
-  // brightening again at the bottom.
-  '--ring',
+  // `--ring-highlight` is the band along its inner edge and `--ring-edge` the
+  // one along its outer edge, both mixed towards white. `100%` is a flat arc.
+  // `--ring-glow` is mixed towards nothing, and `0%` is no glow.
   '--ring-highlight',
   '--ring-edge',
   '--ring-glow',
@@ -334,38 +337,23 @@ export const THEME_TOKENS = [
   '--scrollbar-border',
   '--scrollbar-radius',
 
-  // The texture of a lit surface, laid over the fill of the panes, the table,
-  // the field, the statistics strip and the progress arcs — and over nothing
-  // else. A display that drew in rows leaves rows; the frame, the title and
-  // the window edge were never on that display and stay crisp. `none` for a
-  // theme whose surfaces are just surfaces.
-  '--scanlines',
-
   // The bloom a phosphor dot leaves around whatever it lights: a `text-shadow`
-  // applied to every piece of text. `none` for a theme with no phosphor.
+  // on the large figures, and on nothing smaller, because around a thin letter
+  // it is a blur. `none` for a theme with no phosphor.
   '--text-glow',
-
-  // The two edges that make a surface read as raised or sunken: a light line
-  // inside the top and a dark one inside the bottom, or the reverse. Whole
-  // `box-shadow` values, so a theme with no relief gives them `none`.
-  '--bevel-raised',
-  '--bevel-sunken',
-  // The band of light lying across the upper half of anything clickable.
-  '--specular',
 
   // Text.
   '--text',
   '--text-dim',
   '--text-faint',
   '--heading',
+  // The one sentence that says what is happening or what to do next.
+  '--instruction',
 
   // Meaning. These name a role, never a colour: a theme decides what "danger"
   // looks like, the layout only decides what is dangerous.
   '--accent',
-  '--accent-strong',
   '--accent-text',
-  '--ok',
-  '--warn',
   '--danger',
 
   '--font',
@@ -391,7 +379,7 @@ export interface ThemeControls {
   readonly checkbox: 'switch' | 'checkbox' | 'bracket';
   /**
    * How the chosen one of several is marked: a filled dot, a bevelled radio
-   * button, or a bracketed mark.
+   * button, or a lit cell in round brackets.
    */
   readonly choice: 'dot' | 'radio' | 'bracket';
 }
@@ -408,8 +396,6 @@ export const THEME_ICONS = [
   'minimise',
   'maximise',
   'close',
-  /** The mark on the theme in force. `viewBox="0 0 14 14"`. */
-  'tick',
   /** The two halves of a number field's stepper. `viewBox="0 0 8 6"`. */
   'up',
   'down',

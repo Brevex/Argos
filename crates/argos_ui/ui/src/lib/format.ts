@@ -22,6 +22,11 @@ export function bytes(count: number): string {
   return `${value.toFixed(digits)} ${UNITS[unit]}`;
 }
 
+/** What kind of drive the engine says it is, in the way people write it. */
+export function kind(name: string): string {
+  return name === 'ssd' || name === 'hdd' ? name.toUpperCase() : name;
+}
+
 /** A duration as `MM:SS`, or `HH:MM:SS` once it passes an hour. */
 export function duration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';
@@ -34,9 +39,14 @@ export function duration(seconds: number): string {
     : `${pad(minutes)}:${pad(whole % 60)}`;
 }
 
-/** A count with thousands separators. */
+/**
+ * A count with thousands separators.
+ *
+ * In the language of the interface, not of the machine: `1.284` beside
+ * `3.40 GiB` would make one dot mean two things in the same row.
+ */
 export function count(value: number): string {
-  return value.toLocaleString();
+  return value.toLocaleString('en-US');
 }
 
 /**

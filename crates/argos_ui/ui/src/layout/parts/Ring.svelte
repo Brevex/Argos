@@ -7,10 +7,9 @@
    * because a stage did not say how much work it has stays empty rather than
    * animating to suggest activity it cannot vouch for.
    *
-   * A `null` fraction is a stage that cannot express itself as one — not a
+   * A `null` fraction is a stage that cannot express itself as one, not a
    * stage at nought. The ring then shows an empty groove and a dash in place
-   * of a figure, which is the honest reading: the run is going and how far
-   * through it is is not a thing that can be said.
+   * of a figure: the run is going, and how far through it is cannot be said.
    *
    * **The arc is a bar bent into a circle, and it is built the way a bar of
    * that kind is built.** A bar is shaded across its height: light along one
@@ -157,7 +156,6 @@
     <circle class="groove-inner" cx={SIZE / 2} cy={SIZE / 2} r={INNER_EDGE} />
     <circle class="groove-outer" cx={SIZE / 2} cy={SIZE / 2} r={OUTER_EDGE} />
   </svg>
-  <div class="screen" aria-hidden="true"></div>
   <div class="face">
     <span class="label">{label}</span>
     {#if percent === null}
@@ -171,31 +169,8 @@
 <style>
   .ring {
     position: relative;
-    width: var(--ring-size, 9.6rem);
-    height: var(--ring-size, 9.6rem);
-  }
-
-  /* The arc, seen through whatever the theme's surface is made of.
-     Masked to the band itself rather than to the square that contains it: an
-     unmasked overlay tints its own bounding box, and on a dark theme that box
-     is visible as a faint rectangle around each ring. */
-  .screen {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background-image: var(--scanlines);
-    -webkit-mask-image: radial-gradient(
-      closest-side,
-      transparent 0 86.5%,
-      #000 88.5% 99.5%,
-      transparent 100%
-    );
-    mask-image: radial-gradient(
-      closest-side,
-      transparent 0 86.5%,
-      #000 88.5% 99.5%,
-      transparent 100%
-    );
+    width: var(--ring-size);
+    height: var(--ring-size);
   }
 
   svg {
@@ -230,17 +205,19 @@
 
   .fill {
     stroke: var(--ring);
-    filter: drop-shadow(0 0 0.24rem var(--ring-glow));
+    filter: drop-shadow(
+      0 0 0.24rem color-mix(in srgb, var(--ring) var(--ring-glow), transparent)
+    );
     transition: stroke-dashoffset 240ms ease-out;
   }
 
   .lit {
-    stroke: var(--ring-highlight);
+    stroke: color-mix(in srgb, var(--ring) var(--ring-highlight), white);
     transition: stroke-dashoffset 240ms ease-out;
   }
 
   .edge {
-    stroke: var(--ring-edge);
+    stroke: color-mix(in srgb, var(--ring) var(--ring-edge), white);
     transition: stroke-dashoffset 240ms ease-out;
   }
 
@@ -307,26 +284,24 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.125rem;
   }
 
   .label {
-    font-size: var(--type-lg);
+    font-size: var(--type-sm);
     color: var(--text-dim);
-    text-shadow: var(--text-glow);
   }
 
   .value {
-    font-size: var(--type-3xl);
-    text-shadow: var(--text-glow);
-    font-weight: 300;
-    letter-spacing: -0.02em;
+    font-size: var(--type-2xl);
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
     color: var(--text);
+    text-shadow: var(--text-glow);
   }
 
   .unit {
-    font-size: var(--type-xl);
+    margin-left: var(--space-1);
+    font-size: var(--type-md);
     color: var(--text-dim);
-    margin-left: 0.125rem;
   }
 </style>

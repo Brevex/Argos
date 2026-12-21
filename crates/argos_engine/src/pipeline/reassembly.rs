@@ -306,7 +306,6 @@ fn search_region<P: ProgressSink + ?Sized>(
     // on as many cores as the run was given.
     let gaps = in_parallel(headers, region, ctx, |view, scratch, &candidate| {
         reassemble::bifragment(view, candidate, searchable, limits, scratch)
-            .map(|attempt| attempt.reassembly)
     });
 
     let mut unresolved = Vec::new();
@@ -314,16 +313,18 @@ fn search_region<P: ProgressSink + ?Sized>(
         // A header the search never reached is not a header it failed on.
         let Some(outcome) = outcome else { continue };
         ctx.report.reassembly_attempted = ctx.report.reassembly_attempted.saturating_add(1);
-        match outcome {
-            Ok(Some(reassembly)) => {
-                ctx.report.reassembled = ctx.report.reassembled.saturating_add(1);
-                claimed_here.extend_from_slice(&reassembly.extents);
-                found.push(finding_from_reassembly(candidate, reassembly));
+        // A candidate that cannot be read is one that cannot be reassembled,
+        // and it is already counted as attempted.
+        if let Ok(attempt) = outcome {
+            ctx.report.reassembly_cost.merge(attempt.cost);
+            match &attempt.reassembly {
+                Some(reassembly) => {
+                    ctx.report.reassembled = ctx.report.reassembled.saturating_add(1);
+                    claimed_here.extend_from_slice(&reassembly.extents);
+                    found.push(finding_from_reassembly(candidate, reassembly));
+                }
+                None => unresolved.push(candidate),
             }
-            Ok(None) => unresolved.push(candidate),
-            // A candidate that cannot be read is one that cannot be
-            // reassembled, and it is already counted as attempted.
-            Err(_) => {}
         }
     }
 
@@ -345,13 +346,14 @@ fn search_region<P: ProgressSink + ?Sized>(
             limits,
             scratch,
         )
-        .map(|walk| walk.assembled)
     });
 
     for (&candidate, outcome) in unresolved.iter().zip(&walks) {
-        let Some(Ok(assembled)) = outcome else {
+        let Some(Ok(walk)) = outcome else {
             continue;
         };
+        ctx.report.reassembly_cost.merge(walk.cost);
+        let assembled = &walk.assembled;
         let stale = assembled.iter().any(|(_, reassembly)| {
             reassembly
                 .extents
@@ -359,7 +361,9 @@ fn search_region<P: ProgressSink + ?Sized>(
                 .any(|extent| claimed_here.iter().any(|claim| overlaps(*extent, *claim)))
         });
         let assembled = if stale {
-            reassemble::parallel_unique_path(
+            // Run again against everything claimed by now, and charged again:
+            // a search that had to be repeated cost the stage twice.
+            match reassemble::parallel_unique_path(
                 &mut region.view(),
                 std::slice::from_ref(&candidate),
                 region.blocks(),
@@ -367,9 +371,13 @@ fn search_region<P: ProgressSink + ?Sized>(
                 searchable,
                 limits,
                 ctx.scratch,
-            )
-            .map(|walk| walk.assembled)
-            .unwrap_or_default()
+            ) {
+                Ok(again) => {
+                    ctx.report.reassembly_cost.merge(again.cost);
+                    again.assembled
+                }
+                Err(_) => Vec::new(),
+            }
         } else {
             assembled.clone()
         };
@@ -813,6 +821,7 @@ mod tests {
             declared: Some(declared),
             decoded,
             required,
+            restarts: 0,
             decoded_end: ByteOffset::new(header + 2048),
         }
     }
@@ -874,6 +883,7 @@ mod tests {
             declared: Some((1600, 1200)),
             decoded: 100,
             required: 300,
+            restarts: 0,
             decoded_end: ByteOffset::new(offset + 4000),
         }
     }
@@ -957,6 +967,7 @@ mod tests {
                 declared: Some((1600, 1200)),
                 decoded: 100,
                 required: 300,
+                restarts: 0,
                 decoded_end: ByteOffset::new(base + index * 2 * 1024 * 1024),
             })
             .collect();

@@ -69,11 +69,12 @@
     value={value ?? ''}
     onchange={(event) => onChange(entered(event.currentTarget.value))}
   />
+  <!-- Out of the tab order: the field already takes the arrow keys. -->
   <span class="steps">
-    <button type="button" {disabled} aria-label="{label}, one more" onclick={() => nudge(1)}>
+    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one more" onclick={() => nudge(1)}>
       <svg viewBox="0 0 8 6" aria-hidden="true">{@html active.icon('up')}</svg>
     </button>
-    <button type="button" {disabled} aria-label="{label}, one less" onclick={() => nudge(-1)}>
+    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one less" onclick={() => nudge(-1)}>
       <svg viewBox="0 0 8 6" aria-hidden="true">{@html active.icon('down')}</svg>
     </button>
   </span>
@@ -83,36 +84,36 @@
   .spin {
     display: inline-flex;
     align-items: stretch;
-    width: 4.6rem;
-    height: 1.5rem;
+    width: 5rem;
+    height: 1.64rem;
     background: var(--inset);
-    border: 1px solid var(--inset-border);
-    border-radius: var(--input-radius);
-    box-shadow: var(--inset-shadow);
+    border: 1px solid;
+    border-color: var(--field-border);
+    border-radius: var(--field-radius);
     overflow: hidden;
   }
 
   .spin:hover:not(.disabled) {
-    border-color: var(--inset-border-hover);
+    border-color: var(--field-border-hover);
   }
 
   .spin:focus-within {
-    border-color: var(--inset-border-hover);
+    border-color: var(--field-border-focus);
+    box-shadow: var(--field-focus-shadow);
   }
 
   .spin.disabled {
-    opacity: var(--disabled-opacity);
+    border-color: var(--button-border-disabled);
   }
 
   .number {
     flex: 1;
     min-width: 0;
-    padding: 0 0.4rem;
+    padding: 0 var(--space-3);
     background: none;
     border: 0;
     color: var(--text);
-    font: inherit;
-    font-size: var(--type-sm);
+    font-variant-numeric: tabular-nums;
     /* The platform's own arrows, gone: the two below replace them. */
     appearance: textfield;
     -moz-appearance: textfield;
@@ -129,59 +130,58 @@
     outline: none;
   }
 
-  .number:disabled {
+  .number::placeholder {
+    color: var(--text-faint);
+    opacity: 1;
+  }
+
+  .number:disabled,
+  .number:disabled::placeholder {
     color: var(--disabled-text);
   }
 
-  /* Two half-height buttons in the width of one, on the edge of the field —
+  /* Two half-height buttons in the width of one, on the edge of the field,
      which is where this control has kept them for thirty years. */
   .steps {
     display: flex;
     flex: none;
     flex-direction: column;
-    width: 1.05rem;
-    border-left: 1px solid var(--inset-border);
+    width: 1.14rem;
+    border-left: 1px solid var(--rule);
   }
 
   .steps button {
     flex: 1;
     display: grid;
     place-items: center;
+    min-height: 0;
     padding: 0;
+    color: var(--button-text);
     background: var(--button);
     border: 0;
-    color: var(--button-text);
-    cursor: pointer;
+    cursor: default;
   }
 
   .steps button + button {
-    border-top: 1px solid var(--inset-border);
+    border-top: 1px solid var(--rule);
   }
 
   .steps button:hover:not(:disabled) {
-    background: var(--button-hover);
     color: var(--button-text-hover);
+    background: var(--button-hover);
   }
 
   .steps button:active:not(:disabled) {
     background: var(--button-active);
-    box-shadow: var(--button-shadow-active);
-    color: var(--button-text-hover);
   }
 
   .steps button:disabled {
     color: var(--disabled-text);
-    cursor: default;
-  }
-
-  .steps button:focus-visible {
-    outline: var(--focus-outline);
-    outline-offset: -2px;
+    background: var(--button-disabled);
   }
 
   .steps svg {
     width: 0.5rem;
     height: 0.38rem;
-    fill: currentColor;
   }
 </style>

@@ -16,10 +16,7 @@ export default theme({
     // black outline and a white line just inside it.
     '--backdrop': 'rgba(70, 162, 255, 0.37)',
     '--backdrop-glow':
-      'linear-gradient(180deg, rgba(231, 240, 255, 0) 10%, #ffffff 35%, ' +
-      '#ffffff 35%, rgba(253, 254, 255, 0) 36%, rgba(231, 240, 255, 0) 100%)',
-    // The source has no grain. Neither does this.
-    '--backdrop-noise': 'none',
+      'linear-gradient(180deg, transparent 20%, rgba(255, 255, 255, 0.7) 40%, transparent 41%)',
 
     // `outline: solid 1px #000000` and `inset 0 0 0 1px #fcfcfc`.
     '--window-edge': '#000000',
@@ -34,16 +31,27 @@ export default theme({
     '--main-surface': '#f0eff2',
     // The source writes `outline: inset 1px`, which is a border style rather
     // than a colour; this is the grey that style resolves to on that surface.
-    '--main-border': '#9d9d9d',
+    '--main-border': '#6b7f92',
     '--main-shadow': 'none',
     '--main-radius': '0',
 
-    '--titlebar': 'transparent',
+    // Light on the glass: a pool in each corner, and the slanted streaks that
+    // ran the width of every window. The streaks are fixed to the viewport, so
+    // a dialog's strip shows the part of them it is lying on.
+    '--titlebar':
+      'linear-gradient(135deg, rgba(255, 255, 255, 0.33) 70px, transparent 100px), ' +
+      'linear-gradient(225deg, rgba(255, 255, 255, 0.33) 70px, transparent 100px), ' +
+      'linear-gradient(54deg, transparent 0 15%, rgba(255, 255, 255, 0.16) 17% 18%, ' +
+      'transparent 20% 24%, rgba(255, 255, 255, 0.13) 25% 26%, transparent 28% 34%, ' +
+      'rgba(255, 255, 255, 0.14) 36% 40%, transparent 41% 43%, ' +
+      'rgba(255, 255, 255, 0.13) 44% 47%, transparent 49% 56%, ' +
+      'rgba(255, 255, 255, 0.15) 57% 63%, transparent 66% 73%, ' +
+      'rgba(255, 255, 255, 0.14) 74% 79%, transparent 81%) 0 0 / 100vw 100vh no-repeat fixed',
     '--titlebar-border': 'transparent',
     '--titlebar-text': '#000000',
     // `.title-bar-text`: eight stacked white glows. That stack is what makes
     // black text legible on glass, and one glow does not do it.
-    '--titlebar-text-size': '0.94rem',
+    '--titlebar-text-size': 'var(--type-sm)',
     '--titlebar-text-weight': '400',
     '--titlebar-text-shadow':
       '0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff, ' +
@@ -62,7 +70,6 @@ export default theme({
     '--winbtn-border': 'transparent',
     '--winbtn-radius': '0',
     '--winbtn-gap': '0rem',
-    '--winbtn-group-pull': '0rem',
     '--winbtn-group': 'transparent',
     '--winbtn-group-border': 'transparent',
     // Square where the group meets the top edge, 4px where it leaves it.
@@ -112,34 +119,31 @@ export default theme({
     // panes
     // `fieldset`: a hairline in `#cdd7db` with a white line inside it.
     '--pane': '#f0eff2',
-    '--pane-blur': 'none',
-    '--pane-border': '#cdd7db',
+    '--pane-border': '#d5dfe5',
     '--pane-shadow': 'inset 0 0 0 1px #ffffff',
     '--pane-radius': '0.2rem',
     '--form-pane': 'transparent',
     '--form-pane-border': 'transparent',
     '--form-pane-shadow': 'none',
-    // A dialog is a window: the same glass, the same band around the panel,
-    // the same height, the same caption group.
-    '--dialog-strip':
-      'linear-gradient(180deg, rgba(231, 240, 255, 0) 10%, #ffffff 35%, ' +
-      '#ffffff 35%, rgba(253, 254, 255, 0) 36%, rgba(231, 240, 255, 0) 100%), ' +
+    // A dialog is a window: the same glass and the same band around the panel.
+    '--dialog-frame':
+      'linear-gradient(180deg, transparent 20%, rgba(255, 255, 255, 0.7) 40%, transparent 41%), ' +
       'rgba(70, 162, 255, 0.37)',
-    '--dialog-strip-height': '2.9rem',
-    '--dialog-inset': '0.33rem',
     '--dialog-blur': 'blur(3px)',
-    // Deep enough that the glass over it reads in the same register as the
-    // glass over the desktop: this material takes the colour of whatever is
-    // behind it, and behind a dialog is a light window.
-    '--scrim': 'rgba(12, 32, 56, 0.62)',
+    // Nothing. This desktop did not dim what a dialog was in front of: the
+    // window behind lost its caption's colours, and the dialog cast a shadow.
+    '--scrim': 'transparent',
 
     // rows
-    // Not in the source, which has no list. Built from its own hover blues.
+    // The list the file manager drew: a pale wash with no break in it, unlike
+    // a button, inside a line of the same blue.
     '--row': 'transparent',
-    '--row-hover': 'linear-gradient(180deg, #f3f9fe 0%, #eaf6fd 51%, #d9f0fc 51%, #cbe8fb 100%)',
-    '--row-selected': 'linear-gradient(180deg, #eaf6fd 0%, #d9f0fc 51%, #bce5fc 51%, #a7d9f5 100%)',
-    '--row-selected-border': '#3c7fb1',
-    '--row-selected-shadow': 'inset 0 0 0 1px #ffffff',
+    '--row-hover': 'linear-gradient(180deg, #fafbfd 0%, #ebf3fd 100%)',
+    '--row-hover-border': '#b8d6fb',
+    '--row-selected': 'linear-gradient(180deg, #dcebfc 0%, #c1dcfc 100%)',
+    '--row-selected-text': '#000000',
+    '--row-selected-border': '#7da2ce',
+    '--row-selected-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.5)',
     '--row-radius': '0.2rem',
 
     // `input[type="radio"]`: a sunken white well with a cyan bead in a dark rim.
@@ -147,83 +151,87 @@ export default theme({
     '--choice-border': '#8e8f8f',
     '--choice-border-selected': '#8e8f8f',
     '--choice-mark':
-      'radial-gradient(circle at 50% 50%, #7cd3eb 0 0.13rem, #1d91d0 0.13rem 0.17rem, ' +
-      '#2e648b 0.17rem 0.23rem, transparent 0.23rem), #f6f6f6',
-    '--choice-shadow':
-      'inset 0 0 0 1.5px #f4f4f4, inset 1px 1px 0 1.5px #aeaeae, ' +
-      'inset -1px 0 0 1.5px #dddddd, inset 3px 3px 6px #cccccc',
+      'radial-gradient(circle, #a9e6f5 0 10%, #2f9fd0 24%, #1b6a94 38%, #17394f 44%, ' +
+      'transparent 50%), #f6f6f6',
+    '--choice-shadow': 'inset 0 0 0 1px #f4f4f4, inset 1px 1px 2px 1px #b4b4b4',
 
     // fields
-    // A list box and a text field on this desktop are white, cut into the
-    // surface with the fieldset's hairline and its white inner line.
+    // A list box is white with one grey line round it. The text field takes the
+    // same line: its own, dark along the top and nearly white elsewhere, was
+    // drawn for a white dialog and disappears on this grey one.
     '--inset': '#ffffff',
-    '--inset-border': '#cdd7db',
-    '--inset-border-hover': '#3c7fb1',
-    '--inset-shadow': 'inset 0 0 0 1px #ffffff, inset 0 1px 3px rgba(0, 0, 0, 0.12)',
-    '--input-radius': '0.2rem',
+    '--inset-border': '#828790',
+    '--inset-border-hover': '#5794bf',
+    '--inset-shadow': 'none',
+    '--input-radius': '0',
+    '--field-border': '#828790',
+    '--field-border-hover': '#5794bf',
+    '--field-border-focus': '#3d7bad',
+    '--field-focus-shadow': 'none',
+    '--field-radius': '2px',
+    '--rule': '#d5dfe5',
 
     // The progress arc's channel. Not in the source; the greys are the ones it
     // builds its resting button out of.
     '--track': '#dbdbdb',
     '--track-edge': '#8e8f8f',
     '--track-lit': '#fcfcfc',
-    '--track-shadow': 'inset 0 1px 3px rgba(0, 0, 0, 0.16)',
 
     // buttons
-    // `button`, verbatim: a four-stop gradient with the break at the middle,
-    // a grey outline and a white line inside it. Hover turns it blue; the
-    // press darkens it and lays a two-pixel lit edge inside.
-    '--button':
-      'linear-gradient(180deg, #fcfcfc 0%, #ebebeb 51%, #dbdbdb 51%, #cfcfcf 100%)',
-    '--button-hover':
-      'linear-gradient(180deg, #eaf6fd 0%, #d9f0fc 51%, #bce5fc 51%, #a7d9f5 100%)',
+    // Two flat halves with the break just above the middle, a grey outline and
+    // a white line inside it. Hover turns it blue; the press darkens it and
+    // sinks its top edge.
+    '--button': 'linear-gradient(180deg, #f2f2f2 45%, #ebebeb 45%, #cfcfcf 100%)',
+    '--button-hover': 'linear-gradient(180deg, #eaf6fd 45%, #bee6fd 45%, #a7d9f5 100%)',
     '--button-active':
-      'linear-gradient(180deg, #e5f4fc 0%, #c4e5f6 51%, #98d1ef 51%, #68b2da 100%)',
+      'linear-gradient(180deg, #e5f4fc 0%, #c4e5f6 30%, #c4e5f6 50%, #98d1ef 50%, #68b3db 100%)',
     '--button-text': '#000000',
     '--button-text-hover': '#000000',
-    '--button-border': '#757575',
+    '--button-border': '#707070',
     '--button-border-hover': '#3c7fb1',
-    '--button-shadow': 'inset 0 0 0 1px #fcfcfc',
-    '--button-shadow-active': 'inset 0 0 0 2px #86c6e8',
-    '--button-radius': '0.2rem',
+    '--button-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.8)',
+    '--button-shadow-active':
+      'inset 1px 1px 0 rgba(0, 0, 0, 0.2), inset -1px 1px 0 rgba(0, 0, 0, 0.07)',
+    '--button-disabled': '#f4f4f4',
+    '--button-border-disabled': '#adb2b5',
+    '--button-radius': '3px',
 
-    // The one button that starts and stops a scan. The source has a single
-    // button and no notion of a default one, so this is that button with the
-    // glow the system put around the one the Enter key would press.
-    '--action':
-      'linear-gradient(180deg, #fcfcfc 0%, #ebebeb 51%, #dbdbdb 51%, #cfcfcf 100%)',
-    '--action-hover':
-      'linear-gradient(180deg, #eaf6fd 0%, #d9f0fc 51%, #bce5fc 51%, #a7d9f5 100%)',
+    // The default button, the one the Enter key would press: the same button
+    // with a cyan light inside its edge that breathes in and out.
+    '--action': 'linear-gradient(180deg, #f2f2f2 45%, #ebebeb 45%, #cfcfcf 100%)',
+    '--action-hover': 'linear-gradient(180deg, #eaf6fd 45%, #bee6fd 45%, #a7d9f5 100%)',
     '--action-active':
-      'linear-gradient(180deg, #e5f4fc 0%, #c4e5f6 51%, #98d1ef 51%, #68b2da 100%)',
+      'linear-gradient(180deg, #e5f4fc 0%, #c4e5f6 30%, #c4e5f6 50%, #98d1ef 50%, #68b3db 100%)',
     '--action-text': '#000000',
     '--action-text-hover': '#000000',
     '--action-border': '#3c7fb1',
-    '--action-shadow': 'inset 0 0 0 1px #fcfcfc, 0 0 0.34rem rgba(60, 127, 177, 0.85)',
-    '--action-shadow-active': 'inset 0 0 0 2px #86c6e8',
+    '--action-shadow': 'inset 0 0 0 1px #a6dcf4',
+    '--action-shadow-active':
+      'inset 1px 1px 0 rgba(0, 0, 0, 0.2), inset -1px 1px 0 rgba(0, 0, 0, 0.07)',
+    '--action-pulse': 'inset 0 0 3px 1px #34deff',
+    '--action-pulse-duration': '1s',
 
     '--link': '#0066cc',
-    '--link-hover': '#3c7fb1',
+    '--link-hover': '#2a5d8a',
 
-    '--disabled-text': '#8d8d8d',
+    '--disabled-text': '#838383',
     '--disabled-opacity': '1',
 
     '--focus-outline': '1px dotted #000000',
     '--focus-offset': '-3px',
 
     // progress
-    // Not in the source. The green is the one Windows 7's own progress bar
-    // used, and the bands either side of it are mixed from it.
-    '--ring': '#00d328',
-    '--ring-highlight': 'color-mix(in srgb, var(--ring) 22%, #ffffff)',
-    '--ring-edge': 'color-mix(in srgb, var(--ring) 62%, #ffffff)',
-    '--ring-glow': 'transparent',
+    // The three colours the system's own progress bar had: under way, held and
+    // stopped by an error. The bands either side are mixed from them.
+    '--ring-highlight': '22%',
+    '--ring-edge': '62%',
+    '--ring-glow': '0%',
     '--ring-cap': 'butt',
-    '--progress-running': '#00d328',
-    '--progress-paused': '#e0a21b',
-    '--progress-done': '#00d328',
+    '--progress-running': '#0bd82c',
+    '--progress-paused': '#e6df1b',
+    '--progress-done': '#0bd82c',
     '--progress-cancelled': '#9d9d9d',
-    '--progress-failed': '#ab4732',
+    '--progress-failed': '#ef0000',
     '--sheen': 'rgba(255, 255, 255, 0.5)',
     '--sheen-duration': '2.1s',
     '--sheen-easing': 'cubic-bezier(0.45, 0, 0.55, 1)',
@@ -255,12 +263,12 @@ export default theme({
       'inset 0 0 0 1px #def9fa, inset 1px 1px 0 1px #79c6f9, ' +
       'inset -1px -1px 0 1px #c6e9fc, inset 3px 3px 6px #b1dffd',
 
-    // The seal on a drive row. Not in the source; the amber is this
-    // application's warning colour, given the fieldset's edge treatment.
-    '--badge': 'linear-gradient(180deg, #fff8e1 0%, #ffe9b0 100%)',
-    '--badge-border': '#d9a441',
+    // The seal on a drive row. Not in the source: a plain label with the
+    // fieldset's kind of edge, and amber ink where the fact is a warning.
+    '--badge': 'transparent',
+    '--badge-border': '#b9bec6',
     '--badge-text': '#7a5210',
-    '--badge-quiet': 'linear-gradient(180deg, #fcfcfc 0%, #ebebeb 100%)',
+    '--badge-quiet': 'transparent',
     '--badge-quiet-border': '#cdd7db',
     '--badge-quiet-text': '#5a5a5a',
     '--badge-radius': '0.14rem',
@@ -275,26 +283,18 @@ export default theme({
     '--scrollbar-radius': '0.14rem',
 
     // ground
-    '--scanlines': 'none',
     '--text-glow': 'none',
-    '--bevel-raised': 'inset 0 0 0 1px #fcfcfc',
-    '--bevel-sunken': 'inset 0 0 0 1px #ffffff, inset 0 1px 3px rgba(0, 0, 0, 0.12)',
-    // The break the source puts down the middle of everything clickable.
-    '--specular':
-      'linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0%, ' +
-      'rgba(255, 255, 255, 0.12) 51%, rgba(255, 255, 255, 0) 51%)',
 
     '--text': '#000000',
     '--text-dim': '#3a3a3a',
-    '--text-faint': '#767676',
+    '--text-faint': '#6d6d6d',
     '--heading': '#000000',
+    // The blue this desktop wrote its main instruction in.
+    '--instruction': '#003399',
 
     '--accent': '#3c7fb1',
-    '--accent-strong': '#2c628b',
     '--accent-text': '#ffffff',
-    '--ok': '#1a7a2e',
-    '--warn': '#8a5b00',
-    '--danger': '#ab4732',
+    '--danger': '#a81e1e',
 
     // The source loads Segoe UI from Microsoft's own CDN. This window ships
     // Selawik instead — metric-compatible, bundled, and it renders offline.
@@ -339,11 +339,7 @@ export default theme({
       '.50339.68164.22484.30444H9.68279L8.7795,6.22508,6.88781,3.71022,8.779,1.20146,9.68475,0Z" ' +
       'fill="#545767"/>' +
       '</g>',
-    // The tick the source puts in a checked box, and the two arrows a number
-    // field steps with — drawn in its own ink.
-    tick:
-      '<path d="M2 7.4l3.4 3.4L12 3.6" fill="none" stroke="currentColor" stroke-width="2.2" ' +
-      'stroke-linecap="square"/>',
+    // The two arrows a number field steps with.
     up: '<path d="M4 1.4l3 3.2H1z" fill="currentColor"/>',
     down: '<path d="M4 4.6l-3-3.2h6z" fill="currentColor"/>',
   },

@@ -28,7 +28,8 @@ use manifest::MANIFEST_FILE;
 
 pub use manifest::{
     ArtifactRecord, CoverageRecord, ExtentRecord, FragmentRecord, LostFileRecord, Manifest,
-    ResidueCensusRecord, RunRecord, TriageAnnotation, TriageRecord, VolumeRecord,
+    ReassemblyCostRecord, ResidueCensusRecord, RunRecord, TriageAnnotation, TriageRecord,
+    VolumeRecord,
 };
 
 /// Subdirectory of the output holding preview images.

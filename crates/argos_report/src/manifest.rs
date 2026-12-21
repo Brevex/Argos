@@ -143,6 +143,10 @@ pub struct CoverageRecord {
     /// denominator the recovery counts are read against.
     #[serde(default)]
     pub residue_census: ResidueCensusRecord,
+    /// What the reassembly searches spent, by the kind of work they spent it
+    /// on.
+    #[serde(default)]
+    pub reassembly_cost: ReassemblyCostRecord,
     /// Ceilings the run reached, named. Each means it looked at less than it
     /// set out to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -156,6 +160,41 @@ pub struct CoverageRecord {
 /// holding forty thousand. These are the figures that make the first number
 /// mean something, and none of them is a claim that any byte was recovered.
 ///
+/// What a run's reassembly searches spent, by the kind of work they spent it
+/// on.
+///
+/// Reassembly is where a scan of a large medium spends most of its hours, and
+/// the hypothesis count alone cannot say what those hours went on. A hypothesis
+/// is a resumed probe over one continuation's bytes and costs those bytes;
+/// preparing a path, re-decoding a complete assembly and rendering a frame each
+/// cost the whole image, and none of the three is bounded by the budget. A run
+/// that took forty hours and recorded only its hypothesis count leaves no
+/// account of what it was doing for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReassemblyCostRecord {
+    /// Continuations put to the decoder — the figure the search budget rations.
+    pub hypotheses: u64,
+    /// Bytes those continuations decoded before the decoder stopped.
+    ///
+    /// The count above says how many continuations were tried; this says what
+    /// trying them cost. A wrong splice into free space packed with scans from
+    /// one encoder keeps decoding until something is illegal, so the two
+    /// figures can diverge by orders of magnitude on the same medium.
+    pub probe_bytes: u64,
+    /// Paths decoded from the start of an image to prepare an oracle.
+    pub path_decodes: u64,
+    /// Bytes those path decodes covered.
+    pub path_bytes: u64,
+    /// Complete assemblies re-decoded whole, so that every splice is judged.
+    pub exact_decodes: u64,
+    /// Bytes those exact decodes covered.
+    pub exact_bytes: u64,
+    /// Assemblies rendered to a luma plane to judge their seams.
+    pub pixel_decodes: u64,
+    /// Pixels those renders produced.
+    pub pixels: u64,
+}
+
 /// Counts only — no name, no offset, nothing that identifies a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidueCensusRecord {
@@ -225,6 +264,16 @@ pub struct FragmentRecord {
     pub decoded: u32,
     /// Units the whole picture requires.
     pub required: u32,
+    /// Picture units between the restart markers the frame declared, or zero
+    /// when it declared none.
+    ///
+    /// A frame that carries them has re-entry points a decoder can
+    /// resynchronize on, so how many of a medium's fragmented candidates
+    /// declare them is the ceiling on what any technique resting on them could
+    /// reach. It is a property of the encoder that wrote the file, so it is
+    /// recorded per candidate rather than assumed for the medium.
+    #[serde(default)]
+    pub restarts: u16,
 }
 
 /// A file a surviving metadata record still names, and nothing more.

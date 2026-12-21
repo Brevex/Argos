@@ -419,6 +419,7 @@ pub fn fragmentation_points(manifest: &argos_report::Manifest) -> Vec<argos_engi
                 declared: record.declared_width.zip(record.declared_height),
                 decoded: record.decoded,
                 required: record.required,
+                restarts: record.restarts,
                 decoded_end: ByteOffset::new(record.decoded_end.max(record.offset)),
             })
         })
@@ -443,6 +444,7 @@ fn fragmentation(report: &argos_engine::ScanReport) -> Vec<argos_report::Fragmen
             declared_height: broken.declared.map(|(_, height)| height),
             decoded: broken.decoded,
             required: broken.required,
+            restarts: broken.restarts,
         })
         .collect()
 }
@@ -556,7 +558,28 @@ fn coverage(report: &ScanReport) -> argos_report::CoverageRecord {
         attributed_residue: report.attributed_residue,
         metadata_unconfirmed: report.metadata_unconfirmed,
         residue_census: residue_census(report),
+        reassembly_cost: reassembly_cost(report),
         ceilings: report.ceilings.reached().map(str::to_owned).collect(),
+    }
+}
+
+/// What the reassembly searches spent, as the manifest records it.
+///
+/// The stage is where a scan of a large medium spends most of its hours. Its
+/// hypothesis count says how many continuations were tried; these say what
+/// trying them cost, which is a different question and the one a run that took
+/// two days leaves no answer to today.
+fn reassembly_cost(report: &ScanReport) -> argos_report::ReassemblyCostRecord {
+    let cost = report.reassembly_cost;
+    argos_report::ReassemblyCostRecord {
+        hypotheses: u64::from(cost.hypotheses),
+        probe_bytes: cost.probe_bytes,
+        path_decodes: u64::from(cost.path_decodes),
+        path_bytes: cost.path_bytes,
+        exact_decodes: u64::from(cost.exact_decodes),
+        exact_bytes: cost.exact_bytes,
+        pixel_decodes: u64::from(cost.pixel_decodes),
+        pixels: cost.pixels,
     }
 }
 
@@ -672,6 +695,35 @@ impl ScanLog {
         self.line(&format!(
             "reassembly     {} recovered of {} attempted",
             report.reassembled, report.reassembly_attempted
+        ));
+        // What those attempts cost, which the count above cannot say. A run
+        // that spent two days in this stage should not leave a log that only
+        // records how many candidates it looked at.
+        let cost = report.reassembly_cost;
+        self.line(&format!(
+            "search cost    {} hypotheses over {} MiB, {} path decodes over {} MiB, \
+             {} exact over {} MiB, {} frames of {} Mpixels",
+            cost.hypotheses,
+            cost.probe_bytes / (1024 * 1024),
+            cost.path_decodes,
+            cost.path_bytes / (1024 * 1024),
+            cost.exact_decodes,
+            cost.exact_bytes / (1024 * 1024),
+            cost.pixel_decodes,
+            cost.pixels / 1_000_000,
+        ));
+        // How much of this medium a technique resting on restart markers could
+        // ever reach. Whether a frame carries them is the encoder's choice, so
+        // it is measured per medium and never assumed — and it is the ceiling
+        // on the arm, not a result of it.
+        let with_restarts = report
+            .fragmentation
+            .iter()
+            .filter(|broken| broken.restarts > 0)
+            .count();
+        self.line(&format!(
+            "restart points {with_restarts} of {} fragmented candidates declare them",
+            report.fragmentation.len()
         ));
         self.line(&format!(
             "unreadable     {} regions, {} findings dropped for overlapping one",

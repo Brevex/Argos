@@ -52,18 +52,18 @@ const STALE_PROGRESS_MS = 20_000;
  * moving, which is the whole point of announcing one.
  */
 const STAGE_NAMES: Record<string, string> = {
-  volumes: 'Reading partition tables',
-  filesystem: 'Recovering filesystem records',
-  carve: 'Reading the medium',
-  validation: 'Validating candidates',
-  reassembly: 'Reassembling fragmented images',
+  volumes: 'Reading the partition tables',
+  filesystem: 'Reading filesystem records',
+  carve: 'Reading the drive',
+  validation: 'Checking what was found',
+  reassembly: 'Rebuilding fragmented pictures',
   // Writing an artifact and describing it are one pass over one set of bytes,
   // so they are one stage and it is named for the part a person is waiting on.
-  report: 'Writing recovered images',
+  report: 'Saving recovered pictures',
   manifest: 'Writing the manifest',
   // The two passes of an acquisition. Named the same way, because to a person
   // watching they are the same thing: the machine is working through a disk.
-  sweep: 'Copying the disk',
+  sweep: 'Copying the drive',
   refine: 'Retrying the sectors that failed',
 };
 
@@ -143,6 +143,14 @@ class Session {
   problem = $state('');
 
   /**
+   * The last thing the engine warned about.
+   *
+   * Kept because of what follows it: a run that dies part-way is reported as
+   * a warning carrying the reason and then a `failed` state carrying nothing.
+   */
+  private warned = '';
+
+  /**
    * Whether a stop has been asked for and not yet taken effect.
    *
    * The engine stops between two artifacts, not instantly: it finishes the one
@@ -168,6 +176,12 @@ class Session {
 
   /** Ticks while a scan runs, so the elapsed and remaining figures move. */
   now = $state(0);
+
+  /** When the current suspension began, zero when the run is not suspended. */
+  private pausedAt = 0;
+
+  /** Milliseconds of this run spent suspended, not counting one in force. */
+  private suspended = $state(0);
 
   /**
    * How far the read of the medium has got, 0–1.
@@ -247,8 +261,11 @@ class Session {
   get remaining(): number | null {
     const { done, total } = this.sweep;
     if (this.phase !== 'scanning' || this.stage !== SWEEP_STAGE) return null;
-    if (total <= 0 || done <= 0) return null;
-    const seconds = this.elapsed;
+    // A suspended run has no rate, so it has no time left to speak of.
+    if (this.paused || total <= 0 || done <= 0) return null;
+    // The time spent reading, which is not the time on the clock once a run
+    // has been suspended.
+    const seconds = this.elapsed - this.suspended / 1000;
     if (seconds <= 0) return null;
     return (total - done) / (done / seconds);
   }
@@ -289,8 +306,38 @@ class Session {
     this.problem = '';
     this.stopping = false;
     this.paused = false;
+    this.pausedAt = 0;
+    this.suspended = 0;
+    this.warned = '';
     this.startedAt = 0;
     this.now = 0;
+  }
+
+  /**
+   * Ends a run that did not reach an end of its own.
+   *
+   * The figures stay: they count what had been stored when it stopped, and
+   * that is in the destination folder whatever happened next.
+   */
+  private fail(): void {
+    if (!this.running) return;
+    this.now = Date.now();
+    this.stopping = false;
+    this.paused = false;
+    this.problem = this.warned;
+    this.phase = 'failed';
+  }
+
+  /** Marks the run suspended, or carrying on, as the engine reported it. */
+  private suspend(on: boolean): void {
+    if (on === this.paused) return;
+    this.paused = on;
+    if (on) {
+      this.pausedAt = Date.now();
+      return;
+    }
+    this.suspended += Date.now() - this.pausedAt;
+    this.pausedAt = 0;
   }
 
   /** Folds one engine notification into the mirror. */
@@ -347,8 +394,9 @@ class Session {
         if (message.params.state === 'cancelled') this.phase = 'cancelled';
         // A run is suspended and resumed any number of times, so these are read
         // every time rather than latched.
-        if (message.params.state === 'paused') this.paused = true;
-        if (message.params.state === 'running') this.paused = false;
+        if (message.params.state === 'paused') this.suspend(true);
+        if (message.params.state === 'running') this.suspend(false);
+        if (message.params.state === 'failed') this.fail();
         break;
       case 'acquireProgress': {
         const { pass, done, total } = message.params;
@@ -370,10 +418,10 @@ class Session {
       // What the engine warns about is a property of the medium, and the drive
       // table reports those from the device record itself — mounted, writable,
       // trimming — beside the drive they belong to. The sentence the engine
-      // sends is the same fact in prose, and it goes to the console, where a
-      // scan run from the command line is the one that has nowhere else to
-      // put it.
+      // sends is the same fact in prose, so it is kept rather than shown — it
+      // is shown when what follows it is the end of the run.
       case 'warning':
+        this.warned = message.params.text;
         break;
       case 'unreadable':
         break;

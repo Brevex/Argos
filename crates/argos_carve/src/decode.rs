@@ -90,28 +90,56 @@ impl Decoded {
     /// was measured to range over 7x across a fixture sweep. Against a median
     /// over all rows that factor lands in the score, so one threshold means
     /// different things on a lightly and a heavily compressed frame.
+    /// Every splice is judged against one measurement of the frame, because the
+    /// comparison set is a property of the frame and not of the splice: the
+    /// same block-boundary rows serve every seam in it. Measuring them once per
+    /// seam instead reads the whole luma plane again for each — on a
+    /// twelve-megapixel frame that is several hundred rows of four thousand
+    /// columns, repeated for every join an assembly has.
+    ///
+    /// `None` when any of `rows` cannot be judged: an assembly is only a file
+    /// when every one of its joins holds, so a seam that cannot be measured is
+    /// a reason to refuse it, never to leave it out of the answer.
     #[must_use]
-    pub(crate) fn seam_ratio(&self, row: u32) -> Option<f32> {
+    pub(crate) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
         let width = self.width as usize;
         let height = self.height as usize;
-        if width == 0 || height < MIN_ROWS_FOR_SEAM || row == 0 || row as usize >= height {
+        if width == 0 || height < MIN_ROWS_FOR_SEAM || rows.is_empty() {
             return None;
         }
-        let seam = self.row_difference(row as usize)?;
-        let mut differences: Vec<f32> = (1..height)
-            .filter(|index| index.is_multiple_of(DCT_BLOCK_ROWS) && *index != row as usize)
-            .filter_map(|index| self.row_difference(index))
+        // The expensive half, paid once: one pass over the luma plane per
+        // block boundary. The per-seam work below is a few hundred floats.
+        let boundaries: Vec<(usize, f32)> = (1..height)
+            .filter(|index| index.is_multiple_of(DCT_BLOCK_ROWS))
+            .filter_map(|index| self.row_difference(index).map(|value| (index, value)))
             .collect();
-        if differences.len() < MIN_BOUNDARIES_FOR_SEAM {
-            return None;
+
+        let mut worst = 0.0_f32;
+        let mut differences = Vec::with_capacity(boundaries.len());
+        for row in rows {
+            if *row == 0 || *row as usize >= height {
+                return None;
+            }
+            let seam = self.row_difference(*row as usize)?;
+            differences.clear();
+            differences.extend(
+                boundaries
+                    .iter()
+                    .filter(|(index, _)| *index != *row as usize)
+                    .map(|(_, value)| *value),
+            );
+            if differences.len() < MIN_BOUNDARIES_FOR_SEAM {
+                return None;
+            }
+            differences.sort_by(f32::total_cmp);
+            let median = differences[differences.len() / 2];
+            if median <= f32::EPSILON {
+                // A frame with no variation at all says nothing either way.
+                return None;
+            }
+            worst = worst.max(seam / median);
         }
-        differences.sort_by(f32::total_cmp);
-        let median = differences[differences.len() / 2];
-        if median <= f32::EPSILON {
-            // A frame with no variation at all says nothing either way.
-            return None;
-        }
-        Some(seam / median)
+        Some(worst)
     }
 
     /// Median absolute luminance difference between row `row` and the one
@@ -452,7 +480,7 @@ mod tests {
                 scores.extend(
                     (1..frame.height)
                         .filter(|row| row.is_multiple_of(8))
-                        .filter_map(|row| frame.seam_ratio(row)),
+                        .filter_map(|row| frame.worst_seam(&[row])),
                 );
             }
         }

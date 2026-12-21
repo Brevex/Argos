@@ -284,10 +284,19 @@ decides whether the results are evidence:
   fragment that can be megabytes, so a full sweep costs hours. The path is decoded once to the last
   MCU boundary inside it; each hypothesis restores that position (predictors, bit accumulator,
   restart phase, MCU index) and decodes only the bytes between it and the path's end — at most one
-  MCU — plus the continuation. The resume is rebuilt whenever the path grows, so a walk's later
-  steps cost no more than its first. Measured against planted photographs, this holds a rejected
+  MCU — plus the continuation. Measured against planted photographs, this holds a rejected
   hypothesis at roughly 7 us whatever the path's size, against 166 us for a 6 KB fragment and
   10.6 ms for a 315 KB one before it.
+- **The decode is carried down the search, not rebuilt at each node.** The gap search prepares one
+  resume per candidate splice and spends thousands of hypotheses against it, so its preparation is
+  amortized. The walk's is not: it commits a fragment and goes a level deeper, and preparing the
+  child's resume from `SOI` re-decodes everything the parent had already decoded — a cost that grows
+  with the frame while the probes it feeds grow only with the continuation. The child is built from
+  the parent instead: the decoder stopped at an MCU boundary and knows how to go on, so preparing it
+  costs the committed fragment and one copy of the Huffman tables. Measured on camera-sized frames,
+  this takes the bytes a walk re-decodes from 364 MiB to 89 MiB on the three-fragment pattern and
+  459 MiB to 107 MiB on the four, with every rate, hypothesis count and recovered artifact
+  unchanged.
 - A resumed decode cannot see the splices before its resume point, and an assembly is a file only
   when *every* join holds. So the cheap answer settles **how far**, and a candidate it reports as
   complete is then re-decoded from the start over the whole assembly to settle **whether it is** —
@@ -454,8 +463,53 @@ For candidates with > 2 fragments:
   Reconsidering to four costs twice the hypotheses — 67k to 117k on the three-fragment pattern, 55k
   to 104k on the four — and recovers nothing more at either depth. So the bound stays at three:
   past it the walk commits its best candidate and does not look back.
+- **How wide it may reconsider depends on the frame, which the fixtures hid.** `MAX_BRANCH` was
+  derived on 640x480 fixtures, where three continuations per step suffice. At camera frame sizes
+  they do not: the true continuation is crowded out of the best three by candidates from the file's
+  own other fragments, and three-fragment recovery falls from complete to 62% while four stays at
+  25%. Neither the budget nor the seam check is why — thirty times the hypothesis ceiling changes
+  nothing, and every assembly that reached the seam check passed it. **The width is five**, which
+  recovers 87% of both patterns with nothing fabricated, and which is affordable only because the
+  decode is carried down the search: at five the walk re-decodes 212 MiB and 270 MiB of those
+  patterns, against 364 MiB and 459 MiB at three before it was. What five does cost is hypotheses —
+  186k to 445k, 319k to 795k — and those are what the wall-clock budget rations, so a run that
+  reaches its deadline reaches fewer candidates. Any derivation of this constant that does not state
+  the frame it was measured at is describing the fixture.
 - Progress and offsets inside a path are measured in the **assembled** stream, which is a
   different coordinate system from the medium once a path has more than one fragment.
+
+### Spec: restart markers as re-entry points
+
+A JPEG restart marker resets the DC predictors and carries a three-bit counter, so a fragment
+beginning after one is decodable without the fragment before it, and which marker it is constrains
+where in the picture it belongs (Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE TIFS
+10(8), 2015). Whether a frame carries them is the encoder's choice, not the medium's.
+
+- **The prevalence is measured before anything rests on it.** Every broken candidate records the
+  restart interval its frame declared, the manifest carries it per candidate, and a run reports how
+  many of its fragmented candidates declare one. That fraction is the **ceiling** on any technique
+  resting on restart markers: a medium whose frames carry none cannot be helped by one, however good
+  it is.
+- **What they are worth, when a frame has them, is measured and it is large.** The same layouts, the
+  same eight samples and the same code, differing only in whether the encoder wrote restart markers:
+  four-fragment recovery goes from 87% to **complete**, the bytes probes decode fall from 2370 MiB to
+  86 MiB, and the suite runs in an sixth of the time — with nothing fabricated either way. Nothing had
+  to be built for this. A marker resets the DC predictors and carries a cyclic index, and the decoder
+  already refuses a stream whose next marker is not the one it expects, so a wrong splice is rejected
+  at the next interval boundary instead of decoding on through whatever followed it on the medium.
+  The technique is not a feature to add; it is a property of the evidence.
+- **Nothing further is built on them until the prevalence is known for a real medium.** A pruning
+  rule or an index that reaches an unmeasured fraction of the queue is surface with an unknown
+  consumer (`A-NO-SPECULATIVE-SURFACE`), and what the measurement above shows is that the decoder
+  already collects the whole win wherever the markers exist. What is left to gain is the path
+  preparation, which at that point is a fifteenth of what a search spends.
+- The technique itself, when it is built: a candidate block whose first `RSTn` is not the index the
+  path's decoder expects next cannot be its continuation and is refused without decoding; and with
+  the interval known, a fragment's restart phase gives its position in the frame modulo eight
+  intervals. Neither raises the tier — an assembly reached this way is still `Reassembled`, because
+  the marker constrains where a fragment fits and does not prove the fragment is this file's.
+- `restart_points` already locates them and is already fuzzed; [`graft.rs`](crates/argos_engine/src/graft.rs)
+  already enters an orphaned run at one. The search does not use them.
 
 ### The seam check
 

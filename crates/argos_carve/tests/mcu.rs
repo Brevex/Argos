@@ -390,7 +390,7 @@ mod equivalence {
                             resume.mcus_required(),
                             resume.dimensions(),
                         );
-                        let continued = mcu::scan_resumed(
+                        let (continued, _) = mcu::scan_resumed(
                             &resume,
                             &mut Cursor::new(&case.bytes),
                             limit,

@@ -5,7 +5,7 @@
    * Every figure below has one source, and none of them are estimates except
    * the one labelled as one:
    *
-   * - **Images recovered** and **Data recovered** are the engine's own counts
+   * - **Pictures recovered** and **Data recovered** are the engine's own counts
    *   of artifacts that reached the output directory. They are *not* candidate
    *   counts. A signature hit that has not passed its format's state machine
    *   is not a recovery, and this pipeline validates after it sweeps — so both
@@ -15,7 +15,7 @@
    *   in the manifest, and neither figure counts those: they describe the
    *   destination folder, and how many were recorded without being written is
    *   said in words beside the two rings.
-   * - **Data analyzed** is bytes read off the medium.
+   * - **Data read** is bytes read off the drive.
    * - **Elapsed** is a clock.
    * - **Remaining** is arithmetic on the read rate, shown with `≈` because it
    *   is a guess about time and nothing else.
@@ -24,71 +24,87 @@
   import { session } from '../../lib/session.svelte';
   import Ring from './Ring.svelte';
 
+  let {
+    missing,
+  }: {
+    /** The next thing to choose before a run can start, if there is one. */
+    missing: 'drive' | 'folder' | 'copy' | null;
+  } = $props();
+
+  const NEXT = {
+    drive: 'Choose a drive.',
+    folder: 'Choose where to save the pictures.',
+    copy: 'Choose where to save the copy.',
+  } as const;
+
   const status = $derived.by(() => {
     switch (session.phase) {
       case 'connecting':
         return 'Starting the recovery engine…';
       case 'scanning': {
-        // A stop was asked for. The engine stops searching and writes what the
-        // search found, artifact by whole artifact, then the manifest. Saying
-        // so is what makes the wait legible instead of looking like a button
-        // that did nothing — and what tells the user there is something to
-        // wait for rather than something to press again.
+        // A stop was asked for, and the engine is writing what the search
+        // found. Saying so is what makes the wait legible instead of looking
+        // like a button that did nothing.
         if (session.stopping) {
           return session.job === 'acquire'
-            ? 'Stopping — what has been copied so far stays in the image'
-            : 'Stopping — writing what was found, then the manifest';
+            ? 'Stopping. What has been copied stays in the file.'
+            : 'Stopping. Saving the pictures found so far.';
         }
         // The stage, named, because a run spends most of its time in passes
-        // that are not the read: a screen that only ever said "Scanning" while
-        // candidates were being validated for ten minutes would look stalled.
-        if (session.doing === '') return 'Starting…';
-        // A stage whose figure has stopped moving is still working, and saying
-        // so is more honest than repeating a percentage that has not changed —
-        // which is what a stalled number reads as.
-        if (session.progressStalled) return `${session.doing} — still working`;
+        // that are not the read.
+        const doing = session.doing === '' ? 'Starting…' : session.doing;
         const percent = session.doneOfStage;
-        return percent === null ? `${session.doing}…` : `${session.doing} — ${percent}%`;
+        const progress = percent === null ? doing : `${doing}: ${percent}%`;
+        // In words as well as in the colour of the rings.
+        if (session.paused) return `Paused. ${progress}`;
+        // A stage whose figure has stopped moving is still working, and saying
+        // so is more honest than repeating a percentage that has not changed.
+        return session.progressStalled ? `${doing}: still working` : progress;
       }
       case 'done': {
-        // An acquisition recovered no images and examined no candidates; it
-        // copied sectors. Saying otherwise would describe a job that did not
-        // happen (`A-CONFIDENCE-HONEST`).
-        if (session.job === 'acquire') {
-          const copy = session.acquired;
-          if (copy === null) return 'Finished — the disk was copied';
-          if (copy.complete) return 'Finished — every sector was read into the image';
-          // Two different facts, never merged: a run stopped by its operator
-          // says nothing about the medium, and reporting it as damage would be
-          // a false account of the disk (`A-CONFIDENCE-HONEST`).
-          const said = [];
-          if (copy.stoppedEarly) {
-            said.push(
-              `Stopped — ${count(copy.notAttempted)} sectors were never read, and the image ends where the copy did`,
-            );
-          }
-          if (copy.unreadableRegions > 0) {
-            said.push(
-              `${count(copy.unreadableRegions)} runs of sectors could not be read and are zero-filled in the image`,
-            );
-          }
-          return said.length > 0 ? said.join('. ') : 'Finished — the disk was copied';
+        if (session.job === 'scan') {
+          return 'Finished. Every candidate on the drive was examined.';
         }
-        const examined = 'Finished — every candidate on the medium was examined';
-        // What was left unwritten is said here or nowhere. The manifest in the
-        // destination folder records every one of them with its extents and
-        // digest, and a viewer who is not told the count has no way to know
-        // there is anything in it beyond the files they can see.
-        if (session.omitted === 0) return examined;
-        return `${examined}. ${count(session.omitted)} system assets were recorded in the manifest and not written`;
+        const copy = session.acquired;
+        if (copy?.stoppedEarly) return 'Stopped. The file ends where the copy did.';
+        if (copy?.complete) return 'Finished. Every sector was read into the file.';
+        return 'Finished. The drive was copied.';
       }
       case 'cancelled':
-        return 'Recovery cancelled — what had been recovered is in the destination folder';
+        return 'Recovery cancelled. What it had saved is in the destination folder.';
       case 'failed':
-        return session.job === 'acquire' ? 'The copy failed' : 'The scan failed';
+        return session.job === 'acquire' ? 'The copy failed.' : 'The scan failed.';
       default:
-        return 'Select a drive and a destination';
+        return missing === null ? 'Ready to start.' : NEXT[missing];
     }
+  });
+
+  /**
+   * What the figures do not say about a run that ended.
+   *
+   * What was left unwritten is said here or nowhere: the manifest records every
+   * one of them, and a viewer who is not told has no way to know there is more
+   * in it than the files they can see. For a copy, a run its operator stopped
+   * and a drive that would not be read are two different facts, never merged
+   * (`A-CONFIDENCE-HONEST`).
+   */
+  const account = $derived.by(() => {
+    if (session.phase !== 'done') return '';
+    if (session.job === 'scan') {
+      return session.omitted === 0
+        ? ''
+        : `${count(session.omitted)} system assets were recorded in the manifest and not saved.`;
+    }
+    const copy = session.acquired;
+    if (copy === null) return '';
+    const said = [];
+    if (copy.stoppedEarly) said.push(`${count(copy.notAttempted)} sectors were never read.`);
+    if (copy.unreadableRegions > 0) {
+      said.push(
+        `${count(copy.unreadableRegions)} runs of sectors could not be read and are filled with zeroes in the file.`,
+      );
+    }
+    return said.join(' ');
   });
 
   const remaining = $derived(session.remaining);
@@ -111,13 +127,7 @@
 </script>
 
 <section>
-  <p
-    class="status"
-    class:live={session.phase === 'scanning'}
-    class:done={session.phase === 'done'}
-  >
-    {status}
-  </p>
+  <p class="status" role="status">{status}</p>
 
   <div class="rings" data-state={state}>
     {#if session.job === 'acquire'}
@@ -135,7 +145,7 @@
         <dd>{count(session.acquired?.recovered ?? session.work.done)}</dd>
       </div>
       <div>
-        <dt>Sectors on the disk</dt>
+        <dt>Total sectors</dt>
         <dd>{count(session.acquired?.sectors ?? session.work.total)}</dd>
       </div>
       <div>
@@ -148,11 +158,11 @@
       </div>
     {:else}
       <div>
-        <dt>Images recovered</dt>
+        <dt>Pictures recovered</dt>
         <dd>{count(session.artifacts)}</dd>
       </div>
       <div>
-        <dt>Data analyzed</dt>
+        <dt>Data read</dt>
         <dd>{bytes(session.sweep.done)}</dd>
       </div>
       <div>
@@ -171,17 +181,17 @@
   </dl>
 
   <!--
-    Only what went wrong. What the engine *warns* about is a property of the
-    medium — a filesystem mounted for writing, a drive that trims — and it is
-    stamped on that drive's own row in the table above, where it can be read
-    before the drive is chosen rather than in a strip between the figures and
-    the button that nobody reads twice.
+    What went wrong, or what the figures leave out. What the engine *warns*
+    about is a property of the drive, and it is stamped on that drive's own row
+    in the table above, where it is read before the drive is chosen.
   -->
-  {#if session.problem}
-    <div class="notes">
-      <p class="problem">{session.problem}</p>
-    </div>
-  {/if}
+  <div class="notes">
+    {#if session.problem}
+      <p class="problem" role="alert">{session.problem}</p>
+    {:else if account}
+      <p>{account}</p>
+    {/if}
+  </div>
 </section>
 
 <style>
@@ -190,32 +200,18 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    /* Takes every pixel the fixed blocks left, which is what keeps them still
-       when a message appears: the room a note or an error needs comes from
-       here, not from the drive table. */
+    /* Takes every pixel the fixed blocks left. */
     flex: 1 1 auto;
     min-height: 0;
     width: 100%;
-    /* A block squeezed to nothing centres its content across its own edges and
-       paints over what is above it. Clipping is the difference between a tight
-       window and a broken one. */
     overflow: hidden;
   }
 
   .status {
-    margin: 0 0 1rem;
-    font-size: var(--type-xl);
-    color: var(--text-dim);
-    text-shadow: var(--text-glow);
+    margin: 0 0 var(--block-gap);
+    font-size: var(--type-lg);
+    color: var(--instruction);
     text-align: center;
-  }
-
-  .status.live {
-    color: var(--text);
-  }
-
-  .status.done {
-    color: var(--ok);
   }
 
   /*
@@ -250,14 +246,14 @@
 
   .stats {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    /* As many equal columns as there are figures: a copy has one more. */
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     width: 100%;
     max-width: 56.25rem;
     margin: 0;
-    padding: clamp(0.5rem, 1.3vh, 0.9rem) 0;
-    background: var(--scanlines), var(--pane);
-    backdrop-filter: var(--pane-blur);
-    -webkit-backdrop-filter: var(--pane-blur);
+    padding: var(--space-3) 0;
+    background: var(--pane);
     border: 1px solid var(--pane-border);
     border-radius: var(--pane-radius);
     box-shadow: var(--pane-shadow);
@@ -267,8 +263,8 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 0.375rem;
-    padding: 0 0.75rem;
+    gap: var(--space-1);
+    padding: 0 var(--space-3);
     min-width: 0;
   }
 
@@ -282,63 +278,51 @@
     content: '';
     position: absolute;
     left: 0;
-    top: 0.35rem;
-    bottom: 0.35rem;
-    border-left: 1px solid var(--pane-border);
+    top: var(--space-2);
+    bottom: var(--space-2);
+    border-left: 1px solid var(--rule);
   }
 
   dt {
-    font-size: var(--type-md);
     color: var(--text-dim);
     text-align: center;
   }
 
   dd {
     margin: 0;
-    font-size: var(--type-2xl);
+    font-size: var(--type-xl);
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
     text-shadow: var(--text-glow);
-    font-weight: 300;
-    letter-spacing: -0.01em;
-    color: var(--text);
     white-space: nowrap;
   }
 
   /*
-   * What the engine said, set as prose.
-   *
-   * No box, no fill and no coloured edge on either kind of message. A stripe
-   * down the side of a panel is decoration standing in for what the sentence
-   * already says, and it is the first thing that reads as an alarm on a screen
-   * a user watches for minutes at a time. What earns the emphasis is the
+   * Set as prose: no box and no coloured edge. What earns the emphasis is the
    * error, and it gets it from its colour and from being last.
    *
-   * The one part of the screen that gives way: on a window too short for a
-   * long message it scrolls, and nothing else moves.
+   * Its line is kept free whether or not there is anything to say, so nothing
+   * above moves when there is; a message too long for it scrolls.
    */
   .notes {
     flex: 0 1 auto;
-    min-height: 0;
-    overflow-y: auto;
     width: 100%;
-    /* The strip's own width rather than a prose measure: at the shortest
-       window this application opens at, the room under the statistics is one
-       line, and a sentence set to sixty-five characters would take three of
-       them and show one. Wide and small is what fits without moving anything
-       above it. */
     max-width: 56.25rem;
-    margin-top: 0.5rem;
+    min-height: 1.5em;
+    margin-top: var(--space-3);
+    overflow-y: auto;
     text-align: center;
+    color: var(--text-dim);
   }
 
-  .problem {
-    margin: 0.25rem 0 0;
-    font-size: var(--type-2xs);
-    line-height: 1.45;
-    color: var(--text-dim);
-    text-shadow: var(--text-glow);
+  .notes p {
+    margin: 0;
   }
 
   .problem {
     color: var(--danger);
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
   }
 </style>

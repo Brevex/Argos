@@ -191,6 +191,17 @@ pub struct Broken {
     pub decoded: u32,
     /// Units the whole image requires, in the same counting.
     pub required: u32,
+    /// MCUs between the restart markers the frame declared, or zero when it
+    /// declared none.
+    ///
+    /// A restart marker resets the DC predictors and carries a three-bit
+    /// counter, so a fragment beginning after one is decodable without the
+    /// fragment before it, and its position in the picture is constrained by
+    /// which marker it is (Uzun & Sencar, 2015). Whether a frame carries them
+    /// is a property of the encoder that wrote it, so this is the ceiling on
+    /// how much of a medium any technique resting on them could ever reach —
+    /// which is why it is recorded before any such technique is built on it.
+    pub restarts: u16,
     /// First byte past the last unit that decoded whole.
     ///
     /// `[header, decoded_end)` is the part of the image the medium still holds
@@ -247,8 +258,8 @@ pub struct Reassembly {
 pub struct Attempt {
     /// The image, when the oracle confirmed one.
     pub reassembly: Option<Reassembly>,
-    /// Decode attempts spent.
-    pub hypotheses: u32,
+    /// What the search spent getting there.
+    pub cost: Cost,
 }
 
 /// What a walk over several headers produced and what it cost.
@@ -256,8 +267,63 @@ pub struct Attempt {
 pub struct Walk {
     /// One reassembly per header that completed.
     pub assembled: Vec<(Broken, Reassembly)>,
-    /// Decode attempts spent across every header.
+    /// What the walk spent across every header.
+    pub cost: Cost,
+}
+
+/// What a search spent, by the kind of work it spent it on.
+///
+/// [`Cost::hypotheses`] is the figure [`Limits::max_hypotheses`] rations, and it
+/// counts resumed probes only — a probe costs the bytes of the continuation it
+/// appends, which is the cheap work. The rest of these count the work that
+/// scales with the *image* instead: a path decoded from `SOI`, an assembly
+/// re-decoded exactly, a frame rendered to pixels. On a 640x480 fixture that
+/// distinction does not show; on the 4128x3096 frames a real queue is made of,
+/// it is the difference between what the budget thinks a search cost and what
+/// it cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// Continuations put to the decoder.
     pub hypotheses: u32,
+    /// Bytes those continuations decoded before the decoder stopped.
+    ///
+    /// A probe is cheap *per byte it appends*, which is what the hypothesis
+    /// count stands for. What it actually decodes is another matter: a wrong
+    /// splice into a region packed with scans from the same encoder keeps
+    /// decoding until something is illegal, and on a frame that declares no
+    /// restart interval there is nothing to stop it early. This is the figure
+    /// that says whether the hypothesis count stands for the work or hides it.
+    pub probe_bytes: u64,
+    /// Paths decoded from `SOI` to prepare an oracle.
+    pub path_decodes: u32,
+    /// Bytes those path decodes covered.
+    pub path_bytes: u64,
+    /// Complete assemblies re-decoded from `SOI`, so that every splice is
+    /// judged rather than only those after a resume point.
+    pub exact_decodes: u32,
+    /// Bytes those exact decodes covered.
+    pub exact_bytes: u64,
+    /// Assemblies rendered to a luma plane to judge their seams.
+    pub pixel_decodes: u32,
+    /// Pixels those renders produced.
+    pub pixels: u64,
+}
+
+impl Cost {
+    /// Adds what another search spent.
+    ///
+    /// Saturating throughout: these count loops a medium's contents drive, and
+    /// a total that wrapped would misreport a long run rather than fail it.
+    pub fn merge(&mut self, other: Self) {
+        self.hypotheses = self.hypotheses.saturating_add(other.hypotheses);
+        self.probe_bytes = self.probe_bytes.saturating_add(other.probe_bytes);
+        self.path_decodes = self.path_decodes.saturating_add(other.path_decodes);
+        self.path_bytes = self.path_bytes.saturating_add(other.path_bytes);
+        self.exact_decodes = self.exact_decodes.saturating_add(other.exact_decodes);
+        self.exact_bytes = self.exact_bytes.saturating_add(other.exact_bytes);
+        self.pixel_decodes = self.pixel_decodes.saturating_add(other.pixel_decodes);
+        self.pixels = self.pixels.saturating_add(other.pixels);
+    }
 }
 
 impl Reassembly {
@@ -293,7 +359,7 @@ pub fn locate_break<R: Read + Seek>(
     scratch: &mut Scratch,
 ) -> Result<Option<Broken>, CarveError> {
     let limit = medium_len.min(header.get().saturating_add(crate::MAX_IMAGE_BYTES));
-    let (break_at, declared, decoded, required, decoded_end) = match format {
+    let (break_at, declared, decoded, required, decoded_end, restarts) = match format {
         Format::Jpeg => {
             let outcome = crate::mcu::scan(src, header, limit, scratch)?;
             if outcome.is_complete()
@@ -309,6 +375,7 @@ pub fn locate_break<R: Read + Seek>(
                 outcome.mcus_decoded,
                 outcome.mcus_required,
                 outcome.settled,
+                outcome.restart_interval,
             )
         }
         Format::Png => {
@@ -324,7 +391,9 @@ pub fn locate_break<R: Read + Seek>(
             let declared = crate::png::header_dimensions(src, header, limit, scratch)?;
             match crate::validate(format, src, header, limit, scratch)? {
                 Verdict::Complete { .. } => return Ok(None),
-                Verdict::Corrupt { at, .. } => (at, declared, 0, 0, at),
+                // A PNG has no equivalent: its re-entry points are chunk
+                // boundaries, which the CRC32 already settles.
+                Verdict::Corrupt { at, .. } => (at, declared, 0, 0, at, 0),
             }
         }
     };
@@ -338,6 +407,7 @@ pub fn locate_break<R: Read + Seek>(
         declared,
         decoded,
         required,
+        restarts,
         decoded_end,
     }))
 }
@@ -368,13 +438,12 @@ pub fn bifragment<R: Read + Seek>(
 ) -> Result<Attempt, CarveError> {
     let header = broken.header.get();
     let break_at = broken.break_at.get();
-    let mut attempts = 0_u32;
-    let nothing = |attempts| Attempt {
-        reassembly: None,
-        hypotheses: attempts,
-    };
+    let mut cost = Cost::default();
     if break_at <= header || break_at >= medium_len {
-        return Ok(nothing(attempts));
+        return Ok(Attempt {
+            reassembly: None,
+            cost,
+        });
     }
 
     let step = limits.block_bytes.max(1);
@@ -389,16 +458,19 @@ pub fn bifragment<R: Read + Seek>(
         // leaves unspent rolls forward.
         let share = limits
             .max_hypotheses
-            .saturating_sub(attempts)
+            .saturating_sub(cost.hypotheses)
             .div_ceil(u32::try_from(remaining_prefixes.max(1)).unwrap_or(1));
         remaining_prefixes = remaining_prefixes.saturating_sub(1);
-        let ceiling = attempts.saturating_add(share).min(limits.max_hypotheses);
-        if attempts >= ceiling {
+        let ceiling = cost
+            .hypotheses
+            .saturating_add(share)
+            .min(limits.max_hypotheses);
+        if cost.hypotheses >= ceiling {
             continue;
         }
 
         let first = [ByteRange::new(ByteOffset::new(header), first_end - header)];
-        let Some(oracle) = Oracle::at(src, broken.format, &first, scratch)? else {
+        let Some(oracle) = Oracle::at(src, broken.format, &first, &mut cost, scratch)? else {
             continue;
         };
 
@@ -410,10 +482,10 @@ pub fn bifragment<R: Read + Seek>(
             .saturating_add(limits.max_gap_bytes)
             .min(medium_len);
         while second_start < furthest {
-            if attempts >= ceiling {
+            if cost.hypotheses >= ceiling {
                 break;
             }
-            attempts += 1;
+            cost.hypotheses += 1;
             if let Some(found) = try_second(
                 &oracle,
                 src,
@@ -422,11 +494,12 @@ pub fn bifragment<R: Read + Seek>(
                 second_start,
                 medium_len,
                 &mut trial,
+                &mut cost,
                 scratch,
             )? {
                 return Ok(Attempt {
                     reassembly: Some(found),
-                    hypotheses: attempts,
+                    cost,
                 });
             }
             second_start = second_start.saturating_add(step);
@@ -441,11 +514,11 @@ pub fn bifragment<R: Read + Seek>(
             .max(limits.search_floor);
         let mut second_start = limits.floor(header);
         while let Some(next) = second_start.checked_sub(step) {
-            if next < lowest || attempts >= ceiling {
+            if next < lowest || cost.hypotheses >= ceiling {
                 break;
             }
             second_start = next;
-            attempts += 1;
+            cost.hypotheses += 1;
             if let Some(found) = try_second(
                 &oracle,
                 src,
@@ -454,16 +527,20 @@ pub fn bifragment<R: Read + Seek>(
                 second_start,
                 medium_len,
                 &mut trial,
+                &mut cost,
                 scratch,
             )? {
                 return Ok(Attempt {
                     reassembly: Some(found),
-                    hypotheses: attempts,
+                    cost,
                 });
             }
         }
     }
-    Ok(nothing(attempts))
+    Ok(Attempt {
+        reassembly: None,
+        cost,
+    })
 }
 
 /// Whether an extent list describes each byte at most once.
@@ -550,6 +627,7 @@ impl Oracle {
         src: &mut R,
         format: Format,
         path: &[ByteRange],
+        cost: &mut Cost,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, CarveError> {
         let length = total_len(path);
@@ -559,6 +637,10 @@ impl Oracle {
         if format == Format::Png {
             return Ok(Some(Self::Png));
         }
+        // Charged before the decode rather than after it, so a path that turns
+        // out not to decode still shows what asking cost.
+        cost.path_decodes = cost.path_decodes.saturating_add(1);
+        cost.path_bytes = cost.path_bytes.saturating_add(length);
         let resume = {
             let mut stream = Assembled::new(src, path);
             crate::mcu::resume_at(&mut stream, ByteOffset::new(0), length, scratch)?
@@ -589,6 +671,7 @@ impl Oracle {
         path: &[ByteRange],
         second: ByteRange,
         trial: &mut Vec<ByteRange>,
+        cost: &mut Cost,
         scratch: &mut Scratch,
     ) -> Result<Probed, CarveError> {
         let Self::Jpeg {
@@ -600,16 +683,21 @@ impl Oracle {
             trial.clear();
             trial.extend_from_slice(path);
             trial.push(second);
-            return probe(src, Format::Png, trial, scratch);
+            let probed = probe(src, Format::Png, trial, scratch)?;
+            cost.probe_bytes = cost.probe_bytes.saturating_add(probed.consumed);
+            return Ok(probed);
         };
         trial.clear();
         trial.extend_from_slice(replay);
         trial.push(second);
         let splice = total_len(replay);
-        let outcome = {
+        let (outcome, _) = {
             let mut stream = Assembled::new(src, trial);
             crate::mcu::scan_resumed(resume, &mut stream, total_len(trial), &[splice], scratch)?
         };
+        // What this probe read, not where it landed in the path: the replay is
+        // decoded again every time and is part of what the probe costs.
+        cost.probe_bytes = cost.probe_bytes.saturating_add(outcome.end.get());
         let consumed = before.saturating_add(outcome.end.get());
         Ok(Probed {
             progress: u64::from(outcome.mcus_decoded),
@@ -623,6 +711,78 @@ impl Oracle {
         })
     }
 
+    /// This oracle carried on over one committed `fragment`, without decoding
+    /// the path again.
+    ///
+    /// `Oracle::at` answers the same question by decoding from `SOI`, so a
+    /// search that prepares one per node pays for every byte it has already
+    /// read, once per level. The decoder can be carried instead: this one
+    /// stopped at an MCU boundary inside the path and knows how to go on, so
+    /// preparing the child costs the bytes the child added and nothing else.
+    ///
+    /// `path` is this oracle's own path and `fragment` what the search just
+    /// committed to; the result describes the two of them joined. `None` when
+    /// nothing decodable follows, which is the answer for a branch the search
+    /// should not take.
+    fn extended<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        path: &[ByteRange],
+        fragment: ByteRange,
+        cost: &mut Cost,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Self>, CarveError> {
+        let Self::Jpeg {
+            resume,
+            replay,
+            before,
+        } = self
+        else {
+            // A PNG oracle carries no state, so there is nothing to carry.
+            return Ok(Some(Self::Png));
+        };
+        // Only the path's tail and the new fragment are decoded, which is the
+        // whole of the saving — charged as such, so the account says where the
+        // work went rather than where it used to go.
+        let mut trial = Vec::with_capacity(replay.len() + 1);
+        trial.extend_from_slice(replay);
+        trial.push(fragment);
+        let length = total_len(&trial);
+        cost.path_decodes = cost.path_decodes.saturating_add(1);
+        cost.path_bytes = cost.path_bytes.saturating_add(length);
+        let (_, reached) = {
+            let mut stream = Assembled::new(src, &trial);
+            crate::mcu::scan_resumed(resume, &mut stream, length, &[], scratch)?
+        };
+
+        // Where the joined path's decode may be picked up next time. A
+        // continuation that carried the decoder past no MCU boundary at all
+        // leaves that where it was, and the replay simply grows by the
+        // fragment — which is what decoding the joined path from `SOI` would
+        // also have concluded.
+        // One clone of the tables either way, which is what a committed
+        // fragment costs; `Oracle::at` re-parsed them from the bytes instead.
+        let (resume, before) = match reached {
+            Some(reached) => {
+                let carried = resume.carry(reached, *before);
+                let at = carried.replay_from().get();
+                (carried, at)
+            }
+            None => ((**resume).clone(), *before),
+        };
+        let mut joined = Vec::with_capacity(path.len() + 1);
+        joined.extend_from_slice(path);
+        joined.push(fragment);
+        if before > total_len(&joined) {
+            return Ok(None);
+        }
+        Ok(Some(Self::Jpeg {
+            resume: Box::new(resume),
+            replay: tail_extents(&joined, before),
+            before,
+        }))
+    }
+
     /// Tests one continuation of `path`, returning the image when both the
     /// decoder and the picture at every splice confirm it.
     ///
@@ -630,6 +790,12 @@ impl Oracle {
     /// resumed answer cannot see the splices before its resume point, and an
     /// assembly is only a file when *every* join holds — so what is cheap
     /// answers "how far", and what is exact answers "is it".
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the same hot loop as `try_second`: the path, the continuation and the reusable \
+                  trial buffer are three distinct inputs, and bundling them would put a borrow \
+                  of the caller's buffer behind a struct built per hypothesis"
+    )]
     fn completes<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -637,10 +803,11 @@ impl Oracle {
         path: &[ByteRange],
         second: ByteRange,
         trial: &mut Vec<ByteRange>,
+        cost: &mut Cost,
         scratch: &mut Scratch,
     ) -> Result<Option<(f32, Reassembly)>, CarveError> {
         if self
-            .probe(src, path, second, trial, scratch)?
+            .probe(src, path, second, trial, cost, scratch)?
             .complete
             .is_none()
         {
@@ -649,6 +816,8 @@ impl Oracle {
         trial.clear();
         trial.extend_from_slice(path);
         trial.push(second);
+        cost.exact_decodes = cost.exact_decodes.saturating_add(1);
+        cost.exact_bytes = cost.exact_bytes.saturating_add(total_len(trial));
         let probed = probe(src, format, trial, scratch)?;
         let Some(length) = probed.complete else {
             return Ok(None);
@@ -657,7 +826,8 @@ impl Oracle {
         if extents.len() != trial.len() || !disjoint(&extents) || !runs_in_order(&extents) {
             return Ok(None);
         }
-        let Some(accepted) = score(src, format, &extents, length, &probed.seam_rows())? else {
+        let Some(accepted) = score(src, format, &extents, length, &probed.seam_rows(), cost)?
+        else {
             return Ok(None);
         };
         Ok(Some((
@@ -683,6 +853,7 @@ fn try_second<R: Read + Seek>(
     second_start: u64,
     medium_len: u64,
     trial: &mut Vec<ByteRange>,
+    cost: &mut Cost,
     scratch: &mut Scratch,
 ) -> Result<Option<Reassembly>, CarveError> {
     let tail = tail_len(second_start, medium_len);
@@ -691,7 +862,7 @@ fn try_second<R: Read + Seek>(
     }
     let second = ByteRange::new(ByteOffset::new(second_start), tail);
     Ok(oracle
-        .completes(src, format, path, second, trial, scratch)?
+        .completes(src, format, path, second, trial, cost, scratch)?
         .map(|(_, reassembly)| reassembly))
 }
 
@@ -778,12 +949,12 @@ pub fn parallel_unique_path<R: Read + Seek>(
     );
     let mut shared = Shared {
         claimed: Claimed::over(spoken_for),
-        attempts: 0,
+        cost: Cost::default(),
     };
     let mut assembled = Vec::new();
 
     for &header in broken {
-        if shared.attempts >= limits.max_hypotheses {
+        if shared.cost.hypotheses >= limits.max_hypotheses {
             break;
         }
         if let Some(reassembly) = grow_path(
@@ -801,7 +972,7 @@ pub fn parallel_unique_path<R: Read + Seek>(
     }
     Ok(Walk {
         assembled,
-        hypotheses: shared.attempts,
+        cost: shared.cost,
     })
 }
 
@@ -817,7 +988,7 @@ struct Shared {
     /// covers many blocks, and withholding only its first one would let a
     /// later path read the same bytes again.
     claimed: Claimed,
-    attempts: u32,
+    cost: Cost,
 }
 
 /// The bytes some other recovery already accounts for, answered in log time.
@@ -929,7 +1100,7 @@ fn grow_path<R: Read + Seek>(
     // nearest block boundary could not reach the file behind it.
     let mut best: Option<(f32, Reassembly)> = None;
     for first_end in prefix_candidates(header, break_at, limits) {
-        if shared.attempts >= limits.max_hypotheses {
+        if shared.cost.hypotheses >= limits.max_hypotheses {
             break;
         }
         let grown = grow_from(
@@ -981,7 +1152,12 @@ fn grow_from<R: Read + Seek>(
         trial: Vec::new(),
         best: None,
     };
-    step(src, &mut walk, 0, shared, scratch)?;
+    // The only decode from `SOI` in the whole walk: every node below carries
+    // this one on over the fragment it committed.
+    let Some(oracle) = Oracle::at(src, walk.format, &walk.path, &mut shared.cost, scratch)? else {
+        return Ok(None);
+    };
+    step(src, &mut walk, &oracle, 0, shared, scratch)?;
     Ok(walk.best)
 }
 
@@ -1009,10 +1185,27 @@ struct Walking<'a> {
 /// turn costs `MAX_BRANCH` times the nodes per level, which the resumed decoder
 /// makes affordable — a probe costs its own bytes rather than the path's.
 ///
-/// Three rather than more because the true continuation is the furthest-
-/// reaching candidate or close behind it; past that the branches are other
-/// files' blocks, and they multiply.
-pub(crate) const MAX_BRANCH: usize = 3;
+/// Three was derived on 640x480 fixtures and does not carry to the frames a
+/// real queue is made of. At camera resolution the true continuation is
+/// crowded out of the best three by candidates from the file's own other
+/// fragments: three-fragment recovery falls from complete to 62% and four
+/// stays at 25%. Neither the budget nor the seam check is why — thirty times
+/// the hypothesis ceiling changes nothing, and every assembly that reached the
+/// seam check passed it.
+///
+/// Five recovers 87% of both patterns with nothing fabricated. It is
+/// affordable because the walk no longer re-decodes a path to prepare each
+/// node: at five it re-decodes 212 MiB of the three-fragment pattern and
+/// 270 MiB of the four, against the 364 MiB and 459 MiB three cost before the
+/// decoder was carried down the search. A wider search for fewer bytes than
+/// the narrow one used to need.
+///
+/// What it does cost is hypotheses — 186k to 445k and 319k to 795k — and those
+/// are what the stage's wall-clock budget rations, so a run that reaches its
+/// deadline reaches fewer candidates than it would have. That is the trade
+/// this value makes, and it is made in favour of the candidates it does reach
+/// (`M-DOCUMENTED-MAGIC`).
+pub(crate) const MAX_BRANCH: usize = 5;
 
 /// Fragments a path may hold and still have its steps reconsidered.
 ///
@@ -1037,24 +1230,25 @@ pub const MAX_BRANCHING_FRAGMENTS: usize = 3;
 /// `reached` is how far the decoder has been carried by the path already, in
 /// the units [`Probed::progress`] counts. A branch that does not beat it is not
 /// a continuation, and following one would let the search circle.
+///
+/// `oracle` is this path's own, prepared by the caller: the root builds it from
+/// `SOI`, and every node below carries its parent's on over the fragment it
+/// committed. Preparing one here instead would decode the whole path once per
+/// node, which is a cost that grows with the image while the probes it feeds
+/// grow with the continuation.
 fn step<R: Read + Seek>(
     src: &mut R,
     walk: &mut Walking<'_>,
+    oracle: &Oracle,
     reached: u64,
     shared: &mut Shared,
     scratch: &mut Scratch,
 ) -> Result<(), CarveError> {
-    if walk.path.len() >= walk.limits.max_fragments || shared.attempts >= walk.limits.max_hypotheses
+    if walk.path.len() >= walk.limits.max_fragments
+        || shared.cost.hypotheses >= walk.limits.max_hypotheses
     {
         return Ok(());
     }
-    // The path decoded once per node, so a probe costs the bytes it appends
-    // rather than everything before them
-    // (`docs/defects/05-reassembly-never-ran.md`).
-    let Some(oracle) = Oracle::at(src, walk.format, &walk.path, scratch)? else {
-        // Nothing decodes from this path, so nothing can continue it.
-        return Ok(());
-    };
 
     // A file's next fragment lies near the end of its last one: the allocator
     // was writing forward and took the nearest run it could. Sweeping the
@@ -1079,7 +1273,7 @@ fn step<R: Read + Seek>(
         // Before the tests below, not after them: a spent budget must end the
         // loop rather than go on paying for questions whose answers it can no
         // longer act on.
-        if shared.attempts >= walk.limits.max_hypotheses {
+        if shared.cost.hypotheses >= walk.limits.max_hypotheses {
             break;
         }
         let start = candidate.start.get();
@@ -1098,10 +1292,17 @@ fn step<R: Read + Seek>(
         if tail == 0 {
             continue;
         }
-        shared.attempts += 1;
+        shared.cost.hypotheses += 1;
 
         let second = ByteRange::new(ByteOffset::new(start), tail);
-        let probed = oracle.probe(src, &walk.path, second, &mut walk.trial, scratch)?;
+        let probed = oracle.probe(
+            src,
+            &walk.path,
+            second,
+            &mut walk.trial,
+            &mut shared.cost,
+            scratch,
+        )?;
         if probed.unsupported {
             // The oracle cannot check this coding, so no assembly built on it
             // may be claimed.
@@ -1117,6 +1318,7 @@ fn step<R: Read + Seek>(
                 &walk.path,
                 second,
                 &mut walk.trial,
+                &mut shared.cost,
                 scratch,
             )? && walk.best.as_ref().is_none_or(|(worst, _)| seam < *worst)
             {
@@ -1132,7 +1334,7 @@ fn step<R: Read + Seek>(
     }
 
     for (progress, consumed, start) in branches {
-        if shared.attempts >= walk.limits.max_hypotheses {
+        if shared.cost.hypotheses >= walk.limits.max_hypotheses {
             break;
         }
         // Commit the fragment at the length the decoder actually consumed — an
@@ -1146,8 +1348,12 @@ fn step<R: Read + Seek>(
             .floor(consumed.saturating_sub(before))
             .max(walk.limits.block_bytes.max(1))
             .min(tail_len(start, walk.medium_len));
-        walk.path.push(ByteRange::new(ByteOffset::new(start), take));
-        step(src, walk, progress, shared, scratch)?;
+        let fragment = ByteRange::new(ByteOffset::new(start), take);
+        let carried = oracle.extended(src, &walk.path, fragment, &mut shared.cost, scratch)?;
+        // Nothing decodes from the joined path, so nothing can continue it.
+        let Some(carried) = carried else { continue };
+        walk.path.push(fragment);
+        step(src, walk, &carried, progress, shared, scratch)?;
         walk.path.pop();
     }
     Ok(())
@@ -1376,6 +1582,7 @@ fn score<R: Read + Seek>(
     extents: &[ByteRange],
     length: u64,
     seam_rows: &[u32],
+    cost: &mut Cost,
 ) -> Result<Option<Accepted>, CarveError> {
     match format {
         // A PNG's per-chunk CRC32 already proves the pieces belong together.
@@ -1396,19 +1603,21 @@ fn score<R: Read + Seek>(
                 // assembly cannot be claimed.
                 return Ok(None);
             };
+            cost.pixel_decodes = cost.pixel_decodes.saturating_add(1);
             let Some(decoded) = decode::decode_jpeg_luma(&bytes) else {
                 return Ok(None);
             };
-            let mut worst = 0.0_f32;
-            for row in seam_rows {
-                let Some(seam) = decoded.seam_ratio(*row) else {
-                    // Too small to judge; refuse rather than guess.
-                    return Ok(None);
-                };
-                if seam > MAX_SEAM_RATIO {
-                    return Ok(None);
-                }
-                worst = worst.max(seam);
+            cost.pixels = cost
+                .pixels
+                .saturating_add(u64::from(decoded.width).saturating_mul(u64::from(decoded.height)));
+            // Too small to judge, or a join that stands out: refuse rather
+            // than guess. The worst join is what decides, because a single
+            // wrong one makes the result a file that never existed.
+            let Some(worst) = decoded.worst_seam(seam_rows) else {
+                return Ok(None);
+            };
+            if worst > MAX_SEAM_RATIO {
+                return Ok(None);
             }
             Ok(Some(Accepted {
                 length,
@@ -1642,5 +1851,110 @@ impl<R: Read + Seek> Seek for Assembled<'_, R> {
 
     fn stream_position(&mut self) -> io::Result<u64> {
         Ok(self.position())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    /// Both ways of preparing the same path, for one planted layout.
+    ///
+    /// The prefix is the first fragment and the continuation is the second, so
+    /// the joined path is a real two-fragment assembly rather than an
+    /// arbitrary pair of extents.
+    fn prepared(seed: u64) -> (Vec<u8>, Vec<ByteRange>, ByteRange) {
+        let block = classify::BLOCK_BYTES;
+        let image = crate::fixture::photo_jpeg(640, 480, seed);
+        let planted =
+            crate::fixture::fragmented(96 * block, &image, &[4 * block, 24 * block], block);
+        let prefix = vec![planted.extents[0]];
+        (planted.disk, prefix, planted.extents[1])
+    }
+
+    /// Carrying the decoder over a committed fragment must leave it in the
+    /// state decoding the joined path from `SOI` would have left it in.
+    ///
+    /// This is what licenses the saving. The walk prepares an oracle per node,
+    /// and preparing it from the parent's costs the fragment rather than the
+    /// path — but only if the two are the same oracle. They are compared by
+    /// what they are for: where the replay picks up, which extents it covers,
+    /// and the answer they give to the same continuations.
+    #[test]
+    fn carrying_the_decoder_matches_decoding_the_joined_path() {
+        let block = classify::BLOCK_BYTES as u64;
+        for sample in 0..8_u64 {
+            let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
+            let (disk, prefix, second) = prepared(seed);
+            let mut src = Cursor::new(disk.as_slice());
+            let mut scratch = Scratch::new();
+            let mut cost = Cost::default();
+
+            let mut joined = prefix.clone();
+            joined.push(second);
+            let whole = Oracle::at(&mut src, Format::Jpeg, &joined, &mut cost, &mut scratch)
+                .expect("in-memory read")
+                .expect("the planted assembly decodes");
+
+            let parent = Oracle::at(&mut src, Format::Jpeg, &prefix, &mut cost, &mut scratch)
+                .expect("in-memory read")
+                .expect("the planted prefix decodes");
+            let carried = parent
+                .extended(&mut src, &prefix, second, &mut cost, &mut scratch)
+                .expect("in-memory read")
+                .expect("the planted assembly decodes");
+
+            let (
+                Oracle::Jpeg { replay, before, .. },
+                Oracle::Jpeg {
+                    replay: carried_replay,
+                    before: carried_before,
+                    ..
+                },
+            ) = (&whole, &carried)
+            else {
+                panic!("a JPEG path must prepare a JPEG oracle");
+            };
+            assert_eq!(
+                before, carried_before,
+                "sample {sample}: the carried decoder resumes at a different offset"
+            );
+            assert_eq!(
+                replay, carried_replay,
+                "sample {sample}: the carried decoder replays different extents"
+            );
+
+            // And they answer the same, which is the property the search
+            // actually depends on: a probe off the carried oracle must reach
+            // the same MCU and consume the same byte as one off the rebuilt.
+            let mut mine = Vec::new();
+            let mut theirs = Vec::new();
+            for step in 1..6_u64 {
+                let start = second.start.get() + step * block;
+                let Some(len) = (disk.len() as u64).checked_sub(start) else {
+                    continue;
+                };
+                let trial = ByteRange::new(ByteOffset::new(start), len);
+                let from_whole = whole
+                    .probe(&mut src, &joined, trial, &mut mine, &mut cost, &mut scratch)
+                    .expect("in-memory read");
+                let from_carried = carried
+                    .probe(
+                        &mut src,
+                        &joined,
+                        trial,
+                        &mut theirs,
+                        &mut cost,
+                        &mut scratch,
+                    )
+                    .expect("in-memory read");
+                assert_eq!(
+                    from_whole, from_carried,
+                    "sample {sample}: the two oracles disagree about the continuation at {start}"
+                );
+            }
+        }
     }
 }

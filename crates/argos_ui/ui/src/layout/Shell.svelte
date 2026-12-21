@@ -3,7 +3,7 @@
    * The base layout, and the only structure this application has.
    *
    * One screen, three blocks and one button: choose a drive, choose where the
-   * images go, watch what happens. There are no other views and no navigation,
+   * pictures go, watch what happens. There are no other views and no navigation,
    * because there is nothing else the tool does — everything a scan produces
    * lands in the destination folder, and the manifest beside it is the record.
    *
@@ -11,8 +11,9 @@
    * else: no component here is ever swapped, so switching a theme costs
    * nothing and loses nothing, including mid-scan.
    */
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
   import type { Device } from '../lib/dto';
   import * as ipc from '../lib/ipc';
@@ -22,106 +23,147 @@
 
   import TitleBar from './parts/TitleBar.svelte';
   import DriveTable from './parts/DriveTable.svelte';
+  import JobChoice, { type Job } from './parts/JobChoice.svelte';
   import Destination from './parts/Destination.svelte';
   import Activity from './parts/Activity.svelte';
-  import QuitDialog from './parts/QuitDialog.svelte';
+  import Button from './parts/Button.svelte';
+  import ConfirmDialog from './parts/ConfirmDialog.svelte';
   import SettingsDialog from './parts/SettingsDialog.svelte';
 
   /** How often the elapsed clock advances while a scan runs. */
   const TICK_MS = 500;
 
+  /** Extensions a raw drive image is usually given. The picker offers any file. */
+  const IMAGE_EXTENSIONS = ['img', 'dd', 'raw', 'bin', 'iso'];
+
   let devices = $state<Device[]>([]);
+  /** Drive images opened in this window, in the order they were. */
+  let images = $state<string[]>([]);
   let source = $state('');
   let destination = $state('');
   let busy = $state(false);
-  let refreshing = $state(false);
+  /** Whether there is an engine on the other end to ask. */
+  let connected = $state(false);
+  let listing = $state<'reading' | 'failed' | 'read'>('reading');
   let settingsOpen = $state(false);
   /**
-   * Whether the window is asking whether to abandon a run.
+   * What the window is asking before a run loses something for good: closing
+   * it, or giving up the writing a cancelled one still has to do.
    *
-   * Only ever while one is under way. A window with nothing running closes on
-   * the first press, because there is nothing to lose by closing it.
+   * Only ever while a run is under way. A window with nothing running closes
+   * on the first press, because there is nothing to lose by closing it.
    */
-  let quitAsking = $state(false);
-  /**
-   * Which job the button runs.
-   *
-   * Two, and only two, because they are the two things this tool does to a
-   * disk: read it for images, or copy it so it never has to be read again.
-   * They are a choice rather than two screens — the drive and the destination
-   * are the same two questions either way.
-   */
-  let job = $state<'scan' | 'acquire'>('scan');
+  let asking = $state<'quit' | 'skip' | null>(null);
+  let job = $state<Job>('scan');
   /** Where each job writes, kept apart so switching does not lose either. */
   let imagePath = $state('');
 
   const target = $derived(job === 'acquire' ? imagePath : destination);
-  const ready = $derived(source !== '' && target !== '' && !busy);
+  /** What a run still needs to be told, asked for one thing at a time. */
+  const missing = $derived.by(() => {
+    if (source === '') return 'drive';
+    if (target === '') return job === 'acquire' ? 'copy' : 'folder';
+    return null;
+  });
+  const ready = $derived(connected && missing === null && !busy);
 
   /**
-   * The single button: what it says, and whether it can be pressed.
+   * The single button: what it says, what it does, and whether it can be
+   * pressed.
    *
-   * Cancel stops the search and lets the run write what the search found —
-   * on a large medium, the hours of reading that came before the press. That
-   * writing is itself a stage worth minutes, so the button stays live and a
-   * second press gives it up too. A copy has nothing after its stop, so there
-   * its button is spent.
+   * Cancel stops the search and lets the run write what the search found: on a
+   * large drive, the hours of reading that came before the press. That writing
+   * is itself a stage worth minutes, so it can be given up too — but it is
+   * asked about first, because it sits where Cancel was and a double press
+   * would otherwise throw away the very thing Cancel promised to keep. A copy
+   * has nothing after its stop, so there its button is spent.
    */
   const action = $derived.by(() => {
     if (session.stopping) {
       return session.job === 'acquire'
-        ? { label: 'Stopping…', enabled: false }
-        : { label: 'Skip writing', enabled: !busy };
+        ? { label: 'Stopping…', enabled: false, press: () => undefined }
+        : { label: 'Skip saving…', enabled: !busy, press: () => (asking = 'skip') };
     }
-    if (session.running) return { label: 'Cancel', enabled: !busy };
-    return { label: job === 'acquire' ? 'Copy disk' : 'Start scan', enabled: ready };
+    if (session.running) return { label: 'Cancel', enabled: !busy, press: stop };
+    return { label: job === 'acquire' ? 'Copy drive' : 'Start scan', enabled: ready, press: start };
   });
 
-  /**
-   * Connects to the engine and lists what this machine has.
-   *
-   * The engine runs with the privileges this window already holds, so what is
-   * listed here is what a scan will actually be able to read. There is no
-   * unprivileged mode to end up in by accident.
-   */
-  async function connect(): Promise<void> {
-    try {
-      await ipc.connect();
-      await refresh();
-    } catch (err) {
-      session.problem = String(err);
-    }
+  // A run that ended while the question was up answered it.
+  $effect(() => {
+    if (!session.running) asking = null;
+  });
+
+  // A finished copy is the thing to scan next, so it joins the list by itself.
+  $effect(() => {
+    const image = session.acquired?.image;
+    if (image !== undefined) untrack(() => addImage(image));
+  });
+
+  /** Takes the job, and shows its own figures while there are none to lose. */
+  function choose(chosen: Job): void {
+    job = chosen;
+    if (session.phase === 'idle') session.job = chosen;
+  }
+
+  function addImage(path: string): void {
+    if (!images.includes(path)) images.push(path);
   }
 
   /**
-   * Re-reads what this machine has, for a disk attached or removed while the
-   * window was open.
+   * Reads what this machine has, connecting to the engine first when there is
+   * no connection, so the same button recovers from an engine that would not
+   * start or that stopped.
    *
-   * A selection that no longer exists is dropped rather than carried: starting
-   * a scan against a path the machine no longer publishes would fail at the
-   * open, and it is better to notice here.
+   * The engine runs with the privileges this window already holds, so what is
+   * listed here is what a scan will actually be able to read. A selection that
+   * no longer exists is dropped rather than carried.
    */
   async function refresh(): Promise<void> {
-    refreshing = true;
+    listing = 'reading';
+    session.problem = '';
     try {
+      if (!connected) await ipc.connect();
+      connected = true;
       // Whole disks only. A scan of one partition cannot see the partition
       // table, the space between partitions, or the residue an earlier
       // filesystem left behind, and this tool exists to read the whole medium.
       const inventory = await ipc.devices();
       devices = inventory.devices.filter((device) => device.kind === 'disk');
-      if (source !== '' && !devices.some((device) => device.path === source)) {
-        source = '';
-      }
+      listing = 'read';
+    } catch (err) {
+      connected = false;
+      devices = [];
+      listing = 'failed';
+      session.problem = String(err);
+    }
+    if (![...devices.map((device) => device.path), ...images].includes(source)) source = '';
+  }
+
+  /** Adds a copy of a drive to the list and chooses it. */
+  async function openImage(): Promise<void> {
+    try {
+      const picked = await openDialog({
+        title: 'Open a drive image',
+        multiple: false,
+        directory: false,
+        defaultPath: (await ipc.invokerHome().catch(() => '')) || undefined,
+        filters: [
+          { name: 'Drive images', extensions: IMAGE_EXTENSIONS },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      });
+      if (typeof picked !== 'string') return;
+      addImage(picked);
+      source = picked;
     } catch (err) {
       session.problem = String(err);
-    } finally {
-      refreshing = false;
     }
   }
 
   async function start(): Promise<void> {
     busy = true;
     session.problem = '';
+    session.job = job;
     session.phase = 'connecting';
     try {
       // The settings panel builds this, and it opens on the engine's own
@@ -164,6 +206,23 @@
   }
 
   /**
+   * Closes for real, having been told to.
+   *
+   * `destroy` rather than `close`: a close is a request, and this window
+   * answers requests with the very dialog that produced this call.
+   */
+  function quit(): void {
+    asking = null;
+    void getCurrentWindow().destroy();
+  }
+
+  /** Gives up the writing a cancelled run still has to do. */
+  function skip(): void {
+    asking = null;
+    void stop();
+  }
+
+  /**
    * Suspends the run, or lets it carry on.
    *
    * Nothing recovered is discarded either way and the medium stays open, so
@@ -171,17 +230,6 @@
    * the machine back without losing the hours. Which way it goes is read from
    * the engine's own state, never from a flag this window keeps.
    */
-  /**
-   * Closes for real, having been told to.
-   *
-   * `destroy` rather than `close`: a close is a request, and this window
-   * answers requests with the very dialog that produced this call.
-   */
-  function quit(): void {
-    quitAsking = false;
-    void getCurrentWindow().destroy();
-  }
-
   async function suspend(): Promise<void> {
     busy = true;
     try {
@@ -203,7 +251,7 @@
     void subscribe().then((stop) => {
       unlisten = stop;
     });
-    void connect();
+    void refresh();
 
     // Every way out arrives here: the caption's X, the window menu, Alt+F4.
     // A recovery is hours of reading a disk that may not survive being read
@@ -215,7 +263,7 @@
         // is running, so there is nothing to lose by letting the window go.
         if (!session.running) return;
         event.preventDefault();
-        quitAsking = true;
+        asking = 'quit';
       })
       .then((off) => {
         unclose = off;
@@ -234,81 +282,76 @@
 </script>
 
 <div class="window">
-  <TitleBar />
+  <TitleBar covered={settingsOpen || asking !== null} />
 
   <main>
     <div class="form">
       <DriveTable
         {devices}
-        {refreshing}
+        {images}
+        {listing}
         selected={source}
         disabled={session.running}
         onSelect={(path) => (source = path)}
         onRefresh={() => void refresh()}
-        onConfig={() => (settingsOpen = true)}
+        onOpenImage={() => void openImage()}
+        onSettings={() => (settingsOpen = true)}
       />
-      <!--
-        The two things this tool does to a disk. A choice rather than two
-        screens: the drive and the destination are the same two questions
-        either way, and only the words on them change.
-      -->
-      <div class="job" role="group" aria-label="What to do with this drive">
-        <button
-          type="button"
-          class:on={job === 'scan'}
-          aria-pressed={job === 'scan'}
-          disabled={session.running}
-          onclick={() => (job = 'scan')}
-        >
-          <span class="what">Recover images</span>
-          <span class="why">Reads the drive and writes back what it finds.</span>
-        </button>
-        <button
-          type="button"
-          class:on={job === 'acquire'}
-          aria-pressed={job === 'acquire'}
-          disabled={session.running}
-          onclick={() => (job = 'acquire')}
-        >
-          <span class="what">Copy to an image</span>
-          <span class="why">
-            Reads the drive once into a file, so nothing has to read it again.
-          </span>
-        </button>
-      </div>
+      <JobChoice {job} disabled={session.running} onChange={choose} />
       <Destination
         value={target}
-        kind={job === 'acquire' ? 'image' : 'folder'}
+        kind={job === 'acquire' ? 'file' : 'folder'}
         disabled={session.running}
         onChange={(path) => (job === 'acquire' ? (imagePath = path) : (destination = path))}
+        onProblem={(reason) => (session.problem = reason)}
       />
     </div>
 
-    <Activity />
+    <Activity {missing} />
 
     <div class="controls">
-      <!--
-        Only while a run is under way, and never once a stop has been asked
-        for: there is nothing to suspend once the engine is winding down.
-      -->
-      <!--
-        A copy has no stages to suspend between, so it takes the one control
-        that means something for it: stop.
-      -->
+      <!-- Only while there is something to suspend: not once the engine is
+           winding down, and not for a copy, which has no stages to stop
+           between. -->
       {#if session.running && !session.stopping && session.job === 'scan'}
-        <button class="action secondary" disabled={busy} onclick={suspend}>
+        <Button large width="9.4rem" disabled={busy} onclick={suspend}>
           {session.paused ? 'Resume' : 'Pause'}
-        </button>
+        </Button>
       {/if}
-      <button class="action" disabled={!action.enabled} onclick={session.running ? stop : start}>
+      <!-- The accent is for starting. Stopping is offered, never urged. -->
+      <Button
+        kind={session.running ? 'ordinary' : 'action'}
+        large
+        width="16.9rem"
+        disabled={!action.enabled}
+        onclick={action.press}
+      >
         {action.label}
-      </button>
+      </Button>
     </div>
   </main>
 </div>
 
-{#if quitAsking}
-  <QuitDialog job={session.job} onStay={() => (quitAsking = false)} onQuit={quit} />
+{#if asking === 'quit'}
+  <ConfirmDialog
+    title="Close Argos?"
+    text={session.job === 'acquire'
+      ? 'The drive is still being copied. Closing now leaves the file unfinished.'
+      : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.'}
+    confirm="Close anyway"
+    keep="Keep running"
+    onConfirm={quit}
+    onKeep={() => (asking = null)}
+  />
+{:else if asking === 'skip'}
+  <ConfirmDialog
+    title="Skip saving?"
+    text="Pictures that were found and not saved yet will be lost. Finding them again means scanning the drive again."
+    confirm="Skip saving"
+    keep="Keep saving"
+    onConfirm={skip}
+    onKeep={() => (asking = null)}
+  />
 {/if}
 
 {#if settingsOpen}
@@ -337,7 +380,7 @@
   .window {
     --block-gap: clamp(0.5rem, 1.45vh, 1.1rem);
     --pane-pad: clamp(0.65rem, 1.6vh, 1.2rem);
-    --row-height: clamp(2rem, 3.5vh, 2.7rem);
+    --row-height: clamp(1.8rem, 3.5vh, 2.7rem);
     --ring-size: clamp(4.6rem, 14.5vh, 9.6rem);
     --ring-gap: clamp(1.5rem, 7vw, 5.5rem);
 
@@ -346,7 +389,7 @@
     flex-direction: column;
     height: 100%;
     background-color: var(--backdrop);
-    background-image: var(--backdrop-noise), var(--backdrop-glow);
+    background-image: var(--backdrop-glow);
     border: 1px solid var(--window-edge);
     border-radius: var(--window-radius);
     box-shadow: var(--window-shadow);
@@ -383,7 +426,7 @@
     align-items: center;
     gap: var(--block-gap);
     margin: 0 var(--window-inset) var(--window-inset);
-    padding: var(--pane-pad) clamp(0.9rem, 3vw, 2.3rem);
+    padding: var(--pane-pad) clamp(0.857rem, 3vw, 2.3rem);
     background: var(--main-surface);
     border: 1px solid var(--main-border);
     border-radius: var(--main-radius);
@@ -403,176 +446,15 @@
     flex-direction: column;
     gap: var(--block-gap);
     padding: var(--pane-pad) clamp(0.8rem, 2vw, 1.375rem);
-    background: var(--scanlines), var(--form-pane);
+    background: var(--form-pane);
     border: 1px solid var(--form-pane-border);
     border-radius: var(--pane-radius);
     box-shadow: var(--form-pane-shadow);
   }
 
-  /* Two cards, equal weight: neither job is the advanced one. */
-  .job {
-    display: flex;
-    gap: 0.5rem;
-  }
-
-  .job button {
-    position: relative;
-    display: flex;
-    flex: 1;
-    min-width: 0;
-    flex-direction: column;
-    gap: 0.14rem;
-    padding: 0.6rem 0.7rem;
-    text-align: left;
-    font: inherit;
-    color: var(--text);
-    background: var(--inset);
-    border: 1px solid var(--inset-border);
-    border-radius: var(--input-radius);
-    box-shadow: var(--inset-shadow);
-    cursor: pointer;
-  }
-
-  /* The band of light across the top of anything that can be pressed — on the
-     card that is chosen, and on that one only. On the other the fill is flat:
-     the same token the drive table's own ground is drawn with, so the two can
-     never drift apart, and what separates chosen from not is colour and edge
-     rather than texture. */
-  .job button::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    border-radius: inherit;
-    background: none;
-  }
-
-  .job button.on::after {
-    background: var(--specular);
-  }
-
-  .job button:hover:not(:disabled) {
-    background: var(--row-hover);
-    border-color: var(--inset-border-hover);
-  }
-
-  .job button:active:not(:disabled) {
-    background: var(--button-active);
-    box-shadow: var(--button-shadow-active);
-  }
-
-  .job button.on {
-    background: var(--row-selected);
-    border-color: var(--row-selected-border);
-    box-shadow: var(--row-selected-shadow);
-  }
-
-  .job button:disabled {
-    cursor: default;
-    color: var(--disabled-text);
-    opacity: var(--disabled-opacity);
-  }
-
-  .job .what {
-    font-size: var(--type-sm);
-  }
-
-  /* Two lines' worth whether the typeface takes one or two: a theme changes
-     the face, never where a control sits (`themes/contract.ts`). */
-  .job .why {
-    font-size: var(--type-2xs);
-    line-height: 1.35;
-    min-height: 2.7em;
-    color: var(--text-dim);
-  }
-
-  /* The button row. `main` centres its children, so this keeps the pair
-     centred as one unit rather than stacking them. */
   .controls {
     display: flex;
     align-items: center;
-    gap: 0.6rem;
-  }
-
-  /*
-   * Two of the three kinds of button this interface has, side by side.
-   *
-   * The one that runs the job wears the theme's action fill; suspending a run
-   * is a smaller decision than starting or abandoning one, so it wears the
-   * ordinary one — and the layout says so with the fill and the width rather
-   * than leaving two identical buttons to be told apart by their words.
-   */
-  .action {
-    position: relative;
-    flex: none;
-    width: 16.9rem;
-    padding: 0.94rem 0;
-    font-family: var(--font);
-    font-size: var(--type-lg);
-    color: var(--action-text);
-    background: var(--action);
-    text-shadow: var(--text-glow);
-    border: 1px solid var(--action-border);
-    border-radius: var(--button-radius);
-    box-shadow: var(--action-shadow);
-    cursor: pointer;
-  }
-
-  .action::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    border-radius: inherit;
-    background: var(--specular);
-  }
-
-  .action:hover:not(:disabled) {
-    background: var(--action-hover);
-    color: var(--action-text-hover);
-  }
-
-  .action:active:not(:disabled) {
-    background: var(--action-active);
-    color: var(--action-text-hover);
-    box-shadow: var(--action-shadow-active);
-  }
-
-  /* A button that cannot be pressed gives up the accent fill entirely and
-     wears the ordinary surface instead. Keeping the fill and dimming the ink
-     is what made the label vanish: pale grey text at half opacity over a
-     saturated blue reads at a contrast of one to one, and the button still
-     looks like the thing you are meant to press. */
-  .action:disabled {
-    color: var(--disabled-text);
-    background: var(--button);
-    border-color: var(--button-border);
-    cursor: not-allowed;
-    box-shadow: none;
-  }
-
-  /* The gloss goes with the fill. */
-  .action:disabled::after {
-    background: none;
-  }
-
-  .secondary {
-    width: 9.4rem;
-    color: var(--button-text);
-    background: var(--button);
-    border-color: var(--button-border);
-    box-shadow: var(--button-shadow);
-  }
-
-  .secondary:hover:not(:disabled) {
-    background: var(--button-hover);
-    border-color: var(--button-border-hover);
-    color: var(--button-text-hover);
-  }
-
-  .secondary:active:not(:disabled) {
-    background: var(--button-active);
-    box-shadow: var(--button-shadow-active);
-    color: var(--button-text-hover);
+    gap: var(--space-3);
   }
 </style>

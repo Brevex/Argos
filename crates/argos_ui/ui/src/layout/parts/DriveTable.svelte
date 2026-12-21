@@ -1,328 +1,230 @@
 <script lang="ts">
   /**
-   * Block one: the media a scan can be pointed at.
+   * Block one: what a job can be pointed at.
    *
    * Every column is copied from what the engine reported. This table decides
-   * nothing about a medium — not its class, not whether being mounted matters.
+   * nothing about a drive: not its class, not whether being mounted matters.
    * It repeats, because those are forensic judgements and they belong to the
    * engine (`A-SHELL-NO-DOMAIN`).
+   *
+   * An image file sits in the same list, because to the engine it is the same
+   * kind of source. Only its path is shown: nothing has read it yet, and
+   * nothing here may.
    */
   import type { Device } from '../../lib/dto';
-  import { bytes } from '../../lib/format';
+  import { bytes, kind } from '../../lib/format';
+  import Button from './Button.svelte';
+  import Radio from './Radio.svelte';
 
   let {
     devices,
+    images,
+    listing,
     selected,
     disabled,
-    refreshing,
     onSelect,
     onRefresh,
-    onConfig,
+    onOpenImage,
+    onSettings,
   }: {
     devices: Device[];
+    /** Paths of drive images opened in this window. */
+    images: string[];
+    /** Where the listing stands: an empty table means three different things. */
+    listing: 'reading' | 'failed' | 'read';
     selected: string;
     disabled: boolean;
-    refreshing: boolean;
     onSelect: (path: string) => void;
     onRefresh: () => void;
-    onConfig: () => void;
+    onOpenImage: () => void;
+    onSettings: () => void;
   } = $props();
+
+  const nothing = $derived.by(() => {
+    if (devices.length + images.length > 0) return '';
+    if (listing === 'reading') return 'Looking for drives…';
+    if (listing === 'failed') return 'The drives could not be listed. Refresh to try again.';
+    return 'No drives found. Connect one and refresh, or open an image file.';
+  });
 </script>
+
+{#snippet row(path: string, columns: { note: string | null; kind: string; size: string; device?: Device })}
+  <label class:selected={selected === path} class:disabled>
+    <Radio name="drive" value={path} checked={selected === path} {disabled} {onSelect} />
+
+    <span class="name" title={columns.note === null ? path : `${path}, ${columns.note}`}>
+      {path}
+      {#if columns.note !== null}<span class="model">{columns.note}</span>{/if}
+    </span>
+    <span class="kind">
+      {columns.kind}
+      <!-- A fact about the drive, so it stands beside the other one, where it
+           is read before the drive is chosen. What it means for a recovery is
+           the engine's to say. -->
+      {#if columns.device?.trim === 'enabled'}<span class="seal">TRIM</span>{/if}
+    </span>
+    <span class="size">{columns.size}</span>
+    <span class="mounted">
+      {#if columns.device && columns.device.mounts.length > 0}
+        <span
+          class="seal"
+          class:quiet={!columns.device.writableMount}
+          title={columns.device.mounts.join('\n')}
+        >
+          {columns.device.writableMount ? 'mounted, writable' : 'mounted read-only'}
+        </span>
+      {/if}
+    </span>
+  </label>
+{/snippet}
 
 <section>
   <header>
-    <h2>Select drive to scan</h2>
-    <button
-      class="refresh"
-      disabled={disabled || refreshing}
+    <h2 id="drive-heading">Drive</h2>
+    <Button
+      width="6.4rem"
+      disabled={disabled || listing === 'reading'}
       onclick={onRefresh}
-      title="Read the list of disks again"
+      title="Look for drives again"
     >
-      {refreshing ? 'Refreshing…' : 'Refresh'}
-    </button>
+      {listing === 'reading' ? 'Refreshing…' : 'Refresh'}
+    </Button>
+    <Button {disabled} onclick={onOpenImage} title="Use a copy of a drive saved in a file">
+      Open image…
+    </Button>
 
-    <button class="config" onclick={onConfig} title="Appearance">Config</button>
+    <!-- At the far end of the line, away from anything that touches a drive. -->
+    <span class="far"><Button onclick={onSettings}>Settings</Button></span>
   </header>
 
-  <div class="table" role="radiogroup" aria-label="Select drive to scan">
-    {#if devices.length === 0}
-      <p class="empty">
-        No disks listed. Enumeration needs no privileges, so an empty list means
-        this platform does not publish one — not that access was refused. A path
-        can still be typed, and a raw image file always works.
-      </p>
+  <div class="table" role="radiogroup" aria-labelledby="drive-heading">
+    {#if nothing !== ''}
+      <p class="empty">{nothing}</p>
     {/if}
 
     {#each devices as device (device.path)}
-      <button
-        class="row"
-        class:selected={selected === device.path}
-        role="radio"
-        aria-checked={selected === device.path}
-        {disabled}
-        onclick={() => onSelect(device.path)}
-      >
-        <span class="dot" aria-hidden="true"></span>
-
-        <span class="name">{device.path}</span>
-        <span class="kind">
-          {device.class}
-          <!--
-            The engine reported this medium trims. That is a fact about the
-            medium and it belongs beside the medium's class, which is the other
-            fact about it — not in a message under the statistics, where it
-            arrives after the drive has already been chosen. What it means for
-            a recovery is the engine's to say, and the engine says it.
-          -->
-          {#if device.trim === 'enabled'}
-            <span class="seal">TRIM</span>
-          {/if}
-        </span>
-        <span class="size">
-          {device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes)}
-        </span>
-
-        <span class="mounted">
-          {#if device.mounts.length > 0}
-            <span class="seal" class:quiet={!device.writableMount}>
-              {device.writableMount ? 'mounted, writable' : 'mounted read-only'}
-            </span>
-          {/if}
-        </span>
-      </button>
+      {@render row(device.path, {
+        note: device.model,
+        kind: kind(device.class),
+        size: device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes),
+        device,
+      })}
+    {/each}
+    {#each images as path (path)}
+      {@render row(path, { note: null, kind: 'image file', size: '' })}
     {/each}
   </div>
 </section>
 
 <style>
-  section {
-    display: flex;
-    flex-direction: column;
-  }
-
   header {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
-    margin-bottom: 0.625rem;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
   }
 
   h2 {
-    font-size: var(--type-md);
+    margin: 0;
+    margin-right: var(--space-2);
+    font-size: var(--type-sm);
     font-weight: 400;
     color: var(--heading);
-    margin: 0;
-    text-shadow: var(--text-glow);
   }
 
-  /* Opposite ends of one line: what re-reads the machine on the left, beside
-     the heading it belongs to, and what changes the window's appearance at the
-     far right, away from anything that touches a disk. */
-  .config {
+  .far {
     margin-left: auto;
   }
 
-  /* Both are the ordinary button — the same object as Browse and as the two in
-     a dialog. There is one of these in this interface, not four. */
-  .refresh,
-  .config {
-    position: relative;
-    /* Wide enough for the longer of the two labels, so pressing it does not
-       shift the heading beside it. */
-    min-width: 5.5rem;
-    padding: 0.25rem 0.75rem;
-    background: var(--button);
-    border: 1px solid var(--button-border);
-    border-radius: var(--button-radius);
-    box-shadow: var(--button-shadow);
-    color: var(--button-text);
-    font-family: var(--font);
-    font-size: var(--type-xs);
-    cursor: pointer;
-  }
-
-  .refresh::after,
-  .config::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    border-radius: inherit;
-    background: var(--specular);
-  }
-
-  .refresh:hover:not(:disabled),
-  .config:hover:not(:disabled) {
-    background: var(--button-hover);
-    border-color: var(--button-border-hover);
-    color: var(--button-text-hover);
-  }
-
-  .refresh:active:not(:disabled),
-  .config:active:not(:disabled) {
-    background: var(--button-active);
-    box-shadow: var(--button-shadow-active);
-    color: var(--button-text-hover);
-  }
-
-  .refresh:disabled {
-    cursor: not-allowed;
-    color: var(--disabled-text);
-    opacity: var(--disabled-opacity);
-  }
-
+  /* Four rows, whatever is in them, so nothing under the table moves when the
+     list arrives, and a scrollbar appears only for a fifth. */
   .table {
-    /* Rows have a set height and the list stops after four of them, so this
-       block is a known height on every window and a scrollbar appears only when
-       a machine has a fifth disk. The row height scales with the window, so the
-       block shrinks with everything else rather than forcing the window open.
-       The quarter-rem of slack absorbs the rounding a fractional row height
-       leaves behind, which is what would otherwise show a scrollbar for a list
-       that fits. */
-    max-height: calc(var(--row-height) * 4 + 0.25rem);
+    height: calc(var(--row-height) * 4 + 2px);
+    /* So the edge of a chosen row and the edge of the table are two lines with
+       a gap, and not one thick one. */
+    padding: 2px;
     border: 1px solid var(--inset-border);
     border-radius: var(--input-radius);
-    background: var(--scanlines), var(--inset);
+    background: var(--inset);
     box-shadow: var(--inset-shadow);
     overflow-y: auto;
   }
 
   .empty {
+    display: grid;
+    place-items: center;
+    height: 100%;
     margin: 0;
-    padding: 1rem 1.125rem;
-    font-size: var(--type-sm);
-    line-height: 1.5;
-    color: var(--text-faint);
-    max-width: var(--measure);
+    color: var(--text-dim);
   }
 
-  .row {
+  label {
     display: grid;
-    grid-template-columns: 1rem minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr) 8.6rem;
+    grid-template-columns: minmax(1rem, max-content) minmax(0, 2.3fr) minmax(0, 0.9fr) minmax(0, 0.6fr) 9rem;
     align-items: center;
-    gap: 0.875rem;
-    width: 100%;
-    height: var(--row-height);
-    padding: 0 1rem;
+    gap: var(--space-4);
+    /* A quarter of the table, less its share of the gap around the rows. */
+    height: calc(var(--row-height) - 1px);
+    padding: 0 var(--space-5);
+    color: var(--text);
     background: var(--row);
     border: 1px solid transparent;
     border-radius: var(--row-radius);
-    color: var(--text);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
   }
 
-  .row:hover:not(:disabled):not(.selected) {
+  label:hover:not(.disabled, .selected) {
     background: var(--row-hover);
+    border-color: var(--row-hover-border);
   }
 
-  .row:active:not(:disabled):not(.selected) {
-    background: var(--row-selected);
-  }
-
-  .row:disabled {
-    cursor: not-allowed;
-    color: var(--disabled-text);
-  }
-
-  .row.selected {
+  label.selected {
+    color: var(--row-selected-text);
     background: var(--row-selected);
     border-color: var(--row-selected-border);
     box-shadow: var(--row-selected-shadow);
   }
 
-  .row:focus-visible {
+  label:has(:focus-visible) {
     outline: var(--focus-outline);
     outline-offset: -3px;
   }
 
-  /*
-   * The mark on the drive that will be read, in whichever of the two shapes
-   * the theme draws one.
-   *
-   * `dot` is a ring that fills; `radio` is the bevelled well of a desktop that
-   * cut its controls into the surface; `bracket` is the caret a character
-   * display put beside the current line, because it had nothing else to put
-   * there. Same control, same place, same size.
-   */
-  .dot {
-    width: 0.81rem;
-    height: 0.81rem;
-    justify-self: center;
-    border-radius: 50%;
-    border: 1.4px solid var(--choice-border);
-    background: var(--choice);
-    box-shadow: var(--choice-shadow);
-  }
-
-  .row.selected .dot {
-    border-color: var(--choice-border-selected);
-    background: var(--choice-mark);
-  }
-
-  :global(html[data-choice='dot']) .dot {
-    background: transparent;
-  }
-
-  :global(html[data-choice='dot']) .row.selected .dot {
-    background: var(--choice-mark);
-  }
-
-  /* A well with a bead in it. The whole drawing — the bead, its rim and the
-     well behind it — is the theme's, because a bevelled desktop's radio is a
-     different object from a flat one's dot. */
-  :global(html[data-choice='radio']) .row.selected .dot {
-    background: var(--choice-mark);
-  }
-
-  :global(html[data-choice='bracket']) .dot {
-    width: auto;
-    height: auto;
-    border: 0;
-    border-radius: 0;
-    background: none;
-    box-shadow: none;
-    justify-self: start;
-    font-family: var(--font);
-    font-size: var(--type-md);
-    line-height: 1;
-    color: transparent;
-  }
-
-  :global(html[data-choice='bracket']) .dot::before {
-    content: '>';
-    white-space: pre;
-  }
-
-  :global(html[data-choice='bracket']) .row:hover .dot {
-    color: var(--text-faint);
-  }
-
-  :global(html[data-choice='bracket']) .row.selected .dot {
-    color: var(--accent-strong);
-    text-shadow: var(--text-glow);
+  label.selected:has(:focus-visible) {
+    outline-color: currentColor;
   }
 
   .name {
-    font-size: var(--type-md);
-    text-shadow: var(--text-glow);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .model {
+    margin-left: var(--space-3);
+  }
+
+  .model,
   .kind,
   .size {
-    font-size: var(--type-md);
     color: var(--text-dim);
+  }
+
+  /* The whole row, or a viewer reads half of it as still available. The one
+     being worked on keeps its ink: it is what the figures below are about. */
+  .disabled:not(.selected) :is(.name, .model, .kind, .size) {
+    color: var(--disabled-text);
   }
 
   .kind {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
-    min-width: 0;
+    gap: var(--space-3);
+    white-space: nowrap;
+  }
+
+  .size {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
   }
 
   .mounted {
@@ -332,32 +234,41 @@
   }
 
   /*
-   * A seal: one fact the operating system reported about this medium, said in
-   * the fewest words it can be said in and sitting beside the other facts
-   * about it.
-   *
-   * Two weights. The loud one is for what bears on whether a recovery can be
-   * trusted — a medium that trims, a medium the system is writing to while it
-   * is read. The quiet one describes the medium and asks nothing.
+   * A seal: one fact the operating system reported about this drive, in the
+   * fewest words. The loud one bears on whether a recovery can be trusted; the
+   * quiet one describes the drive and asks nothing.
    */
   .seal {
     flex: none;
-    padding: 0.05rem 0.36rem;
-    font-size: var(--type-2xs);
+    padding: 0 var(--space-2);
+    font-size: var(--type-xs);
     line-height: 1.5;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: var(--badge-text);
     background: var(--badge);
     border: 1px solid var(--badge-border);
     border-radius: var(--badge-radius);
-    text-shadow: var(--text-glow);
   }
 
   .seal.quiet {
     color: var(--badge-quiet-text);
     background: var(--badge-quiet);
     border-color: var(--badge-quiet-border);
+  }
+
+  .disabled:not(.selected) .seal {
+    color: var(--disabled-text);
+    background: none;
+    border-color: var(--button-border-disabled);
+  }
+
+  /* One ink on the chosen row, whatever the theme filled it with. */
+  .selected :is(.model, .kind, .size, .seal) {
+    color: inherit;
+  }
+
+  .selected .seal {
+    background: none;
+    border-color: color-mix(in srgb, currentColor 45%, transparent);
   }
 </style>

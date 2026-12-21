@@ -514,6 +514,7 @@ fn a_coarser_grid_costs_proportionally_fewer_hypotheses() {
             &mut scratch,
         )
         .expect("in-memory read")
+        .cost
         .hypotheses
     };
 
@@ -523,4 +524,40 @@ fn a_coarser_grid_costs_proportionally_fewer_hypotheses() {
         coarse * 4 < fine,
         "an eight-times coarser grid must cost far fewer hypotheses: {coarse} against {fine}"
     );
+}
+
+/// A frame that declares restart markers must be reported as declaring them,
+/// and one that does not must not.
+///
+/// The count of fragmented candidates carrying restart markers is the ceiling
+/// on any recovery technique that resynchronizes on them, and it is read off
+/// this field. A field that silently answered zero would report that ceiling as
+/// nothing on every medium, and no failure anywhere would say so.
+#[test]
+fn a_broken_candidate_reports_whether_its_frame_declares_restart_markers() {
+    /// MCU rows between markers, as a camera that writes them sets it.
+    const INTERVAL: u16 = 4;
+
+    for (name, image, expected) in [
+        (
+            "with restarts",
+            argos_carve::fixture::photo_jpeg_with_restarts(
+                320,
+                240,
+                0x5EED_0000_0000_0007,
+                INTERVAL,
+            ),
+            true,
+        ),
+        ("without", jpeg_image(), false),
+    ] {
+        let layout = fragmented(96 * BLOCK, &image, &[4 * BLOCK, 24 * BLOCK], BLOCK);
+        let broken = broken_at(&layout, layout.extents[0].start, Format::Jpeg);
+        assert_eq!(
+            broken.restarts > 0,
+            expected,
+            "{name}: the frame declares {} as its restart interval",
+            broken.restarts
+        );
+    }
 }
