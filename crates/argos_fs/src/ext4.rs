@@ -11,13 +11,14 @@
 //! copies* of those inode-table blocks, whose extent trees are intact — that
 //! is where deleted extents come from, at tier `JournalResidue`.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
 use argos_core::{ByteOffset, ByteRange, Confidence};
 
 use crate::{DeletedFile, FsError, FsKind, Timestamps};
-use crate::{read_at, u16_le, u32_be, u32_le};
+use crate::{each_once, read_at, u16_le, u32_be, u32_le};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
@@ -42,12 +43,16 @@ const MODE_DIRECTORY: u16 = 0x4000;
 const EXTENT_MAGIC: u16 = 0xF30A;
 
 /// Maximum extent-tree depth the walker follows. The format caps real trees
-/// at 5 levels; deeper is corrupt, and the bound makes cycles terminate.
+/// at 5 levels; deeper is corrupt.
 const MAX_EXTENT_DEPTH: u16 = 5;
 
-/// Maximum entries honoured in one extent node, independent of the on-disk
-/// count: a 4 KiB block holds at most (4096-12)/12 = 340 entries.
-const MAX_EXTENT_ENTRIES: u16 = 340;
+/// Bytes of one extent-tree entry, and of the header before the first.
+/// Source: ext4 `ext4_extent`, `ext4_extent_idx` and `ext4_extent_header`.
+const EXTENT_ENTRY_BYTES: usize = 12;
+
+/// Longest extent that holds content, in blocks; a larger length marks space
+/// allotted and never written. Source: ext4 `EXT_INIT_MAX_LEN`.
+const MAX_EXTENT_BLOCKS: u16 = 32_768;
 
 /// jbd2 block header magic (big-endian). Source: jbd2 `journal_header_t`.
 const JBD2_MAGIC: u32 = 0xC03B_3998;
@@ -60,7 +65,7 @@ const JBD2_FLAG_SAME_UUID: u32 = 2;
 const JBD2_FLAG_LAST_TAG: u32 = 8;
 
 /// Cap on journal blocks walked, so a crafted journal cannot spin forever.
-const MAX_JOURNAL_BLOCKS: u64 = 1 << 20;
+const MAX_JOURNAL_BLOCKS: usize = 1 << 20;
 
 /// Cap on block groups walked. A 1 KiB-block filesystem tops out near 512 Ki
 /// groups at the format's maximum size; a superblock claiming more has
@@ -68,9 +73,13 @@ const MAX_JOURNAL_BLOCKS: u64 = 1 << 20;
 /// directly by two unvalidated fields (A-UNTRUSTED-ONDISK).
 const MAX_GROUPS: u64 = 1 << 20;
 
-/// Cap on filesystem blocks collected from one extent tree, bounding the
-/// block list a crafted inode can grow before any walk limit applies.
-const MAX_TREE_BLOCKS: usize = 1 << 20;
+/// Cap on extent-tree entries read outside the inodes of one volume.
+///
+/// Copies of an inode share the blocks of its tree, so these are read again for
+/// every copy, and one budget for all of them is what stops a few crafted
+/// blocks from standing for any amount of work or memory. It is room for some
+/// twelve thousand files of 340 extents each, the most one 4 KiB block holds.
+const MAX_TREE_ENTRIES: usize = 1 << 22;
 
 /// Geometry of an ext filesystem, parsed from its superblock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,41 +357,36 @@ impl Ext4 {
         &self,
         src: &mut R,
     ) -> Result<Vec<DeletedFile>, FsError> {
-        let Some(journal_blocks) = self.journal_extents(src)? else {
-            return Ok(Vec::new());
+        let mut budget = MAX_TREE_ENTRIES;
+        let journal = each_once(self.journal_extents(src, &mut budget)?);
+        let tables = self.inode_tables(src)?;
+        let table_blocks = u64::from(self.inodes_per_group)
+            .saturating_mul(u64::from(self.inode_bytes))
+            .div_ceil(self.block_bytes);
+        // The tables all have one length, so the last that begins at or before
+        // a block is the one that holds it, if any does.
+        let in_a_table = |block: u64| {
+            let after = tables.partition_point(|&start| start <= block);
+            after > 0 && block - tables[after - 1] < table_blocks
         };
-        // Map every inode-table block to (group, index) so a journalled copy
-        // can be interpreted as inodes.
-        let mut tables = Vec::new();
-        let group_count = self
-            .block_count
-            .div_ceil(u64::from(self.blocks_per_group))
-            .min(MAX_GROUPS);
-        for group in 0..u32::try_from(group_count).unwrap_or(u32::MAX) {
-            if let Some(start) = self.inode_table_block(src, group)? {
-                let blocks = u64::from(self.inodes_per_group)
-                    .saturating_mul(u64::from(self.inode_bytes))
-                    .div_ceil(self.block_bytes);
-                tables.push((group, start, blocks));
-            }
-        }
 
         let mut found = Vec::new();
         let mut header = Vec::new();
         let mut payload = Vec::new();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
-
-        let mut walked = 0_u64;
-        let mut index = 0_usize;
-        while index < journal_blocks.len() && walked < MAX_JOURNAL_BLOCKS {
-            let Some(at) = self.block_at(journal_blocks[index]) else {
-                break;
-            };
-            if !read_at(src, at.get(), block_len, &mut header)? {
+        let mut blocks = journal
+            .iter()
+            .flat_map(|extent| {
+                (0..extent.len.div_ceil(self.block_bytes)).filter_map(|index| {
+                    let delta = index.checked_mul(self.block_bytes)?;
+                    extent.start.get().checked_add(delta)
+                })
+            })
+            .take(MAX_JOURNAL_BLOCKS);
+        while let Some(at) = blocks.next() {
+            if !read_at(src, at, block_len, &mut header)? {
                 break;
             }
-            walked += 1;
-            index += 1;
             if u32_be(&header, 0) != Some(JBD2_MAGIC)
                 || u32_be(&header, 4) != Some(JBD2_DESCRIPTOR_BLOCK)
             {
@@ -390,63 +394,67 @@ impl Ext4 {
             }
             // Tags map the data blocks that follow, in order.
             for target in descriptor_targets(&header) {
-                if index >= journal_blocks.len() {
-                    break;
-                }
-                let Some(data_at) = self.block_at(journal_blocks[index]) else {
+                let Some(at) = blocks.next() else {
                     break;
                 };
-                index += 1;
-                walked += 1;
-                if !tables.iter().any(|&(_, start, blocks)| {
-                    start
-                        .checked_add(blocks)
-                        .is_some_and(|end| (start..end).contains(&target))
-                }) {
+                if !in_a_table(target) {
                     continue;
                 }
-                if !read_at(src, data_at.get(), block_len, &mut payload)? {
+                if !read_at(src, at, block_len, &mut payload)? {
                     break;
                 }
                 // The journalled block is a stale copy of an inode-table
                 // block: every slot in it is an inode as it was before the
                 // deletion, extent tree intact.
-                let inodes_per_block = self.block_bytes / u64::from(self.inode_bytes);
-                for slot in 0..inodes_per_block {
-                    let at = usize::try_from(slot * u64::from(self.inode_bytes)).unwrap_or(0);
-                    let Some(raw) = payload.get(at..at + usize::from(self.inode_bytes)) else {
-                        break;
-                    };
+                for (slot, raw) in payload
+                    .chunks_exact(usize::from(self.inode_bytes))
+                    .enumerate()
+                {
                     // Inode numbers are one-based within the table.
-                    if let Some(file) = self.deleted_from_inode(src, raw, slot + 1) {
-                        found.push(file);
-                    }
+                    let number = slot as u64 + 1;
+                    found.extend(self.deleted_from_inode(src, raw, number, &mut budget));
                 }
             }
         }
         Ok(found)
     }
 
-    /// Block numbers making up the journal file, from its inode.
-    fn journal_extents<R: Read + Seek>(&self, src: &mut R) -> Result<Option<Vec<u64>>, FsError> {
+    /// First blocks of every group's inode table, in ascending order.
+    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<u64>, FsError> {
+        let groups = self
+            .block_count
+            .div_ceil(u64::from(self.blocks_per_group))
+            .min(MAX_GROUPS);
+        let mut tables = Vec::new();
+        for group in 0..u32::try_from(groups).unwrap_or(u32::MAX) {
+            tables.extend(self.inode_table_block(src, group)?);
+        }
+        tables.sort_unstable();
+        Ok(tables)
+    }
+
+    /// Where the journal file lies, from its inode. Empty when that inode
+    /// cannot be read or is not one.
+    fn journal_extents<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        budget: &mut usize,
+    ) -> Result<Vec<ByteRange>, FsError> {
         let group = (self.journal_inode - 1) / self.inodes_per_group;
         let index = (self.journal_inode - 1) % self.inodes_per_group;
         let Some(table) = self.inode_table_block(src, group)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(at) = self.block_at(table).and_then(|base| {
             base.checked_add(u64::from(index).checked_mul(u64::from(self.inode_bytes))?)
         }) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let mut buf = Vec::new();
-        if !read_at(src, at.get(), usize::from(self.inode_bytes), &mut buf)? {
-            return Ok(None);
+        let mut inode = Vec::new();
+        if !read_at(src, at.get(), usize::from(self.inode_bytes), &mut inode)? {
+            return Ok(Vec::new());
         }
-        let Some(extents) = extent_tree_blocks(&buf, self, src)? else {
-            return Ok(None);
-        };
-        Ok(Some(extents))
+        self.extents(src, &inode, budget)
     }
 
     /// Interprets a journalled inode copy: a deleted file keeps its extent
@@ -456,6 +464,7 @@ impl Ext4 {
         src: &mut R,
         raw: &[u8],
         inode_number: u64,
+        budget: &mut usize,
     ) -> Option<DeletedFile> {
         let links = u16_le(raw, 26)?;
         let dtime = u32_le(raw, 20)?;
@@ -464,12 +473,9 @@ impl Ext4 {
         if mode & 0xF000 != 0x8000 || links != 0 || dtime == 0 {
             return None;
         }
-        let size = u64::from(u32_le(raw, 4)?) | (u64::from(u32_le(raw, 108)?) << 32);
-        if size == 0 {
-            return None;
-        }
-        let extents = self.tree_extents(src, raw, size).ok().flatten()?;
-        if extents.is_empty() {
+        let size = inode_size(raw)?;
+        let extents = self.extents(src, raw, budget).ok()?;
+        if size == 0 || extents.is_empty() {
             return None;
         }
         Some(DeletedFile {
@@ -486,194 +492,109 @@ impl Ext4 {
         })
     }
 
-    /// An inode's extent tree, as absolute byte ranges in file order.
+    /// Where an inode's content lies, in file order.
     ///
-    /// The tree is inline while a file has few enough extents to fit in the
-    /// inode; past that ext4 pushes them into index blocks, and a file with a
-    /// deep tree is a heavily fragmented one — exactly the file this whole
-    /// stage exists to recover. Reading only the inline case dropped those
-    /// silently.
+    /// The extents are inside the inode while a file has few of them; past that
+    /// ext4 moves them out into blocks of their own, so a file with a deep tree
+    /// is a heavily fragmented one, which is what this stage exists to recover.
     ///
-    /// Every node is checked for the extent magic and a depth below its
-    /// parent's, so a crafted tree cannot descend for ever; the walk is bounded
-    /// by [`MAX_EXTENT_DEPTH`] and [`MAX_TREE_BLOCKS`] besides
-    /// (`A-UNTRUSTED-ONDISK`).
-    fn tree_extents<R: Read + Seek>(
+    /// The tree is read as far as it holds together: what follows a node that
+    /// cannot be read would land at the wrong place in the file. A crafted one
+    /// ends as well, because each level is one below the last, a block is one
+    /// node of one tree, no file is larger than its volume, and `budget` is
+    /// shared by every tree of the volume (`A-UNTRUSTED-ONDISK`).
+    fn extents<R: Read + Seek>(
         &self,
         src: &mut R,
         inode: &[u8],
-        size: u64,
-    ) -> Result<Option<Vec<ByteRange>>, FsError> {
-        let Some(body) = inode.get(40..100) else {
-            return Ok(None);
+        budget: &mut usize,
+    ) -> Result<Vec<ByteRange>, FsError> {
+        let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
+        let mut tree = ExtentTree {
+            extents: Vec::new(),
+            missing: inode_size(inode).unwrap_or(0).min(volume_bytes),
+            pending: Vec::new(),
+            nodes: BTreeSet::new(),
         };
-        if u16_le(body, 0) != Some(EXTENT_MAGIC) {
-            return Ok(None);
-        }
-        let Some(depth) = u16_le(body, 6).filter(|depth| *depth <= MAX_EXTENT_DEPTH) else {
-            return Ok(None);
-        };
-        let mut out = Vec::new();
-        let mut remaining = size;
-        let mut nodes = 0_usize;
-        self.walk_extent_node(src, body, depth, &mut remaining, &mut nodes, &mut out)?;
-        Ok(Some(out))
-    }
-
-    /// Appends one extent node's ranges, descending into index nodes.
-    fn walk_extent_node<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        node: &[u8],
-        depth: u16,
-        remaining: &mut u64,
-        nodes: &mut usize,
-        out: &mut Vec<ByteRange>,
-    ) -> Result<(), FsError> {
-        let Some(entries) = u16_le(node, 2).map(|count| count.min(MAX_EXTENT_ENTRIES)) else {
-            return Ok(());
-        };
-        if depth == 0 {
-            for index in 0..usize::from(entries) {
-                let at = 12 + index * 12;
-                let (Some(len), Some(start_hi), Some(start_lo)) = (
-                    u16_le(node, at + 4),
-                    u16_le(node, at + 6),
-                    u32_le(node, at + 8),
-                ) else {
-                    break;
-                };
-                // Lengths above 32768 mark uninitialized extents (no content).
-                if len == 0 || len > 32768 || *remaining == 0 {
-                    continue;
-                }
-                let block = u64::from(start_lo) | (u64::from(start_hi) << 32);
-                let (Some(bytes), Some(at)) = (
-                    u64::from(len)
-                        .checked_mul(self.block_bytes)
-                        .map(|bytes| bytes.min(*remaining)),
-                    self.block_at(block),
-                ) else {
-                    break;
-                };
-                out.push(ByteRange::new(at, bytes));
-                *remaining = remaining.saturating_sub(bytes);
-            }
-            return Ok(());
+        let root = inode.get(40..100).unwrap_or_default();
+        let depth = u16_le(root, 6).filter(|depth| *depth <= MAX_EXTENT_DEPTH);
+        if depth.is_none_or(|depth| tree.absorb(self, root, depth).is_none()) {
+            return Ok(Vec::new());
         }
 
-        let mut child = Vec::new();
+        let mut node = Vec::new();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
-        for index in 0..usize::from(entries) {
-            if *nodes >= MAX_TREE_BLOCKS {
-                break;
-            }
-            *nodes += 1;
-            let at = 12 + index * 12;
-            let (Some(lo), Some(hi)) = (u32_le(node, at + 4), u16_le(node, at + 8)) else {
-                break;
-            };
-            let Some(child_at) = self.block_at(u64::from(lo) | (u64::from(hi) << 32)) else {
-                break;
-            };
-            if !read_at(src, child_at.get(), block_len, &mut child)? {
-                break;
-            }
-            // A child must be an extent node one level shallower than its
-            // parent; anything else is not this tree.
-            if u16_le(&child, 0) != Some(EXTENT_MAGIC) || u16_le(&child, 6) != Some(depth - 1) {
+        while let Some((block, depth)) = tree.pending.pop()
+            && tree.missing > 0
+            && *budget > 0
+            && let Some(at) = self.block_at(block)
+            && read_at(src, at.get(), block_len, &mut node)?
+            && let Some(entries) = tree.absorb(self, &node, depth)
+        {
+            *budget = budget.saturating_sub(entries + 1);
+        }
+        Ok(tree.extents)
+    }
+}
+
+/// An extent tree part-way through being read.
+struct ExtentTree {
+    /// The file so far.
+    extents: Vec<ByteRange>,
+    /// Bytes of the file no extent has covered yet.
+    missing: u64,
+    /// Blocks of the nodes still to read and the depth each must state, the
+    /// next one last.
+    pending: Vec<(u64, u16)>,
+    /// Every block some node has named as another.
+    nodes: BTreeSet<u64>,
+}
+
+impl ExtentTree {
+    /// Takes one node's entries: extents at the bottom, more nodes above it.
+    ///
+    /// Returns how many there were; `None` when `node` is not an extent node of
+    /// that depth.
+    fn absorb(&mut self, fs: &Ext4, node: &[u8], depth: u16) -> Option<usize> {
+        if u16_le(node, 0)? != EXTENT_MAGIC || u16_le(node, 6)? != depth {
+            return None;
+        }
+        let count = usize::from(u16_le(node, 2)?);
+        let (entries, _) = node
+            .get(EXTENT_ENTRY_BYTES..)?
+            .as_chunks::<EXTENT_ENTRY_BYTES>();
+        let entries = &entries[..count.min(entries.len())];
+        let listed = self.pending.len();
+        for entry in entries {
+            if depth > 0 {
+                // An index entry: the child's block, low half first.
+                let block = u64::from(u32_le(entry, 4)?) | (u64::from(u16_le(entry, 8)?) << 32);
+                if self.nodes.insert(block) {
+                    self.pending.push((block, depth - 1));
+                }
                 continue;
             }
-            let owned = std::mem::take(&mut child);
-            self.walk_extent_node(src, &owned, depth - 1, remaining, nodes, out)?;
-            child = owned;
-        }
-        Ok(())
-    }
-}
-
-/// Block numbers an inode's depth-0 extent tree covers (used for the journal
-/// file itself, whose tree may be one level deep).
-fn extent_tree_blocks<R: Read + Seek>(
-    inode: &[u8],
-    fs: &Ext4,
-    src: &mut R,
-) -> Result<Option<Vec<u64>>, FsError> {
-    let Some(body) = inode.get(40..100) else {
-        return Ok(None);
-    };
-    if u16_le(body, 0) != Some(EXTENT_MAGIC) {
-        return Ok(None);
-    }
-    let Some(entries) = u16_le(body, 2).map(|n| n.min(MAX_EXTENT_ENTRIES)) else {
-        return Ok(None);
-    };
-    let Some(depth) = u16_le(body, 6) else {
-        return Ok(None);
-    };
-    if depth > MAX_EXTENT_DEPTH {
-        return Ok(None);
-    }
-
-    let mut blocks = Vec::new();
-    if depth == 0 {
-        collect_leaf(body, entries, &mut blocks);
-        return Ok(Some(blocks));
-    }
-
-    // One index level: each entry points at a leaf block.
-    let mut node = Vec::new();
-    let block_len = usize::try_from(fs.block_bytes).unwrap_or(4096);
-    for index in 0..usize::from(entries) {
-        let at = 12 + index * 12;
-        let (Some(lo), Some(hi)) = (u32_le(body, at + 4), u16_le(body, at + 8)) else {
-            break;
-        };
-        let leaf_block = u64::from(lo) | (u64::from(hi) << 32);
-        let Some(leaf_at) = fs.block_at(leaf_block) else {
-            break;
-        };
-        if !read_at(src, leaf_at.get(), block_len, &mut node)? {
-            break;
-        }
-        if u16_le(&node, 0) != Some(EXTENT_MAGIC) || u16_le(&node, 6) != Some(0) {
-            continue;
-        }
-        let leaf_entries = u16_le(&node, 2).unwrap_or(0).min(MAX_EXTENT_ENTRIES);
-        collect_leaf(&node, leaf_entries, &mut blocks);
-    }
-    Ok(Some(blocks))
-}
-
-/// Appends every filesystem block a depth-0 extent node covers, up to
-/// [`MAX_TREE_BLOCKS`] in total.
-fn collect_leaf(node: &[u8], entries: u16, out: &mut Vec<u64>) {
-    for index in 0..usize::from(entries) {
-        if out.len() >= MAX_TREE_BLOCKS {
-            return;
-        }
-        let at = 12 + index * 12;
-        let (Some(len), Some(hi), Some(lo)) = (
-            u16_le(node, at + 4),
-            u16_le(node, at + 6),
-            u32_le(node, at + 8),
-        ) else {
-            return;
-        };
-        if len == 0 || len > 32768 {
-            continue;
-        }
-        let start = u64::from(lo) | (u64::from(hi) << 32);
-        for block in 0..u64::from(len) {
-            let Some(number) = start.checked_add(block) else {
-                return;
-            };
-            if out.len() >= MAX_TREE_BLOCKS {
-                return;
+            // An extent: its length, then its first block, high half first.
+            let blocks = u16_le(entry, 4)?;
+            let block = u64::from(u32_le(entry, 8)?) | (u64::from(u16_le(entry, 6)?) << 32);
+            if blocks == 0 || blocks > MAX_EXTENT_BLOCKS || self.missing == 0 {
+                continue;
             }
-            out.push(number);
+            let bytes = u64::from(blocks)
+                .checked_mul(fs.block_bytes)?
+                .min(self.missing);
+            self.extents
+                .push(ByteRange::new(fs.block_at(block)?, bytes));
+            self.missing -= bytes;
         }
+        self.pending[listed..].reverse();
+        Some(entries.len())
     }
+}
+
+/// Bytes of content an inode states.
+fn inode_size(inode: &[u8]) -> Option<u64> {
+    Some(u64::from(u32_le(inode, 4)?) | (u64::from(u32_le(inode, 108)?) << 32))
 }
 
 /// Descriptor-block tag targets, in the order their data blocks follow.

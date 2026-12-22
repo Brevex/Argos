@@ -22,6 +22,7 @@
 //! panicking (A-UNTRUSTED-ONDISK, A-PARSER-SAFE).
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -277,6 +278,29 @@ pub(crate) fn read_at<R: Read + Seek>(
     }
     buf.truncate(filled);
     Ok(filled == len)
+}
+
+/// `extents` without the ones that overlap an earlier one.
+///
+/// A filesystem allots each block of its own tables to one place in them. One
+/// whose table claims the same blocks twice is damaged or crafted, and what
+/// they hold is read once however often it is claimed.
+pub(crate) fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
+    // Where every extent kept so far begins and ends. They are disjoint, so of
+    // those that begin before a new one ends, only the last can reach into it.
+    let mut kept: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
+    extents.retain(|extent| {
+        let end = extent.end_saturating();
+        let apart = kept
+            .range(..end)
+            .next_back()
+            .is_none_or(|(_, &before)| before <= extent.start);
+        if apart {
+            kept.insert(extent.start, end);
+        }
+        apart
+    });
+    extents
 }
 
 /// UTF-16LE decode with a documented cap, for names read off the medium.

@@ -12,6 +12,7 @@
 //! result is only tier `FsMetadata` once a validator confirms it; until then
 //! it carries the reassembly tier so nothing is overstated.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
@@ -78,7 +79,7 @@ const MAX_DIRECTORY_DEPTH: usize = 16;
 
 /// Bytes of one directory the walk will read before it stops following the
 /// chain. A directory larger than this is not one.
-const MAX_DIRECTORY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DIRECTORY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Geometry of a FAT32 or exFAT volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,27 +237,20 @@ impl Fat {
         src: &mut R,
     ) -> Result<Vec<DeletedFile>, FsError> {
         let mut out = Vec::new();
-        let mut seen: Vec<u64> = Vec::new();
+        let mut read = BTreeSet::new();
+        let mut directories = 0_usize;
         // Breadth first from the root, so a volume whose depth ceiling is
         // reached still yields the directories nearest it — where a person's
         // own folders are, rather than the deepest branch of one of them.
-        let mut queue: Vec<(u64, usize)> = vec![(self.root_cluster, 0)];
-        let mut at = 0_usize;
-        let mut directories = 0_usize;
-
-        while at < queue.len() && directories < MAX_DIRECTORIES {
-            let (cluster, depth) = queue[at];
-            at += 1;
-            if seen.contains(&cluster) {
-                continue;
-            }
-            seen.push(cluster);
-            directories += 1;
-
-            let bytes = self.read_chain(src, cluster)?;
+        let mut queue = VecDeque::from([(self.root_cluster, 0)]);
+        while directories < MAX_DIRECTORIES
+            && let Some((cluster, depth)) = queue.pop_front()
+        {
+            let bytes = self.read_chain(src, cluster, &mut read)?;
             if bytes.is_empty() {
                 continue;
             }
+            directories += 1;
             out.extend(self.deleted_in_directory(&bytes));
             if depth < MAX_DIRECTORY_DEPTH {
                 queue.extend(
@@ -274,36 +268,32 @@ impl Fat {
     /// The chain is intact for a directory that still exists, which is what
     /// makes this different from recovering a deleted *file*: the entries
     /// naming deleted files live in directories the filesystem still tracks.
-    /// A chain that runs past [`MAX_DIRECTORY_BYTES`], repeats a cluster or
-    /// points outside the volume stops there rather than being followed
+    /// A chain that runs past [`MAX_DIRECTORY_BYTES`] or points outside the
+    /// volume stops there rather than being followed. So does one that reaches
+    /// a cluster in `read`, which holds every cluster this volume's walk has
+    /// been through: a cluster belongs to one chain, so a table that puts it in
+    /// two is corrupt, and what it holds has been taken already
     /// (`A-UNTRUSTED-ONDISK`).
-    fn read_chain<R: Read + Seek>(&self, src: &mut R, first: u64) -> Result<Vec<u8>, FsError> {
+    fn read_chain<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        first: u64,
+        read: &mut BTreeSet<u64>,
+    ) -> Result<Vec<u8>, FsError> {
         let mut out = Vec::new();
         let mut piece = Vec::new();
-        let mut cluster = first;
-        let mut visited = 0_u64;
-        let step = usize::try_from(self.cluster_bytes).unwrap_or(0);
-        let ceiling = MAX_DIRECTORY_BYTES / self.cluster_bytes.max(1);
-
-        while visited < ceiling && cluster >= 2 {
-            let Some(offset) = self.cluster_at(cluster) else {
-                break;
-            };
-            if offset.get() >= self.volume_offset.get().saturating_add(self.volume_bytes) {
-                break;
-            }
-            if step == 0 || !read_at(src, offset.get(), step, &mut piece)? {
-                break;
-            }
+        let volume_end = self.volume_offset.get().saturating_add(self.volume_bytes);
+        let step = usize::try_from(self.cluster_bytes).unwrap_or(usize::MAX);
+        let mut next = Some(first);
+        while let Some(cluster) = next
+            && out.len().saturating_add(step) <= MAX_DIRECTORY_BYTES
+            && let Some(offset) = self.cluster_at(cluster)
+            && offset.get() < volume_end
+            && read.insert(cluster)
+            && read_at(src, offset.get(), step, &mut piece)?
+        {
             out.extend_from_slice(&piece);
-            visited += 1;
-            match self.next_cluster(src, cluster)? {
-                // A chain that loops back on itself is corrupt, and following
-                // it would read the same directory for as long as the ceiling
-                // allowed.
-                Some(next) if next != cluster => cluster = next,
-                _ => break,
-            }
+            next = self.next_cluster(src, cluster)?;
         }
         Ok(out)
     }

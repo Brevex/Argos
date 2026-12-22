@@ -101,10 +101,6 @@ const STRIPED_PROFILES: u64 = (1 << 3) | (1 << 6) | (1 << 7) | (1 << 8);
 const MODE_FORMAT_MASK: u32 = 0xF000;
 const MODE_REGULAR: u32 = 0x8000;
 
-/// Maximum B-tree depth walked. Source: `BTRFS_MAX_LEVEL`. Deeper is corrupt,
-/// and the bound is what makes a crafted cycle terminate (A-UNTRUSTED-ONDISK).
-const MAX_TREE_DEPTH: u32 = 8;
-
 /// Maximum tree blocks read in one recovery, independent of on-disk counts.
 const MAX_NODES: usize = 65_536;
 
@@ -114,12 +110,19 @@ const MAX_QUEUED: usize = 8_192;
 /// Maximum records of each kind kept from one generation (A-BOUNDED-ALLOC).
 const MAX_RECORDS: usize = 1 << 16;
 
+/// Maximum extents kept from one generation, over all of its files
+/// (A-BOUNDED-ALLOC).
+const MAX_EXTENTS: usize = 64 * MAX_RECORDS;
+
 /// Maximum chunk-map entries. A real volume holds tens; the bound stops a
 /// crafted chunk tree growing the map without limit (A-BOUNDED-ALLOC).
 const MAX_CHUNKS: usize = 8_192;
 
 /// Maximum stripes honoured in one chunk, independent of its `num_stripes`.
 const MAX_STRIPES: usize = 128;
+
+/// Bytes of the largest `btrfs_chunk` honoured.
+const MAX_CHUNK_BYTES: usize = CHUNK_STRIPES_AT + MAX_STRIPES * STRIPE_BYTES;
 
 /// Maximum extents accumulated for one file (A-BOUNDED-ALLOC).
 const MAX_EXTENTS_PER_FILE: usize = 4_096;
@@ -539,8 +542,8 @@ impl Btrfs {
     ) -> Result<(), FsError> {
         let devid = self.devid;
         // Staged rather than applied in the walk, because adding a chunk needs
-        // `&mut self` while the walk holds `&self`. Bounded by `MAX_CHUNKS`,
-        // and a chunk item is tens of bytes (A-BOUNDED-ALLOC).
+        // `&mut self` while the walk holds `&self`. Bounded by `MAX_CHUNKS`
+        // and `MAX_CHUNK_BYTES` (A-BOUNDED-ALLOC).
         let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut budget = MAX_NODES;
         self.walk_tree(src, chunk_root, &mut budget, &mut |_, raw| {
@@ -549,7 +552,8 @@ impl Btrfs {
                     break;
                 };
                 if item.key_type == KEY_CHUNK_ITEM && found.len() < MAX_CHUNKS {
-                    found.push((item.key_offset, item.data.to_vec()));
+                    let chunk = &item.data[..item.data.len().min(MAX_CHUNK_BYTES)];
+                    found.push((item.key_offset, chunk.to_vec()));
                 }
             }
         })?;
@@ -599,10 +603,11 @@ impl Btrfs {
     /// Visits every leaf of the tree rooted at `root`, with the leaf's absolute
     /// offset on the medium.
     ///
-    /// The walk is bounded in depth by [`MAX_TREE_DEPTH`], in queue size by
-    /// [`MAX_QUEUED`] and in blocks read by `budget`, which the caller shares
-    /// across every tree of one recovery — so a crafted forest costs no more
-    /// than a crafted tree (A-UNTRUSTED-ONDISK).
+    /// The walk is bounded in queue size by [`MAX_QUEUED`] and in blocks read
+    /// by `budget`, which the caller shares across every tree of one recovery —
+    /// so a crafted forest costs no more than a crafted tree. A block is one
+    /// node of a tree, so one that several others name is read once, and a
+    /// cycle leaves the budget to the rest of the volume (A-UNTRUSTED-ONDISK).
     fn walk_tree<R: Read + Seek, F: FnMut(u64, &[u8])>(
         &self,
         src: &mut R,
@@ -610,11 +615,15 @@ impl Btrfs {
         budget: &mut usize,
         visit: &mut F,
     ) -> Result<(), FsError> {
-        let mut queue = vec![(root, 0_u32)];
+        let mut queue = vec![root];
+        let mut visited = BTreeSet::new();
         let mut buf = Vec::new();
-        while let Some((logical, depth)) = queue.pop() {
-            if depth > MAX_TREE_DEPTH || *budget == 0 {
+        while let Some(logical) = queue.pop() {
+            if *budget == 0 {
                 break;
+            }
+            if !visited.insert(logical) {
+                continue;
             }
             *budget -= 1;
             if !self.read_node(src, logical, &mut buf)? {
@@ -635,7 +644,7 @@ impl Btrfs {
                 let Some(child) = key_ptr(&buf, index) else {
                     break;
                 };
-                queue.push((child, depth + 1));
+                queue.push(child);
             }
         }
         Ok(())
@@ -847,6 +856,8 @@ impl Default for FileRecord {
 struct Records {
     inodes: BTreeMap<(u64, u64), FileRecord>,
     names: BTreeMap<(u64, u64), String>,
+    /// Extents held, over every file.
+    extents: usize,
 }
 
 impl Records {
@@ -868,7 +879,19 @@ impl Records {
                 }
                 KEY_EXTENT_DATA if self.inodes.len() < MAX_RECORDS => {
                     let record = self.inodes.entry(key).or_default();
-                    absorb_extent(record, fs, at, &item);
+                    let room =
+                        record.parts.len() < MAX_EXTENTS_PER_FILE && self.extents < MAX_EXTENTS;
+                    if let Some(part) = located(fs, at, &item).filter(|_| record.usable && room) {
+                        let earlier = record.parts.insert(item.key_offset, part);
+                        self.extents += usize::from(earlier.is_none());
+                    } else {
+                        // Without one of its pieces the rest would be spliced
+                        // into something the file never was
+                        // (`A-CONFIDENCE-HONEST`).
+                        self.extents -= record.parts.len();
+                        record.parts.clear();
+                        record.usable = false;
+                    }
                 }
                 _ => {}
             }
@@ -922,13 +945,12 @@ impl Records {
     }
 }
 
-/// Adds one `btrfs_file_extent_item` to `record`.
+/// Where on the medium the content of one `btrfs_file_extent_item` lies.
 ///
-/// A compressed or encrypted extent holds bytes that are not the file's, and an
-/// extent whose chunk does not map cannot be placed at all; either makes the
-/// whole file unusable, because a missing piece would splice unrelated bytes
-/// into the middle of a photograph (`A-CONFIDENCE-HONEST`).
-fn absorb_extent(record: &mut FileRecord, fs: &Btrfs, leaf_at: u64, item: &Item<'_>) {
+/// `None` when what lies there is not the file's own bytes, because the extent
+/// is compressed, encrypted or a hole, and when it cannot be placed because no
+/// chunk maps it.
+fn located(fs: &Btrfs, leaf_at: u64, item: &Item<'_>) -> Option<ByteRange> {
     /// Field offsets within `btrfs_file_extent_item`. Source: the struct.
     const RAM_BYTES_AT: usize = 8;
     const COMPRESSION_AT: usize = 16;
@@ -938,81 +960,33 @@ fn absorb_extent(record: &mut FileRecord, fs: &Btrfs, leaf_at: u64, item: &Item<
     const OFFSET_AT: usize = 37;
     const NUM_BYTES_AT: usize = 45;
 
-    let (data, file_offset) = (item.data, item.key_offset);
-    let (Some(&compression), Some(&encryption), Some(&kind)) = (
-        data.get(COMPRESSION_AT),
-        data.get(ENCRYPTION_AT),
-        data.get(TYPE_AT),
-    ) else {
-        record.usable = false;
-        return;
-    };
-    if compression != 0 || encryption != 0 || record.parts.len() >= MAX_EXTENTS_PER_FILE {
-        record.usable = false;
-        return;
+    let data = item.data;
+    if *data.get(COMPRESSION_AT)? != 0 || *data.get(ENCRYPTION_AT)? != 0 {
+        return None;
     }
-
-    if kind == EXTENT_INLINE {
+    match *data.get(TYPE_AT)? {
         // The payload is inside this leaf, so its bytes are already located —
         // the same shape as a resident NTFS `$DATA`.
-        let Some(len) = u64_le(data, RAM_BYTES_AT) else {
-            record.usable = false;
-            return;
-        };
-        let Some(payload) = data.get(EXTENT_INLINE_DATA_AT..) else {
-            record.usable = false;
-            return;
-        };
-        let Some(start) = item
-            .data_at
-            .checked_add(EXTENT_INLINE_DATA_AT)
-            .and_then(|delta| u64::try_from(delta).ok())
-            .and_then(|delta| leaf_at.checked_add(delta))
-        else {
-            record.usable = false;
-            return;
-        };
-        let held = u64::try_from(payload.len()).unwrap_or(0);
-        record.parts.insert(
-            file_offset,
-            ByteRange::new(ByteOffset::new(start), len.min(held)),
-        );
-        return;
+        EXTENT_INLINE => {
+            let held = data.get(EXTENT_INLINE_DATA_AT..)?.len() as u64;
+            let start = leaf_at.checked_add((item.data_at + EXTENT_INLINE_DATA_AT) as u64)?;
+            let len = u64_le(data, RAM_BYTES_AT)?.min(held);
+            Some(ByteRange::new(ByteOffset::new(start), len))
+        }
+        EXTENT_REGULAR | EXTENT_PREALLOC => {
+            let bytenr = u64_le(data, DISK_BYTENR_AT)?;
+            let offset = u64_le(data, OFFSET_AT)?;
+            let len = u64_le(data, NUM_BYTES_AT)?;
+            // A zero address is a hole: the range reads as zeros and nothing on
+            // the medium holds it.
+            if bytenr == 0 || len == 0 {
+                return None;
+            }
+            let start = fs.physical(bytenr.checked_add(offset)?)?;
+            Some(ByteRange::new(ByteOffset::new(start), len))
+        }
+        _ => None,
     }
-    if kind != EXTENT_REGULAR && kind != EXTENT_PREALLOC {
-        record.usable = false;
-        return;
-    }
-
-    let (Some(disk_bytenr), Some(offset), Some(num_bytes)) = (
-        u64_le(data, DISK_BYTENR_AT),
-        u64_le(data, OFFSET_AT),
-        u64_le(data, NUM_BYTES_AT),
-    ) else {
-        record.usable = false;
-        return;
-    };
-    // A hole: `disk_bytenr` zero means the range reads as zeros and nothing on
-    // the medium holds it.
-    if disk_bytenr == 0 || num_bytes == 0 {
-        record.usable = false;
-        return;
-    }
-    let (Some(logical), Some(_)) = (
-        disk_bytenr.checked_add(offset),
-        num_bytes.checked_add(offset),
-    ) else {
-        record.usable = false;
-        return;
-    };
-    let Some(start) = fs.physical(logical) else {
-        record.usable = false;
-        return;
-    };
-    record.parts.insert(
-        file_offset,
-        ByteRange::new(ByteOffset::new(start), num_bytes),
-    );
 }
 
 /// Items in a leaf, capped by what its size can actually hold.

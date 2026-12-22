@@ -215,6 +215,32 @@ pub fn gpt_image(len: usize, partitions: &[std::ops::RangeInclusive<u64>]) -> Ve
         .into_bytes()
 }
 
+/// Recomputes both checksums of the GPT whose header sits at `at` in `image`:
+/// the one over the entry array the header points at, then the header's own.
+///
+/// An array the header puts outside the image keeps the checksum it had, and
+/// so does a header that claims more than its sector.
+///
+/// # Panics
+///
+/// Panics if `at` does not leave a whole sector in `image`.
+pub fn gpt_reseal(image: &mut [u8], at: usize) {
+    let field = |image: &[u8], offset: usize| {
+        let raw = &image[at + offset..at + offset + 4];
+        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize
+    };
+    let array_at = field(image, 72).saturating_mul(SECTOR);
+    let array_end = array_at.saturating_add(field(image, 80).saturating_mul(field(image, 84)));
+    if let Some(array) = image.get(array_at..array_end) {
+        let checksum = crc32fast::hash(array);
+        image[at + 88..at + 92].copy_from_slice(&checksum.to_le_bytes());
+    }
+    let header_bytes = field(image, 12).min(SECTOR);
+    image[at + 16..at + 20].fill(0);
+    let checksum = crc32fast::hash(&image[at..at + header_bytes]);
+    image[at + 16..at + 20].copy_from_slice(&checksum.to_le_bytes());
+}
+
 /// One GPT header sector with a correct CRC32.
 #[must_use]
 pub(crate) fn gpt_header(
@@ -360,7 +386,7 @@ pub fn ntfs_volume_with_attribute_list(len: usize, mft_offset: usize, file: &Fil
 /// A deleted-file record whose `$ATTRIBUTE_LIST` names `extensions` as holding
 /// the rest of its unnamed `$DATA`.
 #[must_use]
-pub(crate) fn ntfs_record_with_attribute_list(
+pub fn ntfs_record_with_attribute_list(
     name: &str,
     runs: &[u8],
     size: u64,
@@ -1516,10 +1542,20 @@ fn btree_node(entries: &[(Vec<u8>, Vec<u8>)], leaf: bool) -> Vec<u8> {
     seal(block)
 }
 
+/// Recomputes the Fletcher-64 checksum of the APFS object at `at` in `image`.
+///
+/// # Panics
+///
+/// Panics if `at` does not leave a whole block in `image`.
+pub fn apfs_reseal(image: &mut [u8], at: usize) {
+    let block = &mut image[at..at + APFS_BLOCK];
+    let checksum = fletcher64(&block[8..]);
+    block[..8].copy_from_slice(&checksum.to_le_bytes());
+}
+
 /// Stamps an object's Fletcher-64 checksum into its first eight bytes.
 fn seal(mut block: Vec<u8>) -> Vec<u8> {
-    let checksum = fletcher64(&block[8..]);
-    block[0..8].copy_from_slice(&checksum.to_le_bytes());
+    apfs_reseal(&mut block, 0);
     block
 }
 
@@ -1985,7 +2021,7 @@ fn btrfs_header(block: &mut [u8], bytenr: u64, generation: u64, owner: u64, leve
     block[100] = level;
 }
 
-/// Recomputes the CRC-32C of the tree block at `at` within `image`.
+/// Recomputes the CRC-32C of the superblock or tree block at `at` in `image`.
 ///
 /// Editing a field of a checksummed block otherwise only ever tests the
 /// checksum; re-sealing is what makes the edit a *semantic* corruption the
@@ -1995,7 +2031,12 @@ fn btrfs_header(block: &mut [u8], bytenr: u64, generation: u64, owner: u64, leve
 ///
 /// Panics if `at` does not leave a whole block in `image`.
 pub fn btrfs_reseal(image: &mut [u8], at: usize) {
-    let end = at + BTRFS_NODE;
+    let end = at
+        + if at == BTRFS_SUPERBLOCK_AT {
+            BTRFS_SECTOR
+        } else {
+            BTRFS_NODE
+        };
     assert!(
         end <= image.len(),
         "block at {at} runs {} bytes past the image",

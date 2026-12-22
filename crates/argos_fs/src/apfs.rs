@@ -42,10 +42,6 @@ const J_TYPE_DREC: u8 = 9;
 /// B-tree node flag marking a leaf. Source: APFS reference, `btn_flags`.
 const BTNODE_LEAF: u16 = 0x0002;
 
-/// Maximum B-tree depth walked. APFS trees stay far below this; the bound is
-/// what makes a crafted cycle terminate (A-UNTRUSTED-ONDISK).
-const MAX_TREE_DEPTH: u32 = 8;
-
 /// Maximum nodes visited in one tree walk, independent of on-disk counts.
 const MAX_NODES: usize = 4096;
 
@@ -58,6 +54,10 @@ const MAX_CHECKPOINTS: u32 = 32;
 /// (A-BOUNDED-ALLOC, A-UNTRUSTED-ONDISK).
 const MAX_QUEUED: usize = 8192;
 const MAX_RECORDS: usize = 1 << 16;
+
+/// Longest name a directory record can hold, in bytes, with the zero that ends
+/// it. Source: APFS reference, `J_DREC_LEN_MASK`.
+const MAX_NAME_BYTES: usize = 1023;
 
 /// Nanoseconds per second, for APFS timestamps (nanoseconds since the Unix
 /// epoch). Source: APFS reference, `apfs_inode` time fields.
@@ -258,15 +258,15 @@ impl Apfs {
             return Ok(snapshot);
         };
 
-        // Walk the tree, bounded in both depth and node count.
-        let mut queue = vec![(tree_at, 0_u32)];
-        let mut visited = 0_usize;
-        while let Some((at, depth)) = queue.pop() {
-            if depth > MAX_TREE_DEPTH || visited >= MAX_NODES {
+        // A block is one node of the tree, so one that several others name, or
+        // that names itself, is read once.
+        let mut queue = vec![tree_at];
+        let mut visited = BTreeSet::new();
+        while let Some(at) = queue.pop() {
+            if visited.len() >= MAX_NODES {
                 break;
             }
-            visited += 1;
-            if !read_at(src, at.get(), block_len, &mut buf)? {
+            if !visited.insert(at) || !read_at(src, at.get(), block_len, &mut buf)? {
                 continue;
             }
             let object_type = u32_le(&buf, 24).unwrap_or(0) & OBJECT_TYPE_MASK;
@@ -282,7 +282,7 @@ impl Apfs {
                         break;
                     }
                     if let Some(child_at) = self.block_at(child) {
-                        queue.push((child_at, depth + 1));
+                        queue.push(child_at);
                     }
                 }
             }
@@ -403,7 +403,8 @@ impl Snapshot {
                 J_TYPE_DREC if self.names.len() < MAX_RECORDS => {
                     // The key carries the name after a 10-byte header.
                     if let Some(raw) = key.get(10..)
-                        && let Some(end) = raw.iter().position(|&byte| byte == 0)
+                        && let mut bytes = raw.iter().take(MAX_NAME_BYTES)
+                        && let Some(end) = bytes.position(|&byte| byte == 0)
                         && let Ok(name) = std::str::from_utf8(&raw[..end])
                         && let Some(child) = u64_le(value, 0)
                     {

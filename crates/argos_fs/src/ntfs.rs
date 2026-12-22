@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use argos_core::{ByteOffset, ByteRange, Confidence};
 
 use crate::{DeletedFile, FsError, FsKind, Timestamps};
-use crate::{read_at, u16_le, u32_le, u64_le, utf16le_name};
+use crate::{each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
 
 /// OEM id at byte 3 of an NTFS boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -180,7 +180,12 @@ impl Ntfs {
 
         let mut found = Vec::new();
         let mut extension = Vec::new();
-        for extent in &mft_extents {
+        let table = each_once(mft_extents.clone());
+        // A record extends one file, so no more of them are read as extensions
+        // than the table holds, however many files claim the same ones.
+        let mut extensions_left =
+            table.iter().map(|extent| extent.len).sum::<u64>() / u64::from(self.record_size);
+        for extent in &table {
             let mut at = extent.start.get();
             let end = at.saturating_add(extent.len);
             while at.saturating_add(record_len as u64) <= end {
@@ -198,6 +203,10 @@ impl Ntfs {
                         let Some(offset) = self.record_offset(&mft_extents, number) else {
                             continue;
                         };
+                        if extensions_left == 0 {
+                            break;
+                        }
+                        extensions_left -= 1;
                         if read_at(src, offset, record_len, &mut extension)? {
                             record.absorb_extension(&extension, offset);
                         }
@@ -466,7 +475,7 @@ impl Ntfs {
         buf: &mut Vec<u8>,
     ) -> Result<Option<Vec<ByteRange>>, FsError> {
         let record_len = self.record_size as usize;
-        for extent in mft_extents {
+        for extent in each_once(mft_extents.to_vec()) {
             let mut at = extent.start.get();
             let end = at.saturating_add(extent.len);
             while at.saturating_add(record_len as u64) <= end {

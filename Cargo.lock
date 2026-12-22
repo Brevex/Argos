@@ -160,8 +160,10 @@ dependencies = [
  "argos_core",
  "argos_engine",
  "argos_fs",
+ "argos_report",
  "crossbeam-channel",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

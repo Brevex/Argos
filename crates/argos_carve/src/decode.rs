@@ -37,6 +37,14 @@ pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 /// 512 megapixels is roughly twenty times the largest consumer sensor.
 pub(crate) const MAX_PIXELS: usize = 512 * 1024 * 1024;
 
+/// Most pixels one byte of a whole JPEG can stand for.
+///
+/// Every block is coded in at least one bit, and the sampling factors that
+/// spread blocks thinnest give each of them 128 pixels: one component sampled
+/// four by one and another one by four, eight blocks to a unit of 32 by 32.
+/// Source: ITU-T T.81, A.2.3 and F.1.2.
+const MAX_PIXELS_PER_BYTE: usize = 128 * 8;
+
 /// Rows a frame needs before a seam ratio means anything.
 ///
 /// The ratio is against the median row difference, so a frame with only a
@@ -226,10 +234,11 @@ impl Decoded {
 
 /// Largest pixel count [`decode_rgba`] will materialize.
 ///
-/// RGBA is four bytes per pixel, so this bounds the plane at 256 MiB — one
-/// image at a time, transient, and above every consumer camera sensor shipped
-/// (the largest are ~61 megapixels). A frame claiming more is not scored
-/// rather than allowed to size an allocation (A-BOUNDED-ALLOC).
+/// Above every consumer camera sensor shipped, the largest of which are ~61
+/// megapixels. The plane is four bytes per pixel, so 256 MiB at most, and
+/// decoding a progressive frame holds up to 384 MiB of coefficients besides.
+/// A frame claiming more is not scored rather than allowed to size an
+/// allocation (A-BOUNDED-ALLOC).
 pub const MAX_RGBA_PIXELS: u64 = 64 * 1024 * 1024;
 
 /// Longest edge either decoder is allowed to report.
@@ -445,11 +454,17 @@ pub fn decode_jpeg_luma(bytes: &[u8]) -> Option<Decoded> {
         .set_max_width(u16::MAX as usize)
         .set_max_height(u16::MAX as usize);
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
-    let luma = decoder.decode().ok()?;
+    // Judged before decoding, because the decoder sizes its planes from the
+    // header: a frame its bytes are too few to describe is not a whole image.
+    decoder.decode_headers().ok()?;
     let (width, height) = decoder.dimensions()?;
-
     let pixels = width.checked_mul(height)?;
-    if pixels == 0 || pixels > MAX_PIXELS || luma.len() < pixels {
+    let ceiling = MAX_PIXELS.min(bytes.len().saturating_mul(MAX_PIXELS_PER_BYTE));
+    if pixels == 0 || pixels > ceiling {
+        return None;
+    }
+    let luma = decoder.decode().ok()?;
+    if luma.len() < pixels {
         return None;
     }
     Some(Decoded {

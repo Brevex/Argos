@@ -21,6 +21,8 @@ sha2.workspace = true
 [dev-dependencies]
 argos_engine = { workspace = true, features = ["test-util"] }
 argos_carve = { workspace = true, features = ["test-util"] }
+argos_report.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

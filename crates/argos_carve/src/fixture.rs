@@ -1108,6 +1108,25 @@ pub fn planted(len: u64, image: &[u8], starts: &[u64], block: u64) -> Planted {
     }
 }
 
+/// Recomputes the CRC32 of every chunk of the PNG in `image`, for as long as
+/// the lengths they state stay inside it.
+pub fn png_reseal(image: &mut [u8]) {
+    let mut at = crate::PNG_SIGNATURE.len();
+    while let Some(raw) = image.get(at..at + 4) {
+        let length = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let Some(covered) = image.get(at + 4..at + 8 + length) else {
+            return;
+        };
+        let checksum = crc32fast::hash(covered).to_be_bytes();
+        at += 8 + length;
+        let Some(stored) = image.get_mut(at..at + 4) else {
+            return;
+        };
+        stored.copy_from_slice(&checksum);
+        at += 4;
+    }
+}
+
 /// Absolute offset of the first `IDAT` chunk's payload in a PNG.
 ///
 /// # Panics
