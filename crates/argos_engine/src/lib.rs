@@ -35,6 +35,7 @@ use argos_core::ByteOffset;
 
 pub mod config;
 pub mod finding;
+pub mod fs;
 pub mod graft;
 
 mod annotate;
@@ -49,7 +50,6 @@ pub use annotate::TriageOutcome;
 /// re-exported so callers need no direct dependency on the crates that define
 /// it (`M-FOREIGN-REEXPORTS`).
 pub use argos_carve::reassemble::{Broken, Cost};
-pub use argos_fs::{FsKind, Origin, Volume};
 pub use config::{
     DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, ScanConfig, ScanConfigBuilder, Stages,
 };

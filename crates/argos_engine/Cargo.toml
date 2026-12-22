@@ -8,13 +8,13 @@ license.workspace = true
 
 [features]
 # Collecting artifact sink and scan fixtures shared with dependent crates' tests.
-test-util = ["argos_carve/test-util", "argos_fs/test-util"]
+test-util = ["argos_carve/test-util"]
 
 [dependencies]
 argos_carve.workspace = true
 argos_classify.workspace = true
 argos_core.workspace = true
-argos_fs.workspace = true
+crc32fast.workspace = true
 crossbeam-channel.workspace = true
 sha2.workspace = true
 

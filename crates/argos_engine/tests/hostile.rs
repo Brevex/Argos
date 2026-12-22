@@ -35,9 +35,9 @@ use argos_carve::{Detector, Scratch, Verdict, classify, decode, jpeg, mcu, png};
 use argos_core::ports::Discard;
 use argos_core::{ByteOffset, ByteRange, Format};
 use argos_engine::fixture::Collector;
+use argos_engine::fixture::volumes::{self, FilePlan};
+use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::{Medium, ScanConfig, ScanSession};
-use argos_fs::fixture::{self as volumes, FilePlan};
-use argos_fs::{DeletedFile, apfs, btrfs, ext4, fat, ntfs, part, residue};
 use argos_report::Manifest;
 
 const START: ByteOffset = ByteOffset::new(0);
@@ -67,7 +67,7 @@ fn check_files(files: &[DeletedFile], medium: &[u8]) {
 
 fn read_partitions(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let tables = part::scan(src, medium.len() as u64).expect("read");
+    let tables = fs::volumes::partition_tables(src, medium.len() as u64).expect("read");
     assert!(tables.partitions.len() <= 1024, "more slots than are read");
     assert!(tables.partitions.iter().all(|slot| slot.range.len > 0));
 }
@@ -347,8 +347,8 @@ fn btrfs_volumes() {
 
 fn read_residue(medium: &[u8]) {
     let len = medium.len() as u64;
-    let mut found = residue::Sweep::default();
-    residue::scan_window(medium, START, len, &mut found);
+    let mut found = fs::volumes::Sweep::default();
+    fs::volumes::scan_window(medium, START, len, &mut found);
     found.normalize();
     for volume in &found.volumes {
         let end = volume.range.end().expect("a volume ends somewhere");

@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use argos_core::ports::{Discard, ProgressSink, RunState, ScanEvent, Unit};
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
-use argos_engine::fixture::{Collected, Collector, Events};
+use argos_engine::fixture::{Collected, Collector, Events, volumes};
 use argos_engine::{Finding, Medium, ScanConfig, ScanReport, ScanSession, Stages};
 
 /// Chunk size used throughout: the configured minimum, so a few hundred
@@ -202,9 +202,9 @@ fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
 #[test]
 fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
     let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len())
-        .with_content(jpeg.clone());
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let file =
+        volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
+    let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -231,13 +231,9 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
 #[test]
 fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
     let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new(
-        "holiday.jpg",
-        argos_fs::fixture::BTRFS_DATA_AT,
-        jpeg.len(),
-    )
-    .with_content(jpeg.clone());
-    let image = argos_fs::fixture::btrfs_volume(CHUNK * 12, &file);
+    let file = volumes::FilePlan::new("holiday.jpg", volumes::BTRFS_DATA_AT, jpeg.len())
+        .with_content(jpeg.clone());
+    let image = volumes::btrfs_volume(CHUNK * 12, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -332,13 +328,13 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
     // nobody. Confirming the anchor against the `$MFT` is what turns the copy
     // back into the volume it belongs to.
     let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len())
-        .with_content(jpeg.clone());
-    let volume = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let file =
+        volumes::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
+    let volume = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
     // Wipe the primary boot sector, leaving the copy at the last sector.
     let mut image = volume;
-    let sector = argos_fs::fixture::SECTOR;
+    let sector = volumes::SECTOR;
     image[..sector].fill(0);
     assert_ne!(
         image[image.len() - sector..],
@@ -365,8 +361,8 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
         .build();
     // Runs are cluster-granular and deliberately out of physical order: a
     // recovery that concatenated by address would fail the byte comparison.
-    let cluster = argos_fs::fixture::NTFS_CLUSTER;
-    let file = argos_fs::fixture::FilePlan::fragmented(
+    let cluster = volumes::NTFS_CLUSTER;
+    let file = volumes::FilePlan::fragmented(
         "split.jpg",
         &[
             (64 * cluster, cluster),
@@ -374,7 +370,7 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
         ],
     )
     .with_content(jpeg.clone());
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -399,15 +395,14 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     let jpeg = argos_carve::fixture::Jpeg::new()
         .with_entropy_bytes(4096)
         .build();
-    let file =
-        argos_fs::fixture::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
+    let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
-    let mut image = argos_fs::fixture::ntfs_volume(CHUNK * 6, mft_at, &file);
+    let mut image = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
     // Neither boot sector: NTFS keeps one at the volume's first sector and a
     // copy at its last, and a re-format that leaves either behind leaves a
     // volume the sweep can still resolve. Both gone is the case with nothing
     // left to resolve against — and the case the record has to survive.
-    let sector = argos_fs::fixture::SECTOR;
+    let sector = volumes::SECTOR;
     image[..sector].fill(0);
     let end = image.len() - sector;
     image[end..].fill(0);
@@ -466,10 +461,9 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     let jpeg = argos_carve::fixture::Jpeg::new()
         .with_entropy_bytes(4096)
         .build();
-    let file =
-        argos_fs::fixture::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
+    let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
-    let intact = argos_fs::fixture::ntfs_volume(CHUNK * 6, mft_at, &file);
+    let intact = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
 
     // Control: with the clusters still holding the file, the claim confirms.
     let (_, before) = scan(&intact);
@@ -516,13 +510,12 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     let jpeg = argos_carve::fixture::Jpeg::new()
         .with_entropy_bytes(2048)
         .build();
-    let block = argos_fs::fixture::EXT4_BLOCK;
-    let file = argos_fs::fixture::FilePlan::new("older.jpg", 64 * block, jpeg.len())
-        .with_content(jpeg.clone());
-    let mut image = argos_fs::fixture::ext4_volume(512 * block, &file);
-    let boot =
-        argos_fs::fixture::ntfs_boot_sector(image.len(), 64 * argos_fs::fixture::NTFS_CLUSTER);
-    image[..argos_fs::fixture::SECTOR].copy_from_slice(&boot);
+    let block = volumes::EXT4_BLOCK;
+    let file =
+        volumes::FilePlan::new("older.jpg", 64 * block, jpeg.len()).with_content(jpeg.clone());
+    let mut image = volumes::ext4_volume(512 * block, &file);
+    let boot = volumes::ntfs_boot_sector(image.len(), 64 * volumes::NTFS_CLUSTER);
+    image[..volumes::SECTOR].copy_from_slice(&boot);
 
     let (artifacts, report) = scan(&image);
 
@@ -542,7 +535,7 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
         report
             .volumes
             .iter()
-            .any(|volume| volume.origin == argos_fs::Origin::Residual),
+            .any(|volume| volume.origin == argos_engine::fs::Origin::Residual),
         "the pre-format volume must be reported as residue"
     );
 }
@@ -551,9 +544,8 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
     // Extents that survived a format can point anywhere. Without a signature
     // at the start, there is no image to claim — at any tier.
-    let file = argos_fs::fixture::FilePlan::new("stale.jpg", 128 * 1024, 4096)
-        .with_content(vec![0x5A; 4096]);
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let file = volumes::FilePlan::new("stale.jpg", 128 * 1024, 4096).with_content(vec![0x5A; 4096]);
+    let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
     let (artifacts, report) = scan(&image);
 
@@ -1437,16 +1429,16 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
     let jpeg = argos_carve::fixture::Jpeg::new()
         .with_entropy_bytes(8192)
         .build();
-    let cluster = argos_fs::fixture::NTFS_CLUSTER;
+    let cluster = volumes::NTFS_CLUSTER;
     let kept = jpeg.len() - cluster;
-    let mut file = argos_fs::fixture::FilePlan::fragmented(
+    let mut file = volumes::FilePlan::fragmented(
         "holed.jpg",
         &[(64 * cluster, cluster), (32 * cluster, kept - cluster)],
     )
     .with_content(jpeg[..kept].to_vec());
     // The metadata insists the file is longer than the extents describe.
     file.content = jpeg[..kept].to_vec();
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -1615,13 +1607,12 @@ fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
     // still has its own name keeps it.
     let jpeg = argos_carve::fixture::Jpeg::new().build();
     // The record is planted nameless; only the index knows what it was called.
-    let file =
-        argos_fs::fixture::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
-    let mut image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let file = volumes::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
+    let mut image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
     // An INDX buffer naming MFT record 1 — the record the fixture plants the
     // deleted file in — somewhere the sweep will meet it.
-    let index = argos_fs::fixture::ntfs_indx(&[("childhood-birthday.jpg", 1)]);
+    let index = volumes::ntfs_indx(&[("childhood-birthday.jpg", 1)]);
     let at = CHUNK * 4;
     image[at..at + index.len()].copy_from_slice(&index);
 

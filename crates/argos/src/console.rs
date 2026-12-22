@@ -258,7 +258,7 @@ pub fn summarize(report: &ScanReport) {
         let residual = report
             .volumes
             .iter()
-            .filter(|volume| volume.origin == argos_engine::Origin::Residual)
+            .filter(|volume| volume.origin == argos_engine::fs::Origin::Residual)
             .count();
         println!(
             "volumes   {} found ({residual} left by earlier formats)",

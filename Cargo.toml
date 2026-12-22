@@ -21,7 +21,6 @@ argos_classify = { path = "crates/argos_classify", version = "0.1.0" }
 argos_core = { path = "crates/argos_core", version = "0.1.0" }
 argos_device = { path = "crates/argos_device", version = "0.1.0" }
 argos_engine = { path = "crates/argos_engine", version = "0.1.0" }
-argos_fs = { path = "crates/argos_fs", version = "0.1.0" }
 argos_ipc = { path = "crates/argos_ipc", version = "0.1.0" }
 argos_report = { path = "crates/argos_report", version = "0.1.0" }
 

@@ -6,9 +6,9 @@ use std::fmt;
 
 use argos_core::ports::{Digest, ModelIdentity, RunState};
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
-use argos_fs::Volume;
 
 use crate::annotate::TriageOutcome;
+use crate::fs::{Volume, ntfs};
 
 /// One recoverable image located by some stage.
 ///
@@ -255,7 +255,7 @@ pub struct ScanReport {
     pub attributed_residue: u64,
     /// What the passes over orphaned `FILE` records counted, attributed
     /// regions and unattributed alike.
-    pub orphan_census: argos_fs::ntfs::Census,
+    pub orphan_census: ntfs::Census,
     /// Filesystem-metadata claims dropped because the first extent carried no
     /// recognisable signature.
     ///
@@ -277,7 +277,7 @@ pub struct ScanReport {
     /// Each carries its run list whole, in the volume's own units, which is
     /// what makes a candidate geometry testable afterwards: the right cluster
     /// size is the one whose runs resolve to the file the record names.
-    pub lost_files: Vec<argos_fs::ntfs::LostFile>,
+    pub lost_files: Vec<ntfs::LostFile>,
     /// One triage annotation per persisted artifact, in emit order. Empty when
     /// triage did not run. Annotations only: nothing here can remove an
     /// artifact (A-TRIAGE-NOT-VERDICT).

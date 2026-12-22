@@ -746,7 +746,7 @@ impl ScanLog {
         let residual = report
             .volumes
             .iter()
-            .filter(|volume| volume.origin == argos_engine::Origin::Residual)
+            .filter(|volume| volume.origin == argos_engine::fs::Origin::Residual)
             .count();
         self.line(&format!(
             "volumes        {} located, {residual} left by earlier formats",

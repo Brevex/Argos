@@ -10,7 +10,7 @@
               and byte patterns intentionally wrap"
 )]
 
-use crate::apfs::fletcher64;
+use crate::fs::apfs::fletcher64;
 
 /// Sector size every builder addresses in. 512 bytes is the addressing unit
 /// of raw images this tool ingests.
@@ -243,12 +243,7 @@ pub fn gpt_reseal(image: &mut [u8], at: usize) {
 
 /// One GPT header sector with a correct CRC32.
 #[must_use]
-pub(crate) fn gpt_header(
-    entries_lba: u64,
-    entry_count: u32,
-    entry_size: u32,
-    array_crc: u32,
-) -> Vec<u8> {
+fn gpt_header(entries_lba: u64, entry_count: u32, entry_size: u32, array_crc: u32) -> Vec<u8> {
     let mut header = vec![0_u8; SECTOR];
     header[..8].copy_from_slice(b"EFI PART");
     header[8..12].copy_from_slice(&0x0001_0000_u32.to_le_bytes()); // revision 1.0
@@ -270,7 +265,7 @@ pub(crate) fn gpt_header(
 pub const NTFS_CLUSTER: usize = 4096;
 
 /// Bytes per MFT record in NTFS fixtures.
-pub(crate) const NTFS_RECORD: usize = 1024;
+const NTFS_RECORD: usize = 1024;
 
 /// An NTFS volume of `len` bytes whose `$MFT` holds one deleted file.
 ///
@@ -769,10 +764,10 @@ pub fn usn_journal(entries: &[(&str, u64)]) -> Vec<u8> {
 pub const EXT4_BLOCK: usize = 1024;
 
 /// Inodes per group in ext4 fixtures.
-pub(crate) const EXT4_INODES_PER_GROUP: u32 = 16;
+const EXT4_INODES_PER_GROUP: u32 = 16;
 
 /// Bytes per inode in ext4 fixtures.
-pub(crate) const EXT4_INODE_BYTES: u16 = 128;
+const EXT4_INODE_BYTES: u16 = 128;
 
 /// An ext4 volume of `len` bytes whose journal holds a stale inode-table
 /// block describing `file` as deleted.
@@ -960,7 +955,7 @@ pub fn ext4_backup_superblock(primary: &[u8], group: u16) -> Vec<u8> {
 /// A fixture without one describes a filesystem that could not be mounted, and
 /// the anchor confirmation is right to refuse it.
 #[must_use]
-pub(crate) fn ext4_root_inode() -> Vec<u8> {
+fn ext4_root_inode() -> Vec<u8> {
     // Mode `S_IFDIR | 0755`, and the two links `.` and `..` give it.
     ext4_inode_with_extents(
         0x41ED,
@@ -1015,7 +1010,7 @@ pub fn ext4_inode_with_extents(
 /// The index entries point at `leaf_blocks`, and [`ext4_extent_leaf`] builds
 /// what has to be written at each.
 #[must_use]
-pub(crate) fn ext4_inode_with_index(
+fn ext4_inode_with_index(
     mode: u16,
     links: u16,
     dtime: u32,
@@ -1050,7 +1045,7 @@ pub(crate) fn ext4_inode_with_index(
 
 /// A depth-0 extent node as it appears in its own block.
 #[must_use]
-pub(crate) fn ext4_extent_leaf(first_file_block: u32, extents: &[(u64, u16)]) -> Vec<u8> {
+fn ext4_extent_leaf(first_file_block: u32, extents: &[(u64, u16)]) -> Vec<u8> {
     let mut block = vec![0_u8; EXT4_BLOCK];
     block[0..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
     block[2..4].copy_from_slice(&u16::try_from(extents.len()).unwrap_or(0).to_le_bytes());
@@ -1075,7 +1070,7 @@ pub(crate) fn ext4_extent_leaf(first_file_block: u32, extents: &[(u64, u16)]) ->
 
 /// A jbd2 descriptor block tagging `targets` in order.
 #[must_use]
-pub(crate) fn jbd2_descriptor(targets: &[u64]) -> Vec<u8> {
+fn jbd2_descriptor(targets: &[u64]) -> Vec<u8> {
     let mut block = vec![0_u8; EXT4_BLOCK];
     block[0..4].copy_from_slice(&0xC03B_3998_u32.to_be_bytes());
     block[4..8].copy_from_slice(&1_u32.to_be_bytes()); // descriptor block
@@ -1182,7 +1177,7 @@ pub fn fat32_volume_with_subdirectory(len: usize, folder: &str, file: &FilePlan)
 
 /// A root-directory region naming one live subdirectory.
 #[must_use]
-pub(crate) fn fat_dir_subdirectory(name: &str, cluster: u32) -> Vec<u8> {
+fn fat_dir_subdirectory(name: &str, cluster: u32) -> Vec<u8> {
     let mut dir = vec![0_u8; FAT_CLUSTER];
     let short = name.to_ascii_uppercase();
     for (index, byte) in short.bytes().take(8).enumerate() {
@@ -1199,7 +1194,7 @@ pub(crate) fn fat_dir_subdirectory(name: &str, cluster: u32) -> Vec<u8> {
 
 /// A FAT32 boot sector for a volume of `len` bytes.
 #[must_use]
-pub(crate) fn fat32_boot_sector(len: usize) -> Vec<u8> {
+fn fat32_boot_sector(len: usize) -> Vec<u8> {
     let mut sector = vec![0_u8; SECTOR];
     sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
     sector[3..11].copy_from_slice(b"MSDOS5.0");
@@ -1217,7 +1212,7 @@ pub(crate) fn fat32_boot_sector(len: usize) -> Vec<u8> {
 
 /// A root-directory region with one deleted entry (long name + 8.3 alias).
 #[must_use]
-pub(crate) fn fat_dir_deleted(name: &str, cluster: u32, size: u32) -> Vec<u8> {
+fn fat_dir_deleted(name: &str, cluster: u32, size: u32) -> Vec<u8> {
     let mut dir = vec![0_u8; FAT_CLUSTER];
     let units: Vec<u16> = name.encode_utf16().collect();
     let fragments = units.len().div_ceil(13).max(1);
@@ -1303,7 +1298,7 @@ pub fn exfat_boot_sector(len: usize, heap_sector: u32) -> Vec<u8> {
 
 /// An exFAT root directory with one deleted entry set.
 #[must_use]
-pub(crate) fn exfat_dir_deleted(name: &str, cluster: u32, size: u64) -> Vec<u8> {
+fn exfat_dir_deleted(name: &str, cluster: u32, size: u64) -> Vec<u8> {
     let mut dir = vec![0_u8; FAT_CLUSTER];
     let units: Vec<u16> = name.encode_utf16().collect();
     let name_entries = units.len().div_ceil(15).max(1);
@@ -1387,7 +1382,7 @@ pub fn apfs_container(len: usize, file: &FilePlan) -> Vec<u8> {
 /// A container superblock; `desc_base`/`desc_blocks` locate the checkpoint
 /// ring, `volume_oid` the volume this checkpoint's omap resolves.
 #[must_use]
-pub(crate) fn apfs_nxsb(
+fn apfs_nxsb(
     blocks: u64,
     omap_oid: u64,
     volume_oid: u64,
@@ -1410,7 +1405,7 @@ pub(crate) fn apfs_nxsb(
 
 /// An object-map object pointing at its root node block.
 #[must_use]
-pub(crate) fn apfs_omap(root_block: u64) -> Vec<u8> {
+fn apfs_omap(root_block: u64) -> Vec<u8> {
     let mut block = vec![0_u8; APFS_BLOCK];
     block[24..28].copy_from_slice(&0x0000_000B_u32.to_le_bytes()); // omap type
     block[48..56].copy_from_slice(&root_block.to_le_bytes());
@@ -1419,7 +1414,7 @@ pub(crate) fn apfs_omap(root_block: u64) -> Vec<u8> {
 
 /// An omap leaf node mapping `oid` to `paddr`.
 #[must_use]
-pub(crate) fn apfs_omap_root(oid: u64, paddr: u64) -> Vec<u8> {
+fn apfs_omap_root(oid: u64, paddr: u64) -> Vec<u8> {
     let mut key = vec![0_u8; 16];
     key[0..8].copy_from_slice(&oid.to_le_bytes());
     let mut value = vec![0_u8; 16];
@@ -1429,7 +1424,7 @@ pub(crate) fn apfs_omap_root(oid: u64, paddr: u64) -> Vec<u8> {
 
 /// A volume superblock pointing at its filesystem tree block.
 #[must_use]
-pub(crate) fn apfs_volume(tree_block: u64) -> Vec<u8> {
+fn apfs_volume(tree_block: u64) -> Vec<u8> {
     let mut block = vec![0_u8; APFS_BLOCK];
     block[24..28].copy_from_slice(&0x0000_000D_u32.to_le_bytes()); // volume type
     block[32..36].copy_from_slice(&0x4253_5041_u32.to_le_bytes()); // APSB
@@ -1439,7 +1434,7 @@ pub(crate) fn apfs_volume(tree_block: u64) -> Vec<u8> {
 
 /// One file's records in a filesystem tree.
 #[derive(Clone, Debug)]
-pub(crate) struct FsRecord {
+struct FsRecord {
     /// Inode number.
     pub inode: u64,
     /// File name.
@@ -1454,7 +1449,7 @@ pub(crate) struct FsRecord {
 
 /// A filesystem-tree leaf node holding inode, extent and name records.
 #[must_use]
-pub(crate) fn apfs_fs_tree(records: &[FsRecord]) -> Vec<u8> {
+fn apfs_fs_tree(records: &[FsRecord]) -> Vec<u8> {
     let mut entries = Vec::new();
     for record in records {
         // Inode record: key oid tagged with the record type in the top nibble.
@@ -1847,7 +1842,7 @@ pub fn btrfs_superblock(
 /// One (key, `btrfs_chunk`) pair as `sys_chunk_array` and the chunk tree store
 /// it, mapping `logical` to `physical` for `length` bytes.
 #[must_use]
-pub(crate) fn btrfs_chunk_item(logical: u64, length: u64, physical: u64, profile: u64) -> Vec<u8> {
+fn btrfs_chunk_item(logical: u64, length: u64, physical: u64, profile: u64) -> Vec<u8> {
     let mut out = Vec::new();
     // btrfs_disk_key: objectid 256 (first chunk tree), type 228, offset logical.
     out.extend_from_slice(&256_u64.to_le_bytes());
@@ -1872,7 +1867,7 @@ pub(crate) fn btrfs_chunk_item(logical: u64, length: u64, physical: u64, profile
 
 /// A chunk-tree leaf mapping each (logical, length, physical, profile) entry.
 #[must_use]
-pub(crate) fn btrfs_chunk_tree(bytenr: u64, chunks: &[(u64, u64, u64, u64)]) -> Vec<u8> {
+fn btrfs_chunk_tree(bytenr: u64, chunks: &[(u64, u64, u64, u64)]) -> Vec<u8> {
     let items: Vec<(u64, u8, u64, Vec<u8>)> = chunks
         .iter()
         .map(|&(logical, length, physical, profile)| {
@@ -1887,7 +1882,7 @@ pub(crate) fn btrfs_chunk_tree(bytenr: u64, chunks: &[(u64, u64, u64, u64)]) -> 
 
 /// A root-tree leaf naming the filesystem tree at `fs_tree`.
 #[must_use]
-pub(crate) fn btrfs_root_tree(bytenr: u64, generation: u64, fs_tree: u64) -> Vec<u8> {
+fn btrfs_root_tree(bytenr: u64, generation: u64, fs_tree: u64) -> Vec<u8> {
     /// Bytes of a `btrfs_root_item`. Source: the struct.
     const ROOT_ITEM_BYTES: usize = 439;
 
@@ -1897,11 +1892,11 @@ pub(crate) fn btrfs_root_tree(bytenr: u64, generation: u64, fs_tree: u64) -> Vec
 }
 
 /// One extent of a fixture file: file offset, logical address, bytes.
-pub(crate) type BtrfsExtent = (u64, u64, u64);
+type BtrfsExtent = (u64, u64, u64);
 
 /// One file's records in a btrfs filesystem tree.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BtrfsFile<'a> {
+struct BtrfsFile<'a> {
     /// Inode number.
     pub inode: u64,
     /// File name, as an `INODE_REF` carries it.
@@ -1914,13 +1909,13 @@ pub(crate) struct BtrfsFile<'a> {
 
 /// A filesystem-tree leaf holding one record set per file.
 #[must_use]
-pub(crate) fn btrfs_fs_tree(bytenr: u64, generation: u64, records: &[BtrfsFile<'_>]) -> Vec<u8> {
+fn btrfs_fs_tree(bytenr: u64, generation: u64, records: &[BtrfsFile<'_>]) -> Vec<u8> {
     btrfs_fs_tree_compressed(bytenr, generation, records, 0)
 }
 
 /// As [`btrfs_fs_tree`], with every extent marked compressed by `compression`.
 #[must_use]
-pub(crate) fn btrfs_fs_tree_compressed(
+fn btrfs_fs_tree_compressed(
     bytenr: u64,
     generation: u64,
     records: &[BtrfsFile<'_>],
@@ -1959,7 +1954,7 @@ pub(crate) fn btrfs_fs_tree_compressed(
 
 /// A regular `btrfs_file_extent_item` covering `bytes` at `logical`.
 #[must_use]
-pub(crate) fn btrfs_extent_item(logical: u64, bytes: u64) -> Vec<u8> {
+fn btrfs_extent_item(logical: u64, bytes: u64) -> Vec<u8> {
     let mut item = vec![0_u8; 53];
     item[8..16].copy_from_slice(&bytes.to_le_bytes()); // ram_bytes
     item[20] = 1; // regular, not inline
@@ -2042,13 +2037,13 @@ pub fn btrfs_reseal(image: &mut [u8], at: usize) {
         "block at {at} runs {} bytes past the image",
         end - image.len()
     );
-    let checksum = crate::btrfs::crc32c(&image[at + 32..end]);
+    let checksum = crate::fs::btrfs::crc32c(&image[at + 32..end]);
     image[at..at + 4].copy_from_slice(&checksum.to_le_bytes());
 }
 
 /// Stamps a block's CRC-32C into its first four bytes.
 fn btrfs_seal(mut block: Vec<u8>) -> Vec<u8> {
-    let checksum = crate::btrfs::crc32c(&block[32..]);
+    let checksum = crate::fs::btrfs::crc32c(&block[32..]);
     block[0..4].copy_from_slice(&checksum.to_le_bytes());
     block
 }

@@ -7,7 +7,7 @@
 use std::io::Cursor;
 
 use argos_core::{ByteOffset, ByteRange, Confidence};
-use argos_fs::fixture::{
+use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
     FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree,
     btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset, btrfs_reseal, btrfs_volume,
@@ -17,7 +17,7 @@ use argos_fs::fixture::{
     ntfs_usn_record, ntfs_volume, resident_payload_offset, run_list, truncated, usn_journal,
     with_u16_le, with_u32_le, zero_filled,
 };
-use argos_fs::{FsKind, Origin, apfs, btrfs, ext4, fat, ntfs, part, residue};
+use argos_engine::fs::{FsKind, Origin, apfs, btrfs, ext4, fat, ntfs, volumes};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -51,7 +51,8 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
 #[test]
 fn gpt_partitions_are_read_from_the_primary_header() {
     let image = gpt_image(4 * 1024 * 1024, &[2048..=4095, 4096..=6143]);
-    let tables = part::scan(&mut Cursor::new(&image), image.len() as u64).expect("in-memory scan");
+    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
+        .expect("in-memory scan");
 
     assert!(!tables.used_backup_gpt);
     assert_eq!(tables.partitions.len(), 2);
@@ -71,7 +72,8 @@ fn a_wiped_primary_gpt_falls_back_to_the_backup_header() {
     // Destroy LBA 1 — exactly what a quick re-partition does.
     image[SECTOR..2 * SECTOR].fill(0);
 
-    let tables = part::scan(&mut Cursor::new(&image), image.len() as u64).expect("in-memory scan");
+    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
+        .expect("in-memory scan");
 
     assert!(
         tables.used_backup_gpt,
@@ -97,7 +99,8 @@ fn a_corrupt_gpt_crc_is_rejected_not_trusted() {
     let backup_array = image.len() - SECTOR - 128 * 128;
     image[backup_array..backup_array + 128].fill(0);
 
-    let tables = part::scan(&mut Cursor::new(&image), image.len() as u64).expect("in-memory scan");
+    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
+        .expect("in-memory scan");
     assert!(
         tables.partitions.is_empty(),
         "an entry array failing its CRC must never be trusted"
@@ -113,7 +116,8 @@ fn a_truncated_gpt_yields_nothing_rather_than_a_partial_table() {
     let image = gpt_image(4 * 1024 * 1024, &[2048..=4095]);
     for keep in [0_usize, 100, SECTOR, SECTOR + 200, 3 * SECTOR] {
         let cut = truncated(&image, keep);
-        let tables = part::scan(&mut Cursor::new(&cut), cut.len() as u64).expect("in-memory scan");
+        let tables = volumes::partition_tables(&mut Cursor::new(&cut), cut.len() as u64)
+            .expect("in-memory scan");
         assert!(
             tables.partitions.is_empty(),
             "a table truncated at {keep} bytes must not be reported"
@@ -126,7 +130,8 @@ fn plain_mbr_partitions_carry_a_filesystem_hint() {
     let image = Image::new(1024 * 1024)
         .with(0, &mbr(2048, 1024, 0x83))
         .into_bytes();
-    let tables = part::scan(&mut Cursor::new(&image), image.len() as u64).expect("in-memory scan");
+    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
+        .expect("in-memory scan");
 
     assert_eq!(tables.partitions.len(), 1);
     assert_eq!(tables.partitions[0].kind_hint, Some(FsKind::Ext4));
@@ -1006,7 +1011,7 @@ fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
             .is_none()
     );
     assert!(
-        residue::sweep(&mut Cursor::new(&image), image.len() as u64, &[])
+        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[])
             .expect("in-memory sweep")
             .volumes
             .is_empty(),
@@ -1120,7 +1125,7 @@ fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
     // A re-format overwrites the head of the volume. The superblock states
     // which copy it is, so a surviving copy still fixes the volume's start —
     // here the primary is destroyed and the anchor must come from elsewhere.
-    let mirror = argos_fs::fixture::btrfs_superblock(
+    let mirror = argos_engine::fixture::volumes::btrfs_superblock(
         BTRFS_SUPERBLOCK_AT as u64,
         image.len() as u64,
         9,
@@ -1136,7 +1141,7 @@ fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
     image[..BTRFS_SUPERBLOCK_AT].fill(0);
 
     let sweep =
-        residue::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
     let volume = sweep
         .volumes
         .iter()
@@ -1157,7 +1162,7 @@ fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
     image[..SECTOR].copy_from_slice(&boot);
 
     let sweep =
-        residue::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
     let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
     assert!(
         kinds.contains(&FsKind::Btrfs),
@@ -1194,7 +1199,7 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
     image[..SECTOR].copy_from_slice(&boot);
 
     let sweep =
-        residue::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
 
     let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
     assert!(
@@ -1227,7 +1232,7 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
 fn residue_sweep_marks_volumes_listed_in_the_current_table() {
     let file = FilePlan::new("photo.jpg", 256 * FAT_CLUSTER, 1024);
     let volume = fat32_volume(1024 * FAT_CLUSTER, &file);
-    let sweep = residue::sweep(
+    let sweep = volumes::sweep(
         &mut Cursor::new(&volume),
         volume.len() as u64,
         &[ByteRange::new(ByteOffset::new(0), volume.len() as u64)],
@@ -1246,7 +1251,7 @@ fn residue_sweep_marks_volumes_listed_in_the_current_table() {
 fn zero_filled_and_random_regions_yield_no_anchors() {
     let zeros = zero_filled(512 * 1024);
     assert!(
-        residue::sweep(&mut Cursor::new(&zeros), zeros.len() as u64, &[])
+        volumes::sweep(&mut Cursor::new(&zeros), zeros.len() as u64, &[])
             .expect("in-memory sweep")
             .volumes
             .is_empty()
@@ -1256,7 +1261,7 @@ fn zero_filled_and_random_regions_yield_no_anchors() {
         .map(|i| u8::try_from((i * 37 + 11) % 251).unwrap_or(0))
         .collect();
     assert!(
-        residue::sweep(&mut Cursor::new(&patterned), patterned.len() as u64, &[])
+        volumes::sweep(&mut Cursor::new(&patterned), patterned.len() as u64, &[])
             .expect("in-memory sweep")
             .volumes
             .is_empty(),
@@ -1556,8 +1561,8 @@ fn an_absurd_gpt_entry_size_is_rejected_before_any_allocation() {
     let end = broken.len();
     broken[end - SECTOR..].fill(0);
 
-    let tables =
-        part::scan(&mut Cursor::new(&broken), broken.len() as u64).expect("in-memory scan");
+    let tables = volumes::partition_tables(&mut Cursor::new(&broken), broken.len() as u64)
+        .expect("in-memory scan");
     assert!(
         tables.partitions.is_empty(),
         "an entry size beyond one sector must fail the parse"
@@ -1570,8 +1575,11 @@ fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
     // photographs are inside one of them. Reading only the root directory —
     // which is all this did — makes a whole library invisible on a FAT volume.
     let file = FilePlan::new("childhood-birthday.jpg", 256 * FAT_CLUSTER, 5000);
-    let image =
-        argos_fs::fixture::fat32_volume_with_subdirectory(1024 * FAT_CLUSTER, "photos", &file);
+    let image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
+        1024 * FAT_CLUSTER,
+        "photos",
+        &file,
+    );
 
     let mut src = Cursor::new(&image);
     let volume = fat::Fat::open(&mut src, ByteOffset::new(0))
@@ -1593,8 +1601,11 @@ fn a_fat_directory_chain_that_loops_terminates() {
     // back at itself must stop the walk rather than drive it for as long as
     // the ceiling allows (A-UNTRUSTED-ONDISK).
     let file = FilePlan::new("looped.jpg", 256 * FAT_CLUSTER, 4000);
-    let mut image =
-        argos_fs::fixture::fat32_volume_with_subdirectory(1024 * FAT_CLUSTER, "photos", &file);
+    let mut image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
+        1024 * FAT_CLUSTER,
+        "photos",
+        &file,
+    );
     // Point the root's allocation-table entry back at the root.
     let fat_at = 32 * 512;
     image[fat_at + 8..fat_at + 12].copy_from_slice(&2_u32.to_le_bytes());
@@ -1624,7 +1635,7 @@ fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
             (128 * EXT4_BLOCK, 2 * EXT4_BLOCK),
         ],
     );
-    let image = argos_fs::fixture::ext4_volume_deep_extents(512 * EXT4_BLOCK, &file);
+    let image = argos_engine::fixture::volumes::ext4_volume_deep_extents(512 * EXT4_BLOCK, &file);
 
     let mut src = Cursor::new(&image);
     let volume = ext4::Ext4::open(&mut src, ByteOffset::new(0))
@@ -1650,13 +1661,16 @@ fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
     // $ATTRIBUTE_LIST. That happens to the most heavily fragmented files on a
     // volume — and reading only the base record reports them truncated at
     // whatever fitted, which looks like a successful recovery.
-    let cluster = argos_fs::fixture::NTFS_CLUSTER;
-    let file = argos_fs::fixture::FilePlan::fragmented(
+    let cluster = argos_engine::fixture::volumes::NTFS_CLUSTER;
+    let file = argos_engine::fixture::volumes::FilePlan::fragmented(
         "scattered.jpg",
         &[(64 * cluster, cluster), (96 * cluster, 2 * cluster)],
     );
-    let image =
-        argos_fs::fixture::ntfs_volume_with_attribute_list(512 * cluster, 4 * cluster, &file);
+    let image = argos_engine::fixture::volumes::ntfs_volume_with_attribute_list(
+        512 * cluster,
+        4 * cluster,
+        &file,
+    );
 
     let mut src = Cursor::new(&image);
     let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))

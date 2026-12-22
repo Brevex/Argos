@@ -25,8 +25,8 @@ use std::time::{Duration, SystemTime};
 
 use argos_core::{ByteOffset, ByteRange, Confidence};
 
-use crate::{DeletedFile, FsError, FsKind, Timestamps};
-use crate::{read_at, u16_le, u32_le, u64_le};
+use super::{DeletedFile, FsError, FsKind, Timestamps};
+use super::{read_at, u16_le, u32_le, u64_le};
 
 /// Superblock magic (`_BHRfS_M`), at offset 64. Source: btrfs on-disk format.
 const SUPERBLOCK_MAGIC: u64 = 0x4D5F_5366_5248_425F;
@@ -191,7 +191,7 @@ pub fn crc32c(body: &[u8]) -> u32 {
 /// (`M-HOTPATH`). It decides nothing on its own: [`from_superblock`] still
 /// verifies everything before a volume is reported.
 #[must_use]
-pub(crate) fn has_superblock_magic(raw: &[u8]) -> bool {
+pub(super) fn has_superblock_magic(raw: &[u8]) -> bool {
     u64_le(raw, 64) == Some(SUPERBLOCK_MAGIC)
 }
 

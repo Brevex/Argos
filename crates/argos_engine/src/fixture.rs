@@ -3,6 +3,8 @@
 //! These exist so a scan can be asserted on end to end without a filesystem,
 //! a device or a temp directory anywhere in the test.
 
+pub mod volumes;
+
 use std::io::{Read, Seek};
 use std::sync::Arc;
 use std::sync::Mutex;

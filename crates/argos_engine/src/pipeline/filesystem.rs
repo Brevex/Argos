@@ -5,6 +5,11 @@
 //! anything that has to re-derive those facts from the bytes.
 
 use super::*;
+use crate::fs::apfs::Apfs;
+use crate::fs::btrfs::Btrfs;
+use crate::fs::ext4::Ext4;
+use crate::fs::fat::Fat;
+use crate::fs::ntfs::{self, Ntfs};
 
 /// Recovers deleted files from every volume the sweep located, current and
 /// residual, plus the orphaned NTFS records left behind by a re-format.
@@ -12,7 +17,7 @@ pub(super) fn recover_filesystems<V: Read + Seek, P: ProgressSink + ?Sized>(
     control: &Control,
     views: &mut [V],
     medium_len: u64,
-    sweep: &mut residue::Sweep,
+    sweep: &mut volumes::Sweep,
     progress: &P,
     report: &mut ScanReport,
 ) -> Vec<Finding> {
@@ -29,7 +34,7 @@ pub(super) fn recover_filesystems<V: Read + Seek, P: ProgressSink + ?Sized>(
     // volume's start would read the very sector that is gone.
     let geometries = confirm_volumes(view, &mut sweep.volumes, medium_len);
 
-    let current: Vec<ByteRange> = argos_fs::part::scan(view, medium_len)
+    let current: Vec<ByteRange> = volumes::partition_tables(view, medium_len)
         .map(|tables| {
             tables
                 .partitions
@@ -100,16 +105,16 @@ pub(super) fn recover_filesystems<V: Read + Seek, P: ProgressSink + ?Sized>(
             // depend on where the volume began. Reading them costs one pass
             // over records already located, and skipping it is what made a
             // re-formatted disk look like a disk that never held anything.
-            let mut census = argos_fs::ntfs::Census::default();
-            if let Ok(lost) = argos_fs::ntfs::orphan_records(view, *region, &mut census) {
+            let mut census = ntfs::Census::default();
+            if let Ok(lost) = ntfs::orphan_records(view, *region, &mut census) {
                 report.lost_files.extend(lost);
             }
             report.orphan_census.merge(census);
             continue;
         };
         report.attributed_residue += 1;
-        let mut census = argos_fs::ntfs::Census::default();
-        if let Ok(files) = argos_fs::ntfs::orphan_scan(
+        let mut census = ntfs::Census::default();
+        if let Ok(files) = ntfs::orphan_scan(
             view,
             *region,
             geometry.volume_offset,
@@ -152,7 +157,7 @@ pub(super) fn recover_filesystems<V: Read + Seek, P: ProgressSink + ?Sized>(
 fn name_from_change_journal<V: Read + Seek>(
     control: &Control,
     view: &mut V,
-    geometries: &[argos_fs::ntfs::Ntfs],
+    geometries: &[Ntfs],
     found: &mut [Finding],
     report: &mut ScanReport,
 ) {
@@ -199,7 +204,7 @@ fn name_from_change_journal<V: Read + Seek>(
 ///   sweep of a terabyte produces in quantity.
 ///
 /// Only the first is usable as it stands, and nothing in the bytes tells them
-/// apart. [`argos_fs::ntfs::locate`] settles it by reading the `$MFT` each
+/// apart. [`ntfs::locate`] settles it by reading the `$MFT` each
 /// interpretation implies: the one with a real record behind it is the volume.
 /// A copy is corrected to the volume it belongs to, and a coincidence is
 /// dropped rather than offered to the stages that resolve extents against a
@@ -208,7 +213,7 @@ fn name_from_change_journal<V: Read + Seek>(
 /// Corrected anchors collapse: the two ends of one volume name one volume.
 ///
 /// The same reasoning applies to an ext superblock, which is a sixteen-bit
-/// magic and some numbers: [`argos_fs::ext4::locate`] confirms one by reading
+/// magic and some numbers: [`Ext4::locate`] confirms one by reading
 /// the root directory the anchor implies, and an anchor with no filesystem
 /// behind it is dropped rather than opened and journal-walked. On a terabyte
 /// that is the difference between minutes and hours, and between a volume list
@@ -223,18 +228,15 @@ fn confirm_volumes<V: Read + Seek>(
     view: &mut V,
     volumes: &mut Vec<Volume>,
     medium_len: u64,
-) -> Vec<argos_fs::ntfs::Ntfs> {
+) -> Vec<Ntfs> {
     let mut confirmed: Vec<Volume> = Vec::with_capacity(volumes.len());
-    let mut geometries: Vec<argos_fs::ntfs::Ntfs> = Vec::new();
+    let mut geometries: Vec<Ntfs> = Vec::new();
     for volume in volumes.drain(..) {
         match volume.kind {
             FsKind::Ntfs => {}
             FsKind::Ext4 => {
                 // Unreadable counts as unconfirmed here too.
-                if matches!(
-                    argos_fs::ext4::Ext4::locate(view, volume.range.start),
-                    Ok(Some(_))
-                ) {
+                if matches!(Ext4::locate(view, volume.range.start), Ok(Some(_))) {
                     confirmed.push(volume);
                 }
                 continue;
@@ -246,7 +248,7 @@ fn confirm_volumes<V: Read + Seek>(
         }
         // Unreadable counts as unconfirmed: a geometry that cannot be checked
         // is one nothing may be resolved against.
-        let Ok(Some(geometry)) = argos_fs::ntfs::locate(view, volume.range.start) else {
+        let Ok(Some(geometry)) = ntfs::locate(view, volume.range.start) else {
             continue;
         };
         let remaining = medium_len.saturating_sub(geometry.volume_offset.get());
@@ -303,11 +305,7 @@ fn name_from_index_slack<V: Read + Seek>(
         let Some(geometry) = volumes
             .iter()
             .find(|volume| covers(volume.range, *region))
-            .and_then(|volume| {
-                argos_fs::ntfs::Ntfs::open(view, volume.range.start)
-                    .ok()
-                    .flatten()
-            })
+            .and_then(|volume| Ntfs::open(view, volume.range.start).ok().flatten())
         else {
             continue;
         };
@@ -317,7 +315,7 @@ fn name_from_index_slack<V: Read + Seek>(
         if len == 0 || read_exact_at(view, region.start.get(), &mut buf).is_err() {
             continue;
         }
-        for ghost in argos_fs::ntfs::indx_names(&buf) {
+        for ghost in ntfs::indx_names(&buf) {
             // Where that record number sits, for an unfragmented `$MFT`. A
             // fragmented one puts it elsewhere, and then this names nothing —
             // a miss, never a wrong name.
@@ -354,22 +352,22 @@ fn name_from_index_slack<V: Read + Seek>(
 fn recover_volume<V: Read + Seek>(
     view: &mut V,
     volume: Volume,
-    ntfs: Option<argos_fs::ntfs::Ntfs>,
+    ntfs: Option<Ntfs>,
     scratch: &mut Scratch,
     unconfirmed: &mut u64,
 ) -> Vec<Finding> {
     let at = volume.range.start;
     let files = match volume.kind {
         FsKind::Ntfs => ntfs.and_then(|fs| fs.recover_deleted(view).ok()),
-        FsKind::Ext4 => argos_fs::ext4::Ext4::open(view, at)
+        FsKind::Ext4 => Ext4::open(view, at)
             .ok()
             .flatten()
             .and_then(|fs| fs.recover_from_journal(view).ok()),
-        FsKind::Fat32 | FsKind::ExFat => argos_fs::fat::Fat::open(view, at)
+        FsKind::Fat32 | FsKind::ExFat => Fat::open(view, at)
             .ok()
             .flatten()
             .and_then(|fs| fs.recover_deleted(view).ok()),
-        FsKind::Apfs => argos_fs::apfs::Apfs::open(view, at)
+        FsKind::Apfs => Apfs::open(view, at)
             .ok()
             .flatten()
             .and_then(|fs| fs.recover_deleted(view).ok()),
@@ -378,20 +376,14 @@ fn recover_volume<V: Read + Seek>(
         // a deleted file's leaf on the surface long after the ring has rotated
         // past it. Both are diffed against the live trees, so a file that still
         // exists is never reported as deleted.
-        FsKind::Btrfs => argos_fs::btrfs::Btrfs::open(view, at)
-            .ok()
-            .flatten()
-            .and_then(|fs| {
-                let live = fs.live(view).ok()?;
-                let mut files = fs.recover_deleted(view, &live).ok()?;
-                if let Ok(stale) = fs.orphan_scan(view, &live, volume.range) {
-                    files.extend(stale);
-                }
-                Some(files)
-            }),
-        // A filesystem family with no metadata parser yet. Carving still
-        // covers its surface; claiming a recovery here would not be honest.
-        _ => None,
+        FsKind::Btrfs => Btrfs::open(view, at).ok().flatten().and_then(|fs| {
+            let live = fs.live(view).ok()?;
+            let mut files = fs.recover_deleted(view, &live).ok()?;
+            if let Ok(stale) = fs.orphan_scan(view, &live, volume.range) {
+                files.extend(stale);
+            }
+            Some(files)
+        }),
     };
     let mut found = Vec::new();
     for file in files.unwrap_or_default() {

@@ -159,20 +159,11 @@ dependencies = [
  "argos_classify",
  "argos_core",
  "argos_engine",
- "argos_fs",
  "argos_report",
+ "crc32fast",
  "crossbeam-channel",
  "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "argos_fs"
-version = "0.1.0"
-dependencies = [
- "argos_core",
- "argos_fs",
- "crc32fast",
 ]
 
 [[package]]

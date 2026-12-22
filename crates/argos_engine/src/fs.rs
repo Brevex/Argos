@@ -3,21 +3,19 @@
 //! Everything here parses **untrusted on-disk bytes**: every length, offset and
 //! count is bounds-checked, every self-referencing structure walk is bounded,
 //! and a value that fails validation fails that object's parse — the scan
-//! continues past it. The crate is sans-IO over `impl Read + Seek` and contains
-//! no `unsafe`.
+//! continues past it. Everything here is sans-IO, over `impl Read + Seek`.
 //!
-//! Modules follow the recovery pipeline: [`part`] reads the current partition
-//! tables, [`residue`] sweeps the surface for anchors of *previous* filesystems
-//! (what survives re-formatting), and the per-filesystem modules ([`ntfs`],
-//! [`ext4`], [`fat`], [`apfs`], [`btrfs`]) recover deleted files — names,
-//! timestamps and extents — from current or residual volumes.
+//! [`volumes`] reads the current partition tables and sweeps the surface for
+//! anchors of *previous* filesystems, which survive re-formatting; the modules
+//! named after a filesystem ([`ntfs`], [`ext4`], [`fat`], [`apfs`], [`btrfs`])
+//! recover deleted files — names, timestamps and extents — from either.
 //!
 //! What this cannot do: content overwritten by later writes is gone, `TRIM`med
 //! SSD blocks read as zeros, and a file whose metadata and content are both
 //! destroyed is only reachable by carving, not from here.
 //!
-//! The crate-wide vocabulary and the checked reads every parser is built on
-//! live in this root: each field accessor returns `Option`, so a field that
+//! The vocabulary and the checked reads every parser is built on live in this
+//! file: each field accessor returns `Option`, so a field that
 //! runs off the end of a buffer fails that object's parse instead of
 //! panicking (A-UNTRUSTED-ONDISK, A-PARSER-SAFE).
 
@@ -34,21 +32,16 @@ pub mod btrfs;
 pub mod ext4;
 pub mod fat;
 pub mod ntfs;
-pub mod part;
-pub mod residue;
+pub mod volumes;
 
 /// Recovered-metadata timestamps are shared domain vocabulary.
 pub use argos_core::Timestamps;
-
-#[cfg(feature = "test-util")]
-pub mod fixture;
 
 /// Filesystem family a volume or finding belongs to.
 ///
 /// [`FsKind::Ext4`] covers ext2 and ext3 as well; [`FsKind::Apfs`] is the
 /// container, not a volume inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum FsKind {
     Ntfs,
     Ext4,
@@ -178,7 +171,7 @@ pub struct FsError {
 }
 
 impl FsError {
-    pub(crate) fn io(offset: ByteOffset, source: io::Error) -> Self {
+    fn io(offset: ByteOffset, source: io::Error) -> Self {
         Self {
             offset,
             source,
@@ -218,32 +211,32 @@ impl Error for FsError {
     }
 }
 
-/// Largest single structure any parser in this crate reads in one call.
+/// Largest single structure any parser here reads in one call.
 ///
 /// Every on-disk structure Argos interprets is far smaller (the biggest are a
 /// GPT entry array at 128 x 128 bytes and an ext4/APFS block at 64 KiB); this
 /// bound is what stops a corrupt size field from turning one read into a
 /// multi-terabyte allocation (A-BOUNDED-ALLOC).
-pub(crate) const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
+fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
     let raw = buf.get(at..at.checked_add(2)?)?;
     Some(u16::from_le_bytes([raw[0], raw[1]]))
 }
 
-pub(crate) fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
+fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
     let raw = buf.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-pub(crate) fn u64_le(buf: &[u8], at: usize) -> Option<u64> {
+fn u64_le(buf: &[u8], at: usize) -> Option<u64> {
     let raw = buf.get(at..at.checked_add(8)?)?;
     let mut bytes = [0_u8; 8];
     bytes.copy_from_slice(raw);
     Some(u64::from_le_bytes(bytes))
 }
 
-pub(crate) fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
+fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
     let raw = buf.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
@@ -253,7 +246,7 @@ pub(crate) fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
 /// `Ok(false)` when the medium ends first or when `len` exceeds
 /// [`MAX_READ_BYTES`] — a request that large is a corrupt size field, so it
 /// fails the object's parse rather than allocating. `Err` only on I/O faults.
-pub(crate) fn read_at<R: Read + Seek>(
+fn read_at<R: Read + Seek>(
     src: &mut R,
     offset: u64,
     len: usize,
@@ -285,7 +278,7 @@ pub(crate) fn read_at<R: Read + Seek>(
 /// A filesystem allots each block of its own tables to one place in them. One
 /// whose table claims the same blocks twice is damaged or crafted, and what
 /// they hold is read once however often it is claimed.
-pub(crate) fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
+fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
     // Where every extent kept so far begins and ends. They are disjoint, so of
     // those that begin before a new one ends, only the last can reach into it.
     let mut kept: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
@@ -306,7 +299,7 @@ pub(crate) fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
 /// UTF-16LE decode with a documented cap, for names read off the medium.
 /// Invalid units decode lossily; the cap bounds allocation independently of
 /// any on-disk length (A-BOUNDED-ALLOC).
-pub(crate) fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
+fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
     let units: Vec<u16> = raw
         .as_chunks::<2>()
         .0

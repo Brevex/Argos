@@ -17,15 +17,15 @@ use std::time::{Duration, SystemTime};
 
 use argos_core::{ByteOffset, ByteRange, Confidence};
 
-use crate::{DeletedFile, FsError, FsKind, Timestamps};
-use crate::{each_once, read_at, u16_le, u32_be, u32_le};
+use super::{DeletedFile, FsError, FsKind, Timestamps};
+use super::{each_once, read_at, u16_le, u32_be, u32_le};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
 
 /// Byte offset of the primary superblock within a volume. Source: ext4 layout
 /// (the first 1024 bytes are reserved for boot code).
-pub(crate) const SUPERBLOCK_OFFSET: u64 = 1024;
+pub(super) const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Size of the superblock structure in bytes.
 const SUPERBLOCK_BYTES: usize = 1024;
@@ -225,7 +225,7 @@ impl Ext4 {
 
     /// Resolves an anchor to the filesystem it claims, or to nothing.
     ///
-    /// The counterpart of [`crate::ntfs::locate`], and for the same reason: a
+    /// The counterpart of [`super::ntfs::locate`], and for the same reason: a
     /// sweep reports an anchor for any sector whose fields are consistent, and
     /// consistency is not existence. This settles it by the one thing that
     /// does — whichever anchor has a real root directory behind it is a

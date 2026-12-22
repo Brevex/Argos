@@ -37,7 +37,7 @@ use argos_core::ports::{
     Artifact, ArtifactSink, Classifier, Digest, ProgressSink, ScanEvent, Unit,
 };
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage};
-use argos_fs::{DeletedFile, FsKind, Volume, residue};
+
 use carving::carve;
 use filesystem::recover_filesystems;
 use output::emit;
@@ -48,6 +48,7 @@ use crate::ScanError;
 use crate::config::{CHUNK_OVERLAP_BYTES, ScanConfig};
 use crate::finding;
 use crate::finding::{Finding, ScanReport};
+use crate::fs::{DeletedFile, FsKind, Volume, volumes};
 use crate::session::{Control, Medium};
 
 /// Bytes re-read individually when a whole chunk fails to read, so damage is
@@ -575,7 +576,7 @@ struct Chunk {
 #[derive(Default)]
 struct Swept {
     candidates: Vec<Candidate>,
-    residue: residue::Sweep,
+    residue: volumes::Sweep,
     /// Whether a detector hit its cap and stopped collecting.
     truncated: bool,
 }
@@ -644,7 +645,7 @@ where
                         found.truncated = true;
                     }
                     if stages.filesystem
-                        && !residue::scan_window(
+                        && !volumes::scan_window(
                             &chunk.buf,
                             chunk.start,
                             span.medium_len,
