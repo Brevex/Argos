@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use argos_device::acquire::{self, Progress, Report};
 use argos_device::disks::{self, NodeKind, Overlap};
 use argos_device::{DeviceClass, Source};
@@ -32,7 +32,7 @@ use argos_engine::carve::graft::{self, Grafted, Reference};
 use argos_engine::carve::reassemble::Broken;
 use argos_engine::finding::{ByteRange, Stage};
 use argos_engine::fs::Origin;
-use argos_engine::store::{Folder, Owner, ReportError, Store};
+use argos_engine::store::{self, Folder, Owner, ReportError, Store};
 use argos_engine::{
     Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };
@@ -96,9 +96,9 @@ impl Scan {
     ///
     /// # Errors
     ///
-    /// Fails when the output could land on the medium, when the medium or the
-    /// reference cannot be used, or when the output directory cannot be
-    /// written.
+    /// Fails when the output could land on the medium or on the results of an
+    /// earlier run, when the medium or the reference cannot be used, or when
+    /// the output directory cannot be written.
     pub fn open(request: Request) -> anyhow::Result<Self> {
         let Request {
             source,
@@ -108,6 +108,7 @@ impl Scan {
             resume_from,
         } = request;
         refuse_writing_onto_source(&source, &out)?;
+        refuse_writing_onto_results(&out)?;
         let workers = config.workers();
         let first = Source::open(&source)?;
         let description = describe(&source, &first);
@@ -552,6 +553,24 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
             source.display()
         ),
     }
+}
+
+/// Refuses a folder that holds what an earlier run recovered.
+///
+/// The files of every run have the same names, so this one would write over
+/// them. They may be the only copies left of what a medium held when it still
+/// read, and those that were not replaced would stay there with no manifest to
+/// say where they came from (`A-PROVENANCE`).
+pub fn refuse_writing_onto_results(out: &Path) -> anyhow::Result<()> {
+    let is_used =
+        store::holds_results(out).with_context(|| format!("cannot read {}", out.display()))?;
+    ensure!(
+        !is_used,
+        "refusing to write into {}: it holds the results of an earlier run, and this one would \
+         write over them. Choose a new or an empty folder",
+        out.display()
+    );
+    Ok(())
 }
 
 /// The account this process works for, when it was given administrator rights

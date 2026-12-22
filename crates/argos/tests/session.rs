@@ -318,6 +318,59 @@ fn export_writes_nothing_outside_its_destination() {
     }
 }
 
+/// The name and the contents of every file in `dir`.
+fn contents(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let entries = std::fs::read_dir(dir).expect("list the directory");
+    let paths = entries.map(|entry| entry.expect("an entry").path());
+    paths
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), std::fs::read(&path).expect("read it")))
+        .collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn nothing_writes_over_the_results_of_an_earlier_run() {
+    // The first run may hold the only copy left of a picture whose medium no
+    // longer reads, and every run gives its files the same names.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let session = scanned(dir.path(), &[]);
+    let image = dir.path().join("fixture.img");
+    // Pictures somebody moved out of a session, without its manifest.
+    let sorted = dir.path().join("sorted");
+    std::fs::create_dir(&sorted).expect("create a directory");
+    std::fs::copy(session.join("000000.jpg"), sorted.join("000123.jpg")).expect("keep a picture");
+    let before = (contents(&session), contents(&sorted));
+
+    let argos = |command| {
+        let mut argos = Command::new(env!("CARGO_BIN_EXE_argos"));
+        argos.arg(command);
+        argos
+    };
+    let is_refused = |command: &mut Command| {
+        let output = command.output().expect("run argos");
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("earlier run")
+    };
+    for used in [&session, &sorted] {
+        assert!(is_refused(argos("scan").arg(&image).arg("--out").arg(used)));
+        assert!(is_refused(
+            argos("export")
+                .arg("--from")
+                .arg(&session)
+                .arg("--to")
+                .arg(used)
+        ));
+    }
+    assert_eq!((contents(&session), contents(&sorted)), before);
+
+    // A folder that holds something else is as good as an empty one.
+    let mixed = dir.path().join("mixed");
+    std::fs::create_dir(&mixed).expect("create a directory");
+    std::fs::write(mixed.join("20240101.old.txt"), b"notes").expect("put a file in it");
+    let scan = argos("scan").arg(&image).arg("--out").arg(&mixed).output();
+    assert!(scan.expect("run argos scan").status.success());
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn an_ambiguous_selection_is_refused_rather_than_guessed() {

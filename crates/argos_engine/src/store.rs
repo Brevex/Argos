@@ -23,7 +23,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::finding::{Artifact, ArtifactSink, Digest};
-use crate::manifest::{ArtifactRecord, Manifest};
+use crate::manifest::{ArtifactRecord, MANIFEST_FILE, Manifest};
 use crate::session::ScanReport;
 
 /// Subdirectory of the output holding preview images.
@@ -40,6 +40,9 @@ pub const PREVIEW_DIR: &str = "previews";
 /// rather than the forty-eight of a default buffer, and is the same buffer for
 /// every artifact of a run (`M-MEM-REUSE`).
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Fewest digits in the name of an artifact's file.
+const NAME_DIGITS: usize = 6;
 
 /// Writes artifacts and the manifest into one output directory.
 #[derive(Debug)]
@@ -146,7 +149,7 @@ impl ArtifactSink for Store {
     /// describes (A-PROVENANCE).
     fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> Result<(), Self::Error> {
         let name = format!(
-            "{:06}.{}",
+            "{:0NAME_DIGITS$}.{}",
             self.records.len(),
             artifact.finding.format.extension()
         );
@@ -179,6 +182,32 @@ impl ArtifactSink for Store {
         }
         Ok(())
     }
+}
+
+/// Whether the folder `path` holds results of an earlier run: a manifest, or
+/// files under the numbers a [`Store`] gives its own.
+///
+/// Every run counts from zero, so one that writes there would write over them.
+///
+/// # Errors
+///
+/// Fails when the folder is there and cannot be read.
+pub fn holds_results(path: impl AsRef<Path>) -> io::Result<bool> {
+    let entries = match fs::read_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        entries => entries?,
+    };
+    for entry in entries {
+        let name = PathBuf::from(entry?.file_name());
+        let is_numbered = name.extension().is_some()
+            && name.file_stem().is_some_and(|stem| {
+                stem.len() >= NAME_DIGITS && stem.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+            });
+        if is_numbered || name.as_os_str() == MANIFEST_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Copies `bytes`, which must be `length` of them, into `file`.

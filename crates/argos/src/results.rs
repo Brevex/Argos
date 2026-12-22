@@ -21,7 +21,7 @@ use argos_engine::store::{Folder, PREVIEW_DIR};
 use argos_engine::triage::{self, Evidence, Standing};
 use sha2::{Digest as _, Sha256};
 
-use crate::jobs::owner;
+use crate::jobs::{owner, refuse_writing_onto_results};
 
 /// Bytes copied per step while hashing.
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -108,8 +108,9 @@ impl Filter {
 ///
 /// Fails when the manifest cannot be read or names a file outside the session,
 /// when a hash names no artifact or several, or when the destination cannot be
-/// written.
+/// written or holds results already, those of this session among them.
 pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> {
+    refuse_writing_onto_results(to)?;
     let manifest = read(from)?;
     let chosen = select(&manifest, filter)?;
     // Before the first copy, so that a refused export leaves nothing behind.

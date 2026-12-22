@@ -173,6 +173,17 @@ impl Drop for Engine {
     }
 }
 
+/// The program, in a shell that has run `setup`.
+#[cfg(unix)]
+fn argos_after(setup: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .arg("-c")
+        .arg(format!("{setup} && exec \"$0\" \"$@\""));
+    shell.arg(env!("CARGO_BIN_EXE_argos"));
+    shell
+}
+
 /// A fixture disk with one photograph and one PNG.
 fn fixture(at: &Path) -> Vec<u8> {
     let disk = Disk::filled(1024 * 1024)
@@ -459,10 +470,7 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
 
     // Nobody may open what this engine creates, itself included: it writes
     // its manifest and cannot read it, as on a disk that fails in between.
-    let mut closed = Command::new("sh");
-    closed.args(["-c", "umask 777 && exec \"$0\" \"$@\""]);
-    closed.arg(env!("CARGO_BIN_EXE_argos"));
-    let mut engine = Engine::start(&mut closed);
+    let mut engine = Engine::start(&mut argos_after("umask 777"));
     engine.handshake();
     engine.call(
         "scan.start",
@@ -492,17 +500,19 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
-    fixture(&image);
+    let disk = Disk::filled(1024 * 1024).with(10_000, &photo_jpeg(640, 480, 0x5E44_0002));
+    std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
     let session = dir.path().join("session");
-    // A directory where the first picture has to go.
-    std::fs::create_dir_all(session.join("000000.jpg")).expect("take the name");
 
-    let mut engine = Engine::spawn();
+    // A disk that has no more room for a picture. Told to ignore the signal,
+    // the engine sees a write that fails.
+    let mut engine = Engine::start(&mut argos_after("trap '' XFSZ && ulimit -f 16"));
     engine.handshake();
     engine.call(
         "scan.start",

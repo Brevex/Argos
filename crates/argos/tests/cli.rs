@@ -301,18 +301,22 @@ fn a_copy_stopped_halfway_does_not_call_the_medium_damaged() {
     assert!(!said.contains("unreadable"), "{said}");
 }
 
+#[cfg(unix)]
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
-    let disk = Disk::filled(64 * 1024).with(10_000, &Jpeg::new().build());
+    let photo = argos_engine::fixture::images::photo_jpeg(640, 480, 7);
+    let disk = Disk::filled(1024 * 1024).with(10_000, &photo);
     std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
     let out = dir.path().join("out");
-    // A directory where the first picture has to go.
-    std::fs::create_dir_all(out.join("000000.jpg")).expect("take the name");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
+    // A disk that has no more room for a picture. Told to ignore the signal,
+    // the program sees a write that fails.
+    let output = Command::new("sh")
+        .args(["-c", "trap '' XFSZ && ulimit -f 16 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_argos"))
         .arg("scan")
         .arg(&image)
         .arg("--out")
@@ -331,6 +335,10 @@ fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
         serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
             .expect("valid json");
     assert_eq!(manifest["scan_state"], "failed");
+    assert!(
+        !out.join("000000.jpg").exists(),
+        "a part of a picture must not pass for one"
+    );
 }
 
 #[test]
@@ -905,15 +913,24 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     assert!(!points.is_empty());
     assert_eq!(points[0]["offset"], (8 * block) as u64);
 
+    let search_into = |out: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_argos"))
+            .arg("reassemble")
+            .args(["--from".as_ref(), first.as_os_str()])
+            .arg(&image)
+            .args(["--out".as_ref(), out.as_os_str()])
+            .args(["--min-long-side", "0"])
+            .output()
+            .expect("run argos reassemble")
+    };
+    let onto_itself = search_into(&first);
+    assert!(
+        !onto_itself.status.success(),
+        "it would replace the session"
+    );
+
     let second = dir.path().join("second");
-    let again = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("reassemble")
-        .args(["--from".as_ref(), first.as_os_str()])
-        .arg(&image)
-        .args(["--out".as_ref(), second.as_os_str()])
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos reassemble");
+    let again = search_into(&second);
     assert!(
         again.status.success(),
         "reassemble failed: {}",

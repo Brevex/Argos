@@ -50,7 +50,8 @@ enum Command {
     Scan {
         /// Raw image file or block device to scan (opened read-only).
         source: PathBuf,
-        /// Directory receiving recovered files and the manifest.
+        /// Directory receiving recovered files and the manifest. Must not hold
+        /// the results of an earlier run.
         #[arg(long)]
         out: PathBuf,
         #[command(flatten)]
@@ -163,7 +164,8 @@ enum Command {
         from: PathBuf,
         /// The same medium that scan read.
         source: PathBuf,
-        /// Directory to write the recovered images into.
+        /// Directory to write the recovered images into. Must not hold the
+        /// results of an earlier run.
         #[arg(long)]
         out: PathBuf,
         #[command(flatten)]
@@ -206,7 +208,8 @@ enum Command {
         /// Session directory a previous scan wrote.
         #[arg(long)]
         from: PathBuf,
-        /// Directory to copy into. Created if it does not exist.
+        /// Directory to copy into. Created if it does not exist; must not hold
+        /// the results of an earlier run or export.
         #[arg(long)]
         to: PathBuf,
         /// SHA-256 of an artifact to export, or an unambiguous prefix of it.
