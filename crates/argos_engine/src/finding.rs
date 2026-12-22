@@ -751,6 +751,18 @@ impl Finding {
             .map_or(ByteOffset::new(0), |extent| extent.start)
     }
 
+    /// Whether it is the picture that `other`, which is no weaker, is. No two
+    /// begin at one byte.
+    ///
+    /// Two files can share their first bytes and go on apart, where a file
+    /// system copies on write. Both are whole then, and it says so of each.
+    fn is_picture_of(&self, other: &Self) -> bool {
+        let is_whole_file =
+            self.stage == Stage::Filesystem && self.confidence > Confidence::PartialOrThumbnail;
+        let is_own = is_whole_file || self.parent.is_some();
+        self.extents == other.extents || self.start() == other.start() && !is_own
+    }
+
     /// Whether every byte of it is one of `other`'s. Those that lie between two
     /// extents of a file belong to another.
     fn is_part_of(&self, other: &Self) -> bool {
@@ -852,9 +864,9 @@ pub trait ArtifactSink {
 /// Duplicates by content come later, because telling them takes the bytes.
 ///
 /// What goes, in this order: findings without bytes, findings the medium could
-/// not read, the weaker of two over the same extents, and findings inside
-/// another at least as strong. An embedded thumbnail stays, because it always
-/// lies inside its parent and is another picture.
+/// not read, all but the strongest of those that begin at one byte, and
+/// findings inside another at least as strong. An embedded thumbnail stays,
+/// because it always lies inside its parent and is another picture.
 ///
 /// Returns how many were lost to unreadable bytes, so that a damaged medium
 /// does not read like an empty one (`A-CONFIDENCE-HONEST`). The order is total
@@ -879,20 +891,27 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     findings.sort_by(|a, b| {
         a.start()
             .cmp(&b.start())
-            // Longest first, so a container is seen before what it contains.
-            .then(b.length().cmp(&a.length()))
-            // Strongest evidence first, so it is the one kept.
+            // Strongest evidence first, so it is the one kept. Of two parts of a
+            // picture, the file system knows where its own ends.
             .then(b.confidence.cmp(&a.confidence))
             .then(a.stage.cmp(&b.stage))
+            .then(b.length().cmp(&a.length()))
             .then(a.format.cmp(&b.format))
             .then(a.extents.cmp(&b.extents))
     });
 
-    // Over the same extents the stronger stays, with what only the weaker one
-    // knew.
+    // The strongest stays, with what only the others knew.
     findings.dedup_by(|dropped, kept| {
-        if dropped.extents != kept.extents {
+        if !dropped.is_picture_of(kept) {
             return false;
+        }
+        // No picture is longer than its file. This one took the place of the
+        // file the other is about.
+        if dropped
+            .declared_size
+            .is_some_and(|size| size < kept.length())
+        {
+            return true;
         }
         // A name goes with the object it was read from. On another it would
         // claim what stands nowhere on the medium (`A-PROVENANCE`).
@@ -1109,6 +1128,22 @@ mod tests {
         // Weaker evidence covers nothing.
         let carved = finding(Confidence::ContiguousCarve, &[(0, 12288)]);
         assert_eq!(merged(vec![carved, whole]).len(), 2);
+    }
+
+    #[test]
+    fn two_whole_files_can_begin_at_one_byte() {
+        let file = |confidence, extents: &[(u64, u64)]| Finding {
+            stage: Stage::Filesystem,
+            ..finding(confidence, extents)
+        };
+        // A copy shares what was not changed in it.
+        let original = file(Confidence::FsMetadata, &[(0, 8192)]);
+        let copy = file(Confidence::FsMetadata, &[(0, 4096), (20480, 4096)]);
+        let part = file(Confidence::PartialOrThumbnail, &[(0, 4096), (12288, 4096)]);
+
+        let kept = merged(vec![part, original.clone(), copy.clone()]);
+
+        assert_eq!(kept, [copy, original]);
     }
 
     /// A carve that runs across `count` files the file system named. It is weaker

@@ -688,6 +688,13 @@ and finds nothing more. A rate is the evidence for how far the search may go.
   of another is part of that one, and goes when the other's tier is at least as high; an embedded
   thumbnail stays. What lies between two extents of a file is not part of it: that is where another
   file was.
-- No two images begin at one byte. Where a file system gave one back whole, carving reports no other
-  from the same start: what lies behind the first piece of a fragmented file is another file, and may
-  decode to an end by chance.
+- No two images begin at one byte. Of the findings that do, the one of the highest tier stays, with
+  the name, the times, the object and the size that only another had: an image put together from its
+  pieces gets those of the file whose first piece it is. One longer than that file gets none of them,
+  because it took the place of the file. Of two that are partial, that of the file system stays,
+  which knows where the bytes of the file end; a decoder may go on for a while in what follows. Files
+  of a file system that copies on write can share their first bytes and still be two, so of two that
+  it gave back whole neither goes.
+- Where a file system gave an image back whole, carving reports no other from the same start: what
+  lies behind the first piece of a fragmented file is another file, and may decode to an end by
+  chance.

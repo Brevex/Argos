@@ -605,14 +605,14 @@ fn of_the_files_that_had_one_place_the_last_to_write_there_has_what_it_holds() {
 
 /// A file can have been given blocks and not have written to them yet. What the
 /// deleted one left there is its own when the size agrees. When it does not,
-/// the picture is as whole and nobody knows whose it is.
+/// the picture still begins in blocks that nobody else has.
 #[test]
 fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
     let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
     let block = volumes::EXT4_BLOCK;
     let mut appended = picture.clone();
     appended.resize(8 * block, 0x5A);
-    for (content, name) in [(&picture, Some("photo.jpg")), (&appended, None)] {
+    for content in [&picture, &appended] {
         let file = volumes::FilePlan::new("photo.jpg", 64 * block, content.len());
         let file = file.with_content(content.clone());
         let mut image = volumes::ext4_volume(CHUNK * 6, &file);
@@ -621,7 +621,7 @@ fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
         let (artifacts, _) = scan(&image);
 
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");
-        assert_eq!(artifacts[0].finding.name.as_deref(), name);
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
         assert_eq!(artifacts[0].bytes, picture);
     }
 }
@@ -634,32 +634,65 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
     // Some cameras append to their pictures.
     let mut appended = picture.clone();
     appended.resize((clusters + 3) * cluster, 0x5A);
+    // The first of these stops a decoder. The other decodes for a while.
+    let others = [
+        vec![0xFF; cluster],
+        images::Disk::noisy(cluster, 7).into_bytes(),
+    ];
     for (content, kept, confidence) in [
         (picture, 3, Confidence::PartialOrThumbnail),
         // All of the picture is there.
         (appended, clusters + 1, Confidence::FsMetadata),
     ] {
-        let len = content.len();
-        let file = volumes::FilePlan::new("photo.jpg", 40 * cluster, len);
-        let file = file.with_content(content.clone());
-        let other = volumes::FilePlan::new("other.jpg", (40 + kept) * cluster, cluster);
-        let other = other.with_content(vec![0xFF; cluster]);
-        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
-        for (record, file) in [
-            (volumes::NtfsRecord::deleted("photo.jpg"), &file),
-            (volumes::NtfsRecord::live("other.jpg"), &other),
-        ] {
-            let record = volume.hold(record, file);
-            volume.add(record);
+        for other in &others {
+            let len = content.len();
+            let file = volumes::FilePlan::new("photo.jpg", 40 * cluster, len);
+            let file = file.with_content(content.clone());
+            let other = volumes::FilePlan::new("other", (40 + kept) * cluster, cluster)
+                .with_content(other.clone());
+            let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+            for (record, file) in [
+                (volumes::NtfsRecord::deleted("photo.jpg"), &file),
+                (volumes::NtfsRecord::live("other"), &other),
+            ] {
+                let record = volume.hold(record, file);
+                volume.add(record);
+            }
+
+            let (artifacts, _) = scan(&volume.into_bytes());
+
+            assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+            assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
+            assert_eq!(artifacts[0].finding.confidence, confidence);
+            assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
+            assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
         }
+    }
+}
+
+#[test]
+fn a_picture_put_together_is_that_of_the_file_it_begins_with() {
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0005);
+    let cluster = volumes::NTFS_CLUSTER;
+    let len = picture.len() as u64;
+    // A picture that is longer than the file took its place.
+    for (size, name) in [(len, Some("photo.jpg")), (len - 1, None)] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        let first = volume.write(40, &picture[..2 * cluster]);
+        volume.write(42, &vec![0xFF; 18 * cluster]);
+        volume.write(60, &picture[2 * cluster..]);
+        // The record with the rest of its runs is gone.
+        let record = volumes::NtfsRecord::deleted("photo.jpg");
+        volume.add(record.stream("", &[first], size));
 
         let (artifacts, _) = scan(&volume.into_bytes());
 
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");
-        assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
-        assert_eq!(artifacts[0].finding.confidence, confidence);
-        assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
-        assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
+        assert!(artifacts[0].bytes == picture, "other bytes");
+        let finding = &artifacts[0].finding;
+        assert_eq!(finding.confidence, Confidence::Reassembled);
+        assert_eq!(finding.name.as_deref(), name);
+        assert_eq!(finding.declared_size, name.map(|_| size));
     }
 }
 
