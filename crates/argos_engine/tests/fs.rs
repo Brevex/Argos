@@ -3,7 +3,8 @@
 //! behind. Damaged metadata, and metadata that points at itself, is refused or
 //! bounded and never misread.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence};
 use argos_engine::fixture::volumes::{
@@ -47,7 +48,7 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
 
 /// The partitions the tables of `image` list.
 fn partitions(image: &[u8]) -> Vec<ByteRange> {
-    volumes::partition_tables(&mut Cursor::new(image), image.len() as u64).expect("in-memory read")
+    volumes::partition_tables(&mut Cursor::new(image), image.len() as u64)
 }
 
 /// What a sweep of `image` finds, read as one window.
@@ -72,9 +73,84 @@ fn orphan_scan(image: &[u8], volume: usize, at: usize, len: u64) -> Vec<DeletedF
     };
     let range = ByteRange::new(ByteOffset::new(at as u64), len);
     let census = &mut ntfs::Census::default();
-    geometry
-        .orphan_scan(&mut Cursor::new(image), range, census)
-        .expect("in-memory read")
+    geometry.orphan_scan(&mut Cursor::new(image), range, census)
+}
+
+/// A medium that refuses to read one of its sectors.
+struct Damaged<'a> {
+    medium: Cursor<&'a [u8]>,
+    bad: Range<u64>,
+}
+
+impl<'a> Damaged<'a> {
+    fn at(medium: &'a [u8], sector: usize) -> Self {
+        let start = sector as u64;
+        Self {
+            medium: Cursor::new(medium),
+            bad: start..start + SECTOR as u64,
+        }
+    }
+}
+
+impl Read for Damaged<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let at = self.medium.position();
+        let end = at + buf.len() as u64;
+        if self.bad.contains(&at) {
+            return Err(io::Error::other("the sector does not read"));
+        }
+        let good = if at < self.bad.start && end > self.bad.start {
+            usize::try_from(self.bad.start - at).expect("within the buffer")
+        } else {
+            buf.len()
+        };
+        self.medium.read(&mut buf[..good])
+    }
+}
+
+impl Seek for Damaged<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.medium.seek(pos)
+    }
+}
+
+#[test]
+fn a_sector_that_does_not_read_costs_only_what_it_held() {
+    let start = ByteOffset::new(0);
+    let file = FilePlan::new("kept.jpg", BTRFS_DATA_AT, 4096);
+
+    let image = ntfs_volume(BTRFS_VOLUME, 64 * NTFS_CLUSTER, &file);
+    let third_record = 64 * NTFS_CLUSTER + 2 * 1024;
+    let mut src = Damaged::at(&image, third_record);
+    let ntfs = Ntfs::open(&mut src, start).expect("NTFS");
+    let from_ntfs = ntfs.recover_deleted(&mut src);
+
+    let image = ext4_volume(BTRFS_VOLUME, &file);
+    let mut src = Damaged::at(&image, 11 * EXT4_BLOCK);
+    let ext4 = ext4::Ext4::open(&mut src, start).expect("ext4");
+    let from_ext4 = ext4.recover_from_journal(&mut src);
+
+    let image = btrfs_volume(BTRFS_VOLUME, &file);
+    let mut src = Damaged::at(&image, btrfs_node_offset(2));
+    let btrfs = btrfs::Btrfs::open(&mut src, start).expect("btrfs");
+    let live = btrfs.live(&mut src);
+    let from_btrfs = btrfs.recover_deleted(&mut src, &live);
+
+    let image = fat32_volume(BTRFS_VOLUME, &file);
+    let allocation_table = 32 * SECTOR;
+    let mut src = Damaged::at(&image, allocation_table);
+    let fat = fat::Fat::open(&mut src, start).expect("FAT32");
+    let from_fat = fat.recover_deleted(&mut src);
+
+    for (system, found) in [
+        ("NTFS", from_ntfs),
+        ("ext4", from_ext4),
+        ("btrfs", from_btrfs),
+        ("FAT32", from_fat),
+    ] {
+        assert_eq!(found.len(), 1, "{system}");
+        assert_eq!(found[0].extents, expect_extents(&file), "{system}");
+    }
 }
 
 // partition tables
@@ -173,10 +249,8 @@ fn ntfs_recovers_a_deleted_file_with_name_timestamps_and_extents() {
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let found = volume.recover_deleted(&mut src);
 
     assert_eq!(found.len(), 1);
     let recovered = &found[0];
@@ -210,19 +284,14 @@ fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
 
     // Both anchors parse as boot sectors — that is the whole problem.
     assert!(
-        Ntfs::open(&mut src, copy)
-            .expect("in-memory read")
-            .is_some(),
+        Ntfs::open(&mut src, copy).is_some(),
         "the copy must look exactly like a boot sector, or this test is not the case"
     );
 
     // Confirmed against the `$MFT`, both resolve to the same volume.
-    let from_primary = Ntfs::locate(&mut src, primary)
-        .expect("in-memory read")
-        .expect("the primary must resolve");
-    let from_copy = Ntfs::locate(&mut src, copy)
-        .expect("in-memory read")
-        .expect("the copy must resolve to the volume it belongs to");
+    let from_primary = Ntfs::locate(&mut src, primary).expect("the primary must resolve");
+    let from_copy =
+        Ntfs::locate(&mut src, copy).expect("the copy must resolve to the volume it belongs to");
 
     assert_eq!(from_primary.volume_offset, primary);
     assert_eq!(
@@ -232,7 +301,7 @@ fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
     assert_eq!(from_copy.mft_offset, from_primary.mft_offset);
 
     // And what that buys: the file comes back from either anchor.
-    let found = from_copy.recover_deleted(&mut src).expect("in-memory read");
+    let found = from_copy.recover_deleted(&mut src);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("evidence.jpg"));
 }
@@ -270,10 +339,8 @@ fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
         .into_bytes();
 
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::locate(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the volume must resolve");
-    let events = volume.change_journal(&mut src).expect("in-memory read");
+    let volume = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("the volume must resolve");
+    let events = volume.change_journal(&mut src);
 
     assert_eq!(events.len(), batch.len(), "every deletion must be reported");
     let names: Vec<&str> = events
@@ -305,15 +372,10 @@ fn a_volume_without_a_change_journal_reports_no_events_rather_than_failing() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::locate(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the volume must resolve");
+    let volume = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("the volume must resolve");
 
     assert!(
-        volume
-            .change_journal(&mut src)
-            .expect("in-memory read")
-            .is_empty(),
+        volume.change_journal(&mut src).is_empty(),
         "no journal is not a failure — most residual volumes have none"
     );
 }
@@ -333,13 +395,11 @@ fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
 
     let stray = ByteOffset::new(1024 * 1024);
     assert!(
-        Ntfs::open(&mut src, stray)
-            .expect("in-memory read")
-            .is_some(),
+        Ntfs::open(&mut src, stray).is_some(),
         "it must still parse, or the test proves nothing"
     );
     assert_eq!(
-        Ntfs::locate(&mut src, stray).expect("in-memory read"),
+        Ntfs::locate(&mut src, stray),
         None,
         "no $MFT behind it means no volume to report"
     );
@@ -360,10 +420,8 @@ fn ntfs_recovers_a_fragmented_file_in_run_order() {
     let image = ntfs_volume(4 * 1024 * 1024, 16 * NTFS_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let found = volume.recover_deleted(&mut src);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3, "one extent per data run");
@@ -407,8 +465,7 @@ fn an_orphaned_record_names_and_dates_its_file_without_any_volume() {
         &mut Cursor::new(&image),
         ByteRange::new(ByteOffset::new(orphan_at as u64), 1024 * 16),
         &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    );
 
     let [lost] = found.as_slice() else {
         panic!("expected exactly one orphaned record, got {}", found.len());
@@ -503,12 +560,10 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
     let file = FilePlan::new("private-photo.jpg", 512 * 1024, 2048);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
-        .expect("read")
-        .expect("valid");
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("valid");
 
     let rendered = [
-        format!("{:?}", volume.recover_deleted(&mut src).expect("read")[0]),
+        format!("{:?}", volume.recover_deleted(&mut src)[0]),
         format!(
             "{:?}",
             ntfs::indx_names(&ntfs_indx(&[("private-photo.jpg", 1)]))
@@ -521,11 +576,9 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
             let planted = FilePlan::new("private-photo.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
             let volume = btrfs_volume(BTRFS_VOLUME, &planted);
             let mut src = Cursor::new(&volume);
-            let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-                .expect("read")
-                .expect("valid");
-            let live = fs.live(&mut src).expect("read");
-            format!("{:?}", fs.recover_deleted(&mut src, &live).expect("read"))
+            let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("valid");
+            let live = fs.live(&mut src);
+            format!("{:?}", fs.recover_deleted(&mut src, &live))
         },
     ];
     for output in rendered {
@@ -544,10 +597,8 @@ fn ext4_recovers_deleted_extents_from_the_journal() {
     let image = ext4_volume(256 * EXT4_BLOCK, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let found = fs.recover_from_journal(&mut src).expect("in-memory read");
+    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let found = fs.recover_from_journal(&mut src);
 
     assert_eq!(found.len(), 1, "the journalled inode copy must be mined");
     let recovered = &found[0];
@@ -573,10 +624,8 @@ fn ext4_recovers_a_fragmented_file_in_extent_order() {
     let image = ext4_volume(256 * EXT4_BLOCK, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let found = fs.recover_from_journal(&mut src).expect("in-memory read");
+    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let found = fs.recover_from_journal(&mut src);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3, "one range per extent entry");
@@ -598,7 +647,7 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
          cannot be the whole test"
     );
     assert_eq!(
-        ext4::Ext4::locate(&mut Cursor::new(&stray), ByteOffset::new(0)).expect("in-memory read"),
+        ext4::Ext4::locate(&mut Cursor::new(&stray), ByteOffset::new(0)),
         None,
         "no root directory is behind this anchor, so it names no filesystem"
     );
@@ -607,9 +656,7 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
     let file = FilePlan::new("kept.jpg", 64 * EXT4_BLOCK, 4096);
     let real = ext4_volume(256 * EXT4_BLOCK, &file);
     assert!(
-        ext4::Ext4::locate(&mut Cursor::new(&real), ByteOffset::new(0))
-            .expect("in-memory read")
-            .is_some(),
+        ext4::Ext4::locate(&mut Cursor::new(&real), ByteOffset::new(0)).is_some(),
         "a real filesystem is confirmed by the same test that rejects the stray"
     );
 }
@@ -663,7 +710,6 @@ fn ext4_falls_back_to_a_backup_superblock() {
     image[EXT4_BLOCK..2 * EXT4_BLOCK].fill(0);
 
     let fs = ext4::Ext4::open(&mut Cursor::new(&image), ByteOffset::new(0))
-        .expect("in-memory read")
         .expect("a backup superblock must be found");
     assert_eq!(fs.block_bytes, EXT4_BLOCK as u64);
 }
@@ -684,7 +730,6 @@ fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
     // superblock.
     let anchor = ByteOffset::new((backup_at - 1024) as u64);
     let located = ext4::Ext4::locate(&mut Cursor::new(&image), anchor)
-        .expect("in-memory read")
         .expect("a backup names the volume it belongs to");
     assert_eq!(
         located.volume_offset,
@@ -700,10 +745,9 @@ fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
     let image = ext4_volume(256 * EXT4_BLOCK, &file);
     let recovered = |image: &[u8]| {
         let mut src = Cursor::new(image);
-        let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0))
-            .expect("in-memory read")
-            .expect("the superblock must validate");
-        fs.recover_from_journal(&mut src).expect("in-memory read")
+        let fs =
+            ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+        fs.recover_from_journal(&mut src)
     };
     assert_eq!(recovered(&image).len(), 1);
 
@@ -721,11 +765,10 @@ fn fat32_recovers_a_deleted_entry_with_its_long_name() {
     let image = fat32_volume(1024 * FAT_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = fat::Fat::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
+    let volume =
+        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
     assert_eq!(volume.kind, FsKind::Fat32);
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let found = volume.recover_deleted(&mut src);
 
     assert_eq!(found.len(), 1);
     let recovered = &found[0];
@@ -746,11 +789,10 @@ fn exfat_recovers_a_deleted_entry_set_with_exact_extents() {
     let image = exfat_volume(1024 * FAT_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = fat::Fat::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
+    let volume =
+        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
     assert_eq!(volume.kind, FsKind::ExFat);
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let found = volume.recover_deleted(&mut src);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("clip.png"));
@@ -790,13 +832,12 @@ fn apfs_recovers_an_inode_present_in_an_older_checkpoint() {
 
     let mut src = Cursor::new(&image);
     let container = apfs::Apfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
         .expect("the container superblock must validate");
     assert!(
         container.checkpoints.len() >= 2,
         "the descriptor ring must yield an older checkpoint"
     );
-    let found = container.recover_deleted(&mut src).expect("in-memory read");
+    let found = container.recover_deleted(&mut src);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
@@ -811,8 +852,7 @@ fn apfs_rejects_an_object_whose_checksum_does_not_match() {
     // Corrupt a byte covered by the Fletcher-64 checksum.
     image[64] ^= 0xFF;
 
-    let container =
-        apfs::Apfs::open(&mut Cursor::new(&image), ByteOffset::new(0)).expect("in-memory read");
+    let container = apfs::Apfs::open(&mut Cursor::new(&image), ByteOffset::new(0));
     assert!(
         container.is_none(),
         "an object failing its checksum must never be trusted"
@@ -830,10 +870,9 @@ fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
 
     let mut src = Cursor::new(&image);
     let container = apfs::Apfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
         .expect("the container superblock must validate");
     // The bounded walk must return; that this call ends is the assertion.
-    let found = container.recover_deleted(&mut src).expect("in-memory read");
+    let found = container.recover_deleted(&mut src);
     assert!(
         found.is_empty(),
         "a cyclic tree carries no recoverable records"
@@ -852,15 +891,14 @@ fn btrfs_recovers_an_inode_present_in_an_older_backup_root() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
     assert!(
         fs.backups.len() >= 2,
         "the superblock must retain an older root set"
     );
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
@@ -885,11 +923,10 @@ fn btrfs_recovers_a_fragmented_file_in_extent_order() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3);
@@ -905,11 +942,10 @@ fn a_btrfs_file_ends_where_its_size_says_and_not_with_its_last_sector() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
@@ -921,11 +957,10 @@ fn btrfs_resolves_extents_through_the_chunk_tree() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert_eq!(found.len(), 1);
     // The two addresses differ, so a reader that took one for the other would
@@ -944,17 +979,14 @@ fn a_stale_tree_block_no_root_reaches_still_names_its_file() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs
-        .orphan_scan(
-            &mut src,
-            &live,
-            ByteRange::new(ByteOffset::new(0), image.len() as u64),
-        )
-        .expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.orphan_scan(
+        &mut src,
+        &live,
+        ByteRange::new(ByteOffset::new(0), image.len() as u64),
+    );
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("gone.jpg"));
@@ -972,11 +1004,10 @@ fn btrfs_rejects_a_block_whose_checksum_does_not_match() {
     image[btrfs_node_offset(4) + 64] ^= 0xFF;
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert!(
         found.is_empty(),
@@ -990,11 +1021,7 @@ fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
     image[BTRFS_SUPERBLOCK_AT + 100] ^= 0xFF;
 
-    assert!(
-        btrfs::Btrfs::open(&mut Cursor::new(&image), ByteOffset::new(0))
-            .expect("in-memory read")
-            .is_none()
-    );
+    assert!(btrfs::Btrfs::open(&mut Cursor::new(&image), ByteOffset::new(0)).is_none());
     assert!(
         residue(&image).volumes.is_empty(),
         "a corrupt superblock must not be reported as a volume"
@@ -1012,12 +1039,11 @@ fn a_cyclic_btrfs_tree_terminates_instead_of_looping() {
     image[at..at + BTRFS_NODE].copy_from_slice(&cyclic);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
     // The bounded walk must return; that this call ends is the assertion.
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
     assert!(
         found.is_empty(),
         "a cyclic tree carries no recoverable records"
@@ -1030,8 +1056,7 @@ fn a_truncated_btrfs_superblock_is_never_misread() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
     for keep in [0, 64, 100, BTRFS_SUPERBLOCK_AT, BTRFS_SUPERBLOCK_AT + 2048] {
         let cut = truncated(&image, keep);
-        let opened =
-            btrfs::Btrfs::open(&mut Cursor::new(&cut), ByteOffset::new(0)).expect("in-memory read");
+        let opened = btrfs::Btrfs::open(&mut Cursor::new(&cut), ByteOffset::new(0));
         assert!(
             opened.is_none(),
             "a superblock cut at {keep} must not yield a volume"
@@ -1049,12 +1074,11 @@ fn an_overflowed_item_count_is_rejected_before_any_allocation() {
     btrfs_reseal(&mut image, at);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
     // It ends at what the block can hold.
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
     assert!(
         found.len() <= 1,
         "an absurd item count must not multiply records"
@@ -1067,11 +1091,10 @@ fn a_striped_chunk_yields_no_extents_rather_than_wrong_ones() {
     let image = btrfs_volume_striped_data(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert!(
         found.is_empty(),
@@ -1085,11 +1108,10 @@ fn a_compressed_extent_is_not_reported_as_the_file() {
     let image = btrfs_volume_compressed(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let fs =
+        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
 
     assert!(
         found.is_empty(),
@@ -1152,10 +1174,9 @@ fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
     assert_eq!(residual.origin, Origin::Residual);
     let mut src = Cursor::new(&image);
     let fs = btrfs::Btrfs::open(&mut src, residual.range.start)
-        .expect("in-memory read")
         .expect("the residual superblock must validate");
-    let live = fs.live(&mut src).expect("in-memory read");
-    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+    let live = fs.live(&mut src);
+    let found = fs.recover_deleted(&mut src, &live);
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
 }
@@ -1193,9 +1214,8 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
     assert_eq!(residual.origin, Origin::Residual);
     let mut src = Cursor::new(&image);
     let fs = ext4::Ext4::open(&mut src, residual.range.start)
-        .expect("in-memory read")
         .expect("the residual superblock must validate");
-    let found = fs.recover_from_journal(&mut src).expect("in-memory read");
+    let found = fs.recover_from_journal(&mut src);
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
 }
@@ -1363,8 +1383,7 @@ fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
         &mut Cursor::new(&image),
         ByteRange::new(ByteOffset::new(0), 1024),
         &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    );
 
     let [lost] = found.as_slice() else {
         panic!("expected exactly one orphaned record, got {}", found.len());
@@ -1418,8 +1437,7 @@ fn the_census_counts_the_records_the_scan_does_not_report() {
         &mut Cursor::new(&image),
         ByteRange::new(ByteOffset::new(0), 3 * 1024),
         &mut census,
-    )
-    .expect("in-memory read");
+    );
 
     assert_eq!(found.len(), 2, "only the records marked free are reported");
     assert_eq!(
@@ -1457,8 +1475,7 @@ fn a_census_adds_the_second_region_to_the_first() {
 
     let mut census = ntfs::Census::default();
     for pass in 1..=2 {
-        ntfs::orphan_records(&mut Cursor::new(&image), region, &mut census)
-            .expect("in-memory read");
+        ntfs::orphan_records(&mut Cursor::new(&image), region, &mut census);
         assert_eq!(
             (census.seen, census.valid, census.non_resident),
             (pass, pass, pass)
@@ -1481,10 +1498,8 @@ fn every_recovery_records_its_source_filesystem_object() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 4096);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
-        .expect("read")
-        .expect("valid");
-    let found = volume.recover_deleted(&mut src).expect("read");
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("valid");
+    let found = volume.recover_deleted(&mut src);
     assert!(
         found[0].source_object.is_some(),
         "a finding must be traceable to the metadata object it came from"
@@ -1569,10 +1584,9 @@ fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
     );
 
     let mut src = Cursor::new(&image);
-    let volume = fat::Fat::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let volume =
+        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let found = volume.recover_deleted(&mut src);
 
     let recovered = found
         .iter()
@@ -1597,11 +1611,10 @@ fn a_fat_directory_chain_that_loops_terminates() {
     image[fat_at + 8..fat_at + 12].copy_from_slice(&2_u32.to_le_bytes());
 
     let mut src = Cursor::new(&image);
-    let volume = fat::Fat::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
+    let volume =
+        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
 
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let found = volume.recover_deleted(&mut src);
     assert!(
         found.iter().any(|entry| entry.name.is_some()),
         "the walk terminates and still reports what it legitimately read"
@@ -1622,12 +1635,9 @@ fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
     let image = argos_engine::fixture::volumes::ext4_volume_deep_extents(512 * EXT4_BLOCK, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = ext4::Ext4::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the superblock must validate");
-    let found = volume
-        .recover_from_journal(&mut src)
-        .expect("in-memory read");
+    let volume =
+        ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let found = volume.recover_from_journal(&mut src);
 
     let [recovered] = found.as_slice() else {
         panic!("expected the one deleted file, got {}", found.len());
@@ -1655,10 +1665,8 @@ fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
     );
 
     let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
-        .expect("in-memory read")
-        .expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src).expect("in-memory read");
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let found = volume.recover_deleted(&mut src);
 
     let recovered = found
         .iter()

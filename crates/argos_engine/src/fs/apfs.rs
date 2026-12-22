@@ -18,7 +18,7 @@ use std::io::{Read, Seek};
 use std::time::Duration;
 
 use super::{DeletedFile, read_at, u16_le, u32_le, u64_le, unix_time};
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Container superblock magic (`NXSB`). Source: APFS reference, `nx_magic`.
 const NX_MAGIC: u32 = 0x4253_584E;
@@ -88,22 +88,13 @@ pub struct Apfs {
 impl Apfs {
     /// Reads the container superblock at `container_offset` and enumerates
     /// the checkpoint ring.
-    ///
-    /// # Errors
-    ///
-    /// Fails only on I/O faults.
-    pub fn open<R: Read + Seek>(
-        src: &mut R,
-        container_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn open<R: Read + Seek>(src: &mut R, container_offset: ByteOffset) -> Option<Self> {
         let mut buf = Vec::new();
         // Probe the standard 4 KiB block size for the anchor.
-        if !read_at(src, container_offset.get(), 4096, &mut buf)? {
-            return Ok(None);
+        if !read_at(src, container_offset.get(), 4096, &mut buf) {
+            return None;
         }
-        let Some(head) = NxSuperblock::parse(&buf) else {
-            return Ok(None);
-        };
+        let head = NxSuperblock::parse(&buf)?;
         let block_bytes = head.block_bytes;
         let block_len = usize::try_from(block_bytes).unwrap_or(4096);
 
@@ -118,8 +109,8 @@ impl Apfs {
             else {
                 break;
             };
-            if !read_at(src, at.get(), block_len, &mut buf)? {
-                break;
+            if !read_at(src, at.get(), block_len, &mut buf) {
+                continue;
             }
             if let Some(sb) = NxSuperblock::parse(&buf) {
                 checkpoints.push(Checkpoint {
@@ -139,33 +130,26 @@ impl Apfs {
         checkpoints.sort_by_key(|checkpoint| checkpoint.xid);
         checkpoints.dedup_by_key(|checkpoint| checkpoint.xid);
 
-        Ok(Some(Self {
+        Some(Self {
             container_offset,
             block_bytes,
             checkpoints,
-        }))
+        })
     }
 
     /// Compares the newest checkpoint against older ones and returns inodes
     /// present then and absent now, with their extents.
-    ///
-    /// # Errors
-    ///
-    /// Fails only on I/O faults; unreadable checkpoints are skipped.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let Some(newest) = self.checkpoints.last() else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
-        let live = self.snapshot(src, newest)?;
+        let live = self.snapshot(src, newest);
         // Index the live inode ids and the past extents by owner so the diff
         // stays linear instead of quadratic in the record counts.
         let live_ids: BTreeSet<u64> = live.inodes.iter().map(|inode| inode.id).collect();
         let mut found = Vec::new();
         for checkpoint in self.checkpoints.iter().rev().skip(1) {
-            let past = self.snapshot(src, checkpoint)?;
+            let past = self.snapshot(src, checkpoint);
             let mut by_owner: BTreeMap<u64, Vec<&ExtentRecord>> = BTreeMap::new();
             for extent in &past.extents {
                 by_owner.entry(extent.owner).or_default().push(extent);
@@ -200,15 +184,11 @@ impl Apfs {
                 });
             }
         }
-        Ok(found)
+        found
     }
 
     /// Filesystem records of one checkpoint's volume tree.
-    fn snapshot<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        checkpoint: &Checkpoint,
-    ) -> Result<Snapshot, MediumError> {
+    fn snapshot<R: Read + Seek>(&self, src: &mut R, checkpoint: &Checkpoint) -> Snapshot {
         let mut snapshot = Snapshot::default();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let mut buf = Vec::new();
@@ -217,35 +197,35 @@ impl Apfs {
         // reads the flat omap layout produced by the fixture builder and by
         // small real containers: a single leaf node of (oid, xid) -> paddr.
         let Some(omap_at) = self.block_at(checkpoint.omap_oid) else {
-            return Ok(snapshot);
+            return snapshot;
         };
-        if !read_at(src, omap_at.get(), block_len, &mut buf)? {
-            return Ok(snapshot);
+        if !read_at(src, omap_at.get(), block_len, &mut buf) {
+            return snapshot;
         }
         let omap_root = u64_le(&buf, 48).unwrap_or(0);
         let Some(root_at) = self.block_at(omap_root) else {
-            return Ok(snapshot);
+            return snapshot;
         };
-        if !read_at(src, root_at.get(), block_len, &mut buf)? {
-            return Ok(snapshot);
+        if !read_at(src, root_at.get(), block_len, &mut buf) {
+            return snapshot;
         }
         let Some(volume_block) = omap_lookup(&buf, checkpoint.volume_oid) else {
-            return Ok(snapshot);
+            return snapshot;
         };
 
         // Volume superblock, then its filesystem tree.
         let Some(volume_at) = self.block_at(volume_block) else {
-            return Ok(snapshot);
+            return snapshot;
         };
-        if !read_at(src, volume_at.get(), block_len, &mut buf)? {
-            return Ok(snapshot);
+        if !read_at(src, volume_at.get(), block_len, &mut buf) {
+            return snapshot;
         }
         if u32_le(&buf, 32) != Some(APFS_MAGIC) {
-            return Ok(snapshot);
+            return snapshot;
         }
         let root_tree_oid = u64_le(&buf, 0x30).unwrap_or(0);
         let Some(tree_at) = self.block_at(root_tree_oid) else {
-            return Ok(snapshot);
+            return snapshot;
         };
 
         // A block is one node of the tree, so one that several others name, or
@@ -256,7 +236,7 @@ impl Apfs {
             if visited.len() >= MAX_NODES {
                 break;
             }
-            if !visited.insert(at) || !read_at(src, at.get(), block_len, &mut buf)? {
+            if !visited.insert(at) || !read_at(src, at.get(), block_len, &mut buf) {
                 continue;
             }
             let object_type = u32_le(&buf, 24).unwrap_or(0) & OBJECT_TYPE_MASK;
@@ -277,7 +257,7 @@ impl Apfs {
                 }
             }
         }
-        Ok(snapshot)
+        snapshot
     }
 
     fn block_at(&self, block: u64) -> Option<ByteOffset> {

@@ -67,7 +67,7 @@ fn check_files(files: &[DeletedFile], medium: &[u8]) {
 
 fn read_partitions(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let partitions = fs::volumes::partition_tables(src, medium.len() as u64).expect("read");
+    let partitions = fs::volumes::partition_tables(src, medium.len() as u64);
     assert!(partitions.len() <= 1024, "more slots than are read");
     assert!(partitions.iter().all(|partition| partition.len > 0));
 }
@@ -98,9 +98,9 @@ fn read_ntfs(medium: &[u8]) {
         volume_bytes: whole.len,
     };
     let mut census = ntfs::Census::default();
-    let orphans = geometry.orphan_scan(src, whole, &mut census).expect("read");
+    let orphans = geometry.orphan_scan(src, whole, &mut census);
     check_files(&orphans, medium);
-    let lost = ntfs::orphan_records(src, whole, &mut census).expect("read");
+    let lost = ntfs::orphan_records(src, whole, &mut census);
     assert_eq!(
         lost.len(),
         orphans.len(),
@@ -108,15 +108,15 @@ fn read_ntfs(medium: &[u8]) {
     );
     assert!(census.seen >= census.valid && census.valid >= census.in_use);
 
-    let _ = ntfs::Ntfs::locate(src, START).expect("read");
-    let Some(volume) = ntfs::Ntfs::open(src, START).expect("read") else {
+    let _ = ntfs::Ntfs::locate(src, START);
+    let Some(volume) = ntfs::Ntfs::open(src, START) else {
         return;
     };
-    let files = volume.recover_deleted(src).expect("read");
+    let files = volume.recover_deleted(src);
     check_files(&files, medium);
     let records: BTreeSet<_> = files.iter().map(|file| file.source_object).collect();
     assert_eq!(records.len(), files.len(), "one record reported twice");
-    let _ = volume.change_journal(src).expect("read");
+    let _ = volume.change_journal(src);
 }
 
 /// An NTFS volume with a deleted file split across two records, a change
@@ -181,9 +181,9 @@ fn ntfs_volumes_and_records() {
 
 fn read_ext4(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let _ = ext4::Ext4::locate(src, START).expect("read");
-    if let Some(volume) = ext4::Ext4::open(src, START).expect("read") {
-        check_files(&volume.recover_from_journal(src).expect("read"), medium);
+    let _ = ext4::Ext4::locate(src, START);
+    if let Some(volume) = ext4::Ext4::open(src, START) {
+        check_files(&volume.recover_from_journal(src), medium);
     }
 }
 
@@ -244,8 +244,8 @@ fn ext4_volumes() {
 
 fn read_fat(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(volume) = fat::Fat::open(src, START).expect("read") {
-        check_files(&volume.recover_deleted(src).expect("read"), medium);
+    if let Some(volume) = fat::Fat::open(src, START) {
+        check_files(&volume.recover_deleted(src), medium);
         check_files(&volume.deleted_in_directory(medium), medium);
     }
 }
@@ -284,8 +284,8 @@ fn fat_and_exfat_volumes() {
 
 fn read_apfs(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(container) = apfs::Apfs::open(src, START).expect("read") {
-        check_files(&container.recover_deleted(src).expect("read"), medium);
+    if let Some(container) = apfs::Apfs::open(src, START) {
+        check_files(&container.recover_deleted(src), medium);
     }
 }
 
@@ -313,16 +313,13 @@ fn read_btrfs(medium: &[u8]) {
     let src = &mut Metered::new(medium);
     let anchor = ByteOffset::new(volumes::BTRFS_SUPERBLOCK_AT as u64);
     let _ = btrfs::from_superblock(medium, anchor);
-    let Some(volume) = btrfs::Btrfs::open(src, START).expect("read") else {
+    let Some(volume) = btrfs::Btrfs::open(src, START) else {
         return;
     };
-    let live = volume.live(src).expect("read");
-    check_files(&volume.recover_deleted(src, &live).expect("read"), medium);
+    let live = volume.live(src);
+    check_files(&volume.recover_deleted(src, &live), medium);
     let whole = ByteRange::new(START, medium.len() as u64);
-    check_files(
-        &volume.orphan_scan(src, &live, whole).expect("read"),
-        medium,
-    );
+    check_files(&volume.orphan_scan(src, &live, whole), medium);
 }
 
 fn btrfs_volume() -> Vec<u8> {

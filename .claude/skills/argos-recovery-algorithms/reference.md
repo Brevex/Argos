@@ -62,6 +62,10 @@ Metadata names the pieces of a file, and every reader puts them together by the 
   What follows a gap would move to where it never was in the file. What comes before it is reported,
   and the size says how much is missing.
 
+A sector of the metadata that does not read costs the structures it held and no other. A disk that is
+failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep of
+the surface has already put it in the manifest.
+
 ## Spec: NTFS deleted-file recovery
 
 - Walk the live `$MFT`: records with the `FILE` signature and the in-use flag clear are deleted

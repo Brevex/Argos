@@ -16,7 +16,7 @@ use std::iter;
 use std::time::{Duration, SystemTime};
 
 use super::{DeletedFile, FsKind, read_at, u16_le, u32_le, u64_le, unix_time, utf16le_name};
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -130,19 +130,12 @@ impl Layout {
 
 impl Fat {
     /// Reads the boot sector at `volume_offset`; `None` when it is not one.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn open<R: Read + Seek>(
-        src: &mut R,
-        volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
         let mut sector = Vec::new();
-        if !read_at(src, volume_offset.get(), 512, &mut sector)? {
-            return Ok(None);
+        if !read_at(src, volume_offset.get(), 512, &mut sector) {
+            return None;
         }
-        Ok(Self::from_boot_sector(&sector, volume_offset))
+        Self::from_boot_sector(&sector, volume_offset)
     }
 
     /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
@@ -184,14 +177,7 @@ impl Fat {
     }
 
     /// Every deleted file a directory of this volume still lists.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt entry is skipped.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let mut found = Vec::new();
         let mut read = BTreeSet::new();
         let mut directories = 0_usize;
@@ -201,7 +187,7 @@ impl Fat {
         while directories < MAX_DIRECTORIES
             && let Some((cluster, depth)) = queue.pop_front()
         {
-            let dir = self.read_chain(src, cluster, &mut read)?;
+            let dir = self.read_chain(src, cluster, &mut read);
             if dir.is_empty() {
                 continue;
             }
@@ -212,21 +198,22 @@ impl Fat {
                 queue.extend(children.into_iter().map(|child| (child, depth + 1)));
             }
         }
-        Ok(found)
+        found
     }
 
     /// Reads the directory whose chain begins at cluster `first`.
     ///
     /// The chain of a directory that still exists is intact. It ends here at
-    /// [`MAX_DIRECTORY_BYTES`], at the end of the volume, and at any cluster in
-    /// `read`, which holds every one this walk has been through: a cluster
-    /// belongs to one chain, so a table that puts it in two is corrupt.
+    /// [`MAX_DIRECTORY_BYTES`], at the end of the volume, at a cluster that does
+    /// not read, and at any in `read`, which holds every one this walk has been
+    /// through: a cluster belongs to one chain, so a table that puts it in two
+    /// is corrupt.
     fn read_chain<R: Read + Seek>(
         &self,
         src: &mut R,
         first: u64,
         read: &mut BTreeSet<u64>,
-    ) -> Result<Vec<u8>, MediumError> {
+    ) -> Vec<u8> {
         let mut dir = Vec::new();
         let mut piece = Vec::new();
         let volume_end = self.volume_offset.get().saturating_add(self.volume_bytes);
@@ -237,41 +224,34 @@ impl Fat {
             && let Some(at) = self.cluster_at(cluster)
             && at.get() < volume_end
             && read.insert(cluster)
-            && read_at(src, at.get(), step, &mut piece)?
+            && read_at(src, at.get(), step, &mut piece)
         {
             dir.extend_from_slice(&piece);
-            next = self.next_cluster(src, cluster)?;
+            next = self.next_cluster(src, cluster);
         }
-        Ok(dir)
+        dir
     }
 
     /// The cluster after `cluster` in its chain, if any.
-    fn next_cluster<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        cluster: u64,
-    ) -> Result<Option<u64>, MediumError> {
+    fn next_cluster<R: Read + Seek>(&self, src: &mut R, cluster: u64) -> Option<u64> {
         /// Bytes of one entry of the table, in both families.
         const ENTRY_BYTES: u64 = 4;
 
-        let Some(at) = cluster
+        let at = cluster
             .checked_mul(ENTRY_BYTES)
-            .filter(|at| at.saturating_add(ENTRY_BYTES) <= self.fat_bytes)
-            .and_then(|at| self.fat_offset.checked_add(at))
-        else {
-            return Ok(None);
-        };
+            .filter(|at| at.saturating_add(ENTRY_BYTES) <= self.fat_bytes)?;
+        let at = self.fat_offset.checked_add(at)?;
         let mut entry = Vec::new();
-        if !read_at(src, at.get(), 4, &mut entry)? {
-            return Ok(None);
+        if !read_at(src, at.get(), 4, &mut entry) {
+            return None;
         }
-        let next = u64::from(u32_le(&entry, 0).unwrap_or(0));
+        let next = u64::from(u32_le(&entry, 0)?);
         // FAT32 reserves the top four bits.
         let next = match self.kind {
             FsKind::ExFat => next,
             _ => next & 0x0FFF_FFFF,
         };
-        Ok((2..END_OF_CHAIN).contains(&next).then_some(next))
+        (2..END_OF_CHAIN).contains(&next).then_some(next)
     }
 
     /// First clusters of the directories `dir` lists.

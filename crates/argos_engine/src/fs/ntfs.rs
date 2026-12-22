@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{DeletedFile, Pieces, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps, unix_seconds};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -92,19 +92,12 @@ pub struct Ntfs {
 
 impl Ntfs {
     /// Reads the boot sector at `volume_offset`; `None` when it is not one.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn open<R: Read + Seek>(
-        src: &mut R,
-        volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
         let mut sector = Vec::new();
-        if !read_at(src, volume_offset.get(), SECTOR_BYTES, &mut sector)? {
-            return Ok(None);
+        if !read_at(src, volume_offset.get(), SECTOR_BYTES, &mut sector) {
+            return None;
         }
-        Ok(Self::from_boot_sector(&sector, volume_offset))
+        Self::from_boot_sector(&sector, volume_offset)
     }
 
     /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
@@ -152,54 +145,40 @@ impl Ntfs {
     /// that puts a real file record where it says the `$MFT` begins is the
     /// volume, and a sector for which neither does parsed by coincidence, which
     /// a sweep of a terabyte produces in quantity (`A-CONFIDENCE-HONEST`).
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn locate<R: Read + Seek>(
-        src: &mut R,
-        anchor: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut sector = Vec::new();
-        if !read_at(src, anchor.get(), SECTOR_BYTES, &mut sector)? {
-            return Ok(None);
+        if !read_at(src, anchor.get(), SECTOR_BYTES, &mut sector) {
+            return None;
         }
-        let Some(primary) = Self::from_boot_sector(&sector, anchor) else {
-            return Ok(None);
-        };
-        if primary.has_mft(src)? {
-            return Ok(Some(primary));
+        let primary = Self::from_boot_sector(&sector, anchor)?;
+        if primary.has_mft(src) {
+            return Some(primary);
         }
         // As the copy, the volume ends just past this sector.
-        let backup = anchor
-            .checked_add(SECTOR_BYTES as u64)
-            .and_then(|end| end.get().checked_sub(primary.volume_bytes))
-            .and_then(|start| Self::from_boot_sector(&sector, ByteOffset::new(start)));
-        match backup {
-            Some(volume) if volume.has_mft(src)? => Ok(Some(volume)),
-            _ => Ok(None),
-        }
+        let end = anchor.checked_add(SECTOR_BYTES as u64)?;
+        let start = end.get().checked_sub(primary.volume_bytes)?;
+        let backup = Self::from_boot_sector(&sector, ByteOffset::new(start))?;
+        backup.has_mft(src).then_some(backup)
     }
 
     /// Whether a file record that verifies lies where this says the `$MFT`
     /// begins. The first record of any `$MFT` is the one that describes it.
-    fn has_mft<R: Read + Seek>(&self, src: &mut R) -> Result<bool, MediumError> {
+    fn has_mft<R: Read + Seek>(&self, src: &mut R) -> bool {
         let len = self.record_size.max(DEFAULT_RECORD_SIZE) as usize;
         let mut record = Vec::new();
-        let whole = read_at(src, self.mft_offset.get(), len, &mut record)?;
-        Ok(whole && is_plausible_record(&record))
+        read_at(src, self.mft_offset.get(), len, &mut record) && is_plausible_record(&record)
     }
 
     /// Where the `$MFT` lies, as its first record says. Empty when that record
     /// does not read.
-    fn mft_extents<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<ByteRange>, MediumError> {
+    fn mft_extents<R: Read + Seek>(&self, src: &mut R) -> Vec<ByteRange> {
         let at = self.mft_offset.get();
         let mut buf = Vec::new();
-        if !read_at(src, at, self.record_size as usize, &mut buf)? {
-            return Ok(Vec::new());
+        if !read_at(src, at, self.record_size as usize, &mut buf) {
+            return Vec::new();
         }
         let extents = Record::parse(&mut buf, at).and_then(|mft| mft.extents(self));
-        Ok(extents.unwrap_or_default())
+        extents.unwrap_or_default()
     }
 
     /// Where record `number` lies, through the extents of the `$MFT`.
@@ -218,16 +197,9 @@ impl Ntfs {
     }
 
     /// Every file the `$MFT` marks deleted.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt record is skipped.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
-        let mft = self.mft_extents(src)?;
-        let table = each_once(mft.clone());
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
+        let mft = self.mft_extents(src);
+        let table = each_once(src, mft.clone());
         // A record extends one file, so no more of them are read as extensions
         // than the table holds, however many files claim the same ones.
         let mut extensions_left =
@@ -236,7 +208,7 @@ impl Ntfs {
         let mut records = Records::over(table, self.record_size);
         let mut extension = Vec::new();
         let mut found = Vec::new();
-        while let Some(at) = records.advance(src)? {
+        while let Some(at) = records.advance(src) {
             let Some(mut record) = Record::parse(&mut records.buf, at) else {
                 continue;
             };
@@ -253,29 +225,25 @@ impl Ntfs {
                     break;
                 }
                 extensions_left -= 1;
-                if read_at(src, offset, self.record_size as usize, &mut extension)? {
+                if read_at(src, offset, self.record_size as usize, &mut extension) {
                     record.absorb(&mut extension, offset);
                 }
             }
             found.push(record.into_deleted_file(self));
         }
-        Ok(found)
+        found
     }
 
     /// The deleted files that the orphaned records in `range` describe, resolved
     /// against this volume, which must be the one they belonged to.
     ///
     /// `census` accumulates what the pass saw, reported or not.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt record is skipped.
     pub fn orphan_scan<R: Read + Seek>(
         &self,
         src: &mut R,
         range: ByteRange,
         census: &mut Census,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    ) -> Vec<DeletedFile> {
         orphans(src, range, census, |record| record.into_deleted_file(self))
     }
 
@@ -286,19 +254,12 @@ impl Ntfs {
     /// record keeps when the file was made and last written. An event names a
     /// file and dates its removal, and is no evidence that its bytes survived
     /// (`A-CONFIDENCE-HONEST`).
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt entry is skipped.
-    pub fn change_journal<R: Read + Seek>(
-        &self,
-        src: &mut R,
-    ) -> Result<Vec<JournalDeletion>, MediumError> {
-        let mft = self.mft_extents(src)?;
-        let Some(journal) = self.find_journal(src, mft)? else {
-            return Ok(Vec::new());
+    pub fn change_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<JournalDeletion> {
+        let mft = self.mft_extents(src);
+        let Some(journal) = self.find_journal(src, mft) else {
+            return Vec::new();
         };
-        let events = usn_deletions(&read_journal_tail(src, &journal)?);
+        let events = usn_deletions(&read_journal_tail(src, &journal));
         // An event numbers a record, and a recovery is identified by where its
         // record lay. An event whose number resolves nowhere names nothing.
         let placed = events.into_iter().filter_map(|event| {
@@ -309,7 +270,7 @@ impl Ntfs {
                 source_object,
             })
         });
-        Ok(placed.collect())
+        placed.collect()
     }
 
     /// Where the change journal lies, from the record of the file that holds it.
@@ -317,9 +278,9 @@ impl Ntfs {
         &self,
         src: &mut R,
         mft: Vec<ByteRange>,
-    ) -> Result<Option<Vec<ByteRange>>, MediumError> {
-        let mut records = Records::over(each_once(mft), self.record_size);
-        while let Some(at) = records.advance(src)? {
+    ) -> Option<Vec<ByteRange>> {
+        let mut records = Records::over(each_once(src, mft), self.record_size);
+        while let Some(at) = records.advance(src) {
             let Some(raw) = RawRecord::open(&mut records.buf) else {
                 continue;
             };
@@ -331,18 +292,15 @@ impl Ntfs {
                 && !extents.is_empty()
             {
                 // Its front is a hole, because Windows trims the oldest events.
-                return Ok(Some(extents.into_iter().map(|(_, piece)| piece).collect()));
+                return Some(extents.into_iter().map(|(_, piece)| piece).collect());
             }
         }
-        Ok(None)
+        None
     }
 }
 
 /// Reads at most [`MAX_JOURNAL_BYTES`] from the end of the journal.
-fn read_journal_tail<R: Read + Seek>(
-    src: &mut R,
-    extents: &[ByteRange],
-) -> Result<Vec<u8>, MediumError> {
+fn read_journal_tail<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Vec<u8> {
     let total = extents
         .iter()
         .fold(0_u64, |sum, extent| sum.saturating_add(extent.len));
@@ -354,11 +312,11 @@ fn read_journal_tail<R: Read + Seek>(
         skip -= from;
         let len = usize::try_from(extent.len - from).unwrap_or(usize::MAX);
         let at = extent.start.get().saturating_add(from);
-        if len > 0 && read_at(src, at, len, &mut piece)? {
+        if len > 0 && read_at(src, at, len, &mut piece) {
             tail.extend_from_slice(&piece);
         }
     }
-    Ok(tail)
+    tail
 }
 
 /// Reads what every orphaned file record in `range` says about its file, with
@@ -370,15 +328,11 @@ fn read_journal_tail<R: Read + Seek>(
 /// nothing.
 ///
 /// `census` accumulates what the pass saw, reported or not.
-///
-/// # Errors
-///
-/// Fails only when the medium cannot be read; a corrupt record is skipped.
 pub fn orphan_records<R: Read + Seek>(
     src: &mut R,
     range: ByteRange,
     census: &mut Census,
-) -> Result<Vec<LostFile>, MediumError> {
+) -> Vec<LostFile> {
     orphans(src, range, census, Record::into_lost_file)
 }
 
@@ -392,10 +346,10 @@ fn orphans<R: Read + Seek, T>(
     range: ByteRange,
     census: &mut Census,
     keep: impl Fn(Record) -> T,
-) -> Result<Vec<T>, MediumError> {
-    let mut records = Records::over(vec![range], DEFAULT_RECORD_SIZE);
+) -> Vec<T> {
+    let mut records = Records::over(each_once(src, vec![range]), DEFAULT_RECORD_SIZE);
     let mut found = Vec::new();
-    while let Some(at) = records.advance(src)? {
+    while let Some(at) = records.advance(src) {
         if !records.buf.starts_with(FILE_MAGIC) {
             continue;
         }
@@ -407,7 +361,7 @@ fn orphans<R: Read + Seek, T>(
             }
         }
     }
-    Ok(found)
+    found
 }
 
 /// Whether `raw` begins with a file record whose update sequence verifies.
@@ -619,20 +573,21 @@ impl Records {
     }
 
     /// Reads the next record into `buf` and returns where it lies; `None` after
-    /// the last. An extent the medium cuts short ends there.
-    fn advance<R: Read + Seek>(&mut self, src: &mut R) -> Result<Option<u64>, MediumError> {
+    /// the last. One that does not read is passed over.
+    fn advance<R: Read + Seek>(&mut self, src: &mut R) -> Option<u64> {
         loop {
             let at = self.at;
-            let after = at.saturating_add(u64::from(self.record_size));
-            if after <= self.end && read_at(src, at, self.record_size as usize, &mut self.buf)? {
-                self.at = after;
-                return Ok(Some(at));
-            }
-            let Some(extent) = self.extents.next() else {
-                return Ok(None);
+            let after = at.checked_add(u64::from(self.record_size));
+            let Some(after) = after.filter(|&after| after <= self.end) else {
+                let extent = self.extents.next()?;
+                self.at = extent.start.get();
+                self.end = extent.end_saturating().get();
+                continue;
             };
-            self.at = extent.start.get();
-            self.end = extent.end_saturating().get();
+            self.at = after;
+            if read_at(src, at, self.record_size as usize, &mut self.buf) {
+                return Some(at);
+            }
         }
     }
 }

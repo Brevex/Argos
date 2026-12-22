@@ -12,7 +12,7 @@ use std::io::{Read, Seek};
 use std::time::Duration;
 
 use super::{DeletedFile, Pieces, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
@@ -95,20 +95,13 @@ pub struct Ext4 {
 impl Ext4 {
     /// Reads the superblock at `volume_offset` or, when that is none, the first
     /// of its copies that is.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn open<R: Read + Seek>(
-        src: &mut R,
-        volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
         let mut buf = Vec::new();
         let primary = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
-        if read_at(src, primary, SUPERBLOCK_BYTES, &mut buf)?
+        if read_at(src, primary, SUPERBLOCK_BYTES, &mut buf)
             && let Some(fs) = Self::from_superblock(&buf, volume_offset)
         {
-            return Ok(Some(fs));
+            return Some(fs);
         }
 
         // The groups that hold a copy (`sparse_super`), as many as it takes.
@@ -125,15 +118,15 @@ impl Ext4 {
                 } else {
                     at
                 };
-                if read_at(src, sb_at, SUPERBLOCK_BYTES, &mut buf)?
+                if read_at(src, sb_at, SUPERBLOCK_BYTES, &mut buf)
                     && let Some(fs) = Self::from_superblock(&buf, volume_offset)
                     && fs.block_bytes == block_bytes
                 {
-                    return Ok(Some(fs));
+                    return Some(fs);
                 }
             }
         }
-        Ok(None)
+        None
     }
 
     /// Reads `raw` as a superblock, wherever it lies.
@@ -214,67 +207,53 @@ impl Ext4 {
     ///
     /// Only this superblock is read. With the search of [`Ext4::open`] for
     /// others, one volume could confirm the anchor of another.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn locate<R: Read + Seek>(
-        src: &mut R,
-        volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn locate<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
         let mut buf = Vec::new();
         let at = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
-        if !read_at(src, at, SUPERBLOCK_BYTES, &mut buf)? {
-            return Ok(None);
+        if !read_at(src, at, SUPERBLOCK_BYTES, &mut buf) {
+            return None;
         }
-        let Some(primary) = Self::from_superblock(&buf, volume_offset) else {
-            return Ok(None);
-        };
-        if primary.has_root_directory(src)? {
-            return Ok(Some(primary));
+        let primary = Self::from_superblock(&buf, volume_offset)?;
+        if primary.has_root_directory(src) {
+            return Some(primary);
         }
 
         // A copy differs from the first superblock in its group number alone.
         // Taken for the first, it puts the volume and all its blocks a whole
         // number of groups too far.
-        let Some(group) = u16_le(&buf, 90).map(u64::from).filter(|&group| group != 0) else {
-            return Ok(None);
-        };
+        let group = u16_le(&buf, 90)
+            .map(u64::from)
+            .filter(|&group| group != 0)?;
         let first_data_block = u64::from(primary.block_bytes == 1024);
-        let Some(start) = group
-            .checked_mul(u64::from(primary.blocks_per_group))
-            .and_then(|blocks| blocks.checked_add(first_data_block))
-            .and_then(|blocks| blocks.checked_mul(primary.block_bytes))
-            .and_then(|delta| at.checked_sub(delta))
-        else {
-            return Ok(None);
-        };
-        let Some(backup) = Self::from_superblock(&buf, ByteOffset::new(start)) else {
-            return Ok(None);
-        };
-        Ok(backup.has_root_directory(src)?.then_some(backup))
+        let start = group
+            .checked_mul(u64::from(primary.blocks_per_group))?
+            .checked_add(first_data_block)?
+            .checked_mul(primary.block_bytes)
+            .and_then(|delta| at.checked_sub(delta))?;
+        let backup = Self::from_superblock(&buf, ByteOffset::new(start))?;
+        backup.has_root_directory(src).then_some(backup)
     }
 
     /// Whether the inode table of group 0 holds a root directory, which has two
     /// links at least, `.` and `..`. One that cannot be read does not count.
-    fn has_root_directory<R: Read + Seek>(&self, src: &mut R) -> Result<bool, MediumError> {
-        let Some(table) = self.inode_table_block(src, 0)? else {
-            return Ok(false);
+    fn has_root_directory<R: Read + Seek>(&self, src: &mut R) -> bool {
+        let Some(root) = self.inode(src, ROOT_INODE) else {
+            return false;
         };
-        let Some(at) = u64::from(ROOT_INODE - 1)
-            .checked_mul(u64::from(self.inode_bytes))
-            .and_then(|delta| self.block_at(table)?.checked_add(delta))
-        else {
-            return Ok(false);
-        };
-        let mut buf = Vec::new();
-        if !read_at(src, at.get(), usize::from(self.inode_bytes), &mut buf)? {
-            return Ok(false);
-        }
-        let (Some(mode), Some(links)) = (u16_le(&buf, 0), u16_le(&buf, 26)) else {
-            return Ok(false);
-        };
-        Ok(mode & MODE_FORMAT == MODE_DIRECTORY && links >= 2)
+        let (mode, links) = (u16_le(&root, 0), u16_le(&root, 26));
+        mode.is_some_and(|mode| mode & MODE_FORMAT == MODE_DIRECTORY)
+            && links.is_some_and(|links| links >= 2)
+    }
+
+    /// The inode numbered `number`, as the table has it.
+    fn inode<R: Read + Seek>(&self, src: &mut R, number: u32) -> Option<Vec<u8>> {
+        let index = number.checked_sub(1)?;
+        let table = self.inode_table_block(src, index / self.inodes_per_group)?;
+        let from_start =
+            u64::from(index % self.inodes_per_group).checked_mul(u64::from(self.inode_bytes))?;
+        let at = self.block_at(table)?.checked_add(from_start)?;
+        let mut inode = Vec::new();
+        read_at(src, at.get(), usize::from(self.inode_bytes), &mut inode).then_some(inode)
     }
 
     /// Absolute byte offset of filesystem block `block`.
@@ -284,51 +263,33 @@ impl Ext4 {
     }
 
     /// Reads the inode-table start block of group `group`.
-    fn inode_table_block<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        group: u32,
-    ) -> Result<Option<u64>, MediumError> {
+    fn inode_table_block<R: Read + Seek>(&self, src: &mut R, group: u32) -> Option<u64> {
         // The group descriptor table starts in the block after the superblock.
         let gdt_block = if self.block_bytes == 1024 { 2 } else { 1 };
-        let Some(gdt_at) = self.block_at(gdt_block) else {
-            return Ok(None);
-        };
-        let Some(entry_at) = u64::from(group)
-            .checked_mul(u64::from(self.desc_bytes))
-            .and_then(|delta| gdt_at.checked_add(delta))
-        else {
-            return Ok(None);
-        };
+        let from_start = u64::from(group).checked_mul(u64::from(self.desc_bytes))?;
+        let at = self.block_at(gdt_block)?.checked_add(from_start)?;
         let mut buf = Vec::new();
-        if !read_at(src, entry_at.get(), usize::from(self.desc_bytes), &mut buf)? {
-            return Ok(None);
+        if !read_at(src, at.get(), usize::from(self.desc_bytes), &mut buf) {
+            return None;
         }
         // `bg_inode_table_lo` at 8, `_hi` at 40 for 64-byte descriptors.
-        let Some(lo) = u32_le(&buf, 8) else {
-            return Ok(None);
-        };
+        let lo = u32_le(&buf, 8)?;
         let hi = if self.desc_bytes >= 64 {
             u32_le(&buf, 40).unwrap_or(0)
         } else {
             0
         };
-        Ok(Some(u64::from(lo) | (u64::from(hi) << 32)))
+        Some(u64::from(lo) | (u64::from(hi) << 32))
     }
 
     /// The deleted files whose extent trees survive in the journal, in older
     /// copies of inode table blocks.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt block is skipped.
-    pub fn recover_from_journal<R: Read + Seek>(
-        &self,
-        src: &mut R,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    pub fn recover_from_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
-        let journal = each_once(self.journal_extents(src, &mut budget)?);
-        let tables = self.inode_tables(src)?;
+        let journal = self.inode(src, self.journal_inode);
+        let journal = journal.map_or_else(Vec::new, |inode| self.extents(src, &inode, &mut budget));
+        let journal = each_once(src, journal);
+        let tables = self.inode_tables(src);
         let table_blocks = u64::from(self.inodes_per_group)
             .saturating_mul(u64::from(self.inode_bytes))
             .div_ceil(self.block_bytes);
@@ -353,8 +314,8 @@ impl Ext4 {
             })
             .take(MAX_JOURNAL_BLOCKS);
         while let Some(at) = blocks.next() {
-            if !read_at(src, at, block_len, &mut header)? {
-                break;
+            if !read_at(src, at, block_len, &mut header) {
+                continue;
             }
             if u32_be(&header, 0) != Some(JBD2_MAGIC)
                 || u32_be(&header, 4) != Some(JBD2_DESCRIPTOR_BLOCK)
@@ -369,8 +330,8 @@ impl Ext4 {
                 if !in_a_table(target) {
                     continue;
                 }
-                if !read_at(src, at, block_len, &mut payload)? {
-                    break;
+                if !read_at(src, at, block_len, &mut payload) {
+                    continue;
                 }
                 // Every slot is an inode as it was then.
                 for (slot, raw) in payload
@@ -383,45 +344,21 @@ impl Ext4 {
                 }
             }
         }
-        Ok(found)
+        found
     }
 
     /// First blocks of every group's inode table, in ascending order.
-    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<u64>, MediumError> {
+    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<u64> {
         let groups = self
             .block_count
             .div_ceil(u64::from(self.blocks_per_group))
             .min(MAX_GROUPS);
         let mut tables = Vec::new();
         for group in 0..u32::try_from(groups).unwrap_or(u32::MAX) {
-            tables.extend(self.inode_table_block(src, group)?);
+            tables.extend(self.inode_table_block(src, group));
         }
         tables.sort_unstable();
-        Ok(tables)
-    }
-
-    /// Where the journal lies, from its inode. Empty when that cannot be read
-    /// or is none.
-    fn journal_extents<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        budget: &mut usize,
-    ) -> Result<Vec<ByteRange>, MediumError> {
-        let group = (self.journal_inode - 1) / self.inodes_per_group;
-        let index = (self.journal_inode - 1) % self.inodes_per_group;
-        let Some(table) = self.inode_table_block(src, group)? else {
-            return Ok(Vec::new());
-        };
-        let Some(at) = self.block_at(table).and_then(|base| {
-            base.checked_add(u64::from(index).checked_mul(u64::from(self.inode_bytes))?)
-        }) else {
-            return Ok(Vec::new());
-        };
-        let mut inode = Vec::new();
-        if !read_at(src, at.get(), usize::from(self.inode_bytes), &mut inode)? {
-            return Ok(Vec::new());
-        }
-        self.extents(src, &inode, budget)
+        tables
     }
 
     /// The deleted file that the copy of an inode describes.
@@ -440,7 +377,7 @@ impl Ext4 {
             return None;
         }
         let size = inode_size(raw)?;
-        let extents = self.extents(src, raw, budget).ok()?;
+        let extents = self.extents(src, raw, budget);
         if size == 0 || extents.is_empty() {
             return None;
         }
@@ -471,7 +408,7 @@ impl Ext4 {
         src: &mut R,
         inode: &[u8],
         budget: &mut usize,
-    ) -> Result<Vec<ByteRange>, MediumError> {
+    ) -> Vec<ByteRange> {
         let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
         let size = inode_size(inode).unwrap_or(0).min(volume_bytes);
         let mut tree = ExtentTree {
@@ -482,7 +419,7 @@ impl Ext4 {
         let root = inode.get(40..100).unwrap_or_default();
         let depth = u16_le(root, 6).filter(|depth| *depth <= MAX_EXTENT_DEPTH);
         if depth.is_none_or(|depth| tree.absorb(self, root, depth).is_none()) {
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
         let mut node = Vec::new();
@@ -491,12 +428,12 @@ impl Ext4 {
             && !tree.content.is_whole()
             && *budget > 0
             && let Some(at) = self.block_at(block)
-            && read_at(src, at.get(), block_len, &mut node)?
+            && read_at(src, at.get(), block_len, &mut node)
             && let Some(entries) = tree.absorb(self, &node, depth)
         {
             *budget = budget.saturating_sub(entries + 1);
         }
-        Ok(tree.content.extents)
+        tree.content.extents
     }
 }
 

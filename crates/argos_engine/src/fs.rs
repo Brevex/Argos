@@ -12,15 +12,18 @@
 //! Every byte parsed here is untrusted. The checked reads in this file return
 //! `Option`, so a field that runs off the end of a buffer fails the parse of
 //! its own structure and nothing else (`A-UNTRUSTED-ONDISK`, `A-PARSER-SAFE`).
+//! A sector that does not read is no different from a damaged one: what it held
+//! is missing, and nothing more. The sweep of the surface lists it in the
+//! manifest.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps, read_up_to};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, read_up_to};
 
 pub mod apfs;
 pub mod btrfs;
@@ -126,24 +129,19 @@ impl fmt::Debug for DeletedFile {
 /// turning one read into a multi-terabyte allocation (`A-BOUNDED-ALLOC`).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
-/// Reads exactly `len` bytes at absolute `offset` into the reused `buf`.
+/// Reads exactly `len` bytes at absolute `offset` into the reused `buf`, and
+/// says whether it has them.
 ///
-/// `Ok(false)` when the medium ends first, or when `len` exceeds
-/// [`MAX_READ_BYTES`]: a request that large comes from a corrupt size field.
-fn read_at<R: Read + Seek>(
-    src: &mut R,
-    offset: u64,
-    len: usize,
-    buf: &mut Vec<u8>,
-) -> Result<bool, MediumError> {
+/// It has none when the medium ends first or refuses to read, and none when
+/// `len` exceeds [`MAX_READ_BYTES`]: a request that large comes from a corrupt
+/// size field.
+fn read_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
     if len > MAX_READ_BYTES {
-        buf.clear();
-        return Ok(false);
+        return false;
     }
     buf.resize(len, 0);
-    let filled = read_up_to(src, offset, buf)?;
-    buf.truncate(filled);
-    Ok(filled == len)
+    read_up_to(src, offset, buf).is_ok_and(|filled| filled == len)
 }
 
 /// The `N` bytes of `buf` at `at`, when it holds that many.
@@ -230,21 +228,27 @@ impl Pieces {
     }
 }
 
-/// `extents` without the ones that overlap an earlier one.
+/// `extents` without the ones that overlap an earlier one, each as far as the
+/// medium goes.
 ///
 /// A filesystem allots each block of its own tables to one place in them. One
 /// whose table claims the same blocks twice is damaged or crafted, and what
 /// they hold is read once however often it is claimed.
-fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
+fn each_once<S: Seek>(src: &mut S, mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
+    let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
     // Where every extent kept so far begins and ends. They are disjoint, so of
     // those that begin before a new one ends, only the last can reach into it.
     let mut kept: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
-    extents.retain(|extent| {
+    extents.retain_mut(|extent| {
+        extent.len = extent
+            .len
+            .min(medium_len.saturating_sub(extent.start.get()));
         let end = extent.end_saturating();
-        let apart = kept
-            .range(..end)
-            .next_back()
-            .is_none_or(|(_, &before)| before <= extent.start);
+        let apart = extent.len > 0
+            && kept
+                .range(..end)
+                .next_back()
+                .is_none_or(|(_, &before)| before <= extent.start);
         if apart {
             kept.insert(extent.start, end);
         }

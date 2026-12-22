@@ -43,7 +43,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // volumes.
         let geometries = confirm_volumes(view, &mut sweep.volumes, self.medium_len);
         let current = volumes::partition_tables(view, self.medium_len);
-        sweep.mark_current(&current.unwrap_or_default());
+        sweep.mark_current(&current);
 
         let mut scratch = Scratch::new();
         let mut found = Vec::new();
@@ -82,15 +82,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 coverage.unattributed_residue += 1;
                 // Without a geometry there are no extents, but a record still
                 // names its file and says its size and its times.
-                if let Ok(lost) = ntfs::orphan_records(view, region, census) {
-                    self.report.lost_files.extend(lost);
-                }
+                let lost = ntfs::orphan_records(view, region, census);
+                self.report.lost_files.extend(lost);
                 continue;
             };
             coverage.attributed_residue += 1;
             let files = geometry.orphan_scan(view, region, census);
-            coverage.metadata_unconfirmed +=
-                confirm(view, files.unwrap_or_default(), &mut scratch, &mut found);
+            coverage.metadata_unconfirmed += confirm(view, files, &mut scratch, &mut found);
         }
 
         self.name_from_index_slack(sweep, &mut found);
@@ -124,7 +122,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             // record. Only the geometry of the index's own volume relates the
             // two.
             let Some(geometry) = ntfs_over(&sweep.volumes, region)
-                .and_then(|volume| Ntfs::open(view, volume.range.start).ok().flatten())
+                .and_then(|volume| Ntfs::open(view, volume.range.start))
             else {
                 continue;
             };
@@ -172,9 +170,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             if !self.control.wait_while_paused(self.progress) {
                 return;
             }
-            let Ok(events) = geometry.change_journal(&mut self.views[0]) else {
-                continue;
-            };
+            let events = geometry.change_journal(&mut self.views[0]);
             self.report.coverage.journal_deletions += events.len() as u64;
             for event in events {
                 for finding in found
@@ -223,7 +219,7 @@ fn confirm_volumes<V: Read + Seek>(
     // What cannot be read is not confirmed.
     volumes.retain_mut(|volume| match volume.kind {
         FsKind::Ntfs => {
-            let Ok(Some(geometry)) = Ntfs::locate(view, volume.range.start) else {
+            let Some(geometry) = Ntfs::locate(view, volume.range.start) else {
                 return false;
             };
             let remaining = medium_len.saturating_sub(geometry.volume_offset.get());
@@ -233,7 +229,7 @@ fn confirm_volumes<V: Read + Seek>(
             geometries.push(geometry);
             true
         }
-        FsKind::Ext4 => matches!(Ext4::locate(view, volume.range.start), Ok(Some(_))),
+        FsKind::Ext4 => Ext4::locate(view, volume.range.start).is_some(),
         FsKind::Fat32 | FsKind::ExFat | FsKind::Apfs | FsKind::Btrfs => true,
     });
     // Stable: a volume found at its own start stays ahead of the same one found
@@ -255,31 +251,19 @@ fn deleted_files<V: Read + Seek>(
 ) -> Vec<DeletedFile> {
     let at = volume.range.start;
     let files = match volume.kind {
-        FsKind::Ntfs => ntfs.and_then(|fs| fs.recover_deleted(view).ok()),
-        FsKind::Ext4 => Ext4::open(view, at)
-            .ok()
-            .flatten()
-            .and_then(|fs| fs.recover_from_journal(view).ok()),
-        FsKind::Fat32 | FsKind::ExFat => Fat::open(view, at)
-            .ok()
-            .flatten()
-            .and_then(|fs| fs.recover_deleted(view).ok()),
-        FsKind::Apfs => Apfs::open(view, at)
-            .ok()
-            .flatten()
-            .and_then(|fs| fs.recover_deleted(view).ok()),
+        FsKind::Ntfs => ntfs.map(|fs| fs.recover_deleted(view)),
+        FsKind::Ext4 => Ext4::open(view, at).map(|fs| fs.recover_from_journal(view)),
+        FsKind::Fat32 | FsKind::ExFat => Fat::open(view, at).map(|fs| fs.recover_deleted(view)),
+        FsKind::Apfs => Apfs::open(view, at).map(|fs| fs.recover_deleted(view)),
         // Two ways, and on a used volume the second finds more: the backup
         // roots go back four generations, while a stale leaf stays on the
         // medium long after that. Both are compared with the live trees, so no
         // file that still exists is reported.
-        FsKind::Btrfs => Btrfs::open(view, at).ok().flatten().and_then(|fs| {
-            let live = fs.live(view).ok()?;
-            let mut files = fs.recover_deleted(view, &live).ok()?;
-            files.extend(
-                fs.orphan_scan(view, &live, volume.range)
-                    .unwrap_or_default(),
-            );
-            Some(files)
+        FsKind::Btrfs => Btrfs::open(view, at).map(|fs| {
+            let live = fs.live(view);
+            let mut files = fs.recover_deleted(view, &live);
+            files.extend(fs.orphan_scan(view, &live, volume.range));
+            files
         }),
     };
     files.unwrap_or_default()

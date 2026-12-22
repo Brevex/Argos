@@ -15,7 +15,7 @@ use super::ext4::{Ext4, SUPERBLOCK_OFFSET};
 use super::fat::Fat;
 use super::ntfs::{self, Ntfs};
 use super::{FsKind, Origin, Volume, apfs, btrfs, read_at, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange, MediumError};
+use crate::finding::{ByteOffset, ByteRange};
 
 /// The unit partition tables count in, and the finest step a volume can begin
 /// at.
@@ -31,62 +31,45 @@ const MAX_GPT_ENTRY_BYTES: usize = 512;
 ///
 /// When the GPT header after the MBR fails its checks, the copy in the last
 /// sector is read instead.
-///
-/// # Errors
-///
-/// Fails only when the medium cannot be read; a corrupt or absent table lists
-/// nothing.
-pub fn partition_tables<R: Read + Seek>(
-    src: &mut R,
-    len: u64,
-) -> Result<Vec<ByteRange>, MediumError> {
+pub fn partition_tables<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
     /// Type of the one entry that covers a disk with a GPT.
     const PROTECTIVE: u8 = 0xEE;
 
     let mut mbr = Vec::new();
-    if !read_at(src, 0, SECTOR, &mut mbr)? || !mbr.ends_with(&[0x55, 0xAA]) {
-        return Ok(Vec::new());
+    if !read_at(src, 0, SECTOR, &mut mbr) || !mbr.ends_with(&[0x55, 0xAA]) {
+        return Vec::new();
     }
     let (entries, _) = mbr[446..510].as_chunks::<16>();
     if entries.iter().any(|entry| entry[4] == PROTECTIVE) {
-        for at in [SECTOR as u64, len.saturating_sub(SECTOR as u64)] {
-            if let Some(partitions) = read_gpt(src, at, len)? {
-                return Ok(partitions);
-            }
-        }
-        return Ok(Vec::new());
+        let headers = [SECTOR as u64, len.saturating_sub(SECTOR as u64)];
+        let table = headers.into_iter().find_map(|at| read_gpt(src, at, len));
+        return table.unwrap_or_default();
     }
     let used = entries.iter().filter(|entry| entry[4] != 0);
     let partitions = used.filter_map(|entry| {
         let (first, count) = (u32_le(entry, 8)?, u32_le(entry, 12)?);
         sectors(first.into(), count.into())
     });
-    Ok(partitions.collect())
+    partitions.collect()
 }
 
 /// The partitions of the GPT whose header lies at `at`. `None` when a checksum
 /// or a bound of the header, or the checksum of its entries, does not hold.
-fn read_gpt<R: Read + Seek>(
-    src: &mut R,
-    at: u64,
-    len: u64,
-) -> Result<Option<Vec<ByteRange>>, MediumError> {
+fn read_gpt<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Option<Vec<ByteRange>> {
     let mut raw = Vec::new();
-    if !read_at(src, at, SECTOR, &mut raw)? {
-        return Ok(None);
+    if !read_at(src, at, SECTOR, &mut raw) {
+        return None;
     }
-    let Some(array) = EntryArray::parse(&raw) else {
-        return Ok(None);
-    };
+    let array = EntryArray::parse(&raw)?;
     let fits = array.start.saturating_add(array.len as u64) <= len;
     if !fits
-        || !read_at(src, array.start, array.len, &mut raw)?
+        || !read_at(src, array.start, array.len, &mut raw)
         || crc32fast::hash(&raw) != array.crc
     {
-        return Ok(None);
+        return None;
     }
     let entries = raw.chunks_exact(array.entry_bytes);
-    Ok(Some(entries.filter_map(gpt_partition).collect()))
+    Some(entries.filter_map(gpt_partition).collect())
 }
 
 /// Where a GPT header says its entries lie.

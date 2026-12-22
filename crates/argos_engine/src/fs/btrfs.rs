@@ -19,7 +19,7 @@ use std::io::{Read, Seek};
 use std::time::Duration;
 
 use super::{DeletedFile, Pieces, read_at, u16_le, u32_le, u64_le, unix_time};
-use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Superblock magic: `_BHRfS_M`.
 const SUPERBLOCK_MAGIC: u64 = 0x4D5F_5366_5248_425F;
@@ -304,21 +304,14 @@ impl Btrfs {
     /// Reads the superblock of the volume at `volume_offset` and maps its
     /// chunks. The newest copy that verifies is the one read, so a volume whose
     /// primary was overwritten still opens.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn open<R: Read + Seek>(
-        src: &mut R,
-        volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, MediumError> {
+    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
         let mut newest: Option<SuperBlock> = None;
         for mirror in MIRROR_OFFSETS {
             let Some(at) = volume_offset.checked_add(mirror) else {
                 break;
             };
-            if read_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)?
+            if read_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
                 && let Some(head) = SuperBlock::parse(&raw)
                 && head.bytenr == mirror
                 && newest
@@ -328,9 +321,7 @@ impl Btrfs {
                 newest = Some(head);
             }
         }
-        let Some(head) = newest else {
-            return Ok(None);
-        };
+        let head = newest?;
 
         let mut volume = Self {
             volume_offset,
@@ -349,10 +340,10 @@ impl Btrfs {
                     chunks.extend(read.and_then(|(chunk, _)| chunk));
                 }
             }
-        })?;
+        });
         volume.chunks.append(&mut chunks);
         volume.chunks.sort_by_key(|chunk| chunk.logical);
-        Ok(Some(volume))
+        Some(volume)
     }
 
     /// Where the medium holds the `len` bytes at a logical address, if one chunk
@@ -390,7 +381,7 @@ impl Btrfs {
         root: u64,
         budget: &mut usize,
         mut visit: impl FnMut(u64, &[u8]),
-    ) -> Result<(), MediumError> {
+    ) {
         let len = usize::try_from(self.node_bytes).unwrap_or(usize::MAX);
         let mut queue = vec![root];
         let mut visited = BTreeSet::new();
@@ -405,7 +396,7 @@ impl Btrfs {
             let Some(at) = self.physical(logical, self.node_bytes) else {
                 continue;
             };
-            if !read_at(src, at, len, &mut block)? || !self.is_node(&block, logical) {
+            if !read_at(src, at, len, &mut block) || !self.is_node(&block, logical) {
                 continue;
             }
             if is_leaf(&block) {
@@ -415,7 +406,6 @@ impl Btrfs {
                 queue.extend(children(&block).take(free));
             }
         }
-        Ok(())
     }
 
     /// Everything the trees of one generation say about files.
@@ -427,7 +417,7 @@ impl Btrfs {
         src: &mut R,
         tree_root: u64,
         budget: &mut usize,
-    ) -> Result<Records, MediumError> {
+    ) -> Records {
         let mut trees = BTreeSet::new();
         self.walk(src, tree_root, budget, |_, leaf| {
             for item in leaf_items(leaf) {
@@ -438,47 +428,34 @@ impl Btrfs {
                     trees.insert((item.objectid, root));
                 }
             }
-        })?;
+        });
         let mut records = Records::default();
         for (tree, root) in trees {
             self.walk(src, root, budget, |at, leaf| {
                 records.absorb_leaf(self, tree, at, leaf);
-            })?;
+            });
         }
-        Ok(records)
+        records
     }
 
     /// Reads which files the current trees hold.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
-    pub fn live<R: Read + Seek>(&self, src: &mut R) -> Result<Live, MediumError> {
-        let records = self.records_of(src, self.tree_root, &mut MAX_NODES.clone())?;
-        Ok(Live(records.inodes.into_keys().collect()))
+    pub fn live<R: Read + Seek>(&self, src: &mut R) -> Live {
+        let records = self.records_of(src, self.tree_root, &mut MAX_NODES.clone());
+        Live(records.inodes.into_keys().collect())
     }
 
     /// The files that the generations the superblock names hold and `live` does
     /// not.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read; a corrupt tree yields fewer
-    /// records.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        live: &Live,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, live: &Live) -> Vec<DeletedFile> {
         let mut budget = MAX_NODES;
         let mut found = Vec::new();
         for backup in self.backups.iter().rev() {
             if backup.tree_root != self.tree_root {
-                let past = self.records_of(src, backup.tree_root, &mut budget)?;
+                let past = self.records_of(src, backup.tree_root, &mut budget);
                 past.emit_missing(live, Confidence::FsMetadata, &mut found);
             }
         }
-        Ok(found)
+        found
     }
 
     /// The files that freed leaves in `range` still describe and `live` does not
@@ -486,23 +463,19 @@ impl Btrfs {
     ///
     /// The space such a leaf names may have been allocated again since, which is
     /// why this evidence is weaker than that of a generation btrfs kept.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when the medium cannot be read.
     pub fn orphan_scan<R: Read + Seek>(
         &self,
         src: &mut R,
         live: &Live,
         range: ByteRange,
-    ) -> Result<Vec<DeletedFile>, MediumError> {
+    ) -> Vec<DeletedFile> {
         let len = usize::try_from(self.node_bytes).unwrap_or(usize::MAX);
         let blocks = range.len.div_ceil(self.node_bytes).min(MAX_ORPHAN_BLOCKS);
         let mut stale = Records::default();
         let mut block = Vec::new();
         for index in 0..blocks {
             let at = range.start.get().saturating_add(index * self.node_bytes);
-            if read_at(src, at, len, &mut block)?
+            if read_at(src, at, len, &mut block)
                 && block.get(32..48) == Some(&self.fsid[..])
                 && let (Some(logical), Some(tree)) = (u64_le(&block, 48), u64_le(&block, 88))
                 && holds_files(tree)
@@ -515,7 +488,7 @@ impl Btrfs {
         }
         let mut found = Vec::new();
         stale.emit_missing(live, Confidence::JournalResidue, &mut found);
-        Ok(found)
+        found
     }
 }
 
