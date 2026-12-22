@@ -721,142 +721,122 @@ pub fn usn_journal(entries: &[(&str, u64)]) -> Vec<u8> {
 /// Bytes per block in ext4 fixtures.
 pub const EXT4_BLOCK: usize = 1024;
 
+/// Bytes per inode in ext4 fixtures.
+const EXT4_INODE_BYTES: usize = 256;
+
 /// Inodes per group in ext4 fixtures.
 const EXT4_INODES_PER_GROUP: u32 = 16;
 
-/// Bytes per inode in ext4 fixtures.
-const EXT4_INODE_BYTES: u16 = 128;
+/// First block of the inode table in ext4 fixtures.
+const EXT4_INODE_TABLE: usize = 3;
 
-/// An ext4 volume of `len` bytes whose journal holds an older copy of an inode
-/// table block, with `file` deleted in it.
-#[must_use]
-pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    // Blocks of 1 KiB: 0 boot, 1 superblock, 2 group descriptors, 3 inode
-    // table, 4 its copy in the journal, 5 and on the rest of the journal, then
-    // content.
-    const INODE_TABLE_BLOCK: u64 = 3;
-    const JOURNAL_DESC_BLOCK: u64 = 8;
-    const JOURNAL_DATA_BLOCK: u64 = 9;
-    assert!(
-        len >= 16 * EXT4_BLOCK,
-        "ext4 fixture needs at least {} bytes, got {len}",
-        16 * EXT4_BLOCK
-    );
+/// Number of the deleted file's inode in ext4 fixtures.
+pub const EXT4_FILE: usize = 12;
 
-    let sb = ext4_superblock(len / EXT4_BLOCK);
-    let mut gdt = vec![0_u8; EXT4_BLOCK];
-    gdt[8..12].copy_from_slice(&u32::try_from(INODE_TABLE_BLOCK).unwrap_or(0).to_le_bytes());
+/// First block of the journal in ext4 fixtures. Its superblock lies here, the
+/// log after it.
+pub const EXT4_JOURNAL: usize = 8;
 
-    // The live table holds the journal's own inode, 8.
-    let mut inode_table = vec![0_u8; EXT4_BLOCK];
-    let journal_inode = ext4_inode_with_extents(
-        0x8000,
-        1,
-        0,
-        u64::try_from(EXT4_BLOCK * 4).unwrap_or(0),
-        &[(JOURNAL_DESC_BLOCK, 4)],
-    );
-    let slot = (8 - 1) as usize * usize::from(EXT4_INODE_BYTES);
-    inode_table[slot..slot + journal_inode.len()].copy_from_slice(&journal_inode);
-    let root = ext4_root_inode();
-    let root_slot = usize::from(EXT4_INODE_BYTES);
-    inode_table[root_slot..root_slot + root.len()].copy_from_slice(&root);
+/// Blocks of the journal in ext4 fixtures.
+pub const EXT4_JOURNAL_BLOCKS: usize = 11;
 
-    // Says that the next block of the journal is a copy of the inode table.
-    let descriptor = jbd2_descriptor(&[INODE_TABLE_BLOCK]);
-    let mut stale = vec![0_u8; EXT4_BLOCK];
-    let extents: Vec<(u64, u16)> = file
-        .parts
-        .iter()
-        .map(|&(offset, len)| {
-            (
-                (offset / EXT4_BLOCK) as u64,
-                len.div_ceil(EXT4_BLOCK) as u16,
-            )
-        })
-        .collect();
-    let deleted = ext4_inode_with_extents(
-        0x8000,
-        0,
-        1_700_000_000,
-        file.content.len() as u64,
-        &extents,
-    );
-    let deleted_slot = 5 * usize::from(EXT4_INODE_BYTES);
-    stale[deleted_slot..deleted_slot + deleted.len()].copy_from_slice(&deleted);
+/// The block that holds the extents of a file in more than four parts in ext4
+/// fixtures.
+pub const EXT4_LEAF: usize = 19;
 
-    let image = Image::new(len)
-        .with(EXT4_BLOCK, &sb)
-        .with(2 * EXT4_BLOCK, &gdt)
-        .with(INODE_TABLE_BLOCK as usize * EXT4_BLOCK, &inode_table)
-        .with(JOURNAL_DESC_BLOCK as usize * EXT4_BLOCK, &descriptor)
-        .with(JOURNAL_DATA_BLOCK as usize * EXT4_BLOCK, &stale);
-    file.place(image).into_bytes()
+/// Where ext4 fixtures hold the inode of the deleted file: as it is today, and
+/// as the transaction that wrote the file and the one that deleted it left it.
+pub const EXT4_FILE_AT: usize = ext4_inode_at(EXT4_FILE);
+pub const EXT4_FILE_WRITTEN_AT: usize = ext4_copied_at(EXT4_JOURNAL + 2);
+pub const EXT4_FILE_DELETED_AT: usize = ext4_copied_at(EXT4_JOURNAL + 6);
+
+/// Where the table of an ext4 fixture holds inode `number`.
+const fn ext4_inode_at(number: usize) -> usize {
+    EXT4_INODE_TABLE * EXT4_BLOCK + (number - 1) * EXT4_INODE_BYTES
 }
 
-/// [`ext4_volume`] with the extents of the file in a leaf block, one level
-/// below its inode. That is where a file with more than four extents keeps
-/// them.
+/// Where a copy in `block` of the file's part of the table holds the file.
+const fn ext4_copied_at(block: usize) -> usize {
+    block * EXT4_BLOCK + EXT4_FILE_AT % EXT4_BLOCK
+}
+
+/// An ext4 volume of `len` bytes where `file` was written and then deleted,
+/// with the journal `mke2fs` makes today.
 #[must_use]
-pub fn ext4_volume_deep_extents(len: usize, file: &FilePlan) -> Vec<u8> {
-    const INODE_TABLE_BLOCK: u64 = 3;
-    const JOURNAL_DESC_BLOCK: u64 = 8;
-    const JOURNAL_DATA_BLOCK: u64 = 9;
-    const LEAF_BLOCK: u64 = 10;
+pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
+    // Revocations, block numbers of 64 bits, and checksums of version 3.
+    ext4_volume_with_journal(len, file, 0x13)
+}
+
+/// An ext4 volume of `len` bytes where one transaction wrote `file` and the
+/// next deleted it, with a journal of these incompatible `features`.
+///
+/// The inode in the table is free and says nothing of the file. What it said is
+/// in the journal, where each transaction left copies of what it changed: the
+/// block of the table, the root directory and, for a file in more than four
+/// parts, the block its extents are in.
+#[must_use]
+pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> Vec<u8> {
+    const REGULAR: u16 = 0o100_644;
+    const DIRECTORY: u16 = 0o040_755;
+    const ROOT: usize = 7;
     assert!(
-        len >= 16 * EXT4_BLOCK,
-        "ext4 fixture needs at least {} bytes, got {len}",
-        16 * EXT4_BLOCK
+        len > EXT4_LEAF * EXT4_BLOCK,
+        "ext4 fixture needs more than {} bytes, got {len}",
+        EXT4_LEAF * EXT4_BLOCK
     );
 
-    let sb = ext4_superblock(len / EXT4_BLOCK);
-    let mut gdt = vec![0_u8; EXT4_BLOCK];
-    gdt[8..12].copy_from_slice(&u32::try_from(INODE_TABLE_BLOCK).unwrap_or(0).to_le_bytes());
-
-    let mut inode_table = vec![0_u8; EXT4_BLOCK];
-    let journal_inode = ext4_inode_with_extents(
-        0x8000,
-        1,
-        0,
-        u64::try_from(EXT4_BLOCK * 4).unwrap_or(0),
-        &[(JOURNAL_DESC_BLOCK, 4)],
-    );
-    let slot = (8 - 1) as usize * usize::from(EXT4_INODE_BYTES);
-    inode_table[slot..slot + journal_inode.len()].copy_from_slice(&journal_inode);
-    let root = ext4_root_inode();
-    let root_slot = usize::from(EXT4_INODE_BYTES);
-    inode_table[root_slot..root_slot + root.len()].copy_from_slice(&root);
-
-    let descriptor = jbd2_descriptor(&[INODE_TABLE_BLOCK]);
-    let extents: Vec<(u64, u16)> = file
+    let parts: Vec<(usize, usize)> = file
         .parts
         .iter()
-        .map(|&(offset, len)| {
-            (
-                (offset / EXT4_BLOCK) as u64,
-                len.div_ceil(EXT4_BLOCK) as u16,
-            )
-        })
+        .map(|&(offset, len)| (offset / EXT4_BLOCK, len.div_ceil(EXT4_BLOCK)))
         .collect();
-    let leaf = ext4_extent_leaf(0, &extents);
-    let deleted = ext4_inode_with_index(
-        0x8000,
-        0,
-        1_700_000_000,
-        file.content.len() as u64,
-        &[LEAF_BLOCK],
-    );
-    let mut stale = vec![0_u8; EXT4_BLOCK];
-    let deleted_slot = 5 * usize::from(EXT4_INODE_BYTES);
-    stale[deleted_slot..deleted_slot + deleted.len()].copy_from_slice(&deleted);
+    // An inode has room for four extents, or for the block that holds more.
+    let in_leaf = parts.len() > 4;
+    let extents = ext4_extent_node(&parts);
+    let index = ext4_index_node(EXT4_LEAF);
+    let tree = if in_leaf { &index } else { &extents };
+    let written = ext4_inode(REGULAR, 1, file.content.len(), tree);
+    let mut deleted = ext4_inode(REGULAR, 0, 0, &ext4_extent_node(&[]));
+    for changed_at in [12, 20] {
+        deleted[changed_at..][..4].copy_from_slice(&1_700_000_000_u32.to_le_bytes());
+    }
 
+    let journal = ext4_extent_node(&[(EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS)]);
+    let journal = ext4_inode(REGULAR, 1, EXT4_JOURNAL_BLOCKS * EXT4_BLOCK, &journal);
+    let root = ext4_inode(DIRECTORY, 3, EXT4_BLOCK, &ext4_extent_node(&[(ROOT, 1)]));
+    let mut entries = vec![(2, "."), (2, ".."), (11, "lost+found")];
+    let without_file = ext4_directory(&entries);
+    entries.push((EXT4_FILE, &file.name));
+    let with_file = ext4_directory(&entries);
+
+    let block_with = |at: usize, bytes: &[u8]| Image::new(EXT4_BLOCK).with(at, bytes).into_bytes();
+    let table = EXT4_FILE_AT / EXT4_BLOCK;
+    let in_table = |inode: &[u8]| (table, block_with(EXT4_FILE_AT % EXT4_BLOCK, inode));
+    let mut wrote = vec![in_table(&written), (ROOT, with_file)];
+    if in_leaf {
+        wrote.push((EXT4_LEAF, block_with(0, &extents)));
+    }
+    let erased = vec![in_table(&deleted), (ROOT, without_file.clone())];
+
+    let mut descriptors = vec![0_u8; EXT4_BLOCK];
+    descriptors[8..12].copy_from_slice(&(EXT4_INODE_TABLE as u32).to_le_bytes());
     let image = Image::new(len)
-        .with(EXT4_BLOCK, &sb)
-        .with(2 * EXT4_BLOCK, &gdt)
-        .with(INODE_TABLE_BLOCK as usize * EXT4_BLOCK, &inode_table)
-        .with(JOURNAL_DESC_BLOCK as usize * EXT4_BLOCK, &descriptor)
-        .with(JOURNAL_DATA_BLOCK as usize * EXT4_BLOCK, &stale)
-        .with(LEAF_BLOCK as usize * EXT4_BLOCK, &leaf);
+        .with(EXT4_BLOCK, &ext4_superblock(len / EXT4_BLOCK))
+        .with(2 * EXT4_BLOCK, &descriptors)
+        .with(ext4_inode_at(2), &root)
+        .with(ext4_inode_at(8), &journal)
+        .with(EXT4_FILE_AT, &deleted)
+        .with(ROOT * EXT4_BLOCK, &without_file)
+        .with(
+            EXT4_JOURNAL * EXT4_BLOCK,
+            &jbd2_journal(features, &[wrote, erased]),
+        );
+    let image = if in_leaf {
+        image.with(EXT4_LEAF * EXT4_BLOCK, &extents)
+    } else {
+        image
+    };
     file.place(image).into_bytes()
 }
 
@@ -876,7 +856,7 @@ pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
     sb[32..36].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes());
     sb[40..44].copy_from_slice(&EXT4_INODES_PER_GROUP.to_le_bytes());
     sb[56..58].copy_from_slice(&0xEF53_u16.to_le_bytes());
-    sb[88..90].copy_from_slice(&EXT4_INODE_BYTES.to_le_bytes());
+    sb[88..90].copy_from_slice(&(EXT4_INODE_BYTES as u16).to_le_bytes());
     sb[224..228].copy_from_slice(&8_u32.to_le_bytes()); // journal inode
     sb
 }
@@ -890,136 +870,129 @@ pub fn ext4_backup_superblock(primary: &[u8], group: u16) -> Vec<u8> {
     backup
 }
 
-/// Inode 2, the root directory. A volume without one could not be mounted, and
-/// the anchor would be refused.
-#[must_use]
-fn ext4_root_inode() -> Vec<u8> {
-    // Mode `S_IFDIR | 0755`, and the two links `.` and `..` give it.
-    ext4_inode_with_extents(
-        0x41ED,
-        2,
-        0,
-        u64::try_from(EXT4_BLOCK).unwrap_or(0),
-        &[(1, 1)],
-    )
-}
-
-/// An inode with a depth-0 extent tree over (start block, block count) pairs.
-#[must_use]
-pub fn ext4_inode_with_extents(
-    mode: u16,
-    links: u16,
-    dtime: u32,
-    size: u64,
-    extents: &[(u64, u16)],
-) -> Vec<u8> {
-    let mut inode = vec![0_u8; usize::from(EXT4_INODE_BYTES)];
+/// An inode with the root `tree` of an extent tree, made in 2020, written in
+/// 2022 and renamed later that year.
+fn ext4_inode(mode: u16, links: u16, size: usize, tree: &[u8]) -> Vec<u8> {
+    let mut inode = vec![0_u8; EXT4_INODE_BYTES];
     inode[0..2].copy_from_slice(&mode.to_le_bytes());
-    inode[4..8].copy_from_slice(&u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0).to_le_bytes());
-    inode[12..16].copy_from_slice(&1_600_000_000_u32.to_le_bytes()); // ctime
-    inode[16..20].copy_from_slice(&1_650_000_000_u32.to_le_bytes()); // mtime
-    inode[20..24].copy_from_slice(&dtime.to_le_bytes());
+    inode[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    inode[12..16].copy_from_slice(&1_660_000_000_u32.to_le_bytes()); // last change
+    inode[16..20].copy_from_slice(&1_650_000_000_u32.to_le_bytes()); // last write
     inode[26..28].copy_from_slice(&links.to_le_bytes());
-
-    // i_block at 40: extent header then entries.
-    inode[40..42].copy_from_slice(&0xF30A_u16.to_le_bytes());
-    inode[42..44].copy_from_slice(&u16::try_from(extents.len()).unwrap_or(0).to_le_bytes());
-    inode[44..46].copy_from_slice(&4_u16.to_le_bytes()); // max entries
-    inode[46..48].copy_from_slice(&0_u16.to_le_bytes()); // depth
-    let mut file_block = 0_u32;
-    for (index, &(block, count)) in extents.iter().enumerate() {
-        let at = 40 + 12 + index * 12;
-        inode[at..at + 4].copy_from_slice(&file_block.to_le_bytes());
-        file_block += u32::from(count);
-        inode[at + 4..at + 6].copy_from_slice(&count.to_le_bytes());
-        inode[at + 6..at + 8]
-            .copy_from_slice(&u16::try_from(block >> 32).unwrap_or(0).to_le_bytes());
-        inode[at + 8..at + 12].copy_from_slice(
-            &u32::try_from(block & 0xFFFF_FFFF)
-                .unwrap_or(0)
-                .to_le_bytes(),
-        );
-    }
+    inode[40..40 + tree.len()].copy_from_slice(tree);
+    inode[100..104].copy_from_slice(&0x5EED_0001_u32.to_le_bytes()); // generation
+    inode[128..130].copy_from_slice(&32_u16.to_le_bytes()); // bytes used past 128
+    inode[144..148].copy_from_slice(&1_600_000_000_u32.to_le_bytes()); // creation
     inode
 }
 
-/// An inode whose extent tree is one level deep: its entries point at
-/// `leaf_blocks`, which [`ext4_extent_leaf`] builds.
-#[must_use]
-fn ext4_inode_with_index(
-    mode: u16,
-    links: u16,
-    dtime: u32,
-    size: u64,
-    leaf_blocks: &[u64],
-) -> Vec<u8> {
-    let mut inode = vec![0_u8; usize::from(EXT4_INODE_BYTES)];
-    inode[0..2].copy_from_slice(&mode.to_le_bytes());
-    inode[4..8].copy_from_slice(&u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0).to_le_bytes());
-    inode[12..16].copy_from_slice(&1_600_000_000_u32.to_le_bytes());
-    inode[16..20].copy_from_slice(&1_650_000_000_u32.to_le_bytes());
-    inode[20..24].copy_from_slice(&dtime.to_le_bytes());
-    inode[26..28].copy_from_slice(&links.to_le_bytes());
-
-    inode[40..42].copy_from_slice(&0xF30A_u16.to_le_bytes());
-    inode[42..44].copy_from_slice(&u16::try_from(leaf_blocks.len()).unwrap_or(0).to_le_bytes());
-    inode[44..46].copy_from_slice(&4_u16.to_le_bytes());
-    inode[46..48].copy_from_slice(&1_u16.to_le_bytes()); // one index level
-    for (index, &block) in leaf_blocks.iter().enumerate() {
-        let at = 40 + 12 + index * 12;
-        inode[at..at + 4].copy_from_slice(&u32::try_from(index).unwrap_or(0).to_le_bytes());
-        inode[at + 4..at + 8].copy_from_slice(
-            &u32::try_from(block & 0xFFFF_FFFF)
-                .unwrap_or(0)
-                .to_le_bytes(),
-        );
-        inode[at + 8..at + 10]
-            .copy_from_slice(&u16::try_from(block >> 32).unwrap_or(0).to_le_bytes());
+/// A node at the bottom of an extent tree: the `parts` of a file, each its first
+/// block on the volume and how many there are.
+fn ext4_extent_node(parts: &[(usize, usize)]) -> Vec<u8> {
+    let mut node = ext4_node_header(parts.len(), 0);
+    let mut file_block = 0;
+    for &(block, count) in parts {
+        node.extend((file_block as u32).to_le_bytes());
+        node.extend((count as u16).to_le_bytes());
+        node.extend([0; 2]); // high half of the block
+        node.extend((block as u32).to_le_bytes());
+        file_block += count;
     }
-    inode
+    node
 }
 
-/// A depth-0 extent node as it appears in its own block.
-#[must_use]
-fn ext4_extent_leaf(first_file_block: u32, extents: &[(u64, u16)]) -> Vec<u8> {
-    let mut block = vec![0_u8; EXT4_BLOCK];
-    block[0..2].copy_from_slice(&0xF30A_u16.to_le_bytes());
-    block[2..4].copy_from_slice(&u16::try_from(extents.len()).unwrap_or(0).to_le_bytes());
-    block[4..6].copy_from_slice(&340_u16.to_le_bytes()); // max entries in a block
-    block[6..8].copy_from_slice(&0_u16.to_le_bytes()); // depth
-    let mut file_block = first_file_block;
-    for (index, &(start, count)) in extents.iter().enumerate() {
-        let at = 12 + index * 12;
-        block[at..at + 4].copy_from_slice(&file_block.to_le_bytes());
-        block[at + 4..at + 6].copy_from_slice(&count.to_le_bytes());
-        block[at + 6..at + 8]
-            .copy_from_slice(&u16::try_from(start >> 32).unwrap_or(0).to_le_bytes());
-        block[at + 8..at + 12].copy_from_slice(
-            &u32::try_from(start & 0xFFFF_FFFF)
-                .unwrap_or(0)
-                .to_le_bytes(),
-        );
-        file_block += u32::from(count);
+/// A node one level above the bottom whose only entry is the node in `block`.
+fn ext4_index_node(block: usize) -> Vec<u8> {
+    let mut node = ext4_node_header(1, 1);
+    node.extend([0; 4]); // the first block of the file below it
+    node.extend((block as u32).to_le_bytes());
+    node.extend([0; 4]); // high half of the block, and two bytes unused
+    node
+}
+
+fn ext4_node_header(entries: usize, depth: u16) -> Vec<u8> {
+    let fields = [0xF30A, entries as u16, entries.max(4) as u16, depth, 0, 0];
+    fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect()
+}
+
+/// A directory block of these `entries`, each an inode and its name, and the
+/// checksum that ends it.
+fn ext4_directory(entries: &[(usize, &str)]) -> Vec<u8> {
+    const TAIL_BYTES: usize = 12;
+    let mut block = Vec::with_capacity(EXT4_BLOCK);
+    for (index, (inode, name)) in entries.iter().enumerate() {
+        // The last entry has the rest of the block.
+        let len = if index + 1 == entries.len() {
+            EXT4_BLOCK - TAIL_BYTES - block.len()
+        } else {
+            (8 + name.len()).next_multiple_of(4)
+        };
+        let next = block.len() + len;
+        block.extend((*inode as u32).to_le_bytes());
+        block.extend((len as u16).to_le_bytes());
+        block.extend([name.len() as u8, 1]);
+        block.extend(name.as_bytes());
+        block.resize(next, 0);
     }
+    block.extend([0, 0, 0, 0, TAIL_BYTES as u8, 0, 0, 0xDE, 0, 0, 0, 0]);
     block
 }
 
-/// A jbd2 descriptor block tagging `targets` in order.
-#[must_use]
-fn jbd2_descriptor(targets: &[u64]) -> Vec<u8> {
-    let mut block = vec![0_u8; EXT4_BLOCK];
-    block[0..4].copy_from_slice(&0xC03B_3998_u32.to_be_bytes());
-    block[4..8].copy_from_slice(&1_u32.to_be_bytes()); // descriptor block
-    let mut at = 12_usize;
-    for (index, &target) in targets.iter().enumerate() {
-        let last = index + 1 == targets.len();
-        block[at..at + 4].copy_from_slice(&u32::try_from(target).unwrap_or(0).to_be_bytes());
-        // Same-uuid so no UUID follows; last-tag closes the list.
-        let flags = 2_u32 | if last { 8 } else { 0 };
-        block[at + 4..at + 8].copy_from_slice(&flags.to_be_bytes());
-        at += 8;
+/// A journal of these incompatible `features` and the `transactions` it holds,
+/// each the blocks it changed: where they belong, and what they held then.
+fn jbd2_journal(features: u32, transactions: &[Vec<(usize, Vec<u8>)>]) -> Vec<u8> {
+    let own_block = |kind: u32, transaction: u32| {
+        let mut block = vec![0_u8; EXT4_BLOCK];
+        put_be(&mut block, 0, 0xC03B_3998);
+        put_be(&mut block, 4, kind);
+        put_be(&mut block, 8, transaction);
+        block
+    };
+    let mut superblock = own_block(4, 0);
+    put_be(&mut superblock, 12, EXT4_BLOCK as u32);
+    put_be(&mut superblock, 16, EXT4_JOURNAL_BLOCKS as u32);
+    put_be(&mut superblock, 20, 1); // where the log begins
+    put_be(&mut superblock, 24, transactions.len() as u32 + 1); // the next transaction
+    put_be(&mut superblock, 28, 0); // nothing to replay
+    put_be(&mut superblock, 40, features);
+
+    let (wide, v2, v3) = (features & 2 != 0, features & 8 != 0, features & 0x10 != 0);
+    let tag_bytes = match (v3, v2, wide) {
+        (true, ..) => 16,
+        (_, true, true) => 14,
+        (_, true, false) => 10,
+        (_, false, true) => 12,
+        (_, false, false) => 8,
+    };
+    // In version 2, half a checksum shares the word of the flags.
+    let checksum = if v2 && !v3 { 0xFEED_0000 } else { 0 };
+
+    let mut journal = superblock;
+    for (transaction, changed) in (1..).zip(transactions) {
+        let mut descriptor = own_block(1, transaction);
+        let mut at = 12;
+        for (index, (block, _)) in changed.iter().enumerate() {
+            // The identity of the journal follows the first tag, and 2 says of
+            // the others that they have none. 8 marks the last.
+            let first = index == 0;
+            let last = index + 1 == changed.len();
+            let flags = u32::from(!first) * 2 + u32::from(last) * 8;
+            put_be(&mut descriptor, at, *block as u32);
+            put_be(&mut descriptor, at + 4, checksum | flags);
+            at += tag_bytes + if first { 16 } else { 0 };
+        }
+        journal.extend(descriptor);
+        journal.extend(changed.iter().flat_map(|(_, copy)| copy));
+        journal.extend(own_block(2, transaction));
     }
-    block
+    journal
+}
+
+fn put_be(block: &mut [u8], at: usize, value: u32) {
+    block[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
 // FAT32 / exFAT

@@ -99,14 +99,30 @@ the surface has already put it in the manifest.
 
 - Read the primary superblock; on failure, backup superblocks (block group boundaries per the
   sparse_super layout).
-- Deleted inodes in place have zeroed extent trees — do not bother. Instead scan the **jbd2
-  journal**: descriptor blocks map journaled buffers to filesystem blocks; stale copies of
-  inode-table blocks contain pre-deletion inodes whose extent trees are intact. Parse extent
-  trees to extents at **any depth**: ext4 keeps them inline until a file has more than the inode
-  holds and then pushes them into index blocks, so a deep tree marks a heavily fragmented file —
-  the very file this stage exists for. Each node is accepted only with the extent magic and a
-  depth exactly one below its parent's, and the walk is bounded by `MAX_EXTENT_DEPTH` and
-  `MAX_TREE_BLOCKS`, so a crafted tree cannot descend for ever.
+- A deleted inode in the table has an empty extent tree and size zero: it says that the file is gone
+  and nothing of where it was. That is in the **jbd2 journal**, which holds a copy of every metadata
+  block a transaction changed, as the transaction left it.
+- **Reading the log.** Its first block is the superblock of the journal, the log follows. A
+  descriptor lists blocks of the volume, one tag each, and their copies come right behind it. The
+  journal's `s_feature_incompat` decides the size of a tag: 16 bytes with checksums of version 3;
+  otherwise 8, plus 2 with checksums of version 2, plus 4 with block numbers of 64 bits. The 16 bytes
+  of the journal's identity follow a tag that is not flagged as having the same one. The log goes
+  round, so what a descriptor lists may go on at the log's first block. The copies count only when
+  the block after them belongs to the same transaction or to the next: behind a descriptor whose
+  transaction was cut short lies what an older one left there.
+- **Which files are gone.** An inode number is given out again, each time with another generation, and
+  the two together are one file. It is gone when the volume, as it is today, has another generation or
+  no link in that inode. Today's state is the block of the inode table, or its newest copy when the
+  superblock of the journal says that transactions from that one on may not be in place yet.
+- **What is reported.** The copies of inode-table blocks are gone through from the newest
+  transaction, and a file is reported once, as it was the last time it had content. Its inode number
+  follows from the group and the place of the block in that group's table.
+- Extent trees are read at **any depth**: ext4 keeps them inline until a file has more than the inode
+  holds and then pushes them into blocks of their own, so a deep tree marks a heavily fragmented file,
+  the very file this stage exists for. Such a block is read as it was at the moment of the inode: from
+  its newest copy no younger than that, or in place when the journal has none. Each node is accepted
+  only with the extent magic and a depth exactly one below its parent's, and the walk is bounded by
+  `MAX_EXTENT_DEPTH` and `MAX_TREE_ENTRIES`, so a crafted tree cannot descend for ever.
 - An inode holds no name, so a file that comes from the journal has none.
 - **Tier**: `JournalResidue` for journal-mined extents; `FsMetadata` only for extents from
   currently valid metadata (e.g. snapshot-like cases).

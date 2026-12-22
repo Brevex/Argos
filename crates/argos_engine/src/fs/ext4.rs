@@ -1,12 +1,16 @@
-//! ext2, ext3 and ext4: deleted files, from the journal.
+//! ext4: deleted files, from the journal.
 //!
 //! Deleting a file on ext4 clears the extent tree in its inode, so the inode
 //! itself says nothing any more. The journal keeps older copies of the blocks
 //! of the inode tables, and in those the trees are whole.
 //!
+//! ext2 has no journal, and what ext3 lists in block maps instead of extents is
+//! not read, so nothing of either comes back this way.
+//!
 //! Layout from the ext4 disk layout documentation of the Linux kernel, which
 //! describes the journal (jbd2) as well.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::time::Duration;
@@ -28,9 +32,10 @@ const SUPERBLOCK_BYTES: usize = 1024;
 const ROOT_INODE: u32 = 2;
 
 /// The bits of `i_mode` that say what an inode is, and what they are for a
-/// directory.
+/// directory and for a file.
 const MODE_FORMAT: u16 = 0xF000;
 const MODE_DIRECTORY: u16 = 0x4000;
+const MODE_FILE: u16 = 0x8000;
 
 /// Extent tree node header magic. Source: ext4 `ext4_extent_header`.
 const EXTENT_MAGIC: u16 = 0xF30A;
@@ -45,17 +50,31 @@ const EXTENT_ENTRY_BYTES: usize = 12;
 /// allotted and never written (`EXT_INIT_MAX_LEN`).
 const MAX_EXTENT_BLOCKS: u16 = 32_768;
 
-/// jbd2 block header magic (big-endian). Source: jbd2 `journal_header_t`.
+/// What the blocks of the journal's own begin with, as the copies in it never
+/// do. Their type follows, and the number of their transaction, big-endian as
+/// everything in a journal (`journal_header_t`).
 const JBD2_MAGIC: u32 = 0xC03B_3998;
+const JBD2_HEADER_BYTES: usize = 12;
 
-/// jbd2 block types used here. Source: jbd2 format.
-const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
+/// Types of those blocks: the list of the copies that follow, and the two
+/// versions of the superblock.
+const JBD2_DESCRIPTOR: u32 = 1;
+const JBD2_SUPERBLOCK_V1: u32 = 3;
+const JBD2_SUPERBLOCK_V2: u32 = 4;
 
-/// jbd2 tag flags: last tag in the descriptor, and "same uuid as previous".
+/// What a journal says of itself (`s_feature_incompat`): that it numbers blocks
+/// with 64 bits, and which checksums are in its tags.
+const JBD2_64BIT: u32 = 0x2;
+const JBD2_CSUM_V2: u32 = 0x8;
+const JBD2_CSUM_V3: u32 = 0x10;
+
+/// Flags of a tag: the identity of the journal does not follow it, and it is
+/// the last of its block.
 const JBD2_FLAG_SAME_UUID: u32 = 2;
 const JBD2_FLAG_LAST_TAG: u32 = 8;
 
-/// Cap on journal blocks walked, so a crafted journal cannot spin forever.
+/// Most blocks of a journal walked. `mke2fs` makes none of more than a quarter
+/// of this unless told to (`A-UNTRUSTED-ONDISK`).
 const MAX_JOURNAL_BLOCKS: usize = 1 << 20;
 
 /// Most block groups walked. The largest volume of 1 KiB blocks has half as
@@ -282,103 +301,122 @@ impl Ext4 {
         Some(u64::from(lo) | (u64::from(hi) << 32))
     }
 
-    /// The deleted files whose extent trees survive in the journal, in older
-    /// copies of inode table blocks.
+    /// The deleted files the journal still describes, the last to change first.
+    ///
+    /// Every transaction leaves a copy of each block it changed, so the blocks
+    /// of the inode tables are in the journal as they were at several moments.
+    /// These are gone through from the newest, and a file is reported as it was
+    /// the last time it had content.
+    ///
+    /// Numbers of inodes are given out again, each time with another
+    /// generation. The two together are one file.
     pub fn recover_from_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
-        let journal = self.inode(src, self.journal_inode);
-        let journal = journal.map_or_else(Vec::new, |inode| self.extents(src, &inode, &mut budget));
-        let journal = each_once(src, journal);
-        let tables = self.inode_tables(src);
-        let table_blocks = u64::from(self.inodes_per_group)
-            .saturating_mul(u64::from(self.inode_bytes))
-            .div_ceil(self.block_bytes);
-        // The tables all have one length, so the last that begins at or before
-        // a block is the one that holds it, if any does.
-        let in_a_table = |block: u64| {
-            let after = tables.partition_point(|&start| start <= block);
-            after > 0 && block - tables[after - 1] < table_blocks
+        let Some(journal) = self.journal(src, &mut budget) else {
+            return Vec::new();
         };
-
-        let mut found = Vec::new();
-        let mut header = Vec::new();
-        let mut payload = Vec::new();
+        let tables = self.inode_tables(src);
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
-        let mut blocks = journal
-            .iter()
-            .flat_map(|extent| {
-                (0..extent.len.div_ceil(self.block_bytes)).filter_map(|index| {
-                    let delta = index.checked_mul(self.block_bytes)?;
-                    extent.start.get().checked_add(delta)
-                })
-            })
-            .take(MAX_JOURNAL_BLOCKS);
-        while let Some(at) = blocks.next() {
-            if !read_at(src, at, block_len, &mut header) {
+        let inode_len = usize::from(self.inode_bytes);
+        let mut block = Vec::new();
+
+        // The files that need no telling: first those that exist, and later
+        // those already found.
+        let mut known = BTreeSet::new();
+        for copies in journal.copies.chunk_by(|one, next| one.block == next.block) {
+            let Some(first) = self.first_inode(&tables, copies[0].block) else {
+                continue;
+            };
+            let today = journal
+                .not_in_place(copies[0].block)
+                .or_else(|| self.block_at(copies[0].block));
+            if today.is_some_and(|at| read_at(src, at.get(), block_len, &mut block)) {
+                let inodes = (first..).zip(block.chunks_exact(inode_len));
+                known.extend(inodes.filter(|(_, raw)| links(raw) > 0).map(identity));
+            }
+        }
+
+        let mut history: Vec<&Copied> = journal.copies.iter().collect();
+        history.sort_unstable_by_key(|copy| (Reverse(copy.transaction), copy.at));
+        let mut found = Vec::new();
+        for copy in history {
+            let Some(first) = self.first_inode(&tables, copy.block) else {
+                continue;
+            };
+            if !read_at(src, copy.at.get(), block_len, &mut block) {
                 continue;
             }
-            if u32_be(&header, 0) != Some(JBD2_MAGIC)
-                || u32_be(&header, 4) != Some(JBD2_DESCRIPTOR_BLOCK)
-            {
-                continue;
-            }
-            // Tags map the data blocks that follow, in order.
-            for target in descriptor_targets(&header) {
-                let Some(at) = blocks.next() else {
-                    break;
+            for inode in (first..).zip(block.chunks_exact(inode_len)) {
+                if known.contains(&identity(inode)) {
+                    continue;
+                }
+                // The blocks of an extent tree are in the journal too, and
+                // where they lay another file may have its own by now.
+                let as_it_was = |block| {
+                    let then = journal.copy(block, copy.transaction);
+                    then.map(|copy| copy.at).or_else(|| self.block_at(block))
                 };
-                if !in_a_table(target) {
-                    continue;
-                }
-                if !read_at(src, at, block_len, &mut payload) {
-                    continue;
-                }
-                // Every slot is an inode as it was then.
-                for (slot, raw) in payload
-                    .chunks_exact(usize::from(self.inode_bytes))
-                    .enumerate()
-                {
-                    // Inode numbers are one-based within the table.
-                    let number = slot as u64 + 1;
-                    found.extend(self.deleted_from_inode(src, raw, number, &mut budget));
+                if let Some(file) = self.file_of(src, inode, &mut budget, as_it_was) {
+                    known.insert(identity(inode));
+                    found.push(file);
                 }
             }
         }
         found
     }
 
-    /// First blocks of every group's inode table, in ascending order.
-    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<u64> {
+    /// What the journal holds, if it can be read.
+    fn journal<R: Read + Seek>(&self, src: &mut R, budget: &mut usize) -> Option<Journal> {
+        let inode = self.inode(src, self.journal_inode)?;
+        let extents = self.extents(src, &inode, budget, |block| self.block_at(block));
+        let blocks: Vec<ByteOffset> = each_once(src, extents)
+            .iter()
+            .flat_map(|extent| {
+                (0..extent.len / self.block_bytes)
+                    .filter_map(|index| extent.start.checked_add(index * self.block_bytes))
+            })
+            .take(MAX_JOURNAL_BLOCKS)
+            .collect();
+        Journal::read(src, &blocks, usize::try_from(self.block_bytes).ok()?)
+    }
+
+    /// First block of every group's inode table, with the group, in ascending
+    /// order.
+    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<(u64, u32)> {
         let groups = self
             .block_count
             .div_ceil(u64::from(self.blocks_per_group))
             .min(MAX_GROUPS);
-        let mut tables = Vec::new();
-        for group in 0..u32::try_from(groups).unwrap_or(u32::MAX) {
-            tables.extend(self.inode_table_block(src, group));
-        }
+        let mut tables: Vec<(u64, u32)> = (0..u32::try_from(groups).unwrap_or(u32::MAX))
+            .filter_map(|group| Some((self.inode_table_block(src, group)?, group)))
+            .collect();
         tables.sort_unstable();
         tables
     }
 
-    /// The deleted file that the copy of an inode describes.
-    fn deleted_from_inode<R: Read + Seek>(
+    /// The number of the first inode in `block`, when one of `tables` holds it.
+    fn first_inode(&self, tables: &[(u64, u32)], block: u64) -> Option<u64> {
+        let (start, group) = *tables[..tables.partition_point(|table| table.0 <= block)].last()?;
+        let index = (block - start).checked_mul(self.block_bytes / u64::from(self.inode_bytes))?;
+        let per_group = u64::from(self.inodes_per_group);
+        // Numbers begin at one.
+        (index < per_group).then_some(u64::from(group) * per_group + index + 1)
+    }
+
+    /// The file an inode describes, if it is one and has content. `place` says
+    /// where to read a block of its extent tree.
+    fn file_of<R: Read + Seek>(
         &self,
         src: &mut R,
-        raw: &[u8],
-        inode_number: u64,
+        (number, raw): (u64, &[u8]),
         budget: &mut usize,
+        place: impl Fn(u64) -> Option<ByteOffset>,
     ) -> Option<DeletedFile> {
-        let links = u16_le(raw, 26)?;
-        let dtime = u32_le(raw, 20)?;
-        let mode = u16_le(raw, 0)?;
-        // Regular file (S_IFREG), unlinked, with a deletion time recorded.
-        if mode & 0xF000 != 0x8000 || links != 0 || dtime == 0 {
+        if u16_le(raw, 0)? & MODE_FORMAT != MODE_FILE {
             return None;
         }
-        let size = inode_size(raw)?;
-        let extents = self.extents(src, raw, budget);
-        if size == 0 || extents.is_empty() {
+        let extents = self.extents(src, raw, budget, place);
+        if extents.is_empty() {
             return None;
         }
         Some(DeletedFile {
@@ -387,17 +425,17 @@ impl Ext4 {
                 created: unix_time(Duration::from_secs(u32_le(raw, 12)?.into())),
                 modified: unix_time(Duration::from_secs(u32_le(raw, 16)?.into())),
             },
-            size,
+            size: inode_size(raw)?,
             extents,
             confidence: Confidence::JournalResidue,
-            source_object: Some(inode_number),
+            source_object: Some(number),
         })
     }
 
     /// Where the content of an inode lies, in the order of the file.
     ///
     /// An inode has room for four extents. A more fragmented file keeps them in
-    /// blocks of their own, as a tree.
+    /// blocks of their own, as a tree. `place` says where to read one of those.
     ///
     /// The tree is read as far as it holds together. A crafted one ends too:
     /// each level is one below the last, a block is one node of one tree, no
@@ -408,6 +446,7 @@ impl Ext4 {
         src: &mut R,
         inode: &[u8],
         budget: &mut usize,
+        place: impl Fn(u64) -> Option<ByteOffset>,
     ) -> Vec<ByteRange> {
         let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
         let size = inode_size(inode).unwrap_or(0).min(volume_bytes);
@@ -427,7 +466,7 @@ impl Ext4 {
         while let Some((block, depth)) = tree.pending.pop()
             && !tree.content.is_whole()
             && *budget > 0
-            && let Some(at) = self.block_at(block)
+            && let Some(at) = place(block)
             && read_at(src, at.get(), block_len, &mut node)
             && let Some(entries) = tree.absorb(self, &node, depth)
         {
@@ -435,6 +474,158 @@ impl Ext4 {
         }
         tree.content.extents
     }
+}
+
+/// What tells a file from every other its volume ever had: the number of its
+/// inode, and the generation the inode was given out with.
+fn identity((number, raw): (u64, &[u8])) -> (u64, u32) {
+    (number, u32_le(raw, 100).unwrap_or(0))
+}
+
+/// How many names an inode has. A deleted one has none.
+fn links(raw: &[u8]) -> u16 {
+    u16_le(raw, 26).unwrap_or(0)
+}
+
+/// The copies of blocks in a journal (jbd2).
+///
+/// A journal is a log that goes round: transactions follow each other, and new
+/// ones take the place of the oldest. A transaction is one or more descriptors,
+/// each with the copies of the blocks it lists behind it, and a block that says
+/// it is complete.
+struct Journal {
+    /// By block, then by transaction.
+    copies: Vec<Copied>,
+    /// The first transaction whose changes the volume itself may not have yet.
+    /// `None` when it has them all, as after an orderly unmount.
+    first_not_in_place: Option<u32>,
+}
+
+/// A block as a transaction left it.
+struct Copied {
+    /// Which block of the volume it is.
+    block: u64,
+    transaction: u32,
+    /// Where the copy lies.
+    at: ByteOffset,
+}
+
+impl Journal {
+    /// Reads the journal in `blocks`, the first of which is its superblock.
+    fn read<R: Read + Seek>(src: &mut R, blocks: &[ByteOffset], block_len: usize) -> Option<Self> {
+        let mut block = Vec::new();
+        if !read_at(src, blocks.first()?.get(), block_len, &mut block)
+            || u32_be(&block, 0)? != JBD2_MAGIC
+        {
+            return None;
+        }
+        let features = match u32_be(&block, 4)? {
+            JBD2_SUPERBLOCK_V1 => 0,
+            JBD2_SUPERBLOCK_V2 => u32_be(&block, 40)?,
+            _ => return None,
+        };
+        let log = blocks.get(usize::try_from(u32_be(&block, 20)?).ok()?..)?;
+        // A replay begins at the block in this field, or is not needed.
+        let first_not_in_place = match u32_be(&block, 28)? {
+            0 => None,
+            _ => u32_be(&block, 24),
+        };
+
+        let mut copies = Vec::new();
+        // What the last descriptor lists. The copies count once the block after
+        // them is of the same transaction or the next. Where a transaction was
+        // cut short, what follows is older.
+        let mut listed: Vec<Copied> = Vec::new();
+        let mut round = log.iter().chain(log).enumerate();
+        while let Some((index, at)) = round.next()
+            && (index < log.len() || !listed.is_empty())
+        {
+            if !read_at(src, at.get(), block_len, &mut block)
+                || u32_be(&block, 0) != Some(JBD2_MAGIC)
+            {
+                continue;
+            }
+            let kind = u32_be(&block, 4)?;
+            let transaction = u32_be(&block, 8)?;
+            if let Some(copy) = listed.last()
+                && transaction.wrapping_sub(copy.transaction) <= 1
+            {
+                copies.append(&mut listed);
+            }
+            listed.clear();
+            if kind == JBD2_DESCRIPTOR && index < log.len() {
+                let behind = descriptor_targets(&block, features)
+                    .into_iter()
+                    .zip(&mut round);
+                listed.extend(behind.map(|(block, (_, &at))| Copied {
+                    block,
+                    transaction,
+                    at,
+                }));
+            }
+        }
+        copies.sort_unstable_by_key(|copy| (copy.block, copy.transaction));
+        Some(Self {
+            copies,
+            first_not_in_place,
+        })
+    }
+
+    /// `block` as it was once `transaction` was complete, if the journal has it.
+    fn copy(&self, block: u64, transaction: u32) -> Option<&Copied> {
+        let older = |copy: &Copied| (copy.block, copy.transaction) <= (block, transaction);
+        self.copies[..self.copies.partition_point(older)]
+            .last()
+            .filter(|copy| copy.block == block)
+    }
+
+    /// Where `block` lies as it is today, when that is not in its own place.
+    fn not_in_place(&self, block: u64) -> Option<ByteOffset> {
+        let newest = self.copy(block, u32::MAX)?;
+        (newest.transaction >= self.first_not_in_place?).then_some(newest.at)
+    }
+}
+
+/// The blocks of the volume whose copies follow a descriptor, in their order.
+///
+/// `features` is what the superblock of the journal says, and decides how long
+/// a tag is (`journal_tag_bytes`).
+fn descriptor_targets(block: &[u8], features: u32) -> Vec<u64> {
+    let has = |feature: u32| features & feature != 0;
+    let tag_bytes = match (has(JBD2_CSUM_V3), has(JBD2_CSUM_V2), has(JBD2_64BIT)) {
+        (true, ..) => 16,
+        (_, true, true) => 14,
+        (_, true, false) => 10,
+        (_, false, true) => 12,
+        (_, false, false) => 8,
+    };
+    // With checksums, the block ends in its own.
+    let end = block.len()
+        - if has(JBD2_CSUM_V2 | JBD2_CSUM_V3) {
+            4
+        } else {
+            0
+        };
+    let mut targets = Vec::new();
+    let mut at = JBD2_HEADER_BYTES;
+    while at + tag_bytes <= end
+        && let (Some(low), Some(flags)) = (u32_be(block, at), u32_be(block, at + 4))
+    {
+        let high = if has(JBD2_64BIT) {
+            u32_be(block, at + 8).unwrap_or(0)
+        } else {
+            0
+        };
+        targets.push(u64::from(low) | (u64::from(high) << 32));
+        at += tag_bytes;
+        if flags & JBD2_FLAG_SAME_UUID == 0 {
+            at += 16;
+        }
+        if flags & JBD2_FLAG_LAST_TAG != 0 {
+            break;
+        }
+    }
+    targets
 }
 
 /// An extent tree part-way through being read.
@@ -491,26 +682,4 @@ impl ExtentTree {
 /// Bytes of content an inode states.
 fn inode_size(inode: &[u8]) -> Option<u64> {
     Some(u64::from(u32_le(inode, 4)?) | (u64::from(u32_le(inode, 108)?) << 32))
-}
-
-/// Descriptor-block tag targets, in the order their data blocks follow.
-fn descriptor_targets(block: &[u8]) -> Vec<u64> {
-    let mut targets = Vec::new();
-    // Tags start after the 12-byte journal header (v2 tags are 12 bytes plus
-    // 16 for the UUID when not flagged same-uuid).
-    let mut at = 12_usize;
-    while at + 8 <= block.len() {
-        let (Some(blocknr), Some(flags)) = (u32_be(block, at), u32_be(block, at + 4)) else {
-            break;
-        };
-        targets.push(u64::from(blocknr));
-        at += 8;
-        if flags & JBD2_FLAG_SAME_UUID == 0 {
-            at += 16;
-        }
-        if flags & JBD2_FLAG_LAST_TAG != 0 {
-            break;
-        }
-    }
-    targets
 }

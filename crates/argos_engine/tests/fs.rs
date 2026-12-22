@@ -9,13 +9,14 @@ use std::ops::Range;
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
-    FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree,
-    btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset, btrfs_reseal, btrfs_volume,
-    btrfs_volume_compressed, btrfs_volume_striped_data, exfat_boot_sector, exfat_volume,
-    ext4_backup_superblock, ext4_superblock, ext4_volume, fat32_volume, gpt_image, mbr,
-    ntfs_boot_sector, ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
-    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
-    zero_filled,
+    EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_JOURNAL,
+    EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR,
+    apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
+    btrfs_reseal, btrfs_volume, btrfs_volume_compressed, btrfs_volume_striped_data,
+    exfat_boot_sector, exfat_volume, ext4_backup_superblock, ext4_superblock, ext4_volume,
+    ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector, ntfs_indx,
+    ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume, resident_payload_offset,
+    run_list, truncated, usn_journal, with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::ntfs::{self, Ntfs};
 use argos_engine::fs::volumes::{self, Sweep};
@@ -591,17 +592,28 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
 
 // ext4
 
-#[test]
-fn ext4_recovers_deleted_extents_from_the_journal() {
-    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, 3 * EXT4_BLOCK);
-    let image = ext4_volume(256 * EXT4_BLOCK, &file);
-
-    let mut src = Cursor::new(&image);
+/// The deleted files that the journal of the ext4 volume `image` describes.
+fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
+    let mut src = Cursor::new(image);
     let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let found = fs.recover_from_journal(&mut src);
+    fs.recover_from_journal(&mut src)
+}
 
-    assert_eq!(found.len(), 1, "the journalled inode copy must be mined");
-    let recovered = &found[0];
+/// An ext4 volume with a deleted file of three blocks.
+fn ext4_with_a_deleted_file() -> (Vec<u8>, FilePlan) {
+    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, 3 * EXT4_BLOCK);
+    (ext4_volume(256 * EXT4_BLOCK, &file), file)
+}
+
+#[test]
+fn ext4_recovers_a_deleted_file_from_the_journal() {
+    let (image, file) = ext4_with_a_deleted_file();
+    let found = from_ext4(&image);
+
+    let [recovered] = found.as_slice() else {
+        panic!("expected the one deleted file, got {}", found.len());
+    };
+    assert_eq!(recovered.source_object, Some(EXT4_FILE as u64));
     assert_eq!(recovered.size, file.content.len() as u64);
     assert_eq!(
         recovered.confidence,
@@ -609,6 +621,82 @@ fn ext4_recovers_deleted_extents_from_the_journal() {
         "journal-mined extents are residue, never live metadata"
     );
     assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
+}
+
+#[test]
+fn a_journal_is_read_whatever_its_tags_hold() {
+    // Tags of 8, 12, 10, 14 and 16 bytes.
+    let (image, file) = ext4_with_a_deleted_file();
+    let expected = from_ext4(&image);
+    for features in [0x1, 0x3, 0x9, 0xB, 0x11] {
+        let image = ext4_volume_with_journal(image.len(), &file, features);
+        assert_eq!(from_ext4(&image), expected, "features {features:#x}");
+    }
+}
+
+#[test]
+fn a_journal_goes_on_at_its_start_when_it_reaches_its_end() {
+    let (mut image, _) = ext4_with_a_deleted_file();
+    let expected = from_ext4(&image);
+    let log = (EXT4_JOURNAL + 1) * EXT4_BLOCK..(EXT4_JOURNAL + EXT4_JOURNAL_BLOCKS) * EXT4_BLOCK;
+    for turned in 1..EXT4_JOURNAL_BLOCKS - 1 {
+        image[log.clone()].rotate_right(EXT4_BLOCK);
+        assert_eq!(from_ext4(&image), expected, "turned by {turned} blocks");
+    }
+}
+
+#[test]
+fn a_transaction_that_was_cut_short_proves_nothing() {
+    // The blocks behind its descriptor may be what an earlier transaction left
+    // there, and no copies of what the descriptor lists.
+    let (image, _) = ext4_with_a_deleted_file();
+    let number_at = (EXT4_JOURNAL + 1) * EXT4_BLOCK + 8;
+    let cut_short = with_u32_le(&image, number_at, 500_u32.swap_bytes());
+    assert_eq!(from_ext4(&cut_short), []);
+}
+
+#[test]
+fn an_ext4_file_is_deleted_when_the_volume_has_it_no_more() {
+    let (image, _) = ext4_with_a_deleted_file();
+    let deleted = from_ext4(&image);
+    assert_eq!(deleted.len(), 1);
+
+    // The file as it was, in its place.
+    let mut existing = image.clone();
+    existing.copy_within(
+        EXT4_FILE_WRITTEN_AT..EXT4_FILE_WRITTEN_AT + 256,
+        EXT4_FILE_AT,
+    );
+    assert_eq!(from_ext4(&existing), []);
+
+    // The same inode given out again, which its generation shows.
+    let reused = with_u32_le(&existing, EXT4_FILE_AT + 100, 7);
+    assert_eq!(from_ext4(&reused), deleted);
+
+    // A volume that was not unmounted: its journal has a deletion that did not
+    // get into place yet.
+    let superblock = EXT4_JOURNAL * EXT4_BLOCK;
+    let first_not_in_place = with_u32_le(&existing, superblock + 24, 2_u32.swap_bytes());
+    let dirty = with_u32_le(&first_not_in_place, superblock + 28, 1_u32.swap_bytes());
+    assert_eq!(from_ext4(&dirty), deleted);
+}
+
+#[test]
+fn an_ext4_file_comes_back_as_it_was_last() {
+    // The second transaction made the file shorter instead of deleting it.
+    let (mut image, file) = ext4_with_a_deleted_file();
+    image.copy_within(
+        EXT4_FILE_WRITTEN_AT..EXT4_FILE_WRITTEN_AT + 256,
+        EXT4_FILE_DELETED_AT,
+    );
+    let shorter = 2053;
+    let found = from_ext4(&with_u32_le(&image, EXT4_FILE_DELETED_AT + 4, shorter));
+
+    let [recovered] = found.as_slice() else {
+        panic!("expected one file, got {}", found.len());
+    };
+    let start = ByteOffset::new(file.offset() as u64);
+    assert_eq!(recovered.extents, [ByteRange::new(start, shorter.into())]);
 }
 
 #[test]
@@ -622,14 +710,38 @@ fn ext4_recovers_a_fragmented_file_in_extent_order() {
         ],
     );
     let image = ext4_volume(256 * EXT4_BLOCK, &file);
-
-    let mut src = Cursor::new(&image);
-    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let found = fs.recover_from_journal(&mut src);
+    let found = from_ext4(&image);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3, "one range per extent entry");
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+}
+
+#[test]
+fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
+    // An inode has room for four extents. A more fragmented file keeps them in
+    // a block of its own, which is freed with it. That block is on the volume
+    // until something else is written there, and in the journal until the log
+    // comes round.
+    let parts = [64, 128, 96, 200, 80].map(|block| (block * EXT4_BLOCK, 3 * EXT4_BLOCK));
+    let file = FilePlan::fragmented("scattered.jpg", &parts);
+    let image = ext4_volume(256 * EXT4_BLOCK, &file);
+
+    let mut only_in_journal = image.clone();
+    only_in_journal[EXT4_LEAF * EXT4_BLOCK..][..EXT4_BLOCK].fill(0xEE);
+    // The third tag, after two of 16 bytes and the identity behind the first.
+    let third_tag = (EXT4_JOURNAL + 1) * EXT4_BLOCK + 12 + 2 * 16 + 16;
+    let only_in_place = with_u32_le(&image, third_tag, 1_u32.swap_bytes());
+
+    for (image, held) in [
+        (image, "both"),
+        (only_in_journal, "the journal"),
+        (only_in_place, "the volume"),
+    ] {
+        let found = from_ext4(&image);
+        assert_eq!(found.len(), 1, "the block is in {held}");
+        assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+    }
 }
 
 #[test]
@@ -741,20 +853,10 @@ fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
 
 #[test]
 fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
-    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
-    let image = ext4_volume(256 * EXT4_BLOCK, &file);
-    let recovered = |image: &[u8]| {
-        let mut src = Cursor::new(image);
-        let fs =
-            ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-        fs.recover_from_journal(&mut src)
-    };
-    assert_eq!(recovered(&image).len(), 1);
-
-    // Nine levels, where the format stops at five. The inode is the sixth in
-    // the block the journal kept, and its depth is at byte 46.
-    let depth_at = 9 * EXT4_BLOCK + 5 * 128 + 46;
-    assert_eq!(recovered(&with_u16_le(&image, depth_at, 9)), []);
+    // Nine levels, where the format stops at five.
+    let (image, _) = ext4_with_a_deleted_file();
+    let too_deep = with_u16_le(&image, EXT4_FILE_WRITTEN_AT + 46, 9);
+    assert_eq!(from_ext4(&too_deep), []);
 }
 
 // FAT32 / exFAT
@@ -1619,33 +1721,6 @@ fn a_fat_directory_chain_that_loops_terminates() {
         found.iter().any(|entry| entry.name.is_some()),
         "the walk terminates and still reports what it legitimately read"
     );
-}
-
-#[test]
-fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
-    // An inode has room for four extents. A more fragmented file keeps them in
-    // blocks of their own.
-    let file = FilePlan::fragmented(
-        "scattered.jpg",
-        &[
-            (64 * EXT4_BLOCK, 3 * EXT4_BLOCK),
-            (128 * EXT4_BLOCK, 2 * EXT4_BLOCK),
-        ],
-    );
-    let image = argos_engine::fixture::volumes::ext4_volume_deep_extents(512 * EXT4_BLOCK, &file);
-
-    let mut src = Cursor::new(&image);
-    let volume =
-        ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let found = volume.recover_from_journal(&mut src);
-
-    let [recovered] = found.as_slice() else {
-        panic!("expected the one deleted file, got {}", found.len());
-    };
-    assert_eq!(recovered.size, file.content.len() as u64);
-    assert_eq!(recovered.extents.len(), 2, "both runs are reported");
-    assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
-    assert_eq!(recovered.confidence, Confidence::JournalResidue);
 }
 
 #[test]

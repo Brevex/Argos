@@ -212,8 +212,7 @@ fn ext4_shared_tree(blocks: u32) -> Vec<u8> {
         }
         node
     };
-    // The deleted inode is the sixth of the journalled block.
-    let inode = 9 * BLOCK + 5 * 128;
+    let inode = volumes::EXT4_FILE_WRITTEN_AT;
     put(&mut volume, inode + 4, &[0xFF; 4]);
     put(&mut volume, inode + 108, &[0xFF; 4]);
     put(&mut volume, inode + 40, &node(4, 5, 20));
@@ -231,10 +230,10 @@ fn ext4_shared_tree(blocks: u32) -> Vec<u8> {
 #[test]
 fn ext4_volumes() {
     const BLOCK: usize = volumes::EXT4_BLOCK;
-    let file = blank(&[(20 * BLOCK, 2 * BLOCK), (30 * BLOCK, BLOCK)]);
-    let shallow = volumes::ext4_volume(64 * BLOCK, &file);
-    let deep = volumes::ext4_volume_deep_extents(64 * BLOCK, &file);
-    withstands(read_ext4, 1, [shallow, deep].map(Input::from));
+    let whole = blank(&[(20 * BLOCK, 2 * BLOCK), (30 * BLOCK, BLOCK)]);
+    let scattered = blank(&[20, 22, 24, 26, 28].map(|block| (block * BLOCK, BLOCK)));
+    let inputs = [whole, scattered].map(|file| volumes::ext4_volume(64 * BLOCK, &file).into());
+    withstands(read_ext4, 1, inputs);
     withstands(
         read_ext4,
         0,
