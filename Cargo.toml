@@ -6,11 +6,7 @@ members = ["crates/*"]
 # and would otherwise decide the outcome of `cargo audit`, `cargo udeps`,
 # `feature-powerset` and `clippy::cargo/multiple_crate_versions` for code that
 # reads evidence. It builds in a CI lane of its own.
-exclude = [
-    "crates/argos_carve/fuzz",
-    "crates/argos_fs/fuzz",
-    "crates/argos_ui",
-]
+exclude = ["crates/argos_ui"]
 
 [workspace.package]
 version = "0.1.0"

@@ -96,43 +96,27 @@ jobs:
       - run: cargo install cargo-udeps --locked
       - run: cargo +nightly udeps --workspace --all-targets
 
-  fuzz:
+  hostile:
+    # Every reader of untrusted bytes against ten times the damage `cargo test`
+    # gives it. The cap on address space catches what the test itself does not
+    # see: memory asked for and never touched.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-fuzz --locked
-      - name: Seed corpora
-        # The seeds are derived from the fixture builders, so they are generated
-        # here rather than committed: a versioned copy drifts from its generator
-        # silently, because libFuzzer accepts any bytes as a seed
-        # (A-SUPPORT-DECLARED).
-        run: |
-          cargo run -p argos_carve --example gen_fuzz_corpus
-          cargo run -p argos_fs --example gen_fuzz_corpus
-      - name: Fuzz crates build
-        # The fuzz crates are outside the workspace, so clippy and test do
-        # not cover them; a target that stopped compiling would otherwise be
-        # silently skipped.
-        run: |
-          cargo +nightly fuzz check -Zbuild-std --manifest-path crates/argos_carve/fuzz/Cargo.toml 2>/dev/null \
-            || cargo +nightly fuzz build --fuzz-dir crates/argos_carve/fuzz
-          cargo +nightly fuzz build --fuzz-dir crates/argos_fs/fuzz
-      - name: Run every carving fuzz target for a fixed budget
-        working-directory: crates/argos_carve
-        run: |
-          for target in jpeg_validate png_validate exif_thumbnail exif_metadata \
-                        carver_scan block_classify reassemble_bifragment \
-                        jpeg_entropy_scan decode_rgba reference_read; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048
-          done
-      - name: Run every filesystem fuzz target for a fixed budget
-        working-directory: crates/argos_fs
-        run: |
-          for target in part_scan ntfs_record ext4_parse fat_dir apfs_open btrfs_parse residue_sweep; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048
-          done
+      - run: cargo +stable test -p argos_engine --test hostile --no-run
+      - run: |
+          ulimit -v 4194304
+          cargo +stable test -p argos_engine --test hostile
+        env:
+          ARGOS_HOSTILE_ROUNDS: 10
+      # Of the decoders, only the PNG one has `unsafe` in it as it is built
+      # here, in what it does with sixteen-bit samples.
+      - run: cargo +nightly miri test -p argos_engine --test hostile a_sixteen_bit_png_decodes
 
   triage-thresholds:
     runs-on: ubuntu-latest

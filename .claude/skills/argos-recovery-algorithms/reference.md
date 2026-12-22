@@ -508,7 +508,7 @@ where in the picture it belongs (Uzun & Sencar, *Carving Orphaned JPEG File Frag
   the interval known, a fragment's restart phase gives its position in the frame modulo eight
   intervals. Neither raises the tier — an assembly reached this way is still `Reassembled`, because
   the marker constrains where a fragment fits and does not prove the fragment is this file's.
-- `restart_points` already locates them and is already fuzzed; [`graft.rs`](crates/argos_engine/src/graft.rs)
+- `restart_points` already locates them; [`graft.rs`](crates/argos_engine/src/graft.rs)
   already enters an orphaned run at one. The search does not use them.
 
 ### The seam check

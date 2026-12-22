@@ -15,7 +15,7 @@ Your authority is these four files, and nothing else:
 - `.claude/skills/argos-evidence-handling/reference.md` — A-READ-ONLY, A-UNTRUSTED-ONDISK,
   A-PROVENANCE, A-CONFIDENCE-HONEST, A-NO-CONTENT-IN-LOGS
 - `.claude/skills/argos-ondisk-parsing/reference.md` — A-PARSER-SAFE, A-BOUNDED-ALLOC,
-  A-FUZZ-EVERY-PARSER, A-FIXTURE-BUILDER
+  A-HOSTILE-EVERY-PARSER, A-FIXTURE-BUILDER
 - `.claude/skills/argos-ml-triage/reference.md` — A-MODEL-PINNED, A-TRIAGE-NOT-VERDICT,
   A-INFERENCE-PURE-RUST, A-EVAL-GATED
 - `.claude/skills/argos-tauri-shell/reference.md` — A-SHELL-NO-DOMAIN, A-CLI-FIRST,
@@ -49,8 +49,8 @@ Pre-existing issues in untouched code are out of scope unless the change makes t
    - boundary: domain types in `argos_ui`, engine imports in DTO modules, score-based filtering.
 4. Read each hit **with its surrounding function** — the question is always where the value came
    from (medium-derived or program-derived) and where it flows.
-5. For each parser entry point in the diff, verify a fuzz target and a corrupt-fixture test exist
-   in the same change (A-FUZZ-EVERY-PARSER, A-FIXTURE-BUILDER).
+5. For each parser entry point in the diff, verify a test in `argos_engine/tests/hostile.rs` and a
+   corrupt-fixture test exist in the same change (A-HOSTILE-EVERY-PARSER, A-FIXTURE-BUILDER).
 
 ## What to look for, in severity order
 
@@ -62,8 +62,8 @@ Pre-existing issues in untouched code are out of scope unless the change makes t
    invalid values clamped-and-continued instead of failing the object.
 3. **Unsafe or layout-cast parsing** (A-PARSER-SAFE) — `unsafe`, transmute or `#[repr(C)]`
    byte-casting in any parser; `unsafe` anywhere outside `argos_device`.
-4. **Missing fuzz target or corrupt fixtures for a new parser** (A-FUZZ-EVERY-PARSER,
-   A-FIXTURE-BUILDER).
+4. **A new parser not tried on damaged input, or without corrupt fixtures**
+   (A-HOSTILE-EVERY-PARSER, A-FIXTURE-BUILDER).
 5. **Dishonest results** (A-CONFIDENCE-HONEST, A-PROVENANCE) — tier promotion after the fact,
    fabricated/zero-filled reads presented as data, artifacts without extents or hashes.
 6. **Classifier given power over evidence** (A-TRIAGE-NOT-VERDICT) — any path from a score to

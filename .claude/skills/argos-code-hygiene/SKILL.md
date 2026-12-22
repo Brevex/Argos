@@ -1,6 +1,6 @@
 ---
 name: argos-code-hygiene
-description: Use BEFORE removing a capability, adding a support directory (fuzz/, benches/, examples/, corpus/, fixtures, models), introducing a trait/generic/parameter/feature with one consumer, or writing a second implementation of something that already exists — and whenever asking whether a file, module, token or dependency is still used. Covers A-EARNS-ITS-PLACE, A-ONE-IMPLEMENTATION, A-NO-ORPHANS, A-SUPPORT-DECLARED, A-NO-SPECULATIVE-SURFACE.
+description: Use BEFORE removing a capability, adding a support directory (benches/, examples/, fixtures, models), introducing a trait/generic/parameter/feature with one consumer, or writing a second implementation of something that already exists — and whenever asking whether a file, module, token or dependency is still used. Covers A-EARNS-ITS-PLACE, A-ONE-IMPLEMENTATION, A-NO-ORPHANS, A-SUPPORT-DECLARED, A-NO-SPECULATIVE-SURFACE.
 ---
 
 # Code hygiene
@@ -20,7 +20,7 @@ before calling anything unnecessary, answer four questions with evidence:
 1. **Reachability** — does anything reference it? `cargo tree`, `mod`/`use`/`pub use`, workspace
    members and `exclude`, frontend imports, `git ls-files`.
 2. **Mandate** — does a rule in `.claude/skills/` require it to exist? This is the question that
-   saves `fuzz/`: `A-FUZZ-EVERY-PARSER` requires it, so it stays whatever it looks like.
+   saves `benches/`: `M-HOTPATH` requires it, so it stays whatever it looks like.
 3. **Consumption** — does anything read its output? A CI lane, a test, a component, a reader.
 4. **Orphanhood** — did it exist to serve something that is now gone?
 
@@ -29,10 +29,9 @@ Only what fails all four is unnecessary. Failing one is a question, not a verdic
 ## Removing a capability
 
 `A-NO-ORPHANS` — the removal is not finished when the code is gone. In the same change, remove what
-existed only to serve it: fixtures, corpora, generators, model files, benchmarks, fuzz targets,
-crate dependencies, `[workspace.dependencies]` entries, `.gitignore` rules, CI lanes and doc
-sections. Nothing warns about an orphan, which is why this is written down rather than left to a
-tool.
+existed only to serve it: fixtures, corpora, generators, model files, benchmarks, crate
+dependencies, `[workspace.dependencies]` entries, `.gitignore` rules, CI lanes and doc sections.
+Nothing warns about an orphan, which is why this is written down rather than left to a tool.
 
 Know the blind spot: `cargo udeps` reads per-crate manifests only. An unused entry in the root
 `[workspace.dependencies]` is invisible to it and CI stays green.
@@ -41,12 +40,8 @@ Know the blind spot: `cargo udeps` reads per-crate manifests only. An unused ent
 
 `A-SUPPORT-DECLARED` — a directory holding anything other than shipped source states, in one line,
 what runs it and what it guarantees. Without that line nobody can tell it from abandoned
-scaffolding, and the cost of guessing wrong is deleting the proof that a parser survives hostile
-input.
-
-Corpus directories hold authored seeds only, produced by a committed generator and named for the
-case they cover. A fuzzer's own output written back into the tree is not a seed: hash-named,
-intentless and unbounded.
+scaffolding, and the cost of guessing wrong is deleting the only measurement of what a scan costs.
+Inputs a test needs are built by a committed builder, never committed as bytes.
 
 ## Adding abstraction
 

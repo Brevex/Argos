@@ -31,7 +31,7 @@ cite it by id (`M-UNSOUND`, `M-HOTPATH`).
 | emit a log, metric or progress event | `rust-telemetry` |
 | reach for a macro | `rust-macros` |
 | open a device/image, parse bytes from a medium, record or report an artifact | `argos-evidence-handling` |
-| write a parser of on-disk structures, or its fuzz target/fixtures | `argos-ondisk-parsing` |
+| write a parser of on-disk structures, or its hostile-input test/fixtures | `argos-ondisk-parsing` |
 | implement or change a recovery technique (carving, FS recovery, reassembly) | `argos-recovery-algorithms` |
 | touch `argos_classify`: rules, thresholds, dedup | `argos-ml-triage` |
 | touch `argos_ui` or the `--serve` IPC surface | `argos-tauri-shell` |
