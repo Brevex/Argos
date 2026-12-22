@@ -87,109 +87,6 @@ stoppedEarly: boolean,
 complete: boolean, };
 
 /**
- * One recovered artifact, as a results view needs it.
- *
- * Every field is copied from the manifest. A client that recomputes any
- * of them is doing recovery work in a presentation layer
- * (`A-SHELL-NO-DOMAIN`).
- */
-export type Artifact = { 
-/**
- * File name inside the session directory, absent when the run was
- * told to leave this artifact unwritten. Its extents and digest are
- * recorded either way.
- */
-name: string | null, 
-/**
- * SHA-256 of the artifact bytes, lowercase hex.
- */
-sha256: string, 
-/**
- * Recovery stage that produced it.
- */
-stage: string, 
-/**
- * Image format it validated as.
- */
-format: string, 
-/**
- * Evidence tier, as its canonical display name.
- */
-confidence: string, 
-/**
- * What was actually recovered and stored, in bytes.
- */
-length: number, 
-/**
- * Length the source metadata claimed, when it said one.
- */
-expectedLength: number | null, 
-/**
- * Bytes the metadata expected that were not recovered.
- */
-missingBytes: number | null, 
-/**
- * Every source extent it was assembled from, in file order.
- */
-extents: Array<Extent>, 
-/**
- * Creation time from metadata, seconds since the Unix epoch.
- */
-createdUnix: number | null, 
-/**
- * Modification time from metadata, seconds since the Unix epoch.
- */
-modifiedUnix: number | null, 
-/**
- * Name recovered from filesystem metadata, when one survived.
- */
-recoveredName: string | null, 
-/**
- * Where the artifact stands in a list, by the evidence it carries:
- * `camera-named`, `dated`, `photograph-sized`, `unremarkable` or
- * `cache-neighbour`. A sort key the engine derived; nothing is hidden
- * by it and a client must not recompute it (`A-SHELL-NO-DOMAIN`).
- */
-standing: string | null, 
-/**
- * Decoded pixel width, when the artifact decoded.
- */
-width: number | null, 
-/**
- * Decoded pixel height, when the artifact decoded.
- */
-height: number | null, 
-/**
- * Camera that took the picture, as recorded: make and model joined.
- */
-camera: string | null, 
-/**
- * When the picture was taken, as EXIF stores it.
- */
-taken: string | null, 
-/**
- * How many same-sized neighbours it was found among, when it sat in a
- * run of them — the layout a thumbnail cache has.
- */
-sameSizeNeighbours: number | null, 
-/**
- * Triage label, when it was scored.
- */
-triageLabel: string | null, 
-/**
- * The property that settled the label, when there is one.
- */
-triageDecidedBy: string | null, 
-/**
- * SHA-256 of the artifact this one is a near-duplicate of. Both stay.
- */
-nearDuplicateOf: string | null, 
-/**
- * Preview path relative to the session directory, when one exists.
- */
-preview: string | null, };
-
-/**
  * One medium a scan can be pointed at.
  */
 export type Device = { 
@@ -229,19 +126,6 @@ mounts: Array<string>,
  * change underneath a scan.
  */
 writableMount: boolean, };
-
-/**
- * A byte range, absolute in the medium.
- */
-export type Extent = { 
-/**
- * Offset of the range's first byte.
- */
-offset: number, 
-/**
- * Range length in bytes.
- */
-length: number, };
 
 /**
  * What the engine answers a handshake with.
@@ -306,39 +190,6 @@ done: number,
  * Work the stage expects to cover, zero when not known ahead.
  */
 total: number, };
-
-/**
- * Everything a session directory holds, read back from its manifest.
- */
-export type Results = { 
-/**
- * Version of the tool that produced the session.
- */
-toolVersion: string, 
-/**
- * Description of the scanned source.
- */
-source: string, 
-/**
- * How the run ended: `finished`, `cancelled` or `failed`.
- */
-state: string, 
-/**
- * Signature hits that failed validation and were not recovered.
- */
-rejectedCandidates: number, 
-/**
- * Byte ranges the medium could not read.
- */
-unreadable: Array<Extent>, 
-/**
- * How triage ran, when the session says.
- */
-triage: Triage | null, 
-/**
- * One entry per recovered artifact, in manifest order.
- */
-artifacts: Array<Artifact>, };
 
 /**
  * Which recovery stages a scan runs, and what it annotates.
@@ -492,15 +343,10 @@ bytes: number, };
 /**
  * The account of a finished run, in the figures a display shows.
  *
- * Deliberately not [`Results`]. A run over a system disk recovers tens of
- * thousands of artifacts, and sending every record so a client can count
- * them is megabytes of JSON to produce three numbers — serialized here,
- * parsed there, and re-materialized as objects on whatever thread draws
- * the window. That is a client stopped for seconds at the exact moment
- * the scan succeeds.
- *
- * A client that wants the records asks for them with `scan.results`, once
- * and on purpose. The engine counts; the client is told.
+ * Figures and not records: a run over a system disk recovers tens of
+ * thousands of artifacts, and a client that counted them itself would
+ * parse megabytes of JSON to show three numbers. The records are in the
+ * manifest, in the directory this names.
  */
 export type Summary = { 
 /**

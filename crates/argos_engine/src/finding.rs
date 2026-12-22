@@ -1002,3 +1002,144 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
         ..finding.clone()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::{
+        ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps, consolidate,
+    };
+
+    /// Merges findings the way a scan does.
+    fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
+        consolidate(&mut findings, &[]);
+        findings
+    }
+
+    #[test]
+    fn a_name_is_never_reported_against_a_different_filesystem_object() {
+        // Two findings over identical extents: one named, one not, from different
+        // objects. Merging them must not attach the name to the other's object.
+        let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
+        let named = Finding {
+            format: Format::Jpeg,
+            stage: Stage::Filesystem,
+            confidence: Confidence::FsMetadata,
+            extents: extents.clone(),
+            declared_size: Some(16),
+            timestamps: Timestamps::default(),
+            deleted: None,
+            name: Some("IMG_4471.JPG".into()),
+            source_object: Some(100),
+            parent: None,
+        };
+        let anonymous = Finding {
+            name: None,
+            source_object: Some(250),
+            ..named.clone()
+        };
+
+        let merged = merged(vec![anonymous, named]);
+
+        let [only] = merged.as_slice() else {
+            panic!("identical extents collapse to one finding");
+        };
+        assert!(
+            only.name.is_none() || only.source_object == Some(100),
+            "a recovered name must stay with the object it was read from, got \
+             name on object {:?}",
+            only.source_object
+        );
+    }
+
+    // What merging costs is measured on the medium that makes it expensive. A
+    // carve that swallowed a region of the surface spans thousands of files the
+    // filesystem also named, and because its evidence is weaker than theirs it
+    // covers none of them. Every one is kept, which is correct, and what makes
+    // the naive shape of the stage quadratic. Nothing on screen moves while it
+    // runs, so a test of the result alone would pass throughout.
+
+    /// Findings in the pathological arrangement, for `count` inner files.
+    fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
+        let finding = |start: u64, len: u64, confidence: Confidence| Finding {
+            format: Format::Jpeg,
+            stage: Stage::Carve,
+            confidence,
+            extents: Box::from([ByteRange::new(ByteOffset::new(start), len)]),
+            declared_size: None,
+            timestamps: Timestamps::default(),
+            deleted: None,
+            name: None,
+            source_object: None,
+            parent: None,
+        };
+
+        let mut findings = vec![finding(0, count * 4096 + 4096, Confidence::ContiguousCarve)];
+        for index in 0..count {
+            findings.push(finding(index * 4096 + 16, 512, Confidence::FsMetadata));
+        }
+        findings
+    }
+
+    #[test]
+    fn merging_stays_affordable_when_one_weak_finding_spans_thousands() {
+        let count = 16_000_u64;
+        let findings = spanning_carve_over_named_files(count);
+
+        let at = Instant::now();
+        let merged = merged(findings);
+        let took = at.elapsed();
+
+        // Nothing may be lost: the span is weaker evidence than what lies inside
+        // it, so it covers none of them and everything is reported.
+        assert_eq!(
+            merged.len() as u64,
+            count + 1,
+            "a container that cannot cover what it spans must not remove it"
+        );
+
+        // The ceiling is deliberately loose — this measures roughly 11 ms here, and
+        // the arrangement above took 11 *seconds* before the search was ordered by
+        // reach. Two seconds is far enough above the real cost to survive a slow
+        // machine and far enough below the quadratic cost to fail if it returns.
+        assert!(
+            took.as_secs_f64() < 2.0,
+            "merging {count} findings took {took:?}; the coverage search is scanning \
+             everything kept so far again"
+        );
+    }
+
+    #[test]
+    fn merging_scales_with_the_findings_rather_than_their_square() {
+        // The difference between a stage that takes a moment on a real disk and
+        // one that takes an hour.
+        let time = |count: u64| {
+            let findings = spanning_carve_over_named_files(count);
+            let at = Instant::now();
+            let merged = merged(findings);
+            assert_eq!(merged.len() as u64, count + 1);
+            at.elapsed().as_secs_f64()
+        };
+
+        // The fastest of five, because a busy machine slows one run and the
+        // comparison is about the search.
+        let fastest = |count: u64| {
+            [(); 5]
+                .map(|()| time(count))
+                .into_iter()
+                .fold(f64::INFINITY, f64::min)
+        };
+        let small = fastest(1_000).max(f64::MIN_POSITIVE);
+        let large = fastest(32_000);
+
+        // Thirty-two times the input. Linear predicts 32x and quadratic 1024x, so
+        // a ceiling between them leaves a busy machine five times the time.
+        let growth = large / small;
+        assert!(
+            growth < 180.0,
+            "32 times the findings cost {growth:.0} times the work, which is the \
+             shape of a quadratic search, not a linear one"
+        );
+    }
+}

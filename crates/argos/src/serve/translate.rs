@@ -11,8 +11,7 @@
 //! (`A-SHELL-NO-DOMAIN`).
 
 use argos_engine::ScanEvent;
-use argos_engine::finding::ByteRange;
-use argos_engine::manifest::{ArtifactRecord, Manifest, TriageRun};
+use argos_engine::manifest::{Manifest, TriageRun};
 use argos_ipc::dto;
 
 /// Everything this machine exposes.
@@ -45,59 +44,6 @@ pub fn inventory() -> dto::Inventory {
                 index: shadow.index,
             })
             .collect(),
-    }
-}
-
-/// One artifact record as a client sees it.
-fn artifact(record: &ArtifactRecord) -> dto::Artifact {
-    dto::Artifact {
-        name: record.name.clone(),
-        sha256: record.sha256.to_string(),
-        stage: record.stage.to_string(),
-        format: record.format.to_string(),
-        confidence: record.confidence.to_string(),
-        length: record.length,
-        expected_length: record.expected_length,
-        missing_bytes: record.missing_bytes,
-        extents: record.extents.iter().map(extent).collect(),
-        created_unix: record.created_unix,
-        modified_unix: record.modified_unix,
-        recovered_name: record.recovered_name.clone(),
-        standing: Some(crate::results::standing_of(record).to_string()),
-        width: record.width,
-        height: record.height,
-        // Joined here rather than in the window: two fields that are one fact
-        // to a reader, and a client that assembled them would be deciding how
-        // a camera is named.
-        camera: camera(record),
-        taken: record.taken.clone(),
-        same_size_neighbours: record.same_size_neighbours,
-        triage_label: record.triage_label.map(|label| label.to_string()),
-        triage_decided_by: record.triage_decided_by.map(|by| by.to_string()),
-        near_duplicate_of: record.near_duplicate_of.map(|first| first.to_string()),
-        preview: record.preview.clone(),
-    }
-}
-
-/// The camera a record names, make and model joined, when it names one.
-fn camera(record: &ArtifactRecord) -> Option<String> {
-    match (&record.camera_make, &record.camera_model) {
-        (Some(make), Some(model)) => Some(format!("{make} {model}")),
-        (Some(text), None) | (None, Some(text)) => Some(text.clone()),
-        (None, None) => None,
-    }
-}
-
-/// What a session directory holds, as a client sees it.
-pub fn results(manifest: &Manifest) -> dto::Results {
-    dto::Results {
-        tool_version: manifest.tool_version.clone(),
-        source: manifest.source.clone(),
-        state: manifest.scan_state.clone(),
-        rejected_candidates: manifest.rejected_candidates,
-        unreadable: manifest.unreadable.iter().map(extent).collect(),
-        triage: manifest.triage.as_ref().map(triage),
-        artifacts: manifest.artifacts.iter().map(artifact).collect(),
     }
 }
 
@@ -144,14 +90,6 @@ fn triage(run: &TriageRun) -> dto::Triage {
         scored: run.scored,
         unscored: run.unscored,
         degraded: run.degraded,
-    }
-}
-
-/// One recorded byte range.
-fn extent(range: &ByteRange) -> dto::Extent {
-    dto::Extent {
-        offset: range.start.get(),
-        length: range.len,
     }
 }
 

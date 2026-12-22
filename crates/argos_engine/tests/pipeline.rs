@@ -3,28 +3,14 @@
 //! Every test asserts on the bytes the sink received, not on counts alone: a
 //! pipeline that reports the right number of artifacts with the wrong content
 //! is worse than one that reports nothing.
-//!
-//! The last suite here is about what merging costs on the shape of medium
-//! that makes it expensive. The findings a real disk produces are not
-//! independent: a carve that swallowed a region of the surface is one weakly
-//! evidenced finding spanning thousands of files the filesystem also named,
-//! and because its evidence is *weaker* than theirs it can cover none of
-//! them. Every one of them is kept, which is correct — and what makes the
-//! naive shape of that stage quadratic in findings that all survive. It is a
-//! silent stage between the sweep and the first recovered image, so nothing
-//! on screen moves while it runs, and a test that only checked the result
-//! would have passed throughout.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
-use argos_engine::finding::{
-    ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps,
-};
+use argos_engine::finding::{ByteOffset, Confidence, Format, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
@@ -561,17 +547,52 @@ fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
 }
 
 #[test]
-fn a_corrupt_candidate_is_counted_never_reported() {
+fn a_corrupt_candidate_is_counted_and_never_reported() {
     let jpeg = images::Jpeg::new().build();
-    let truncated = images::truncated(&jpeg, jpeg.len() / 2);
-    let image = images::Disk::filled(CHUNK * 2)
-        .with(4096, &truncated)
+    let survivor = images::png(16, 16);
+    let image = images::Disk::filled(CHUNK * 4)
+        .with(4096, &images::truncated(&jpeg, jpeg.len() / 2))
+        // The length of its first segment, then a byte its header's checksum
+        // covers.
+        .with(CHUNK, &images::with_flipped_byte(&jpeg, 4))
+        .with(
+            2 * CHUNK,
+            &images::with_flipped_byte(&images::png(32, 32), 20),
+        )
+        .with(3 * CHUNK, &survivor)
         .into_bytes();
 
     let (artifacts, report) = scan(&image);
 
+    let bytes: Vec<_> = artifacts.iter().map(|artifact| &artifact.bytes).collect();
+    assert_eq!(bytes, [&survivor], "what follows them is still found");
+    assert_eq!(report.rejected_candidates, 3);
+}
+
+#[test]
+fn an_image_is_found_wherever_its_signature_falls() {
+    let len = CHUNK * 3;
+    let restarts = images::Jpeg::new().with_restart_interval(4).build();
+    for picture in [images::png(16, 16), restarts] {
+        // On no boundary at all, across the edge of a chunk, and at the very
+        // end of the medium.
+        for at in [1_003, CHUNK - 3, 2 * CHUNK - 1, len - picture.len()] {
+            let image = images::Disk::filled(len).with(at, &picture).into_bytes();
+            let (artifacts, _) = scan(&image);
+            let [artifact] = artifacts.as_slice() else {
+                panic!("{} artifacts for the picture at {at}", artifacts.len());
+            };
+            assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
+            assert_eq!(artifact.bytes, picture);
+        }
+    }
+}
+
+#[test]
+fn a_medium_of_zeros_holds_nothing_to_find_or_to_reject() {
+    let (artifacts, report) = scan(&images::zero_filled(CHUNK * 2));
     assert!(artifacts.is_empty());
-    assert_eq!(report.rejected_candidates, 1);
+    assert_eq!(report.rejected_candidates, 0);
 }
 
 /// Broken candidates planted for the budget test.
@@ -1396,6 +1417,7 @@ fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
         .find(|artifact| artifact.finding.parent.is_some())
         .expect("the embedded thumbnail must be reported");
     assert_eq!(thumb.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(thumb.finding.parent, Some(ByteOffset::new(4096)));
     assert_eq!(thumb.bytes, thumbnail);
     assert!(
         artifacts
@@ -1403,6 +1425,34 @@ fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
             .any(|artifact| artifact.bytes == parent && artifact.finding.parent.is_none()),
         "the parent image is reported in its own right"
     );
+}
+
+#[test]
+fn an_embedded_thumbnail_outlives_a_parent_that_breaks_after_it() {
+    let thumbnail = images::Jpeg::new().with_entropy_bytes(256).build();
+    let parent = images::Jpeg::new()
+        .with_exif_thumbnail(thumbnail.clone())
+        .build();
+    let image = images::Disk::filled(CHUNK * 2)
+        .with(4096, &images::truncated(&parent, parent.len() - 100))
+        .into_bytes();
+
+    let (artifacts, report) = scan(&image);
+
+    assert_eq!(
+        report.rejected_candidates, 0,
+        "a candidate that gave a picture back was not rejected"
+    );
+    let [artifact] = artifacts.as_slice() else {
+        panic!(
+            "{} artifacts, where only the thumbnail is whole",
+            artifacts.len()
+        );
+    };
+    assert_eq!(artifact.bytes, thumbnail);
+    // It validates on its own as well, and is a thumbnail all the same.
+    assert_eq!(artifact.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(artifact.finding.parent, Some(ByteOffset::new(4096)));
 }
 
 #[test]
@@ -1467,42 +1517,6 @@ fn confidence_orders_metadata_above_all_carving() {
     ];
     assert!(tiers.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(tiers.iter().max(), Some(&Confidence::FsMetadata));
-}
-
-#[test]
-fn a_name_is_never_reported_against_a_different_filesystem_object() {
-    // Two findings over identical extents: one named, one not, from different
-    // objects. Merging them must not attach the name to the other's object.
-    let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
-    let named = Finding {
-        format: Format::Jpeg,
-        stage: Stage::Filesystem,
-        confidence: Confidence::FsMetadata,
-        extents: extents.clone(),
-        declared_size: Some(16),
-        timestamps: argos_engine::finding::Timestamps::default(),
-        deleted: None,
-        name: Some("IMG_4471.JPG".into()),
-        source_object: Some(100),
-        parent: None,
-    };
-    let anonymous = Finding {
-        name: None,
-        source_object: Some(250),
-        ..named.clone()
-    };
-
-    let merged = argos_engine::merge_for_test(vec![anonymous, named]);
-
-    let [only] = merged.as_slice() else {
-        panic!("identical extents collapse to one finding");
-    };
-    assert!(
-        only.name.is_none() || only.source_object == Some(100),
-        "a recovered name must stay with the object it was read from, got \
-         name on object {:?}",
-        only.source_object
-    );
 }
 
 #[test]
@@ -1642,89 +1656,6 @@ fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
         "a name surviving only in index slack must reach the artifact"
     );
     assert_eq!(recovered.bytes, jpeg, "and it names the right bytes");
-}
-
-/// Findings in the pathological arrangement, for `count` inner files.
-fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
-    let finding = |start: u64, len: u64, confidence: Confidence| Finding {
-        format: Format::Jpeg,
-        stage: Stage::Carve,
-        confidence,
-        extents: Box::from([ByteRange::new(ByteOffset::new(start), len)]),
-        declared_size: None,
-        timestamps: Timestamps::default(),
-        deleted: None,
-        name: None,
-        source_object: None,
-        parent: None,
-    };
-
-    let mut findings = vec![finding(0, count * 4096 + 4096, Confidence::ContiguousCarve)];
-    for index in 0..count {
-        findings.push(finding(index * 4096 + 16, 512, Confidence::FsMetadata));
-    }
-    findings
-}
-
-#[test]
-fn merging_stays_affordable_when_one_weak_finding_spans_thousands() {
-    let count = 16_000_u64;
-    let findings = spanning_carve_over_named_files(count);
-
-    let at = Instant::now();
-    let merged = argos_engine::merge_for_test(findings);
-    let took = at.elapsed();
-
-    // Nothing may be lost: the span is weaker evidence than what lies inside
-    // it, so it covers none of them and everything is reported.
-    assert_eq!(
-        merged.len() as u64,
-        count + 1,
-        "a container that cannot cover what it spans must not remove it"
-    );
-
-    // The ceiling is deliberately loose — this measures roughly 11 ms here, and
-    // the arrangement above took 11 *seconds* before the search was ordered by
-    // reach. Two seconds is far enough above the real cost to survive a slow
-    // machine and far enough below the quadratic cost to fail if it returns.
-    assert!(
-        took.as_secs_f64() < 2.0,
-        "merging {count} findings took {took:?}; the coverage search is scanning \
-         everything kept so far again"
-    );
-}
-
-#[test]
-fn merging_scales_with_the_findings_rather_than_their_square() {
-    // The difference between a stage that takes a moment on a real disk and
-    // one that takes an hour.
-    let time = |count: u64| {
-        let findings = spanning_carve_over_named_files(count);
-        let at = Instant::now();
-        let merged = argos_engine::merge_for_test(findings);
-        assert_eq!(merged.len() as u64, count + 1);
-        at.elapsed().as_secs_f64()
-    };
-
-    // The fastest of five, because a busy machine slows one run and the
-    // comparison is about the search.
-    let fastest = |count: u64| {
-        [(); 5]
-            .map(|()| time(count))
-            .into_iter()
-            .fold(f64::INFINITY, f64::min)
-    };
-    let small = fastest(1_000).max(f64::MIN_POSITIVE);
-    let large = fastest(32_000);
-
-    // Thirty-two times the input. Linear predicts 32x and quadratic 1024x, so
-    // a ceiling between them leaves a busy machine five times the time.
-    let growth = large / small;
-    assert!(
-        growth < 180.0,
-        "32 times the findings cost {growth:.0} times the work, which is the \
-         shape of a quadratic search, not a linear one"
-    );
 }
 
 #[test]

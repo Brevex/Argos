@@ -254,86 +254,6 @@ dto! {
 }
 
 dto! {
-    /// A byte range, absolute in the medium.
-    pub struct Extent {
-        /// Offset of the range's first byte.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub offset: u64,
-        /// Range length in bytes.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub length: u64,
-    }
-}
-
-dto! {
-    /// One recovered artifact, as a results view needs it.
-    ///
-    /// Every field is copied from the manifest. A client that recomputes any
-    /// of them is doing recovery work in a presentation layer
-    /// (`A-SHELL-NO-DOMAIN`).
-    pub struct Artifact {
-        /// File name inside the session directory, absent when the run was
-        /// told to leave this artifact unwritten. Its extents and digest are
-        /// recorded either way.
-        pub name: Option<String>,
-        /// SHA-256 of the artifact bytes, lowercase hex.
-        pub sha256: String,
-        /// Recovery stage that produced it.
-        pub stage: String,
-        /// Image format it validated as.
-        pub format: String,
-        /// Evidence tier, as its canonical display name.
-        pub confidence: String,
-        /// What was actually recovered and stored, in bytes.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub length: u64,
-        /// Length the source metadata claimed, when it said one.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub expected_length: Option<u64>,
-        /// Bytes the metadata expected that were not recovered.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub missing_bytes: Option<u64>,
-        /// Every source extent it was assembled from, in file order.
-        pub extents: Vec<Extent>,
-        /// Creation time from metadata, seconds since the Unix epoch.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub created_unix: Option<i64>,
-        /// Modification time from metadata, seconds since the Unix epoch.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub modified_unix: Option<i64>,
-        /// Name recovered from filesystem metadata, when one survived.
-        pub recovered_name: Option<String>,
-        /// Where the artifact stands in a list, by the evidence it carries:
-        /// `camera-named`, `dated`, `photograph-sized`, `unremarkable` or
-        /// `cache-neighbour`. A sort key the engine derived; nothing is hidden
-        /// by it and a client must not recompute it (`A-SHELL-NO-DOMAIN`).
-        pub standing: Option<String>,
-        /// Decoded pixel width, when the artifact decoded.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub width: Option<u32>,
-        /// Decoded pixel height, when the artifact decoded.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub height: Option<u32>,
-        /// Camera that took the picture, as recorded: make and model joined.
-        pub camera: Option<String>,
-        /// When the picture was taken, as EXIF stores it.
-        pub taken: Option<String>,
-        /// How many same-sized neighbours it was found among, when it sat in a
-        /// run of them — the layout a thumbnail cache has.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
-        pub same_size_neighbours: Option<u32>,
-        /// Triage label, when it was scored.
-        pub triage_label: Option<String>,
-        /// The property that settled the label, when there is one.
-        pub triage_decided_by: Option<String>,
-        /// SHA-256 of the artifact this one is a near-duplicate of. Both stay.
-        pub near_duplicate_of: Option<String>,
-        /// Preview path relative to the session directory, when one exists.
-        pub preview: Option<String>,
-    }
-}
-
-dto! {
     /// How triage ran over a session.
     pub struct Triage {
         /// `scored` when a model ran, `disabled` when it did not.
@@ -355,38 +275,12 @@ dto! {
 }
 
 dto! {
-    /// Everything a session directory holds, read back from its manifest.
-    pub struct Results {
-        /// Version of the tool that produced the session.
-        pub tool_version: String,
-        /// Description of the scanned source.
-        pub source: String,
-        /// How the run ended: `finished`, `cancelled` or `failed`.
-        pub state: String,
-        /// Signature hits that failed validation and were not recovered.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub rejected_candidates: u64,
-        /// Byte ranges the medium could not read.
-        pub unreadable: Vec<Extent>,
-        /// How triage ran, when the session says.
-        pub triage: Option<Triage>,
-        /// One entry per recovered artifact, in manifest order.
-        pub artifacts: Vec<Artifact>,
-    }
-}
-
-dto! {
     /// The account of a finished run, in the figures a display shows.
     ///
-    /// Deliberately not [`Results`]. A run over a system disk recovers tens of
-    /// thousands of artifacts, and sending every record so a client can count
-    /// them is megabytes of JSON to produce three numbers — serialized here,
-    /// parsed there, and re-materialized as objects on whatever thread draws
-    /// the window. That is a client stopped for seconds at the exact moment
-    /// the scan succeeds.
-    ///
-    /// A client that wants the records asks for them with `scan.results`, once
-    /// and on purpose. The engine counts; the client is told.
+    /// Figures and not records: a run over a system disk recovers tens of
+    /// thousands of artifacts, and a client that counted them itself would
+    /// parse megabytes of JSON to show three numbers. The records are in the
+    /// manifest, in the directory this names.
     pub struct Summary {
         /// How the run ended: `finished`, `cancelled` or `failed`.
         pub state: String,

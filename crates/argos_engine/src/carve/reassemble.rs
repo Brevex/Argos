@@ -699,7 +699,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
         self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
         let mut stream = Assembled::new(self.src, &self.trial);
-        let (_, reached) = entropy::scan_resumed(resume, &mut stream, length, &[], self.scratch)?;
+        let (_, reached) = entropy::scan_resumed(resume, &mut stream, length, self.scratch)?;
         // A fragment that carried the decoder past no MCU boundary leaves it
         // where it stood, and what it replays grows by the fragment.
         let resume = reached.map_or_else(|| (**resume).clone(), |reached| resume.carry(reached));
@@ -716,7 +716,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 let length = total_len(&self.trial);
                 let mut stream = Assembled::new(self.src, &self.trial);
                 let (outcome, _) =
-                    entropy::scan_resumed(resume, &mut stream, length, &[], self.scratch)?;
+                    entropy::scan_resumed(resume, &mut stream, length, self.scratch)?;
                 let read = outcome.end.get();
                 let probed = Probed {
                     progress: u64::from(outcome.mcus_decoded),

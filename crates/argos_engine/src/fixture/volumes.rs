@@ -1086,25 +1086,6 @@ fn jbd2_descriptor(targets: &[u64]) -> Vec<u8> {
     block
 }
 
-/// A directory block holding `ext4_dir_entry_2` records.
-#[must_use]
-pub fn ext4_dir_block(entries: &[(&str, u32)]) -> Vec<u8> {
-    let mut block = vec![0_u8; EXT4_BLOCK];
-    let mut at = 0_usize;
-    for (index, &(name, inode)) in entries.iter().enumerate() {
-        let last = index + 1 == entries.len();
-        let needed = (8 + name.len()).next_multiple_of(4);
-        let rec_len = if last { EXT4_BLOCK - at } else { needed };
-        block[at..at + 4].copy_from_slice(&inode.to_le_bytes());
-        block[at + 4..at + 6].copy_from_slice(&u16::try_from(rec_len).unwrap_or(0).to_le_bytes());
-        block[at + 6] = u8::try_from(name.len()).unwrap_or(0);
-        block[at + 7] = 1; // regular file
-        block[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
-        at += rec_len;
-    }
-    block
-}
-
 // FAT32 / exFAT
 
 /// Bytes per cluster in FAT fixtures.

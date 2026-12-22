@@ -59,15 +59,6 @@ pub use session::{
     ScanReport, ScanSession, Stages, Unit,
 };
 
-/// Merges findings the way a scan does, for tests that need to drive the
-/// merge rules directly rather than through a whole medium.
-#[cfg(feature = "test-util")]
-#[must_use]
-pub fn merge_for_test(mut findings: Vec<finding::Finding>) -> Vec<finding::Finding> {
-    finding::consolidate(&mut findings, &[]);
-    findings
-}
-
 /// A scan could not be completed.
 ///
 /// Corruption never reaches this type: bad sectors, truncated structures and

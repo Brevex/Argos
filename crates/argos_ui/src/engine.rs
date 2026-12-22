@@ -199,7 +199,6 @@ fn read_loop(
     output: BufReader<impl std::io::Read>,
     waiting: &Mutex<HashMap<u64, SyncSender<Response>>>,
 ) {
-    let mut trace = crate::trace::Reader::new();
     for line in output.lines() {
         let Ok(line) = line else { break };
         if let Ok(response) = serde_json::from_str::<Response>(&line) {
@@ -213,12 +212,9 @@ fn read_loop(
         if let Ok(notification) = serde_json::from_str::<serde_json::Value>(&line)
             && notification.get("method").is_some()
         {
-            let at = std::time::Instant::now();
             let _ = app.emit(EVENT, notification);
-            trace.delivered(at.elapsed());
         }
     }
-    trace.summary();
     // The engine is gone. Nothing else will answer these, and a call blocked
     // forever is a window that never responds again.
     lock(waiting).clear();

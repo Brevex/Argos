@@ -70,15 +70,6 @@ pub enum Call {
     /// Stop the running scan, keeping everything recovered so far.
     #[serde(rename = "scan.cancel")]
     ScanCancel,
-    /// Read back what a session directory holds.
-    ///
-    /// The whole record set, which on a used disk is hundreds of thousands of
-    /// artifacts.
-    #[serde(rename = "scan.results")]
-    ScanResults {
-        /// Session directory a scan wrote.
-        session: String,
-    },
     /// Copy a medium into a raw image, so the scan can read a file instead of
     /// the disk.
     ///
@@ -157,8 +148,6 @@ pub enum Reply {
     Inventory(Box<dto::Inventory>),
     /// Answer to `scan.start`.
     Started(dto::ScanStarted),
-    /// Answer to `scan.results`.
-    Results(Box<dto::Results>),
     /// Answer to `acquire.start`.
     Acquiring(dto::AcquireStarted),
     /// Answer to a call that produces nothing but success.

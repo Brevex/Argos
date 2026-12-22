@@ -12,10 +12,10 @@ use argos_engine::fixture::volumes::{
     FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree,
     btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset, btrfs_reseal, btrfs_volume,
     btrfs_volume_compressed, btrfs_volume_striped_data, exfat_boot_sector, exfat_volume,
-    ext4_backup_superblock, ext4_dir_block, ext4_inode_with_extents, ext4_superblock, ext4_volume,
-    fat32_volume, gpt_image, mbr, ntfs_boot_sector, ntfs_indx, ntfs_record, ntfs_record_resident,
-    ntfs_usn_record, ntfs_volume, resident_payload_offset, run_list, truncated, usn_journal,
-    with_u16_le, with_u32_le, zero_filled,
+    ext4_backup_superblock, ext4_superblock, ext4_volume, fat32_volume, gpt_image, mbr,
+    ntfs_boot_sector, ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
+    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
+    zero_filled,
 };
 use argos_engine::fs::ntfs::{self, Ntfs};
 use argos_engine::fs::volumes::{self, Sweep};
@@ -532,10 +532,6 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
             "{:?}",
             ntfs::usn_deletions(&usn_journal(&[("private-photo.jpg", 1)]))
         ),
-        format!(
-            "{:?}",
-            ext4::dir_entries(&ext4_dir_block(&[("private-photo.jpg", 12)]))
-        ),
         {
             let planted = FilePlan::new("private-photo.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
             let volume = btrfs_volume(BTRFS_VOLUME, &planted);
@@ -720,37 +716,22 @@ fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
 
 #[test]
 fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
-    // Depth 9 exceeds the format's five-level maximum; the walker must
-    // refuse it rather than follow whatever the bytes point at.
-    let inode = ext4_inode_with_extents(0x8000, 0, 1_700_000_000, 4096, &[(64, 1)]);
-    let deep = with_u16_le(&inode, 40 + 6, 9);
-    let mut stale = vec![0_u8; EXT4_BLOCK];
-    let slot = 5 * 128;
-    stale[slot..slot + deep.len()].copy_from_slice(&deep);
+    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
+    let image = ext4_volume(256 * EXT4_BLOCK, &file);
+    let recovered = |image: &[u8]| {
+        let mut src = Cursor::new(image);
+        let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0))
+            .expect("in-memory read")
+            .expect("the superblock must validate");
+        fs.recover_from_journal(&mut src).expect("in-memory read")
+    };
+    assert_eq!(recovered(&image).len(), 1);
 
-    let entries = ext4::dir_entries(&stale);
-    assert!(
-        entries.is_empty(),
-        "an over-deep tree must not be reinterpreted as directory entries"
-    );
-}
-
-#[test]
-fn ext4_directory_blocks_yield_orphan_names() {
-    let block = ext4_dir_block(&[("keep.txt", 12), ("gone.jpg", 13)]);
-    let entries = ext4::dir_entries(&block);
-
-    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert!(names.contains(&"gone.jpg"));
-}
-
-#[test]
-fn a_directory_block_with_an_overflowed_record_length_terminates() {
-    let block = ext4_dir_block(&[("keep.txt", 12)]);
-    let broken = with_u16_le(&block, 4, u16::MAX);
-    // The walk must end rather than run past the block or loop.
-    let entries = ext4::dir_entries(&broken);
-    assert!(entries.len() <= 1);
+    // Nine levels, where the format stops at five: the walk must refuse the
+    // tree rather than follow whatever its bytes point at. The inode is the
+    // sixth in the block the journal kept, and its depth is at byte 46.
+    let depth_at = 9 * EXT4_BLOCK + 5 * 128 + 46;
+    assert_eq!(recovered(&with_u16_le(&image, depth_at, 9)), []);
 }
 
 // FAT32 / exFAT

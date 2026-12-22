@@ -1,15 +1,13 @@
 //! Structure-validated signature carving over `impl Read + Seek`.
 //!
-//! [`Carver`] sweeps a source for image signatures and drives every candidate
-//! through a full format state machine ([`jpeg`], [`png`]) — a magic-byte hit
-//! alone never becomes a finding. Everything here is sans-IO and contains no
-//! `unsafe`; disk content is untrusted input, so all lengths and offsets read
-//! from the medium are bounds-checked before use.
+//! [`Detector`] finds image signatures in a buffer, and [`validate`] drives a
+//! candidate through its format's whole state machine ([`jpeg`], [`png`]) — a
+//! magic-byte hit alone never becomes a finding. Everything here is sans-IO;
+//! disk content is untrusted input, so all lengths and offsets read from the
+//! medium are bounds-checked before use.
 //!
-//! Performance note: the signature sweep in [`Carver::scan`] is the project's
-//! hot path (bytes/second over whole devices). It reads large windows, reuses
-//! its buffers across windows and candidates, and multi-pattern-matches
-//! signatures; keep allocations out of that loop.
+//! Performance note: the detector runs over every byte of the medium, so it is
+//! judged in bytes per second and allocates nothing per hit.
 //!
 //! What carving cannot do: a candidate whose stream breaks mid-file is counted
 //! as rejected, not recovered — fragmented images need the reassembly stage,
@@ -19,11 +17,11 @@
 //! every read is capped by an absolute end limit fixed at construction, so a
 //! corrupt length field cannot drive a validator past its candidate budget.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
 use memchr::memmem::Finder;
 
-use crate::finding::{ByteOffset, Confidence, Format, MediumError, read_up_to};
+use crate::finding::{ByteOffset, Format, MediumError, read_up_to};
 
 pub mod blocks;
 pub mod decode;
@@ -41,11 +39,6 @@ pub mod reassemble;
 /// the whole device.
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Bytes per signature-scan window. 4 MiB keeps the sweep in large sequential
-/// reads (the throughput driver on HDDs) while the window buffer stays small
-/// enough to live comfortably per worker.
-const SCAN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-
 /// JPEG start-of-image marker followed by the first marker-introducing byte.
 ///
 /// Every JFIF/EXIF file begins with these bytes. Changing this breaks
@@ -55,19 +48,14 @@ const JPEG_SOI: [u8; 3] = [0xFF, 0xD8, 0xFF];
 /// PNG file signature. Source: RFC 2083 / ISO 15948 §5.2.
 pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Overlap carried between scan windows so a signature straddling a window
-/// boundary is still found: longest signature length minus one.
-const WINDOW_OVERLAP: usize = PNG_SIGNATURE.len() - 1;
-
 /// Bytes a caller must carry between consecutive buffers handed to
 /// [`Detector::hits_in`], so a signature straddling the boundary is still
 /// found. Feeding disjoint buffers silently loses those candidates.
-pub const SIGNATURE_OVERLAP_BYTES: usize = WINDOW_OVERLAP;
+pub const SIGNATURE_OVERLAP_BYTES: usize = PNG_SIGNATURE.len() - 1;
 
 /// An unvalidated signature hit: a position that *might* start an image.
 ///
-/// A candidate becomes a [`Finding`] only by passing [`validate`]; a
-/// magic-byte hit on its own is never evidence.
+/// A candidate becomes evidence only by passing [`validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Candidate {
     /// Absolute byte position of the signature in the medium.
@@ -207,33 +195,6 @@ pub fn validate<R: Read + Seek>(
     }
 }
 
-/// A validated image located in the source.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding {
-    /// Image format the candidate validated as.
-    pub format: Format,
-    /// Absolute byte position of the first byte in the source.
-    pub offset: ByteOffset,
-    /// Length in bytes.
-    pub length: u64,
-    /// Evidence tier: `ContiguousCarve` for full images, `PartialOrThumbnail`
-    /// for embedded thumbnails.
-    pub confidence: Confidence,
-    /// For an embedded thumbnail, the offset of the candidate it was found in.
-    pub parent: Option<ByteOffset>,
-}
-
-/// Outcome of one [`Carver::scan`] pass.
-#[derive(Clone, Debug)]
-pub struct Scan {
-    /// Validated findings, ordered by offset.
-    pub findings: Vec<Finding>,
-    /// Signature hits that failed structural validation. Rejected candidates
-    /// are not recoverable by contiguous carving; fragment reassembly may
-    /// still recover them in a later stage.
-    pub rejected: u64,
-}
-
 /// Verdict of a format validator on one candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -280,154 +241,6 @@ impl Scratch {
     pub fn new() -> Self {
         Self::default()
     }
-}
-
-/// Signature sweeper plus per-candidate validation.
-///
-/// One `Carver` owns its buffers and is reused across scans; create one per
-/// worker thread.
-#[derive(Debug)]
-pub struct Carver {
-    detector: Detector,
-    window: Vec<u8>,
-    hits: Vec<Candidate>,
-    scratch: Scratch,
-}
-
-impl Default for Carver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Carver {
-    /// A carver with empty reusable buffers.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            detector: Detector::new(),
-            window: Vec::new(),
-            hits: Vec::new(),
-            scratch: Scratch::new(),
-        }
-    }
-
-    /// Sweeps `src` end to end and returns every image that validates.
-    ///
-    /// Signature hits inside an already-validated image are skipped (embedded
-    /// thumbnails are reported through their parent instead), so one validated
-    /// file is never double-reported.
-    ///
-    /// # Errors
-    ///
-    /// Fails only when reading or seeking `src` fails; structurally invalid
-    /// candidates are counted in [`Scan::rejected`], not raised.
-    pub fn scan<R: Read + Seek>(&mut self, src: &mut R) -> Result<Scan, MediumError> {
-        let end = src
-            .seek(SeekFrom::End(0))
-            .map_err(|source| MediumError::new(ByteOffset::new(0), source))?;
-
-        let mut findings = Vec::new();
-        let mut rejected = 0_u64;
-        // First byte not covered by an already-validated image.
-        let mut resume = 0_u64;
-        let mut pos = 0_u64;
-
-        while pos < end {
-            let want = usize::try_from((end - pos).min(SCAN_WINDOW_BYTES as u64))
-                .unwrap_or(SCAN_WINDOW_BYTES);
-            self.window.resize(want, 0);
-            src.seek(SeekFrom::Start(pos))
-                .and_then(|_| src.read_exact(&mut self.window))
-                .map_err(|source| MediumError::new(ByteOffset::new(pos), source))?;
-
-            self.hits.clear();
-            // One window's worth of hits is already bounded by the window.
-            let cap = self.window.len();
-            self.detector
-                .hits_in(&self.window, ByteOffset::new(pos), cap, &mut self.hits);
-            for i in 0..self.hits.len() {
-                let Candidate { offset, format } = self.hits[i];
-                let abs = offset.get();
-                if abs < resume {
-                    continue;
-                }
-                let limit = end.min(abs.saturating_add(MAX_IMAGE_BYTES));
-                let verdict = validate(format, src, offset, limit, &mut self.scratch)?;
-                match verdict {
-                    Verdict::Complete { length, thumbnail } => {
-                        findings.push(Finding {
-                            format,
-                            offset: ByteOffset::new(abs),
-                            length,
-                            confidence: Confidence::ContiguousCarve,
-                            parent: None,
-                        });
-                        self.push_thumbnail(src, thumbnail, abs, end, &mut findings)?;
-                        resume = abs + length;
-                    }
-                    Verdict::Corrupt { thumbnail, .. } => {
-                        rejected += 1;
-                        self.push_thumbnail(src, thumbnail, abs, end, &mut findings)?;
-                    }
-                }
-            }
-
-            // Step so a signature straddling the window edge lands whole in
-            // the next window.
-            if pos + want as u64 >= end {
-                break;
-            }
-            pos += (want - WINDOW_OVERLAP) as u64;
-        }
-
-        merge_duplicate_extents(&mut findings);
-        findings.shrink_to_fit();
-        Ok(Scan { findings, rejected })
-    }
-
-    /// Re-validates a thumbnail range as a standalone JPEG and records it only
-    /// if it is itself intact — a corrupt thumbnail is not evidence.
-    fn push_thumbnail<R: Read + Seek>(
-        &mut self,
-        src: &mut R,
-        thumbnail: Option<Thumbnail>,
-        parent: u64,
-        end: u64,
-        findings: &mut Vec<Finding>,
-    ) -> Result<(), MediumError> {
-        let Some(thumb) = thumbnail else {
-            return Ok(());
-        };
-        if let Some(length) = validate_thumbnail(src, thumb, end, &mut self.scratch)? {
-            findings.push(Finding {
-                format: Format::Jpeg,
-                offset: thumb.offset,
-                length,
-                confidence: Confidence::PartialOrThumbnail,
-                parent: Some(ByteOffset::new(parent)),
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Deduplicates findings covering identical extents, keeping the highest
-/// evidence tier and attaching the other's parent metadata — the same image
-/// can be reached both through its parent's EXIF and by direct carving.
-fn merge_duplicate_extents(findings: &mut Vec<Finding>) {
-    findings.sort_by(|a, b| {
-        (a.offset, a.length)
-            .cmp(&(b.offset, b.length))
-            .then(b.confidence.cmp(&a.confidence))
-    });
-    findings.dedup_by(|dropped, kept| {
-        let same = dropped.offset == kept.offset && dropped.length == kept.length;
-        if same && kept.parent.is_none() {
-            kept.parent = dropped.parent;
-        }
-        same
-    });
 }
 
 /// Bytes the cursor buffers per refill once it has grown. 64 KiB covers the

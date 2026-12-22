@@ -305,40 +305,26 @@ fn a_scan_over_the_wire_recovers_exactly_what_the_command_line_does() {
          {summary}"
     );
 
-    // The two session directories describe the same recovery.
-    let cli_manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(cli_out.join("manifest.json")).expect("manifest"))
-            .expect("json");
-    let cli_artifacts = cli_manifest["artifacts"].as_array().expect("artifacts");
-    let read_back = engine.call("scan.results", &serde_json::json!({ "session": rpc_out }));
-    let rpc_artifacts = read_back["result"]["artifacts"]
-        .as_array()
-        .expect("artifacts")
-        .clone();
-    let rpc_artifacts = &rpc_artifacts;
-    assert_eq!(cli_artifacts.len(), 2);
-    assert_eq!(rpc_artifacts.len(), cli_artifacts.len());
-
-    // The manifest is snake_case on disk and the wire format is camelCase, so
-    // the pairing is spelled out rather than assumed.
-    let same = [
-        ("sha256", "sha256"),
-        ("length", "length"),
-        ("confidence", "confidence"),
-        ("stage", "stage"),
-        ("extents", "extents"),
-        ("triage_label", "triageLabel"),
-        ("triage_photograph", "triagePhotograph"),
-        ("preview", "preview"),
-    ];
-    for (cli, rpc) in cli_artifacts.iter().zip(rpc_artifacts) {
-        for (on_disk, on_wire) in same {
-            assert_eq!(
-                cli[on_disk], rpc[on_wire],
-                "{on_disk} differs between the command line and the wire"
-            );
-        }
+    // The two session directories describe the same recovery, record for record.
+    let manifest = |session: &Path| -> serde_json::Value {
+        let text = std::fs::read(session.join("manifest.json")).expect("manifest");
+        serde_json::from_slice(&text).expect("json")
+    };
+    let (cli_manifest, rpc_manifest) = (manifest(&cli_out), manifest(&rpc_out));
+    for part in [
+        "artifacts",
+        "volumes",
+        "unreadable",
+        "rejected_candidates",
+        "triage",
+    ] {
+        assert_eq!(
+            cli_manifest[part], rpc_manifest[part],
+            "{part} differ between the command line and the wire"
+        );
     }
+    let cli_artifacts = cli_manifest["artifacts"].as_array().expect("artifacts");
+    assert_eq!(cli_artifacts.len(), 2);
     // And the labels really were produced, so the comparison above is not two
     // absent fields agreeing with each other.
     assert!(
@@ -408,12 +394,10 @@ fn an_acquisition_over_the_wire_copies_the_medium_and_says_what_it_read() {
             "triage": false, "minLongSide": 0, "previews": false,
         }),
     );
-    engine.drain_until_finished();
-    let results = engine.call("scan.results", &serde_json::json!({ "session": session }));
+    let (_, summary) = engine.drain_until_finished();
     assert_eq!(
-        results["result"]["artifacts"].as_array().map(Vec::len),
-        Some(2),
-        "the copy must recover what the original does: {results}"
+        summary["artifacts"], 2,
+        "the copy must recover what the original does: {summary}"
     );
 }
 
@@ -600,38 +584,6 @@ fn acquiring_onto_a_path_that_already_exists_is_refused_by_the_call() {
         std::fs::read(&copy).expect("the earlier image"),
         b"an earlier acquisition",
         "the earlier acquisition must survive untouched"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn results_read_a_session_the_scan_already_wrote() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    fixture(&image);
-    let session = dir.path().join("session");
-
-    let mut engine = Engine::spawn();
-    engine.handshake();
-    engine.call(
-        "scan.start",
-        &serde_json::json!({
-            "source": image, "out": session,
-            "filesystem": true, "carving": true, "reassembly": true,
-            "triage": false, "minLongSide": 0, "previews": true,
-        }),
-    );
-    engine.drain_until_finished();
-
-    let results = engine.call("scan.results", &serde_json::json!({ "session": session }));
-    let artifacts = results["result"]["artifacts"]
-        .as_array()
-        .expect("artifacts");
-    assert_eq!(artifacts.len(), 2);
-    assert!(
-        artifacts[0]["sha256"]
-            .as_str()
-            .is_some_and(|hash| !hash.is_empty())
     );
 }
 

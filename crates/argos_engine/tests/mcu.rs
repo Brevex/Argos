@@ -390,14 +390,24 @@ mod equivalence {
                             resume.mcus_required(),
                             resume.dimensions(),
                         );
+                        // What follows on the medium is the image itself, so
+                        // the resumed decode has to end where the whole one did.
+                        let from = usize::try_from(resume.replay_from().get())
+                            .expect("an offset into the case");
+                        let rest = &case.bytes[from..];
                         let (continued, _) = entropy::scan_resumed(
                             &resume,
-                            &mut Cursor::new(&case.bytes),
-                            limit,
-                            &watch,
+                            &mut Cursor::new(rest),
+                            rest.len() as u64,
                             &mut scratch,
                         )
                         .expect("an in-memory read cannot fail");
+                        assert_eq!(
+                            (continued.mcus_decoded, continued.stop),
+                            (plain.mcus_decoded, plain.stop),
+                            "{} resumed at {from}",
+                            case.name
+                        );
                         let _ = writeln!(
                             out,
                             "{}\tcontinued/{divisor}\t{}",

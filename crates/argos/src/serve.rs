@@ -19,7 +19,6 @@
 //! pipeline's threads while the dispatch loop answers calls on its own.
 
 mod pace;
-mod trace;
 mod translate;
 
 use std::io::{BufRead, BufWriter, Stdout, Write};
@@ -68,17 +67,11 @@ pub fn run() {
     // on to completion instead would burn a disk's worth of I/O for nobody.
     engine.cancel();
     engine.finish();
-    if let Some(trace) = engine.trace.as_ref() {
-        trace.summary();
-    }
 }
 
 /// One connection's state.
 struct Engine {
     out: Arc<Wire>,
-    /// Where the session spent its time, when asked for. Absent is the normal
-    /// case and costs one `Option` check per event.
-    trace: Option<Arc<trace::Trace>>,
     /// The running scan, when there is one. A session is cheap to clone and
     /// shares the run, so this is how `scan.pause` and `scan.cancel` reach a
     /// scan that is blocking a worker thread (`M-SERVICES-CLONE`).
@@ -100,7 +93,6 @@ impl Engine {
     fn new() -> Self {
         Self {
             out: Arc::new(Wire::new()),
-            trace: trace::enabled().then(|| Arc::new(trace::Trace::new())),
             session: Arc::new(Mutex::new(None)),
             ready: Mutex::new(false),
             worker: Mutex::new(None),
@@ -175,9 +167,6 @@ impl Engine {
                 self.cancel();
                 Ok(Reply::Done(Done::new()))
             }
-            Call::ScanResults { session } => Manifest::read(&session)
-                .map(|manifest| Reply::Results(Box::new(translate::results(&manifest))))
-                .map_err(|err| (ErrorCode::InvalidParams, err.to_string())),
             Call::AcquireStart { source, to } => {
                 self.acquire_start(&source, &to).map(Reply::Acquiring)
             }
@@ -334,9 +323,8 @@ impl Engine {
         let wire = Arc::clone(&self.out);
         let slot = Arc::clone(&self.session);
         let session_dir = out.clone();
-        let trace = self.trace.clone();
         let worker = std::thread::spawn(move || {
-            let pacer = pace::Pacer::start(Arc::clone(&wire), trace);
+            let pacer = pace::Pacer::start(Arc::clone(&wire));
             let events = Events {
                 pacer: Arc::clone(&pacer),
             };

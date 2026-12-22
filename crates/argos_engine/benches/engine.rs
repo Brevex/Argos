@@ -1,23 +1,64 @@
 //! Benchmarks for what a scan spends its time on.
 //!
-//! Three very different costs live here and they are measured separately on
-//! purpose. Detection and classification run over **every byte of the medium**,
-//! so they are judged in bytes per second. Validation and entropy decoding run
-//! per candidate, and entropy decoding runs thousands of times per fragmented
-//! candidate during reassembly, so they are judged per image. Triage runs once
-//! per recovered artifact, and what matters there is that it stays small beside
-//! the other two (`M-HOTPATH`).
+//! The whole scan comes first, because it is what a person waits for. The rest
+//! measures apart the three very different costs inside it. Detection and
+//! classification run over **every byte of the medium**, so they are judged in
+//! bytes per second. Validation and entropy decoding run per candidate, and
+//! entropy decoding runs thousands of times per fragmented candidate during
+//! reassembly, so they are judged per image. Triage runs once per recovered
+//! artifact, and what matters there is that it stays small beside the other two
+//! (`M-HOTPATH`).
 
 use std::io::Cursor;
 
 use argos_engine::carve::{self, Detector, Scratch, blocks, entropy, reassemble};
 use argos_engine::finding::{ByteOffset, Format};
-use argos_engine::fixture::images::{self, Disk, Slice, photo_jpeg, sample};
-use argos_engine::triage;
+use argos_engine::fixture::Collector;
+use argos_engine::fixture::images::{self, Disk, Slice, noisy_png, photo_jpeg, sample};
+use argos_engine::{Discard, Medium, ScanConfig, ScanSession, triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 /// Surface a whole-medium pass is measured over.
 const SURFACE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Medium a whole scan is measured over. Its filler is noise, so the detector
+/// meets the false `FF D8 FF` hits a real one produces.
+const MEDIUM_BYTES: usize = 256 * 1024 * 1024;
+
+/// Bytes from one picture planted in it to the next.
+const PICTURE_EVERY: usize = 32 * 1024 * 1024;
+
+fn whole_scan(c: &mut Criterion) {
+    let mut disk = Disk::noisy(MEDIUM_BYTES, 0x2545_F491_4F6C_DD1D);
+    for at in (0..MEDIUM_BYTES).step_by(PICTURE_EVERY) {
+        disk = if at.is_multiple_of(2 * PICTURE_EVERY) {
+            disk.with(at + 4096, &photo_jpeg(1024, 768, at as u64))
+        } else {
+            disk.with(at + 4096, &noisy_png(256, 256, at as u64))
+        };
+    }
+    let disk = disk.into_bytes();
+    let config = ScanConfig::builder()
+        .min_long_side(0)
+        .build()
+        .expect("the default settings");
+
+    let mut group = c.benchmark_group("scan");
+    group.throughput(Throughput::Bytes(disk.len() as u64));
+    group.sample_size(10);
+    group.bench_function("whole medium", |b| {
+        b.iter(|| {
+            let views = vec![Cursor::new(disk.as_slice()); config.workers().get()];
+            let medium = Medium::new(views, disk.len() as u64).expect("a view per worker");
+            let mut sink = Collector::new();
+            let report = ScanSession::new(config)
+                .start(medium, &mut sink, &Discard)
+                .expect("a scan of memory");
+            assert_eq!(report.artifacts, (MEDIUM_BYTES / PICTURE_EVERY) as u64);
+        });
+    });
+    group.finish();
+}
 
 fn surface_passes(c: &mut Criterion) {
     let surface = Disk::noisy(SURFACE_BYTES, 0x51ED_2A11_0000_0001).into_bytes();
@@ -155,6 +196,7 @@ fn triage_of_one(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    whole_scan,
     surface_passes,
     per_image,
     reassembly_search,

@@ -423,6 +423,22 @@ export interface ThemeModule {
   readonly icons: Readonly<Record<ThemeIcon, string>>;
 }
 
+/** Compiles only for `true`. */
+type Holds<T extends true> = T;
+
+/**
+ * What makes a theme that leaves something out fail to compile.
+ *
+ * No value is optional, no list of names is open, and a word the layout cannot
+ * draw is neither a scheme nor an idiom. Loosening any of these would leave
+ * every theme compiling, so it is what fails here instead.
+ */
+export type Contract = [
+  Holds<{} extends ThemeModule['tokens'] ? false : true>,
+  Holds<{} extends ThemeModule['icons'] ? false : true>,
+  Holds<string extends ThemeModule['scheme'] | ThemeControls[keyof ThemeControls] ? false : true>,
+];
+
 /**
  * Helper that gives a theme module its type without widening it.
  *

@@ -22,7 +22,6 @@ mod commands;
 mod elevate;
 mod engine;
 mod preference;
-mod trace;
 
 use std::sync::Mutex;
 

@@ -337,9 +337,9 @@ pub fn resume_at<R: Read + Seek>(
 /// Carries a [`Resume`] on over `src`, which must present the replayed bytes
 /// followed by the continuation being tested.
 ///
-/// `watch` and the returned offsets are in that stream's coordinates, not the
-/// medium's. MCU counts are absolute: what the resumed decode adds is added to
-/// what the prefix already accounted for, so a caller compares them against
+/// The returned offsets are in that stream's coordinates, not the medium's. MCU
+/// counts are absolute: what the resumed decode adds is added to what the
+/// prefix already accounted for, so a caller compares them against
 /// [`ScanOutcome::mcus_required`] exactly as an unresumed scan's.
 ///
 /// The second half of the answer is where the decode got to, which is what
@@ -354,12 +354,11 @@ pub fn scan_resumed<R: Read + Seek>(
     resume: &Resume,
     src: &mut R,
     limit: u64,
-    watch: &[u64],
     scratch: &mut Scratch,
 ) -> Result<(ScanOutcome, Option<Reached>), MediumError> {
     let Scratch { stream, .. } = scratch;
     let mut bytes = Bytes::new(src, 0, limit, stream);
-    let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, watch, 0)?;
+    let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, &[], 0)?;
     let reached = snapshot.map(|snapshot| Reached {
         cursor: snapshot.cursor,
         at: snapshot.at,

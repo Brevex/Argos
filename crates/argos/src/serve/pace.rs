@@ -31,7 +31,6 @@ use argos_engine::ScanEvent;
 use argos_ipc::dto;
 use argos_ipc::wire::Notification;
 
-use super::trace::Trace;
 use super::{Wire, translate};
 
 /// Shortest interval between two cumulative notifications.
@@ -113,7 +112,6 @@ impl Pending {
 #[derive(Debug)]
 pub struct Pacer {
     out: Arc<Wire>,
-    trace: Option<Arc<Trace>>,
     pending: Mutex<Pending>,
     /// When something was last written to the wire.
     last_sent: Mutex<Instant>,
@@ -123,10 +121,9 @@ pub struct Pacer {
 
 impl Pacer {
     /// Starts pacing, with a ticker thread that flushes and keeps the beat.
-    pub fn start(out: Arc<Wire>, trace: Option<Arc<Trace>>) -> Arc<Self> {
+    pub fn start(out: Arc<Wire>) -> Arc<Self> {
         let pacer = Arc::new(Self {
             out,
-            trace,
             pending: Mutex::new(Pending::default()),
             last_sent: Mutex::new(Instant::now()),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -163,9 +160,6 @@ impl Pacer {
 
     /// Takes one event, sending it now or folding it into the next tick.
     pub fn emit(&self, event: ScanEvent) {
-        if let Some(trace) = self.trace.as_ref() {
-            trace.record(&event);
-        }
         match event {
             // Cumulative: the newest value says everything the ones before it
             // said, so only the newest is kept.
@@ -236,9 +230,6 @@ impl Pacer {
 
     fn send(&self, notification: &Notification) {
         self.out.send(notification);
-        if let Some(trace) = self.trace.as_ref() {
-            trace.sent();
-        }
         *self.lock_last_sent() = Instant::now();
     }
 
