@@ -1,14 +1,10 @@
 <script lang="ts">
   /**
-   * The strip across the top of a window: its name, and the buttons that act
-   * on it.
-   *
-   * The main window and every dialog wear this same strip. Where the buttons
-   * hang and how big they are is the theme's, because the group belongs to the
-   * frame rather than to the content; which buttons there are is the caller's.
+   * The strip across the top of a window: its name and the buttons that act on
+   * it. The main window and every dialog wear the same one.
    */
-  import type { ThemeIcon } from '../../themes/contract';
-  import { active } from '../../themes/active.svelte';
+  import type { ThemeIcon } from '../themes/contract';
+  import { active } from '../themes/index.svelte';
 
   interface CaptionButton {
     icon: Extract<ThemeIcon, 'minimise' | 'maximise' | 'close'>;
@@ -27,7 +23,7 @@
     title: string;
     /** The heading this title is: the window's own, or one inside it. */
     level: 'h1' | 'h2';
-    /** Names the element, so a dialog can be labelled by its own title. */
+    /** Names the element, for a dialog to be labelled by its title. */
     id?: string;
     buttons: CaptionButton[];
     /** Whether pressing the strip moves the window. */
@@ -36,7 +32,7 @@
     inactive?: boolean;
   } = $props();
 
-  // Present or absent, never `false`: the attribute's presence is the setting.
+  // What counts is whether the attribute is there, whatever its value.
   const region = $derived(drag ? '' : undefined);
 </script>
 

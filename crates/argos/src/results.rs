@@ -1,347 +1,256 @@
-//! Copying selected artifacts out of a session directory.
+//! Reading a finished session back: which of its pictures come first, and
+//! copying the chosen ones out.
 //!
-//! An export is the step where recovered evidence leaves the tool, so it
-//! verifies rather than trusts: every artifact is re-hashed while it is copied
-//! and compared against the digest the scan recorded. A file whose bytes no
-//! longer reproduce that digest is **not** exported. It is named in the result
-//! instead, because "this artifact changed on disk since the scan" is
-//! information an examiner needs, and quietly copying it anyway would put an
-//! unattributable file in the destination (A-PROVENANCE).
-//!
-//! Where each recorded artifact stands is decided here too, in one place,
-//! because three readers need the same answer — the report, the export filter
-//! and the gallery — and three implementations of an ordering would be three
-//! orderings (`A-ONE-IMPLEMENTATION`).
-//!
-//! A session written before standings existed carries none. It is still
-//! ordered, and correctly: a standing is derived from dimensions, camera,
-//! capture date and same-size neighbours, and a manifest records all four
-//! beside every artifact. So an older session sorts exactly as a new one does,
-//! without re-reading the medium and without a migration.
+//! An export is where recovered evidence leaves the tool, so it verifies
+//! instead of trusting: each picture is hashed again while it is copied, and
+//! one that no longer reproduces the digest the scan recorded is named and not
+//! exported (`A-PROVENANCE`). The names in a manifest are checked too. A
+//! manifest is a file anybody can edit, and one naming `../x` must not make an
+//! export write outside its destination.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path};
 
-use anyhow::Context;
+use anyhow::{Context, bail, ensure};
 use argos_engine::finding::Digest;
 use argos_engine::manifest::{ArtifactRecord, Manifest};
 use argos_engine::triage::{self, Evidence, Standing};
 use sha2::{Digest as _, Sha256};
 
-/// Bytes copied per streaming step while hashing.
+/// Bytes copied per step while hashing.
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Shortest artifact-hash prefix a selection may use.
-///
-/// Eight hex digits is 32 bits: enough that a collision inside one session's
-/// artifacts is not something a user will meet by accident, and short enough
-/// to type. An ambiguous prefix is refused rather than resolved (see
-/// [`select`]).
+/// Fewest digits of a hash that name an artifact: short enough to type, and at
+/// 32 bits long enough that two artifacts of one session do not share them by
+/// accident. One that is shared is refused, never resolved.
 const MIN_PREFIX_LEN: usize = 8;
 
-/// What an export produced.
+/// What an export copied, and what it did not.
 #[derive(Clone, Debug, Default)]
 pub struct Exported {
     /// Artifacts copied and verified.
-    pub copied: Vec<String>,
-    /// Preview files copied alongside them.
-    pub previews: u64,
-    /// Artifacts whose stored bytes no longer reproduce the manifest's digest,
-    /// and were therefore not copied.
-    pub tampered: Vec<String>,
-    /// Artifacts named in the manifest whose file is missing from the session
-    /// directory.
+    pub copied: usize,
+    /// Previews copied beside them.
+    pub previews: usize,
+    /// Artifacts the scan recorded and was told not to write. Their bytes are
+    /// still on the medium, where the manifest says.
+    pub omitted: usize,
+    /// Artifacts whose file is not in the session directory.
     pub missing: Vec<String>,
-    /// Artifacts the scan recognised and was told not to write, by digest.
-    /// Their bytes are still on the medium at the extents the manifest
-    /// records; nothing here is damage.
-    pub omitted: Vec<String>,
+    /// Artifacts whose bytes no longer reproduce the recorded digest.
+    pub tampered: Vec<String>,
 }
 
-/// Which of a session's artifacts to export.
+/// Which of a session's artifacts to export: all that meet every criterion
+/// given.
 ///
-/// A scan of a used disk produces hundreds of thousands of artifacts, so
-/// naming one by its hash only helps a person who already knows which one they
-/// want. These are the questions someone looking for their own photographs
-/// actually asks: which camera, what year, how big.
+/// A scan of a used disk finds hundreds of thousands of pictures, and a hash
+/// only helps whoever already knows which one they want. The rest are the
+/// questions of someone looking for their own: which camera, what year, how
+/// large.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
-    /// Artifact hashes, or unambiguous prefixes of them. Empty means every
-    /// artifact the other criteria admit.
+    /// Hashes, or prefixes no two artifacts share.
     pub hashes: Vec<String>,
-    /// Smallest long side, in pixels, an artifact is exported for.
+    /// Smallest long side, in pixels. An artifact nothing measured passes, as
+    /// it does during a scan.
     pub min_long_side: Option<u32>,
-    /// Substring the recorded camera make or model must contain, matched
-    /// without regard to case.
+    /// Weakest standing.
+    pub standing: Option<Standing>,
+    /// Text the camera's make or model must contain, whatever the case.
     pub camera: Option<String>,
-    /// Earliest and latest capture date to export, each compared as the text
-    /// EXIF stores — `YYYY:MM:DD HH:MM:SS` sorts chronologically as it is, so
-    /// a prefix like `2009` is a whole year and needs no date arithmetic.
+    /// Earliest and latest capture date, compared as the text EXIF stores.
+    /// `YYYY:MM:DD HH:MM:SS` sorts by date as it is, so `2009` is that whole
+    /// year.
     pub taken_from: Option<String>,
     pub taken_until: Option<String>,
-    /// Weakest standing an artifact may have and still be exported.
-    ///
-    /// This is the "give me the photographs" filter: the evidence a picture
-    /// carries about itself, in the order the report lists it. A session that
-    /// recorded no standing is not waived — the standing is derived from the
-    /// record's own fields, so an older session filters as a new one does.
-    pub standing: Option<Standing>,
 }
 
 impl Filter {
-    /// Whether the filter names any criterion at all.
-    fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
-            && self.min_long_side.is_none()
-            && self.camera.is_none()
-            && self.taken_from.is_none()
-            && self.taken_until.is_none()
-            && self.standing.is_none()
-    }
-
-    /// Whether `record` satisfies every criterion but the hashes.
-    ///
-    /// An artifact that recorded nothing about its camera or its date is kept
-    /// unless a criterion asks about exactly that: absent is not a match, but
-    /// it is also not evidence of anything, and silently dropping every
-    /// undescribed picture would hide most of a carved disk.
+    /// Whether `record` meets every criterion but the hashes.
     fn admits(&self, record: &ArtifactRecord) -> bool {
-        if let Some(floor) = self.min_long_side {
-            let long_side = long_side(record);
-            // Nothing measured clears the floor, as it does during a scan: a
-            // decoder that gave up is not evidence the bytes are worthless.
-            if long_side > 0 && long_side < floor {
-                return false;
-            }
-        }
-        if let Some(floor) = self.standing {
-            // Derived when the session did not record one, so an older
-            // session filters exactly as a new one does.
-            if standing_of(record) < floor {
-                return false;
-            }
-        }
-        if let Some(camera) = &self.camera {
+        let long_side = long_side(record);
+        let is_large = self
+            .min_long_side
+            .is_none_or(|floor| long_side == 0 || long_side >= floor);
+        let stands = self
+            .standing
+            .is_none_or(|floor| standing_of(record) >= floor);
+        let is_from_camera = self.camera.as_ref().is_none_or(|camera| {
             let wanted = camera.to_lowercase();
-            let named = |value: &Option<String>| {
-                value
-                    .as_ref()
-                    .is_some_and(|value| value.to_lowercase().contains(&wanted))
-            };
-            if !named(&record.camera_make) && !named(&record.camera_model) {
-                return false;
-            }
-        }
-        if self.taken_from.is_some() || self.taken_until.is_some() {
-            let Some(taken) = &record.taken else {
-                return false;
-            };
-            if self.taken_from.as_ref().is_some_and(|from| taken < from) {
-                return false;
-            }
-            if self
-                .taken_until
-                .as_ref()
-                .is_some_and(|until| taken.as_str() > until.as_str() && !taken.starts_with(until))
-            {
-                return false;
-            }
-        }
-        true
+            [&record.camera_make, &record.camera_model]
+                .into_iter()
+                .flatten()
+                .any(|name| name.to_lowercase().contains(&wanted))
+        });
+        let taken = record.taken.as_deref();
+        let is_late = self
+            .taken_from
+            .as_deref()
+            .is_none_or(|from| taken.is_some_and(|taken| taken >= from));
+        let is_early = self.taken_until.as_deref().is_none_or(|until| {
+            taken.is_some_and(|taken| taken <= until || taken.starts_with(until))
+        });
+        is_large && stands && is_from_camera && is_late && is_early
     }
 }
 
-/// Copies the selected artifacts from session directory `from` into `to`.
-///
-/// An empty `filter` exports everything the manifest records.
+/// Copies the artifacts `filter` chooses from the session in `from` into `to`,
+/// with a manifest of exactly what landed there.
 ///
 /// # Errors
 ///
-/// Fails when the manifest cannot be read, when a hash selection matches no
-/// record or more than one, when the destination cannot be created, or when a
-/// copy fails for a reason other than the artifact itself being absent or
-/// altered.
-pub fn run(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> {
-    let manifest = Manifest::read(from)
-        .with_context(|| format!("cannot read the session manifest in {}", from.display()))?;
+/// Fails when the manifest cannot be read or names a file outside the session,
+/// when a hash names no artifact or several, or when the destination cannot be
+/// written.
+pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> {
+    let manifest = read(from)?;
     let chosen = select(&manifest, filter)?;
-
+    // Before the first copy, so that a refused export leaves nothing behind.
+    let mut files = chosen
+        .iter()
+        .flat_map(|record| record.name.iter().chain(&record.preview));
+    if let Some(outside) = files.find(|name| !is_inside(name)) {
+        bail!(
+            "the manifest in {} names {outside:?}, which is not a file inside the session: it is \
+             not as the scan wrote it, and nothing was exported",
+            from.display()
+        );
+    }
     fs::create_dir_all(to)
         .with_context(|| format!("cannot create destination {}", to.display()))?;
 
     let mut exported = Exported::default();
-    let mut kept: Vec<ArtifactRecord> = Vec::with_capacity(chosen.len());
+    let mut kept = Vec::with_capacity(chosen.len());
     for record in chosen {
-        // A record with no file is an artifact the scan recognised and was
-        // told not to write. It is not missing — it is on the medium, at the
-        // extents the record carries — so it is reported as omitted rather
-        // than as damage.
-        let Some(name) = record.name.clone() else {
-            exported.omitted.push(record.sha256.to_string());
+        let Some(name) = &record.name else {
+            exported.omitted += 1;
             continue;
         };
-        let source = from.join(&name);
+        let source = from.join(name);
         if !source.is_file() {
-            exported.missing.push(name);
+            exported.missing.push(name.clone());
             continue;
         }
-        let digest = copy_verified(&source, &to.join(&name))
-            .with_context(|| format!("cannot export {name}"))?;
+        let target = to.join(name);
+        let digest = copy_hashed(&source, &target)
+            .with_context(|| format!("cannot copy {} to {}", source.display(), target.display()))?;
         if digest != record.sha256 {
-            // The copy is already written; remove it rather than leave a file
-            // in the destination that the exported manifest does not describe.
-            let _ = fs::remove_file(to.join(&name));
-            exported.tampered.push(name);
+            // Left there, it would be a file the manifest does not describe.
+            let _ = fs::remove_file(&target);
+            exported.tampered.push(name.clone());
             continue;
         }
-
+        // A preview can be made again from the artifact, which is what has to
+        // arrive.
         if let Some(preview) = &record.preview
             && copy_preview(from, to, preview).is_ok()
         {
             exported.previews += 1;
         }
-        exported.copied.push(name);
+        exported.copied += 1;
         kept.push(record.clone());
     }
 
-    // The destination gets a manifest of exactly what landed in it — an export
-    // that carried the whole session's manifest would describe artifacts that
-    // are not there.
-    //
-    // What describes the run rather than its files stays, and stays true of a
-    // subset: a reader of the export still needs to know that the scan omitted
-    // eleven thousand artifacts under its floor, and which volumes it found
-    // them among (A-CONFIDENCE-HONEST). A fragmentation point and a lost file
-    // are places on the source medium and no file at all, so they stay with
-    // the session that can still reach that medium.
-    let subset = Manifest {
+    // What describes the run stays true of a part of it: whoever reads the
+    // export still has to know that the scan left eleven thousand artifacts
+    // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
+    // Fragmentation points and lost files are places on the medium and no file
+    // at all, so they stay with the session.
+    Manifest {
         fragmentation: Vec::new(),
         lost_files: Vec::new(),
         artifacts: kept,
         ..manifest
-    };
-    subset
-        .write(to)
-        .with_context(|| format!("cannot write the export manifest in {}", to.display()))?;
-
+    }
+    .write(to)
+    .with_context(|| format!("cannot write the export manifest in {}", to.display()))?;
     Ok(exported)
 }
 
-/// The records `wanted` names, in manifest order.
-///
-/// Each entry is a full artifact hash or an unambiguous prefix of at least
-/// [`MIN_PREFIX_LEN`] hex digits. A prefix matching several artifacts is an
-/// error naming them: guessing which one was meant would export the wrong
-/// evidence.
-fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a ArtifactRecord>> {
-    if filter.is_empty() {
-        return Ok(manifest.artifacts.iter().collect());
-    }
-    if filter.hashes.is_empty() {
-        return Ok(manifest
-            .artifacts
-            .iter()
-            .filter(|record| filter.admits(record))
-            .collect());
-    }
+/// Reads the manifest of the session in `dir`.
+pub fn read(dir: &Path) -> anyhow::Result<Manifest> {
+    Manifest::read(dir)
+        .with_context(|| format!("cannot read the session manifest in {}", dir.display()))
+}
 
-    let wanted = &filter.hashes;
-    let mut chosen: Vec<&ArtifactRecord> = Vec::with_capacity(wanted.len());
-    for hash in wanted {
+/// Whether a file a manifest names stays inside the directory it is joined to.
+fn is_inside(name: &str) -> bool {
+    !name.is_empty()
+        && Path::new(name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// The artifacts `filter` chooses, in the order of the manifest.
+fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a ArtifactRecord>> {
+    let mut named = HashSet::new();
+    for hash in &filter.hashes {
         let hash = hash.to_ascii_lowercase();
-        anyhow::ensure!(
+        ensure!(
             hash.len() >= MIN_PREFIX_LEN,
-            "{hash} is too short to name an artifact; use at least {MIN_PREFIX_LEN} hex digits \
-             of its SHA-256"
+            "{hash} is too short to name an artifact; use at least {MIN_PREFIX_LEN} hex digits of \
+             its SHA-256"
         );
-        let matched: Vec<&ArtifactRecord> = manifest
+        let matched: Vec<String> = manifest
             .artifacts
             .iter()
-            .filter(|record| record.sha256.to_string().starts_with(&hash))
+            .map(|record| record.sha256.to_string())
+            .filter(|digest| digest.starts_with(&hash))
             .collect();
         match matched.as_slice() {
-            [record] => chosen.push(record),
-            [] => anyhow::bail!("no artifact in this session has a hash starting {hash}"),
-            several => anyhow::bail!(
+            [] => bail!("no artifact in this session has a hash starting {hash}"),
+            [_] => named.extend(matched),
+            several => bail!(
                 "{hash} names {} artifacts ({}); use more of the hash",
                 several.len(),
-                several
-                    .iter()
-                    .map(|record| record.sha256.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                several.join(", ")
             ),
         }
     }
-    // Manifest order, and each artifact at most once however it was named.
-    let mut ordered: Vec<&ArtifactRecord> = manifest
+    Ok(manifest
         .artifacts
         .iter()
-        .filter(|record| chosen.iter().any(|picked| picked.sha256 == record.sha256))
+        .filter(|record| named.is_empty() || named.contains(&record.sha256.to_string()))
         .filter(|record| filter.admits(record))
-        .collect();
-    ordered.dedup_by(|left, right| left.sha256 == right.sha256);
-    Ok(ordered)
+        .collect())
 }
 
-/// Copies `from` to `to`, returning the SHA-256 of what was copied.
-fn copy_verified(from: &Path, to: &Path) -> anyhow::Result<Digest> {
-    let mut input = File::open(from).with_context(|| format!("cannot read {}", from.display()))?;
-    let mut output = File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
+/// Copies `from` to `to`, and returns the SHA-256 of what was copied.
+fn copy_hashed(from: &Path, to: &Path) -> io::Result<Digest> {
+    let (mut input, mut output) = (File::open(from)?, File::create(to)?);
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; COPY_CHUNK_BYTES];
     loop {
-        let read = input
-            .read(&mut buf)
-            .with_context(|| format!("cannot read {}", from.display()))?;
+        let read = input.read(&mut buf)?;
         if read == 0 {
-            break;
+            return Ok(Digest::new(hasher.finalize().into()));
         }
         hasher.update(&buf[..read]);
-        std::io::Write::write_all(&mut output, &buf[..read])
-            .with_context(|| format!("cannot write {}", to.display()))?;
+        output.write_all(&buf[..read])?;
     }
-    Ok(Digest::new(hasher.finalize().into()))
 }
 
-/// Copies one preview file, keeping its position relative to the session
-/// directory.
-///
-/// Previews are derived, so this is best-effort: a missing or unreadable one
-/// costs a thumbnail, and the artifact it belongs to is already exported and
-/// verified.
-fn copy_preview(from: &Path, to: &Path, relative: &str) -> std::io::Result<()> {
-    // A manifest is a file this tool wrote, but it is still a file on disk
-    // that something else may have edited. A preview path that climbs out of
-    // the session directory would make an export write wherever it pointed.
-    let relative = PathBuf::from(relative);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    {
-        return Err(std::io::Error::other("preview path escapes the session"));
-    }
-    let target = to.join(&relative);
+/// Copies a preview to the same place it has in the session.
+fn copy_preview(from: &Path, to: &Path, name: &str) -> io::Result<()> {
+    let target = to.join(name);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(from.join(&relative), target).map(|_| ())
+    fs::copy(from.join(name), target).map(|_| ())
 }
 
-/// The standing of `record`: the one the scan recorded, or the one its own
+/// The standing of `record`: the one the scan recorded, or the one its other
 /// fields imply.
 ///
-/// Deriving rather than defaulting is what makes this work on a session the
-/// running version did not produce. The two agree by construction — the scan
-/// computes it from the same four facts it then writes down.
-#[must_use]
+/// A session written before standings existed carries none, and the four facts
+/// one is made of are beside it in the manifest. So an older session sorts and
+/// filters as a new one does, without reading the medium again.
 pub fn standing_of(record: &ArtifactRecord) -> Standing {
     record.standing.unwrap_or_else(|| {
         triage::standing(&Evidence {
-            // The picture's measured size, falling back to what its metadata
-            // declares when no frame header gave one.
             pixels: record
                 .width
                 .or(record.declared_width)
@@ -353,48 +262,31 @@ pub fn standing_of(record: &ArtifactRecord) -> Standing {
     })
 }
 
-/// Long side of a record's picture, zero when nothing said what it was.
-#[must_use]
-pub fn long_side(record: &ArtifactRecord) -> u32 {
-    record
-        .width
-        .unwrap_or(0)
-        .max(record.height.unwrap_or(0))
-        .max(record.declared_width.unwrap_or(0))
-        .max(record.declared_height.unwrap_or(0))
+/// Long side of a picture, zero when nothing said what it was.
+fn long_side(record: &ArtifactRecord) -> u32 {
+    [
+        record.width,
+        record.height,
+        record.declared_width,
+        record.declared_height,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0)
 }
 
-/// Every artifact a reader should see, strongest evidence first.
-///
-/// Strongest standing, then the largest picture, then the longest run of bytes,
-/// and finally the content hash. That last key is what makes the order *total*:
-/// a paged gallery asks for the same list twice and must not shuffle equal
-/// artifacts between the pages, and `A-CLI-FIRST` forbids the report and the
-/// wire disagreeing about what "first" means.
-///
-/// The order is presentation only — the manifest's own order is untouched.
-#[must_use]
-pub fn ordered(
-    manifest: &Manifest,
-    standing: Option<Standing>,
-    include_unwritten: bool,
-) -> Vec<&ArtifactRecord> {
-    let admits = |record: &&ArtifactRecord| {
-        if !include_unwritten && !record.written {
-            return false;
-        }
-        // A session written before standings existed carries none; the standing
-        // is derived from its own record rather than waived, so an older session
-        // filters exactly as a new one does.
-        standing.is_none_or(|floor| standing_of(record) >= floor)
-    };
-    let mut chosen: Vec<&ArtifactRecord> = manifest.artifacts.iter().filter(admits).collect();
-    chosen.sort_by(|left, right| {
+/// Every artifact of a session, the strongest evidence first: by standing, by
+/// size of the picture, by length. The hash comes last, so that no two are ever
+/// equal and the same session always lists the same way.
+pub fn ordered(manifest: &Manifest) -> Vec<&ArtifactRecord> {
+    let mut records: Vec<&ArtifactRecord> = manifest.artifacts.iter().collect();
+    records.sort_by(|left, right| {
         standing_of(right)
             .cmp(&standing_of(left))
             .then(long_side(right).cmp(&long_side(left)))
             .then(right.length.cmp(&left.length))
             .then(left.sha256.cmp(&right.sha256))
     });
-    chosen
+    records
 }

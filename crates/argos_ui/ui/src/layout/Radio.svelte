@@ -1,10 +1,10 @@
 <script lang="ts">
   /**
-   * One of several, in whichever of the three shapes the theme draws it.
+   * One of several, in the shape the theme gives it.
    *
-   * A real radio button in every one of them: the arrow keys move between the
-   * members of a group, Tab passes over it as one stop, and it is announced as
-   * what it is. Whoever uses it wraps it in the `label` that is its row.
+   * It is a real radio button in every shape, so the arrow keys move between
+   * the members of a group and Tab stops at it once. Whoever uses it wraps it
+   * in the `label` that is its row.
    */
   let {
     name,

@@ -214,7 +214,7 @@ fn an_artifact_that_cannot_be_read_whole_leaves_no_file_and_no_record() {
 fn recovered_files_are_given_to_the_account_that_asked() {
     use std::os::unix::fs::MetadataExt;
 
-    use argos_engine::store::{Handback, Owner};
+    use argos_engine::store::Owner;
 
     // A scan of a raw device runs elevated, so everything it writes is created
     // by the administrator. Nothing here is elevated, so the account that asks
@@ -227,9 +227,8 @@ fn recovered_files_are_given_to_the_account_that_asked() {
 
     let out = dir.path().join("out");
     let mut store = Store::create(&out, Some(owner)).expect("create store");
-    assert_eq!(
-        store.handback(),
-        &Handback::Done,
+    assert!(
+        store.refusal().is_none(),
         "a temporary directory belongs to this account already"
     );
 

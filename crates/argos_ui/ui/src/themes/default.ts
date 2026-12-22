@@ -1,4 +1,4 @@
-import { theme } from '../contract';
+import type { ThemeModule } from './contract';
 
 /**
  * The theme the window opens with: a darkroom.
@@ -18,7 +18,7 @@ import { theme } from '../contract';
  * than it, what is cut into something is a darker one, and every control has
  * an edge that can be seen without looking for it.
  */
-export default theme({
+export default {
   id: 'default',
   name: 'Default',
   scheme: 'dark',
@@ -229,4 +229,4 @@ export default theme({
     up: '<path d="M4 1.2 6.8 4.6H1.2z" fill="currentColor"/>',
     down: '<path d="M4 4.8 1.2 1.4h5.6z" fill="currentColor"/>',
   },
-});
+} satisfies ThemeModule;

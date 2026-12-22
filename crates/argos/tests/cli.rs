@@ -1,6 +1,7 @@
 //! End-to-end: the binary scans a fixture disk and recovers every image.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use argos_engine::fixture::images::{Disk, Jpeg, png};
 
@@ -263,6 +264,101 @@ fn a_single_worker_scan_recovers_exactly_what_a_parallel_one_does() {
     );
     let recovered = std::fs::read(dir.path().join("recovered-8/000000.jpg")).expect("jpeg");
     assert_eq!(recovered, jpeg_bytes);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_copy_stopped_halfway_does_not_call_the_medium_damaged() {
+    // What the medium refused and what nobody asked it for are different facts,
+    // and only one of them is a reason to worry about a disk.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = dir.path().join("large.img");
+    // Sparse, and large enough to still be copying when the stop is read.
+    std::fs::File::create(&source)
+        .and_then(|file| file.set_len(4 << 30))
+        .expect("create a large medium");
+
+    let mut copy = Command::new(env!("CARGO_BIN_EXE_argos"))
+        .arg("acquire")
+        .arg(&source)
+        .arg("--to")
+        .arg(dir.path().join("copy.img"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run argos acquire");
+    copy.stdin
+        .take()
+        .expect("a pipe to type into")
+        .write_all(b"q\n")
+        .expect("type a stop");
+    let output = copy.wait_with_output().expect("wait for the copy");
+
+    assert!(output.status.success(), "a stop is not a failure");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("sectors were never tried"), "{said}");
+    assert!(!said.contains("unreadable"), "{said}");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fixture.img");
+    let disk = Disk::filled(64 * 1024).with(10_000, &Jpeg::new().build());
+    std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
+    let out = dir.path().join("out");
+    // A directory where the first picture has to go.
+    std::fs::create_dir_all(out.join("000000.jpg")).expect("take the name");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
+        .arg("scan")
+        .arg(&image)
+        .arg("--out")
+        .arg(&out)
+        .args(["--min-long-side", "0"])
+        .output()
+        .expect("run argos scan");
+
+    assert!(!output.status.success(), "a failed scan must not pass");
+    let reason = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        reason.contains("cannot write") && reason.contains("000000.jpg"),
+        "the person has to be told what to fix: {reason}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
+            .expect("valid json");
+    assert_eq!(manifest["scan_state"], "failed");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_reference_with_no_header_to_lend_is_refused_before_the_scan() {
+    // The sweep that needs it comes after the scan, which can take hours.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fixture.img");
+    std::fs::write(&image, Disk::filled(64 * 1024).into_bytes()).expect("write fixture disk");
+    let reference = dir.path().join("reference.png");
+    std::fs::write(&reference, png(32, 24)).expect("write the reference");
+    let out = dir.path().join("out");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
+        .arg("scan")
+        .arg(&image)
+        .arg("--out")
+        .arg(&out)
+        .arg("--reference")
+        .arg(&reference)
+        .output()
+        .expect("run argos scan");
+
+    assert!(!output.status.success());
+    assert!(
+        !out.exists(),
+        "a scan that was refused must not prepare a session"
+    );
 }
 
 #[test]

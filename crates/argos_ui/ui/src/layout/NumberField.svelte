@@ -1,58 +1,44 @@
 <script lang="ts">
   /**
-   * A number field with the stepper the theme draws, rather than the one the
-   * platform draws.
-   *
-   * The control is still `input[type=number]`: it validates, it takes the
-   * keyboard's arrows, and a screen reader announces it as a spin button. What
-   * changes is who paints the two arrows — left to the platform they are the
-   * one part of the settings panel wearing another system's clothes, and they
+   * A whole number, with a stepper that the theme draws. The platform's own
    * cannot be reached by any theme.
    *
-   * An empty box is not zero. It means "take the engine's default", which is
-   * why the value is `number | null` and why clearing the field is a thing a
-   * person is allowed to do.
+   * An empty box is not zero. It leaves the number to the engine, whose own
+   * the box shows meanwhile.
    */
-  import { active } from '../../themes/active.svelte';
+  import { active } from '../themes/index.svelte';
 
   let {
     value,
     placeholder,
-    min = 0,
-    disabled = false,
+    min,
+    disabled,
     label,
     onChange,
   }: {
     value: number | null;
+    /** What the engine uses when the box is empty. */
     placeholder: string;
-    min?: number;
-    disabled?: boolean;
-    /** Named for the assistive tree, since the words around it are not a label. */
+    min: number;
+    disabled: boolean;
+    /** What a screen reader says: the words around the box are no label. */
     label: string;
     onChange: (value: number | null) => void;
   } = $props();
 
-  let field: HTMLInputElement | undefined = $state();
+  let field: HTMLInputElement;
 
-  /** Reads the box, treating an empty one as "take the default". */
-  function entered(text: string): number | null {
-    if (text.trim() === '') return null;
-    const parsed = Number(text);
-    return Number.isFinite(parsed) ? parsed : null;
+  /** Takes a number that can be used, and shows what was taken. */
+  function take(entered: number): void {
+    const next = Number.isFinite(entered) && entered >= min ? Math.floor(entered) : null;
+    field.value = String(next ?? '');
+    onChange(next);
   }
 
-  /**
-   * One step up or down.
-   *
-   * From the placeholder when the box is empty, because a stepper that starts
-   * at nothing and produces one is a stepper that lost the default it was
-   * showing.
-   */
+  /** One step up or down, from the number the box shows. */
   function nudge(by: number): void {
     const from = value ?? Number(placeholder);
-    const next = Math.max(min, (Number.isFinite(from) ? from : min) + by);
-    onChange(next);
-    if (field !== undefined) field.value = String(next);
+    take(Math.max(min, (Number.isFinite(from) ? from : min) + by));
   }
 </script>
 
@@ -67,9 +53,9 @@
     {disabled}
     aria-label={label}
     value={value ?? ''}
-    onchange={(event) => onChange(entered(event.currentTarget.value))}
+    onchange={() => take(field.valueAsNumber)}
   />
-  <!-- Out of the tab order: the field already takes the arrow keys. -->
+  <!-- Out of the tab order: the box itself takes the arrow keys. -->
   <span class="steps">
     <button type="button" tabindex="-1" {disabled} aria-label="{label}, one more" onclick={() => nudge(1)}>
       <svg viewBox="0 0 8 6" aria-hidden="true">{@html active.icon('up')}</svg>
@@ -114,7 +100,7 @@
     border: 0;
     color: var(--text);
     font-variant-numeric: tabular-nums;
-    /* The platform's own arrows, gone: the two below replace them. */
+    /* The platform's own arrows go, here and below. */
     appearance: textfield;
     -moz-appearance: textfield;
   }
@@ -140,8 +126,6 @@
     color: var(--disabled-text);
   }
 
-  /* Two half-height buttons in the width of one, on the edge of the field,
-     which is where this control has kept them for thirty years. */
   .steps {
     display: flex;
     flex: none;

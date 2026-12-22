@@ -176,7 +176,8 @@ impl ScanConfig {
 
     /// The byte range of a medium of `medium_len` bytes this scan covers,
     /// clamped to the medium.
-    pub(crate) fn range_within(&self, medium_len: u64) -> ByteRange {
+    #[must_use]
+    pub fn range_within(&self, medium_len: u64) -> ByteRange {
         let start = self.start.min(medium_len);
         let end = self.end.unwrap_or(medium_len).min(medium_len).max(start);
         ByteRange::new(ByteOffset::new(start), end - start)

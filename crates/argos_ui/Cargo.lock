@@ -60,7 +60,6 @@ name = "argos_ui"
 version = "0.1.0"
 dependencies = [
  "argos_ipc",
- "serde",
  "serde_json",
  "tauri",
  "tauri-build",

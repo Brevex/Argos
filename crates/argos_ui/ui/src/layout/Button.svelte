@@ -1,8 +1,7 @@
 <script lang="ts">
   /**
-   * The button. Three kinds, and this interface uses no others: the one that
-   * runs the job, the ordinary one, and the one that is a word in a sentence
-   * rather than an object beside it.
+   * A button of one of three kinds: the one that runs the job, the ordinary
+   * one, and the one that is a word in a sentence.
    */
   import type { Snippet } from 'svelte';
   import type { HTMLButtonAttributes } from 'svelte/elements';

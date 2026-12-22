@@ -1,18 +1,14 @@
 <script lang="ts">
   /**
-   * Block one: what a job can be pointed at.
+   * What a job can be pointed at: the drives, and the images opened by hand.
    *
-   * Every column is copied from what the engine reported. This table decides
-   * nothing about a drive: not its class, not whether being mounted matters.
-   * It repeats, because those are forensic judgements and they belong to the
-   * engine (`A-SHELL-NO-DOMAIN`).
-   *
-   * An image file sits in the same list, because to the engine it is the same
-   * kind of source. Only its path is shown: nothing has read it yet, and
-   * nothing here may.
+   * Every column repeats what the engine reported. What a mounted drive, or one
+   * that trims, means for a recovery is the engine's to judge
+   * (`A-SHELL-NO-DOMAIN`). Of an image only the path is known, because nothing
+   * has read it yet.
    */
-  import type { Device } from '../../lib/dto';
-  import { bytes, kind } from '../../lib/format';
+  import type { Device } from '../lib/dto';
+  import { bytes, kind } from '../lib/format';
   import Button from './Button.svelte';
   import Radio from './Radio.svelte';
 
@@ -28,9 +24,9 @@
     onSettings,
   }: {
     devices: Device[];
-    /** Paths of drive images opened in this window. */
+    /** Paths of the images opened in this window. */
     images: string[];
-    /** Where the listing stands: an empty table means three different things. */
+    /** How far the list of drives is. An empty one means three things. */
     listing: 'reading' | 'failed' | 'read';
     selected: string;
     disabled: boolean;
@@ -40,38 +36,34 @@
     onSettings: () => void;
   } = $props();
 
-  const nothing = $derived.by(() => {
-    if (devices.length + images.length > 0) return '';
-    if (listing === 'reading') return 'Looking for drives…';
-    if (listing === 'failed') return 'The drives could not be listed. Refresh to try again.';
-    return 'No drives found. Connect one and refresh, or open an image file.';
-  });
+  const EMPTY = {
+    reading: 'Looking for drives…',
+    failed: 'The drives could not be listed. Refresh to try again.',
+    read: 'No drives found. Connect one and refresh, or open an image file.',
+  };
+
+  function size(device: Device): string {
+    return device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes);
+  }
 </script>
 
-{#snippet row(path: string, columns: { note: string | null; kind: string; size: string; device?: Device })}
+{#snippet row(path: string, device?: Device)}
   <label class:selected={selected === path} class:disabled>
     <Radio name="drive" value={path} checked={selected === path} {disabled} {onSelect} />
 
-    <span class="name" title={columns.note === null ? path : `${path}, ${columns.note}`}>
+    <span class="name" title={device?.model ? `${path}, ${device.model}` : path}>
       {path}
-      {#if columns.note !== null}<span class="model">{columns.note}</span>{/if}
+      {#if device?.model}<span class="model">{device.model}</span>{/if}
     </span>
     <span class="kind">
-      {columns.kind}
-      <!-- A fact about the drive, so it stands beside the other one, where it
-           is read before the drive is chosen. What it means for a recovery is
-           the engine's to say. -->
-      {#if columns.device?.trim === 'enabled'}<span class="seal">TRIM</span>{/if}
+      {device ? kind(device.class) : 'image file'}
+      {#if device?.trim === 'enabled'}<span class="seal">TRIM</span>{/if}
     </span>
-    <span class="size">{columns.size}</span>
+    <span class="size">{device ? size(device) : ''}</span>
     <span class="mounted">
-      {#if columns.device && columns.device.mounts.length > 0}
-        <span
-          class="seal"
-          class:quiet={!columns.device.writableMount}
-          title={columns.device.mounts.join('\n')}
-        >
-          {columns.device.writableMount ? 'mounted, writable' : 'mounted read-only'}
+      {#if device && device.mounts.length > 0}
+        <span class="seal" class:quiet={!device.writableMount} title={device.mounts.join('\n')}>
+          {device.writableMount ? 'mounted, writable' : 'mounted read-only'}
         </span>
       {/if}
     </span>
@@ -92,27 +84,20 @@
     <Button {disabled} onclick={onOpenImage} title="Use a copy of a drive saved in a file">
       Open image…
     </Button>
-
-    <!-- At the far end of the line, away from anything that touches a drive. -->
+    <!-- At the far end, away from what touches a drive. -->
     <span class="far"><Button onclick={onSettings}>Settings</Button></span>
   </header>
 
   <div class="table" role="radiogroup" aria-labelledby="drive-heading">
-    {#if nothing !== ''}
-      <p class="empty">{nothing}</p>
-    {/if}
-
     {#each devices as device (device.path)}
-      {@render row(device.path, {
-        note: device.model,
-        kind: kind(device.class),
-        size: device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes),
-        device,
-      })}
+      {@render row(device.path, device)}
     {/each}
     {#each images as path (path)}
-      {@render row(path, { note: null, kind: 'image file', size: '' })}
+      {@render row(path)}
     {/each}
+    {#if devices.length + images.length === 0}
+      <p class="empty">{EMPTY[listing]}</p>
+    {/if}
   </div>
 </section>
 
@@ -136,12 +121,11 @@
     margin-left: auto;
   }
 
-  /* Four rows, whatever is in them, so nothing under the table moves when the
-     list arrives, and a scrollbar appears only for a fifth. */
+  /* Four rows, whatever is in them, so that nothing below moves when the list
+     arrives. A fifth brings a scrollbar. */
   .table {
     height: calc(var(--row-height) * 4 + 2px);
-    /* So the edge of a chosen row and the edge of the table are two lines with
-       a gap, and not one thick one. */
+    /* Between the edge of a chosen row and that of the table. */
     padding: 2px;
     border: 1px solid var(--inset-border);
     border-radius: var(--input-radius);
@@ -209,8 +193,7 @@
     color: var(--text-dim);
   }
 
-  /* The whole row, or a viewer reads half of it as still available. The one
-     being worked on keeps its ink: it is what the figures below are about. */
+  /* The row in use keeps its ink: it is what the figures below are about. */
   .disabled:not(.selected) :is(.name, .model, .kind, .size) {
     color: var(--disabled-text);
   }
@@ -233,11 +216,8 @@
     min-width: 0;
   }
 
-  /*
-   * A seal: one fact the operating system reported about this drive, in the
-   * fewest words. The loud one bears on whether a recovery can be trusted; the
-   * quiet one describes the drive and asks nothing.
-   */
+  /* A fact about the drive in the fewest words. The loud one bears on what can
+     be recovered, the quiet one only describes. */
   .seal {
     flex: none;
     padding: 0 var(--space-2);

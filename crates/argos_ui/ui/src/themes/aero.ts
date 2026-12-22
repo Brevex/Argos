@@ -1,9 +1,9 @@
-import { theme } from '../contract';
+import type { ThemeModule } from './contract';
 
 /**
  * Aero: the glass desktop.
  */
-export default theme({
+export default {
   id: 'aero',
   name: 'Aero',
   scheme: 'light',
@@ -343,4 +343,4 @@ export default theme({
     up: '<path d="M4 1.4l3 3.2H1z" fill="currentColor"/>',
     down: '<path d="M4 4.6l-3-3.2h6z" fill="currentColor"/>',
   },
-});
+} satisfies ThemeModule;

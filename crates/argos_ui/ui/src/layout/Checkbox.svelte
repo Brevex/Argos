@@ -1,10 +1,9 @@
 <script lang="ts">
   /**
-   * On or off, in whichever of the three shapes the theme draws it.
+   * On or off, in the shape the theme gives it.
    *
-   * A real checkbox in every one of them: focusable, operated by the keyboard
-   * and announced as a checkbox, with `appearance: none` handing the drawing to
-   * the theme. Whoever uses it wraps it in the `label` that names it.
+   * It is a real checkbox in every shape, to the keyboard and to a screen
+   * reader. Whoever uses it wraps it in the `label` that names it.
    */
   let {
     checked,

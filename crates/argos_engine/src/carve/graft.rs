@@ -23,7 +23,7 @@ use memchr::memmem;
 
 use super::blocks::{self, BlockClass};
 use super::{Bytes, entropy, jpeg};
-use crate::finding::{ByteOffset, Confidence, MediumError};
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError};
 
 /// Largest reference header accepted, in bytes.
 ///
@@ -254,21 +254,24 @@ pub struct Grafted {
 
 /// Sweeps `range` of `view`, grafting every orphaned run onto `reference`.
 ///
-/// `entered` counts runs a restart marker let it try; the returned artifacts
-/// are the ones that decoded to a picture. A run the medium refuses is skipped
-/// and nothing is fabricated for it.
+/// Returns how many runs it entered; `found` receives the ones that decoded to
+/// a picture. A stretch the medium refuses is skipped and nothing is fabricated
+/// for it. `cancelled` is asked before every read, and what was found until
+/// then stays found.
 pub fn sweep<V: Read + Seek>(
     view: &mut V,
-    range: std::ops::Range<u64>,
+    range: ByteRange,
     reference: &Reference,
     mut found: impl FnMut(Grafted),
+    cancelled: &dyn Fn() -> bool,
 ) -> usize {
     let mut entered = 0_usize;
     let mut buf = vec![0_u8; READ_BYTES];
-    let mut at = range.start;
+    let mut at = range.start.get();
+    let end = at.saturating_add(range.len);
 
-    while at < range.end {
-        let take = READ_BYTES.min(usize::try_from(range.end - at).unwrap_or(READ_BYTES));
+    while at < end && !cancelled() {
+        let take = READ_BYTES.min(usize::try_from(end - at).unwrap_or(READ_BYTES));
         let window = &mut buf[..take];
         if view.seek(SeekFrom::Start(at)).is_err() || view.read_exact(window).is_err() {
             at = at.saturating_add(take as u64);

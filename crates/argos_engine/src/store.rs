@@ -46,12 +46,12 @@ pub struct Store {
     /// thousands of them, and each is found again for its preview and for what
     /// triage said about it.
     by_digest: HashMap<Digest, usize>,
-    /// Who every file written here is given to, once it is written. `None`
-    /// when nobody was named or the directory could not be handed over.
+    /// Who every file is given to once it is written. `None` when nobody was
+    /// named, and when the directory itself was refused: its files are on the
+    /// same file system and would be refused one by one.
     owner: Option<Owner>,
-    /// What happened when the directory itself was handed over, for the caller
-    /// to report.
-    handback: Handback,
+    /// Why the directory could not be given to its owner.
+    refusal: Option<io::Error>,
     /// Reused streaming buffer, so saving many artifacts does not allocate per
     /// artifact.
     copy_buf: Vec<u8>,
@@ -66,25 +66,24 @@ impl Store {
     /// Creates `dir` (and parents) and an empty store over it.
     ///
     /// `owner` is the account the recovered files belong to. A scan of a raw
-    /// device runs elevated, so without it every file would be created by the
-    /// administrator and the person who asked for the recovery could not use
-    /// what came back. Whether that worked is [`Store::handback`], and a
-    /// refusal is a warning rather than a failure: the bytes are recovered
-    /// either way.
+    /// device runs elevated, so without it every file would be the
+    /// administrator's and the person who asked for the recovery could not use
+    /// what came back. A destination that does not allow it fails nothing, as
+    /// the bytes are recovered either way: [`Store::refusal`] says why.
     ///
     /// # Errors
     ///
     /// Fails when the directory cannot be created.
     pub fn create(dir: impl AsRef<Path>, owner: Option<Owner>) -> Result<Self, ReportError> {
         let dir = dir.as_ref();
-        fs::create_dir_all(dir).map_err(|source| ReportError::new(dir, source))?;
-        let handback = Handback::attempt(dir, owner);
+        fs::create_dir_all(dir).map_err(|source| ReportError::writing(dir, source))?;
+        let refusal = owner.and_then(|owner| owner.give(dir).err());
         Ok(Self {
             dir: dir.to_path_buf(),
             records: Vec::new(),
             by_digest: HashMap::new(),
-            owner: handback.owner(owner),
-            handback,
+            owner: owner.filter(|_| refusal.is_none()),
+            refusal,
             copy_buf: Vec::new(),
             previews_ready: false,
         })
@@ -96,10 +95,10 @@ impl Store {
         &self.dir
     }
 
-    /// Whether the output directory could be given to the account that asked.
+    /// Why what is written here stays with the administrator, when it does.
     #[must_use]
-    pub fn handback(&self) -> &Handback {
-        &self.handback
+    pub fn refusal(&self) -> Option<&io::Error> {
+        self.refusal.as_ref()
     }
 
     /// Gives one file this store just created to the account that asked.
@@ -160,7 +159,7 @@ impl Store {
     fn preview_dir(&mut self) -> Result<PathBuf, ReportError> {
         let dir = self.dir.join(PREVIEW_DIR);
         if !self.previews_ready {
-            fs::create_dir_all(&dir).map_err(|source| ReportError::new(&dir, source))?;
+            fs::create_dir_all(&dir).map_err(|source| ReportError::writing(&dir, source))?;
             self.give(&dir);
             self.previews_ready = true;
         }
@@ -235,7 +234,7 @@ impl ArtifactSink for Store {
         let path = self.dir.join(&name);
         if let Err(source) = self.copy(&path, bytes, artifact.finding.length()) {
             let _ = fs::remove_file(&path);
-            return Err(ReportError::new(&path, source));
+            return Err(ReportError::writing(&path, source));
         }
         self.give(&path);
         self.push(ArtifactRecord::new(artifact, Some(name)));
@@ -256,7 +255,7 @@ impl ArtifactSink for Store {
         }
         let name = format!("{sha256}.jpg");
         let path = self.preview_dir()?.join(&name);
-        fs::write(&path, jpeg).map_err(|source| ReportError::new(&path, source))?;
+        fs::write(&path, jpeg).map_err(|source| ReportError::writing(&path, source))?;
         self.give(&path);
         if let Some(record) = self.record_of(sha256) {
             record.preview = Some(format!("{PREVIEW_DIR}/{name}"));
@@ -265,24 +264,35 @@ impl ArtifactSink for Store {
     }
 }
 
-/// Writing recovery output failed.
+/// A session directory could not be written, or read back.
 #[derive(Debug)]
 pub struct ReportError {
+    /// What was being done to the path, as the message says it.
+    verb: &'static str,
     path: PathBuf,
     source: io::Error,
     backtrace: Backtrace,
 }
 
 impl ReportError {
-    pub(crate) fn new(path: &Path, source: io::Error) -> Self {
+    pub(crate) fn reading(path: &Path, source: io::Error) -> Self {
+        Self::new("read", path, source)
+    }
+
+    pub(crate) fn writing(path: &Path, source: io::Error) -> Self {
+        Self::new("write", path, source)
+    }
+
+    fn new(verb: &'static str, path: &Path, source: io::Error) -> Self {
         Self {
+            verb,
             path: path.to_path_buf(),
             source,
             backtrace: Backtrace::capture(),
         }
     }
 
-    /// Output path the failure concerns.
+    /// The path the failure concerns.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -296,12 +306,10 @@ impl ReportError {
 
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot write recovery output {}: {}",
-            self.path.display(),
-            self.source
-        )?;
+        let Self {
+            verb, path, source, ..
+        } = self;
+        write!(f, "cannot {verb} {}: {source}", path.display())?;
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
         }
@@ -310,17 +318,15 @@ impl fmt::Display for ReportError {
 }
 
 impl Error for ReportError {
+    /// What is under the cause, which the message already gives.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
+        self.source.source()
     }
 }
 
-/// The account that recovered files belong to once written.
+/// The account that asked for a job a privileged process does.
 ///
-/// Constructed from the identity a privileged process was started on behalf
-/// of, which the process running the scan resolves; this crate is given the
-/// answer rather than looking for it, so what it does is visible in its
-/// signature.
+/// Whoever runs the scan finds out who that is; the engine is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     uid: u32,
@@ -330,124 +336,60 @@ pub struct Owner {
 impl Owner {
     /// The account with this user id, and optionally this group.
     ///
-    /// The group is optional because not every elevation path reports one:
-    /// `pkexec` publishes the caller's user id alone, and leaving the group
-    /// untouched is better than guessing at one.
+    /// Not every way of becoming the administrator says which group asked, and
+    /// leaving the group alone is better than guessing at one.
     #[must_use]
     pub fn new(uid: u32, gid: Option<u32>) -> Self {
         Self { uid, gid }
     }
 
-    /// Gives `path` to this owner.
+    /// Gives `path` to this account.
+    ///
+    /// Does nothing on Windows, where a file inherits the access rules of its
+    /// folder: whoever chose the folder keeps the access they had to it.
     ///
     /// # Errors
     ///
-    /// Fails when the filesystem cannot represent the change — no ownership at
-    /// all on FAT and exFAT — or when this process is not allowed to make it.
-    #[cfg(unix)]
-    pub fn give(self, path: &Path) -> Result<(), std::io::Error> {
-        std::os::unix::fs::chown(path, Some(self.uid), self.gid)
-    }
-
-    /// Gives `path` to this owner.
-    ///
-    /// Windows has nothing to do here: a file created by an elevated process
-    /// inherits the destination folder's access rules, so the person who chose
-    /// the folder keeps the access they already had to it.
-    ///
-    /// # Errors
-    ///
-    /// Never on this platform. The signature is the Unix one so that the caller
-    /// stays free of `cfg`.
-    #[cfg(not(unix))]
-    pub fn give(self, path: &Path) -> Result<(), std::io::Error> {
-        let _ = path;
-        Ok(())
-    }
-}
-
-/// Whether an output directory could be handed to its [`Owner`].
-///
-/// Reported rather than hidden: files left belonging to the administrator are
-/// something the person reading the result has to know, and it is the kind of
-/// thing that is discovered hours later, at the end of a long scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Handback {
-    /// Nothing to do: no owner was named, or the platform has no notion of one.
-    NotNeeded,
-    /// The output directory now belongs to the owner, and its files will too.
-    Done,
-    /// The output directory could not be handed over, and neither will its
-    /// files be. Carries what to tell the user.
-    Refused(String),
-}
-
-impl Handback {
-    /// Attempts to give `dir` to `owner`, and says what happened.
-    fn attempt(dir: &Path, owner: Option<Owner>) -> Self {
-        let Some(owner) = owner else {
-            return Self::NotNeeded;
-        };
-        match owner.give(dir) {
-            Ok(()) => Self::Done,
-            // The message names no recovered content and no filename, only the
-            // directory the user themselves chose (A-NO-CONTENT-IN-LOGS).
-            Err(err) => Self::Refused(format!(
-                "recovered files will belong to the administrator account rather than to you, \
-                 because the destination does not allow changing ownership ({err}); copy them \
-                 elsewhere or take ownership of {} afterwards",
-                dir.display()
-            )),
+    /// Fails when the file system cannot represent the change (FAT and exFAT
+    /// have no ownership at all), or when this process may not make it.
+    pub fn give(self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::chown(path, Some(self.uid), self.gid);
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(())
         }
     }
-
-    /// The owner to apply to each file written, if any.
-    fn owner(&self, owner: Option<Owner>) -> Option<Owner> {
-        matches!(self, Self::Done).then_some(owner).flatten()
-    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::Handback;
-    #[cfg(unix)]
-    use super::Owner;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::{Owner, Store};
 
     #[test]
-    fn no_owner_means_nothing_to_do() {
+    fn files_go_to_the_account_the_directory_could_be_given_to() {
         let dir = tempfile::tempdir().expect("temporary directory");
-        assert_eq!(Handback::attempt(dir.path(), None), Handback::NotNeeded);
-    }
+        let mine = dir.path().metadata().expect("a directory just created");
+        let me = Owner::new(mine.uid(), Some(mine.gid()));
+        let create = |owner| Store::create(dir.path(), owner).expect("the directory is there");
 
-    #[cfg(unix)]
-    #[test]
-    fn handing_a_directory_to_its_current_owner_succeeds() {
-        // Every account may give a file it owns to itself, so this exercises
-        // the real syscall without needing privileges.
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let owner = current();
-        assert_eq!(Handback::attempt(dir.path(), Some(owner)), Handback::Done);
-    }
+        let store = create(None);
+        assert!(store.refusal().is_none() && store.owner.is_none());
 
-    #[cfg(unix)]
-    #[test]
-    fn a_refused_handback_stops_the_per_file_attempts() {
-        // Once the directory could not be handed over, its files are on the
-        // same filesystem and will not be either; retrying per artifact would
-        // fail once per recovered image.
-        let refused = Handback::Refused("no".to_owned());
-        assert_eq!(refused.owner(Some(current())), None);
-        assert_eq!(Handback::Done.owner(Some(current())), Some(current()));
-        assert_eq!(Handback::Done.owner(None), None);
-    }
+        // Every account may give away to itself what it owns, so this makes the
+        // real call without privileges.
+        let store = create(Some(me));
+        assert!(store.refusal().is_none());
+        assert_eq!(store.owner, Some(me));
 
-    #[cfg(unix)]
-    fn current() -> Owner {
-        use std::os::unix::fs::MetadataExt;
-
-        let me = std::fs::metadata("/proc/self")
-            .or_else(|_| std::fs::metadata("."))
-            .expect("this process can stat something it owns");
-        Owner::new(me.uid(), Some(me.gid()))
+        // Only the administrator may give a file to somebody else.
+        let stranger = Owner::new(mine.uid() ^ 1, None);
+        let store = create(Some(stranger));
+        let allowed = mine.uid() == 0;
+        assert_eq!(store.refusal().is_none(), allowed);
+        assert_eq!(store.owner, allowed.then_some(stranger));
     }
 }

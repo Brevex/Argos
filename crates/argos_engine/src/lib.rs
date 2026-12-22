@@ -124,9 +124,10 @@ impl fmt::Display for ScanError {
 }
 
 impl Error for ScanError {
+    /// What is under the cause, which the message already gives.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.kind {
-            ScanErrorKind::Sink(source) => Some(source.as_ref()),
+            ScanErrorKind::Sink(source) => source.source(),
             ScanErrorKind::UnstableMedium { .. } => None,
         }
     }

@@ -1,20 +1,14 @@
 <script lang="ts">
   /**
-   * Block two: where the job's output is written.
+   * Where the job writes: a folder for pictures, a new file for a copy.
    *
-   * A recovery writes pictures into a folder; a copy writes one file. Both are
-   * the same question, where does this go, so they are the same block and only
-   * the picker and the words change.
-   *
-   * Required, and required for a reason the engine enforces rather than this
-   * field: a destination inside the medium under analysis would write onto the
-   * evidence, and the engine refuses that before it creates anything. Browsing
-   * here grants the window no filesystem access — the picker returns a path,
-   * and the path is a string like any other.
+   * A destination on the drive being read would overwrite what is being
+   * recovered. The engine refuses it before it creates anything; this field
+   * only says so. The picker returns a path and gives the page no access to it.
    */
   import { open, save } from '@tauri-apps/plugin-dialog';
 
-  import * as ipc from '../../lib/ipc';
+  import { home } from '../lib/ipc';
   import Button from './Button.svelte';
 
   let {
@@ -26,10 +20,9 @@
   }: {
     value: string;
     disabled: boolean;
-    /** `folder` for recovered pictures, `file` for a copy of a drive. */
     kind: 'folder' | 'file';
     onChange: (path: string) => void;
-    /** A picker that would not open, in the words of whoever refused. */
+    /** The picker did not open, and this is why. */
     onProblem: (reason: string) => void;
   } = $props();
 
@@ -40,19 +33,14 @@
   );
 
   async function browse(): Promise<void> {
-    // The window runs as an administrator, so a picker left to its own devices
-    // opens in the administrator's home rather than in the home of the person
-    // looking at it.
-    const start = value !== '' ? value : await ipc.invokerHome().catch(() => '');
-    const defaultPath = start === '' ? undefined : start;
     try {
-      // A copy names a file that does not exist yet, which is a save dialog; a
-      // recovery names a folder that does, which is an open dialog.
+      const { title } = words;
+      const defaultPath = value || (await home());
       const picked =
         kind === 'file'
-          ? await save({ title: words.title, defaultPath })
-          : await open({ directory: true, multiple: false, title: words.title, defaultPath });
-      if (typeof picked === 'string') onChange(picked);
+          ? await save({ title, defaultPath })
+          : await open({ title, defaultPath, directory: true });
+      if (picked !== null) onChange(picked);
     } catch (err) {
       onProblem(String(err));
     }
@@ -104,8 +92,8 @@
     border-color: var(--field-border-hover);
   }
 
-  /* The caret and the edge say where the keyboard is; the ring drawn for
-     buttons would be a second frame around the same box. */
+  /* The caret and the edge say where the keyboard is. The ring that buttons
+     get would be a second frame around the same box. */
   input:focus {
     outline: none;
     border-color: var(--field-border-focus);

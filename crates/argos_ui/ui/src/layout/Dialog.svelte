@@ -1,10 +1,6 @@
 <script lang="ts">
   /**
-   * The window every dialog in this application is.
-   *
-   * The frame and the caption are the ones the main window uses, drawn from
-   * the same tokens. What a caller supplies is the title, the width and the
-   * contents; the frame, the way out and the panel are the window's.
+   * A window in front of the main one, with the same frame and caption.
    *
    * It is the platform's own modal: the browser keeps the focus inside, makes
    * what is behind it inert and turns Escape into a request to close.
@@ -20,7 +16,7 @@
     children,
   }: {
     title: string;
-    /** How wide the window is at most; it never outgrows the viewport. */
+    /** How wide it is at most. It never outgrows the main window. */
     width: string;
     /** Dismissal: the X, Escape and a press outside all arrive here. */
     onClose: () => void;
@@ -32,8 +28,7 @@
   let element: HTMLDialogElement;
 
   $effect(() => {
-    // Remembered here because the element is removed rather than closed, and a
-    // removed dialog does not give the focus back.
+    // A dialog that is removed instead of closed does not give the focus back.
     const opener = document.activeElement;
     element.showModal();
     return () => {
@@ -42,8 +37,8 @@
   });
 </script>
 
-<!-- The element is the whole viewport, so a press on it that is not on the
-     frame is a press outside the window. Escape is the keyboard's version. -->
+<!-- The element fills the main window, so a press on it and not on the frame
+     is a press outside. Escape is the keyboard's version. -->
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog
   bind:this={element}

@@ -1,4 +1,4 @@
-//! `argos --serve` driven over pipes, the way a client drives it.
+//! `argos serve` driven over pipes, the way a client drives it.
 //!
 //! The test that matters here is the parity one: a scan through the JSON-RPC
 //! surface must recover exactly what `argos scan` recovers from the same
@@ -13,7 +13,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use argos_engine::fixture::images::{Disk, icon_png, photo_jpeg, photo_jpeg_with_restarts, png};
 
-/// A client of one `argos --serve` process.
+/// A client of one `argos serve` process.
 struct Engine {
     child: Child,
     input: Option<ChildStdin>,
@@ -481,6 +481,37 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
         said.iter().all(|message| message["method"] != "finished"),
         "there is no account to give: {said:?}"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fixture.img");
+    fixture(&image);
+    let session = dir.path().join("session");
+    // A directory where the first picture has to go.
+    std::fs::create_dir_all(session.join("000000.jpg")).expect("take the name");
+
+    let mut engine = Engine::spawn();
+    engine.handshake();
+    engine.call(
+        "scan.start",
+        &serde_json::json!({
+            "source": image, "out": session,
+            "filesystem": true, "carving": true, "reassembly": true,
+            "triage": false, "minLongSide": 0, "previews": false,
+        }),
+    );
+    let reason = engine.wait_for("warning")["params"]["text"].to_string();
+    assert!(
+        reason.contains("cannot write") && reason.contains("000000.jpg"),
+        "{reason}"
+    );
+    assert_eq!(engine.read()["params"]["state"], "failed");
+    let account = engine.read();
+    assert_eq!(account["method"], "finished", "{account}");
+    assert_eq!(account["params"]["state"], "failed", "{account}");
 }
 
 #[test]

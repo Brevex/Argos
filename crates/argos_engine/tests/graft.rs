@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::io::Cursor;
 
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::graft::{self, Reference};
-use argos_engine::finding::{Confidence, Format};
+use argos_engine::carve::graft::{self, Grafted, Reference};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format};
 use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use.
@@ -25,6 +25,19 @@ fn orphan_disk(photo: &[u8], reference: &Reference, at: usize, len: usize) -> Ve
         .into_bytes()
 }
 
+/// Sweeps all of `disk`: how many runs were entered, and what they decoded to.
+fn sweep(disk: &[u8], reference: &Reference) -> (usize, Vec<Grafted>) {
+    let mut found = Vec::new();
+    let entered = graft::sweep(
+        &mut Cursor::new(disk),
+        ByteRange::new(ByteOffset::new(0), disk.len() as u64),
+        reference,
+        |grafted| found.push(grafted),
+        &|| false,
+    );
+    (entered, found)
+}
+
 #[test]
 fn a_headerless_fragment_is_recovered_as_pixels_at_the_floor_tier() {
     // The capability: bytes from the middle of a photograph, with no header
@@ -33,13 +46,7 @@ fn a_headerless_fragment_is_recovered_as_pixels_at_the_floor_tier() {
     let reference = Reference::read(&photo).expect("a fixture photo is a usable reference");
     let disk = orphan_disk(&photo, &reference, 1 << 20, 4 << 20);
 
-    let mut found = Vec::new();
-    let entered = graft::sweep(
-        &mut Cursor::new(disk.clone()),
-        0..disk.len() as u64,
-        &reference,
-        |grafted| found.push(grafted),
-    );
+    let (entered, found) = sweep(&disk, &reference);
 
     assert!(entered > 0, "the planted orphan must be entered");
     assert!(
@@ -76,13 +83,7 @@ fn a_medium_with_no_entropy_data_yields_nothing() {
     let photo = photo_jpeg_with_restarts(128, 96, 0x0A0F_0000_0000_0004, INTERVAL);
     let reference = Reference::read(&photo).expect("reference");
 
-    let mut found = Vec::new();
-    graft::sweep(
-        &mut Cursor::new(disk.clone()),
-        0..disk.len() as u64,
-        &reference,
-        |grafted| found.push(grafted),
-    );
+    let (_, found) = sweep(&disk, &reference);
     assert!(
         found.is_empty(),
         "noise must not be grafted into a picture: {} produced",
@@ -98,17 +99,36 @@ fn a_fragment_with_no_restart_marker_is_not_entered() {
     let reference = Reference::read(&photo).expect("reference");
     let disk = orphan_disk(&photo, &reference, 1 << 20, 4 << 20);
 
-    let mut found = Vec::new();
-    graft::sweep(
-        &mut Cursor::new(disk.clone()),
-        0..disk.len() as u64,
-        &reference,
-        |grafted| found.push(grafted),
-    );
+    let (_, found) = sweep(&disk, &reference);
     assert!(
         found.is_empty(),
         "a photograph encoded without DRI offers no re-entry point"
     );
+}
+
+#[test]
+fn a_cancelled_sweep_keeps_what_it_found_and_reads_no_further() {
+    // Two windows, each with the orphan in it, and a stop between them: a
+    // sweep of a disk is hours, and nobody waits for the end of one they
+    // stopped.
+    let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, INTERVAL);
+    let reference = Reference::read(&photo).expect("reference");
+    let window = orphan_disk(&photo, &reference, 1 << 20, 4 << 20);
+    let disk = window.repeat(2);
+    let (_, whole) = sweep(&disk, &reference);
+
+    let found = std::cell::RefCell::new(Vec::new());
+    graft::sweep(
+        &mut Cursor::new(&disk),
+        ByteRange::new(ByteOffset::new(0), disk.len() as u64),
+        &reference,
+        |grafted| found.borrow_mut().push(grafted.at),
+        &|| !found.borrow().is_empty(),
+    );
+
+    let found = found.into_inner();
+    assert!(!found.is_empty(), "the first window holds a fragment");
+    assert_eq!(found.len() * 2, whole.len(), "the second was not read");
 }
 
 #[test]

@@ -158,6 +158,11 @@ devices: Array<Device>,
 shadowCopies: Array<ShadowCopy>, };
 
 /**
+ * What the engine tells a client without being asked.
+ */
+export type Notification = { "method": "stageBegan", "params": StageBegan } | { "method": "progress", "params": Progress } | { "method": "stageDone", "params": StageDone } | { "method": "stored", "params": Stored } | { "method": "state", "params": State } | { "method": "unreadable", "params": Unreadable } | { "method": "warning", "params": Warning } | { "method": "acquireProgress", "params": AcquireProgress } | { "method": "acquired", "params": Acquired } | { "method": "finished", "params": Summary };
+
+/**
  * What a scan is doing, emitted per chunk of work rather than per
  * candidate (`A-EVENTS-NOT-POLLING`).
  *
@@ -318,7 +323,9 @@ findings: number, };
  */
 export type State = { 
 /**
- * `running`, `paused`, `cancelled` or `finished`.
+ * `running`, `paused`, `cancelled` or `finished`, and `failed` for a
+ * job that ended without an account of itself. The warning before it
+ * says why.
  */
 state: string, };
 

@@ -1,4 +1,4 @@
-import { theme } from '../contract';
+import type { ThemeModule } from './contract';
 
 /**
  * Retro: a green phosphor terminal of the mainframe era.
@@ -20,7 +20,7 @@ import { theme } from '../contract';
  * Only the large figures and the progress arcs glow. Yellow and red appear
  * when a run is paused or has failed, and at no other time.
  */
-export default theme({
+export default {
   id: 'retro',
   name: 'Retro',
   scheme: 'dark',
@@ -249,4 +249,4 @@ export default theme({
     up: '<path d="M4 1.5 6.5 4.5h-5z" fill="currentColor" shape-rendering="crispEdges"/>',
     down: '<path d="M4 4.5 1.5 1.5h5z" fill="currentColor" shape-rendering="crispEdges"/>',
   },
-});
+} satisfies ThemeModule;

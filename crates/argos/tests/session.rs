@@ -279,6 +279,47 @@ fn export_refuses_an_artifact_whose_bytes_changed_since_the_scan() {
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn export_writes_nothing_outside_its_destination() {
+    // A manifest is a file anybody can edit, and a session can come from
+    // somebody else. The names in it are joined to the destination.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let session = scanned(dir.path(), &["--previews"]);
+    let genuine = manifest_of(&session);
+    let destination = dir.path().join("kept").join("exported");
+    std::fs::create_dir_all(destination.parent().expect("a parent")).expect("create it");
+    let neighbour = dir.path().join("kept").join("mine.jpg");
+
+    for field in ["name", "preview"] {
+        for outside in ["../mine.jpg", neighbour.to_str().expect("a name in UTF-8")] {
+            std::fs::write(dir.path().join("mine.jpg"), b"planted").expect("plant a file");
+            std::fs::write(&neighbour, b"a file of the user").expect("write the neighbour");
+            let mut edited = genuine.clone();
+            edited["artifacts"][0][field] = outside.into();
+            std::fs::write(session.join("manifest.json"), edited.to_string())
+                .expect("write the edited manifest");
+
+            let output = Command::new(env!("CARGO_BIN_EXE_argos"))
+                .arg("export")
+                .arg("--from")
+                .arg(&session)
+                .arg("--to")
+                .arg(&destination)
+                .output()
+                .expect("run argos export");
+
+            assert!(!output.status.success(), "{field} {outside} was accepted");
+            assert_eq!(
+                std::fs::read(&neighbour).expect("the file beside the destination"),
+                b"a file of the user",
+                "{field} {outside} reached it"
+            );
+            assert!(!destination.exists(), "a refused export copies nothing");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn an_ambiguous_selection_is_refused_rather_than_guessed() {
     let dir = tempfile::tempdir().expect("temp dir");
     let session = scanned(dir.path(), &[]);

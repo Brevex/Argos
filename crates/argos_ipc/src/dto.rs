@@ -411,7 +411,9 @@ dto! {
 dto! {
     /// A run changed lifecycle state.
     pub struct State {
-        /// `running`, `paused`, `cancelled` or `finished`.
+        /// `running`, `paused`, `cancelled` or `finished`, and `failed` for a
+        /// job that ended without an account of itself. The warning before it
+        /// says why.
         pub state: String,
     }
 }

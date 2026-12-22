@@ -1,19 +1,12 @@
-<script lang="ts" module>
-  /**
-   * The two things this tool does to a drive: read it for pictures, or copy it
-   * so it never has to be read again.
-   */
-  export type Job = 'scan' | 'acquire';
-</script>
-
 <script lang="ts">
   /**
    * Which of the two jobs the button runs.
    *
-   * A choice rather than two screens: the drive and the destination are the
-   * same two questions either way, and only the words on them change. Equal
-   * weight, because neither job is the advanced one.
+   * A choice and not two screens: either job asks for a drive and for a
+   * destination, and only the words change. Both weigh the same, because
+   * neither is the advanced one.
    */
+  import type { Job } from '../lib/session.svelte';
   import Radio from './Radio.svelte';
 
   let {

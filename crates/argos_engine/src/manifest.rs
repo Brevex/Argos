@@ -109,9 +109,9 @@ impl Manifest {
     /// tool writes.
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, ReportError> {
         let path = dir.as_ref().join(MANIFEST_FILE);
-        let bytes = fs::read(&path).map_err(|source| ReportError::new(&path, source))?;
+        let bytes = fs::read(&path).map_err(|source| ReportError::reading(&path, source))?;
         serde_json::from_slice(&bytes)
-            .map_err(|source| ReportError::new(&path, io::Error::other(source)))
+            .map_err(|source| ReportError::reading(&path, io::Error::other(source)))
     }
 
     /// Writes this manifest into the directory `dir`, returning its path.
@@ -125,7 +125,7 @@ impl Manifest {
     /// Fails when the manifest cannot be serialized or written.
     pub fn write(&self, dir: impl AsRef<Path>) -> Result<PathBuf, ReportError> {
         let path = dir.as_ref().join(MANIFEST_FILE);
-        let into_err = |source| ReportError::new(&path, source);
+        let into_err = |source| ReportError::writing(&path, source);
         let file = File::create(&path).map_err(into_err)?;
         let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         serde_json::to_writer_pretty(&mut out, self)
