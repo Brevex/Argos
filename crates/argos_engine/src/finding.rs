@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::mem;
 use std::ops::Range;
 use std::time::SystemTime;
 
@@ -148,6 +149,41 @@ impl Spans {
         }
         self.0.insert(start, end);
         is_new
+    }
+
+    /// Adds what `bitmap` marks. Each of its bits stands for `unit` positions,
+    /// from `first` on and the lowest of a byte first.
+    pub(crate) fn add_marked(&mut self, first: u64, unit: u64, bitmap: &[u8]) {
+        let bits = bitmap
+            .iter()
+            .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1 == 1));
+        let mut run = first..first;
+        for (index, is_marked) in (0_u64..).zip(bits) {
+            if is_marked {
+                let start = first.saturating_add(index.saturating_mul(unit));
+                if run.end != start {
+                    self.add(mem::replace(&mut run, start..start));
+                }
+                run.end = start.saturating_add(unit);
+            }
+        }
+        self.add(run);
+    }
+
+    /// `extents` up to the first byte that is in the set.
+    pub(crate) fn before(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
+        let mut free = Vec::with_capacity(extents.len());
+        for &extent in extents {
+            let Range { start, end } = extent.into();
+            let until = self.first_in(start).min(end);
+            if until > start {
+                free.push(ByteRange::new(extent.start, until - start));
+            }
+            if until < end {
+                break;
+            }
+        }
+        free
     }
 
     /// The first position from `from` on that is in the set.
@@ -1036,6 +1072,26 @@ mod tests {
             }
         }
         assert_eq!(spans.0.len(), 2, "runs that touch are one");
+    }
+
+    #[test]
+    fn a_file_ends_before_the_first_byte_that_is_in_a_set() {
+        let file = |extents: &[(u64, u64)]| finding(Confidence::FsMetadata, extents).extents;
+        let set: Spans = [ByteRange::new(ByteOffset::new(100), 10)]
+            .into_iter()
+            .collect();
+        // The pieces of a file are not in the order of the medium.
+        for (extents, before) in [
+            (
+                vec![(200, 10), (95, 10), (300, 10)],
+                vec![(200, 10), (95, 5)],
+            ),
+            (vec![(200, 10), (105, 10), (300, 10)], vec![(200, 10)]),
+            (vec![(100, 1), (200, 10)], vec![]),
+            (vec![(110, 10), (90, 10)], vec![(110, 10), (90, 10)]),
+        ] {
+            assert_eq!(set.before(&file(&extents)), *file(&before), "{extents:?}");
+        }
     }
 
     #[test]

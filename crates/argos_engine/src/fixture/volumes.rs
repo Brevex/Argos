@@ -15,6 +15,7 @@
 )]
 
 use std::collections::BTreeSet;
+use std::ops::{Range, RangeInclusive};
 
 use crate::fs::apfs::fletcher64;
 
@@ -173,7 +174,7 @@ pub fn mbr(start_lba: u32, sectors: u32, type_byte: u8) -> Vec<u8> {
 /// A GPT disk of `len` bytes with a partition for each inclusive range of LBAs,
 /// and both copies of its header.
 #[must_use]
-pub fn gpt_image(len: usize, partitions: &[std::ops::RangeInclusive<u64>]) -> Vec<u8> {
+pub fn gpt_image(len: usize, partitions: &[RangeInclusive<u64>]) -> Vec<u8> {
     assert!(
         len.is_multiple_of(SECTOR),
         "gpt image length {len} must be a multiple of {SECTOR}"
@@ -821,6 +822,9 @@ pub const EXT4_JOURNAL_BLOCKS: usize = 11;
 /// fixtures.
 pub const EXT4_LEAF: usize = 19;
 
+/// The block that [`ext4_in_use`] writes its bitmap to.
+pub const EXT4_BITMAP: usize = 40;
+
 /// Where ext4 fixtures hold the inode of the deleted file: as it is today, and
 /// as the transaction that wrote the file and the one that deleted it left it.
 pub const EXT4_FILE_AT: usize = ext4_inode_at(EXT4_FILE);
@@ -932,6 +936,31 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
         image
     };
     file.place(image).into_bytes()
+}
+
+/// Makes `used` the blocks in use in the first group of `image`, an ext4
+/// fixture.
+///
+/// They are marked in the bitmap of the group. Its descriptor says where that
+/// is and how many blocks are free.
+pub fn ext4_in_use(image: &mut [u8], used: &[Range<usize>]) {
+    let end = image.len() / EXT4_BLOCK;
+    let mut bitmap = vec![0_u8; EXT4_BLOCK];
+    let mut free = 0_u16;
+    // The group begins with block 1. What would lie past the end of the volume
+    // is marked as well.
+    for bit in 0..EXT4_GROUP {
+        let block = bit + 1;
+        if block >= end || used.iter().any(|run| run.contains(&block)) {
+            bitmap[bit / 8] |= 1 << (bit % 8);
+        } else {
+            free += 1;
+        }
+    }
+    put(image, EXT4_BITMAP * EXT4_BLOCK, &bitmap);
+    let descriptor = 2 * EXT4_BLOCK;
+    put(image, descriptor, &(EXT4_BITMAP as u32).to_le_bytes());
+    put(image, descriptor + 12, &free.to_le_bytes());
 }
 
 /// The extent tree of the journal, which its inode has and the superblock

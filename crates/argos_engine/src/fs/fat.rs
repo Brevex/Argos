@@ -470,19 +470,7 @@ impl Fat {
         let mut first = 2;
         for extent in held.map(|place| place.extents).unwrap_or_default() {
             read_pieces(src, &[extent.start.get()], extent.len, |at, piece| {
-                for (byte, bits) in (at..).zip(piece) {
-                    let cluster = first + byte * 8;
-                    if *bits == 0xFF {
-                        taken.add(cluster..cluster + 8);
-                        continue;
-                    }
-                    for cluster in (0..8)
-                        .filter(|bit| bits >> bit & 1 == 1)
-                        .map(|bit| cluster + bit)
-                    {
-                        taken.add(cluster..cluster + 1);
-                    }
-                }
+                taken.add_marked(first + at * 8, 1, piece);
                 true
             });
             first += extent.len * 8;

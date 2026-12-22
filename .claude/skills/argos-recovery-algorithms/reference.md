@@ -55,19 +55,35 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 
 ## Spec: the content of a deleted file
 
-Metadata names the pieces of a file, and every reader puts them together by the same two rules:
+Metadata names the pieces of a file, and what of them is its content follows from the same rules
+everywhere:
 
 - **The file ends at the size its metadata states.** A filesystem allots whole blocks, clusters or
   sectors, and what follows the file in the last one was never part of it. Included, it gives the
   recovered file another digest than the original has.
-- **It also ends before the first gap**: a hole, space allotted and never written, or a piece that is
-  not on the medium as it is in the file, because it is compressed, encrypted or on another device.
-  What follows a gap would move to where it never was in the file. What comes before it is reported,
-  and the size says how much is missing.
+- **It also ends before the first gap**: a hole, space allotted and never written, or a piece that
+  is not on the medium as it is in the file, because it is compressed, encrypted or on another
+  device. What follows a gap would move to where it never was in the file. What comes before it is
+  reported, and the size says how much is missing.
+- **And before the first byte that another file wrote since.** The place of a deleted file goes to
+  the next one that needs room, and its metadata names it all the same. So a reader also says which
+  bytes the files that exist have. Of files that were deleted one after another, the place holds
+  what the last one wrote.
+- **An image that ends exactly where the metadata says the file does proves the place.** One of the
+  two is in the metadata and the other in the bytes, so those bytes are the file's own, whoever else
+  had their place before or was given it since. Any other file ends before them.
 
-A sector of the metadata that does not read costs the structures it held and no other. A disk that is
-failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep of
-the surface has already put it in the manifest.
+A file with nothing left is counted and not reported. One whose image breaks off, or reaches past
+what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
+only some of what follows the image keeps its tier, and the size says how much is missing.
+
+Only the volume of a file is asked what is in use. Two limits remain. APFS and btrfs do not say it
+yet. And an image shorter than the file proves nothing, for the same cameras: when the file that
+took the place has left no metadata, its picture goes under the name of the older one.
+
+A sector of the metadata that does not read costs the structures it held and no other. A disk that
+is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
+of the surface has already put it in the manifest.
 
 ## Spec: NTFS deleted-file recovery
 
@@ -95,6 +111,9 @@ the surface has already put it in the manifest.
   part ended. Otherwise the file ends there.
 - A file also ends where writing did, which is its valid size. A compressed file ends before its
   first unit with a hole in it, because that is how a unit with compressed bytes is told.
+- **What is in use** are the clusters of the records in use, up to where each of those files was
+  written. `$Bitmap` lists them as well, but a later format can have written over it, and noise in its
+  place would cut files at random.
 - **Orphaned records** are those outside the `$MFT` and the mirror of the volume they lie in. After
   a format the new `$MFT` is elsewhere and the old records stay where they were. They are resolved
   against the volume that covers them. Where none does, they are reported as lost files, with their
@@ -145,6 +164,10 @@ the surface has already put it in the manifest.
 - **What is reported.** The copies of inode-table blocks are gone through from the newest
   transaction, and a file is reported once, as it was the last time it had content. Its inode number
   follows from the group and the place of the block in that group's table.
+- **What is in use** is in the bitmap of each group, and is read for the groups that deleted files lie
+  in. The descriptor of a group has the number of its free blocks. When the bitmap has another, one of
+  the two was written over or is older, and nothing is taken from either. Both are read as a replay of
+  the journal would leave them.
 - **Times.** Creation is `i_crtime`, which only inodes of more than 128 bytes have, and never
   `i_ctime`, which any change sets. Two bits of the field beside each time carry it past 2038. A
   freed inode dates the deletion: `i_dtime`, or `i_ctime` while `i_dtime` still links the inodes whose

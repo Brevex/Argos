@@ -545,6 +545,124 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     );
 }
 
+/// What a deleted file had goes to the next one that needs room. The picture
+/// that is there then is not the deleted file's, and gets no name from it.
+#[test]
+fn a_deleted_file_is_not_given_what_another_has_now() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let (cluster, block) = (volumes::NTFS_CLUSTER, volumes::EXT4_BLOCK);
+
+    let now = volumes::FilePlan::new("now.jpg", 40 * cluster, picture.len());
+    let now = now.with_content(picture.clone());
+    let mut ntfs = volumes::NtfsVolume::new(CHUNK * 6);
+    let record = ntfs.hold(volumes::NtfsRecord::live("now.jpg"), &now);
+    ntfs.add(record);
+    let before = volumes::NtfsRecord::deleted("before.jpg");
+    ntfs.add(before.stream("", &[(40, 4)], 4 * cluster as u64));
+
+    let before = volumes::FilePlan::new("before.jpg", 64 * block, 16 * block);
+    let mut ext4 = volumes::ext4_volume(CHUNK * 6, &before);
+    ext4[64 * block..][..picture.len()].copy_from_slice(&picture);
+    volumes::ext4_in_use(&mut ext4, &[1..20, 64..72]);
+
+    for image in [ntfs.into_bytes(), ext4] {
+        let (artifacts, report) = scan(&image);
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(artifacts[0].finding.name, None);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn of_the_files_that_had_one_place_the_last_to_write_there_has_what_it_holds() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let cluster = volumes::NTFS_CLUSTER;
+    let last = volumes::FilePlan::new("last.jpg", 40 * cluster, picture.len());
+    let last = last.with_content(picture.clone());
+    for is_listed_first in [true, false] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+        let last = volume.hold(volumes::NtfsRecord::deleted("last.jpg"), &last);
+        let before = volumes::NtfsRecord::deleted("before.jpg");
+        let before = before.stream("", &[(40, 4)], 4 * cluster as u64);
+        let mut records = [last, before];
+        if !is_listed_first {
+            records.reverse();
+        }
+        for record in records {
+            volume.add(record);
+        }
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("last.jpg"));
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+/// A file can have been given blocks and not have written to them yet. What the
+/// deleted one left there is its own when the size agrees. When it does not,
+/// the picture is as whole and nobody knows whose it is.
+#[test]
+fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let block = volumes::EXT4_BLOCK;
+    let mut appended = picture.clone();
+    appended.resize(8 * block, 0x5A);
+    for (content, name) in [(&picture, Some("photo.jpg")), (&appended, None)] {
+        let file = volumes::FilePlan::new("photo.jpg", 64 * block, content.len());
+        let file = file.with_content(content.clone());
+        let mut image = volumes::ext4_volume(CHUNK * 6, &file);
+        volumes::ext4_in_use(&mut image, &[1..20, 66..72]);
+
+        let (artifacts, _) = scan(&image);
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), name);
+        assert_eq!(artifacts[0].bytes, picture);
+    }
+}
+
+#[test]
+fn a_deleted_file_ends_before_the_first_bytes_of_another() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let clusters = picture.len().div_ceil(cluster);
+    // Some cameras append to their pictures.
+    let mut appended = picture.clone();
+    appended.resize((clusters + 3) * cluster, 0x5A);
+    for (content, kept, confidence) in [
+        (picture, 3, Confidence::PartialOrThumbnail),
+        // All of the picture is there.
+        (appended, clusters + 1, Confidence::FsMetadata),
+    ] {
+        let len = content.len();
+        let file = volumes::FilePlan::new("photo.jpg", 40 * cluster, len);
+        let file = file.with_content(content.clone());
+        let other = volumes::FilePlan::new("other.jpg", (40 + kept) * cluster, cluster);
+        let other = other.with_content(vec![0xFF; cluster]);
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        for (record, file) in [
+            (volumes::NtfsRecord::deleted("photo.jpg"), &file),
+            (volumes::NtfsRecord::live("other.jpg"), &other),
+        ] {
+            let record = volume.hold(record, file);
+            volume.add(record);
+        }
+
+        let (artifacts, _) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
+        assert_eq!(artifacts[0].finding.confidence, confidence);
+        assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
+        assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
+    }
+}
+
 #[test]
 fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     // An ext4 volume formatted as NTFS, which writes its first 8 KiB. The

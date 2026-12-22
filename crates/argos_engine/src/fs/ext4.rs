@@ -12,14 +12,15 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Bound, Range};
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, FsKind, Pieces, Volume, each_once, read_at, u16_le, u32_be, u32_le, unix_time,
+    DeletedFile, Files, FsKind, Pieces, Volume, each_once, read_at, u16_le, u32_be, u32_le,
+    unix_time,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
@@ -34,6 +35,10 @@ const INCOMPAT_64BIT: u32 = 0x80;
 
 /// Size of the superblock structure in bytes.
 const SUPERBLOCK_BYTES: usize = 1024;
+
+/// What a descriptor says of its group (`bg_flags`): that nobody has written its
+/// block bitmap yet, because all it could mark is the group's own tables.
+const GROUP_BLOCK_UNINIT: u16 = 0x2;
 
 /// Inode of the root directory.
 const ROOT_INODE: u32 = 2;
@@ -225,11 +230,15 @@ impl Ext4 {
         Volume::residual(FsKind::Ext4, self.volume_offset, bytes, self.block_bytes)
     }
 
-    /// How many groups the volume has. The last may be a short one, and what
-    /// lies before the first superblock's block is in none.
+    /// The block that group 0 begins with. In blocks of 1 KiB, the boot code has
+    /// the one before.
+    fn first_block(&self) -> u64 {
+        u64::from(self.block_bytes == SUPERBLOCK_OFFSET)
+    }
+
+    /// How many groups the volume has. The last may be a short one.
     fn groups(&self) -> u64 {
-        let first_block = u64::from(self.block_bytes == SUPERBLOCK_OFFSET);
-        let blocks = self.block_count.saturating_sub(first_block);
+        let blocks = self.block_count.saturating_sub(self.first_block());
         blocks.div_ceil(u64::from(self.blocks_per_group))
     }
 
@@ -263,18 +272,91 @@ impl Ext4 {
 
     /// First block of the inode table of group `group`.
     fn inode_table_block<R: Read + Seek>(&self, src: &mut R, group: u32) -> Option<u64> {
-        let from_first = u64::from(group) * u64::from(self.descriptor_bytes);
-        let at = self.block_at(self.descriptors)?.checked_add(from_first)?;
-        let mut buf = Vec::new();
-        if !read_at(src, at.get(), self.descriptor_bytes.into(), &mut buf) {
-            return None;
-        }
+        let descriptor = self.descriptor(src, group.into(), |block| self.block_at(block))?;
         // Only a descriptor of 64 bytes has room for the high half.
-        let high = u32_le(&buf, 40).unwrap_or(0);
-        Some(u64::from(u32_le(&buf, 8)?) | (u64::from(high) << 32))
+        let high = u32_le(&descriptor, 40).unwrap_or(0);
+        Some(u64::from(u32_le(&descriptor, 8)?) | (u64::from(high) << 32))
     }
 
-    /// The deleted files the journal still describes, the last to change first.
+    /// The descriptor of group `group`. `place` says where to read a block.
+    fn descriptor<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        group: u64,
+        place: impl Fn(u64) -> Option<ByteOffset>,
+    ) -> Option<Vec<u8>> {
+        let from_first = group.checked_mul(self.descriptor_bytes.into())?;
+        let block = place(self.descriptors + from_first / self.block_bytes)?;
+        let at = block.checked_add(from_first % self.block_bytes)?;
+        let mut descriptor = Vec::new();
+        let len = usize::from(self.descriptor_bytes);
+        read_at(src, at.get(), len, &mut descriptor).then_some(descriptor)
+    }
+
+    /// The bitmap of the blocks of group `group`, when there is one and it is
+    /// the volume's own.
+    ///
+    /// The descriptor has the number of the free ones, and both change
+    /// together. A bitmap with another number was written over, or the
+    /// descriptor is a copy from the day the volume was made.
+    fn block_bitmap<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        group: u64,
+        place: impl Fn(u64) -> Option<ByteOffset>,
+    ) -> Option<Vec<u8>> {
+        let descriptor = self.descriptor(src, group, &place)?;
+        if u16_le(&descriptor, 18)? & GROUP_BLOCK_UNINIT != 0 {
+            return None;
+        }
+        let high = u32_le(&descriptor, 32).unwrap_or(0);
+        let block = u64::from(u32_le(&descriptor, 0)?) | (u64::from(high) << 32);
+        let high = u16_le(&descriptor, 44).unwrap_or(0);
+        let free = u64::from(u16_le(&descriptor, 12)?) | (u64::from(high) << 16);
+
+        let per_group = u64::from(self.blocks_per_group);
+        let before = self.first_block() + group * per_group;
+        let blocks = self.block_count.saturating_sub(before).min(per_group);
+        let mut bitmap = Vec::new();
+        let len = usize::try_from(per_group.div_ceil(8)).ok()?;
+        if !read_at(src, place(block)?.get(), len, &mut bitmap) {
+            return None;
+        }
+        let bits = bitmap
+            .iter()
+            .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1));
+        let zeros = (0..blocks).zip(bits).filter(|(_, bit)| *bit == 0);
+        (zeros.count() as u64 == free).then_some(bitmap)
+    }
+
+    /// What is in use of the groups that `files` lie in.
+    fn in_use<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        journal: &Journal,
+        files: &[DeletedFile],
+    ) -> Spans {
+        let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
+        let held: Spans = files.iter().flat_map(|file| file.extents.clone()).collect();
+        let group_bytes = u64::from(self.blocks_per_group) * self.block_bytes;
+        let first = self.volume_offset.get() + self.first_block() * self.block_bytes;
+
+        let mut in_use = Spans::default();
+        let mut at = held.first_in(first);
+        while at < medium_len {
+            let group = (at - first) / group_bytes;
+            let start = first + group * group_bytes;
+            let place = |block| journal.today(block, |block| self.block_at(block));
+            if let Some(bitmap) = self.block_bitmap(src, group, place) {
+                in_use.add_marked(start, self.block_bytes, &bitmap);
+            }
+            at = held.first_in(start + group_bytes);
+        }
+        in_use
+    }
+
+    /// The deleted files the journal still describes, the last to change first,
+    /// and what is in use around them.
     ///
     /// Every transaction leaves a copy of each block it changed, so the blocks
     /// of the inode tables are in the journal as they were at several moments.
@@ -283,12 +365,12 @@ impl Ext4 {
     ///
     /// Numbers of inodes are given out again, each time with another
     /// generation. The two together are one file.
-    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Files {
         let mut budget = MAX_TREE_ENTRIES;
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let blocks = self.journal_blocks(src, &mut budget);
         let Some(journal) = blocks.and_then(|blocks| Journal::read(src, &blocks, block_len)) else {
-            return Vec::new();
+            return Files::default();
         };
         let tables = self.inode_tables(src);
         let inode_len = usize::from(self.inode_bytes);
@@ -343,7 +425,10 @@ impl Ext4 {
                 name_files(&mut found, &owners, &block, copy.transaction);
             }
         }
-        found
+        Files {
+            in_use: self.in_use(src, &journal, &found),
+            deleted: found,
+        }
     }
 
     /// Where the blocks of the journal lie, the first of which is its
@@ -652,6 +737,17 @@ impl Journal {
         older.last().filter(|copy| copy.block == block)
     }
 
+    /// Where `block` is as it is today: in its place, which `place` says, unless
+    /// a replay would write it.
+    fn today(&self, block: u64, place: impl Fn(u64) -> Option<ByteOffset>) -> Option<ByteOffset> {
+        let last = self.copy(block, TODAY);
+        let first = self.first_not_in_place.unwrap_or(TODAY);
+        match last.filter(|copy| copy.transaction >= first) {
+            Some(copy) => Some(copy.at),
+            None => place(block),
+        }
+    }
+
     /// The transactions in which `state` is what the block was or was to become,
     /// up to the one that changed it next. They end where the log has lost some,
     /// on either side.
@@ -667,21 +763,17 @@ impl Journal {
     /// Every block the journal has a copy of, as it is today and then as the
     /// copies have it, the newest first.
     ///
-    /// `place` says where a block belongs. What is there is today's state,
-    /// except for what a replay would write.
+    /// `place` says where a block belongs.
     fn states(&self, place: impl Fn(u64) -> Option<ByteOffset>) -> Vec<Copied> {
         let of_one_block = self.copies.chunk_by(|one, next| one.block == next.block);
         let mut states: Vec<Copied> = of_one_block
             .filter_map(|copies| {
-                let mut today = *copies.last()?;
-                if self
-                    .first_not_in_place
-                    .is_none_or(|first| today.transaction < first)
-                {
-                    today.at = place(today.block)?;
-                }
-                today.transaction = TODAY;
-                Some(today)
+                let block = copies.first()?.block;
+                Some(Copied {
+                    block,
+                    transaction: TODAY,
+                    at: self.today(block, &place)?,
+                })
             })
             .collect();
         states.extend(&self.copies);

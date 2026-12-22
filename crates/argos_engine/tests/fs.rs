@@ -11,15 +11,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXFAT_TABLE_AT,
-    EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_GROUP,
-    EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume,
-    FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE,
-    NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container,
-    apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset, btrfs_reseal,
-    btrfs_superblock, btrfs_volume, btrfs_volume_compressed, btrfs_volume_striped_data,
-    exfat_checksum, ext4_directory, ext4_superblock, ext4_volume, ext4_volume_with_journal,
-    gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume, truncated, usn_deletion, with_u16_le,
-    with_u32_le, zero_filled,
+    EXT4_BITMAP, EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT,
+    EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FAT32_TABLE_AT, FatFile,
+    FatVolume, FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT,
+    NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR,
+    apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
+    btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
+    btrfs_volume_striped_data, exfat_checksum, ext4_directory, ext4_in_use, ext4_superblock,
+    ext4_volume, ext4_volume_with_journal, gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume,
+    truncated, usn_deletion, with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::Btrfs;
@@ -27,7 +27,7 @@ use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::Fat;
 use argos_engine::fs::ntfs::{self, LostFile, Ntfs};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
-use argos_engine::fs::{DeletedFile, FsKind};
+use argos_engine::fs::{DeletedFile, Files, FsKind};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -59,18 +59,27 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
     );
 }
 
-/// What each reader finds deleted in the volume at the start of `image`.
-fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
+/// What the volume at the start of `image` says about its files.
+fn ntfs_files(image: &[u8]) -> Files {
     let mut src = Cursor::new(image);
     let fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
     let deletions = fs.change_journal(&mut src);
     fs.recover_deleted(&mut src, &deletions)
 }
 
-fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
+fn ext4_files(image: &[u8]) -> Files {
     let mut src = Cursor::new(image);
     let fs = Ext4::locate(&mut src, EXT4_ANCHOR).expect("an ext4 volume");
     fs.recover_deleted(&mut src)
+}
+
+/// What each reader finds deleted in the volume at the start of `image`.
+fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
+    ntfs_files(image).deleted
+}
+
+fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
+    ext4_files(image).deleted
 }
 
 fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
@@ -78,6 +87,12 @@ fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
     let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
     let live = fs.live(&mut src);
     fs.recover_deleted(&mut src, &live)
+}
+
+/// The units of `unit` bytes, clusters or blocks, that `files` says are in use.
+fn units_in_use(files: &Files, unit: usize, image: &[u8]) -> Vec<usize> {
+    let is_used = |index: &usize| files.in_use.has((index * unit) as u64);
+    (0..image.len() / unit).filter(is_used).collect()
 }
 
 /// Where a volume at the start of a medium has its first superblock.
@@ -144,12 +159,12 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let image = ntfs_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, NTFS_FILE_AT - NTFS_RECORD);
     let ntfs = Ntfs::locate(&mut src, start).expect("NTFS");
-    let from_ntfs = ntfs.recover_deleted(&mut src, &[]);
+    let from_ntfs = ntfs.recover_deleted(&mut src, &[]).deleted;
 
     let image = ext4_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, 11 * EXT4_BLOCK);
     let ext4 = Ext4::locate(&mut src, EXT4_ANCHOR).expect("ext4");
-    let from_ext4 = ext4.recover_deleted(&mut src);
+    let from_ext4 = ext4.recover_deleted(&mut src).deleted;
 
     let image = btrfs_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, btrfs_node_offset(2));
@@ -374,7 +389,7 @@ fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
             assert_eq!(held(&image, &extents), file.content);
             let size = file.content.len() as u64;
             let expected = ntfs_file(&file.name, record_at, size, extents.to_vec());
-            assert_eq!(fs.recover_deleted(&mut src, &[]), [expected]);
+            assert_eq!(fs.recover_deleted(&mut src, &[]).deleted, [expected]);
         }
     }
 }
@@ -470,6 +485,34 @@ fn an_ntfs_file_ends_where_its_own_bytes_do() {
         let extents = vec![from_cluster(40, len)];
         assert_eq!(found, [ntfs_file("photo.jpg", NTFS_FILE_AT, size, extents)]);
     }
+}
+
+#[test]
+fn the_clusters_an_ntfs_file_wrote_are_in_use() {
+    let cluster = NTFS_CLUSTER as u64;
+    let live = NtfsRecord::live;
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    for record in [
+        // Nothing was written yet to the last of these.
+        live("half.jpg").part("", 0, &[(40, 4)], 4 * cluster, 3 * cluster),
+        live("holed.jpg").stream("", &[(50, 1), (NTFS_HOLE, 2), (60, 1)], 4 * cluster),
+        // Three clusters hold what sixteen would.
+        live("packed.txt")
+            .stream("", &[(70, 3), (NTFS_HOLE, 13)], 16 * cluster)
+            .compressed(),
+        // Its own record holds it, in the clusters of the `$MFT`.
+        live("small.txt").attribute(0x80, &[7; 200]),
+        NtfsRecord::deleted("gone.jpg").stream("", &[(80, 2)], 2 * cluster),
+    ] {
+        volume.add(record);
+    }
+    let image = volume.into_bytes();
+
+    let used = units_in_use(&ntfs_files(&image), NTFS_CLUSTER, &image);
+
+    // The third is `$Bitmap`, and `$MFTMirr` is the last but one.
+    let mirror = NTFS_VOLUME / NTFS_CLUSTER - 2;
+    assert_eq!(used, [3, 40, 41, 42, 50, 60, 70, 71, 72, mirror]);
 }
 
 #[test]
@@ -1016,6 +1059,59 @@ fn an_ext4_file_is_deleted_when_the_volume_has_it_no_more() {
     assert_eq!(from_ext4(&dirty), deleted);
 }
 
+/// The blocks that the ext4 volume in `image` says are in use.
+fn ext4_blocks_in_use(image: &[u8]) -> Vec<usize> {
+    units_in_use(&ext4_files(image), EXT4_BLOCK, image)
+}
+
+/// The block of the group descriptors.
+const EXT4_DESCRIPTORS: usize = 2;
+
+#[test]
+fn an_ext4_volume_says_which_of_its_blocks_are_in_use() {
+    let (mut image, _) = ext4_with_a_deleted_file();
+    ext4_in_use(&mut image, &[20..30, 40..41]);
+    let used: Vec<usize> = (20..30).chain([40]).collect();
+    assert_eq!(ext4_blocks_in_use(&image), used);
+
+    // The descriptor counts other blocks than the bitmap has: one of the two
+    // was written over, or is older.
+    let bitmap_at = EXT4_BITMAP * EXT4_BLOCK;
+    let overwritten = with_u32_le(&image, bitmap_at, 0x5A5A_5A5A);
+    assert!(ext4_blocks_in_use(&overwritten).is_empty());
+
+    // The group says that nobody has written its bitmap.
+    let flags_at = EXT4_DESCRIPTORS * EXT4_BLOCK + 18;
+    let unwritten = with_u16_le(&image, flags_at, 2);
+    assert!(ext4_blocks_in_use(&unwritten).is_empty());
+}
+
+#[test]
+fn the_blocks_in_use_are_those_a_replay_would_leave() {
+    let (mut image, _) = ext4_with_a_deleted_file();
+    ext4_in_use(&mut image, &[20..21, 40..41]);
+    let mut newer = image.clone();
+    ext4_in_use(&mut newer, &[30..31, 50..51]);
+
+    // Of the two copies of the root directory, which each transaction lists
+    // second, one becomes the descriptors' and the other the bitmap's.
+    for (block, listed_at, copy) in [(EXT4_DESCRIPTORS, 1, 3), (EXT4_BITMAP, 5, 7)] {
+        let tag = u32::try_from(block).expect("a small volume");
+        let tag_at = (EXT4_JOURNAL + listed_at) * EXT4_BLOCK + 44;
+        image = with_u32_le(&image, tag_at, tag.swap_bytes());
+        let newer = &newer[block * EXT4_BLOCK..][..EXT4_BLOCK];
+        image[(EXT4_JOURNAL + copy) * EXT4_BLOCK..][..EXT4_BLOCK].copy_from_slice(newer);
+    }
+    assert_eq!(ext4_blocks_in_use(&image), [20, 40]);
+
+    // The volume was not unmounted, and both transactions wait for a replay.
+    for field in [24, 28] {
+        let at = EXT4_JOURNAL * EXT4_BLOCK + field;
+        image = with_u32_le(&image, at, 1_u32.swap_bytes());
+    }
+    assert_eq!(ext4_blocks_in_use(&image), [30, 50]);
+}
+
 #[test]
 fn an_ext4_file_comes_back_as_it_was_last() {
     // The second transaction made the file shorter instead of deleting it.
@@ -1323,7 +1419,7 @@ fn an_ext4_volume_is_found_after_a_format_wrote_over_its_start() {
     let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
     assert_eq!(volume.range, whole);
     assert_eq!(volume.allocation_bytes, EXT4_BLOCK as u64);
-    assert_eq!(fs.recover_deleted(&mut src), deleted);
+    assert_eq!(fs.recover_deleted(&mut src).deleted, deleted);
 }
 
 #[test]

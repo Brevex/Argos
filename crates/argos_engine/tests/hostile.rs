@@ -113,7 +113,7 @@ fn read_ntfs(medium: &[u8]) {
     };
     let deletions = volume.change_journal(src);
     let _ = volume.created(src, volumes::NTFS_FILE);
-    let files = volume.recover_deleted(src, &deletions);
+    let files = volume.recover_deleted(src, &deletions).deleted;
     check_files(&files, medium);
     let records: BTreeSet<_> = files.iter().map(|file| file.source_object).collect();
     assert_eq!(records.len(), files.len(), "one record reported twice");
@@ -190,7 +190,7 @@ fn ntfs_volumes_and_records() {
 fn read_ext4(medium: &[u8]) {
     let src = &mut Metered::new(medium);
     if let Some(volume) = ext4::Ext4::locate(src, ByteOffset::new(1024)) {
-        check_files(&volume.recover_deleted(src), medium);
+        check_files(&volume.recover_deleted(src).deleted, medium);
     }
 }
 
@@ -239,7 +239,11 @@ fn ext4_volumes() {
     const BLOCK: usize = volumes::EXT4_BLOCK;
     let whole = blank(&[(20 * BLOCK, 2 * BLOCK), (30 * BLOCK, BLOCK)]);
     let scattered = blank(&[20, 22, 24, 26, 28].map(|block| (block * BLOCK, BLOCK)));
-    let inputs = [whole, scattered].map(|file| volumes::ext4_volume(64 * BLOCK, &file).into());
+    let inputs = [whole, scattered].map(|file| {
+        let mut volume = volumes::ext4_volume(64 * BLOCK, &file);
+        volumes::ext4_in_use(&mut volume, &[1..20, 21..23]);
+        volume.into()
+    });
     withstands(read_ext4, 1, inputs);
     withstands(
         read_ext4,

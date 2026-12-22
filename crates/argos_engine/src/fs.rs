@@ -113,6 +113,16 @@ impl Volume {
     }
 }
 
+/// What the metadata of a volume says about its files.
+#[derive(Debug, Default)]
+pub struct Files {
+    /// Those that are deleted.
+    pub deleted: Vec<DeletedFile>,
+    /// Bytes of the medium that others have today. Where a deleted file lay, one
+    /// of these can have written since.
+    pub in_use: Spans,
+}
+
 /// A deleted file recovered from filesystem metadata.
 ///
 /// `Debug` redacts the name: names read off a medium are identifying content

@@ -26,8 +26,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DeletedFile, FsKind, Pieces, SECTOR, Volume, array, each_once, read_at, read_pieces, u16_le,
-    u32_le, u64_le, utf16le_name,
+    DeletedFile, Files, FsKind, Pieces, SECTOR, Volume, array, each_once, read_at, read_pieces,
+    u16_le, u32_le, u64_le, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
 
@@ -55,6 +55,9 @@ const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
 
 /// Name of the stream that is a file's content.
 const CONTENT: &str = "";
+
+/// Number of the record of the `$MFT` itself.
+const TABLE_RECORD: u64 = 0;
 
 /// The file whose stream [`JOURNAL_STREAM`] is the change journal.
 const JOURNAL_FILE: &str = "$UsnJrnl";
@@ -199,7 +202,7 @@ impl Ntfs {
             let parts = mem::take(&mut mft.parts);
             self.mft = mft.extents(&self);
             for part in parts {
-                if !self.go_on(src, &mut mft, 0, part, CONTENT) {
+                if !self.go_on(src, &mut mft, TABLE_RECORD, part, CONTENT) {
                     break;
                 }
                 self.mft = mft.extents(&self);
@@ -263,20 +266,25 @@ impl Ntfs {
         part == own || read().is_some_and(|part| record.absorb(part, own))
     }
 
-    /// Every file the `$MFT` marks deleted. Those that one of `deletions` is
-    /// about, which are what [`Ntfs::change_journal`] returns, say when it was.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        deletions: &[UsnDeletion],
-    ) -> Vec<DeletedFile> {
+    /// Every file the `$MFT` marks deleted, and the clusters of the others.
+    /// Those that one of `deletions` is about, which are what
+    /// [`Ntfs::change_journal`] returns, say when it was.
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, deletions: &[UsnDeletion]) -> Files {
         // A record has one file after another, and describes the last of them.
         let last: HashMap<u64, &UsnDeletion> = deletions
             .iter()
             .map(|deletion| (deletion.record, deletion))
             .collect();
-        let mut found = Vec::new();
+        let mut files = Files::default();
         self.each_file(src, CONTENT, |number, record| {
+            // What a record holds itself lies in the clusters of the table.
+            if !record.is_deleted
+                && number != TABLE_RECORD
+                && let Content::Clusters(stream) = &record.content
+            {
+                let held = stream.pieces(self, stream.written).into_iter();
+                files.in_use.extend(held.map(|(_, piece)| piece));
+            }
             if record.is_deleted && record.is_of_a_file() {
                 let deletion = last.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
@@ -285,11 +293,11 @@ impl Ntfs {
                     file.timestamps.deleted = deletion.timestamp;
                     file.name.get_or_insert_with(|| deletion.name.clone());
                 }
-                found.push(file);
+                files.deleted.push(file);
             }
             true
         });
-        found
+        files
     }
 
     /// Hands every record in the `$MFT` that is not a part of another to `take`,
@@ -375,7 +383,7 @@ impl Ntfs {
             let is_journal = record.name.is_some_and(|name| name.name == JOURNAL_FILE);
             if is_journal && let Content::Clusters(stream) = record.content {
                 // Its front is a hole, because Windows trims the oldest events.
-                let pieces = stream.pieces(self).into_iter();
+                let pieces = stream.pieces(self, stream.readable(self)).into_iter();
                 journal = pieces.map(|(_, piece)| piece).collect();
             }
             !is_journal
@@ -744,11 +752,15 @@ pub struct Run {
 }
 
 impl Stream {
-    /// Where the value lies on the medium, holes left out, each piece with
-    /// where it begins in the value.
-    fn pieces(&self, volume: &Ntfs) -> Vec<(u64, ByteRange)> {
+    /// Bytes of the value that the medium holds as they are, from its start.
+    fn readable(&self, volume: &Ntfs) -> u64 {
         let plain = self.plain().saturating_mul(volume.cluster_bytes);
-        let end = self.size.min(self.written).min(plain);
+        self.size.min(self.written).min(plain)
+    }
+
+    /// Where the value lies on the medium up to `end`, holes left out, each
+    /// piece with where it begins in the value.
+    fn pieces(&self, volume: &Ntfs, end: u64) -> Vec<(u64, ByteRange)> {
         let mut pieces = Vec::with_capacity(self.runs.len());
         let mut cluster = self.covers.start;
         for run in &self.runs {
@@ -905,7 +917,7 @@ impl Record {
             Content::Resident(pieces) => pieces.clone(),
             Content::Clusters(stream) => {
                 let mut content = Pieces::of(stream.size);
-                for (at, piece) in stream.pieces(volume) {
+                for (at, piece) in stream.pieces(volume, stream.readable(volume)) {
                     content.push(at, piece);
                 }
                 content.extents
