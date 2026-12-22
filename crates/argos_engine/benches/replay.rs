@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use argos_engine::carve::reassemble::{self, Broken, Cost, Limits};
 use argos_engine::carve::{Scratch, blocks};
-use argos_engine::finding::{ByteOffset, Format};
+use argos_engine::finding::{ByteOffset, Format, Spans};
 
 /// Fragment grid the search steps on, and the medium's allocation unit.
 const BLOCK: usize = blocks::BLOCK_BYTES;
@@ -304,7 +304,7 @@ fn time_walk(
             &mut src,
             broken,
             blocks,
-            &[],
+            &Spans::default(),
             medium_len,
             limits(ceiling),
             &mut scratch,

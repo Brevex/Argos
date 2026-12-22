@@ -13,7 +13,7 @@
 //! Layout from Microsoft's FAT32 File System Specification 1.03 and from its
 //! exFAT file system specification.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::Range;
@@ -23,7 +23,7 @@ use super::{
     DeletedFile, FsKind, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le, u32_le, u64_le,
     unix_time, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -319,7 +319,7 @@ impl Fat {
         let last = if is_cleared { 2 } else { 3 };
         let mut proof = 1;
         let mut found = Vec::new();
-        let mut settled = Clusters::default();
+        let mut settled = Spans::default();
         for _ in 0..MAX_ROUNDS {
             let before = found.len();
             lost.retain(|file| {
@@ -363,7 +363,7 @@ impl Fat {
     /// The clusters past the first 65,536 where an image may begin and that no
     /// file uses, each behind the lower half of its number. Only FAT32 states
     /// those numbers in halves.
-    fn by_half(&self, images: &[ByteOffset], taken: &Clusters) -> BTreeSet<(u64, u64)> {
+    fn by_half(&self, images: &[ByteOffset], taken: &Spans) -> BTreeSet<(u64, u64)> {
         let images = images.iter().filter(|_| self.kind == FsKind::Fat32);
         let clusters = images.filter_map(|at| {
             let within = at.get().checked_sub(self.data_at)?;
@@ -377,7 +377,7 @@ impl Fat {
 
     /// Where the content of `file` lies if it begins in cluster `first`, around
     /// the clusters in `taken`. `None` when nothing says.
-    fn content(&self, file: &Listed, first: u64, table: &Table, taken: &Clusters) -> Option<Place> {
+    fn content(&self, file: &Listed, first: u64, table: &Table, taken: &Spans) -> Option<Place> {
         let end = self.numbers().end;
         if !self.numbers().contains(&first) {
             return None;
@@ -457,20 +457,15 @@ impl Fat {
 
     /// The clusters that hold something: in exFAT those that `bitmap` says, and
     /// in FAT32 those that the table has an entry for.
-    fn in_use<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        table: &Table,
-        bitmap: Option<&Listed>,
-    ) -> Clusters {
-        let mut taken = Clusters::default();
+    fn in_use<R: Read + Seek>(&self, src: &mut R, table: &Table, bitmap: Option<&Listed>) -> Spans {
+        let mut taken = Spans::default();
         if self.kind == FsKind::Fat32 {
             for link in &table.0 {
                 taken.add(link.run.clone());
             }
         }
         let Some(bitmap) = bitmap else { return taken };
-        let held = self.content(bitmap, bitmap.first, table, &Clusters::default());
+        let held = self.content(bitmap, bitmap.first, table, &Spans::default());
         // The cluster that the first bit of the next piece is about.
         let mut first = 2;
         for extent in held.map(|place| place.extents).unwrap_or_default() {
@@ -498,7 +493,7 @@ impl Fat {
     /// Reads every folder that can be reached from the root.
     fn walk<R: Read + Seek>(&self, src: &mut R, table: &Table) -> Listing {
         let mut listing = Listing::default();
-        let mut read = Clusters::default();
+        let mut read = Spans::default();
         // Breadth first, so a tree that reaches the limit still yields what lies
         // nearest the root, where a person's own folders are.
         let mut queue = VecDeque::from([Listed::system(self.root, MAX_FOLDER_BYTES)]);
@@ -540,7 +535,7 @@ impl Fat {
         src: &mut R,
         folder: &Listed,
         table: &Table,
-        read: &mut Clusters,
+        read: &mut Spans,
     ) -> Vec<Entry> {
         // FAT32 states no size for a folder, and one always has a cluster.
         let stated = folder.is_contiguous.then_some(folder.written);
@@ -731,50 +726,6 @@ impl Table {
             runs.push(run);
         }
         runs
-    }
-}
-
-/// A set of clusters, as runs that neither overlap nor touch: where each begins,
-/// and where it ends.
-#[derive(Default)]
-struct Clusters(BTreeMap<u64, u64>);
-
-impl Clusters {
-    /// Adds `run`, and says whether there was room and it held none of them.
-    fn add(&mut self, run: Range<u64>) -> bool {
-        if run.is_empty() || self.0.len() >= MAX_HELD {
-            return false;
-        }
-        let is_new = !self.has(run.start) && self.first_in(run.start) >= run.end;
-        let Range { mut start, mut end } = run;
-        while let Some((&before, &until)) = self.0.range(..=end).next_back()
-            && until >= start
-        {
-            self.0.remove(&before);
-            start = start.min(before);
-            end = end.max(until);
-        }
-        self.0.insert(start, end);
-        is_new
-    }
-
-    /// The first cluster from `from` on that is in the set.
-    fn first_in(&self, from: u64) -> u64 {
-        if self.has(from) {
-            return from;
-        }
-        let next = self.0.range(from..).next();
-        next.map_or(u64::MAX, |(&start, _)| start)
-    }
-
-    /// The first cluster from `from` on that is not in the set.
-    fn first_out(&self, from: u64) -> u64 {
-        let within = self.0.range(..=from).next_back();
-        within.map_or(from, |(_, &end)| end.max(from))
-    }
-
-    fn has(&self, cluster: u64) -> bool {
-        self.first_out(cluster) != cluster
     }
 }
 

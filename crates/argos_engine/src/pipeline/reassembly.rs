@@ -21,7 +21,7 @@ use crossbeam_channel::RecvTimeoutError;
 use super::{Counter, Run, read_exact_at, share_out};
 use crate::carve::reassemble::{self, Broken, Limits, Reassembly};
 use crate::carve::{Scratch, blocks};
-use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Coverage};
 use crate::session::{Control, ScanEvent, Unit};
@@ -171,7 +171,7 @@ struct Search<'a> {
     /// Extents of other recoveries, file system metadata included. Two
     /// artifacts over the same bytes would be two reports of one file
     /// (`A-PROVENANCE`).
-    spoken_for: Vec<ByteRange>,
+    spoken_for: Spans,
     coverage: &'a mut Coverage,
     found: Vec<Finding>,
 }
@@ -196,14 +196,6 @@ impl Search<'_> {
             block_origin: grid.origin,
             ..Limits::default()
         };
-        // Only what lies in this region, because every candidate compares
-        // itself with all of it.
-        let mut claimed: Vec<ByteRange> = self
-            .spoken_for
-            .iter()
-            .copied()
-            .filter(|extent| extent.overlaps(range))
-            .collect();
 
         // Here no header depends on another, so any thread may take any of
         // them.
@@ -220,7 +212,7 @@ impl Search<'_> {
             let Ok(attempt) = outcome else { continue };
             self.coverage.reassembly_cost.merge(attempt.cost);
             match attempt.reassembly {
-                Some(reassembly) => self.recovered(broken, reassembly, &mut claimed),
+                Some(reassembly) => self.recovered(broken, reassembly),
                 None => unresolved.push(broken),
             }
         }
@@ -235,7 +227,7 @@ impl Search<'_> {
             let grid = allocation_grid(volumes, broken.header);
             blocks.entry(grid).or_insert_with(|| region.blocks(grid));
         }
-        let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken: Broken, claimed: &[_]| {
+        let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken: Broken, claimed: &Spans| {
             let grid = allocation_grid(volumes, broken.header);
             reassemble::parallel_unique_path(
                 view,
@@ -248,28 +240,24 @@ impl Search<'_> {
             )
         };
         let walks = self.each(&unresolved, region, |view, scratch, broken| {
-            walk(view, scratch, *broken, &claimed)
+            walk(view, scratch, *broken, &self.spoken_for)
         });
         for (broken, outcome) in unresolved.into_iter().zip(walks) {
             let Some(Ok(mut attempt)) = outcome else {
                 continue;
             };
             self.coverage.reassembly_cost.merge(attempt.cost);
-            let is_stale = attempt.reassembly.iter().any(|reassembly| {
-                reassembly
-                    .extents
-                    .iter()
-                    .any(|extent| claimed.iter().any(|claim| extent.overlaps(*claim)))
-            });
-            if is_stale {
+            let mut extents = attempt.reassembly.iter().flat_map(|found| &found.extents);
+            if extents.any(|&extent| self.spoken_for.overlaps(extent)) {
                 // Charged again, because it cost the stage twice.
-                let again = walk(&mut region.view(), &mut Scratch::new(), broken, &claimed);
+                let view = &mut region.view();
+                let again = walk(view, &mut Scratch::new(), broken, &self.spoken_for);
                 let Ok(again) = again else { continue };
                 self.coverage.reassembly_cost.merge(again.cost);
                 attempt = again;
             }
             if let Some(reassembly) = attempt.reassembly {
-                self.recovered(broken, reassembly, &mut claimed);
+                self.recovered(broken, reassembly);
             }
         }
     }
@@ -310,10 +298,9 @@ impl Search<'_> {
     /// the bytes are the image, but which bytes belong together was worked out,
     /// and the list of extents is what lets somebody else check it
     /// (`A-PROVENANCE`).
-    fn recovered(&mut self, broken: Broken, reassembly: Reassembly, claimed: &mut Vec<ByteRange>) {
+    fn recovered(&mut self, broken: Broken, reassembly: Reassembly) {
         self.coverage.reassembled += 1;
-        claimed.extend_from_slice(&reassembly.extents);
-        self.spoken_for.extend_from_slice(&reassembly.extents);
+        self.spoken_for.extend(reassembly.extents.iter().copied());
         self.found.push(Finding::new(
             broken.format,
             Stage::Reassembly,

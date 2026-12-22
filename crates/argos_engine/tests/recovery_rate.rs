@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::reassemble::{self, Assembled, Attempt, Broken, Cost, Limits};
-use argos_engine::finding::{ByteOffset, ByteRange, Format};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::images::{
     Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
 };
@@ -34,7 +34,7 @@ fn walk(
     src: &mut (impl Read + Seek),
     broken: Broken,
     blocks: &[ByteOffset],
-    claimed: &[ByteRange],
+    claimed: &Spans,
     end: u64,
 ) -> Attempt {
     let (limits, scratch) = (Limits::default(), &mut Scratch::new());
@@ -124,7 +124,7 @@ fn reassembled(layout: &Fragmented) -> (Option<Vec<u8>>, Cost) {
     let mut attempt = across_a_gap(src, broken, end);
     if attempt.reassembly.is_none() {
         let spent = attempt.cost;
-        attempt = walk(src, broken, &layout.candidates(), &[], end);
+        attempt = walk(src, broken, &layout.candidates(), &Spans::default(), end);
         attempt.cost.merge(spent);
     }
     let bytes = attempt.reassembly.map(|found| {
@@ -251,12 +251,14 @@ fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
     let image = photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0);
     let layout = fragmented(2048 * BLOCK, &image, &[4 * BLOCK, 20 * BLOCK], BLOCK);
     let (blocks, end) = (layout.candidates(), layout.disk.len() as u64);
-    let elsewhere: Vec<ByteRange> = (0..400_000)
-        .map(|index| ByteRange::new(ByteOffset::new(end + index * 8192), 4096))
-        .collect();
+    let elsewhere = |files: u64| -> Spans {
+        (0..files)
+            .map(|index| ByteRange::new(ByteOffset::new(end + index * 8192), 4096))
+            .collect()
+    };
 
     // The fastest of three, because a busy machine slows some of them.
-    let search = |claimed: &[ByteRange]| {
+    let search = |claimed: &Spans| {
         let runs = [(); 3].map(|()| {
             let src = &mut layout.source();
             let broken = break_of(src, layout.extents[0].start, end);
@@ -270,8 +272,7 @@ fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
         runs.into_iter().min().expect("three runs")
     };
 
-    let (none, some) = (search(&[]), search(&elsewhere[..100_000]));
-    let all = search(&elsewhere);
+    let [none, some, all] = [0, 100_000, 400_000].map(|files| search(&elsewhere(files)));
     let unmeasurable = Duration::from_millis(50);
     assert!(
         all < none * 5 + unmeasurable && all < some * 2 + unmeasurable,
@@ -284,7 +285,7 @@ fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
 mod far_apart {
     use argos_engine::carve::Scratch;
     use argos_engine::carve::reassemble::{Limits, parallel_unique_path};
-    use argos_engine::finding::ByteOffset;
+    use argos_engine::finding::{ByteOffset, Spans};
     use argos_engine::fixture::images::{Planted, SparseDisk, photo_jpeg, planted};
 
     use super::{BLOCK, MEMORY, across_a_gap, break_of, walk};
@@ -328,7 +329,15 @@ mod far_apart {
         };
 
         let scratch = &mut Scratch::new();
-        let attempt = parallel_unique_path(src, broken, &blocks, &[], end, limits, scratch);
+        let attempt = parallel_unique_path(
+            src,
+            broken,
+            &blocks,
+            &Spans::default(),
+            end,
+            limits,
+            scratch,
+        );
 
         let found = attempt.expect(MEMORY).reassembly.expect("the photograph");
         assert_eq!(found.extents, layout.extents);
@@ -350,7 +359,8 @@ mod far_apart {
             .collect();
 
         assert_eq!(across_a_gap(src, broken, end).reassembly, None);
-        assert_eq!(walk(src, broken, &blocks, &[], end).reassembly, None);
+        let attempt = walk(src, broken, &blocks, &Spans::default(), end);
+        assert_eq!(attempt.reassembly, None);
     }
 }
 

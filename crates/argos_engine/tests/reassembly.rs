@@ -60,7 +60,7 @@ fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: Limits) -> At
         &mut layout.source(),
         broken,
         &layout.candidates(),
-        claimed,
+        &claimed.iter().copied().collect(),
         layout.disk.len() as u64,
         limits,
         &mut Scratch::new(),

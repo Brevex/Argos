@@ -16,14 +16,13 @@
 //! is missing, and nothing more. The sweep of the surface lists it in the
 //! manifest.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, read_up_to};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to};
 
 pub mod apfs;
 pub mod btrfs;
@@ -309,19 +308,14 @@ impl Pieces {
 /// left out with it, because a table counts what it holds from its start.
 fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
     let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
-    // Where every extent kept so far begins and ends. They are disjoint, so of
-    // those that begin before a new one ends, only the last can reach into it.
-    let mut ends: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
+    let mut claimed = Spans::default();
     let mut kept = Vec::with_capacity(extents.len());
     for extent in extents {
         let left = medium_len.saturating_sub(extent.start.get());
         let held = ByteRange::new(extent.start, extent.len.min(left));
-        let end = held.end_saturating();
-        let before = ends.range(..end).next_back();
-        if held.len == 0 || before.is_some_and(|(_, &before)| before > held.start) {
+        if !claimed.add(held) {
             break;
         }
-        ends.insert(held.start, end);
         kept.push(held);
         if held.len < extent.len {
             break;

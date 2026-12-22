@@ -29,7 +29,7 @@ use super::{
     DeletedFile, FsKind, Pieces, SECTOR, Volume, array, each_once, read_at, read_pieces, u16_le,
     u32_le, u64_le, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, unix_seconds};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -348,18 +348,16 @@ impl Ntfs {
         // The mirror has the first four records, in whole clusters.
         let mirrored = (4 * self.record_bytes as u64).next_multiple_of(self.cluster_bytes);
         let mirror = self.cluster_at(self.tables[1]);
-        let mut table = self.mft.clone();
-        table.extend(mirror.map(|at| ByteRange::new(at, mirrored)));
-        table.sort_unstable();
+        let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
+        let table: Spans = self.mft.iter().copied().chain(mirror).collect();
         let mut outside = Vec::new();
-        let mut from = range.start;
-        let end = range.end_saturating();
-        for covered in table.into_iter().chain([ByteRange::new(end, 0)]) {
-            let until = covered.start.min(end);
-            if from < until {
-                outside.push(ByteRange::new(from, until.get() - from.get()));
+        let Range { start: mut at, end } = range.into();
+        while at < end {
+            let from = table.first_out(at).min(end);
+            at = table.first_in(from).min(end);
+            if from < at {
+                outside.push(ByteRange::new(ByteOffset::new(from), at - from));
             }
-            from = from.max(covered.end_saturating());
         }
         outside
     }

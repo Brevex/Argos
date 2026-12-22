@@ -1760,6 +1760,25 @@ fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
     assert_eq!(whole.finding.extents.len(), 3);
 }
 
+/// An earlier version of a file can leave its first piece on the medium, and
+/// what completes one of the two completes the other.
+#[test]
+fn the_pieces_of_one_picture_are_not_given_to_another_header() {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0065);
+    let starts = [4 * block, 20 * block, 44 * block];
+    let mut layout = images::fragmented(96 * block, &image, &starts, block);
+    let first = starts[0]..starts[0] + 3 * block;
+    layout.disk.copy_within(first, 70 * block);
+
+    let (artifacts, report) = scan_with(&layout.disk, config(2));
+
+    let whole = artifacts.iter().filter(|artifact| artifact.bytes == image);
+    assert_eq!(whole.count(), 1, "{artifacts:?}");
+    assert_eq!(report.coverage.reassembly_attempted, 2);
+    assert_eq!(report.coverage.reassembled, 1);
+}
+
 #[test]
 fn a_medium_of_noise_costs_reassembly_nothing() {
     // False signatures are the common case on a used disk. None of them

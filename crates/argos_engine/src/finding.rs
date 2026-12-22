@@ -13,10 +13,11 @@
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -106,6 +107,93 @@ impl ByteRange {
 impl fmt::Display for ByteRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "bytes {}..+{}", self.start, self.len)
+    }
+}
+
+impl From<ByteRange> for Range<u64> {
+    fn from(range: ByteRange) -> Self {
+        range.start.get()..range.end_saturating().get()
+    }
+}
+
+/// A set of positions, as runs that neither overlap nor touch.
+///
+/// They count bytes of a medium or clusters of a volume. A question takes
+/// logarithmic time, because some are asked about every block of a medium.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spans(
+    /// Where each run begins, and where it ends.
+    BTreeMap<u64, u64>,
+);
+
+impl Spans {
+    /// Most runs a set keeps, in about 100 MB: a crafted medium could ask for
+    /// any number (`A-BOUNDED-ALLOC`). What a real volume has in use is in as
+    /// many runs as it has holes, which are far fewer.
+    const MAX_RUNS: usize = 1 << 22;
+
+    /// Adds `run`, and says whether there was room and it held none of it.
+    pub fn add(&mut self, run: impl Into<Range<u64>>) -> bool {
+        let Range { mut start, mut end } = run.into();
+        if start >= end || self.0.len() >= Self::MAX_RUNS {
+            return false;
+        }
+        let is_new = !self.overlaps(start..end);
+        while let Some((&before, &until)) = self.0.range(..=end).next_back()
+            && until >= start
+        {
+            self.0.remove(&before);
+            start = start.min(before);
+            end = end.max(until);
+        }
+        self.0.insert(start, end);
+        is_new
+    }
+
+    /// The first position from `from` on that is in the set.
+    #[must_use]
+    pub fn first_in(&self, from: u64) -> u64 {
+        if self.has(from) {
+            return from;
+        }
+        let next = self.0.range(from..).next();
+        next.map_or(u64::MAX, |(&start, _)| start)
+    }
+
+    /// The first position from `from` on that is not in the set.
+    #[must_use]
+    pub fn first_out(&self, from: u64) -> u64 {
+        let within = self.0.range(..=from).next_back();
+        within.map_or(from, |(_, &end)| end.max(from))
+    }
+
+    /// Whether `at` is in the set.
+    #[must_use]
+    pub fn has(&self, at: u64) -> bool {
+        self.first_out(at) != at
+    }
+
+    /// Whether any position of `run` is in the set.
+    #[must_use]
+    pub fn overlaps(&self, run: impl Into<Range<u64>>) -> bool {
+        let run = run.into();
+        self.first_in(run.start) < run.end
+    }
+}
+
+impl Extend<ByteRange> for Spans {
+    fn extend<I: IntoIterator<Item = ByteRange>>(&mut self, iter: I) {
+        for run in iter {
+            self.add(run);
+        }
+    }
+}
+
+impl FromIterator<ByteRange> for Spans {
+    fn from_iter<I: IntoIterator<Item = ByteRange>>(iter: I) -> Self {
+        let mut spans = Self::default();
+        spans.extend(iter);
+        spans
     }
 }
 
@@ -903,7 +991,7 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
 mod tests {
     use std::time::Instant;
 
-    use super::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage, consolidate};
+    use super::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate};
 
     /// Merges findings the way a scan does.
     fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
@@ -918,6 +1006,36 @@ mod tests {
             .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
             .collect();
         Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
+    }
+
+    #[test]
+    fn a_set_of_spans_is_what_was_added_whatever_the_order() {
+        // One run that others touch, overlap, lie in and join.
+        let runs = [(10, 20), (30, 40), (20, 25), (35, 50), (12, 15), (25, 30)];
+        let is_new = [true, true, true, false, false, true];
+        let mut spans = Spans::default();
+        for (index, (start, end)) in runs.into_iter().enumerate() {
+            assert_eq!(spans.add(start..end), is_new[index], "{start}..{end}");
+        }
+        assert!(!spans.add(60..60), "nothing to add");
+        spans.add(70..80);
+
+        let held = |at: &u64| (10..50).contains(at) || (70..80).contains(at);
+        for at in 0..90 {
+            assert_eq!(spans.has(at), held(&at), "{at}");
+            let next = (at..90).find(held).unwrap_or(u64::MAX);
+            assert_eq!(spans.first_in(at), next, "the next from {at} on");
+            let gap = (at..=90).find(|at| !held(at));
+            assert_eq!(Some(spans.first_out(at)), gap, "the next hole from {at} on");
+            for end in at + 1..90 {
+                assert_eq!(
+                    spans.overlaps(at..end),
+                    (at..end).any(|at| held(&at)),
+                    "{at}..{end}"
+                );
+            }
+        }
+        assert_eq!(spans.0.len(), 2, "runs that touch are one");
     }
 
     #[test]

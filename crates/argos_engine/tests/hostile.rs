@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use argos_engine::carve::graft::Reference;
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
-use argos_engine::finding::{ByteOffset, ByteRange, Format};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::volumes::{
     self, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
 };
@@ -606,8 +606,9 @@ fn read_fragments(medium: &[u8]) {
         let src = &mut Metered::new(medium);
         let gap = reassemble::bifragment(src, header, len, limits, scratch);
         let src = &mut Metered::new(medium);
+        let none = &Spans::default();
         let walk =
-            reassemble::parallel_unique_path(src, header, &candidates, &[], len, limits, scratch);
+            reassemble::parallel_unique_path(src, header, &candidates, none, len, limits, scratch);
         let (Ok(gap), Ok(walk)) = (gap, walk) else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;

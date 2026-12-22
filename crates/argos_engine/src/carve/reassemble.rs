@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::entropy::Seam;
 use super::{Scratch, Verdict, blocks, decode, entropy, png};
-use crate::finding::{ByteOffset, ByteRange, Format, MediumError, clears_floor};
+use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, clears_floor};
 
 /// Step between the places where a fragment may begin or end.
 ///
@@ -405,7 +405,7 @@ pub fn bifragment<R: Read + Seek>(
 /// Grows the best path of extents from one broken image, block by block.
 ///
 /// `candidates` are the starts of the blocks that could hold image data, in
-/// medium order. `spoken_for` are the extents other recoveries account for:
+/// medium order. `spoken_for` are the bytes other recoveries account for:
 /// offered again, one file could be reported twice, under two hashes that
 /// nothing can merge (`A-PROVENANCE`).
 ///
@@ -422,7 +422,7 @@ pub fn parallel_unique_path<R: Read + Seek>(
     src: &mut R,
     broken: Broken,
     candidates: &[ByteOffset],
-    spoken_for: &[ByteRange],
+    spoken_for: &Spans,
     medium_len: u64,
     limits: Limits,
     scratch: &mut Scratch,
@@ -434,7 +434,7 @@ pub fn parallel_unique_path<R: Read + Seek>(
     );
     let free = Free {
         candidates,
-        claimed: Claimed::over(spoken_for),
+        spoken_for,
     };
     let mut search = Search::new(src, broken, medium_len, limits, scratch);
     let mut best = None;
@@ -852,7 +852,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 break;
             }
             // Held by another recovery, or by this path already.
-            if free.claimed.covers(start) || covers(&self.path, start) {
+            if free.spoken_for.has(start) || covers(&self.path, start) {
                 continue;
             }
             let Some(second) = self.rest_from(start) else {
@@ -905,49 +905,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
 struct Free<'a> {
     /// Starts of the blocks that could hold image data, in medium order.
     candidates: &'a [ByteOffset],
-    claimed: Claimed,
-}
-
-/// The bytes other recoveries account for.
-///
-/// The walk asks about each of the 65,536 blocks of a region, and on a terabyte
-/// there are over a million ranges to ask about, so the answer takes
-/// logarithmic time.
-struct Claimed {
-    /// Disjoint and ascending, so that at most one can contain an offset.
-    ranges: Vec<ByteRange>,
-}
-
-impl Claimed {
-    /// The set `extents` describes, sorted and merged.
-    fn over(extents: &[ByteRange]) -> Self {
-        let mut claims: Vec<ByteRange> = extents
-            .iter()
-            .copied()
-            .filter(|range| range.len > 0)
-            .collect();
-        claims.sort_unstable();
-        let mut ranges: Vec<ByteRange> = Vec::with_capacity(claims.len());
-        for claim in claims {
-            match ranges.last_mut() {
-                Some(last) if claim.start <= last.end_saturating() => {
-                    let end = last.end_saturating().max(claim.end_saturating());
-                    last.len = end.get() - last.start.get();
-                }
-                _ => ranges.push(claim),
-            }
-        }
-        Self { ranges }
-    }
-
-    /// Whether `at` falls inside any claimed range.
-    fn covers(&self, at: u64) -> bool {
-        let after = self.ranges.partition_point(|range| range.start.get() <= at);
-        after
-            .checked_sub(1)
-            .and_then(|index| self.ranges.get(index))
-            .is_some_and(|range| at < range.end_saturating().get())
-    }
+    /// The bytes other recoveries account for.
+    spoken_for: &'a Spans,
 }
 
 /// Candidates within `radius` of `pivot`, nearest first. They come in medium
