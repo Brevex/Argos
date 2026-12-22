@@ -180,6 +180,18 @@ pub fn decode_rgba(format: Format, bytes: &[u8]) -> Option<PixelImage> {
         .then(|| PixelImage::new(width, height, rgba))
 }
 
+/// How many rows of `image`, decoded by [`decode_rgba`], its bytes held.
+///
+/// A JPEG that lost its end still decodes to its whole frame. The decoder fills
+/// the rows it has no data for in all four channels, and a JPEG has no
+/// transparency of its own, so the alpha tells them.
+pub(crate) fn rows_held(format: Format, image: &PixelImage) -> u32 {
+    let row_bytes = image.width() as usize * PixelImage::BYTES_PER_PIXEL;
+    let rows = image.rgba().chunks_exact(row_bytes);
+    let held = rows.take_while(|row| format != Format::Jpeg || row[3] == u8::MAX);
+    u32::try_from(held.count()).unwrap_or(image.height())
+}
+
 /// The frame dimensions `bytes` declares, without decoding a pixel of it, on
 /// the same terms as [`decode_rgba`]. The two differ only for an image whose
 /// header is whole and whose data is not.

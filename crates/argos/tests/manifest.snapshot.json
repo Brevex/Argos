@@ -187,14 +187,13 @@
       "height": 480,
       "length": 8329,
       "name": "000007.jpg",
-      "perceptual_hash": "0000000000000818",
       "preview": "previews/cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251.jpg",
       "sha256": "cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251",
       "source_offset": 4194304,
       "stage": "carve",
       "standing": "photograph-sized",
-      "triage_decided_by": "transparency",
-      "triage_label": "synthetic-asset",
+      "triage_decided_by": "inconclusive",
+      "triage_label": "ambiguous",
       "width": 640,
       "written": true
     },
@@ -306,7 +305,7 @@
   "scan_state": "finished",
   "triage": {
     "degraded": false,
-    "model_version": "rules-v1",
+    "model_version": "rules-v2",
     "scored": 8,
     "status": "scored",
     "unscored": 1

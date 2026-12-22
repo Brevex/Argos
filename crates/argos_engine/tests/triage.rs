@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 
 use argos_engine::finding::{Capture, PixelImage};
 use argos_engine::fixture::images::{
-    Disk, Noise, Slice, icon_png, photo_jpeg, photo_jpeg_quality, sample,
+    Disk, Noise, Slice, icon_png, photo_jpeg, photo_jpeg_quality, png_from_raw, png_reseal, sample,
 };
 use argos_engine::fixture::{Collected, Collector};
 use argos_engine::triage::{
@@ -100,6 +100,44 @@ fn near_duplicates_stay_two_artifacts_and_share_one_label() {
     assert_eq!(second.near_duplicate_of, Some(first.sha256));
     assert_eq!(second.score, first.score);
     assert_eq!(report.triage.scored, 2);
+}
+
+/// What a file lost is no part of its picture.
+#[test]
+fn a_photograph_that_lost_its_end_is_labelled_by_what_is_left() {
+    let cut = [10, 30, 60, 90].map(|part| {
+        let photo = photo_jpeg_quality(320, 240, 0xD00D ^ part as u64, 95);
+        photo[..photo.len() * part / 100].to_vec()
+    });
+
+    let (artifacts, report) = scan(&disk_with(&cut), true, 0);
+
+    assert_eq!(artifacts.len(), cut.len());
+    for row in &report.annotations {
+        let label = row.score.map(|score| score.label);
+        assert_eq!(label, Some(TriageLabel::Photograph));
+        // The tops of many pictures look alike.
+        assert_eq!((row.perceptual_hash, row.near_duplicate_of), (None, None));
+    }
+}
+
+/// Transparency is what a PNG says, and in a JPEG that data is missing.
+#[test]
+fn a_png_is_all_there_however_much_shows_through() {
+    let row = |y: u32| {
+        let pixels = (0..96).flat_map(move |x| [shade(x * 2), shade(y * 2), 128, shade(x * 8)]);
+        std::iter::once(0).chain(pixels)
+    };
+    let mut icon = png_from_raw(96, 96, &(0..96).flat_map(row).collect::<Vec<_>>());
+    icon[25] = 6; // Its colours have an alpha of their own.
+    png_reseal(&mut icon);
+
+    let (_, report) = scan(&disk_with(&[icon]), true, 0);
+
+    let row = &report.annotations[0];
+    let decided_by = row.score.map(|score| score.decided_by);
+    assert_eq!(decided_by, Some(Decision::Transparency));
+    assert!(row.perceptual_hash.is_some());
 }
 
 /// An opinion about what a run did not store would be the first half of a path

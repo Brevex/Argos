@@ -663,6 +663,13 @@ impl PixelImage {
     pub fn rgba(&self) -> &[u8] {
         &self.pixels
     }
+
+    /// The first `rows` rows, as an image of their own.
+    pub(crate) fn top(self, rows: u32) -> Self {
+        let mut pixels = self.pixels.into_vec();
+        pixels.truncate(self.width as usize * rows as usize * Self::BYTES_PER_PIXEL);
+        Self::new(self.width, rows, pixels)
+    }
 }
 
 impl fmt::Debug for PixelImage {

@@ -97,8 +97,8 @@ pub struct Annotation {
     pub same_size_neighbours: Option<u32>,
     /// The label, when labels were asked for and the image decoded.
     pub score: Option<TriageScore>,
-    /// Perceptual hash, on the same terms, when the image has enough structure
-    /// for one.
+    /// Perceptual hash, on the same terms, when the image is all there and has
+    /// enough structure for one.
     pub perceptual_hash: Option<u64>,
     /// The artifact this one is a copy of. Both stay in the manifest, under
     /// that one's label.
@@ -122,7 +122,7 @@ impl Annotation {
 /// Version of the rules, recorded in every manifest they label. It changes with
 /// every rule and threshold, because a label can only be reproduced by the
 /// rules that gave it (`A-MODEL-PINNED`).
-pub const RULES_VERSION: &str = "rules-v1";
+pub const RULES_VERSION: &str = "rules-v2";
 
 /// The label the rules give one image.
 #[must_use]

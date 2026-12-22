@@ -9,7 +9,8 @@ Read [reference.md](reference.md) for the full rule text. This file is the decis
 
 Triage labels a recovered picture (photograph or synthetic asset), groups near duplicates and orders
 the results. It saves the examiner's time and never decides what the examiner sees. It is
-deterministic image statistics: there is no model.
+deterministic image statistics: there is no model. A picture that lost its end is labelled by the
+rows it still has, and compared with none.
 
 ## The boundary that must never move
 

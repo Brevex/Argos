@@ -368,7 +368,14 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
                 artifact.preview = encode_preview(&image);
             }
             if config.triage {
-                groups.describe(&mut artifact.row, &image);
+                let held = decode::rows_held(artifact.format, &image);
+                if held == image.height() {
+                    groups.describe(&mut artifact.row, &image);
+                } else {
+                    // What it lost is no part of the picture. Nor can what is
+                    // left be told from the top of another: skies look alike.
+                    artifact.row.score = Some(triage::decide(&image.top(held)));
+                }
             }
         }
         if out.send(artifact).is_err() {
