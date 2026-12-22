@@ -12,6 +12,7 @@
 //! difference is three passes of the head per artifact against one.
 
 use super::*;
+use crate::triage::Evidence;
 
 /// Largest artifact the read buffer keeps its capacity for between findings.
 ///
@@ -328,7 +329,7 @@ impl<S: ArtifactSink> Writing<'_, S> {
             // Carried from the measure the floor decision already made, so the
             // ordering below costs no second decode and no second read of the
             // metadata.
-            evidence: argos_classify::rank::Evidence::measured(dimensions, &measured.capture),
+            evidence: Evidence::measured(dimensions, &measured.capture),
         }))
     }
 }

@@ -9,6 +9,7 @@ use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
 
 use crate::annotate::TriageOutcome;
 use crate::fs::{Volume, ntfs};
+use crate::triage::Standing;
 
 /// One recoverable image located by some stage.
 ///
@@ -299,7 +300,7 @@ pub struct ScanReport {
     /// thousands of artifacts and a few hundred photographs, and this is what
     /// lets a reader put the photographs first. Every written artifact has one
     /// and nothing is removed by it (A-TRIAGE-NOT-VERDICT).
-    pub standings: Vec<(argos_core::ports::Digest, argos_classify::rank::Standing)>,
+    pub standings: Vec<(argos_core::ports::Digest, Standing)>,
     /// Artifacts found among same-sized neighbours, with how many there were.
     ///
     /// The signature of a thumbnail cache, which a used medium holds far more

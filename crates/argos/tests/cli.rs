@@ -343,15 +343,15 @@ fn the_manifest_carries_triage_labels_and_what_decided_them() {
     assert_eq!(manifest["triage"]["status"], "scored");
     assert_eq!(
         manifest["triage"]["model_version"],
-        argos_classify::RULES_VERSION
+        argos_engine::triage::RULES_VERSION
     );
     assert_eq!(manifest["triage"]["degraded"], false);
 
     // The annotation reaches the record, and says what decided it — which is
     // checkable against the image in a way a probability never was. *Which*
-    // label a given image earns is gated by the eval harness in
-    // `argos_classify`, against a corpus built for it; asserting a particular
-    // one here would tie the plumbing test to one fixture's statistics.
+    // label a given image earns is gated by the engine's eval harness, against
+    // a corpus built for it; asserting a particular one here would tie the
+    // plumbing test to one fixture's statistics.
     let artifact = &manifest["artifacts"][0];
     let label = artifact["triage_label"].as_str().expect("a label");
     let decided = artifact["triage_decided_by"].as_str().expect("a reason");

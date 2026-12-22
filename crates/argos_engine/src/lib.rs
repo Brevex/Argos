@@ -41,6 +41,7 @@ pub mod graft;
 mod annotate;
 mod pipeline;
 mod session;
+pub mod triage;
 
 #[cfg(feature = "test-util")]
 pub mod fixture;

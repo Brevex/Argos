@@ -50,6 +50,7 @@ use crate::finding;
 use crate::finding::{Finding, ScanReport};
 use crate::fs::{DeletedFile, FsKind, Volume, volumes};
 use crate::session::{Control, Medium};
+use crate::triage;
 
 /// Bytes re-read individually when a whole chunk fails to read, so damage is
 /// reported at this granularity instead of a whole chunk's worth.
@@ -543,7 +544,7 @@ fn cache_runs(
 fn standings(
     emitted: &[crate::annotate::Emitted],
     neighbours: &[u32],
-) -> Vec<(Digest, argos_classify::rank::Standing)> {
+) -> Vec<(Digest, triage::Standing)> {
     emitted
         .iter()
         .zip(neighbours)
@@ -553,7 +554,7 @@ fn standings(
             } else {
                 item.evidence
             };
-            (item.sha256, argos_classify::rank::standing(&evidence))
+            (item.sha256, triage::standing(&evidence))
         })
         .collect()
 }

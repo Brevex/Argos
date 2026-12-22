@@ -12,7 +12,6 @@ test-util = ["argos_carve/test-util"]
 
 [dependencies]
 argos_carve.workspace = true
-argos_classify.workspace = true
 argos_core.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
@@ -22,7 +21,12 @@ sha2.workspace = true
 argos_engine = { workspace = true, features = ["test-util"] }
 argos_carve = { workspace = true, features = ["test-util"] }
 argos_report.workspace = true
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "classify"
+harness = false
 
 [lints]
 workspace = true

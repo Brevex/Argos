@@ -24,10 +24,9 @@
 
 use std::fmt::Write as _;
 
-use argos_classify::Triage;
-use argos_classify::fixture::{Slice, sample};
-use argos_classify::rules::{self, features, screen};
 use argos_core::ports::{Classifier, Decision, PixelImage, TriageLabel};
+use argos_engine::fixture::pictures::{Slice, sample};
+use argos_engine::triage::{self, Triage, features, screen};
 
 /// The label one image gets.
 fn verdict(image: &PixelImage) -> TriageLabel {
@@ -109,7 +108,7 @@ fn an_image_with_no_texture_is_never_called_a_photograph() {
         flat_features.textured_fraction
     );
     assert!(
-        flat_features.flat_run_fraction > rules::FLAT_RUN_ASSET_FRACTION,
+        flat_features.flat_run_fraction > triage::FLAT_RUN_ASSET_FRACTION,
         "a single-colour image must read as entirely flat, got {}",
         flat_features.flat_run_fraction
     );
@@ -121,12 +120,12 @@ fn a_photograph_carries_the_high_frequency_floor_a_fill_does_not() {
     let photo = sample(Slice::Photograph, 11).image;
     let photo_features = features(&photo);
     assert!(
-        photo_features.textured_fraction >= rules::PHOTOGRAPH_MIN_TEXTURE,
+        photo_features.textured_fraction >= triage::PHOTOGRAPH_MIN_TEXTURE,
         "a photograph must carry sensor texture, got {}",
         photo_features.textured_fraction
     );
     assert!(
-        photo_features.flat_run_fraction <= rules::PHOTOGRAPH_MAX_FLAT_RUN,
+        photo_features.flat_run_fraction <= triage::PHOTOGRAPH_MAX_FLAT_RUN,
         "a photograph must not read as flat, got {}",
         photo_features.flat_run_fraction
     );
@@ -358,5 +357,5 @@ fn the_manifest_can_name_what_labelled_it() {
     let identity = triage
         .model()
         .expect("a real classifier names its procedure");
-    assert_eq!(identity.version, argos_classify::RULES_VERSION);
+    assert_eq!(identity.version, triage::RULES_VERSION);
 }

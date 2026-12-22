@@ -204,7 +204,7 @@ where
 
     // A model that fails verification disables triage; it never fails the
     // scan, and the reason reaches both the client and the manifest.
-    let mut triage = options.triage.then(argos_classify::Triage::new);
+    let mut triage = options.triage.then(argos_engine::triage::Triage::new);
     let triage_disabled = (!options.triage).then(|| "not requested".to_owned());
 
     let session = ScanSession::new(config);

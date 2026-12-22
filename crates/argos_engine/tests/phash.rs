@@ -5,9 +5,9 @@
 //! separates re-encodings would decide the same image twice. Both are
 //! measured here on generated images.
 
-use argos_classify::fixture::{Slice, sample};
-use argos_classify::{NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 use argos_core::ports::PixelImage;
+use argos_engine::fixture::pictures::{Slice, sample};
+use argos_engine::triage::{NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 
 /// The hash of an image the suite expects to be hashable.
 fn hash_of(image: &PixelImage) -> u64 {

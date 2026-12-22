@@ -24,8 +24,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use argos_classify::rank::{Evidence, Standing};
 use argos_core::ports::Digest;
+use argos_engine::triage::{self, Evidence, Standing};
 use argos_report::{ArtifactRecord, Manifest};
 use sha2::{Digest as _, Sha256};
 
@@ -86,7 +86,7 @@ pub struct Filter {
     /// carries about itself, in the order the report lists it. A session that
     /// recorded no standing is not waived — the standing is derived from the
     /// record's own fields, so an older session filters as a new one does.
-    pub standing: Option<argos_classify::rank::Standing>,
+    pub standing: Option<Standing>,
 }
 
 impl Filter {
@@ -369,7 +369,7 @@ pub fn standing_of(record: &ArtifactRecord) -> Standing {
         dated: record.taken.is_some(),
         same_size_neighbours: record.same_size_neighbours,
     };
-    argos_classify::rank::standing(&evidence)
+    triage::standing(&evidence)
 }
 
 /// Sort order of a record's standing, strongest last.

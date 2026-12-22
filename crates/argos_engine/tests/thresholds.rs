@@ -1,6 +1,6 @@
 //! Where the rule thresholds come from.
 //!
-//! Every constant in [`argos_classify::rules`] is a number on a scale, and
+//! Every constant in [`argos_engine::triage`] is a number on a scale, and
 //! a number chosen by eye silently reshapes what an examiner looks at first.
 //! This prints the distribution of each feature over a **validation** range of
 //! the corpus generator, and the constants come from its percentiles.
@@ -11,11 +11,11 @@
 //!
 //! Ignored by default: it measures rather than asserts, and its output is read
 //! by a person changing a constant. Run it with
-//! `cargo test -p argos_classify --features test-util --test thresholds -- --ignored --nocapture`.
+//! `cargo test -p argos_engine --features test-util --test thresholds -- --ignored --nocapture`.
 
-use argos_classify::fixture::{Slice, sample};
-use argos_classify::rules;
 use argos_core::ports::TriageLabel;
+use argos_engine::fixture::pictures::{Slice, sample};
+use argos_engine::triage;
 
 /// Samples per slice. Enough for a stable first percentile.
 const PER_SLICE: usize = 200;
@@ -67,7 +67,7 @@ fn feature_distributions_over_the_validation_range() {
         let mut flat = Vec::with_capacity(PER_SLICE);
         for index in 0..PER_SLICE {
             let image = sample(slice, validation_seed(index as u64)).image;
-            let features = rules::features(&image);
+            let features = triage::features(&image);
             texture.push(features.textured_fraction);
             flat.push(features.flat_run_fraction);
             #[expect(
@@ -145,8 +145,8 @@ fn feature_values_of_two_synthetic_pngs() {
     ] {
         let image =
             argos_carve::decode::decode_rgba(argos_core::Format::Png, &bytes).expect("decode");
-        let features = rules::features(&image);
-        let screened = rules::screen(&features, image.pixel_count());
+        let features = triage::features(&image);
+        let screened = triage::screen(&features, image.pixel_count());
         eprintln!(
             "{name:<14} texture={:.4} flat={:.4} luma={} colors={} alpha={:.3} -> {} ({})",
             features.textured_fraction,

@@ -25,7 +25,7 @@ impl Noise {
     }
 
     /// Next raw value.
-    pub(crate) fn next_u64(&mut self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -44,7 +44,7 @@ impl Noise {
     }
 
     /// Uniform value in `-amplitude..=amplitude`.
-    pub(crate) fn jitter(&mut self, amplitude: i64) -> i64 {
+    fn jitter(&mut self, amplitude: i64) -> i64 {
         if amplitude <= 0 {
             return 0;
         }

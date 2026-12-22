@@ -94,7 +94,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argos_carve",
- "argos_classify",
  "argos_core",
  "argos_device",
  "argos_engine",
@@ -124,16 +123,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "argos_classify"
-version = "0.1.0"
-dependencies = [
- "argos_carve",
- "argos_classify",
- "argos_core",
- "criterion",
-]
-
-[[package]]
 name = "argos_core"
 version = "0.1.0"
 dependencies = [
@@ -156,11 +145,11 @@ name = "argos_engine"
 version = "0.1.0"
 dependencies = [
  "argos_carve",
- "argos_classify",
  "argos_core",
  "argos_engine",
  "argos_report",
  "crc32fast",
+ "criterion",
  "crossbeam-channel",
  "sha2",
  "tempfile",

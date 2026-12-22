@@ -26,11 +26,11 @@
 
 use std::collections::HashMap;
 
-use argos_classify::{NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 use argos_core::Format;
 use argos_core::ports::{ArtifactSink, Classifier, Digest, ModelIdentity, PixelImage, TriageScore};
 
 use crate::finding::ScanReport;
+use crate::triage::{Evidence, NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 
 /// One artifact's triage annotation, keyed by the artifact's content hash.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +51,7 @@ pub struct TriageOutcome {
 /// Artifacts a scoring batch may hold at once.
 ///
 /// Batching buys no throughput here, and the number says so. Measured
-/// (`cargo bench -p argos_classify --bench classify`): 2.61 ms per image
+/// (`cargo bench -p argos_engine --bench classify`): 2.61 ms per image
 /// alone, 2.68 ms each in fours, 2.98 ms each in eights. The classifier runs
 /// a plain loop over a fixed-size input, so there is no per-call setup to
 /// amortize — only a working set that grows until it stops fitting cache
@@ -83,7 +83,7 @@ pub struct Emitted {
     /// Decoded dimensions, when it decoded.
     pub pixels: Option<(u32, u32)>,
     /// What the report stage established about the picture, for ordering.
-    pub evidence: argos_classify::rank::Evidence,
+    pub evidence: Evidence,
 }
 
 /// What the writing stage produced for one artifact and this module scores.
@@ -443,7 +443,7 @@ fn score_worker<C: Classifier>(
 
 #[cfg(test)]
 mod tests {
-    use argos_classify::{NEAR_DUPLICATE_DISTANCE, hamming};
+    use crate::triage::{NEAR_DUPLICATE_DISTANCE, hamming};
 
     use super::{BANDS, Dedup, band};
 

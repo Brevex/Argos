@@ -131,7 +131,7 @@ jobs:
       # being taken on trust (A-EVAL-GATED).
       - name: The thresholds' distributions are recorded
         run: >
-          cargo test -p argos_classify --features test-util --test thresholds
+          cargo test -p argos_engine --features test-util --test thresholds
           -- --ignored --nocapture
 
   shell:
