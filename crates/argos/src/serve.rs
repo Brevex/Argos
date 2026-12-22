@@ -30,9 +30,9 @@ use std::sync::{Arc, Mutex};
 use argos_core::ByteOffset;
 use argos_core::ports::{ProgressSink, ScanEvent};
 use argos_device::acquire::Progress;
+use argos_engine::manifest::Manifest;
 use argos_ipc::wire::{Call, Done, ErrorCode, Notification, Reply, Request, Response};
 use argos_ipc::{SCHEMA_VERSION, dto, wire};
-use argos_report::Manifest;
 use serde::Serialize;
 
 use crate::scan;

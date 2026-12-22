@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use argos_core::ports::Digest;
 use serde::{Deserialize, Serialize};
 
-use crate::ReportError;
+use crate::store::ReportError;
 
 /// Name of the manifest file inside the output directory.
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
@@ -354,7 +354,7 @@ impl Manifest {
     ///
     /// Used where a manifest is assembled from records rather than from a
     /// scan — an export describing exactly the artifacts that landed in its
-    /// destination, for instance. The format is the one [`Store::finish`](crate::Store::finish)
+    /// destination, for instance. The format is the one [`Store::finish`](crate::store::Store::finish)
     /// writes, because there is only one.
     ///
     /// # Errors

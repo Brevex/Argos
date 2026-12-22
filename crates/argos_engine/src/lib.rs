@@ -37,6 +37,8 @@ pub mod carve;
 pub mod config;
 pub mod finding;
 pub mod fs;
+pub mod manifest;
+pub mod store;
 
 mod annotate;
 mod pipeline;

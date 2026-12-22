@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use argos_core::ports::{Artifact, ArtifactSink, Digest};
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage};
-use argos_report::{ExtentRecord, Store, Summary};
+use argos_engine::manifest::{self, ExtentRecord};
+use argos_engine::store::{Store, Summary};
 
 /// SHA-256 of the ASCII bytes `abc` — the FIPS 180-2 known-answer vector.
 const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -94,15 +95,15 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     }];
     // The run's own account of its reach, which is what separates a medium
     // that held nothing more from a run that stopped short of looking.
-    let coverage = argos_report::CoverageRecord {
+    let coverage = manifest::CoverageRecord {
         bytes_swept: 1 << 20,
         dropped_unreadable: 2,
         omitted_assets: 11,
         unattributed_residue: 5,
         ceilings: vec!["reassembly decode budget".to_owned()],
-        ..argos_report::CoverageRecord::default()
+        ..manifest::CoverageRecord::default()
     };
-    let volumes = [argos_report::VolumeRecord {
+    let volumes = [manifest::VolumeRecord {
         kind: "ntfs".to_owned(),
         origin: "residual".to_owned(),
         offset: 1_048_576,
@@ -201,7 +202,7 @@ fn bytes_that_do_not_reproduce_the_recovery_digest_are_refused() {
 fn recovered_files_are_given_to_the_account_that_asked() {
     use std::os::unix::fs::MetadataExt;
 
-    use argos_report::{Handback, Owner};
+    use argos_engine::store::{Handback, Owner};
 
     // A scan of a raw device runs elevated, so everything it writes is created
     // by the administrator. Nothing here is elevated, so the account that asks
@@ -294,8 +295,8 @@ fn annotating_scales_with_the_artifacts_rather_than_their_square() {
         let mut store = store_of(dir.path(), count);
         // The order that costs a linear scan the most: annotation `k` belongs
         // to record `k`, so a walk from the front never stops early.
-        let triage: Vec<argos_report::TriageAnnotation> = (0..count)
-            .map(|index| argos_report::TriageAnnotation {
+        let triage: Vec<manifest::TriageAnnotation> = (0..count)
+            .map(|index| manifest::TriageAnnotation {
                 sha256: nth_digest(index),
                 perceptual_hash: None,
                 near_duplicate_of: None,

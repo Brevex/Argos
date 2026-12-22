@@ -11,8 +11,8 @@
 //! (`A-SHELL-NO-DOMAIN`).
 
 use argos_core::ports::ScanEvent;
+use argos_engine::manifest::Manifest;
 use argos_ipc::dto;
-use argos_report::Manifest;
 
 /// Everything this machine exposes.
 pub fn inventory() -> dto::Inventory {
@@ -48,7 +48,7 @@ pub fn inventory() -> dto::Inventory {
 }
 
 /// One artifact record as a client sees it.
-fn artifact(record: &argos_report::ArtifactRecord) -> dto::Artifact {
+fn artifact(record: &argos_engine::manifest::ArtifactRecord) -> dto::Artifact {
     dto::Artifact {
         name: record.name.clone(),
         sha256: record.sha256.clone(),
@@ -79,7 +79,7 @@ fn artifact(record: &argos_report::ArtifactRecord) -> dto::Artifact {
 }
 
 /// The camera a record names, make and model joined, when it names one.
-fn camera(record: &argos_report::ArtifactRecord) -> Option<String> {
+fn camera(record: &argos_engine::manifest::ArtifactRecord) -> Option<String> {
     match (&record.camera_make, &record.camera_model) {
         (Some(make), Some(model)) => Some(format!("{make} {model}")),
         (Some(text), None) | (None, Some(text)) => Some(text.clone()),
@@ -149,7 +149,7 @@ pub fn summary(manifest: &Manifest, session: &std::path::Path) -> dto::Summary {
 }
 
 /// One recorded byte range.
-fn extent(record: &argos_report::ExtentRecord) -> dto::Extent {
+fn extent(record: &argos_engine::manifest::ExtentRecord) -> dto::Extent {
     dto::Extent {
         offset: record.offset,
         length: record.length,

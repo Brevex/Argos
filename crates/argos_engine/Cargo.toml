@@ -8,22 +8,23 @@ license.workspace = true
 
 [features]
 # Collecting artifact sink and scan fixtures shared with dependent crates' tests.
-test-util = ["dep:jpeg-encoder"]
+test-util = []
 
 [dependencies]
 argos_core.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
-jpeg-encoder = { workspace = true, optional = true }
+jpeg-encoder.workspace = true
 memchr.workspace = true
 miniz_oxide.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 zune-jpeg.workspace = true
 zune-png.workspace = true
 
 [dev-dependencies]
 argos_engine = { workspace = true, features = ["test-util"] }
-argos_report.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 

@@ -35,8 +35,9 @@ use anyhow::Context;
 use argos_core::ports::{Digest, ProgressSink, ScanEvent, Unit};
 use argos_core::{ByteOffset, Stage};
 use argos_engine::carve::graft::Reference;
+use argos_engine::manifest;
+use argos_engine::store::{Handback, Owner, Store, Summary, unix_seconds};
 use argos_engine::{Counter, Medium, ScanConfig, ScanReport, ScanSession, Stages};
-use argos_report::Owner;
 
 use crate::medium;
 
@@ -172,12 +173,12 @@ where
     let medium = Medium::new(opened.views, opened.len).context("cannot read the source")?;
 
     let owner = owner();
-    let mut store = argos_report::Store::create(out, owner)
+    let mut store = Store::create(out, owner)
         .with_context(|| format!("cannot prepare output directory {}", out.display()))?;
     // Said before the scan rather than after it: a person who learns at the
     // end of a four-hour run that the results belong to root learns it too
     // late to choose a different destination.
-    if let argos_report::Handback::Refused(reason) = store.handback() {
+    if let Handback::Refused(reason) = store.handback() {
         notice.warning(reason);
     }
 
@@ -279,19 +280,19 @@ const MANIFEST_STEPS: u64 = 4;
 /// to a sector, which is the situation provenance exists to prevent
 /// (`A-PROVENANCE`).
 fn write_manifest<P: ProgressSink + ?Sized>(
-    store: argos_report::Store,
+    store: Store,
     report: Option<&ScanReport>,
     description: &str,
     triage_disabled: Option<&str>,
     progress: &P,
 ) -> anyhow::Result<std::path::PathBuf> {
     let mut store = store;
-    let unreadable: Vec<argos_report::ExtentRecord> = report
+    let unreadable: Vec<manifest::ExtentRecord> = report
         .map(|report| {
             report
                 .unreadable
                 .iter()
-                .map(|range| argos_report::ExtentRecord {
+                .map(|range| manifest::ExtentRecord {
                     offset: range.start.get(),
                     length: range.len,
                 })
@@ -337,7 +338,7 @@ fn write_manifest<P: ProgressSink + ?Sized>(
     let lost = report.map(lost_files).unwrap_or_default();
     let records = store.records().len() as u64;
     let written = store
-        .finish(argos_report::Summary {
+        .finish(Summary {
             tool_version: env!("CARGO_PKG_VERSION"),
             source: description,
             state: &report.map_or_else(|| "failed".to_owned(), |report| report.state.to_string()),
@@ -410,7 +411,7 @@ pub fn parse_range(text: &str) -> anyhow::Result<(u64, Option<u64>)> {
 ///
 #[must_use]
 pub fn fragmentation_points(
-    manifest: &argos_report::Manifest,
+    manifest: &manifest::Manifest,
 ) -> Vec<argos_engine::carve::reassemble::Broken> {
     manifest
         .fragmentation
@@ -436,11 +437,11 @@ pub fn fragmentation_points(
 /// They are what a later `argos reassemble` starts from, so they are written
 /// whether or not the search that follows them found anything: a point the
 /// budget never reached is exactly the one worth trying again.
-fn fragmentation(report: &argos_engine::ScanReport) -> Vec<argos_report::FragmentRecord> {
+fn fragmentation(report: &argos_engine::ScanReport) -> Vec<manifest::FragmentRecord> {
     report
         .fragmentation
         .iter()
-        .map(|broken| argos_report::FragmentRecord {
+        .map(|broken| manifest::FragmentRecord {
             offset: broken.header.get(),
             break_at: broken.break_at.get(),
             decoded_end: broken.decoded_end.get(),
@@ -461,23 +462,23 @@ fn fragmentation(report: &argos_engine::ScanReport) -> Vec<argos_report::Fragmen
 /// itself, and they survive the loss of the volume that would locate its
 /// content — so they are the last evidence that a particular file existed
 /// (`A-CONFIDENCE-HONEST`).
-fn lost_files(report: &ScanReport) -> Vec<argos_report::LostFileRecord> {
+fn lost_files(report: &ScanReport) -> Vec<manifest::LostFileRecord> {
     report
         .lost_files
         .iter()
-        .map(|lost| argos_report::LostFileRecord {
+        .map(|lost| manifest::LostFileRecord {
             name: lost.name.clone(),
             size: lost.size,
             record_at: lost.record_at,
-            created_unix: lost.timestamps.created.map(argos_report::unix_seconds),
-            modified_unix: lost.timestamps.modified.map(argos_report::unix_seconds),
+            created_unix: lost.timestamps.created.map(unix_seconds),
+            modified_unix: lost.timestamps.modified.map(unix_seconds),
             record_number: lost.record_number,
             first_cluster: lost.first_lcn(),
             clusters: lost.clusters(),
             runs: lost
                 .runs
                 .iter()
-                .map(|run| argos_report::RunRecord {
+                .map(|run| manifest::RunRecord {
                     lcn: run.lcn,
                     clusters: run.clusters,
                 })
@@ -500,13 +501,13 @@ const BATCH_WINDOW_SECS: i64 = 60;
 /// population the question is about: whether a heap of files stopped existing
 /// in one action. It is a count of records per window and never a timestamp of
 /// any one file.
-fn residue_census(report: &ScanReport) -> argos_report::ResidueCensusRecord {
+fn residue_census(report: &ScanReport) -> manifest::ResidueCensusRecord {
     let census = report.orphan_census;
     let mut instants: Vec<i64> = report
         .lost_files
         .iter()
         .filter_map(|lost| lost.timestamps.created)
-        .map(argos_report::unix_seconds)
+        .map(unix_seconds)
         .collect();
     instants.sort_unstable();
 
@@ -526,7 +527,7 @@ fn residue_census(report: &ScanReport) -> argos_report::ResidueCensusRecord {
         largest = largest.max(high - low + 1);
     }
 
-    argos_report::ResidueCensusRecord {
+    manifest::ResidueCensusRecord {
         seen: census.seen,
         valid: census.valid,
         in_use: census.in_use,
@@ -547,8 +548,8 @@ fn residue_census(report: &ScanReport) -> argos_report::ResidueCensusRecord {
 /// reached. The console prints them and the scan log keeps them, but neither
 /// survives into a session directory a later run — or a person — has to read
 /// (A-CONFIDENCE-HONEST).
-fn coverage(report: &ScanReport) -> argos_report::CoverageRecord {
-    argos_report::CoverageRecord {
+fn coverage(report: &ScanReport) -> manifest::CoverageRecord {
+    manifest::CoverageRecord {
         bytes_swept: report.bytes_swept,
         duplicates: report.duplicates,
         unrecoverable: report.unrecoverable,
@@ -574,9 +575,9 @@ fn coverage(report: &ScanReport) -> argos_report::CoverageRecord {
 /// hypothesis count says how many continuations were tried; these say what
 /// trying them cost, which is a different question and the one a run that took
 /// two days leaves no answer to today.
-fn reassembly_cost(report: &ScanReport) -> argos_report::ReassemblyCostRecord {
+fn reassembly_cost(report: &ScanReport) -> manifest::ReassemblyCostRecord {
     let cost = report.reassembly_cost;
-    argos_report::ReassemblyCostRecord {
+    manifest::ReassemblyCostRecord {
         hypotheses: u64::from(cost.hypotheses),
         probe_bytes: cost.probe_bytes,
         path_decodes: u64::from(cost.path_decodes),
@@ -594,11 +595,11 @@ fn reassembly_cost(report: &ScanReport) -> argos_report::ReassemblyCostRecord {
 /// carries the anchors of what came before, and which of them were found is
 /// what decides whether the metadata of the filesystem that held a deleted
 /// file could be read at all.
-fn volumes(report: &ScanReport) -> Vec<argos_report::VolumeRecord> {
+fn volumes(report: &ScanReport) -> Vec<manifest::VolumeRecord> {
     report
         .volumes
         .iter()
-        .map(|volume| argos_report::VolumeRecord {
+        .map(|volume| manifest::VolumeRecord {
             kind: volume.kind.to_string(),
             origin: volume.origin.to_string(),
             offset: volume.range.start.get(),
@@ -609,11 +610,11 @@ fn volumes(report: &ScanReport) -> Vec<argos_report::VolumeRecord> {
 }
 
 /// Turns the engine's triage outcomes into manifest annotations.
-fn annotations(report: &ScanReport) -> Vec<argos_report::TriageAnnotation> {
+fn annotations(report: &ScanReport) -> Vec<manifest::TriageAnnotation> {
     report
         .triage
         .iter()
-        .map(|outcome| argos_report::TriageAnnotation {
+        .map(|outcome| manifest::TriageAnnotation {
             sha256: outcome.sha256,
             perceptual_hash: outcome.perceptual_hash.map(|hash| format!("{hash:016x}")),
             near_duplicate_of: outcome.near_duplicate_of,
@@ -624,8 +625,8 @@ fn annotations(report: &ScanReport) -> Vec<argos_report::TriageAnnotation> {
 }
 
 /// States how triage ran, including when it did not.
-fn triage_record(report: &ScanReport, disabled: Option<&str>) -> argos_report::TriageRecord {
-    argos_report::TriageRecord {
+fn triage_record(report: &ScanReport, disabled: Option<&str>) -> manifest::TriageRecord {
+    manifest::TriageRecord {
         status: if report.triage_model.is_some() {
             "scored".to_owned()
         } else {

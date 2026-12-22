@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use argos_core::ByteOffset;
 use argos_core::ports::{ProgressSink, RunState, ScanEvent, Unit};
+use argos_engine::manifest::Manifest;
 use argos_engine::{ScanReport, ScanSession};
-use argos_report::Manifest;
 
 use crate::scan::Notice;
 
@@ -216,7 +216,7 @@ pub fn summarize(report: &ScanReport) {
         println!(
             "previews  {} rendered into {}/",
             report.previews_written,
-            argos_report::PREVIEW_DIR
+            argos_engine::store::PREVIEW_DIR
         );
         if report.previews_failed > 0 {
             println!(

@@ -38,8 +38,8 @@ use argos_engine::fixture::Collector;
 use argos_engine::fixture::images;
 use argos_engine::fixture::volumes::{self, FilePlan};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::manifest::Manifest;
 use argos_engine::{Medium, ScanConfig, ScanSession};
-use argos_report::Manifest;
 
 const START: ByteOffset = ByteOffset::new(0);
 

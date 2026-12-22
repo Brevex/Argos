@@ -97,7 +97,6 @@ dependencies = [
  "argos_device",
  "argos_engine",
  "argos_ipc",
- "argos_report",
  "clap",
  "mimalloc",
  "serde",
@@ -130,13 +129,14 @@ version = "0.1.0"
 dependencies = [
  "argos_core",
  "argos_engine",
- "argos_report",
  "crc32fast",
  "criterion",
  "crossbeam-channel",
  "jpeg-encoder",
  "memchr",
  "miniz_oxide",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "zune-jpeg",
@@ -150,18 +150,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
-]
-
-[[package]]
-name = "argos_report"
-version = "0.1.0"
-dependencies = [
- "argos_core",
- "jpeg-encoder",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]

@@ -428,7 +428,7 @@ fn run_reassemble(
     min_long_side: Option<u32>,
     previews: bool,
 ) -> anyhow::Result<()> {
-    let manifest = argos_report::Manifest::read(from)
+    let manifest = argos_engine::manifest::Manifest::read(from)
         .with_context(|| format!("cannot read the session manifest in {}", from.display()))?;
     let broken = scan::fragmentation_points(&manifest);
     anyhow::ensure!(
@@ -464,7 +464,7 @@ fn run_reassemble(
 
 /// Prints what a finished session recovered, read back from its manifest.
 fn run_report(session: &std::path::Path, all: bool) -> anyhow::Result<()> {
-    let manifest = argos_report::Manifest::read(session)
+    let manifest = argos_engine::manifest::Manifest::read(session)
         .with_context(|| format!("cannot read the session manifest in {}", session.display()))?;
     console::manifest(&manifest, all);
     Ok(())

@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use argos_core::ports::Digest;
+use argos_engine::manifest::{ArtifactRecord, Manifest};
 use argos_engine::triage::{self, Evidence, Standing};
-use argos_report::{ArtifactRecord, Manifest};
 use sha2::{Digest as _, Sha256};
 
 /// Bytes copied per streaming step while hashing.

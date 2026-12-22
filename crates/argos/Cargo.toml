@@ -12,7 +12,6 @@ argos_core.workspace = true
 argos_device.workspace = true
 argos_engine.workspace = true
 argos_ipc.workspace = true
-argos_report.workspace = true
 clap.workspace = true
 mimalloc.workspace = true
 serde.workspace = true

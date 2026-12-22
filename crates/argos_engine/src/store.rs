@@ -1,4 +1,4 @@
-//! Recovery output: artifact files, SHA-256 hashes and the scan manifest.
+//! The output directory: artifact files, previews and the scan manifest.
 //!
 //! [`Store`] is the [`ArtifactSink`] adapter that owns one output directory.
 //! Every artifact saved through it is streamed to disk while its SHA-256 is
@@ -19,17 +19,11 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use argos_core::ports::{Artifact, ArtifactSink, Digest, PixelImage};
-
 use sha2::{Digest as _, Sha256};
 
-pub mod manifest;
-
-use manifest::MANIFEST_FILE;
-
-pub use manifest::{
-    ArtifactRecord, CoverageRecord, ExtentRecord, FragmentRecord, LostFileRecord, Manifest,
-    ReassemblyCostRecord, ResidueCensusRecord, RunRecord, TriageAnnotation, TriageRecord,
-    VolumeRecord,
+use crate::manifest::{
+    ArtifactRecord, CoverageRecord, ExtentRecord, FragmentRecord, LostFileRecord, MANIFEST_FILE,
+    Manifest, TriageAnnotation, TriageRecord, VolumeRecord,
 };
 
 /// Subdirectory of the output holding preview images.
@@ -554,7 +548,7 @@ pub struct ReportError {
 }
 
 impl ReportError {
-    fn new(path: &Path, source: io::Error) -> Self {
+    pub(crate) fn new(path: &Path, source: io::Error) -> Self {
         Self {
             path: path.to_path_buf(),
             source,
@@ -680,7 +674,7 @@ pub enum Handback {
 
 impl Handback {
     /// Attempts to give `dir` to `owner`, and says what happened.
-    pub(crate) fn attempt(dir: &Path, owner: Option<Owner>) -> Self {
+    fn attempt(dir: &Path, owner: Option<Owner>) -> Self {
         let Some(owner) = owner else {
             return Self::NotNeeded;
         };
@@ -698,7 +692,7 @@ impl Handback {
     }
 
     /// The owner to apply to each file written, if any.
-    pub(crate) fn owner(&self, owner: Option<Owner>) -> Option<Owner> {
+    fn owner(&self, owner: Option<Owner>) -> Option<Owner> {
         matches!(self, Self::Done).then_some(owner).flatten()
     }
 }
@@ -707,7 +701,7 @@ impl Handback {
 ///
 /// Large enough to recognise a photograph in a gallery, small enough that a
 /// directory of thousands costs less than one recovered image.
-pub(crate) const MAX_EDGE: u32 = 256;
+const MAX_EDGE: u32 = 256;
 
 /// JPEG quality of a preview. Previews are looked at, never analysed, and past
 /// this the extra bytes stop being visible at this size.
@@ -724,7 +718,7 @@ const OPAQUE: u32 = 255;
 /// Transparency is composited over white, so an icon with an alpha channel
 /// looks in a gallery the way it looks in a file manager rather than as a
 /// black square.
-pub(crate) fn encode(image: &PixelImage) -> Option<Vec<u8>> {
+fn encode(image: &PixelImage) -> Option<Vec<u8>> {
     let (width, height) = (image.width(), image.height());
     let (target_width, target_height) = fit(width, height)?;
 
