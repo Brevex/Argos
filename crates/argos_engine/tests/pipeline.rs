@@ -331,7 +331,7 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
 
 #[test]
 fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
-    let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
+    let jpeg = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0002);
     // Not in the order of the medium: joined by address, the bytes would
     // differ.
     let cluster = volumes::NTFS_CLUSTER;
@@ -345,12 +345,12 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
     .with_content(jpeg.clone());
     let image = volumes::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
 
-    let (artifacts, _) = scan(&image);
+    let (artifacts, report) = scan(&image);
 
-    let recovered = artifacts
-        .iter()
-        .find(|artifact| artifact.finding.name.is_some())
-        .expect("the fragmented file must be recovered from metadata");
+    let [recovered] = artifacts.as_slice() else {
+        panic!("expected one artifact, got {artifacts:?}");
+    };
+    assert!(recovered.finding.name.is_some());
     assert_eq!(
         recovered.finding.extents.len(),
         2,
@@ -360,6 +360,10 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
         recovered.bytes, jpeg,
         "the extents must concatenate to the planted bytes, in file order"
     );
+    // Its header breaks off for the decoder, and nothing is left to search for.
+    assert_eq!(report.fragmentation, []);
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert_eq!(report.rejected_candidates, 0);
 }
 
 #[test]

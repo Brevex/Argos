@@ -8,6 +8,7 @@
 //! A signature is not a recovery. Every candidate goes through its format's
 //! state machine, and only one that validates to its end becomes a finding.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::panic;
 use std::thread;
@@ -219,7 +220,19 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             Unit::Items,
         );
         let medium_end = self.range.end_saturating().get();
-        let workers = self.views.iter_mut().map(Validator::new).collect();
+        // What a file system gave back whole may lie in pieces, and break off
+        // for a decoder that reads on. Nothing of it is left to search for.
+        let whole: HashSet<ByteOffset> = self
+            .findings
+            .iter()
+            .filter(|finding| finding.confidence != Confidence::PartialOrThumbnail)
+            .map(Finding::start)
+            .collect();
+        let workers = self
+            .views
+            .iter_mut()
+            .map(|view| Validator::new(view, &whole))
+            .collect();
         let workers = share_out(
             candidates,
             workers,
@@ -251,6 +264,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 /// it found.
 struct Validator<'a, V> {
     view: &'a mut V,
+    /// Where the images begin that are recovered already.
+    whole: &'a HashSet<ByteOffset>,
     scratch: Scratch,
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
@@ -262,9 +277,10 @@ struct Validator<'a, V> {
 }
 
 impl<'a, V: Read + Seek> Validator<'a, V> {
-    fn new(view: &'a mut V) -> Self {
+    fn new(view: &'a mut V, whole: &'a HashSet<ByteOffset>) -> Self {
         Self {
             view,
+            whole,
             scratch: Scratch::new(),
             found: Vec::new(),
             broken: Vec::new(),
@@ -284,6 +300,7 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
             return;
         };
 
+        let is_whole = self.whole.contains(&start);
         let before = self.found.len();
         let thumbnail = match verdict {
             Verdict::Complete { length, thumbnail } => {
@@ -295,6 +312,7 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
                 ));
                 thumbnail
             }
+            Verdict::Corrupt { thumbnail, .. } if is_whole => thumbnail,
             Verdict::Corrupt { thumbnail, .. } => {
                 let broken = reassemble::locate_break(
                     self.view,
@@ -321,7 +339,7 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
                 )
             });
         }
-        if self.found.len() == before {
+        if self.found.len() == before && !is_whole {
             self.rejected += 1;
         }
     }

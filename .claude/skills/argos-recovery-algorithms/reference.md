@@ -422,6 +422,8 @@ and establishes the same point every time. Searching from one costs minutes. So 
   established about it: header, break point, last whole unit decoded, declared dimensions, and the
   decoded/required counts. They are recorded whether or not the search that followed found
   anything — a point the budget never reached is exactly the one worth trying again.
+- An image that filesystem metadata gave back whole breaks off as well when it lies in pieces. It is
+  no such point: nothing of it is missing, and a search could only add a wrong copy of it.
 - A resumed run reads them back and starts at stage E. The sweep, the filesystem pass and the
   validation pass do not run.
 - The medium is still read. Every extent a resumed run reports is fetched back and hashed exactly

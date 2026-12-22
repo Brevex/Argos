@@ -62,8 +62,8 @@ pub struct Manifest {
     /// can be read only where one was found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
-    /// Images that break off, whether or not the search that followed completed
-    /// them.
+    /// Images that break off and no file system could complete, whether or not
+    /// the search that followed did.
     ///
     /// Finding these is what takes a scan its hours. Searching from them again,
     /// with more time or a lower floor, takes minutes.

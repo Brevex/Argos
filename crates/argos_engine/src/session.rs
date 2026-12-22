@@ -789,8 +789,8 @@ pub struct ScanReport {
     pub triage: TriageRun,
     /// Volumes located, current and residual.
     pub volumes: Vec<Volume>,
-    /// Every image that breaks off, in medium order: where
-    /// [`ScanSession::reassemble`] can start from.
+    /// Every image that breaks off and no file system could complete, in medium
+    /// order: where [`ScanSession::reassemble`] can start from.
     pub fragmentation: Vec<Broken>,
     /// Files a leftover `FILE` record names and whose content could not be
     /// placed. They are no artifacts: nothing was read for them and no extent
