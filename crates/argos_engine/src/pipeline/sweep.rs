@@ -153,7 +153,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let (start, end) = (self.range.start.get(), self.range.end_saturating().get());
         let mut pos = start;
         while pos < end {
-            if !self.control.wait_while_paused() {
+            if !self.control.wait_while_paused(self.progress) {
                 return;
             }
             let Ok(mut buf) = pool.recv() else {
@@ -228,6 +228,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // Announced even when there is nothing to do, so the stage order a
         // client sees is the stage order that ran.
         let counter = Counter::start(
+            self.control,
             self.progress,
             Stage::Validation,
             candidates.len() as u64,
@@ -238,7 +239,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let workers = share_out(
             candidates,
             workers,
-            || self.control.is_cancelled(),
+            || !self.control.wait_while_paused(self.progress),
             |worker, _, candidate| {
                 worker.validate(*candidate, medium_end);
                 counter.step();

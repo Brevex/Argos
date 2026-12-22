@@ -1066,18 +1066,110 @@ fn pausing_suspends_the_run_until_it_is_resumed() {
     assert_eq!(report.coverage.bytes_swept, image.len() as u64);
 }
 
+/// A progress sink that pauses the run as a given stage begins, and lets it go
+/// on as soon as the run says that it stopped.
+struct PauseWhenStageBegins {
+    session: ScanSession,
+    stage: Stage,
+    events: Events,
+}
+
+impl ProgressSink for PauseWhenStageBegins {
+    fn emit(&self, event: ScanEvent) {
+        self.events.emit(event);
+        match event {
+            ScanEvent::StageStarted { stage, .. } if stage == self.stage => self.session.pause(),
+            ScanEvent::StateChanged {
+                state: RunState::Paused,
+            } => self.session.resume(),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_pause_is_kept_and_announced_in_whatever_stage_it_lands() {
+    // A display offers to resume a run only once the run says that it stopped,
+    // so a pause no stage announces is one nobody can end. A deleted file and
+    // a photograph in two pieces give every stage something to do.
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let deleted = images::Jpeg::new().build();
+    let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, deleted.len())
+        .with_content(deleted.clone());
+    let volume = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let photo = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
+    let mut image =
+        images::fragmented(256 * block, &photo, &[160 * block, 180 * block], block).disk;
+    image[..volume.len()].copy_from_slice(&volume);
+    let (expected, _) = scan_with(&image, config(2));
+
+    // The sweep comes last: a run that kept a pause without saying so would
+    // wait there for ever.
+    for stage in [
+        Stage::Filesystem,
+        Stage::Validation,
+        Stage::Reassembly,
+        Stage::Report,
+        Stage::Carve,
+    ] {
+        let session = ScanSession::new(config(2));
+        let progress = PauseWhenStageBegins {
+            session: session.clone(),
+            stage,
+            events: Events::new(),
+        };
+        let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
+        let mut sink = Collector::new();
+        let report = session.start(medium, &mut sink, &progress).expect("scan");
+
+        let states: Vec<_> = progress
+            .events
+            .seen()
+            .into_iter()
+            .skip_while(
+                |event| !matches!(event, ScanEvent::StageStarted { stage: s, .. } if *s == stage),
+            )
+            .take_while(
+                |event| !matches!(event, ScanEvent::StageFinished { stage: s, .. } if *s == stage),
+            )
+            .filter_map(|event| match event {
+                ScanEvent::StateChanged { state } => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [RunState::Paused, RunState::Running],
+            "what {stage} said about being paused"
+        );
+        assert_eq!(report.state, RunState::Finished);
+        assert_eq!(
+            sink.artifacts(),
+            expected,
+            "a pause during {stage} changed what the scan recovers"
+        );
+    }
+}
+
 #[test]
 fn a_sink_that_refuses_an_artifact_stops_the_scan() {
     let (image, _) = disk_with_images(3);
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
     let mut sink = Collector::failing_at(1);
+    let events = Events::new();
 
     let err = session
-        .start(medium, &mut sink, &Discard)
+        .start(medium, &mut sink, &events)
         .expect_err("a sink failure must not be swallowed");
 
     assert!(err.is_sink());
+    assert!(
+        !events.seen().contains(&ScanEvent::StateChanged {
+            state: RunState::Finished
+        }),
+        "a run that failed must not announce that it finished"
+    );
     assert_eq!(
         sink.artifacts().len(),
         1,

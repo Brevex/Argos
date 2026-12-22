@@ -62,13 +62,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // and a count of volumes is the only honest denominator this stage has
         // before it opens them.
         let counter = Counter::start(
+            self.control,
             self.progress,
             Stage::Filesystem,
             sweep.volumes.len() as u64,
             Unit::Items,
         );
         for volume in &sweep.volumes {
-            if self.control.is_cancelled() {
+            if !self.control.wait_while_paused(self.progress) {
                 return found;
             }
             let files = deleted_files(view, *volume, geometry_of(volume));
@@ -79,7 +80,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // Orphaned `FILE` records store volume-relative cluster numbers, so
         // they can only be resolved against the volume they belong to.
         for &region in &sweep.ntfs_records {
-            if self.control.is_cancelled() {
+            if !self.control.wait_while_paused(self.progress) {
                 return found;
             }
             let census = &mut coverage.residue_census;
@@ -125,7 +126,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let view = &mut self.views[0];
         let mut buf = Vec::new();
         for &region in &sweep.ntfs_indexes {
-            if self.control.is_cancelled() {
+            if !self.control.wait_while_paused(self.progress) {
                 return;
             }
             // An index entry numbers a record; a finding is identified by where
@@ -184,7 +185,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             return;
         }
         for geometry in geometries {
-            if self.control.is_cancelled() {
+            if !self.control.wait_while_paused(self.progress) {
                 return;
             }
             let Ok(events) = geometry.change_journal(&mut self.views[0]) else {

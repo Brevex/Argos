@@ -758,6 +758,40 @@ fn a_client_is_never_asked_to_keep_up_with_the_report_stage() {
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_paused_scan_says_so_and_goes_on_when_told() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("many.img");
+    let planted = many_small_images(&image, 2000);
+
+    let mut engine = Engine::spawn();
+    engine.handshake();
+    engine.call(
+        "scan.start",
+        &serde_json::json!({
+            "source": image, "out": dir.path().join("session"),
+            "filesystem": true, "carving": true, "reassembly": true,
+            "triage": false, "minLongSide": 0, "previews": false,
+        }),
+    );
+
+    // A client offers to resume only what it was told is paused.
+    let asked = engine.call("scan.pause", &serde_json::json!(null));
+    assert_eq!(asked["result"]["done"], true, "{asked}");
+    assert_eq!(engine.wait_for("state")["params"]["state"], "running");
+    assert_eq!(engine.wait_for("state")["params"]["state"], "paused");
+
+    engine.call("scan.resume", &serde_json::json!(null));
+    assert_eq!(engine.wait_for("state")["params"]["state"], "running");
+    let (_, summary) = engine.drain_until_finished();
+    assert_eq!(summary["state"], "finished", "{summary}");
+    assert!(
+        summary["artifacts"].as_u64() > u64::try_from(planted / 2).ok(),
+        "the pause cost the scan some of what it finds: {summary}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn the_final_account_never_reports_an_unwritten_artifact_as_recovered() {
     // A run asked to leave synthetic assets unwritten records every one of
     // them, because the manifest is the account of the medium rather than of

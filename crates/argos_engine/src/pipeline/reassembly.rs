@@ -19,7 +19,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::Range;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::RecvTimeoutError;
 
@@ -101,7 +101,6 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// turn a scan into an overnight job; when the budget runs out the report
     /// says so rather than implying the medium held nothing more.
     fn search(&mut self) -> Vec<Finding> {
-        let budget = self.config.reassembly_budget;
         let medium_len = self.range.end_saturating().get();
         let (broken, plans) = plan_search(
             &self.report.fragmentation,
@@ -116,16 +115,22 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // screen. Steps are not equal here and the expensive ones come first,
         // so no display may read a fraction of them as a fraction of the time;
         // with a budget there is a quantity that is one, and it is the budget.
-        let counter = if let Some(budget) = budget {
-            Counter::until(self.progress, Stage::Reassembly, budget)
+        let (control, progress) = (self.control, self.progress);
+        let counter = if let Some(budget) = self.config.reassembly_budget {
+            Counter::until(control, progress, Stage::Reassembly, budget)
         } else {
             let steps = broken.len() * 2 + plans.len();
-            Counter::start(self.progress, Stage::Reassembly, steps as u64, Unit::Steps)
+            Counter::start(
+                control,
+                progress,
+                Stage::Reassembly,
+                steps as u64,
+                Unit::Steps,
+            )
         };
         let mut search = Search {
-            control: self.control,
+            control,
             counter: &counter,
-            deadline: budget.and_then(|budget| Instant::now().checked_add(budget)),
             workers: self.views.len(),
             volumes: &self.report.volumes,
             spoken_for: self
@@ -164,7 +169,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             }
             drop(searching);
         });
-        if search.is_out_of_time() {
+        if counter.is_out_of_time() {
             search.coverage.ceilings.insert(Ceiling::ReassemblyBudget);
         }
         search.found
@@ -176,7 +181,6 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 struct Search<'a> {
     control: &'a Control,
     counter: &'a Counter<'a>,
-    deadline: Option<Instant>,
     /// Threads the headers of a region are searched across. A region is memory
     /// once loaded, so the search over it wants every core the run was given
     /// rather than the one thread that read it.
@@ -198,12 +202,8 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn is_out_of_time(&self) -> bool {
-        self.deadline.is_some_and(|at| Instant::now() >= at)
-    }
-
     fn must_stop(&self) -> bool {
-        self.control.is_cancelled() || self.is_out_of_time()
+        !self.control.wait_while_paused(self.counter.progress) || self.counter.is_out_of_time()
     }
 
     /// Searches one held region for the images its headers were split into.

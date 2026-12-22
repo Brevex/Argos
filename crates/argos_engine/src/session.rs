@@ -6,8 +6,8 @@ use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
 use crate::carve::reassemble::Broken;
@@ -433,8 +433,9 @@ impl ScanSession {
         self.inner.control.state()
     }
 
-    /// Suspends the run at the next chunk boundary. A run that already ended
-    /// stays ended.
+    /// Suspends the run between two units of work: a chunk, a volume, a
+    /// candidate. [`RunState::Paused`] is announced once it takes effect. A run
+    /// that already ended stays ended.
     pub fn pause(&self) {
         self.inner.control.pause();
     }
@@ -518,16 +519,20 @@ impl ScanSession {
         });
         let outcome = pipeline::run(config, control, medium, broken, sink, progress);
         let state = control.end();
+        // A run that failed neither finished nor was cancelled, and the error
+        // is what says so.
+        let report = outcome?;
         progress.emit(ScanEvent::StateChanged { state });
-        outcome.map(|report| ScanReport { state, ..report })
+        Ok(ScanReport { state, ..report })
     }
 }
 
-/// The pause/cancel flag every stage checks at chunk granularity.
+/// What pauses and stops a run, which every stage asks between two units of
+/// work.
 ///
-/// A plain atomic answers "should I stop?" without contention on the hot path;
-/// the mutex and condvar exist only so a *paused* run sleeps instead of
-/// spinning (`M-THROUGHPUT`).
+/// A plain atomic answers "may I go on?" without contention on the hot path.
+/// The locks exist only so that a *paused* run sleeps instead of spinning
+/// (`M-THROUGHPUT`), and says so once however many threads stopped.
 #[derive(Debug, Default)]
 pub(crate) struct Control {
     /// A [`RunState`], as its discriminant.
@@ -535,8 +540,20 @@ pub(crate) struct Control {
     /// How many times a stop has been asked for, so a stage can tell a request
     /// aimed at itself from one an earlier stage was already stopped by.
     stops: AtomicU64,
+    pauses: Mutex<Pauses>,
+    /// Held to wait on `resumed`, and apart from `pauses` so that a listener
+    /// told of a pause may end it there and then.
     gate: Mutex<()>,
     resumed: Condvar,
+}
+
+/// The pauses that took effect.
+#[derive(Debug, Default)]
+struct Pauses {
+    /// When the one in force did, while there is one.
+    since: Option<Instant>,
+    /// Time spent in those that ended.
+    spent: Duration,
 }
 
 impl Control {
@@ -561,14 +578,18 @@ impl Control {
         self.change(RunState::Finished, RunState::Running);
     }
 
-    /// Ends the run, and says how it ended.
+    /// Ends the run, and says how it ended. A pause asked for too late to stop
+    /// anything ends with it.
     fn end(&self) -> RunState {
-        self.change(RunState::Running, RunState::Finished);
-        self.resumed.notify_all();
-        if self.is_cancelled() {
-            RunState::Cancelled
-        } else {
+        let ended = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state != RunState::Cancelled as u8).then_some(RunState::Finished as u8)
+            });
+        if ended.is_ok() {
             RunState::Finished
+        } else {
+            RunState::Cancelled
         }
     }
 
@@ -578,7 +599,7 @@ impl Control {
 
     fn resume(&self) {
         if self.change(RunState::Paused, RunState::Running) {
-            self.resumed.notify_all();
+            self.wake();
         }
     }
 
@@ -588,6 +609,15 @@ impl Control {
         self.stops.fetch_add(1, Ordering::AcqRel);
         self.state
             .store(RunState::Cancelled as u8, Ordering::Release);
+        self.wake();
+    }
+
+    /// Wakes whoever is waiting for the end of a pause.
+    ///
+    /// Through the gate, because a thread that has read the state and is not
+    /// yet asleep would miss the call and sleep for ever.
+    fn wake(&self) {
+        drop(lock(&self.gate));
         self.resumed.notify_all();
     }
 
@@ -604,20 +634,62 @@ impl Control {
         self.stops.load(Ordering::Acquire)
     }
 
-    /// Blocks while the run is paused. Returns `false` when the run was
-    /// cancelled and the caller should stop.
-    pub(crate) fn wait_while_paused(&self) -> bool {
-        if self.state() == RunState::Paused {
-            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Time this run has spent paused, any pause in force included.
+    pub(crate) fn time_paused(&self) -> Duration {
+        let pauses = lock(&self.pauses);
+        let now = pauses.since.map_or(Duration::ZERO, |since| since.elapsed());
+        pauses.spent.saturating_add(now)
+    }
+
+    /// Adds a pause that ended to this run's past.
+    #[cfg(test)]
+    pub(crate) fn pretend_paused_for(&self, spent: Duration) {
+        lock(&self.pauses).spent += spent;
+    }
+
+    /// Blocks while the run is paused, and says whether it goes on: `false`
+    /// when it was cancelled and the caller should stop.
+    ///
+    /// The first thread to stop tells `progress`, and the first to wake tells
+    /// it again. The rest stop as each finishes what it has in hand.
+    pub(crate) fn wait_while_paused(&self, progress: &dyn ProgressSink) -> bool {
+        while self.state() == RunState::Paused {
+            let mut pauses = lock(&self.pauses);
+            if pauses.since.is_none() {
+                pauses.since = Some(Instant::now());
+                progress.emit(ScanEvent::StateChanged {
+                    state: RunState::Paused,
+                });
+            }
+            drop(pauses);
+
+            let mut gate = lock(&self.gate);
             while self.state() == RunState::Paused {
                 gate = self
                     .resumed
                     .wait(gate)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            drop(gate);
+
+            let mut pauses = lock(&self.pauses);
+            if let Some(since) = pauses.since.take() {
+                pauses.spent = pauses.spent.saturating_add(since.elapsed());
+                if !self.is_cancelled() {
+                    progress.emit(ScanEvent::StateChanged {
+                        state: RunState::Running,
+                    });
+                }
+            }
         }
         !self.is_cancelled()
     }
+}
+
+/// Locks `mutex` whatever happened to the thread that held it last: a run that
+/// is unwinding must still be able to stop the others.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lifecycle state of a scan run.
@@ -827,5 +899,52 @@ impl ScanReport {
         self.state == RunState::Finished
             && self.unreadable.is_empty()
             && self.coverage.ceilings.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{Control, Discard};
+
+    /// Enough to pass many times through the few nanoseconds between a thread
+    /// reading that the run is paused and that thread falling asleep.
+    const ROUNDS: u32 = 20_000;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "thousands of rounds of two real threads")]
+    fn a_pause_that_ends_as_a_thread_falls_asleep_still_wakes_it() {
+        let (control, round) = (Arc::new(Control::default()), Arc::new(AtomicU32::new(0)));
+        let (awake, woken) = mpsc::channel();
+        let (sleeper, turn) = (Arc::clone(&control), Arc::clone(&round));
+        // Not joined: one that never wakes would take this test with it.
+        thread::spawn(move || {
+            for expected in 1..=ROUNDS {
+                while turn.load(Ordering::Acquire) != expected {
+                    hint::spin_loop();
+                }
+                let goes_on = sleeper.wait_while_paused(&Discard);
+                if awake.send(goes_on).is_err() {
+                    return;
+                }
+            }
+        });
+        for expected in 1..=ROUNDS {
+            control.pause();
+            round.store(expected, Ordering::Release);
+            // A different wait each round, so the end of the pause lands at
+            // every point of the other thread's way to sleep.
+            for _ in 0..expected % 200 {
+                hint::spin_loop();
+            }
+            control.resume();
+            let goes_on = woken.recv_timeout(Duration::from_secs(20));
+            assert_eq!(goes_on, Ok(true), "round {expected} never woke up");
+        }
     }
 }

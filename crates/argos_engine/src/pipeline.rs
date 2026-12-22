@@ -167,49 +167,65 @@ enum Bound {
 /// Shared by the workers of a parallel stage, so the count is one number for
 /// the stage rather than one per thread.
 struct Counter<'a> {
+    control: &'a Control,
     progress: &'a dyn ProgressSink,
     stage: Stage,
     bound: Bound,
     done: AtomicU64,
-    /// When the stage began.
+    /// When the stage began, and how long the run had been paused by then.
     started: Instant,
-    /// Milliseconds after `started` at which the last event went out.
+    paused_before: Duration,
+    /// How far into the stage, in milliseconds, the last event went out.
     spoke_at: AtomicU64,
 }
 
 impl<'a> Counter<'a> {
     /// Announces the stage and prepares to count `total` of `unit`.
-    fn start(progress: &'a dyn ProgressSink, stage: Stage, total: u64, unit: Unit) -> Self {
-        let stride = total.div_ceil(PROGRESS_STEPS).max(1);
-        Self::new(
-            progress,
-            stage,
-            Bound::Work {
-                total,
-                unit,
-                stride,
-            },
-        )
+    fn start(
+        control: &'a Control,
+        progress: &'a dyn ProgressSink,
+        stage: Stage,
+        total: u64,
+        unit: Unit,
+    ) -> Self {
+        let bound = Bound::Work {
+            total,
+            unit,
+            stride: total.div_ceil(PROGRESS_STEPS).max(1),
+        };
+        Self::new(control, progress, stage, bound)
     }
 
     /// Announces a stage that ends on a deadline, and prepares to report how
     /// much of `budget` it has spent.
-    fn until(progress: &'a dyn ProgressSink, stage: Stage, budget: Duration) -> Self {
-        Self::new(progress, stage, Bound::Deadline { budget })
+    fn until(
+        control: &'a Control,
+        progress: &'a dyn ProgressSink,
+        stage: Stage,
+        budget: Duration,
+    ) -> Self {
+        Self::new(control, progress, stage, Bound::Deadline { budget })
     }
 
-    fn new(progress: &'a dyn ProgressSink, stage: Stage, bound: Bound) -> Self {
+    fn new(
+        control: &'a Control,
+        progress: &'a dyn ProgressSink,
+        stage: Stage,
+        bound: Bound,
+    ) -> Self {
         let (unit, total) = match bound {
             Bound::Work { total, unit, .. } => (unit, total),
             Bound::Deadline { budget } => (Unit::Seconds, budget.as_secs()),
         };
         progress.emit(ScanEvent::StageStarted { stage, unit, total });
         Self {
+            control,
             progress,
             stage,
             bound,
             done: AtomicU64::new(0),
             started: Instant::now(),
+            paused_before: control.time_paused(),
             spoke_at: AtomicU64::new(0),
         }
     }
@@ -249,9 +265,23 @@ impl<'a> Counter<'a> {
         }
     }
 
-    /// Milliseconds since the stage began.
+    /// How long the stage has worked: the time since it began, less what the
+    /// run spent paused.
+    fn elapsed(&self) -> Duration {
+        let paused = self
+            .control
+            .time_paused()
+            .saturating_sub(self.paused_before);
+        self.started.elapsed().saturating_sub(paused)
+    }
+
+    /// Whether the deadline this stage ends on has passed.
+    fn is_out_of_time(&self) -> bool {
+        matches!(self.bound, Bound::Deadline { budget } if self.elapsed() >= budget)
+    }
+
     fn millis(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn report(&self, done: u64) {
@@ -261,7 +291,7 @@ impl<'a> Counter<'a> {
             // Capped at the budget: a stage that overran its deadline waiting
             // for an item to finish must not report more than all of it.
             Bound::Deadline { budget } => {
-                let spent = self.started.elapsed().min(budget);
+                let spent = self.elapsed().min(budget);
                 (Unit::Seconds, spent.as_secs(), budget.as_secs())
             }
         };
@@ -282,7 +312,7 @@ mod tests {
 
     use super::{Counter, PROGRESS_INTERVAL_MS};
     use crate::finding::Stage;
-    use crate::session::{ProgressSink, ScanEvent, Unit};
+    use crate::session::{Control, ProgressSink, ScanEvent, Unit};
 
     /// A sink that counts what a stage said, for the tests below about *when*
     /// it speaks rather than about what it found.
@@ -320,8 +350,9 @@ mod tests {
     /// says nothing for that long cannot be told from a stalled one.
     #[test]
     fn a_tick_speaks_for_a_stage_that_has_not_finished_an_item() {
-        let sink = Spoken::default();
-        let mut counter = Counter::until(&sink, Stage::Reassembly, Duration::from_secs(600));
+        let (control, sink) = (Control::default(), Spoken::default());
+        let mut counter =
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
 
         // Nothing yet: the stage has only just begun and has nothing to add.
         counter.tick();
@@ -355,12 +386,33 @@ mod tests {
         assert_eq!(sink.count(), 1, "one caller wins the interval");
     }
 
+    /// A budget buys searching. A run paused overnight must find all of it
+    /// still there in the morning.
+    #[test]
+    fn time_spent_paused_is_not_taken_from_a_budget() {
+        let (control, sink) = (Control::default(), Spoken::default());
+        let mut counter =
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
+        counter.started -= Duration::from_secs(8 * 60 * 60);
+        assert!(counter.is_out_of_time(), "the premise: hours went by");
+
+        control.pretend_paused_for(Duration::from_secs(8 * 60 * 60 - 60));
+        assert!(!counter.is_out_of_time());
+        counter.tick();
+        let (_, done, _) = sink.last().expect("the tick reported");
+        assert!(
+            (60..120).contains(&done),
+            "one minute of searching reported as {done} seconds"
+        );
+    }
+
     /// A deadline-bounded stage that overran its budget waiting for an item to
     /// finish reports all of it, never more.
     #[test]
     fn a_stage_that_overran_its_budget_reports_it_full_and_not_past_full() {
-        let sink = Spoken::default();
-        let mut counter = Counter::until(&sink, Stage::Reassembly, Duration::from_secs(10));
+        let (control, sink) = (Control::default(), Spoken::default());
+        let mut counter =
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(10));
 
         counter.started -= Duration::from_secs(90);
         counter.tick();

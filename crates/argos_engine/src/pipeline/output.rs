@@ -104,6 +104,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             for finding in &findings {
                 // Between two artifacts, which is the only place this stage can
                 // stop without leaving a half-written file.
+                self.control.wait_while_paused(self.progress);
                 if self.control.stops_requested() > asked_before {
                     break;
                 }
