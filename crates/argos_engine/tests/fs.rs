@@ -10,15 +10,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
-    EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_JOURNAL,
+    EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_GROUP, EXT4_JOURNAL,
     EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR,
     apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
     btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
-    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_backup_superblock,
-    ext4_superblock, ext4_volume, ext4_volume_with_journal, fat32_volume, gpt_image, mbr,
-    ntfs_boot_sector, ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
-    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
-    zero_filled,
+    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_superblock, ext4_volume,
+    ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector, ntfs_indx,
+    ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume, resident_payload_offset,
+    run_list, truncated, usn_journal, with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::Btrfs;
@@ -791,7 +790,8 @@ fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
 #[test]
 fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
     // The magic of ext has sixteen bits, so a terabyte holds it everywhere.
-    // What settles an anchor is whether the root directory it implies is there.
+    // What settles an anchor is whether the root directory or the journal it
+    // implies is there.
     let sb = ext4_superblock(256);
     let stray = Image::new(256 * EXT4_BLOCK)
         .with(EXT4_BLOCK, &sb)
@@ -805,7 +805,7 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
     assert_eq!(
         Ext4::locate(&mut Cursor::new(&stray), EXT4_ANCHOR),
         None,
-        "no root directory is behind this anchor, so it names no filesystem"
+        "neither is behind this anchor, so it names no filesystem"
     );
 
     // The same anchor, with a filesystem behind it, does locate.
@@ -854,28 +854,73 @@ fn a_superblock_whose_counts_disagree_is_not_an_anchor() {
     }
 }
 
-#[test]
-fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
-    // Only a backup superblock is left. Taken for the first one, it puts the
-    // volume and all its blocks a whole number of groups too far.
-    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
-    let mut image = ext4_volume(256 * EXT4_BLOCK, &file);
-    image.resize(8200 * EXT4_BLOCK, 0);
-    let primary = image[EXT4_BLOCK..2 * EXT4_BLOCK].to_vec();
-    let backup_at = 8193 * EXT4_BLOCK;
-    image[backup_at..backup_at + EXT4_BLOCK].copy_from_slice(&ext4_backup_superblock(&primary, 1));
-    image[EXT4_BLOCK..2 * EXT4_BLOCK].fill(0);
+/// An ext4 volume of two groups with a deleted file in the first.
+fn ext4_of_two_groups() -> Vec<u8> {
+    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, 3 * EXT4_BLOCK);
+    ext4_volume((EXT4_GROUP + 256) * EXT4_BLOCK, &file)
+}
 
-    let backup = ByteOffset::new(backup_at as u64);
-    let volume = Ext4::locate(&mut Cursor::new(&image), backup)
-        .expect("a backup names the volume it belongs to")
-        .volume();
-    assert_eq!(
-        volume.range,
-        ByteRange::new(ByteOffset::new(0), 256 * EXT4_BLOCK as u64),
-        "the backup must resolve to the volume's real start, not to its own"
-    );
+#[test]
+fn an_ext4_volume_is_found_after_a_format_wrote_over_its_start() {
+    // The first superblock is gone, and with it the descriptors of the groups,
+    // the inode table and the root directory. The second group has a copy of
+    // the first two, which says where the journal is.
+    let mut image = ext4_of_two_groups();
+    let deleted = from_ext4(&image);
+    assert_eq!(deleted.len(), 1);
+    image[..EXT4_JOURNAL * EXT4_BLOCK].fill(0);
+
+    let mut src = Cursor::new(&image);
+    let copy = ByteOffset::new(((EXT4_GROUP + 1) * EXT4_BLOCK) as u64);
+    let fs = Ext4::locate(&mut src, copy).expect("an ext4 volume");
+    let volume = fs.volume();
+    let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+    assert_eq!(volume.range, whole);
     assert_eq!(volume.allocation_bytes, EXT4_BLOCK as u64);
+    assert_eq!(fs.recover_deleted(&mut src), deleted);
+}
+
+#[test]
+fn an_ext4_volume_is_as_large_as_its_superblock_says() {
+    let blocks = |fields: &[(usize, u32)]| {
+        let superblock = fields
+            .iter()
+            .fold(ext4_superblock(256), |raw, &(at, value)| {
+                with_u32_le(&raw, at, value)
+            });
+        let fs = Ext4::from_superblock(&superblock, EXT4_ANCHOR)?;
+        Some(fs.volume().range.len / EXT4_BLOCK as u64)
+    };
+    // What `mke2fs` writes for 65,537 blocks: eight groups of 2,048 inodes. The
+    // first block is in none of them.
+    let one_past = [(4, 65_537), (40, 2048), (0, 8 * 2048)];
+    assert_eq!(blocks(&one_past), Some(65_537));
+
+    // The count goes on in another field, but only when a feature says so. The
+    // 2^32 blocks it adds here are 524,288 groups.
+    let high_half = (336, 1);
+    let larger = [(4, 65_537), (40, 2048), (0, 524_296 * 2048), high_half];
+    assert_eq!(blocks(&larger), Some((1 << 32) + 65_537));
+    let without_the_feature = [(4, 65_537), (40, 2048), (0, 8 * 2048), high_half, (96, 0)];
+    assert_eq!(blocks(&without_the_feature), Some(65_537));
+}
+
+#[test]
+fn an_ext4_inode_is_numbered_through_the_groups_before_its_own() {
+    // The tables of the two groups, in blocks 3 and 8195, trade places. So the
+    // file is in the second.
+    let image = ext4_of_two_groups();
+    for (features, descriptor_bytes) in [(0, 32), (0x80, 64)] {
+        let table_of = |group: usize| 2 * EXT4_BLOCK + group * descriptor_bytes + 8;
+        let image = with_u32_le(&image, EXT4_BLOCK + 96, features);
+        let image = with_u32_le(&image, table_of(1), 3);
+        let image = with_u32_le(&image, table_of(0), 8195);
+        let numbers: Vec<_> = from_ext4(&image)
+            .iter()
+            .map(|file| file.source_object)
+            .collect();
+        assert_eq!(numbers, [Some(16 + EXT4_FILE as u64)]);
+    }
 }
 
 #[test]

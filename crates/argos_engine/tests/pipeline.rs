@@ -464,14 +464,16 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
 
 #[test]
 fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
-    // An ext4 volume formatted as NTFS. The new boot sector is at offset 0, and
-    // the superblock, the journal and the content are still there.
+    // An ext4 volume formatted as NTFS, which writes its first 8 KiB. The
+    // journal, the content, and the superblock of the second group are still
+    // there.
     let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
     let block = volumes::EXT4_BLOCK;
     let file =
         volumes::FilePlan::new("older.jpg", 64 * block, jpeg.len()).with_content(jpeg.clone());
-    let mut image = volumes::ext4_volume(512 * block, &file);
+    let mut image = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &file);
     let boot = volumes::ntfs_boot_sector(image.len(), 64 * volumes::NTFS_CLUSTER);
+    image[..8 * 1024].fill(0);
     image[..volumes::SECTOR].copy_from_slice(&boot);
 
     let (artifacts, report) = scan(&image);
@@ -500,14 +502,16 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 #[test]
 fn a_volume_is_listed_once_and_says_whether_it_is_current() {
     // The NTFS volume has a copy of its boot sector at its end, and the
-    // partition table lists it. The ext4 volume is what an earlier one left.
+    // partition table lists it. The ext4 volume, which has a superblock in each
+    // of its two groups, is what an earlier table listed.
     let (first, sectors) = (128, 768);
     let ntfs_at = first as usize * volumes::SECTOR;
     let ext4_at = 1024 * 1024;
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
     let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, 32 * 1024, &file);
-    let ext4 = volumes::ext4_volume(256 * 1024, &file);
-    let image = volumes::Image::new(2 * 1024 * 1024)
+    let ext4_blocks = volumes::EXT4_GROUP + 256;
+    let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
+    let image = volumes::Image::new(10 * 1024 * 1024)
         .with(0, &volumes::mbr(first, sectors, 0x07))
         .with(ntfs_at, &ntfs)
         .with(ext4_at, &ext4)

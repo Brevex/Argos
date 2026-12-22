@@ -27,6 +27,10 @@ const SUPERBLOCK_MAGIC: u16 = 0xEF53;
 /// boot code.
 const SUPERBLOCK_OFFSET: u64 = 1024;
 
+/// What a superblock says of its volume (`s_feature_incompat`): that it counts
+/// blocks with 64 bits.
+const INCOMPAT_64BIT: u32 = 0x80;
+
 /// Size of the superblock structure in bytes.
 const SUPERBLOCK_BYTES: usize = 1024;
 
@@ -79,9 +83,8 @@ const JBD2_FLAG_LAST_TAG: u32 = 8;
 /// of this unless told to (`A-UNTRUSTED-ONDISK`).
 const MAX_JOURNAL_BLOCKS: usize = 1 << 20;
 
-/// Most block groups walked. The largest volume of 1 KiB blocks has half as
-/// many, and a crafted superblock could claim any number
-/// (`A-UNTRUSTED-ONDISK`).
+/// Most block groups walked, which is 128 TiB in blocks of 4 KiB. A crafted
+/// superblock could claim any number (`A-UNTRUSTED-ONDISK`).
 const MAX_GROUPS: u64 = 1 << 20;
 
 /// Most extent entries read outside the inodes of one volume.
@@ -92,25 +95,23 @@ const MAX_GROUPS: u64 = 1 << 20;
 /// most a block of 4 KiB holds.
 const MAX_TREE_ENTRIES: usize = 1 << 22;
 
-/// Geometry of an ext filesystem, parsed from its superblock.
+/// An ext volume, as one of its superblocks describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ext4 {
-    /// Absolute byte offset of the volume start.
-    pub volume_offset: ByteOffset,
-    /// Bytes per filesystem block.
-    pub block_bytes: u64,
-    /// Bytes per inode structure.
-    pub inode_bytes: u16,
-    /// Inodes per block group.
-    pub inodes_per_group: u32,
-    /// Blocks per block group.
-    pub blocks_per_group: u32,
-    /// Total block count.
-    pub block_count: u64,
-    /// Inode number holding the journal (`$sb.s_journal_inum`).
-    pub journal_inode: u32,
-    /// Size of a group descriptor in bytes (32 or 64).
-    pub desc_bytes: u16,
+    /// Where the volume begins on the medium.
+    volume_offset: ByteOffset,
+    block_bytes: u64,
+    block_count: u64,
+    blocks_per_group: u32,
+    inodes_per_group: u32,
+    inode_bytes: u16,
+    /// First block of the descriptors of the groups, and the bytes of each.
+    descriptors: u64,
+    descriptor_bytes: u16,
+    /// Number of the journal's inode, and what the superblock repeats of it,
+    /// laid out as an inode.
+    journal_inode: u32,
+    journal_copy: [u8; 128],
 }
 
 impl Ext4 {
@@ -123,96 +124,112 @@ impl Ext4 {
     /// inodes are those of one group times the groups.
     ///
     /// Several groups keep a copy, which says of which group it is, and so
-    /// where the volume begins.
+    /// where the volume begins. The descriptors of all groups are behind each.
     #[must_use]
     pub fn from_superblock(raw: &[u8], at: ByteOffset) -> Option<Self> {
         if u16_le(raw, 56)? != SUPERBLOCK_MAGIC {
             return None;
         }
-        let log_block_size = u32_le(raw, 24)?;
-        if log_block_size > 6 {
-            return None;
-        }
-        let block_bytes = 1024_u64.checked_shl(log_block_size)?;
-        let inodes_per_group = u32_le(raw, 40)?;
-        let blocks_per_group = u32_le(raw, 32)?;
-        if inodes_per_group == 0 || blocks_per_group == 0 {
-            return None;
-        }
-        let inode_bytes = u16_le(raw, 88)?;
-        // Pre-ext4 filesystems record 0, meaning the historical 128 bytes.
-        let inode_bytes = if inode_bytes == 0 { 128 } else { inode_bytes };
-        if !(128..=4096).contains(&inode_bytes) || !inode_bytes.is_power_of_two() {
+        let log_block_bytes = u32_le(raw, 24).filter(|&log| log <= 6)?;
+        let block_bytes = 1024_u64 << log_block_bytes;
+        // The boot code before the first superblock takes a block of its own
+        // only when blocks are that small.
+        let first_block = u64::from(block_bytes == SUPERBLOCK_OFFSET);
+        if u64::from(u32_le(raw, 20)?) != first_block {
             return None;
         }
 
-        // The first 1,024 bytes are for boot code, which take a block of their
-        // own only when blocks are that small.
-        let first_data_block = u32_le(raw, 20)?;
-        if first_data_block != u32::from(block_bytes == 1024) {
-            return None;
-        }
         // One block holds the bitmap of a group's blocks, and one that of its
         // inodes.
-        let block_bits = block_bytes.checked_mul(8)?;
-        if u64::from(blocks_per_group) > block_bits || u64::from(inodes_per_group) > block_bits {
-            return None;
-        }
-        // A group's inode table lives inside the group.
-        if u64::from(inodes_per_group).checked_mul(u64::from(inode_bytes))?
-            > u64::from(blocks_per_group).checked_mul(block_bytes)?
+        let blocks_per_group = u32_le(raw, 32)?;
+        let inodes_per_group = u32_le(raw, 40)?;
+        let one_bitmap = 1..=block_bytes * 8;
+        if ![blocks_per_group, inodes_per_group]
+            .map(u64::from)
+            .iter()
+            .all(|count| one_bitmap.contains(count))
         {
             return None;
         }
-        let block_count = u64::from(u32_le(raw, 4)?);
-        if block_count == 0 {
-            return None;
-        }
-        let groups = block_count.div_ceil(u64::from(blocks_per_group));
-        if u64::from(u32_le(raw, 0)?) != groups.checked_mul(u64::from(inodes_per_group))? {
+        // Before ext4 the size of an inode was 128, and the field could be zero.
+        let inode_bytes = u16_le(raw, 88)?.max(128);
+        let table_bytes = u64::from(inodes_per_group) * u64::from(inode_bytes);
+        if inode_bytes > 4096
+            || !inode_bytes.is_power_of_two()
+            || table_bytes > u64::from(blocks_per_group) * block_bytes
+        {
             return None;
         }
 
-        // A copy lies where its group begins, the first after the boot code.
-        let from_start = match u16_le(raw, 90)? {
-            0 => SUPERBLOCK_OFFSET,
-            group => (u64::from(group) * u64::from(blocks_per_group) + u64::from(first_data_block))
-                .checked_mul(block_bytes)?,
+        // Without the feature, the fields for it may hold anything.
+        let (count_high, descriptor_bytes) = if u32_le(raw, 96)? & INCOMPAT_64BIT != 0 {
+            let bytes = u16_le(raw, 254).filter(|bytes| (64..=1024).contains(bytes))?;
+            (u32_le(raw, 336)?, bytes)
+        } else {
+            (0, 32)
+        };
+        let block_count = u64::from(u32_le(raw, 4)?) | (u64::from(count_high) << 32);
+        block_count.checked_mul(block_bytes)?;
+
+        let group = u64::from(u16_le(raw, 90)?);
+        let group_block = group * u64::from(blocks_per_group) + first_block;
+        let from_start = if group == 0 {
+            SUPERBLOCK_OFFSET
+        } else {
+            group_block * block_bytes
         };
 
-        let desc_bytes = u16_le(raw, 254).filter(|&size| size >= 32).unwrap_or(32);
-        Some(Self {
+        let mut journal_copy = [0; 128];
+        journal_copy[40..100].copy_from_slice(raw.get(268..328)?);
+        journal_copy[108..112].copy_from_slice(raw.get(328..332)?);
+        journal_copy[4..8].copy_from_slice(raw.get(332..336)?);
+
+        let volume = Self {
             volume_offset: ByteOffset::new(at.get().checked_sub(from_start)?),
             block_bytes,
-            inode_bytes,
-            inodes_per_group,
-            blocks_per_group,
             block_count,
-            journal_inode: u32_le(raw, 224).filter(|&inum| inum != 0).unwrap_or(8),
-            desc_bytes,
-        })
+            blocks_per_group,
+            inodes_per_group,
+            inode_bytes,
+            descriptors: group_block + 1,
+            descriptor_bytes,
+            journal_inode: u32_le(raw, 224).filter(|&inode| inode != 0).unwrap_or(8),
+            journal_copy,
+        };
+        let inodes = volume.groups().checked_mul(inodes_per_group.into())?;
+        (inodes > 0 && inodes == u64::from(u32_le(raw, 0)?)).then_some(volume)
     }
 
     /// The volume the superblock at `anchor` belongs to, or nothing.
     ///
     /// That its fields agree does not mean that the volume is there. What
-    /// settles it is a root directory where it should be
-    /// (`A-CONFIDENCE-HONEST`).
+    /// settles it is its root directory or its journal, where they should be
+    /// (`A-CONFIDENCE-HONEST`). A later format may have written over the first.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
         if !read_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
             return None;
         }
-        Self::from_superblock(&raw, anchor).filter(|fs| fs.has_root_directory(src))
+        let volume = Self::from_superblock(&raw, anchor)?;
+        let mut budget = MAX_TREE_ENTRIES;
+        let is_there =
+            volume.has_root_directory(src) || volume.journal_blocks(src, &mut budget).is_some();
+        is_there.then_some(volume)
     }
 
     /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
-        // A size that overflows is corrupt, and then none is claimed.
-        let bytes = self.block_count.checked_mul(self.block_bytes);
-        let (start, bytes) = (self.volume_offset, bytes.unwrap_or(0));
-        Volume::residual(FsKind::Ext4, start, bytes, self.block_bytes)
+        let bytes = self.block_count * self.block_bytes;
+        Volume::residual(FsKind::Ext4, self.volume_offset, bytes, self.block_bytes)
+    }
+
+    /// How many groups the volume has. The last may be a short one, and what
+    /// lies before the first superblock's block is in none.
+    fn groups(&self) -> u64 {
+        let first_block = u64::from(self.block_bytes == SUPERBLOCK_OFFSET);
+        let blocks = self.block_count.saturating_sub(first_block);
+        blocks.div_ceil(u64::from(self.blocks_per_group))
     }
 
     /// Whether the inode table of group 0 holds a root directory, which has two
@@ -243,24 +260,17 @@ impl Ext4 {
             .checked_add(block.checked_mul(self.block_bytes)?)
     }
 
-    /// Reads the inode-table start block of group `group`.
+    /// First block of the inode table of group `group`.
     fn inode_table_block<R: Read + Seek>(&self, src: &mut R, group: u32) -> Option<u64> {
-        // The group descriptor table starts in the block after the superblock.
-        let gdt_block = if self.block_bytes == 1024 { 2 } else { 1 };
-        let from_start = u64::from(group).checked_mul(u64::from(self.desc_bytes))?;
-        let at = self.block_at(gdt_block)?.checked_add(from_start)?;
+        let from_first = u64::from(group) * u64::from(self.descriptor_bytes);
+        let at = self.block_at(self.descriptors)?.checked_add(from_first)?;
         let mut buf = Vec::new();
-        if !read_at(src, at.get(), usize::from(self.desc_bytes), &mut buf) {
+        if !read_at(src, at.get(), self.descriptor_bytes.into(), &mut buf) {
             return None;
         }
-        // `bg_inode_table_lo` at 8, `_hi` at 40 for 64-byte descriptors.
-        let lo = u32_le(&buf, 8)?;
-        let hi = if self.desc_bytes >= 64 {
-            u32_le(&buf, 40).unwrap_or(0)
-        } else {
-            0
-        };
-        Some(u64::from(lo) | (u64::from(hi) << 32))
+        // Only a descriptor of 64 bytes has room for the high half.
+        let high = u32_le(&buf, 40).unwrap_or(0);
+        Some(u64::from(u32_le(&buf, 8)?) | (u64::from(high) << 32))
     }
 
     /// The deleted files the journal still describes, the last to change first.
@@ -274,11 +284,12 @@ impl Ext4 {
     /// generation. The two together are one file.
     pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
-        let Some(journal) = self.journal(src, &mut budget) else {
+        let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
+        let blocks = self.journal_blocks(src, &mut budget);
+        let Some(journal) = blocks.and_then(|blocks| Journal::read(src, &blocks, block_len)) else {
             return Vec::new();
         };
         let tables = self.inode_tables(src);
-        let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let inode_len = usize::from(self.inode_bytes);
 
         // The files there is nothing more to learn of: those that exist, and
@@ -320,28 +331,41 @@ impl Ext4 {
         found
     }
 
-    /// What the journal holds, if it can be read.
-    fn journal<R: Read + Seek>(&self, src: &mut R, budget: &mut usize) -> Option<Journal> {
-        let inode = self.inode(src, self.journal_inode)?;
-        let extents = self.extents(src, &inode, budget, |block| self.block_at(block));
-        let blocks: Vec<ByteOffset> = each_once(src, extents)
-            .iter()
-            .flat_map(|extent| {
-                (0..extent.len / self.block_bytes)
-                    .filter_map(|index| extent.start.checked_add(index * self.block_bytes))
-            })
-            .take(MAX_JOURNAL_BLOCKS)
-            .collect();
-        Journal::read(src, &blocks, usize::try_from(self.block_bytes).ok()?)
+    /// Where the blocks of the journal lie, the first of which is its
+    /// superblock.
+    ///
+    /// The superblock of the volume repeats what the inode of the journal says,
+    /// because that inode is at the start of the volume, where a later format
+    /// writes.
+    fn journal_blocks<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        budget: &mut usize,
+    ) -> Option<Vec<ByteOffset>> {
+        let in_table = self.inode(src, self.journal_inode);
+        let inodes = [Some(self.journal_copy.to_vec()), in_table];
+        inodes.into_iter().flatten().find_map(|inode| {
+            let extents = self.extents(src, &inode, budget, |block| self.block_at(block));
+            let blocks: Vec<ByteOffset> = each_once(src, extents)
+                .iter()
+                .flat_map(|extent| {
+                    (0..extent.len / self.block_bytes)
+                        .filter_map(|index| extent.start.checked_add(index * self.block_bytes))
+                })
+                .take(MAX_JOURNAL_BLOCKS)
+                .collect();
+            let mut head = Vec::new();
+            let is_journal = read_at(src, blocks.first()?.get(), JBD2_HEADER_BYTES, &mut head)
+                && u32_be(&head, 0)? == JBD2_MAGIC
+                && [JBD2_SUPERBLOCK_V1, JBD2_SUPERBLOCK_V2].contains(&u32_be(&head, 4)?);
+            is_journal.then_some(blocks)
+        })
     }
 
     /// First block of every group's inode table, with the group, in ascending
     /// order.
     fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<(u64, u32)> {
-        let groups = self
-            .block_count
-            .div_ceil(u64::from(self.blocks_per_group))
-            .min(MAX_GROUPS);
+        let groups = self.groups().min(MAX_GROUPS);
         let mut tables: Vec<(u64, u32)> = (0..u32::try_from(groups).unwrap_or(u32::MAX))
             .filter_map(|group| Some((self.inode_table_block(src, group)?, group)))
             .collect();
@@ -405,7 +429,7 @@ impl Ext4 {
         budget: &mut usize,
         place: impl Fn(u64) -> Option<ByteOffset>,
     ) -> Vec<ByteRange> {
-        let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
+        let volume_bytes = self.block_count * self.block_bytes;
         let size = inode_size(inode).unwrap_or(0).min(volume_bytes);
         let mut tree = ExtentTree {
             content: Pieces::of(size),
@@ -496,15 +520,13 @@ impl Journal {
     /// Reads the journal in `blocks`, the first of which is its superblock.
     fn read<R: Read + Seek>(src: &mut R, blocks: &[ByteOffset], block_len: usize) -> Option<Self> {
         let mut block = Vec::new();
-        if !read_at(src, blocks.first()?.get(), block_len, &mut block)
-            || u32_be(&block, 0)? != JBD2_MAGIC
-        {
+        if !read_at(src, blocks.first()?.get(), block_len, &mut block) {
             return None;
         }
+        // The first version has no features.
         let features = match u32_be(&block, 4)? {
-            JBD2_SUPERBLOCK_V1 => 0,
             JBD2_SUPERBLOCK_V2 => u32_be(&block, 40)?,
-            _ => return None,
+            _ => 0,
         };
         let log = blocks.get(usize::try_from(u32_be(&block, 20)?).ok()?..)?;
         // A replay begins at the block in this field, or is not needed.

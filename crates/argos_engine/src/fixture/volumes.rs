@@ -727,6 +727,9 @@ const EXT4_INODE_BYTES: usize = 256;
 /// Inodes per group in ext4 fixtures.
 const EXT4_INODES_PER_GROUP: u32 = 16;
 
+/// Blocks per group in ext4 fixtures. The first block is in no group.
+pub const EXT4_GROUP: usize = 8192;
+
 /// First block of the inode table in ext4 fixtures.
 const EXT4_INODE_TABLE: usize = 3;
 
@@ -762,6 +765,9 @@ const fn ext4_copied_at(block: usize) -> usize {
 
 /// An ext4 volume of `len` bytes where `file` was written and then deleted,
 /// with the journal `mke2fs` makes today.
+///
+/// Its second group, if it has one, begins with a copy of the superblock and of
+/// the block behind it.
 #[must_use]
 pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     // Revocations, block numbers of 64 bits, and checksums of version 3.
@@ -802,7 +808,7 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
         deleted[changed_at..][..4].copy_from_slice(&1_700_000_000_u32.to_le_bytes());
     }
 
-    let journal = ext4_extent_node(&[(EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS)]);
+    let journal = ext4_journal_tree();
     let journal = ext4_inode(REGULAR, 1, EXT4_JOURNAL_BLOCKS * EXT4_BLOCK, &journal);
     let root = ext4_inode(DIRECTORY, 3, EXT4_BLOCK, &ext4_extent_node(&[(ROOT, 1)]));
     let mut entries = vec![(2, "."), (2, ".."), (11, "lost+found")];
@@ -819,10 +825,24 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     }
     let erased = vec![in_table(&deleted), (ROOT, without_file.clone())];
 
+    // Both groups have their inode table at the same place.
     let mut descriptors = vec![0_u8; EXT4_BLOCK];
-    descriptors[8..12].copy_from_slice(&(EXT4_INODE_TABLE as u32).to_le_bytes());
-    let image = Image::new(len)
-        .with(EXT4_BLOCK, &ext4_superblock(len / EXT4_BLOCK))
+    for (group, descriptor) in descriptors.chunks_mut(64).take(2).enumerate() {
+        let table = group * EXT4_GROUP + EXT4_INODE_TABLE;
+        descriptor[8..12].copy_from_slice(&(table as u32).to_le_bytes());
+    }
+    let mut superblock = ext4_superblock(len / EXT4_BLOCK);
+    let mut image = Image::new(len);
+    let second = (EXT4_GROUP + 1) * EXT4_BLOCK;
+    if second < len {
+        superblock[90] = 1; // the group a copy is in
+        image = image
+            .with(second, &superblock)
+            .with(second + EXT4_BLOCK, &descriptors);
+        superblock[90] = 0;
+    }
+    let image = image
+        .with(EXT4_BLOCK, &superblock)
         .with(2 * EXT4_BLOCK, &descriptors)
         .with(ext4_inode_at(2), &root)
         .with(ext4_inode_at(8), &journal)
@@ -840,34 +860,36 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     file.place(image).into_bytes()
 }
 
+/// The extent tree of the journal, which its inode has and the superblock
+/// repeats.
+fn ext4_journal_tree() -> Vec<u8> {
+    ext4_extent_node(&[(EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS)])
+}
+
 /// An ext4 superblock describing a `blocks`-block filesystem.
 #[must_use]
 pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
-    const BLOCKS_PER_GROUP: u32 = 8192;
     let blocks = u32::try_from(blocks).unwrap_or(u32::MAX);
     let mut sb = vec![0_u8; EXT4_BLOCK];
     // These agree with each other as `mke2fs` writes them, or the anchor would
     // be refused.
-    let groups = blocks.div_ceil(BLOCKS_PER_GROUP);
+    let groups = (blocks - 1).div_ceil(EXT4_GROUP as u32);
     sb[0..4].copy_from_slice(&(groups * EXT4_INODES_PER_GROUP).to_le_bytes());
     sb[4..8].copy_from_slice(&blocks.to_le_bytes());
     sb[20..24].copy_from_slice(&1_u32.to_le_bytes()); // first data block: 1 KiB blocks
     sb[24..28].copy_from_slice(&0_u32.to_le_bytes()); // log block size: 1 KiB
-    sb[32..36].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes());
+    sb[32..36].copy_from_slice(&(EXT4_GROUP as u32).to_le_bytes());
     sb[40..44].copy_from_slice(&EXT4_INODES_PER_GROUP.to_le_bytes());
     sb[56..58].copy_from_slice(&0xEF53_u16.to_le_bytes());
     sb[88..90].copy_from_slice(&(EXT4_INODE_BYTES as u16).to_le_bytes());
+    sb[96..100].copy_from_slice(&0x80_u32.to_le_bytes()); // counts of 64 bits
     sb[224..228].copy_from_slice(&8_u32.to_le_bytes()); // journal inode
+    sb[254..256].copy_from_slice(&64_u16.to_le_bytes()); // bytes per descriptor
+    let journal = ext4_journal_tree();
+    sb[268..268 + journal.len()].copy_from_slice(&journal);
+    let journal_bytes = (EXT4_JOURNAL_BLOCKS * EXT4_BLOCK) as u32;
+    sb[332..336].copy_from_slice(&journal_bytes.to_le_bytes());
     sb
-}
-
-/// The copy of `primary` that group `group` keeps. Only the group number in it
-/// differs, and says where the volume begins.
-#[must_use]
-pub fn ext4_backup_superblock(primary: &[u8], group: u16) -> Vec<u8> {
-    let mut backup = primary.to_vec();
-    backup[90..92].copy_from_slice(&group.to_le_bytes());
-    backup
 }
 
 /// An inode with the root `tree` of an extent tree, made in 2020, written in

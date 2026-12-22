@@ -100,8 +100,13 @@ the surface has already put it in the manifest.
 
 ## Spec: ext4 deleted-file recovery
 
-- Read the primary superblock; on failure, backup superblocks (block group boundaries per the
-  sparse_super layout).
+- **Finding the volume.** Some of the groups keep a copy of the superblock, with the descriptors of
+  all groups behind it, and a copy says which group it is in. So any of them locates the volume, also
+  after a later format wrote over its start. The inode of the journal was there as well, so the
+  journal is read through what every superblock repeats of that inode (`s_jnl_blocks`). The root
+  directory or the journal, where they should be, confirms the volume: a superblock alone does not.
+- The groups are counted from the first data block, which is block 1 when a block has 1 KiB. Counts
+  of blocks have 64 bits, and descriptors more than 32 bytes, only with the feature that says so.
 - A deleted inode in the table has an empty extent tree and size zero: it says that the file is gone
   and nothing of where it was. That is in the **jbd2 journal**, which holds a copy of every metadata
   block a transaction changed, as the transaction left it.
