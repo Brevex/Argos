@@ -653,12 +653,19 @@ fn a_journal_is_read_whatever_its_tags_hold() {
 
 #[test]
 fn a_journal_goes_on_at_its_start_when_it_reaches_its_end() {
-    let (mut image, _) = ext4_with_a_deleted_file();
+    let (image, _) = ext4_with_a_deleted_file();
     let expected = from_ext4(&image);
-    let log = (EXT4_JOURNAL + 1) * EXT4_BLOCK..(EXT4_JOURNAL + EXT4_JOURNAL_BLOCKS) * EXT4_BLOCK;
-    for turned in 1..EXT4_JOURNAL_BLOCKS - 1 {
-        image[log.clone()].rotate_right(EXT4_BLOCK);
-        assert_eq!(from_ext4(&image), expected, "turned by {turned} blocks");
+    let superblock = EXT4_JOURNAL * EXT4_BLOCK;
+    // The last blocks may be kept for fast commits, and are not in the log.
+    for kept in [0_u8, 2] {
+        let mut image = image.clone();
+        image[superblock + 87] = kept;
+        let log_blocks = EXT4_JOURNAL_BLOCKS - 1 - usize::from(kept);
+        for turned in 1..log_blocks {
+            image[superblock + EXT4_BLOCK..][..log_blocks * EXT4_BLOCK].rotate_right(EXT4_BLOCK);
+            let found = from_ext4(&image);
+            assert_eq!(found, expected, "turned by {turned}, with {kept} kept");
+        }
     }
 }
 

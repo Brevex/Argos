@@ -113,11 +113,12 @@ the surface has already put it in the manifest.
 - **Reading the log.** Its first block is the superblock of the journal, the log follows. A
   descriptor lists blocks of the volume, one tag each, and their copies come right behind it. The
   journal's `s_feature_incompat` decides the size of a tag: 16 bytes with checksums of version 3;
-  otherwise 8, plus 2 with checksums of version 2, plus 4 with block numbers of 64 bits. The 16 bytes
-  of the journal's identity follow a tag that is not flagged as having the same one. The log goes
-  round, so what a descriptor lists may go on at the log's first block. The copies count only when
-  the block after them belongs to the same transaction or to the next: behind a descriptor whose
-  transaction was cut short lies what an older one left there.
+  otherwise 8, plus 2 with checksums of version 2, plus 4 with block numbers of 64 bits. The 16
+  bytes of the journal's identity follow a tag that is not flagged as having the same one. The log
+  goes round, so what a descriptor lists may go on at the log's first block. It ends before the
+  blocks that are kept for fast commits (`s_num_fc_blks`). The copies count only when the block
+  after them belongs to the same transaction or to the next: behind a descriptor whose transaction
+  was cut short lies what an older one left there.
 - **Which files are gone.** An inode number is given out again, each time with another generation, and
   the two together are one file. It is gone when the volume, as it is today, has another generation or
   no link in that inode. Today's state is the block of the inode table, or its newest copy when the

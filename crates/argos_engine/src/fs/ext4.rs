@@ -581,12 +581,15 @@ impl Journal {
         if !read_at(src, blocks.first()?.get(), block_len, &mut block) {
             return None;
         }
-        // The first version has no features.
-        let features = match u32_be(&block, 4)? {
-            JBD2_SUPERBLOCK_V2 => u32_be(&block, 40)?,
-            _ => 0,
+        // The first version has no features. With the second, the last blocks may
+        // be for fast commits, which are no part of the log.
+        let (features, kept) = match u32_be(&block, 4)? {
+            JBD2_SUPERBLOCK_V2 => (u32_be(&block, 40)?, u32_be(&block, 84)?),
+            _ => (0, 0),
         };
-        let log = blocks.get(usize::try_from(u32_be(&block, 20)?).ok()?..)?;
+        let first = usize::try_from(u32_be(&block, 20)?).ok()?;
+        let end = blocks.len().checked_sub(usize::try_from(kept).ok()?)?;
+        let log = blocks.get(first..end)?;
         // A replay begins at the block in this field, or is not needed.
         let first_not_in_place = match u32_be(&block, 28)? {
             0 => None,
@@ -657,10 +660,8 @@ impl Journal {
         let next = newer.first().filter(|copy| copy.block == state.block);
         let run = self.runs.partition_point(|run| run.1 < state.transaction);
         let (first, last) = *self.runs.get(run).or(self.runs.last()).unwrap_or(&(0, 0));
-        first
-            ..next
-                .map_or(TODAY, |copy| copy.transaction)
-                .min(last.saturating_add(1))
+        let changed = next.map_or(TODAY, |copy| copy.transaction);
+        first..changed.min(last.saturating_add(1))
     }
 
     /// Every block the journal has a copy of, as it is today and then as the
