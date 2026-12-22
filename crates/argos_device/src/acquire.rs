@@ -142,7 +142,7 @@ pub fn run<W: Write + Seek>(
 
     let mut suspects = Vec::new();
     let mut swept = 0;
-    let stride = stride(sector_count);
+    let mut next = 0;
     dest.seek(SeekFrom::Start(0))?;
     while swept < sector_count && !cancelled() {
         let left = usize::try_from(sector_count - swept).unwrap_or(usize::MAX);
@@ -154,7 +154,7 @@ pub fn run<W: Write + Seek>(
         }
         dest.write_all(step)?;
         swept += sectors as u64;
-        if swept.is_multiple_of(stride) || swept == sector_count {
+        if is_due(&mut next, swept, sector_count) {
             progress(Progress::Swept {
                 done: swept,
                 total: sector_count,
@@ -170,7 +170,7 @@ pub fn run<W: Write + Seek>(
         not_attempted: sector_count - swept + total,
     };
     if swept == sector_count {
-        let stride = self::stride(total);
+        let mut next = 0;
         let sectors = suspects.iter().flat_map(|range| {
             let start = range.start.get();
             start..start + range.sectors
@@ -187,7 +187,7 @@ pub fn run<W: Write + Seek>(
                 add(&mut report.unreadable, Lba::new(sector));
             }
             report.not_attempted -= 1;
-            if done % stride == 0 || done == total {
+            if is_due(&mut next, done, total) {
                 progress(Progress::Refined { done, total });
             }
         }
@@ -198,9 +198,16 @@ pub fn run<W: Write + Seek>(
     Ok(report)
 }
 
-/// Sectors between two reports over a pass of `total`, never zero.
-fn stride(total: u64) -> u64 {
-    total.div_ceil(PROGRESS_STEPS).max(1)
+/// Whether a pass that has done `done` of `total` sectors should say so.
+///
+/// `next` is where it last decided to speak again. A step rarely ends exactly
+/// there, so what counts is having passed it.
+fn is_due(next: &mut u64, done: u64, total: u64) -> bool {
+    if done < *next && done < total {
+        return false;
+    }
+    *next = done + total.div_ceil(PROGRESS_STEPS);
+    true
 }
 
 /// Adds `sector`, which is past all of `runs`, to the last of them if it is

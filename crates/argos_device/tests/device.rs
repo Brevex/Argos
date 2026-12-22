@@ -277,6 +277,25 @@ fn both_passes_report_progress_up_to_their_own_total() {
 }
 
 #[test]
+fn progress_does_not_wait_for_a_round_number_of_sectors() {
+    // A disk whose size shares no factor with a step, which is most of them.
+    let mut medium = disk(&patterned(4_001), &[]);
+    let mut reports = Vec::new();
+    acquire::run(
+        &mut medium,
+        &mut Cursor::new(Vec::new()),
+        &mut |progress| reports.push(progress),
+        &|| false,
+    )
+    .expect("memory");
+    let steps = |total: u64| (1..=total / 128).map(|step| step * 128).chain([total]);
+    let expected: Vec<Progress> = steps(4_001)
+        .map(|done| Progress::Swept { done, total: 4_001 })
+        .collect();
+    assert_eq!(reports, expected);
+}
+
+#[test]
 fn a_stopped_copy_tells_what_it_never_reached_from_what_the_medium_refused() {
     let mut medium = disk(&patterned(4096), &[3]);
     let reports = Cell::new(0);
@@ -285,7 +304,7 @@ fn a_stopped_copy_tells_what_it_never_reached_from_what_the_medium_refused() {
         &mut medium,
         &mut image,
         &mut |_| reports.set(reports.get() + 1),
-        &|| reports.get() > 0,
+        &|| reports.get() == 3,
     )
     .expect("memory");
 
