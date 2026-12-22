@@ -350,40 +350,7 @@ unreadableRegions: number, unreadableBytes: number,
 /**
  * The session directory, which is where the records are.
  */
-session: string, 
-/**
- * How triage ran, when the session says.
- */
-triage: Triage | null, };
-
-/**
- * How triage ran over a session.
- */
-export type Triage = { 
-/**
- * `scored` when a model ran, `disabled` when it did not.
- */
-status: string, 
-/**
- * Why triage did not run, when it did not.
- */
-disabledReason: string | null, 
-/**
- * Version of the model that scored the session.
- */
-modelVersion: string | null, 
-/**
- * Artifacts that received a score.
- */
-scored: number, 
-/**
- * Artifacts triage saw but could not score.
- */
-unscored: number, 
-/**
- * Whether the classifier failed mid-run.
- */
-degraded: boolean, };
+session: string, };
 
 /**
  * How much of the medium could not be read so far. Which regions those are

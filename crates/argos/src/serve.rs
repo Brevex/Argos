@@ -404,14 +404,6 @@ fn summary(manifest: &Manifest, session: &Path) -> dto::Summary {
             .iter()
             .fold(0_u64, |sum, range| sum.saturating_add(range.len)),
         session: session.display().to_string(),
-        triage: manifest.triage.as_ref().map(|run| dto::Triage {
-            status: run.status.to_string(),
-            disabled_reason: run.disabled_reason.clone(),
-            model_version: run.model_version.clone(),
-            scored: run.scored,
-            unscored: run.unscored,
-            degraded: run.degraded,
-        }),
     }
 }
 

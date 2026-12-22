@@ -229,27 +229,6 @@ dto! {
 }
 
 dto! {
-    /// How triage ran over a session.
-    pub struct Triage {
-        /// `scored` when a model ran, `disabled` when it did not.
-        pub status: String,
-        /// Why triage did not run, when it did not.
-        pub disabled_reason: Option<String>,
-        /// Version of the model that scored the session.
-        pub model_version: Option<String>,
-
-        /// Artifacts that received a score.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub scored: u64,
-        /// Artifacts triage saw but could not score.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub unscored: u64,
-        /// Whether the classifier failed mid-run.
-        pub degraded: bool,
-    }
-}
-
-dto! {
     /// The figures of a finished run. The records themselves are in the
     /// manifest, in the directory this names, and a run over a system disk
     /// writes tens of thousands.
@@ -278,8 +257,6 @@ dto! {
         pub unreadable_bytes: u64,
         /// The session directory, which is where the records are.
         pub session: String,
-        /// How triage ran, when the session says.
-        pub triage: Option<Triage>,
     }
 }
 
