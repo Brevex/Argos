@@ -1,8 +1,8 @@
-//! Stage C: recovering deleted files from every volume the sweep located.
+//! Recovering deleted files from every volume the sweep located.
 //!
-//! Filesystem metadata is the strongest evidence a scan has — it names the
-//! file, dates it and says which extents held it — so this stage runs before
-//! anything that has to re-derive those facts from the bytes.
+//! File system metadata is the strongest evidence there is: it names the file,
+//! dates it and says which extents held it. So this runs before anything that
+//! has to derive those facts from the bytes.
 
 use std::collections::HashSet;
 use std::io::{Read, Seek};
@@ -21,8 +21,8 @@ use crate::fs::{DeletedFile, FsKind, Volume};
 use crate::session::{ScanEvent, Unit};
 
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Recovers deleted files from every volume the sweep located, current and
-    /// residual, plus the orphaned NTFS records left behind by a re-format.
+    /// Recovers deleted files from every volume the sweep located, and from the
+    /// NTFS records a format left without a volume.
     pub(super) fn recover_filesystems(&mut self, mut residue: Sweep) {
         let found = self.recover_deleted(&mut residue);
         self.report.volumes = residue.volumes;
@@ -39,16 +39,12 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     fn recover_deleted(&mut self, sweep: &mut Sweep) -> Vec<Finding> {
         let view = &mut self.views[0];
-        // Before anything is resolved against them: an anchor is a sector that
-        // parsed, and the sweep cannot tell the boot sector at a volume's
-        // start from the copy at its end, or either from 512 bytes that
-        // satisfied the checks by chance.
+        // First, because everything below resolves offsets against these
+        // volumes.
         let geometries = confirm_volumes(view, &mut sweep.volumes, self.medium_len);
         let current = volumes::partition_tables(view, self.medium_len);
         sweep.mark_current(&current.unwrap_or_default());
 
-        // One scratch for the whole stage: structural validation of a recovered
-        // file reuses the same working memory as every other validation.
         let mut scratch = Scratch::new();
         let mut found = Vec::new();
         let coverage = &mut self.report.coverage;
@@ -58,9 +54,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 .find(|geometry| geometry.volume_offset == volume.range.start)
         };
 
-        // Counted in volumes: one volume's metadata can take minutes to walk,
-        // and a count of volumes is the only honest denominator this stage has
-        // before it opens them.
+        // Counted in volumes, the only number known before they are opened.
         let counter = Counter::start(
             self.control,
             self.progress,
@@ -77,8 +71,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             counter.step();
         }
 
-        // Orphaned `FILE` records store volume-relative cluster numbers, so
-        // they can only be resolved against the volume they belong to.
+        // Orphaned `FILE` records count clusters from the start of their
+        // volume, so they are resolved against the volume they belong to.
         for &region in &sweep.ntfs_records {
             if !self.control.wait_while_paused(self.progress) {
                 return found;
@@ -86,10 +80,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let census = &mut coverage.residue_census;
             let Some(geometry) = ntfs_over(&sweep.volumes, region).and_then(geometry_of) else {
                 coverage.unattributed_residue += 1;
-                // No geometry means no extents, and that is the whole of what
-                // is missing: a record still names its file, states its size
-                // and carries its times, none of which depend on where the
-                // volume began.
+                // Without a geometry there are no extents, but a record still
+                // names its file and says its size and its times.
                 if let Ok(lost) = ntfs::orphan_records(view, region, census) {
                     self.report.lost_files.extend(lost);
                 }
@@ -106,14 +98,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         found
     }
 
-    /// Names findings from the `$FILE_NAME` copies a directory index kept.
+    /// Names findings from the `$FILE_NAME` copies directory indexes kept.
     ///
-    /// A directory that removes an entry leaves it in the index buffer's
-    /// slack, so a file's name can survive when its own record's `$FILE_NAME`
-    /// did not. The entry carries the MFT record number, which is what ties a
-    /// name to a recovery — nothing here creates an extent, and a finding that
-    /// already has a name keeps it, because its own record is the better
-    /// evidence (`A-CONFIDENCE-HONEST`).
+    /// An entry removed from a directory stays in the slack of the index
+    /// buffer, with the number of the record it belonged to. So a name can
+    /// survive when the record lost its own. A finding that has a name keeps
+    /// it, because its own record is the better evidence, and nothing here
+    /// creates an extent (`A-CONFIDENCE-HONEST`).
     fn name_from_index_slack(&mut self, sweep: &Sweep, found: &mut [Finding]) {
         let mut nameless: Vec<&mut Finding> = found
             .iter_mut()
@@ -129,10 +120,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             if !self.control.wait_while_paused(self.progress) {
                 return;
             }
-            // An index entry numbers a record; a finding is identified by where
-            // its record sat. The two meet only through the geometry of the
-            // volume the index belongs to, so an index no located volume covers
-            // names nothing rather than naming by coincidence.
+            // An entry gives a record number and a finding the place of its
+            // record. Only the geometry of the index's own volume relates the
+            // two.
             let Some(geometry) = ntfs_over(&sweep.volumes, region)
                 .and_then(|volume| Ntfs::open(view, volume.range.start).ok().flatten())
             else {
@@ -145,9 +135,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 continue;
             }
             for ghost in ntfs::indx_names(&buf) {
-                // Where that record number sits, for an unfragmented `$MFT`. A
-                // fragmented one puts it elsewhere, and then this names nothing
-                // — a miss, never a wrong name.
+                // Where that record lies when `$MFT` is in one piece. When it
+                // is not, this names nothing, and never the wrong file.
                 let Some(at) = ghost
                     .mft_record
                     .checked_mul(u64::from(geometry.record_size))
@@ -167,19 +156,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         }
     }
 
-    /// Names and dates findings from what each volume's change journal
-    /// recorded.
+    /// Names and dates findings from the change journal of each volume.
     ///
-    /// The `$UsnJrnl:$J` stream is the only place an NTFS volume records
-    /// *when* a file stopped existing — a `FILE` record keeps the times the
-    /// file was made and last written, not the moment it was removed. So a
-    /// batch of files deleted in one action is recognisable here and nowhere
-    /// else, as a run of entries sharing a timestamp.
+    /// `$UsnJrnl:$J` is the only place where NTFS records when a file was
+    /// deleted. A `FILE` record keeps when it was made and last written.
     ///
-    /// Nothing here creates an extent or raises a tier. An event is evidence
-    /// that a file was deleted, which is not evidence that its bytes survived,
-    /// and a finding that already carries a name from its own record keeps it
-    /// (`A-CONFIDENCE-HONEST`).
+    /// An event proves that a file was deleted and not that its bytes survive,
+    /// so nothing here creates an extent or raises a tier, and a finding that
+    /// has a name keeps it (`A-CONFIDENCE-HONEST`).
     fn name_from_change_journal(&mut self, geometries: &[Ntfs], found: &mut [Finding]) {
         if found.iter().all(|finding| finding.source_object.is_none()) {
             return;
@@ -200,8 +184,6 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     if finding.name.is_none() {
                         finding.name = Some(event.event.name.clone().into_boxed_str());
                     }
-                    // The deletion time is a fact about the event, not about
-                    // the file's own timestamps, so it never overwrites one.
                     if finding.deleted.is_none() {
                         finding.deleted = event.event.timestamp;
                     }
@@ -218,44 +200,27 @@ fn ntfs_over(volumes: &[Volume], region: ByteRange) -> Option<&Volume> {
         .find(|volume| volume.kind == FsKind::Ntfs && volume.range.contains(region))
 }
 
-/// Confirms every anchor that can be confirmed against the volume it claims,
-/// in place, and returns the geometry of each NTFS volume.
+/// Checks every volume of the sweep against the structures it implies, corrects
+/// or drops it, and returns the geometry of each NTFS volume.
 ///
-/// The residue sweep reports a volume for any sector that parses as an NTFS
-/// boot sector, and three different things do:
+/// Three things parse as an NTFS boot sector: the one at the start of a volume,
+/// the copy at its end, and 512 bytes that happen to look like one, of which a
+/// terabyte holds many. Nothing in them tells them apart. [`Ntfs::locate`]
+/// does, by reading the `$MFT` each reading implies: a copy is corrected to the
+/// volume it belongs to, and a coincidence is dropped (`A-CONFIDENCE-HONEST`).
+/// [`Ext4::locate`] does the same for a superblock, through the root directory.
+/// Without it, a scan would open and walk every coincidence, which takes hours
+/// on a terabyte.
 ///
-/// - the boot sector at a volume's first sector, which is what it looks like;
-/// - the copy NTFS keeps in the volume's **last** sector, byte-identical, which
-///   read as a start puts the volume and its `$MFT` almost a volume's length
-///   past where they are;
-/// - 512 bytes that satisfied the structural checks by coincidence, which a
-///   sweep of a terabyte produces in quantity.
-///
-/// Only the first is usable as it stands, and nothing in the bytes tells them
-/// apart. [`Ntfs::locate`] settles it by reading the `$MFT` each
-/// interpretation implies: the one with a real record behind it is the volume.
-/// A copy is corrected to the volume it belongs to — so the two ends of one
-/// volume name one volume — and a coincidence is dropped rather than offered
-/// to the stages that resolve extents against a volume's geometry
-/// (`A-CONFIDENCE-HONEST`).
-///
-/// The same reasoning applies to an ext superblock, which is a sixteen-bit
-/// magic and some numbers: [`Ext4::locate`] confirms one by reading the root
-/// directory the anchor implies, and an anchor with no filesystem behind it is
-/// dropped rather than opened and journal-walked. On a terabyte that is the
-/// difference between minutes and hours.
-///
-/// The geometries are handed on rather than re-derived from each volume's
-/// start, because the case this exists for is a primary boot sector a later
-/// format overwrote: reading it again would read the sector that is gone.
+/// The geometries are handed on because the boot sector at the start may be
+/// gone, written over by a later format.
 fn confirm_volumes<V: Read + Seek>(
     view: &mut V,
     volumes: &mut Vec<Volume>,
     medium_len: u64,
 ) -> Vec<Ntfs> {
     let mut geometries = Vec::new();
-    // Unreadable counts as unconfirmed: nothing may be resolved against a
-    // geometry that cannot be checked.
+    // What cannot be read is not confirmed.
     volumes.retain_mut(|volume| match volume.kind {
         FsKind::Ntfs => {
             let Ok(Some(geometry)) = Ntfs::locate(view, volume.range.start) else {
@@ -271,8 +236,8 @@ fn confirm_volumes<V: Read + Seek>(
         FsKind::Ext4 => matches!(Ext4::locate(view, volume.range.start), Ok(Some(_))),
         FsKind::Fat32 | FsKind::ExFat | FsKind::Apfs | FsKind::Btrfs => true,
     });
-    // Stable: of the volumes over one range, the one found at its own start stays
-    // ahead of those a copy elsewhere led to.
+    // Stable: a volume found at its own start stays ahead of the same one found
+    // through a copy.
     volumes.sort_by_key(|volume| volume.range);
     let mut seen = HashSet::new();
     volumes.retain(|volume| seen.insert(*volume));
@@ -281,9 +246,8 @@ fn confirm_volumes<V: Read + Seek>(
     geometries
 }
 
-/// What one located volume's metadata still says about deleted files.
-///
-/// `ntfs` is the geometry [`confirm_volumes`] established for an NTFS volume.
+/// What the metadata of one volume still says about deleted files. `ntfs` is
+/// what [`confirm_volumes`] established for an NTFS one.
 fn deleted_files<V: Read + Seek>(
     view: &mut V,
     volume: Volume,
@@ -304,11 +268,10 @@ fn deleted_files<V: Read + Seek>(
             .ok()
             .flatten()
             .and_then(|fs| fs.recover_deleted(view).ok()),
-        // Two paths, and the second is the one that pays on a used volume: the
-        // backup-root ring reaches four generations, while copy-on-write leaves
-        // a deleted file's leaf on the surface long after the ring has rotated
-        // past it. Both are diffed against the live trees, so a file that still
-        // exists is never reported as deleted.
+        // Two ways, and on a used volume the second finds more: the backup
+        // roots go back four generations, while a stale leaf stays on the
+        // medium long after that. Both are compared with the live trees, so no
+        // file that still exists is reported.
         FsKind::Btrfs => Btrfs::open(view, at).ok().flatten().and_then(|fs| {
             let live = fs.live(view).ok()?;
             let mut files = fs.recover_deleted(view, &live).ok()?;
@@ -322,23 +285,14 @@ fn deleted_files<V: Read + Seek>(
     files.unwrap_or_default()
 }
 
-/// Turns what a filesystem claims about deleted files into findings, and
-/// returns how many claims the medium did not confirm.
+/// Turns what a file system says about deleted files into findings, and returns
+/// how many of its claims the medium did not confirm.
 ///
-/// Metadata that survives a format can point anywhere: at a boot sector, at
-/// clusters since reallocated, at nothing. So each claim is checked twice. The
-/// signature must be there, and the *assembled* extents must pass the format's
-/// state machine — the same validation a carved candidate has to pass. A tier
-/// is a statement about evidence, so the strongest tier cannot be the least
-/// checked one (A-CONFIDENCE-HONEST).
-///
-/// A file whose bytes are there but whose structure breaks — the shape a
-/// spliced hole or a reallocated run produces — is still reported, because the
-/// metadata is real evidence that a file lived here, but it is reported as the
-/// partial recovery it is.
-///
-/// The count is what separates "the clusters were reused" from "the metadata
-/// is gone".
+/// Metadata that survives a format can point anywhere. So the signature must be
+/// there, and the assembled extents must pass the format's state machine, as a
+/// carved candidate must: the strongest tier cannot be the least checked one
+/// (`A-CONFIDENCE-HONEST`). A file whose bytes are there and whose structure
+/// breaks is reported as the partial recovery it is.
 fn confirm<V: Read + Seek>(
     view: &mut V,
     files: Vec<DeletedFile>,
@@ -359,10 +313,9 @@ fn confirm<V: Read + Seek>(
             source_object: file.source_object,
             ..Finding::new(format, Stage::Filesystem, file.confidence, file.extents)
         };
-        // Whole means: the metadata's own size fits in what was recovered, and
-        // the assembled bytes really are an image. Trailing slack past the
-        // image's end is not a truncation — some cameras append to their own
-        // files — so any complete verdict counts.
+        // Whole when the size the metadata gives was recovered and the bytes
+        // are an image. Some cameras append to their files, so what follows the
+        // image is no fault.
         let recovered = finding.length();
         let whole = file.size <= recovered && {
             let mut bytes = Assembled::new(view, &finding.extents);

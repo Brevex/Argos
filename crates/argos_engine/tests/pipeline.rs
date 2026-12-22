@@ -1,8 +1,5 @@
-//! End-to-end scans over synthetic media.
-//!
-//! Every test asserts on the bytes the sink received, not on counts alone: a
-//! pipeline that reports the right number of artifacts with the wrong content
-//! is worse than one that reports nothing.
+//! End-to-end scans over synthetic media, judged by the bytes the sink
+//! received.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
@@ -17,8 +14,8 @@ use argos_engine::{
     Stages, Unit,
 };
 
-/// Chunk size used throughout: the configured minimum, so a few hundred
-/// kilobytes of fixture still exercises multi-chunk reading and the overlap.
+/// The smallest chunk a scan may use, so that a small medium still has many of
+/// them.
 const CHUNK: usize = argos_engine::MIN_CHUNK_BYTES;
 
 fn views(image: &[u8], count: usize) -> Vec<Cursor<Vec<u8>>> {
@@ -29,8 +26,7 @@ fn config(workers: usize) -> ScanConfig {
     ScanConfig::builder()
         .workers(NonZeroUsize::new(workers).expect("at least one worker"))
         .chunk_bytes(CHUNK)
-        // The generated fixtures are a few dozen pixels across; these tests
-        // are about the pipeline, not about which sizes reach a directory.
+        // The generated pictures are a few dozen pixels across.
         .min_long_side(0)
         .build()
         .expect("valid configuration")
@@ -50,8 +46,8 @@ fn scan(image: &[u8]) -> (Vec<Collected>, ScanReport) {
     scan_with(image, config(4))
 }
 
-/// A disk with `count` distinct JPEGs and one PNG, spread far enough apart to
-/// straddle several chunk boundaries.
+/// A disk with `count` different JPEGs and one PNG, far enough apart to cross
+/// several chunk boundaries.
 fn disk_with_images(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut disk = images::Disk::filled(CHUNK * 4);
     let mut planted = Vec::new();
@@ -125,19 +121,16 @@ fn the_result_does_not_depend_on_how_many_workers_ran() {
 
 #[test]
 fn the_search_finds_the_same_images_however_many_threads_ran_it() {
-    // A region's headers are searched across threads, and one recovery changes
-    // which bytes the next header may be offered. What a thread happened to
-    // finish first must not decide that: the region's outcome is settled in
-    // header order, so a run on twelve cores reports exactly what a run on one
-    // reports. The images above are whole, and cover none of this.
+    // The headers of a region are searched by several threads, and one recovery
+    // changes which bytes the next header may take. Broken images, because the
+    // whole ones above say nothing about that.
     let block = argos_engine::carve::blocks::BLOCK_BYTES;
     let mut disk = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
     for nth in 0..4_usize {
         let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
         let at = (8 + nth * 20) * block;
         disk = disk.with(at, &photo[..block]);
-        // Two of the four have a remainder to find; the others spend the whole
-        // search and recover nothing, which is the medium's usual answer.
+        // Two of the four have a rest to find.
         if nth % 2 == 1 {
             disk = disk.with(at + 6 * block, &photo[block..]);
         }
@@ -252,17 +245,11 @@ fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
 
 #[test]
 fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
-    // PNG verifies per chunk, so a file whose tail is gone has a truncated
-    // `IDAT` that cannot verify and a confirmed prefix that stops at the
-    // `IHDR` — thirty-three bytes describing a picture, with none of it. A
-    // JPEG in the same state has a proven share of its frame, because its
-    // entropy decoder confirms MCU by MCU.
+    // A PNG is verified chunk by chunk, so one that lost its end has proven its
+    // `IHDR` and no part of the picture. The break is recorded, and nothing is
+    // written.
     //
-    // So the two are not symmetric, and this asserts the honest half: the
-    // break is recorded, the header is not written as a recovery. Reporting
-    // one would be reporting a description as a photograph.
-    // Noise rather than a gradient: a compressible fixture makes a PNG smaller
-    // than the prefix threshold, which would prove nothing.
+    // Noise, because a gradient compresses to less than the smallest prefix.
     let (width, height) = (96_u32, 96_u32);
     let mut raw = Vec::new();
     let mut seed = 0x2E7F_1B93_u32;
@@ -295,8 +282,7 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
         "nothing verified past the header, so nothing may be written"
     );
 
-    // But the break is recorded with what the frame declares, so a later run
-    // can search it and a reader can see it was there at all.
+    // With what the frame declares, so that a later run can search it.
     let [point] = report.fragmentation.as_slice() else {
         panic!("the break must be recorded: {report:?}");
     };
@@ -311,16 +297,10 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
 
 #[test]
 fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
-    // The shape a re-formatted disk actually has. A later format writes its own
-    // structures over the start of the volume that was there, so the NTFS boot
-    // sector is gone — but the copy in the volume's last sector, thousands of
-    // clusters away, is not, and neither is the `$MFT`.
-    //
-    // Read as a volume start, that copy points a volume's length past itself:
-    // the `$MFT` lands outside the medium, every extent resolves to unrelated
-    // bytes, and the deleted file the metadata still describes is reported by
-    // nobody. Confirming the anchor against the `$MFT` is what turns the copy
-    // back into the volume it belongs to.
+    // A later format wrote over the start of the volume. The boot sector is
+    // gone, and its copy at the end and the `$MFT` are not. Taken for a start,
+    // the copy points a volume's length past itself, and nobody would report
+    // the file.
     let jpeg = images::Jpeg::new().build();
     let file =
         volumes::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
@@ -351,8 +331,8 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
 #[test]
 fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
     let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
-    // Runs are cluster-granular and deliberately out of physical order: a
-    // recovery that concatenated by address would fail the byte comparison.
+    // Not in the order of the medium: joined by address, the bytes would
+    // differ.
     let cluster = volumes::NTFS_CLUSTER;
     let file = volumes::FilePlan::fragmented(
         "split.jpg",
@@ -383,19 +363,14 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
 
 #[test]
 fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
-    // The state a re-format leaves: the `FILE` record survives on the surface,
-    // the boot sector that said where the volume began does not. Its content
-    // cannot be placed — a run list counts clusters of a volume nobody can
-    // find — but the record still says which file it was, how large, and when.
-    // Losing that is losing the only evidence the file ever existed.
+    // A format left the record and no boot sector. The clusters cannot be
+    // placed, but the record still says which file it was, how large and when.
     let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
     let mut image = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
-    // Neither boot sector: NTFS keeps one at the volume's first sector and a
-    // copy at its last, and a re-format that leaves either behind leaves a
-    // volume the sweep can still resolve. Both gone is the case with nothing
-    // left to resolve against — and the case the record has to survive.
+    // Neither boot sector: with one of the two the volume could still be
+    // placed.
     let sector = volumes::SECTOR;
     image[..sector].fill(0);
     let end = image.len() - sector;
@@ -427,9 +402,8 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
         "the map of the file's fragments survives with the record that carried it"
     );
 
-    // The census is what makes the count above readable: a run that placed
-    // nothing here has to say how much there was to place, or a re-formatted
-    // disk and an empty one report the same way (A-CONFIDENCE-HONEST).
+    // Says how much there was to place, or a disk that was formatted again
+    // would look like an empty one (`A-CONFIDENCE-HONEST`).
     let census = report.coverage.residue_census;
     assert!(
         census.seen >= census.valid && census.valid > 0,
@@ -448,10 +422,8 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
 
 #[test]
 fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
-    // A run list that survived a re-format can point at clusters since reused.
-    // The double confirmation drops the claim, which is right — but a drop
-    // that leaves no trace makes "the bytes were overwritten" and "this run
-    // never looked" the same silence.
+    // A claim about clusters that hold something else by now is dropped, and
+    // counted: "the bytes were overwritten" is not "nobody looked".
     let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
@@ -464,19 +436,14 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
         "a claim the medium confirms is not counted as contradicted"
     );
 
-    // One variable changes: the clusters the record still claims now hold
-    // something else, exactly as reuse after a delete leaves them.
+    // Only the clusters of the file change.
     let mut reused = intact;
     let at = file.offset();
     reused[at..at + file.content.len()].fill(0x5A);
 
     let (_, after) = scan(&reused);
-    // Twice, and that is the pipeline being described accurately rather than
-    // a miscount: a located volume's own `$MFT` is also a region of `FILE`
-    // records the sweep finds, so the record is resolved once by the `$MFT`
-    // walk and once by the orphan scan over the region containing it. When
-    // both confirm, `consolidate` merges the two findings and the duplication
-    // is invisible; when neither does, the counter is what makes it visible.
+    // Twice: once through the `$MFT`, and once as an orphan of the region that
+    // holds it. Two findings would have been merged.
     assert!(
         after.coverage.attributed_residue > 0,
         "the `$MFT` sits in a region the located volume covers"
@@ -496,9 +463,8 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
 
 #[test]
 fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
-    // An ext4 volume re-formatted as NTFS: the new boot sector lands at
-    // offset 0, while the ext4 superblock a kibibyte in, its journal and the
-    // file content all survive elsewhere on the surface.
+    // An ext4 volume formatted as NTFS. The new boot sector is at offset 0, and
+    // the superblock, the journal and the content are still there.
     let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
     let block = volumes::EXT4_BLOCK;
     let file =
@@ -509,8 +475,8 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 
     let (artifacts, report) = scan(&image);
 
-    // An ext4 inode carries no name — names live in directory entries — so
-    // what the journal gives back is the extent tree, at the journal tier.
+    // An ext4 inode has no name, so what the journal gives back is where the
+    // content lies.
     let recovered = artifacts
         .iter()
         .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
@@ -532,8 +498,7 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 
 #[test]
 fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
-    // Extents that survived a format can point anywhere. Without a signature
-    // at the start, there is no image to claim — at any tier.
+    // Without a signature at the start there is no image to claim, at any tier.
     let file = volumes::FilePlan::new("stale.jpg", 128 * 1024, 4096).with_content(vec![0x5A; 4096]);
     let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
@@ -575,7 +540,7 @@ fn an_image_is_found_wherever_its_signature_falls() {
     let restarts = images::Jpeg::new().with_restart_interval(4).build();
     for picture in [images::png(16, 16), restarts] {
         // On no boundary at all, across the edge of a chunk, and at the very
-        // end of the medium.
+        // end.
         for at in [1_003, CHUNK - 3, 2 * CHUNK - 1, len - picture.len()] {
             let image = images::Disk::filled(len).with(at, &picture).into_bytes();
             let (artifacts, _) = scan(&image);
@@ -595,26 +560,18 @@ fn a_medium_of_zeros_holds_nothing_to_find_or_to_reject() {
     assert_eq!(report.rejected_candidates, 0);
 }
 
-/// Broken candidates planted for the budget test.
-///
-/// Enough of them that a stage which charges every failure its whole
-/// per-candidate ceiling runs out partway, which is what a used disk does:
-/// its fragmentation points number in the thousands.
+/// Broken candidates for the test of the budget: enough that a stage that
+/// spends its whole limit on each would run out.
 const BROKEN_CANDIDATES: usize = 200;
 
 const MIB: u64 = 1024 * 1024;
 
 #[test]
 fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
-    // A photograph overwritten partway through cannot be reassembled: the
-    // bytes are not on the medium to be found. What is there is its beginning,
-    // and the decoder can say exactly how much of it decodes. Before, such a
-    // candidate produced no file at all.
-    //
-    // Beside it, a thumbnail-cache entry truncated the same way. It must
-    // produce nothing: the search floor is what keeps a used disk's caches out
-    // of the output, and it has to hold for partials as it does for whole
-    // files (docs/defects/02-thumbnail-provenance.md).
+    // A photograph overwritten in part cannot be completed, and its beginning
+    // decodes. Beside it, an entry of a thumbnail cache cut in the same way,
+    // which must give nothing: the smallest size holds for a part as for a
+    // whole.
     let photo = images::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
     let cache = images::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
     let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
@@ -641,11 +598,9 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
         panic!("expected exactly the photograph's prefix, got {partials:?}");
     };
     assert_eq!(partial.finding.extents[0].start.get(), 64 * 1024);
-    // The decoder cannot see where the planted bytes ended, so it may walk a
-    // little way into whatever followed before a Huffman code stops matching.
-    // Those bytes are on the medium and did decode, so reporting them is
-    // honest; what must hold is that everything the photograph did cover comes
-    // back exactly, and nothing is padded or invented.
+    // The decoder may go a little into what follows before a code stops
+    // matching. Those bytes are on the medium. All that the photograph did
+    // cover has to come back, and nothing invented.
     let planted = photo.len() * 6 / 10;
     let overlap = partial.bytes.len().min(planted);
     assert_eq!(
@@ -672,11 +627,9 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
 
 #[test]
 fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
-    // The condition the region search exists for, and the one no fixture of a
-    // few hundred kilobytes can pose: a header two hundred megabytes in, whose
-    // continuation is near it and whose candidate blocks are nowhere near the
-    // start of the medium. The medium is generated per byte read rather than
-    // held, so the distances are a disk's.
+    // A header two hundred megabytes in, with its rest nearby and most blocks
+    // far away. The medium is generated as it is read, so the distances are a
+    // disk's.
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
     let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
     let header = 200 * MIB;
@@ -709,14 +662,11 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
 
 #[test]
 fn every_fragmentation_point_is_offered_to_reassembly() {
-    // None of these can be reassembled — their remainders are not on the
-    // medium — so each costs the search one failed attempt and nothing else.
-    // A stage that stops before the last one has spent its budget on the
-    // accounting rather than on the medium, and the candidates it never
-    // reached are the ones a real disk holds furthest in.
-    // Real encoded photographs, so the entropy decoder actually walks a scan
-    // and reports a fragmentation point; a distinct one each, so a search
-    // cannot complete one candidate out of another's bytes.
+    // None has a rest to find, so each costs one failed attempt. A stage that
+    // stops before the last has spent its budget on something else.
+    //
+    // Real photographs, so that the decoder has a scan to walk, and each
+    // another one, so that none completes another.
     let stride = 16384;
     let mut disk = images::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
     for index in 0..BROKEN_CANDIDATES {
@@ -737,8 +687,7 @@ fn every_fragmentation_point_is_offered_to_reassembly() {
     );
 }
 
-/// A view that fails every read overlapping a chosen range, the way a medium
-/// with a bad sector does.
+/// A view that fails every read of a range, as a medium with a bad sector does.
 struct Damaged {
     inner: Cursor<Vec<u8>>,
     bad: std::ops::Range<u64>,
@@ -805,21 +754,16 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
 
 #[test]
 fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
-    // Damage is recorded at retry-span granularity, so a bad sector condemns
-    // the whole span around it — including images that were individually
-    // readable and did validate. Dropping them is right: their bytes overlap a
-    // range whose content is unknown, and reporting one would report zeroes as
-    // evidence. Doing it silently is not, because the run then reads as a
-    // medium that held nothing rather than as one where damage cost a photo.
+    // Damage is recorded in whole spans, so a bad sector also costs the images
+    // around it. To drop them is right, because the contents of the span are
+    // unknown, and the report has to say so.
     const SPAN: usize = 64 * 1024;
     let jpeg = images::Jpeg::new().build();
-    // Straddling the span boundary: the header lands in the span that reads,
-    // so the sweep still finds it, and the tail lands in the span that does
-    // not, so the finding overlaps the damage.
+    // The header is in the span that reads, and the rest in the one that does
+    // not.
     let straddling = SPAN - jpeg.len() / 2;
-    // Far enough past the image that validating it never reads these bytes:
-    // the finding must be lost to the *recorded range*, not to a failed read,
-    // which is already counted as `unrecoverable`.
+    // Past the image, so that validation never reads it. What costs the finding
+    // is the recorded range and not a failed read, which is counted elsewhere.
     let bad = (SPAN + 55 * 1024) as u64..(SPAN + 55 * 1024 + 512) as u64;
     assert!(
         ((straddling + jpeg.len()) as u64) < bad.start,
@@ -831,8 +775,8 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
         .into_bytes();
     let config = ScanConfig::builder()
         .workers(NonZeroUsize::new(1).expect("at least one worker"))
-        // Four retry spans to a chunk, so the damage costs a span rather than
-        // the whole read and the span before it still yields its signature.
+        // Four spans to a chunk, so that the one before the damage still gives
+        // its signature.
         .chunk_bytes(SPAN * 4)
         .min_long_side(0)
         .build()
@@ -855,10 +799,8 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
         "an image that ran into damage must be counted: {report:?}"
     );
 
-    // The tail is bytes the medium never gave and is not reported. The head
-    // is: those extents read cleanly and are, byte for byte, the start of the
-    // picture — losing them to a bad sector a kilobyte later is losing a
-    // photograph to the granularity of a retry.
+    // The rest is bytes the medium never gave. The beginning read well, and is
+    // the start of the picture.
     let [head] = sink.artifacts() else {
         panic!(
             "the part before the damage must come back, got {}",
@@ -945,11 +887,9 @@ impl ProgressSink for CancelOnStage {
 
 #[test]
 fn cancelling_stops_the_stage_that_writes_artifacts() {
-    // The stage a run spends its time in on a real disk, and the one where a
-    // cancel button that does nothing is most visible: reading each finding
-    // back and handing it to the sink takes as long as there are findings.
-    // Cancellation is read between two artifacts, so what was written is whole
-    // and the manifest still describes it.
+    // On a real disk, reading the findings back takes as long as there are
+    // findings. A stop takes effect between two of them, so every file is whole
+    // and in the manifest.
     let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
         let jpeg = images::Jpeg::new()
@@ -976,8 +916,7 @@ fn cancelling_stops_the_stage_that_writes_artifacts() {
         "cancelling before the first artifact must stop the stage, not run it to the end"
     );
 
-    // And the same medium, uncancelled, has plenty for it to have written —
-    // otherwise the assertion above would hold for the wrong reason.
+    // Without the stop there is more to write.
     let (all, _) = scan(&image);
     assert!(
         all.len() > 8,
@@ -1004,10 +943,8 @@ impl ProgressSink for CancelWhenStageEnds {
 
 #[test]
 fn cancelling_the_search_still_writes_what_the_search_found() {
-    // Cancel means "stop searching and write what you have". What the earlier
-    // stages established is what the run has to show for itself — on a large
-    // medium, hours of reading — and a stop aimed at the search must not take
-    // it along. Stopping the writing as well is a second request.
+    // Cancelling means to stop searching and write what was found. Stopping
+    // that as well takes a second request.
     let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
         let jpeg = images::Jpeg::new()
@@ -1018,8 +955,7 @@ fn cancelling_the_search_still_writes_what_the_search_found() {
     let image = disk.into_bytes();
 
     let session = ScanSession::new(config(2));
-    // As validation ends: every carved finding exists and none has been
-    // written yet, which is where a cancel during a long search lands.
+    // As validation ends, when every finding exists and none is written.
     let progress = CancelWhenStageEnds {
         session: session.clone(),
         stage: Stage::Validation,
@@ -1066,8 +1002,8 @@ fn pausing_suspends_the_run_until_it_is_resumed() {
     assert_eq!(report.coverage.bytes_swept, image.len() as u64);
 }
 
-/// A progress sink that pauses the run as a given stage begins, and lets it go
-/// on as soon as the run says that it stopped.
+/// Pauses the run as a given stage begins, and lets it go on as soon as it says
+/// that it stopped.
 struct PauseWhenStageBegins {
     session: ScanSession,
     stage: Stage,
@@ -1089,9 +1025,9 @@ impl ProgressSink for PauseWhenStageBegins {
 
 #[test]
 fn a_pause_is_kept_and_announced_in_whatever_stage_it_lands() {
-    // A display offers to resume a run only once the run says that it stopped,
-    // so a pause no stage announces is one nobody can end. A deleted file and
-    // a photograph in two pieces give every stage something to do.
+    // A display lets a person resume a run only once the run says that it
+    // stopped. A deleted file and a photograph in two pieces give every stage
+    // something to do.
     let block = argos_engine::carve::blocks::BLOCK_BYTES;
     let deleted = images::Jpeg::new().build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, deleted.len())
@@ -1207,8 +1143,7 @@ fn progress_events_bracket_every_stage_and_carry_no_content() {
             "stage {stage} never announced itself"
         );
     }
-    // Progress is batched per chunk, never per sector: a 256 KiB medium in
-    // 64 KiB chunks cannot produce hundreds of events.
+    // One per chunk and never one per sector.
     let progress = seen
         .iter()
         .filter(|event| matches!(event, ScanEvent::StageProgress { .. }))
@@ -1221,12 +1156,8 @@ fn progress_events_bracket_every_stage_and_carry_no_content() {
 
 #[test]
 fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
-    // A display can only show what the pipeline says. Validation drives every
-    // signature hit through a state machine and the report stage reads each
-    // finding back: on a real medium either can run for minutes, and a stage
-    // that reports nothing for minutes is indistinguishable from a stalled
-    // one. The sweep having reached its total is not an answer, because by
-    // then it is over.
+    // Validation and the report can each run for minutes on a real medium, and
+    // a stage that says nothing for minutes looks stalled.
     let (image, _) = disk_with_images(3);
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
@@ -1245,8 +1176,7 @@ fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
         );
     }
 
-    // And each says what it counted, so a percentage over candidates is never
-    // read as one over bytes.
+    // A percentage of candidates is not one of bytes.
     let unit_of = |wanted: Stage| {
         seen.iter().find_map(|event| match event {
             ScanEvent::StageProgress { stage, unit, .. } if *stage == wanted => Some(*unit),
@@ -1258,8 +1188,8 @@ fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
     assert_eq!(unit_of(Stage::Report), Some(Unit::Bytes));
 }
 
-/// Scans a medium holding one fragmented photograph under `budget`, and hands
-/// back what reassembly announced itself as, every event seen, and the report.
+/// Scans a medium with one photograph in pieces under `budget`. Returns what
+/// reassembly announced itself as, every event, and the report.
 fn reassembly_under(
     budget: Option<std::time::Duration>,
 ) -> ((Unit, u64), Vec<ScanEvent>, ScanReport) {
@@ -1296,8 +1226,7 @@ fn reassembly_under(
     (announced, seen, report)
 }
 
-/// Every reassembly progress event, so a test can hold the whole stage to one
-/// unit rather than to whichever event it happened to look at.
+/// The unit of every progress event of reassembly.
 fn reassembly_units(seen: &[ScanEvent]) -> Vec<Unit> {
     seen.iter()
         .filter_map(|event| match event {
@@ -1312,11 +1241,8 @@ fn reassembly_units(seen: &[ScanEvent]) -> Vec<Unit> {
 #[test]
 fn a_deadline_bounded_reassembly_reports_against_the_deadline() {
     // The stage ends on its budget, so that is what it reports against. Its
-    // queue cannot stand in: a step costs anything from seconds to over an
-    // hour, and `plan_search` hands the expensive ones out first, so a
-    // fraction of the steps runs far behind the work actually done — the field
-    // run of `docs/defects/09` showed 1.75% of them having covered the regions
-    // three quarters of the queue's weight sat in, and was stopped for it.
+    // steps cost from seconds to more than an hour, the largest first, and
+    // their share would run far behind the work done.
     let budget = std::time::Duration::from_secs(3600);
     let ((unit, total), seen, _) = reassembly_under(Some(budget));
 
@@ -1341,14 +1267,9 @@ fn a_deadline_bounded_reassembly_reports_against_the_deadline() {
 
 #[test]
 fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
-    // Without a deadline there is nothing proportional to the time left, so
-    // the stage falls back to what it can honestly say: how much of its queue
-    // it has been through. That total is steps and not headers — the stage
-    // searches every header twice, a gap search and a walk, and reads a region
-    // besides. Reported as `items` it invites the arithmetic it cannot
-    // support: a reader takes a quarter of the queue searched for an eighth,
-    // and the manifest's `reassembly_attempted` is the number that means
-    // headers (`A-CONFIDENCE-HONEST`).
+    // Without a budget the stage says how much of its queue it went through, in
+    // steps and not in headers: each header is searched twice, and each region
+    // is read as well (`A-CONFIDENCE-HONEST`).
     let ((unit, total), seen, report) = reassembly_under(None);
 
     assert_eq!(
@@ -1373,13 +1294,9 @@ fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
 
 #[test]
 fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
-    // Progress measures the work a stage got through, and every finding costs
-    // it a read whatever becomes of it. The duplicate below is read, hashed and
-    // then not stored — as is any finding that reads back short, and any a
-    // caller asked to leave unwritten. If those were missing from the numerator
-    // the bar would stop short of the end on a run that did everything it
-    // could, which reads on screen as a failure. What was *stored* is a
-    // separate figure and stays separate.
+    // Every finding costs the stage a read, whatever becomes of it. The
+    // duplicate here is read, hashed and not stored. Left out of the count, it
+    // would keep the bar from filling.
     let mut disk = images::Disk::filled(CHUNK * 4);
     let jpeg = images::Jpeg::new().with_entropy_bytes(96).build();
     disk = disk.with(CHUNK / 2, &jpeg);
@@ -1422,11 +1339,9 @@ fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
 
 #[test]
 fn stored_events_count_recoveries_and_never_candidates() {
-    // What a live display shows while a scan runs comes from these events, so
-    // what they count matters: a signature hit that has not passed its
-    // format's state machine is not a recovery. The fixture disk below holds
-    // three real images in noise that also yields hits which fail validation —
-    // and the counts must follow the three (A-CONFIDENCE-HONEST).
+    // A display shows these figures while a scan runs. The disk holds three
+    // images in noise that also gives signatures, and only the three count
+    // (`A-CONFIDENCE-HONEST`).
     let (image, expected) = disk_with_images(3);
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
@@ -1448,8 +1363,7 @@ fn stored_events_count_recoveries_and_never_candidates() {
         report.artifacts,
         "one event per artifact stored, no more and no fewer"
     );
-    // Cumulative and monotonic: a display reads the latest and shows it, so a
-    // figure that ever went backwards would be a figure that lied.
+    // They only grow.
     for pair in stored.windows(2) {
         let (before, after) = (pair[0], pair[1]);
         assert_eq!(after.0, before.0 + 1, "artifact counts skip nothing");
@@ -1566,11 +1480,9 @@ fn a_scan_that_covers_nothing_is_a_configuration_error() {
 
 #[test]
 fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
-    // Metadata pointing at bytes that do not assemble into a valid image —
-    // the shape a sparse run, a lost fragment or a reallocated cluster
-    // produces. The metadata is still evidence a file lived here, but the
-    // result must not be reported as a whole file at the strongest tier
-    // there is (A-CONFIDENCE-HONEST).
+    // The metadata points at bytes that are no valid image. A file did live
+    // here, but it must not come back as a whole one at the strongest tier
+    // (`A-CONFIDENCE-HONEST`).
     let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
     let cluster = volumes::NTFS_CLUSTER;
     let kept = jpeg.len() - cluster;
@@ -1589,8 +1501,6 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
         .iter()
         .find(|artifact| artifact.finding.name.is_some())
         .expect("the metadata is still evidence that a file lived here");
-    // Structure broke, so the claim drops to the partial tier rather than
-    // presenting a spliced file as filesystem-confirmed.
     assert_eq!(recovered.finding.confidence, Confidence::PartialOrThumbnail);
     assert!(
         recovered.finding.declared_size.is_some(),
@@ -1613,10 +1523,8 @@ fn confidence_orders_metadata_above_all_carving() {
 
 #[test]
 fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
-    // The medium stored this image in two pieces with unrelated data between
-    // them, which is what stage E exists for. It must come out of the scan as
-    // an artifact — at the reassembled tier, with both extents recorded so the
-    // claim can be replayed against the medium.
+    // Two pieces with other data in between. The artifact has to name both
+    // extents, so that anybody can check them against the medium.
     let block = argos_engine::carve::blocks::BLOCK_BYTES;
     let image = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
     let layout = images::fragmented(96 * block, &image, &[4 * block, 20 * block], block);
@@ -1643,10 +1551,8 @@ fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
 
 #[test]
 fn a_medium_of_noise_costs_reassembly_nothing() {
-    // False signature hits are the common case on a used disk. None of them
-    // decodes a single MCU, so none becomes a fragmentation point and the
-    // stage does no searching at all — which is what keeps it affordable
-    // enough to run by default.
+    // False signatures are the common case on a used disk. None of them
+    // decodes, so there is nothing to search for.
     let disk = images::Disk::noisy(CHUNK * 4, 0x2468_ACE0_1357_9BDF).into_bytes();
 
     let (artifacts, report) = scan_with(&disk, config(2));
@@ -1658,13 +1564,9 @@ fn a_medium_of_noise_costs_reassembly_nothing() {
 
 #[test]
 fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
-    // Two photographs from one camera on one afternoon, and a third from
-    // another camera years earlier. Nothing about their offsets or their byte
-    // counts separates them; what does is what each records about itself.
-    //
-    // The second is truncated, so it comes back only as the part that decodes
-    // — and it must still say when it was taken, because that is exactly the
-    // recovery a person cannot identify any other way.
+    // Two pictures of one camera on one afternoon, and one of another camera
+    // years before. Only what they say about themselves tells them apart. The
+    // second is cut, and must still say when it was taken.
     let whole = images::Jpeg::new()
         .with_capture(
             "NIKON CORPORATION",
@@ -1720,18 +1622,14 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
 
 #[test]
 fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
-    // A directory that removes an entry leaves the entry in its index
-    // buffer's slack, so a file's name can outlive the `$FILE_NAME` in its own
-    // record. The index entry carries the MFT record number, which is what
-    // ties the name to a recovery — it creates no extent, and a recovery that
-    // still has its own name keeps it.
+    // An entry removed from a directory stays in the slack of its index buffer,
+    // and holds the number of the record it belonged to.
     let jpeg = images::Jpeg::new().build();
     // The record is planted nameless; only the index knows what it was called.
     let file = volumes::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
     let mut image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
 
-    // An INDX buffer naming MFT record 1 — the record the fixture plants the
-    // deleted file in — somewhere the sweep will meet it.
+    // Names record 1, where the deleted file is.
     let index = volumes::ntfs_indx(&[("childhood-birthday.jpg", 1)]);
     let at = CHUNK * 4;
     image[at..at + index.len()].copy_from_slice(&index);
@@ -1752,11 +1650,7 @@ fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
 
 #[test]
 fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_decode() {
-    // A frame header and a scan are two different things, and a used medium is
-    // full of files where the first survived and the second did not. The size
-    // such a file states is a fact about the file, and the floor is entitled to
-    // act on it: an 8-pixel frame is an 8-pixel frame whether or not its
-    // entropy data still decodes.
+    // A frame can be small whether or not its data still decodes.
     let small = images::Jpeg::new().with_entropy_bytes(3072).build();
     let disk = images::Disk::filled(CHUNK * 4)
         .with(64 * 1024, &small)
@@ -1786,11 +1680,8 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
 
 #[test]
 fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
-    // Nothing in a scan's results says how many times it read the medium to
-    // produce them, and on a rotational disk that number is most of the cost:
-    // each extra pass is a seek back to the artifact's first byte and a second
-    // sweep of the head across it. Counting the bytes handed back is the only
-    // way this property can be tested at all.
+    // The results do not show how often a scan read the medium, and on a
+    // spinning disk that is most of what it costs.
     let mut disk = images::Disk::filled(4 * 1024 * 1024);
     for n in 0..8_usize {
         // Distinct, or deduplication by content hash collapses them into one.
@@ -1803,9 +1694,7 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .workers(NonZeroUsize::new(1).expect("at least one worker"))
         .chunk_bytes(CHUNK)
         .min_long_side(0)
-        // Previews on: rendering one wants the artifact decoded, which is the
-        // work that used to read the medium a second time after the writing
-        // stage had already finished with it.
+        // Making one takes the picture decoded, and must not take another read.
         .previews(true)
         .build()
         .expect("valid configuration");
@@ -1827,15 +1716,9 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .map(|artifact| artifact.bytes.len() as u64)
         .sum();
 
-    // What a scan reads beyond its one sweep of the surface, per byte it
-    // recovered. Two passes are inherent: validation runs the format's state
-    // machine over each candidate, and the writing stage reads it once. The
-    // measurement here is 3.4, the rest being the slack of a chunked reader
-    // reading past the end of each artifact.
-    //
-    // It was 6.4 when the writing stage hashed, measured and stored from three
-    // separate reads and annotation went back to the medium for a fourth. A
-    // ceiling of 4.0 fails if any one of those four returns.
+    // Bytes read beyond the one sweep, for each byte recovered. Validation
+    // reads every candidate, and the writing once more; with the rest of each
+    // chunk that is 3.4 here. One more pass over the artifacts would exceed 4.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a read-volume ratio does not need more than f64 precision"
@@ -1850,11 +1733,9 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
 
 #[test]
 fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
-    // An artifact past what is held in memory is read twice while it is being
-    // written: once for its digest, once to store it. A medium that gives
-    // other bytes the second time cannot be trusted about anything, so the run
-    // ends, and the sink is told before it can keep them under a digest that
-    // is not theirs.
+    // An artifact too large to hold is read twice. A medium that gives other
+    // bytes the second time cannot be trusted, so the run ends, and the sink
+    // hears of it before it keeps them.
     let image = images::Jpeg::new()
         .with_entropy_bytes(MAX_DECODE_BYTES + 1)
         .build();
@@ -1901,8 +1782,8 @@ impl ProgressSink for Writing {
     }
 }
 
-/// A medium whose byte at `at` is another one from the second time it is read
-/// while artifacts are being written.
+/// A medium whose byte at `at` is another from the second time it is read while
+/// artifacts are written.
 struct Changing {
     inner: Cursor<Arc<[u8]>>,
     at: Option<u64>,

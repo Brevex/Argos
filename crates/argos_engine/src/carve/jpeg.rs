@@ -1,27 +1,22 @@
-//! JPEG marker segments, and the validation state machine that walks them
-//! (ITU-T T.81, Annex B).
+//! JPEG segments, and the walk that validates them (ITU-T T.81, Annex B).
 //!
-//! [`validate`] walks a candidate as SOI → marker segments → SOS →
-//! entropy-coded scan → EOI, byte by byte. Every segment length is
-//! bounds-checked before use, the entropy stream is tracked for byte stuffing
-//! and restart-marker cadence, and the first structural violation becomes a
-//! [`Verdict::Corrupt`] carrying the exact fragmentation point. Progressive
-//! JPEGs (multiple scans) are legal.
+//! [`validate`] goes through a candidate as SOI, segments, SOS, picture data,
+//! EOI. Every length is checked before use, the picture data has to escape its
+//! `0xFF` and count its restart markers, and the first violation is a
+//! [`Verdict::Corrupt`] with its position. A progressive JPEG, with several
+//! scans, is valid.
 //!
-//! EXIF `APP1` segments are additionally mined for an embedded thumbnail,
-//! which survives as a separate lower-tier artifact even when the parent
-//! image breaks later, and [`metadata`] reads from them what the camera wrote.
-//!
-//! The marker grammar is written once, here, for every module that walks a
-//! JPEG header.
+//! EXIF segments hold a thumbnail, which can outlive the image around it, and
+//! what the camera wrote, which [`metadata`] reads. The grammar of segments is
+//! written once, here, for every module that walks a header.
 
 use std::io::{Cursor, Read, Seek};
 
 use super::{Bytes, Scratch, Thumbnail, Verdict};
 use crate::finding::{ByteOffset, Capture, MediumError};
 
-/// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81,
-/// Table B.1. Codes nothing branches on by name are matched as ranges.
+/// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81, Table
+/// B.1.
 pub(super) const SOF0: u8 = 0xC0;
 pub(super) const SOF1: u8 = 0xC1;
 pub(super) const DHT: u8 = 0xC4;
@@ -38,12 +33,11 @@ pub(super) const DRI: u8 = 0xDD;
 const APP1: u8 = 0xE1;
 pub(super) const COM: u8 = 0xFE;
 
-/// `APP1` payloads start with this prefix when they carry EXIF metadata.
-/// Source: EXIF 2.32 §4.7.2.
+/// How an `APP1` payload with EXIF in it begins. Source: EXIF 2.32 §4.7.2.
 const EXIF_HEADER: [u8; 6] = *b"Exif\0\0";
 
-/// Whether `code` opens a frame: `SOF0`..`SOF15`, among which `DHT`, `JPG` and
-/// `DAC` are not frames.
+/// Whether `code` opens a frame: `SOF0` to `SOF15`, except `DHT`, `JPG` and
+/// `DAC`.
 pub(super) const fn is_frame(code: u8) -> bool {
     matches!(code, 0xC0..=0xCF) && !matches!(code, DHT | JPG | DAC)
 }
@@ -53,9 +47,8 @@ pub(super) fn starts_image<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<b
     Ok(bytes.next()? == Some(0xFF) && bytes.next()? == Some(SOI))
 }
 
-/// Reads the marker that must come next, and returns its code.
-///
-/// `None` when what comes next is not a marker, or is cut short.
+/// Reads the marker that must come next. `None` when something else does, or
+/// when it is cut short.
 pub(super) fn marker<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u8>, MediumError> {
     if bytes.next()? != Some(0xFF) {
         return Ok(None);
@@ -76,8 +69,8 @@ pub(super) fn marker_code<R: Read + Seek>(
     }
 }
 
-/// Reads a segment's length field, which counts its own two bytes, and returns
-/// what it leaves for the payload. Source: T.81 §B.1.1.4.
+/// Reads a segment's length, which counts its own two bytes, and returns what
+/// is left for the payload. Source: T.81 §B.1.1.4.
 fn segment_len<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u16>, MediumError> {
     let field = bytes.array()?.map(u16::from_be_bytes);
     Ok(field.and_then(|len| len.checked_sub(2)))
@@ -102,15 +95,12 @@ pub(super) fn read_segment<R: Read + Seek>(
     }
 }
 
-/// Validates the JPEG candidate starting at `start`.
-///
-/// Consumes at most `limit - start` bytes of `src`; the caller caps `limit` at
-/// the medium end and [`super::MAX_IMAGE_BYTES`].
+/// Validates the JPEG at `start`, reading at most `limit - start` bytes.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails. Structural violations are
-/// a [`Verdict::Corrupt`], not an error — corruption is the expected input.
+/// Fails when `src` cannot be read. A violation of the format is a
+/// [`Verdict::Corrupt`].
 pub fn validate<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -202,9 +192,8 @@ fn walk<R: Read + Seek>(
             }
             // Tables, comments, application data and the JPEG extensions.
             DHT | JPG | DAC | DQT | DNL | 0xE0..=0xFD | COM => skip_segment(bytes)?,
-            // Nested SOI, bare EOI without a scan, stray RST/TEM, or anything
-            // else: not a legal segment sequence. Point at the 0xFF that
-            // introduced the illegal marker.
+            // No legal sequence of segments: the `0xFF` of this marker is where
+            // it breaks.
             _ => return Ok(End::Broken(bytes.pos().saturating_sub(2))),
         };
         if !whole {
@@ -221,8 +210,8 @@ enum ScanEnd {
     Broken(u64),
 }
 
-/// Tracks the entropy-coded stream: `0xFF` must introduce stuffing, a restart
-/// marker in cyclic order, a fill byte, or the marker that ends the scan.
+/// Walks the picture data. An `0xFF` in it introduces stuffing, a restart
+/// marker in order, a fill byte, or the marker that ends the scan.
 fn scan<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     restart_interval: u16,
@@ -250,9 +239,8 @@ fn scan<R: Read + Seek>(
     }
 }
 
-/// Where the `APP1` payload that starts at `at` puts an EXIF thumbnail.
-///
-/// `None` for one that reaches past the candidate's limit.
+/// Where the `APP1` payload that starts at `at` puts an EXIF thumbnail, or
+/// `None` when that reaches past the candidate's limit.
 fn embedded(payload: &[u8], at: u64, limit: u64) -> Option<Thumbnail> {
     let found = exif::thumbnail(payload.strip_prefix(&EXIF_HEADER)?)?;
     let offset = at
@@ -267,14 +255,9 @@ fn embedded(payload: &[u8], at: u64, limit: u64) -> Option<Thumbnail> {
 
 /// Reads what a recovered image records about itself and its camera.
 ///
-/// Walks `image` as a JPEG up to its first scan, where every `APP1` segment
-/// has gone by; anything else — a PNG, a truncated header, unrelated data —
-/// records nothing. A corrupt segment is expected input, so this never fails
-/// and never panics.
-///
-/// It is deliberately taken from the artifact's own bytes rather than from the
-/// medium: every recovery goes through it the same way, whether it was carved
-/// whole, reassembled, or reported as the part of itself that decoded.
+/// Anything but a JPEG with a whole EXIF segment before its first scan records
+/// nothing. It reads the bytes of the artifact and not the medium, so that one
+/// carved whole and one put together are described the same way.
 #[must_use]
 pub fn metadata(image: &[u8]) -> Capture {
     let (mut stream, mut seg) = (Vec::new(), Vec::new());
@@ -327,14 +310,13 @@ pub mod exif {
     /// Where the header holds the offset of IFD0. Source: TIFF 6.0 §2.
     const IFD0_AT: usize = 4;
 
-    /// IFD1 tags holding the thumbnail's offset from the TIFF header and its
-    /// length. Source: EXIF 2.32, Table 17 (`JPEGInterchangeFormat`,
-    /// `JPEGInterchangeFormatLength`).
+    /// IFD1 tags with the thumbnail's offset from the TIFF header and its
+    /// length. Source: EXIF 2.32, Table 17.
     const TAG_THUMBNAIL_OFFSET: u16 = 0x0201;
     const TAG_THUMBNAIL_LENGTH: u16 = 0x0202;
 
-    /// IFD0 tags naming the equipment and holding the file's own timestamp.
-    /// Source: EXIF 2.32, Table 4.
+    /// IFD0 tags that name the equipment and date the file. Source: EXIF 2.32,
+    /// Table 4.
     const TAG_MAKE: u16 = 0x010F;
     const TAG_MODEL: u16 = 0x0110;
     const TAG_DATETIME: u16 = 0x0132;
@@ -342,9 +324,8 @@ pub mod exif {
     /// IFD0 tag pointing at the Exif private IFD. Source: EXIF 2.32, Table 4.
     const TAG_EXIF_IFD: u16 = 0x8769;
 
-    /// Exif-IFD tags holding when the picture was taken and its dimensions in
-    /// pixels. Source: EXIF 2.32, Table 8 (`DateTimeOriginal`,
-    /// `PixelXDimension`, `PixelYDimension`).
+    /// Exif IFD tags with when the picture was taken and its size in pixels.
+    /// Source: EXIF 2.32, Table 8.
     const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
     const TAG_PIXEL_WIDTH: u16 = 0xA002;
     const TAG_PIXEL_HEIGHT: u16 = 0xA003;
@@ -354,33 +335,28 @@ pub mod exif {
     const TYPE_SHORT: u16 = 3;
     const TYPE_LONG: u16 = 4;
 
-    /// Bytes of an IFD entry, which holds a tag, a type, a count and a value.
-    /// Source: TIFF 6.0 §2.
+    /// Bytes of an IFD entry: a tag, a type, a count and a value. Source: TIFF
+    /// 6.0 §2.
     const ENTRY_BYTES: usize = 12;
     /// Where in an entry each of them starts, after the tag.
     const TYPE_AT: usize = 2;
     const COUNT_AT: usize = 4;
     const VALUE_AT: usize = 8;
 
-    /// Bytes of a value that are stored in the entry. A longer value is stored
-    /// elsewhere and the entry points at it. Source: TIFF 6.0 §2.
+    /// Bytes of a value stored in the entry itself. For a longer one the entry
+    /// holds its offset. Source: TIFF 6.0 §2.
     const INLINE_VALUE_BYTES: usize = 4;
 
-    /// Longest text field kept from a record.
-    ///
-    /// `Make` and `Model` are short by convention and `DateTimeOriginal` is
-    /// exactly twenty bytes; this bounds what a length read from the medium can
-    /// allocate (`A-BOUNDED-ALLOC`) at far more than any real value needs.
+    /// Longest text kept from a record (`A-BOUNDED-ALLOC`). A date takes twenty
+    /// bytes, and the names of cameras are short.
     const MAX_TEXT_BYTES: usize = 128;
 
-    /// IFDs one walk may visit: IFD0, the Exif IFD and one to spare. A fixed
-    /// count is what stops a crafted chain from looping.
+    /// IFDs one walk may visit: IFD0, the Exif IFD and one to spare. It ends a
+    /// chain that loops.
     const MAX_IFDS: usize = 3;
 
-    /// Locates the thumbnail in `tiff` (an `APP1` payload after `Exif\0\0`).
-    ///
-    /// Returns `None` for anything malformed, out of range, or absent — a
-    /// corrupt EXIF block is expected input, never an error or a panic.
+    /// Finds the thumbnail in `tiff`, an `APP1` payload after `Exif\0\0`.
+    /// `None` for anything malformed, out of range or absent.
     #[must_use]
     pub fn thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let tiff = Tiff::open(tiff)?;
@@ -404,11 +380,8 @@ pub mod exif {
         (start < end && end <= tiff.bytes.len()).then_some(start..end)
     }
 
-    /// Reads what `tiff` records about the picture and the camera.
-    ///
-    /// Returns an empty [`Capture`] for anything malformed, out of range or
-    /// absent — a corrupt EXIF block is expected input, never an error or a
-    /// panic.
+    /// Reads what `tiff` records about the picture and the camera. Whatever is
+    /// malformed, out of range or absent stays empty.
     #[must_use]
     pub fn metadata(tiff: &[u8]) -> Capture {
         let mut found = Capture::default();
@@ -481,11 +454,9 @@ pub mod exif {
             self.u16(ifd).map(usize::from)
         }
 
-        /// Reads an entry's `ASCII` value.
-        ///
-        /// Trailing `NUL`s are dropped and anything that is not printable ASCII
-        /// makes the value nothing: this text reaches a manifest, and a field
-        /// of control bytes read off a used disk is not a camera's name.
+        /// Reads an entry's `ASCII` value, without the `NUL`s at its end. It
+        /// goes into the manifest, so a value with anything unprintable in it
+        /// is no value.
         fn text(&self, entry: usize) -> Option<String> {
             if self.u16(entry + TYPE_AT)? != TYPE_ASCII {
                 return None;

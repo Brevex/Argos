@@ -1,14 +1,14 @@
 //! The output directory: artifact files, previews and the scan manifest.
 //!
-//! [`Store`] is the [`ArtifactSink`] of a scan. Every artifact is streamed to
-//! disk as the scan reads it, and everything ends up in a machine-readable
-//! `manifest.json` carrying full provenance: the exact source extents, the
-//! stage that recovered them, the evidence tier and the hash (A-PROVENANCE).
+//! [`Store`] is the [`ArtifactSink`] of a scan. It streams every artifact to
+//! disk as the scan reads it, and writes a `manifest.json` that says of each
+//! which extents it came from, what found it, how strong the evidence is and
+//! its hash (`A-PROVENANCE`).
 //!
 //! [`Folder`] is where all of it is created, for the account that asked.
 //!
-//! The manifest is deliberate report output and may carry a recovered file
-//! name; log and error messages never do (A-NO-CONTENT-IN-LOGS).
+//! The manifest may name a recovered file. Messages never do
+//! (`A-NO-CONTENT-IN-LOGS`).
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::HashMap;
@@ -26,19 +26,15 @@ use crate::finding::{Artifact, ArtifactSink, Digest};
 use crate::manifest::{ArtifactRecord, MANIFEST_FILE, Manifest};
 use crate::session::ScanReport;
 
-/// Subdirectory of the output holding preview images.
+/// Folder of the output that holds previews.
 ///
-/// Separate from the artifacts on purpose: it is the one part of a session
-/// directory that holds derived rather than recovered bytes, so a viewer can
-/// be given access to it without being given access to the evidence
+/// On its own, because it is the one part of a session with derived bytes and
+/// not recovered ones, and a viewer can be given access to it alone
 /// (`A-DTO-VERSIONED`).
 pub const PREVIEW_DIR: &str = "previews";
 
-/// Bytes copied per streaming step while writing an artifact.
-///
-/// One megabyte puts a three-megabyte photograph on disk in three writes
-/// rather than the forty-eight of a default buffer, and is the same buffer for
-/// every artifact of a run (`M-MEM-REUSE`).
+/// Bytes copied per step while writing an artifact: a photograph takes three
+/// writes, and all artifacts share the buffer (`M-MEM-REUSE`).
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Fewest digits in the name of an artifact's file.
@@ -49,13 +45,10 @@ const NAME_DIGITS: usize = 6;
 pub struct Store {
     folder: Folder,
     records: Vec<ArtifactRecord>,
-    /// Where each digest's record sits in `records`: the first one, when two
-    /// carry the same digest. A whole-disk recovery writes hundreds of
-    /// thousands of them, and each is found again for its preview and for what
-    /// triage said about it.
+    /// Where each digest's record sits in `records`, the first when two carry
+    /// the same. A run writes hundreds of thousands, and each is found again
+    /// for its preview and its label.
     by_digest: HashMap<Digest, usize>,
-    /// Reused streaming buffer, so saving many artifacts does not allocate per
-    /// artifact.
     copy_buf: Vec<u8>,
 }
 
@@ -92,10 +85,9 @@ impl Store {
 
     /// Writes `manifest.json` and returns its path.
     ///
-    /// `report` is what the scan returned, or `None` for one that failed: a
-    /// manifest is written either way, because artifacts already on disk
-    /// without one would be bytes nothing can attribute to a sector
-    /// (`A-PROVENANCE`).
+    /// `report` is what the scan returned, or `None` for one that failed. Its
+    /// artifacts need a manifest too: without one, nothing says which sectors
+    /// they came from (`A-PROVENANCE`).
     ///
     /// # Errors
     ///
@@ -143,10 +135,9 @@ impl ArtifactSink for Store {
 
     /// Streams `bytes` into the output directory and records the artifact.
     ///
-    /// The file is named `<index>.<extension>` from its position in the store
-    /// and its format. One that cannot be written whole is removed: left there,
-    /// it would be bytes in the output directory that no manifest record
-    /// describes (A-PROVENANCE).
+    /// The file is named `<index>.<extension>`, from its position in the store
+    /// and its format. One that cannot be written whole is removed, because no
+    /// record describes it (`A-PROVENANCE`).
     fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> Result<(), Self::Error> {
         let name = format!(
             "{:0NAME_DIGITS$}.{}",
@@ -166,9 +157,8 @@ impl ArtifactSink for Store {
         Ok(())
     }
 
-    /// Writes the preview of an artifact already saved, named by its hash, so
-    /// that a rerun overwrites rather than accumulating. One of an artifact
-    /// this store never saved is dropped.
+    /// Writes the preview of a saved artifact, named by its hash. One of an
+    /// artifact this store never saved is dropped.
     fn preview(&mut self, sha256: Digest, jpeg: &[u8]) -> Result<(), Self::Error> {
         if !self.by_digest.contains_key(&sha256) {
             return Ok(());
@@ -291,9 +281,8 @@ impl Error for ReportError {
     }
 }
 
-/// The account that asked for a job a privileged process does.
-///
-/// Whoever runs the job finds out who that is; the engine is told.
+/// The account that asked for a job a privileged process does. Whoever runs the
+/// job finds out which that is, and tells the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     uid: u32,
@@ -301,10 +290,9 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// The account with this user id, and optionally this group.
-    ///
-    /// Not every way of becoming the administrator says which group asked, and
-    /// leaving the group alone is better than guessing at one.
+    /// The account with this user id and, if known, this group. Not every way
+    /// of becoming the administrator says which group asked. The group of a
+    /// file then stays as it is.
     #[must_use]
     pub fn new(uid: u32, gid: Option<u32>) -> Self {
         Self { uid, gid }
@@ -314,12 +302,12 @@ impl Owner {
     ///
     /// The file and not its name, which may lead to another file by now. Does
     /// nothing on Windows, where a file inherits the access rules of its
-    /// folder: whoever chose the folder keeps the access they had to it.
+    /// folder.
     ///
     /// # Errors
     ///
-    /// Fails when the file system cannot represent the change (FAT and exFAT
-    /// have no ownership at all), or when this process may not make it.
+    /// Fails when the file system has no owners (FAT, exFAT), or when this
+    /// process may not change them.
     pub fn give(self, file: &File) -> io::Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::fchown(file, Some(self.uid), self.gid);
@@ -333,8 +321,8 @@ impl Owner {
 
 /// A folder that a job fills with files for the account that asked.
 ///
-/// A scan of a raw device runs as the administrator, and the person who asked
-/// for it could not use what came back if it stayed the administrator's.
+/// A scan of a disk runs as the administrator, and the person who asked could
+/// not use files that stayed the administrator's.
 ///
 /// Any program of theirs can leave a link in the folder, or on the way to it,
 /// and the administrator must neither write over what a link leads to nor give
@@ -347,19 +335,20 @@ pub struct Folder {
     #[cfg(target_os = "linux")]
     open: File,
     /// Who the files are given to. `None` when nobody was named, and after the
-    /// first refusal: on that file system every file would be refused.
+    /// first refusal, which every other file would meet too.
     owner: Option<Owner>,
     refusal: Option<io::Error>,
 }
 
 impl Folder {
-    /// Creates the folder `path`, and every one above it that is missing.
+    /// Creates the folder `path`, and every one above it that is missing, and
+    /// gives them to `owner`.
     ///
-    /// They are given to `owner`. One that was there keeps the owner it has,
-    /// because a person may name `/tmp` or the top of a disk, unless it is
-    /// empty: then a dialog that runs as the administrator has just made it. A
-    /// destination that allows no change of owner fails nothing, as the files
-    /// are written either way: [`Folder::refusal`] says why.
+    /// One that was there keeps the owner it has, because a person may name
+    /// `/tmp` or the top of a disk, unless it is empty: then a dialog that runs
+    /// as the administrator has just made it. When the destination allows no
+    /// change of owner, the files are written all the same, and
+    /// [`Folder::refusal`] says why.
     ///
     /// # Errors
     ///
@@ -472,7 +461,7 @@ impl Folder {
 /// says whether they may have what is written into `path`, which is `open`.
 ///
 /// They may not when a link that is not the administrator's leads to a folder
-/// that is not theirs. Whoever made the link would come to own files among
+/// that is not theirs: whoever made the link would come to own files among
 /// those of the system.
 #[cfg(unix)]
 fn hand_over(owner: Owner, open: &File, path: &Path, new: &[&Path]) -> io::Result<()> {

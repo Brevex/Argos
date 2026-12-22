@@ -57,7 +57,7 @@ fn scan(disk: &[u8], triage: bool, min_long_side: u32) -> (Vec<Collected>, ScanR
     (sink.artifacts().to_vec(), report)
 }
 
-/// The rule the whole stage is held to (A-TRIAGE-NOT-VERDICT).
+/// The rule the whole stage is held to (`A-TRIAGE-NOT-VERDICT`).
 #[test]
 fn labelling_an_artifact_synthetic_removes_none_of_them() {
     let disk = mixed_disk();
@@ -115,7 +115,7 @@ fn an_artifact_the_floor_kept_out_is_never_looked_at() {
     assert_eq!(report.previews_written, 0);
 }
 
-/// The gate of every change to a rule or a threshold (A-EVAL-GATED).
+/// The gate of every change to a rule or a threshold (`A-EVAL-GATED`).
 ///
 /// The seeds lie far from those of [`thresholds`], so no sample here shaped a
 /// number it is judged by. A change is committed with what this prints.

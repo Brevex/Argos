@@ -1,20 +1,17 @@
-//! Pixels from entropy-coded fragments no header reaches.
+//! Pictures from pieces of a JPEG that lost its header.
 //!
-//! A fragment of a JPEG whose header is gone is undecodable in principle: the
-//! Huffman tables, the sampling factors and the frame geometry live in the
-//! header and nothing in the fragment states them. The published attack
-//! estimates them from a corpus wide enough to cover the camera in question
-//! (Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE TIFS 10(8),
-//! 2015). When a file from the same batch survives they are not estimated but
-//! known: one camera at one setting writes one header, so a sibling's header
-//! *is* the lost file's header, and [`Reference`] lends it.
+//! The Huffman tables, the sampling factors and the size of the frame are in
+//! the header, and without them nothing of the rest can be decoded. The
+//! published method estimates them from a large collection (Uzun & Sencar,
+//! *Carving Orphaned JPEG File Fragments*, IEEE TIFS 10(8), 2015). When a
+//! photograph from the same batch survives they are known: one camera at one
+//! setting writes one header, and [`Reference`] lends it.
 //!
-//! This is deliberately **not** a stage of the scan. What it produces is pixels
-//! in a container this tool built: the frame size is the reference's, each
-//! strip's position inside it is unknown, and those bytes in that order never
-//! lay on the medium. A scan's artifacts are files the medium held; these are
-//! not, and they carry [`Confidence::Grafted`] to say so
-//! (`A-CONFIDENCE-HONEST`).
+//! What comes out is pixels in a frame this tool supplied. The size is that of
+//! the reference, the place of each strip in it is unknown, and those bytes in
+//! that order never lay on the medium. So this is no stage of a scan, whose
+//! artifacts are files the medium held, and what it finds is
+//! [`Confidence::Grafted`] (`A-CONFIDENCE-HONEST`).
 
 use std::fmt;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -25,13 +22,9 @@ use super::blocks::{self, BlockClass};
 use super::{Bytes, entropy, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError};
 
-/// Largest reference header accepted, in bytes.
-///
-/// A JPEG header is tables and a frame declaration: four quantization tables,
-/// eight Huffman tables and a scan header come to a few kilobytes, and EXIF
-/// with an embedded thumbnail rarely passes 64 KiB. The bound is what stops a
-/// crafted file from being read into memory in full before it is rejected
-/// (`A-BOUNDED-ALLOC`), and is independent of any length the file states.
+/// Largest header a reference may have, in bytes. Its tables come to a few
+/// kilobytes, and EXIF with a thumbnail rarely passes 64 KiB
+/// (`A-BOUNDED-ALLOC`).
 const MAX_HEADER_BYTES: usize = 1 << 20;
 
 /// Why a candidate cannot serve as a reference.
@@ -42,10 +35,8 @@ pub enum Fault {
     /// The markers ran out before a scan began.
     NoScan,
     /// The frame is progressive, arithmetic-coded, lossless or hierarchical.
-    ///
-    /// Each scan of a progressive frame carries its own parameters, so a prefix
-    /// of one does not decode the data of another. Offering one would produce
-    /// confident nonsense.
+    /// Each scan of a progressive frame has parameters of its own, so the
+    /// header of one does not decode the data of another.
     NotSequential,
     /// A segment's length field runs past the end of the candidate.
     Truncated,
@@ -100,11 +91,8 @@ impl From<MediumError> for ReferenceError {
 /// The header a batch of images shares, taken verbatim from one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
-    /// `SOI` through the end of the `SOS` segment, copied byte for byte.
-    ///
-    /// Never re-encoded: re-encoding is a chance to write a table that differs
-    /// from the one the camera wrote, and that it does not is the whole value
-    /// of a reference.
+    /// `SOI` to the end of the `SOS` segment, byte for byte as the camera wrote
+    /// it.
     prefix: Box<[u8]>,
     /// Frame dimensions the reference declares, width then height.
     dimensions: (u16, u16),
@@ -115,10 +103,8 @@ impl Reference {
     ///
     /// # Errors
     ///
-    /// [`ReferenceError`] when the candidate is not a JPEG, is progressive or
-    /// arithmetic-coded, declares a segment past its own end, or carries a
-    /// header beyond `MAX_HEADER_BYTES`. Every one of these is a statement
-    /// about the file the examiner chose, not about the medium.
+    /// Fails when it is not one, when a segment runs past its end, or when the
+    /// header is larger than `MAX_HEADER_BYTES`.
     pub fn read(candidate: &[u8]) -> Result<Self, ReferenceError> {
         let fail = |fault, at: u64| ReferenceError {
             fault,
@@ -137,8 +123,7 @@ impl Reference {
                 return Err(fail(Fault::NoScan, bytes.pos()));
             };
             let at = bytes.pos() - 2;
-            // These stand alone: no length follows them, and none of them can
-            // come before a scan.
+            // These stand alone, and none of them can come before a scan.
             if (jpeg::RST0..=jpeg::EOI).contains(&marker) {
                 return Err(fail(Fault::NoScan, at));
             }
@@ -183,13 +168,8 @@ impl Reference {
         &self.prefix
     }
 
-    /// Builds a decodable JPEG from this header and an orphan's entropy bytes.
-    ///
-    /// The result is **pixels, not a file**. The frame declares the reference's
-    /// dimensions, the strip's position inside that frame is unknown, and these
-    /// bytes in this order never existed on the medium. A caller reports one at
-    /// the weakest tier, naming the reference it was grafted onto, and never as
-    /// a recovered file (`A-CONFIDENCE-HONEST`).
+    /// Builds a decodable JPEG from this header and the entropy-coded bytes of
+    /// a fragment: pixels, and not a file the medium held.
     #[must_use]
     pub fn graft(&self, entropy: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.prefix.len() + entropy.len() + 2);
@@ -203,38 +183,27 @@ impl Reference {
 /// Bytes read from the medium at a time.
 const READ_BYTES: usize = 4 * 1024 * 1024;
 
-/// Most consecutive image-bearing blocks treated as one orphan.
-///
-/// A longer run is not one strip of one photograph but a stretch of medium
-/// dense in entropy data, and grafting all of it draws stitched-together
-/// nonsense rather than a picture. Bounded independently of anything read from
-/// the medium (`A-BOUNDED-ALLOC`).
+/// Most consecutive blocks of image data taken for one fragment. More of them
+/// are a part of the medium dense in photographs, and grafting it all draws
+/// nonsense (`A-BOUNDED-ALLOC`).
 const MAX_RUN_BLOCKS: usize = 512;
 
-/// Smallest run worth entering, in blocks.
-///
-/// Below this there is not enough entropy data to draw rows a person could
-/// recognise, and every one costs a decode.
+/// Fewest blocks worth entering: less draws no rows a person could recognise,
+/// and costs a decode.
 const MIN_RUN_BLOCKS: usize = 4;
 
 /// Fewest MCUs a graft must decode before it is reported.
 ///
-/// A graft is a fragment from the middle of a scan, so it can never fill the
-/// reference's frame and its tail is always cut mid-MCU: the strict pixel
-/// decoder rejects it by design, because for a whole file "ends where its frame
-/// says" is what turns *decoded* into evidence. The entropy decoder is the
-/// oracle instead — the one the reassembly search already answers to — and what
-/// it measures is how many MCUs genuinely decoded before the stream stopped
-/// being this picture. Sixty-four is eight rows of an eight-MCU-wide frame:
-/// enough picture to recognise, and far more than a run of plausible bytes
-/// decodes by accident (`M-DOCUMENTED-MAGIC`).
+/// A piece from the middle of a scan never fills the frame it is given, so the
+/// strict pixel decoder refuses it, and the entropy decoder tells how much of
+/// it is picture. Sixty-four MCUs are eight rows of a frame eight MCUs wide:
+/// enough to recognise, and far more than random bytes decode by accident.
 const MIN_MCUS: u32 = 64;
 
 /// Pixels recovered from a fragment that had no header of its own.
 #[derive(Clone, Debug)]
 pub struct Grafted {
-    /// Where the entropy data was entered, on the medium. Real, and the only
-    /// part of this artifact that locates anything.
+    /// Where on the medium the data was entered.
     pub at: ByteOffset,
     /// Medium bytes the graft consumed, from `at`.
     pub len: u64,
@@ -242,22 +211,20 @@ pub struct Grafted {
     pub bytes: Vec<u8>,
     /// Frame the reference declares, which is not this strip's own size.
     pub dimensions: (u32, u32),
-    /// MCUs the entropy decoder accounted for before the stream stopped.
-    ///
-    /// How much picture this carries. The frame is the reference's, so this is
-    /// the only number that describes the strip itself.
+    /// MCUs decoded before the stream stopped: how much picture there is, since
+    /// the frame is the reference's.
     pub mcus: u32,
-    /// Always [`Confidence::Grafted`]: the floor, because the container is
-    /// this tool's and only the pixels are the medium's.
+    /// Always [`Confidence::Grafted`], the lowest: only the pixels are the
+    /// medium's.
     pub confidence: Confidence,
 }
 
-/// Sweeps `range` of `view`, grafting every orphaned run onto `reference`.
+/// Sweeps `range` of `view`, grafting every fragment without a header onto
+/// `reference`.
 ///
-/// Returns how many runs it entered; `found` receives the ones that decoded to
-/// a picture. A stretch the medium refuses is skipped and nothing is fabricated
-/// for it. `cancelled` is asked before every read, and what was found until
-/// then stays found.
+/// Returns how many it entered; `found` receives the ones that decoded to a
+/// picture. What the medium refuses to read is skipped. `cancelled` is asked
+/// before every read, and what was found until then stays found.
 pub fn sweep<V: Read + Seek>(
     view: &mut V,
     range: ByteRange,
@@ -288,11 +255,8 @@ pub fn sweep<V: Read + Seek>(
     entered
 }
 
-/// Ranges inside `window` that look like JPEG entropy data.
-///
-/// Only `JpegStream` counts. The other classes a block can carry — deflate,
-/// undifferentiated high entropy — are not JPEG scan data, and entering one
-/// draws a frame of noise the decoder happens to accept.
+/// Ranges of `window` that look like JPEG data. No other class counts: entering
+/// deflate or unknown data draws noise the decoder happens to accept.
 fn orphan_runs(window: &[u8]) -> Vec<std::ops::Range<usize>> {
     let block = blocks::BLOCK_BYTES;
     let mut runs = Vec::new();
@@ -332,15 +296,11 @@ fn orphan_runs(window: &[u8]) -> Vec<std::ops::Range<usize>> {
 
 /// Enters `run` after its first `RST7` and grafts it onto `reference`.
 ///
-/// A restart marker resynchronizes the entropy decoder, so what follows one
-/// can be decoded without what came before it (Uzun & Sencar, 2015). It has to
-/// be the last of the eight: a decoder leaving `SOS` expects the marker after
-/// the first interval to be `RST0`, so entering after `RST5` presents it `RST6`
-/// and the stream breaks at the first marker it meets.
+/// After a restart marker the decoder needs nothing of what came before (Uzun &
+/// Sencar, 2015). It has to be the last of the eight, because a decoder leaving
+/// `SOS` expects the next marker to be `RST0`.
 ///
-/// `None` when the run holds no such marker — there is then no offset at
-/// which a decoder's predictors are known, and none can be invented for it —
-/// or when the graft decodes to nothing a person would call a picture.
+/// `None` when the run holds no such marker, or when too little of it decodes.
 fn graft_run(
     reference: &Reference,
     window: &[u8],

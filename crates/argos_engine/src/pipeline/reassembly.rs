@@ -1,17 +1,12 @@
-//! Stage E: reconstructing an image whose bytes are not contiguous.
+//! Rebuilding an image whose bytes are not contiguous.
 //!
-//! Planning the search, spending its budget across regions, and turning a
-//! hypothesis the decoder accepted into a finding. The budget is finite, so
-//! the order regions are searched in decides what a run reaches.
+//! This plans the search, spends its budget, and turns a hypothesis the decoder
+//! accepted into a finding. The search itself is in [`reassemble`].
 //!
-//! **What a search reads from.** The search is thousands of hypotheses per
-//! candidate, each reading a few dozen bytes from a different offset. Served
-//! from the medium that is a seek per hypothesis, and on rotational media a
-//! seek costs more than the decode it feeds by three orders of magnitude. So
-//! the region a candidate can reach is read once, sequentially, and held;
-//! every hypothesis then reads memory. Regions are built to give each header
-//! its whole search reach either side, which makes consecutive regions overlap
-//! by at most that reach, and the medium is therefore read at most twice over.
+//! A search tries thousands of hypotheses per candidate, and each reads a few
+//! dozen bytes somewhere else. On a spinning disk the seeks would cost a
+//! thousand times more than the decoding. So the medium is read in regions, in
+//! order, and the hypotheses read memory.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -33,41 +28,32 @@ use crate::session::{Control, ScanEvent, Unit};
 
 /// Bytes of the medium held in memory while its headers are searched.
 ///
-/// The region has to hold a header's whole reach either side of it, so it is
-/// sized against [`reassemble::MAX_GAP_BYTES`]: at four times the reach, a
-/// region covers headers spanning twice it, and consecutive regions advance by
-/// half a region, which caps the medium being read at twice over.
-///
-/// This is the scan's resident memory during reassembly, and the largest
-/// single allocation the engine makes (`A-BOUNDED-ALLOC`). Earlier stages have
-/// finished by the time it is taken.
+/// Four times [`reassemble::MAX_GAP_BYTES`]: a region holds the whole reach of
+/// every header in it, on both sides, and the next one begins half a region
+/// later, so nothing is read more than twice. It is the largest allocation of
+/// the engine (`A-BOUNDED-ALLOC`).
 const REGION_BYTES: u64 = 4 * reassemble::MAX_GAP_BYTES;
 
-/// Bytes read per request while filling a region.
-///
-/// Large enough to keep the reader in sequential requests, small enough that
-/// one unreadable span costs a piece rather than the region.
+/// Bytes read per request while filling a region: large enough to stay
+/// sequential, small enough that an unreadable sector costs a piece and not the
+/// region.
 const READ_BYTES: usize = 4 * 1024 * 1024;
 
-/// How often the thread watching the clock looks at it.
-///
-/// Well under the interval a stage may stay quiet for, so an event goes out
-/// close to when it is due, and long enough that the watcher costs nothing
+/// How often the thread that watches the clock looks at it: well within the
+/// time a stage may stay quiet, and seldom enough to cost nothing
 /// (`M-LOG-OVERHEAD`).
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Smallest share of a frame that has to decode before its prefix is reported.
+/// Smallest share of a frame that has to decode for its beginning to be worth a
+/// file.
 ///
-/// Below this there is not enough picture to be worth a file: a frame the
-/// decoder walked a twentieth of is a few rows at the top and grey beneath. The
-/// bytes are still accounted for — the candidate is in the manifest either way
-/// — so this decides whether a file is written, not whether the evidence is
-/// recorded (`M-DOCUMENTED-MAGIC`).
+/// Less than this is a few rows at the top and grey below. The candidate is in
+/// the manifest either way.
 const MIN_PARTIAL_PROGRESS: f64 = 0.05;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Searches for the missing pieces of every image that broke, and reports
-    /// what decodes of the ones it could not complete.
+    /// what decodes of those it could not complete.
     pub(super) fn reassemble(&mut self) {
         let mut whole_again = HashSet::new();
         if self.config.stages.reassembly && !self.report.fragmentation.is_empty() {
@@ -91,15 +77,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         self.report.coverage.partial_prefixes = (self.findings.len() - before) as u64;
     }
 
-    /// Recovers images the medium stored in pieces.
+    /// Recovers images the medium holds in pieces, region by region.
     ///
-    /// The medium is walked in regions, each read once and held while every
-    /// header inside it is searched.
-    ///
-    /// The stage shares one wall-clock budget. Reassembly runs by default, so a
-    /// medium carrying thousands of fragmentation points must not be able to
-    /// turn a scan into an overnight job; when the budget runs out the report
-    /// says so rather than implying the medium held nothing more.
+    /// One budget of time covers the whole stage, or a medium with thousands of
+    /// broken images would turn a scan into days of work. The report says when
+    /// it ran out.
     fn search(&mut self) -> Vec<Finding> {
         let medium_len = self.range.end_saturating().get();
         let (broken, plans) = plan_search(
@@ -110,11 +92,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let coverage = &mut self.report.coverage;
         coverage.reassembly_skipped_small = (self.report.fragmentation.len() - broken.len()) as u64;
 
-        // Each header is counted twice — once for the gap search, once for the
-        // walk — plus one step per region read, because they are one stage on
-        // screen. Steps are not equal here and the expensive ones come first,
-        // so no display may read a fraction of them as a fraction of the time;
-        // with a budget there is a quantity that is one, and it is the budget.
+        // A header is counted for each of its two searches, and a region for
+        // being read. The steps are not equal and the expensive ones come
+        // first, so no display may take them for a share of the time. With a
+        // budget, the time itself is what is counted.
         let (control, progress) = (self.control, self.progress);
         let counter = if let Some(budget) = self.config.reassembly_budget {
             Counter::until(control, progress, Stage::Reassembly, budget)
@@ -141,16 +122,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             coverage,
             found: Vec::new(),
         };
-        // Sized once, to the largest region the plans ask for. Growing it
-        // region by region instead would hold the old span and the new one at
-        // the same time on every step up (`M-INITIAL-CAPACITY`).
+        // Allocated once at the size of the largest region: while a buffer
+        // grows, the old and the new one both exist (`M-INITIAL-CAPACITY`).
         let widest = plans.iter().map(|plan| plan.range.len).max().unwrap_or(0);
         let mut buffer = Vec::with_capacity(usize::try_from(widest).unwrap_or(0));
 
-        // One thread does nothing but look at the clock while the search runs:
-        // the stage's items are minutes long and the counter only speaks when
-        // one ends. It stops when the channel closes, which every way out of
-        // the search does.
+        // A thread that only watches the clock, because one item may take
+        // minutes. It ends when the channel closes, on every way out of the
+        // search.
         let (searching, ended) = crossbeam_channel::bounded::<()>(0);
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -181,21 +160,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 struct Search<'a> {
     control: &'a Control,
     counter: &'a Counter<'a>,
-    /// Threads the headers of a region are searched across. A region is memory
-    /// once loaded, so the search over it wants every core the run was given
-    /// rather than the one thread that read it.
+    /// Threads that share the headers of a region.
     workers: usize,
-    /// Volumes the sweep located, whose allocation units are the grid a
-    /// fragment boundary really falls on. None on a run that did not sweep,
-    /// which then steps on the finest grid rather than assuming one.
+    /// Volumes the sweep located. A fragment begins on one of their allocation
+    /// units. A run that did not sweep has none, and takes the finest grid.
     volumes: &'a [Volume],
-    /// Extents another recovery already accounts for.
-    ///
-    /// Two artifacts over the same bytes are two reports of one file, and the
-    /// merge step cannot collapse them because their content hashes differ
-    /// (A-PROVENANCE). Filesystem metadata counts here too — a run list is a
-    /// stronger statement about which bytes belong together than anything this
-    /// stage can derive.
+    /// Extents of other recoveries, file system metadata included. Two
+    /// artifacts over the same bytes would be two reports of one file
+    /// (`A-PROVENANCE`).
     spoken_for: Vec<ByteRange>,
     coverage: &'a mut Coverage,
     found: Vec<Finding>,
@@ -206,12 +178,11 @@ impl Search<'_> {
         !self.control.wait_while_paused(self.counter.progress) || self.counter.is_out_of_time()
     }
 
-    /// Searches one held region for the images its headers were split into.
+    /// Searches one region for the images its headers were split from.
     ///
-    /// The gap search first, because two fragments with a gap is the dominant
-    /// real pattern and it is the cheaper question; then the graph walk over
-    /// the region's classified blocks, for whatever the gap search could not
-    /// complete.
+    /// First for two fragments with a gap between them, the most common case
+    /// and the cheaper question. Then along the graph of the blocks, for what
+    /// is still incomplete.
     fn region(&mut self, region: &Region, headers: &[Broken]) {
         let range = region.range();
         let (block_bytes, block_origin) = allocation_grid(self.volumes, range);
@@ -221,13 +192,9 @@ impl Search<'_> {
             block_origin,
             ..Limits::default()
         };
-        // Every hypothesis is bounded by what was held, so none can ask for a
-        // byte this region does not have.
         let searchable = range.end_saturating().get();
-        // Narrowed to this region once: a hypothesis cannot reach past what was
-        // held, so a claim that lies outside can never match one, and a search
-        // handed all of them would rule out the whole surface once per
-        // candidate.
+        // Only what lies in this region, because every candidate compares
+        // itself with all of it.
         let mut claimed: Vec<ByteRange> = self
             .spoken_for
             .iter()
@@ -235,8 +202,8 @@ impl Search<'_> {
             .filter(|extent| extent.overlaps(range))
             .collect();
 
-        // The gap search consults nothing the headers share, so which thread
-        // takes which header cannot change an answer.
+        // Here no header depends on another, so any thread may take any of
+        // them.
         let gaps = self.each(headers, region, |view, scratch, broken| {
             reassemble::bifragment(view, *broken, searchable, limits, scratch)
         });
@@ -245,8 +212,7 @@ impl Search<'_> {
             // A header the search never reached is not a header it failed on.
             let Some(outcome) = outcome else { continue };
             self.coverage.reassembly_attempted += 1;
-            // A candidate that cannot be read is one that cannot be
-            // reassembled, and it is already counted as attempted.
+            // Already counted as attempted.
             let Ok(attempt) = outcome else { continue };
             self.coverage.reassembly_cost.merge(attempt.cost);
             match attempt.reassembly {
@@ -255,14 +221,11 @@ impl Search<'_> {
             }
         }
 
-        // The walk does consult the claimed set, so every thread is given the
-        // same one — what was claimed when this phase began — and a result is
-        // taken only if it still holds once the results before it are in. A
-        // walk that a neighbour's recovery invalidated is run again here
-        // against everything claimed by then, which is what makes the region's
-        // outcome the sequential one for any number of threads. On measured
-        // media it is rare enough to cost nothing: five recoveries in three
-        // hundred and ninety-nine attempts.
+        // Here a header does depend on what others claimed. Every thread starts
+        // from the same claims, and a result is taken only if it still holds
+        // after those before it. If not, its walk is run again, so any number
+        // of threads gives what one would. That is rare: five recoveries in 399
+        // attempts on measured media.
         let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken, claimed: &[_]| {
             reassemble::parallel_unique_path(
                 view,
@@ -289,8 +252,7 @@ impl Search<'_> {
                     .any(|extent| claimed.iter().any(|claim| extent.overlaps(*claim)))
             });
             if is_stale {
-                // Charged again: a search that had to be repeated cost the
-                // stage twice.
+                // Charged again, because it cost the stage twice.
                 let again = walk(&mut region.view(), &mut Scratch::new(), broken, &claimed);
                 let Ok(again) = again else { continue };
                 self.coverage.reassembly_cost.merge(again.cost);
@@ -302,12 +264,11 @@ impl Search<'_> {
         }
     }
 
-    /// Searches `items` across the stage's threads, one result per item in the
-    /// order the items were given.
+    /// Searches `items` across the stage's threads, one result per item, in
+    /// their order.
     ///
-    /// Each thread takes its own view of the held bytes and its own working
-    /// buffers. `None` for an item the search never reached, which is how
-    /// cancelling and a spent budget arrive here.
+    /// `None` is an item the search never reached, because it was cancelled or
+    /// its budget ran out.
     fn each<R: Send>(
         &self,
         items: &[Broken],
@@ -335,10 +296,10 @@ impl Search<'_> {
 
     /// Takes in a confirmed reassembly, whose bytes nothing after it may claim.
     ///
-    /// The tier is [`Confidence::Reassembled`], below a contiguous carve: the
-    /// bytes are the image — the entropy decoder settled that — but which bytes
-    /// belong together is a reconstruction, and the extent list is what makes
-    /// it reproducible (A-PROVENANCE).
+    /// Its tier is below that of a contiguous carve: the decoder settled that
+    /// the bytes are the image, but which bytes belong together was worked out,
+    /// and the list of extents is what lets somebody else check it
+    /// (`A-PROVENANCE`).
     fn recovered(&mut self, broken: Broken, reassembly: Reassembly, claimed: &mut Vec<ByteRange>) {
         self.coverage.reassembled += 1;
         claimed.extend_from_slice(&reassembly.extents);
@@ -352,26 +313,21 @@ impl Search<'_> {
     }
 }
 
-/// What decoded of an image reassembly could not complete, when it is worth a
+/// What decoded of an image that could not be completed, when it is worth a
 /// file.
 ///
-/// A photograph whose remainder was overwritten is not recoverable, but its
-/// beginning is *on the medium* and decodes: a 3072x2304 frame the decoder
-/// walked 58% of is the top thirteen hundred rows of the picture, which is the
-/// difference between recognising a photograph and having only the EXIF
-/// thumbnail its header happened to carry.
+/// A photograph whose end was overwritten still has its beginning on the
+/// medium. When 58% of a 3072x2304 frame decodes, that is the top thirteen
+/// hundred rows, enough to recognise it by.
 ///
-/// The bytes reported are the medium's own, from the header to the last whole
-/// unit; no `EOI` is appended and nothing is padded, so the digest stays the
-/// digest of what was there (`A-PROVENANCE`). They stop short of where the
-/// stream stopped being this file: between the two are the bytes the decoder
-/// read on its way to finding out, which belong to whatever followed.
+/// The bytes are the medium's own, from the header to the last whole unit.
+/// Nothing is appended, and what the decoder read before it noticed the break
+/// is left out, since it belongs to whatever follows (`A-PROVENANCE`).
 ///
-/// Only a JPEG has such a prefix. Its entropy decoder accounts for the frame
-/// one MCU at a time, so every byte up to [`Broken::decoded_end`] is *proven*
-/// to be this image. A PNG is verified per chunk: a file whose tail is gone has
-/// a truncated `IDAT`, which cannot verify, so the confirmed prefix stops at
-/// the `IHDR` — a description of a picture with none of the picture in it
+/// Only a JPEG has such a beginning. Its decoder accounts for the frame unit by
+/// unit, so every byte before [`Broken::decoded_end`] is proven to be this
+/// image. A PNG is verified chunk by chunk, and one that lost its end has
+/// proven nothing after its `IHDR`, which describes a picture and holds none
 /// (`A-CONFIDENCE-HONEST`).
 fn partial_prefix(broken: &Broken) -> Option<Finding> {
     if broken.format != Format::Jpeg || broken.progress() < MIN_PARTIAL_PROGRESS {
@@ -390,20 +346,16 @@ fn partial_prefix(broken: &Broken) -> Option<Finding> {
     ))
 }
 
-/// The allocation grid a region's fragments fall on: unit size, and where it
-/// is counted from.
+/// The grid that the fragments of a region fall on: the size of a unit, and
+/// where the units are counted from.
 ///
-/// A filesystem allocates in clusters counted from its own start, so those are
-/// the only offsets a fragment can begin at. Stepping on them instead of on
-/// every 4 KiB is exact — no real boundary is skipped, because every one of
-/// them is a cluster boundary — and on a volume of 32 KiB clusters it is eight
-/// times fewer hypotheses for the same reach, which the budget spends
-/// elsewhere.
+/// A file system allocates clusters counted from its own start, so a fragment
+/// begins on one of them and nowhere else. On 32 KiB clusters that is an eighth
+/// of the hypotheses a 4 KiB grid needs for the same reach.
 ///
-/// Falls back to the smallest cluster any filesystem here uses when no located
-/// volume contains the region, or when two do and disagree: a finer grid tries
-/// more than it needs to, while a wrong coarser one would step over the
-/// boundary it was looking for.
+/// The smallest cluster of any file system is taken when no volume contains the
+/// region or two disagree. Too fine a grid costs time, and a wrong coarser one
+/// would miss the fragment.
 fn allocation_grid(volumes: &[Volume], region: ByteRange) -> (u64, u64) {
     let default = (reassemble::BLOCK_BYTES, 0);
     let mut found: Option<(u64, u64)> = None;
@@ -430,26 +382,17 @@ fn allocation_grid(volumes: &[Volume], region: ByteRange) -> (u64, u64) {
     found.unwrap_or(default)
 }
 
-/// Which candidates the search takes, and the order it takes their regions in.
+/// Which candidates the search takes, and in what order it takes their regions.
 ///
-/// Two decisions, both made before a byte is read.
+/// A frame says how large it is in its header. Those smaller than a photograph
+/// are left out: on a used disk the thumbnail caches outnumber the photographs
+/// a hundred to one, and would use up the budget.
 ///
-/// A frame declares its size before its data, so what a candidate claims to be
-/// is known for the cost of a header. Searching only photograph-sized frames is
-/// what stops a used disk's thumbnail cache — which outnumbers its photographs
-/// by two orders of magnitude — from spending the budget: the entries are whole
-/// small files, and no reassembly of one could produce anything but the small
-/// file it already is.
-///
-/// Then regions go in the order of how many units the candidates inside each
-/// decoded — MCUs for JPEG, counted absolutely rather than as a share of the
-/// frame. A frame the decoder walked thousands of MCUs into is a photograph
-/// whose first fragment survived; one it walked three into is a signature that
-/// happened to land on plausible bytes. A share does not separate those,
-/// because it measures the frame and not the evidence: a cache entry three
-/// quarters decoded has walked fewer units than a photograph a tenth decoded.
-/// A format that counts no units contributes zero, so its regions sort last.
-/// When the clock runs out, it runs out having spent itself on the first kind.
+/// The regions whose candidates decoded furthest come first, counted in units
+/// and not as a share of the frame. Thousands of units are a photograph whose
+/// first fragment survived, and three are a signature that met plausible bytes.
+/// A share would put a small cache entry nearly through ahead of a photograph a
+/// tenth through. A format that counts no units comes last.
 fn plan_search(broken: &[Broken], min_long_side: u32, medium_len: u64) -> (Vec<Broken>, Vec<Plan>) {
     let taken: Vec<Broken> = broken
         .iter()
@@ -478,17 +421,14 @@ struct Plan {
 
 /// Groups fragmentation points into regions, in medium order.
 ///
-/// A header is only put in a region that holds its whole reach, so the search
-/// is never quietly shortened by where a region boundary fell; the one
-/// exception is a header whose reach is wider than a whole region, which is
-/// taken alone and searched over as much as fits, because a region that took
-/// no header would not advance.
+/// A region takes a header only if it holds the header's whole reach, so where
+/// a region ends never shortens a search. A header whose reach is wider than a
+/// region is taken alone and searched as far as the region goes.
 fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
     let reach = reassemble::MAX_GAP_BYTES;
-    // A header's region has to hold its first fragment as well as its search:
-    // the splices the gap search tries run from the header to the break point,
-    // so a region ending between the two would offer the decoder a prefix it
-    // cannot read.
+    // From the header to where the search ends. The hypotheses begin at the
+    // header, so a region that ended before the break point would hold none
+    // that decodes.
     let needs = |candidate: &Broken| {
         candidate
             .break_at
@@ -504,9 +444,8 @@ fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
         let start = broken[at].header.get().saturating_sub(reach);
         let limit = start.saturating_add(REGION_BYTES).min(medium_len);
 
-        // The region must satisfy the furthest-reaching header it takes, which
-        // is not always the last one: the slice is ordered by header, and a
-        // candidate that broke early can follow one that broke late.
+        // The furthest reach is not always the last header's: one that broke
+        // early can follow one that broke late.
         let mut end = at;
         let mut wanted = 0_u64;
         while end < broken.len() {
@@ -517,8 +456,7 @@ fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
             wanted = wanted.max(next);
             end += 1;
         }
-        // At least one, or the walk stalls on a header whose reach exceeds a
-        // whole region.
+        // At least one, or this would never end.
         let end = end.max(at + 1);
         let wanted = wanted.max(needs(&broken[end - 1]));
 
@@ -534,8 +472,8 @@ fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
     plans
 }
 
-/// A stretch of the medium in memory, with the blocks in it that could hold
-/// image data.
+/// A stretch of the medium in memory, and which of its blocks could hold image
+/// data.
 struct Region {
     start: u64,
     /// Handed on to the next region once this one is searched (`M-MEM-REUSE`).
@@ -547,9 +485,8 @@ struct Region {
 impl Region {
     /// Reads `range` and classifies it, reusing `bytes`.
     ///
-    /// A span the medium refuses stays zero and contributes no candidate
-    /// blocks: nothing is fabricated for it, and the sweep has already recorded
-    /// it as unreadable.
+    /// What the medium refuses stays zero and gives no candidate blocks. The
+    /// sweep has recorded it as unreadable.
     fn load<V: Read + Seek>(view: &mut V, range: ByteRange, mut bytes: Vec<u8>) -> Self {
         let start = range.start.get();
         bytes.clear();
@@ -593,11 +530,8 @@ impl Region {
     }
 }
 
-/// A held region addressed the way the medium is.
-///
-/// Offsets outside it read as end-of-input rather than as anything else: a
-/// hypothesis that reaches past what was held fails, and failing is the only
-/// honest answer about bytes this view does not have.
+/// A region addressed as the medium is. An offset outside it reads as the end
+/// of the input, so a hypothesis that reaches out of it fails.
 struct RegionView<'a> {
     start: u64,
     bytes: &'a [u8],
@@ -661,12 +595,8 @@ mod tests {
         }
     }
 
-    /// The floor decides what is searched at all; the order decides what a
-    /// clock reaches. Both these frames clear a 300 px floor, so only the order
-    /// separates them: 594 of 625 MCUs is most of a 400x400 derived image,
-    /// 2,300 of 23,232 is a tenth of a 2816x2112 photograph. The share prefers
-    /// the small frame, the units prefer the photograph, and the photograph is
-    /// what a clock should buy.
+    /// Both frames are above the floor of 300 pixels. 594 of 625 units are most
+    /// of a small derived image, and 2,300 of 23,232 a tenth of a photograph.
     #[test]
     fn a_photograph_a_tenth_decoded_is_searched_before_a_small_frame_nearly_through() {
         let cache = broken(1 << 30, (400, 400), 594, 625);
@@ -686,8 +616,6 @@ mod tests {
         );
     }
 
-    /// A format whose parser counts no units reports zero decoded, which must
-    /// order its regions last rather than tie them with everything else.
     #[test]
     fn a_candidate_that_counts_no_units_sorts_behind_one_that_does() {
         let uncounted = Broken {
@@ -723,8 +651,8 @@ mod tests {
 
     #[test]
     fn clustered_headers_are_read_once_instead_of_once_each() {
-        // The measured shape of a real medium: 203 fragmentation points inside
-        // eight megabytes. A region each would read the same bytes 203 times.
+        // Measured: 203 fragmentation points inside eight megabytes. A region
+        // for each would read the same bytes 203 times.
         let medium = 1 << 40;
         let base = 100 * 1024 * 1024;
         let broken: Vec<_> = (0..203)
@@ -749,9 +677,7 @@ mod tests {
 
     #[test]
     fn every_header_gets_its_whole_reach_either_side() {
-        // The property that makes a region boundary invisible to recall: a
-        // header assigned to a region can search as far inside it as it could
-        // have searched on the medium.
+        // A header can search as far in its region as it could on the medium.
         let medium = 1 << 40;
         let broken: Vec<_> = (0..40)
             .map(|index| broken_at(1_000_000_000 + index * 7 * 1024 * 1024))
@@ -775,14 +701,12 @@ mod tests {
 
     #[test]
     fn a_region_holds_the_first_fragment_of_every_header_it_takes() {
-        // The gap search offers the decoder everything from the header to the
-        // break point. A region that ended between the two would hand it a
-        // prefix it cannot read, and the candidate would be lost rather than
-        // searched.
+        // The hypotheses begin at the header, so the region must hold it and
+        // the break point both.
         let medium = 1 << 40;
         let base = 2_000_000_000;
-        // Break points deliberately out of step with the headers: a candidate
-        // that broke far follows ones that broke near.
+        // Break points out of step with the headers: one that broke far follows
+        // ones that broke near.
         let broken: Vec<_> = (0..60)
             .map(|index| Broken {
                 header: ByteOffset::new(base + index * 2 * 1024 * 1024),
@@ -825,8 +749,8 @@ mod tests {
 
     #[test]
     fn the_medium_is_read_at_most_twice_over() {
-        // Regions overlap on purpose — that is what gives every header its
-        // reach — so the guarantee is a bound on the overlap, not its absence.
+        // Regions overlap, which gives every header its reach. What is
+        // guaranteed is by how much.
         let medium = 1 << 40;
         let broken: Vec<_> = (0..500)
             .map(|index| broken_at(1_000_000 + index * 3 * 1024 * 1024))

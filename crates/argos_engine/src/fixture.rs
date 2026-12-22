@@ -1,7 +1,6 @@
-//! Test doubles for the engine's ports: an in-memory sink and event collector.
-//!
-//! These exist so a scan can be asserted on end to end without a filesystem,
-//! a device or a temp directory anywhere in the test.
+//! What a scan needs in a test: a sink and a listener that keep everything in
+//! memory, and a medium that counts the reads. No file and no device is
+//! involved.
 
 pub mod images;
 pub mod volumes;
@@ -28,8 +27,8 @@ pub struct Collected {
 
 impl std::fmt::Debug for Collected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Recovered bytes are not printable content, even in a test failure
-        // (A-NO-CONTENT-IN-LOGS).
+        // Recovered bytes are never printed, not even by a test that fails
+        // (`A-NO-CONTENT-IN-LOGS`).
         f.debug_struct("Collected")
             .field("finding", &self.finding)
             .field("sha256", &self.sha256)
@@ -43,8 +42,7 @@ impl std::fmt::Debug for Collected {
 #[derive(Debug, Default)]
 pub struct Collector {
     artifacts: Vec<Collected>,
-    /// When set, the sink refuses the artifact at this index, so a test can
-    /// prove that a failing sink stops the scan instead of losing results.
+    /// The sink refuses the artifact at this index, if set.
     fail_at: Option<usize>,
 }
 
@@ -92,11 +90,8 @@ impl ArtifactSink for Collector {
 
 /// A view that counts what the engine asks the medium for.
 ///
-/// How many times a scan reads each artifact is not visible from its results —
-/// a stage that reads every artifact three times produces exactly what one
-/// that reads it once produces, and only costs three times as much. On a
-/// rotational medium that is the difference between a recovery that finishes
-/// and one that is abandoned, so it is a property worth a test of its own.
+/// The results do not show how often a scan reads each artifact. On a spinning
+/// disk, reading everything three times decides whether a recovery ever ends.
 #[derive(Debug)]
 pub struct Counted<V> {
     inner: V,

@@ -44,15 +44,15 @@ const MAX_NAME_ENTRIES: usize = 20;
 const MAX_NAME_CHARS: usize = 255;
 
 /// Largest cluster either format allows: 32 MiB, in exFAT. Without a bound, one
-/// wrong byte in a boot sector asks for a terabyte (A-BOUNDED-ALLOC).
+/// wrong byte in a boot sector asks for a terabyte (`A-BOUNDED-ALLOC`).
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Values of an allocation-table entry from here on end a chain. The first of
 /// them marks a bad cluster.
 const END_OF_CHAIN: u64 = 0x0FFF_FFF7;
 
-/// What a crafted directory tree can cost (A-BOUNDED-ALLOC): directories read in
-/// one volume, how far below the root, and bytes of each.
+/// What a crafted directory tree can cost (`A-BOUNDED-ALLOC`): directories read
+/// in one volume, how far below the root, and bytes of each.
 const MAX_DIRECTORIES: usize = 4096;
 const MAX_DIRECTORY_DEPTH: usize = 16;
 const MAX_DIRECTORY_BYTES: usize = 8 * 1024 * 1024;

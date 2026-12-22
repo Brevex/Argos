@@ -1,45 +1,33 @@
-//! JPEG entropy-coded scan decoding, MCU by MCU — the reassembly oracle.
+//! Decoding of a JPEG's entropy-coded data, MCU by MCU: what tells reassembly
+//! whether bytes are an image.
 //!
-//! Reassembly is a search that tests thousands of hypotheses, so the thing
-//! that judges a hypothesis decides whether the results are evidence. Walking
-//! the marker grammar is not enough: roughly a quarter of the byte values
-//! following an `0xFF` make the parser skip a length-prefixed segment whose
-//! length it read from the unknown bytes themselves, jump up to 65533 bytes,
-//! and carry on. Random data therefore produces "valid structure" routinely,
-//! and the position the parser reaches says more about where the candidate sat
-//! on the disk than about whether it is a file.
+//! Walking the segments does not tell it. After an `0xFF`, about a quarter of
+//! the byte values make the walk skip a segment whose length it read from the
+//! unknown bytes themselves, up to 65,533 of them, so random data passes for
+//! valid structure as a matter of course. Decoding the picture data settles it:
 //!
-//! Decoding the entropy-coded data answers the question exactly instead:
+//! - **Complete** means that every MCU the frame requires decoded, and that
+//!   `EOI` came next. Nothing else counts.
+//! - **Progress** is MCUs decoded. Garbage meets a code that is in no Huffman
+//!   table within a few bytes, so luck cannot inflate it.
+//! - **Position** is the exact byte the decoder stopped on, where a fragment is
+//!   cut.
+//! - **Geometry** maps an MCU to a row of pixels, so that a join can be judged
+//!   by the picture there.
 //!
-//! - **Complete** means every MCU the frame header requires was decoded and
-//!   the stream then reached `EOI`. Nothing else counts.
-//! - **Progress** is MCUs decoded. Garbage fails on the first Huffman code
-//!   that is not in the table, which happens within a few bytes, so progress
-//!   cannot be inflated by luck the way a stream position can.
-//! - **Position** is the exact byte the decoder stopped on, so a fragment can
-//!   be trimmed to what was really consumed.
-//! - **Geometry** maps an MCU index to a pixel row, which is what lets
-//!   reassembly measure smoothness across the stitch rather than over the
-//!   whole image.
-//!
-//! No inverse DCT and no colour conversion happen here: coefficients are
-//! decoded and discarded. The question is whether the bits *are* a scan, not
-//! what it looks like.
-//!
-//! Scope is baseline and extended sequential Huffman (`SOF0`, `SOF1`).
-//! Progressive and arithmetic-coded frames are reported as
-//! [`ScanStop::Unsupported`] and are not reassembled — claiming a recovery
-//! from a coding this decoder cannot check would be a guess.
+//! Coefficients are decoded and dropped: the question is whether the bits are a
+//! scan, not what it looks like. The frames it knows are the baseline and
+//! extended sequential Huffman ones (`SOF0`, `SOF1`). Any other is
+//! [`ScanStop::Unsupported`] and is not reassembled, because nothing here could
+//! check it.
 
 use std::io::{Read, Seek};
 
 use super::{Bytes, Scratch, jpeg};
 use crate::finding::{ByteOffset, MediumError};
 
-/// Components a frame may declare.
-///
-/// T.81 allows 255; JFIF uses one (greyscale) or three (YCbCr), and four
-/// covers CMYK/YCCK. A frame claiming more is not one this decoder handles.
+/// Components a frame may declare: one for greyscale, three for colour and four
+/// for CMYK. T.81 allows 255, and nothing in use has them.
 const MAX_COMPONENTS: usize = 4;
 
 /// Huffman table slots per class. Source: T.81 §B.2.4.2 — four DC, four AC.
@@ -57,23 +45,20 @@ const MAX_CODE_BITS: usize = 16;
 /// Largest sampling factor. Source: T.81 §B.2.2 — `H` and `V` are 1..=4.
 const MAX_SAMPLING: u32 = 4;
 
-/// Largest MCU count a frame may require.
-///
-/// A 65535x65535 frame of one-sample MCUs is about 67 million; the bound sits
-/// above that and stops a crafted frame header from driving an unbounded loop
-/// (A-BOUNDED-ALLOC).
+/// Largest MCU count a frame may require (`A-BOUNDED-ALLOC`). It lies above the
+/// 67 million of a 65,535 x 65,535 frame with the smallest MCUs.
 const MAX_MCUS: u32 = 1 << 27;
 
 /// Why an entropy scan stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanStop {
-    /// Every MCU the frame requires decoded, and the stream reached `EOI`.
-    /// This is the only outcome that means "these bytes are this image".
+    /// Every MCU the frame requires decoded, and the stream reached `EOI`:
+    /// these bytes are this image.
     Complete,
     /// The data stopped decoding as this frame's scan.
     Broke,
-    /// The frame uses a coding this decoder does not implement — progressive
-    /// or arithmetic. Nothing is claimed about it either way.
+    /// The frame uses a coding this decoder does not know, progressive or
+    /// arithmetic. Nothing is claimed about it.
     Unsupported,
 }
 
@@ -88,46 +73,29 @@ pub struct ScanOutcome {
     pub mcus_across: u32,
     /// Pixel rows one MCU spans.
     pub mcu_rows: u32,
-    /// Pixel width the frame header declares. Zero when no frame was parsed.
-    ///
-    /// This is what the image *claims to be*, read from the header before any
-    /// of its data is decoded, so it is known for a candidate that never
-    /// completes — which is what lets a search spend its budget on frames the
-    /// size of photographs rather than on a thumbnail cache.
+    /// Pixel width the frame header declares, zero when no frame was parsed.
+    /// Known before any of the data is decoded, and so for an image that never
+    /// completes.
     pub width: u32,
     /// Pixel height the frame header declares. Zero when no frame was parsed.
     pub height: u32,
-    /// MCU the decoder had reached as the stream crossed each watched
-    /// offset, in the order the offsets were given — one per splice a
-    /// reassembly is asking about. A zero means that offset was never
-    /// crossed, so there is no seam to look at.
+    /// MCU the decoder was at as the stream crossed each watched offset, in the
+    /// order they were given. Zero for one it never crossed.
     pub seam_mcus: [u32; MAX_SEAMS],
     /// How many entries of [`ScanOutcome::seam_mcus`] are meaningful.
     pub seams: usize,
-    /// First byte past the last one the decoder consumed.
-    ///
-    /// Includes the bytes it read while failing, so it marks where the stream
-    /// stopped being this image rather than where the image stopped.
+    /// First byte past the last one the decoder consumed, those it read while
+    /// failing included: where the stream stopped being this image.
     pub end: ByteOffset,
-    /// First byte past the last **complete** MCU.
-    ///
-    /// Everything before this decoded as picture; between here and
-    /// [`ScanOutcome::end`] are the bytes the decoder read on its way to
-    /// discovering they were not. Reporting a prefix of the image means
-    /// reporting up to here, or the file would carry a tail of whatever
+    /// First byte past the last whole MCU: where the picture itself stops. A
+    /// part of an image ends here, or it would carry a tail of whatever
     /// followed it on the medium.
     pub settled: ByteOffset,
     /// Why it stopped.
     pub stop: ScanStop,
-    /// MCUs between the restart markers the frame declared, or zero when it
-    /// declared none.
-    ///
-    /// A restart marker resets the DC predictors and carries a three-bit
-    /// counter, so a fragment beginning after one can be decoded without the
-    /// fragment before it (Uzun & Sencar, 2015). Whether a frame carries them
-    /// is a property of the encoder that wrote it, and reporting it is what
-    /// lets a run say how much of a medium a technique that depends on them
-    /// could ever reach.
+    /// MCUs between the restart markers the frame declares, zero when it
+    /// declares none (see
+    /// [`Broken::restarts`](super::reassemble::Broken::restarts)).
     pub restart_interval: u16,
 }
 
@@ -140,11 +108,8 @@ impl ScanOutcome {
             && self.mcus_decoded == self.mcus_required
     }
 
-    /// Pixel row where the MCU at `index` starts.
-    ///
-    /// This is what turns a fragment boundary into a place to look in the
-    /// decoded image: the splice happened at the MCU the decoder was on, and
-    /// its seam shows in this row.
+    /// Pixel row where the MCU at `index` starts, which is where a splice at
+    /// that MCU shows.
     #[must_use]
     pub fn pixel_row_of(&self, mcu_index: u32) -> u32 {
         if self.mcus_across == 0 {
@@ -154,8 +119,6 @@ impl ScanOutcome {
     }
 
     /// Pixel row of every watched offset the decoder crossed.
-    ///
-    /// One it never reached contributes nothing: there is no row to look at.
     #[must_use]
     pub fn seam_rows(&self) -> Vec<u32> {
         self.seam_mcus[..self.seams]
@@ -184,21 +147,17 @@ impl ScanOutcome {
     }
 }
 
-/// Fragment boundaries one scan may be asked to watch.
-///
-/// An assembly of `n` fragments has `n - 1` splices, and the reassembly search
-/// caps a path at [`MAX_FRAGMENTS`](super::reassemble::MAX_FRAGMENTS)
-/// fragments, so this is that cap less one.
+/// Joins one scan can watch: those of the longest assembly a search makes.
 pub const MAX_SEAMS: usize = super::reassemble::MAX_FRAGMENTS - 1;
 
-/// Decodes the entropy-coded scan of the JPEG candidate at `start`.
+/// Decodes the entropy-coded data of the JPEG at `start`.
 ///
-/// Reads at most `limit - start` bytes. Corruption is never an error: it is a
-/// [`ScanStop::Broke`] outcome carrying how far the decoder got.
+/// Reads at most `limit - start` bytes. Corruption is no error: it is
+/// [`ScanStop::Broke`], with how far the decoder got.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn scan<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -208,21 +167,16 @@ pub fn scan<R: Read + Seek>(
     scan_watching(src, start, limit, &[], scratch)
 }
 
-/// Decodes as [`scan`] does, additionally reporting which MCU the decoder had
-/// reached as the stream crossed each offset in `watch`.
+/// Decodes as [`scan`] does, and tells which MCU the decoder was at as the
+/// stream crossed each offset in `watch`.
 ///
-/// The offsets are relative to `start` and must be ascending. They are how a
-/// caller finds the **stitch rows**: a reassembly's fragment boundaries are
-/// byte offsets, and what tells you whether a splice is real is the picture at
-/// the pixel row that byte produced. Every boundary is reported, not just the
-/// first — an assembly of four fragments has three splices, and one bad splice
-/// anywhere makes the whole thing a fabrication.
-///
-/// At most [`MAX_SEAMS`] offsets are tracked; further ones are ignored.
+/// The offsets are relative to `start` and ascending, and past [`MAX_SEAMS`]
+/// they are ignored. They are the joins of an assembly. All of them are
+/// reported, because one bad join makes the whole of it a fabrication.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn scan_watching<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -241,23 +195,18 @@ pub fn scan_watching<R: Read + Seek>(
 }
 
 /// A decode stopped inside a fragment, ready to be carried on over whatever
-/// follows it.
+/// follows.
 ///
-/// A gap search proposes thousands of continuations for one first fragment,
-/// and decoding that fragment from `SOI` for each of them is what the search
-/// actually spends its time on: the cost is linear in the fragment's size, so
-/// a megabyte-long first fragment makes every hypothesis cost milliseconds and
-/// a full sweep cost hours. Decoding it once and restoring this instead makes
-/// a hypothesis cost what its own bytes cost.
-///
-/// Built by [`resume_at`] and spent by [`scan_resumed`].
+/// A search proposes thousands of continuations for one fragment. Decoded once
+/// by [`resume_at`] and restored for each by [`scan_resumed`], a fragment of a
+/// megabyte costs its size once, and each continuation costs its own.
 #[derive(Clone, Debug)]
 pub struct Resume {
     header: Header,
     cursor: Cursor,
-    /// Medium offset of the first byte the resumed decode has to read. It is
-    /// an MCU boundary at or below the fragment end the caller asked for, so
-    /// the bytes between the two are replayed — at most one MCU's worth.
+    /// Offset of the first byte the resumed decode has to read: the last MCU
+    /// boundary before the end of the fragment, so at most one MCU is read
+    /// again.
     replay_from: u64,
 }
 
@@ -286,14 +235,8 @@ impl Resume {
         (self.header.width, self.header.height)
     }
 
-    /// The same decode carried on to `reached`, keeping the tables it built.
-    ///
-    /// What `reached` states is in the coordinates of the resumed stream,
-    /// which began where this stands; the result speaks this one's.
-    ///
-    /// This is the whole of what carrying a decode down a search costs — one
-    /// clone of the tables per fragment committed, against re-parsing the
-    /// header and re-decoding every byte before it.
+    /// The same decode carried on to `reached`, whose offsets count from where
+    /// this one stands. Costs one copy of the tables.
     #[must_use]
     pub fn carry(&self, reached: Reached) -> Self {
         Self {
@@ -304,14 +247,14 @@ impl Resume {
     }
 }
 
-/// Decodes the candidate at `start` up to `until`, keeping the position.
+/// Decodes the image at `start` up to `until`, keeping the position.
 ///
-/// `None` when nothing decoded — no parsable frame, a coding this decoder does
-/// not implement, or not one whole MCU inside the range.
+/// `None` when not one whole MCU decoded: no frame, one with a coding this
+/// decoder does not know, or too few bytes.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn resume_at<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -334,22 +277,19 @@ pub fn resume_at<R: Read + Seek>(
     }))
 }
 
-/// Carries a [`Resume`] on over `src`, which must present the replayed bytes
-/// followed by the continuation being tested.
+/// Carries a [`Resume`] on over `src`, which holds the bytes to replay followed
+/// by the continuation to test.
 ///
-/// The returned offsets are in that stream's coordinates, not the medium's. MCU
-/// counts are absolute: what the resumed decode adds is added to what the
-/// prefix already accounted for, so a caller compares them against
-/// [`ScanOutcome::mcus_required`] exactly as an unresumed scan's.
+/// The offsets returned are those of that stream. The MCUs count from the start
+/// of the image, as those of an unresumed scan do.
 ///
-/// The second half of the answer is where the decode got to, which is what
-/// lets a caller that commits this continuation carry on from here instead of
-/// decoding the whole path again. `None` when no MCU boundary was passed, so
-/// the position to carry on from is still the one this resumed at.
+/// The second half of the answer is where the decode got to, for a caller that
+/// keeps this continuation and goes on from there. `None` when it passed no MCU
+/// boundary, so that the place to go on from is still the one it resumed at.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn scan_resumed<R: Read + Seek>(
     resume: &Resume,
     src: &mut R,
@@ -366,12 +306,9 @@ pub fn scan_resumed<R: Read + Seek>(
     Ok((outcome, reached))
 }
 
-/// What the frame headers settled, and what every hypothesis resuming inside
-/// this scan shares.
-///
-/// Held apart from the decode position because it is the expensive half: the
-/// Huffman tables are built once per candidate, while the position is copied
-/// per hypothesis.
+/// What the headers of the image settled, shared by every decode resumed inside
+/// it. Building the Huffman tables is the expensive half; the position is
+/// copied.
 #[derive(Clone, Debug)]
 struct Header {
     scan: ScanHeader,
@@ -382,10 +319,7 @@ struct Header {
     height: u32,
 }
 
-/// How far a scan had got, and everything needed to carry on from there.
-///
-/// Small and `Copy`: this is what a resumed hypothesis restores, so it must
-/// not cost what re-reading the fragment would.
+/// How far a scan had got, with all it takes to go on from there.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cursor {
     predictors: [i32; MAX_COMPONENTS],
@@ -400,18 +334,12 @@ struct Cursor {
 
 /// How far a resumed decode got, for carrying it on again from there.
 ///
-/// Small and `Copy` on purpose. The expensive half of a [`Resume`] is the
-/// Huffman tables it built, and those do not change as the decode advances, so
-/// a search that commits a fragment and goes a level deeper needs the position
-/// and nothing else. Rebuilding the whole [`Resume`] from the start of the
-/// image instead is a decode of everything already decoded, which is what made
-/// the graph walk cost the path at every node rather than the fragment it
-/// added.
+/// Only the position: the tables of the [`Resume`] it came from do not change
+/// as the decode advances.
 #[derive(Clone, Copy, Debug)]
 pub struct Reached {
     cursor: Cursor,
-    /// First byte the decode had not consumed, in the resumed stream's own
-    /// coordinates.
+    /// First byte the decode had not consumed, counted in the resumed stream.
     at: u64,
 }
 
@@ -419,7 +347,7 @@ pub struct Reached {
 #[derive(Clone, Copy)]
 struct Snapshot {
     cursor: Cursor,
-    /// First byte the decoder had not yet consumed.
+    /// First byte the decode had not consumed.
     at: u64,
 }
 
@@ -456,8 +384,7 @@ fn parse_header<R: Read + Seek>(
                 };
                 frame.is_some()
             }
-            // Progressive, lossless, hierarchical and every arithmetic-coded
-            // frame: outside what this decoder can check.
+            // Progressive, lossless, hierarchical and arithmetic-coded frames.
             _ if jpeg::is_frame(code) => return Ok(Err(ScanStop::Unsupported)),
             jpeg::SOS => {
                 let Some(frame) = frame else {
@@ -481,9 +408,8 @@ fn parse_header<R: Read + Seek>(
                     height: frame.height,
                 }));
             }
-            // Quantisation tables, comments, application data and the rest:
-            // nothing the entropy decoder needs, but their length is trusted
-            // only as far as the read limit allows.
+            // Nothing the entropy decoder needs, and a length to skip that is
+            // trusted only as far as the read limit.
             jpeg::DQT | jpeg::DNL | jpeg::JPG | jpeg::DAC | 0xE0..=0xEF | jpeg::COM => {
                 jpeg::skip_segment(bytes)?
             }
@@ -515,9 +441,9 @@ struct Component {
 }
 
 impl Frame {
-    /// Parses an `SOFn` payload: precision, dimensions, then per component an
-    /// id, packed sampling factors and a quantisation table selector.
-    /// Source: T.81 §B.2.2.
+    /// Parses an `SOFn` payload: precision, dimensions, then for each component
+    /// its id, packed sampling factors and quantisation table. Source: T.81
+    /// §B.2.2.
     fn parse(payload: &[u8]) -> Option<Self> {
         // Precision at 0 is not used here; dimensions follow it.
         let height = u32::from(u16::from_be_bytes([*payload.get(1)?, *payload.get(2)?]));
@@ -606,8 +532,7 @@ impl ScanHeader {
                 ac_table,
             };
         }
-        // Spectral selection and successive approximation follow; a baseline
-        // scan must cover the whole spectrum in one pass.
+        // A baseline scan covers the whole spectrum in one pass.
         let spectral_start = *payload.get(1 + count * 2)?;
         let spectral_end = *payload.get(2 + count * 2)?;
         if spectral_start != 0 || usize::from(spectral_end) != BLOCK_COEFFICIENTS - 1 {
@@ -655,31 +580,24 @@ impl Tables {
     }
 }
 
-/// Symbols one Huffman table may hold. Source: T.81 §B.2.4.2 — a table maps
-/// codes to byte values, so it can never hold more than there are of those.
+/// Symbols one Huffman table may hold: codes map to byte values. Source: T.81
+/// §B.2.4.2.
 const MAX_SYMBOLS: usize = 256;
 
-/// Code bits one direct lookup resolves.
-///
-/// Ten covers the great majority of codes a JPEG encoder emits — the common
-/// symbols are the short ones, which is what Huffman coding is for — and costs
-/// two kilobytes per Huffman table. Longer codes are left to the canonical
-/// walk, which decides them bit by bit.
+/// Code bits one lookup resolves. Ten covers most of the codes an encoder
+/// emits, for two kilobytes per table; longer ones are walked bit by bit.
 const LUT_BITS: u32 = 10;
 
 /// Entries in a direct-lookup table: one per possible `LUT_BITS` prefix.
 const LUT_SIZE: usize = 1 << LUT_BITS;
 
-/// A prefix no code of `LUT_BITS` or fewer bits matches.
-///
-/// Zero cannot be a real entry because a real one carries a length of at least
-/// one in its high byte, so it needs no separate flag.
+/// A prefix that no code of `LUT_BITS` or fewer bits matches. A real entry has
+/// its length in the high byte, so it is never zero.
 const LUT_MISS: u16 = 0;
 
-/// A canonical Huffman decoding table, in the form T.81 §F.2.2.3 uses.
-///
-/// Everything is inline: a candidate builds up to eight of these, and a search
-/// clones them once per fragment it commits to.
+/// A canonical Huffman decoding table, in the form T.81 §F.2.2.3 uses. All
+/// inline, because a search copies the tables of an image once per fragment it
+/// keeps.
 #[derive(Clone, Debug)]
 struct HuffTable {
     /// Symbol and code length for every `LUT_BITS`-bit prefix, packed as
@@ -706,8 +624,8 @@ impl HuffTable {
         for length in 1..=MAX_CODE_BITS {
             let count = usize::from(*counts.get(length - 1)?);
             if count == 0 {
-                // No codes of this length; `maxcode` stays -1 so the decoder
-                // never matches here.
+                // No codes of this length: `maxcode` stays -1, which matches
+                // nothing.
                 code <<= 1;
                 continue;
             }
@@ -738,13 +656,12 @@ impl HuffTable {
         Some(table)
     }
 
-    /// Records, for every short prefix, what the canonical walk would decide.
+    /// Records, for every short prefix, what the walk over the code would
+    /// decide.
     ///
-    /// A prefix the walk resolves at `length` bits stands for every longer
-    /// prefix that begins with it, so one code fills a run of entries. A code
-    /// the walk would refuse — one whose symbol index falls outside the table —
-    /// is left as [`LUT_MISS`] rather than guessed at, so the walk refuses it
-    /// exactly as it did before.
+    /// A code of `length` bits answers for every prefix that begins with it.
+    /// One the walk would refuse, because its symbol lies outside the table,
+    /// stays [`LUT_MISS`].
     fn fill_lut(&mut self) {
         for length in 1..=LUT_BITS as usize {
             if self.maxcode[length] < 0 {
@@ -791,58 +708,46 @@ enum Halt {
     Ended,
 }
 
-/// Bytes one fast refill pulls.
-///
-/// The reader is bit-serial by nature, so what it can amortise is the refill:
-/// pulling seven clean bytes at once buys about eleven Huffman symbols before
-/// the next check, instead of one check per eight bits. Seven rather than eight
-/// leaves the accumulator room to hold a partial byte's leftover bits without
-/// the top of a `u64` falling off (`M-DOCUMENTED-MAGIC`).
+/// Bytes one fast refill pulls: enough for about eleven symbols before the next
+/// check. Eight would leave no room in a `u64` for the leftover bits of a
+/// partial byte.
 const FAST_FILL_BYTES: u32 = 7;
 
 /// Reads entropy-coded bits, undoing byte stuffing and stopping at markers.
 ///
-/// Reassembly trims fragments to the position this reports, so whatever was
-/// read ahead is handed back ([`BitReader::settle`]) wherever that position is
-/// observed: it is then within one byte of what was really consumed.
+/// Fragments are cut at the position this reports, so what was read ahead is
+/// handed back ([`BitReader::settle`]) wherever that position is looked at.
 struct BitReader<'a, 'b, R> {
     bytes: &'a mut Bytes<'b, R>,
     /// Bits pulled but not yet consumed, most significant first.
     accumulator: u64,
     /// How many of `accumulator`'s low bits are valid.
     bits: u32,
-    /// Whole trailing bytes of `accumulator` that a fast refill pulled.
-    ///
-    /// Those cost exactly one physical byte each, so they are the ones
-    /// [`BitReader::settle`] may give back. A byte the slow path pulled may
-    /// have been `FF 00` and cost two, and is never counted here.
+    /// Whole bytes at the end of `accumulator` that a fast refill pulled, which
+    /// [`BitReader::settle`] may give back. Each took one byte of the source;
+    /// one the slow path pulled may have taken two, as `FF 00`, and is not
+    /// counted.
     clean: u32,
     halt: Halt,
 }
 
 impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
-    /// A reader carrying on from where `cursor` left off.
-    ///
-    /// The leftover bits matter: a scan boundary almost never falls on a byte
-    /// boundary, so a resume that started a fresh accumulator would drop the
-    /// tail of the last code it read.
+    /// A reader carrying on from where `cursor` left off, leftover bits
+    /// included: an MCU rarely ends on a byte.
     fn resuming(bytes: &'a mut Bytes<'b, R>, cursor: Cursor) -> Self {
         Self {
             bytes,
             accumulator: cursor.accumulator,
             bits: cursor.bits,
-            // A cursor is only ever taken settled, so nothing it carries is a
-            // whole byte this reader may hand back.
+            // A cursor is taken settled, with no whole byte to hand back.
             clean: 0,
             halt: cursor.halt,
         }
     }
 
-    /// Pulls [`FAST_FILL_BYTES`] at once when the next ones carry no `0xFF`.
-    ///
-    /// Only ever called with an empty accumulator, which is what keeps the
-    /// arithmetic in [`BitReader::settle`] exact: everything buffered is then
-    /// whole, clean bytes.
+    /// Pulls [`FAST_FILL_BYTES`] at once when none of them is `0xFF`. Called
+    /// only with an empty accumulator, so that everything in it is whole, clean
+    /// bytes and [`BitReader::settle`] can count them.
     #[inline]
     fn fast_fill(&mut self) -> bool {
         debug_assert_eq!(self.bits, 0, "a fast refill assumes an empty accumulator");
@@ -855,14 +760,9 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         true
     }
 
-    /// Gives back every whole buffered byte, restoring the one-byte lookahead
-    /// the rest of the decoder is written against.
-    ///
-    /// The source position is what a caller reports as `end`, as `settled`, and
-    /// as the offset a splice was crossed at, so it has to mean the same thing
-    /// it meant when the reader never held more than a byte. Reading ahead is
-    /// therefore something that happens only *within* an MCU: at every boundary
-    /// where the position is observed, the lookahead is handed back first.
+    /// Gives back every whole buffered byte. At every MCU boundary, where the
+    /// position is looked at, the reader is then within one byte of what was
+    /// really consumed.
     #[inline]
     fn settle(&mut self) {
         let whole = (self.bits / 8).min(self.clean);
@@ -876,8 +776,8 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         self.clean -= whole;
     }
 
-    /// Pulls the next byte of entropy data, resolving `FF 00` stuffing and
-    /// noting the marker that ends the scan. Source: T.81 §B.1.1.5.
+    /// Pulls the next byte of entropy data, resolving `FF 00` and noting the
+    /// marker that ends the scan. Source: T.81 §B.1.1.5.
     fn next_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
         if self.halt != Halt::None {
             return Ok(None);
@@ -911,11 +811,8 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         Ok(Some(((self.accumulator >> self.bits) & 1) as u32))
     }
 
-    /// `count` bits as an unsigned value.
-    ///
-    /// Taken in one piece when they are already buffered, which reads nothing
-    /// and so cannot change where the data ends; otherwise bit by bit, which is
-    /// the path that refills and meets the markers.
+    /// `count` bits as an unsigned value: in one piece when they are buffered,
+    /// and otherwise bit by bit, which refills and meets the markers.
     #[inline]
     fn receive(&mut self, count: u32) -> Result<Option<u32>, MediumError> {
         if count == 0 {
@@ -942,12 +839,8 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
 
     /// Decodes one Huffman-coded symbol. Source: T.81 §F.2.2.3.
     ///
-    /// The lookup resolves a short code from bits already buffered, which is
-    /// most codes most of the time. It is entered only with [`LUT_BITS`] bits
-    /// in hand, so it reads nothing and cannot change where the data ends; a
-    /// prefix it does not resolve falls through to the walk below, which is
-    /// what decided every code before the table existed and still decides the
-    /// long ones.
+    /// Most codes are short and buffered, and the lookup resolves them without
+    /// reading anything. The walk below decides the others.
     #[inline]
     fn symbol(&mut self, table: &HuffTable) -> Result<Option<u8>, MediumError> {
         if self.bits >= LUT_BITS {
@@ -987,22 +880,21 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         Ok(None)
     }
 
-    /// Discards bits up to the next byte boundary, as a restart marker or the
+    /// Drops the bits up to the next byte boundary, as a restart marker or the
     /// end of a scan requires. Source: T.81 §B.1.1.5.
     fn align(&mut self) {
-        // The lookahead goes back before the partial byte is discarded, or the
-        // bytes behind it would be discarded with it.
+        // First the whole bytes go back, or they would be dropped with the
+        // bits.
         self.settle();
         self.bits = 0;
         self.clean = 0;
     }
 
-    /// The marker that stopped the scan, consuming it if it has not been met
-    /// yet.
+    /// The marker that stopped the scan, read now if it has not been met yet.
     fn marker(&mut self) -> Result<Option<u8>, MediumError> {
         if self.halt == Halt::None {
             // Nothing has ended the data yet, so the next bytes must be the
-            // marker themselves.
+            // marker.
             self.align();
             self.halt = jpeg::marker(self.bytes)?.map_or(Halt::Ended, Halt::Marker);
         }
@@ -1045,10 +937,8 @@ fn decode_scan<R: Read + Seek>(
     let mut predictors = start.predictors;
     let mut decoded = start.decoded;
     let mut expected_restart = start.expected_restart;
-    // Absolute positions of the boundaries to watch, and the MCU the decoder
-    // had reached as it crossed each. Watching every boundary is what makes a
-    // multi-fragment assembly checkable: the caller judges each splice, and
-    // one bad splice condemns the assembly however clean the others are.
+    // Absolute offsets of the joins to watch, and the MCU the decoder was at as
+    // it crossed each.
     let mut watched = [0_u64; MAX_SEAMS];
     let seams = watch.len().min(MAX_SEAMS);
     for (slot, at) in watched[..seams].iter_mut().zip(watch) {
@@ -1056,9 +946,8 @@ fn decode_scan<R: Read + Seek>(
     }
     let mut seam_mcus = [0_u32; MAX_SEAMS];
     let mut crossed = 0_usize;
-    // The last MCU boundary reached, which is where a later hypothesis may
-    // pick the decode up. Only a boundary will do: mid-MCU the predictors and
-    // the bit accumulator describe a block that is half read.
+    // The last MCU boundary reached, where a later decode may go on. Inside an
+    // MCU the predictors and the bits describe a block that is half read.
     let mut snapshot: Option<Snapshot> = None;
 
     let outcome =
@@ -1092,8 +981,8 @@ fn decode_scan<R: Read + Seek>(
                     snapshot,
                 ));
             };
-            // Restart markers run RST0..RST7 in order. A stream that skips one
-            // is not this scan.
+            // They run RST0 to RST7 in order. A stream that skips one is not
+            // this scan.
             if !(jpeg::RST0..=jpeg::RST7).contains(&code) || code - jpeg::RST0 != expected_restart {
                 reader.settle();
                 return Ok((
@@ -1137,8 +1026,8 @@ fn decode_scan<R: Read + Seek>(
     reader.align();
     let stop = match reader.marker()? {
         Some(jpeg::EOI) => ScanStop::Complete,
-        // A `DNL` segment may legally follow, but nothing else, and a frame
-        // that needs one has already told us its height.
+        // A `DNL` segment may follow by the letter of T.81, and a frame that
+        // needs one has stated its height already.
         _ => ScanStop::Broke,
     };
     reader.settle();
@@ -1167,8 +1056,8 @@ fn decode_mcu<R: Read + Seek>(
         ) else {
             return Ok(false);
         };
-        // An interleaved scan carries this component's sampling factors' worth
-        // of blocks per MCU; a single-component scan carries exactly one.
+        // An interleaved scan carries a component's sampling factors' worth of
+        // blocks per MCU, and a scan of one component one.
         let blocks = if scan.count == 1 {
             1
         } else {
@@ -1183,11 +1072,9 @@ fn decode_mcu<R: Read + Seek>(
     Ok(true)
 }
 
-/// Decodes one 8x8 block's coefficients, discarding their values.
-///
-/// Only whether the bits form a legal block matters here: a wrong splice
-/// produces a Huffman code that is not in the table, or a run that overflows
-/// the block, within a handful of bytes.
+/// Decodes the coefficients of one 8x8 block and drops them. After a wrong
+/// splice a code that is in no table, or a run that leaves the block, comes
+/// within a handful of bytes.
 fn decode_block<R: Read + Seek>(
     reader: &mut BitReader<'_, '_, R>,
     dc: &HuffTable,
@@ -1308,11 +1195,9 @@ fn ceil_div(value: u32, divisor: u32) -> u32 {
 mod tests {
     use super::{HuffTable, LUT_BITS, LUT_MISS, LUT_SIZE, MAX_CODE_BITS};
 
-    /// What the canonical walk of T.81 §F.2.2.3 decides for a short prefix.
-    ///
-    /// A transcription of the loop in [`BitReader::symbol`], reading bits from
-    /// `prefix` instead of from a stream, so the two can be compared without
-    /// one of them being the other.
+    /// What the walk of T.81 §F.2.2.3 decides for a short prefix, written a
+    /// second time from the loop in [`BitReader::symbol`], so that the lookup
+    /// is compared with something other than itself.
     fn canonical(table: &HuffTable, prefix: u16) -> Option<(u8, u32)> {
         let mut code = 0_i32;
         for length in 1..=LUT_BITS as usize {
@@ -1337,9 +1222,9 @@ mod tests {
         None
     }
 
-    /// Tables spanning the shapes a Huffman table can take: every code one
-    /// length, codes spread over many lengths, a single code, a full byte of
-    /// codes, and counts that describe more symbols than are supplied.
+    /// Tables of every shape: codes of one length, of many lengths, a single
+    /// code, a full byte of codes, and counts that describe more symbols than
+    /// there are.
     fn tables() -> Vec<HuffTable> {
         let mut built = Vec::new();
         let values: Vec<u8> = (0..=255_u8).collect();
@@ -1353,15 +1238,14 @@ mod tests {
             }
         }
 
-        // A spread: one code of every length, which is what an encoder that
-        // has seen a wide alphabet produces.
+        // One code of every length.
         let spread = [1_u8; MAX_CODE_BITS];
         if let Some(table) = HuffTable::build(&spread, &values) {
             built.push(table);
         }
 
-        // Counts that promise more symbols than the value list carries: the
-        // walk refuses those, and the table must refuse them the same way.
+        // Counts that promise more symbols than there are, which the walk
+        // refuses.
         let mut greedy = [0_u8; MAX_CODE_BITS];
         greedy[7] = 200;
         if let Some(table) = HuffTable::build(&greedy, &values[..4]) {
@@ -1372,13 +1256,9 @@ mod tests {
         built
     }
 
-    /// The lookup is not a faster approximation of the walk; it is the walk's
-    /// answer, precomputed. Nothing else would let it stand in front of the
-    /// oracle that decides what counts as a recovered photograph.
-    ///
-    /// This is exhaustive rather than sampled: the domain is every prefix of
-    /// [`LUT_BITS`] bits, all `LUT_SIZE` of them, so checking each one checks
-    /// the whole of it.
+    /// The lookup stands in front of what decides whether bytes are a
+    /// photograph, so it has to be the answer of the walk and no approximation.
+    /// Every prefix there is gets compared.
     #[test]
     fn the_lookup_agrees_with_the_canonical_walk_on_every_prefix() {
         for table in tables() {

@@ -1,31 +1,26 @@
 //! What a recovered image is, which others it repeats, and where it stands.
 //!
-//! Three annotations on an artifact already persisted, all arithmetic over its
-//! own pixels and records. There is no model, no weights and no inference:
+//! Three annotations on an artifact already stored, worked out from its pixels
+//! and its record. There is no model and no training:
 //!
-//! - [`decide`] labels it photograph, synthetic asset or ambiguous. What
-//!   separates the first two is physical rather than semantic: a sensor and a
-//!   JPEG quantizer leave a high-frequency floor over every part of a frame,
-//!   and drawn art does not, because a designer's fill is exactly flat and a
-//!   designer's gradient is exactly smooth.
-//! - [`perceptual_hash`] reduces it to a 64-bit blockhash, and copies that were
-//!   recompressed, resized or slightly cropped land within
-//!   [`NEAR_DUPLICATE_DISTANCE`] of each other.
+//! - [`decide`] labels it photograph, synthetic asset or ambiguous. A sensor
+//!   and a JPEG quantizer leave fine noise over every part of a frame, and in a
+//!   drawing the fills are exactly flat and the gradients exactly smooth.
+//! - [`perceptual_hash`] reduces it to 64 bits, and copies that were compressed
+//!   again, resized or slightly cropped land within [`NEAR_DUPLICATE_DISTANCE`]
+//!   of each other.
 //! - [`standing`] orders it by the strongest fact recorded about it, so that a
 //!   few hundred photographs can be found among hundreds of thousands of
 //!   artifacts.
 //!
-//! The two directions of the label are not symmetric. An *asset* rule fires on
-//! what a photograph essentially cannot produce: meaningful transparency, a
-//! palette a sensor could not emit, long runs of byte-identical neighbours. A
-//! *photograph* needs positive evidence, that high-frequency floor over a rich
-//! set of luminance levels, because absence is not evidence. Whatever satisfies
-//! neither is [`TriageLabel::Ambiguous`], reported and never treated as an
-//! asset.
+//! A label needs evidence in either direction. An asset has what a photograph
+//! hardly ever does: transparency, a tiny palette, long runs of identical
+//! pixels. A photograph has that noise over many levels of luminance. What
+//! shows neither is [`TriageLabel::Ambiguous`].
 //!
-//! Nothing here filters, skips or deletes anything (A-TRIAGE-NOT-VERDICT): all
-//! of it ends in an [`Annotation`], which names an artifact that is already
-//! stored and can only add to its record.
+//! Nothing here filters, skips or deletes anything (`A-TRIAGE-NOT-VERDICT`).
+//! All of it ends in an [`Annotation`], which can only add to the record of an
+//! artifact.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -56,10 +51,8 @@ impl fmt::Display for TriageLabel {
 
 /// What settled a label.
 ///
-/// Named rather than scored. A deterministic rule either fired or it did not,
-/// and attaching a probability to that would be a number with nothing behind
-/// it. What an examiner can act on is *which* property decided, because that
-/// is checkable against the image in front of them.
+/// A property and not a probability: a rule fired or it did not, and which one
+/// can be checked against the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
@@ -69,8 +62,7 @@ pub enum Decision {
     Palette,
     /// Long runs of byte-identical neighbours: flat fills and drawn edges.
     FlatFill,
-    /// A high-frequency floor over the whole frame, which is what a sensor and
-    /// a quantizer leave behind and drawn art does not.
+    /// Fine noise over the whole frame.
     SensorTexture,
     /// No rule fired either way.
     Inconclusive,
@@ -91,27 +83,25 @@ pub struct TriageScore {
     pub decided_by: Decision,
 }
 
-/// What triage adds to the record of one stored artifact.
-///
-/// The only thing that comes out of here, and it carries nothing an artifact's
-/// existence, extents or confidence could be decided by
-/// (A-TRIAGE-NOT-VERDICT).
+/// What triage adds to the record of one stored artifact. None of it could
+/// decide whether the artifact exists, where it lies or how sure it is
+/// (`A-TRIAGE-NOT-VERDICT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Annotation {
     /// SHA-256 of the artifact this is about.
     pub sha256: Digest,
     /// Where the artifact stands in a list.
     pub standing: Standing,
-    /// How many same-sized neighbours it was found among, itself included,
-    /// when it was found among a run of them.
+    /// How many artifacts of the same size it was found among, itself included,
+    /// when it was.
     pub same_size_neighbours: Option<u32>,
     /// The label, when labels were asked for and the image decoded.
     pub score: Option<TriageScore>,
-    /// Perceptual hash of the image, on the same terms, when it has enough
-    /// structure for one.
+    /// Perceptual hash, on the same terms, when the image has enough structure
+    /// for one.
     pub perceptual_hash: Option<u64>,
-    /// The artifact this one is a near-duplicate of. Both stay in the
-    /// manifest, under that one's label.
+    /// The artifact this one is a copy of. Both stay in the manifest, under
+    /// that one's label.
     pub near_duplicate_of: Option<Digest>,
 }
 
@@ -129,37 +119,28 @@ impl Annotation {
     }
 }
 
-/// Version of the decision procedure, recorded in every manifest it labels.
-///
-/// Bumped whenever a rule or a threshold changes, because a label is only
-/// reproducible against the procedure that produced it (A-MODEL-PINNED).
+/// Version of the rules, recorded in every manifest they label. It changes with
+/// every rule and threshold, because a label can only be reproduced by the
+/// rules that gave it (`A-MODEL-PINNED`).
 pub const RULES_VERSION: &str = "rules-v1";
 
 /// The label the rules give one image.
-///
-/// Holds no state between images and cannot fail, which is why it is cheap
-/// enough to run over every artifact of a whole-disk recovery.
 #[must_use]
 pub fn decide(image: &PixelImage) -> TriageScore {
     screen(&features(image), image.pixel_count())
 }
 
-/// Fraction of non-opaque pixels above which an image is called an asset.
+/// Fraction of transparent pixels above which an image is an asset.
 ///
-/// JPEG has no alpha channel at all, and photographs stored as PNG are opaque
-/// scans or screenshots; transparency is an authoring feature. The 2% floor
-/// tolerates a decoder emitting a stray translucent edge without letting a
-/// mostly-transparent icon through. On the eval corpus every photograph
-/// measures 0% and every alpha-using asset measures far above 2%.
+/// A JPEG has none, and photographs stored as PNG are opaque. The two percent
+/// allow for a stray edge. In the corpus every photograph measures zero and
+/// every asset with transparency far more.
 const TRANSPARENT_ASSET_FRACTION: f32 = 0.02;
 
-/// Distinct-color ceiling under which a large image may be called an asset.
-///
-/// A 256-entry palette is the historical PNG-8 authoring limit, and flat
-/// design stays well under it even at wallpaper resolutions, while a
-/// photograph's noise floor alone produces thousands of distinct colors.
-///
-/// Never sufficient on its own — see [`PALETTE_LUMA_ASSET_MAX`].
+/// Colours up to which a large image may be an asset. Flat design stays under
+/// the 256 of a PNG palette even at the size of a wallpaper, and the noise of a
+/// photograph alone makes thousands. Never enough by itself, see
+/// [`PALETTE_LUMA_ASSET_MAX`].
 const PALETTE_ASSET_MAX: u32 = 256;
 
 /// Luminance levels under which the palette rule may fire.
@@ -174,58 +155,40 @@ const PALETTE_ASSET_MAX: u32 = 256;
 /// ones above this limit are for the rule of flat runs.
 const PALETTE_LUMA_ASSET_MAX: u32 = 48;
 
-/// Pixels an image needs before the palette rule may fire.
-///
-/// In a small image a small palette is not evidence — a 48x48 icon and a
-/// 48x48 photo crop can both fit hundreds of colors — so the rule only speaks
-/// when the image is large enough that a photograph would be forced into
-/// thousands of distinct values.
+/// Pixels an image needs before the palette rule may fire. In a small one a
+/// small palette proves nothing.
 const PALETTE_RULE_MIN_PIXELS: u64 = 128 * 128;
 
-/// Fraction of horizontally byte-identical neighbour pixels above which an
-/// image is called an asset.
+/// Fraction of pixels identical to the one beside them above which an image is
+/// an asset.
 ///
-/// Flat fills and drawn edges are made of exact repeats; sensor noise and JPEG
-/// ringing perturb even a photograph's flat sky. Measured over the validation
-/// range (`tests/triage.rs`, 200 samples of each kind): the most repetitive
-/// photograph reaches 0.144, the least repetitive synthetic asset 0.522.
-///
-/// The threshold sits in that gap and deliberately nearer the asset side. It
-/// is the asset label that a run may act on by leaving an artifact unwritten,
-/// so calling a photograph an asset costs evidence while missing an asset
-/// costs a file on disk. When the two errors are that unequal, the threshold
-/// belongs on the expensive one's side.
+/// Fills and drawn edges are exact repeats, while noise disturbs even a flat
+/// sky. Over the validation range (`tests/triage.rs`, 200 samples of each kind)
+/// the most repetitive photograph reaches 0.144 and the least repetitive asset
+/// 0.522. The threshold leans towards the asset, because a photograph taken for
+/// a drawing sinks in the list, and a drawing taken for a photograph is one
+/// more to look at.
 pub const FLAT_RUN_ASSET_FRACTION: f32 = 0.40;
 
-/// Fraction of textured pixels a photograph verdict requires.
+/// Fraction of textured pixels a photograph needs.
 ///
-/// The positive evidence, and the only rule here that points at *photograph*.
-/// Over the generated validation corpus the least textured photograph of any
-/// slice measures 0.651; drawn art sits at 0.002 to 0.09 except for dithered
-/// sprites, which reach 0.94 — and those are settled as assets by their flat
-/// runs before this is consulted.
+/// Over the generated range the least textured photograph measures 0.651.
+/// Drawings lie between 0.002 and 0.4, except for dithered sprites, which reach
+/// 0.94 and are settled by their flat runs before this is asked.
 ///
-/// **This threshold is not calibrated against real media, and against real
-/// media it is on the wrong side.** Measured over images recovered from a 1 TB
-/// disk of ten years' use: a 1920x2560 camera frame scores 0.442, a 768x576
-/// one 0.411, a 256x192 cache entry 0.292 — so the rule calls camera
-/// originals `Ambiguous`, and in the same run 611 of 3,000 sampled images of
-/// 300 pixels or less were called `Photograph`. The corpus in
-/// `crate::fixture` draws its photographs; drawn noise is not sensor noise,
-/// and the gap the generated numbers describe does not exist in the world
-/// (`A-EVAL-GATED`).
-///
-/// Until it is recalibrated against a labelled corpus of real recoveries, no
-/// decision may rest on the label this produces. Nothing in the engine does:
-/// what is written is decided by the size floor a scan is given, and this only
-/// orders and labels (`A-TRIAGE-NOT-VERDICT`).
+/// **On real photographs this threshold is on the wrong side.** Among images
+/// recovered from a 1 TB disk of ten years' use, a camera frame of 1920x2560
+/// scores 0.442, one of 768x576 0.411 and a cache entry of 256x192 0.292, so
+/// originals come out `Ambiguous`; and 611 of 3,000 images of 300 pixels or
+/// less came out `Photograph`. The corpus draws its photographs, and drawn
+/// noise is not sensor noise. Until this is set against labelled recoveries
+/// (`A-EVAL-GATED`), nothing may rest on the label, and nothing does: the size
+/// floor decides what is written.
 pub const PHOTOGRAPH_MIN_TEXTURE: f32 = 0.60;
 
-/// Fraction of byte-identical neighbours a photograph verdict tolerates.
-///
-/// The same measurement as [`FLAT_RUN_ASSET_FRACTION`] read from the other
-/// end: above the most repetitive photograph (0.144), far below the least
-/// repetitive asset (0.522).
+/// Fraction of identical neighbours a photograph may have: above the most
+/// repetitive one, far below the least repetitive asset (see
+/// [`FLAT_RUN_ASSET_FRACTION`]).
 pub const PHOTOGRAPH_MAX_FLAT_RUN: f32 = 0.20;
 
 /// Luminance levels a photograph verdict requires.
@@ -235,23 +198,17 @@ pub const PHOTOGRAPH_MAX_FLAT_RUN: f32 = 0.20;
 /// shades, as a dithered drawing does.
 const PHOTOGRAPH_MIN_LUMA: u32 = 56;
 
-/// Sample budget for the single statistics pass.
-///
-/// Statistics converge long before this; the cap keeps the pass linear in
-/// image size only up to a point, so a 64-megapixel frame does not pay 64
-/// million hash insertions for a palette estimate (A-BOUNDED-ALLOC).
+/// Most pixels sampled per image (`A-BOUNDED-ALLOC`). The figures settle long
+/// before it, and a frame of 64 megapixels costs no more than one of a single
+/// one.
 const MAX_SAMPLES: u64 = 1 << 20;
 
-/// Smallest horizontal second difference in luma counted as texture.
-///
-/// One level of the eight-bit scale is the quantizer's own step and says
-/// nothing. Three is above it and still far below anything an eye would call
-/// detail, so what this counts is the floor a sensor and a JPEG quantizer
-/// leave behind rather than the picture drawn on top of it.
+/// Smallest second difference in luma counted as texture. One level is the
+/// quantizer's own step. Three is above that, and far below what an eye would
+/// call detail.
 const TEXTURE_FLOOR: u32 = 3;
 
-/// Cheap whole-image statistics, one pass, no allocation proportional to the
-/// image.
+/// Figures of a whole image, from one pass that allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Features {
     /// Fraction of sampled pixels with alpha below opaque.
@@ -260,34 +217,21 @@ pub struct Features {
     pub distinct_colors: u32,
     /// Whether the distinct-color count hit its cap and stopped counting.
     pub palette_saturated: bool,
-    /// Distinct sampled 8-bit luminance levels, unquantized. Separates a
-    /// greyscale photograph, which fills most of them, from flat design,
-    /// which uses a handful.
+    /// Distinct levels of 8-bit luminance. A greyscale photograph has most of
+    /// them, and flat design a handful.
     pub distinct_luma: u32,
     /// Fraction of sampled pixels byte-identical to their left neighbour.
     pub flat_run_fraction: f32,
-    /// Fraction of sampled pixels whose horizontal second difference in luma
-    /// reaches [`TEXTURE_FLOOR`].
-    ///
-    /// The one feature here that points at *photograph*. Every other rule
-    /// works by absence — no transparency, no small palette — and absence is
-    /// not evidence. A sensor and a JPEG quantizer leave a high-frequency
-    /// floor over the whole frame, including flat sky; drawn art does not,
-    /// because a gradient a designer laid down is exactly smooth and a fill is
-    /// exactly flat.
+    /// Fraction of sampled pixels whose luma is no even step between its two
+    /// neighbours in the row: the grain of a sensor. It is the only figure that
+    /// speaks for a photograph; the others speak for an asset.
     pub textured_fraction: f32,
     /// Pixels actually sampled.
     pub samples: u64,
 }
 
-/// Computes [`Features`] by sampling at most [`MAX_SAMPLES`] pixels
-/// stride-uniformly.
-///
-/// Measured at 1.00 ms for a 0.3-megapixel frame, which is what makes running
-/// this over every artifact of a whole-disk recovery proportionate
-/// (`M-HOTPATH`). Counting luminance levels alongside colours costs about a
-/// third of that pass; it is what keeps greyscale
-/// photographs out of the asset label, which is worth more than the time.
+/// Computes [`Features`] from a bounded number of pixels, evenly spaced.
+/// About a millisecond for a frame of 0.3 megapixels (`M-HOTPATH`).
 #[must_use]
 pub fn features(image: &PixelImage) -> Features {
     let total = image.pixel_count();
@@ -297,12 +241,9 @@ pub fn features(image: &PixelImage) -> Features {
     let rgba = image.rgba();
     let width = image.width() as usize;
 
-    // Distinct colors via a fixed-size occupancy table over a 15-bit
-    // quantization (5 bits per channel): 32768 slots, one bit each. Exact
-    // enough to separate "hundreds" from "thousands", and its memory does not
-    // depend on the image (A-BOUNDED-ALLOC). Quantization only ever merges
-    // colors, so a count over the table never exceeds the true count and the
-    // asset rule can only under-fire, never over-fire.
+    // One bit for each colour of five bits per channel, whatever the size of
+    // the image (`A-BOUNDED-ALLOC`). Rounding merges colours, so the count is
+    // never too high and the asset rule never fires for it.
     let mut seen = [0_u64; 32768 / 64];
     let mut distinct = 0_u32;
     let mut luma_seen = [0_u64; 256 / 64];
@@ -337,18 +278,15 @@ pub fn features(image: &PixelImage) -> Features {
             luma_seen[luma_slot] |= 1 << luma_bit;
             distinct_luma += 1;
         }
-        // Compare with the pixel immediately to the left, when the sample is
-        // not on the left edge.
+        // Compared with the pixel to the left, when there is one.
         if !index.is_multiple_of(width) {
             flat_eligible += 1;
             let left = &rgba[at - PixelImage::BYTES_PER_PIXEL..at];
             if left == px {
                 flat += 1;
             }
-            // With a right neighbour as well, the second difference across the
-            // three is the local high-frequency content: zero on a flat fill
-            // *and* on a perfectly linear gradient, non-zero wherever a sensor
-            // or a quantizer has been.
+            // Across this pixel and both neighbours, zero on a fill and on an
+            // exact gradient.
             if !(index + 1).is_multiple_of(width) && index + 1 < pixel_count {
                 textured_eligible += 1;
                 let right =
@@ -393,20 +331,15 @@ pub fn features(image: &PixelImage) -> Features {
 
 /// Integer BT.601 luma of one RGBA pixel, at full eight-bit resolution.
 fn luma_of(px: &[u8]) -> u8 {
-    // The weights sum to 256, so the shift already lands inside a byte. The
-    // clamp is there so the conversion is total rather than resting on that
-    // arithmetic staying true through an edit.
+    // The weights add up to 256, so this fits a byte.
     let luma = (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
     u8::try_from(luma.min(255)).unwrap_or(u8::MAX)
 }
 
-/// Applies the rules to `features` for an image of `pixel_count` pixels.
+/// Applies the rules to `features` of an image of `pixel_count` pixels.
 ///
-/// Asset rules are consulted first and photograph rules only after none of
-/// them fired. The order is the point: a dithered sprite can carry as much
-/// high-frequency content as a photograph, and what separates it is the flat
-/// runs around the dithering — so the flat-run rule has to be asked before the
-/// texture rule is.
+/// The asset rules come first. A dithered sprite has as much noise as a
+/// photograph, and only the flat runs around the dithering tell.
 fn screen(features: &Features, pixel_count: u64) -> TriageScore {
     let label = |label, decided_by| TriageScore { label, decided_by };
 
@@ -437,46 +370,25 @@ fn screen(features: &Features, pixel_count: u64) -> TriageScore {
 /// Grid edge of the hash: 8x8 blocks, one bit each.
 const GRID: usize = 8;
 
-/// Hamming distance at or under which two hashes are treated as the same
-/// picture.
+/// Most bits in which two hashes differ and are still of one picture.
 ///
-/// The blockhash literature operates at ~4% of the hash width for
-/// re-encodings; 4% of 64 bits is 2.6. Rounding up to 3 keeps re-encoded and
-/// resized copies together (the fixture suite checks this) while unrelated
-/// images, which disagree on ~32 bits, stay far outside it. Collapsing is an
-/// annotation either way: a near-duplicate shares its group's score, it is
-/// never removed (A-TRIAGE-NOT-VERDICT).
+/// The literature works at 4% of the hash, which is 2.6 of 64 bits. Copies stay
+/// within three, and unrelated images differ in about 32.
 pub const NEAR_DUPLICATE_DISTANCE: u32 = 3;
 
-/// Samples each block is reduced from, along each axis.
-///
-/// A block mean converges long before every pixel in the block is read, so
-/// the pass strides to at most this many rows and columns per block rather
-/// than touching the whole image. It bounds the hash's cost by the hash's own
-/// size instead of by the frame's: a 64-megapixel image costs what a
-/// 256x256 one does. Sampling only ever perturbs a mean slightly, and the
-/// dedup distance already tolerates far more than that.
+/// Samples each block is reduced from, along each axis: a mean settles long
+/// before every pixel is read, and a large image costs what a small one does.
 const SAMPLES_PER_BLOCK: usize = 32;
 
-/// Spread of block means below which an image has no structure to hash.
+/// Spread of block means under which an image has no structure to hash.
 ///
-/// Bits are set by comparing each block mean against the median, so an image
-/// whose blocks are all the same brightness produces a hash of zero whatever
-/// colour it is: a blank scan page, a solid-black frame and a spacer graphic
-/// would collapse into one group and share one score. That is not a
-/// near-duplicate relationship — it is the hash having nothing to say — so
-/// the spread is checked and a flat image gets no hash at all. Four levels
-/// out of 256 is under the noise floor of any photograph.
+/// Each bit compares a block with the median, so every blank image hashes to
+/// zero, and a white page, a black frame and a spacer would be copies of each
+/// other. Four levels of 256 are less than the noise of any photograph.
 const MIN_BLOCK_SPREAD: u64 = 4;
 
-/// The 64-bit blockhash of an image.
-///
-/// `None` when the image has no spatial structure to hash (see
-/// [`MIN_BLOCK_SPREAD`]); such an image is scored on its own rather than
-/// grouped, because grouping it would attribute one image's score to another.
-///
-/// Transparent pixels are composited over white first, so a logo on a
-/// transparent canvas hashes as it is displayed rather than as black.
+/// The 64-bit blockhash of an image, as it looks over white. `None` when there
+/// is not enough light and shade in it to tell it from any blank page.
 #[must_use]
 pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
     let width = image.width() as usize;
@@ -511,8 +423,7 @@ pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
     let mut sorted = means;
     sorted.sort_unstable();
     let median = sorted[sorted.len() / 2];
-    // A picture with no light and shade across it cannot be told from any
-    // other such picture by this hash.
+    // Every image without light and shade would have the same hash.
     let spread = sorted.last()?.saturating_sub(*sorted.first()?);
     if spread < MIN_BLOCK_SPREAD {
         return None;
@@ -533,29 +444,21 @@ pub fn hamming(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
 
-/// The distinct pictures seen so far, so that a copy of one can be told.
-///
-/// Two artifacts whose perceptual hashes are within
-/// [`NEAR_DUPLICATE_DISTANCE`] are the same picture as far as a label is
-/// concerned — a thumbnail and its parent, or one file recovered twice from
-/// two places on the medium. The first of them speaks for the group.
+/// The distinct pictures seen so far, so that a copy of one can be told: a
+/// thumbnail and its original, or a file found in two places. The first one
+/// speaks for its group.
 #[derive(Debug, Default)]
 pub(crate) struct Groups {
     /// Who speaks for each group, in the order they were met.
     first: Vec<(u64, Digest, TriageScore)>,
-    /// Group positions by (band, band value).
-    ///
-    /// Comparing a new hash against every group is quadratic, and a disk of
-    /// distinct images makes every artifact a new group.
+    /// Positions of the groups by band and its value. Comparing each hash with
+    /// every group would be quadratic.
     index: HashMap<(u32, u16), Vec<usize>>,
 }
 
-/// Bands the 64-bit perceptual hash is split into for the lookup above.
-///
-/// Two hashes within [`NEAR_DUPLICATE_DISTANCE`] differ in at most that
-/// many bits, so with strictly more bands than that distance at least one band
-/// has to be identical. Four bands cover a distance of three, so the index
-/// finds every pair an exhaustive search would.
+/// Bands the hash is split into for that. Two hashes that differ in three bits
+/// at most agree in one of four bands, so the lookup finds every pair a full
+/// search would.
 const BANDS: u32 = 4;
 
 /// Bits per band. Sixteen, and it follows from [`BANDS`].
@@ -574,9 +477,8 @@ const fn band(hash: u64, band: u32) -> u16 {
 impl Groups {
     /// Fills in what the pixels of `image` say about the artifact `row` names.
     pub(crate) fn describe(&mut self, row: &mut Annotation, image: &PixelImage) {
-        // An image with no structure gets no hash, and therefore no group:
-        // sharing a label between two pictures the hash cannot tell apart
-        // would attribute one image's to another.
+        // Without a hash there is no group, and the image gets a label of its
+        // own.
         row.perceptual_hash = perceptual_hash(image);
         let group = row.perceptual_hash.and_then(|hash| self.nearest(hash));
         if let Some(at) = group {
@@ -592,16 +494,13 @@ impl Groups {
         }
     }
 
-    /// The earliest group within the near-duplicate distance of `hash`.
-    ///
-    /// Earliest, not any: which artifact speaks for a group decides which
-    /// content hash every later copy is recorded against, and that has to be
-    /// the same on two runs over the same medium.
+    /// The earliest group within the distance of `hash`. The earliest, so that
+    /// two runs record the same copies of the same original.
     fn nearest(&self, hash: u64) -> Option<usize> {
         (0..BANDS)
             .filter_map(|at| self.index.get(&(at, band(hash, at))))
-            // Buckets are appended in group order, so the first match in one
-            // is the earliest it holds.
+            // Groups are added in order, so the first match in a bucket is its
+            // earliest.
             .filter_map(|bucket| {
                 bucket
                     .iter()
@@ -624,20 +523,12 @@ impl Groups {
     }
 }
 
-/// Smallest long side, in pixels, that a frame of a photograph has.
-///
-/// 640x480 is the smallest resolution the consumer cameras of the target era
-/// produced, and it is what the oldest capture on the measured disk records —
-/// a `Canon PowerShot` frame from 2007. Below it a frame may still be a
-/// photograph, and it is never hidden; it simply carries no evidence of being
-/// one from its size alone (`M-DOCUMENTED-MAGIC`).
+/// Smallest long side of a frame that counts as evidence of a photograph:
+/// 640x480 was the least consumer cameras took. A smaller one may still be a
+/// photograph and is never hidden.
 const PHOTOGRAPH_MIN_LONG_SIDE: u32 = 640;
 
-/// What is known about one recovered artifact, as far as ordering cares.
-///
-/// Every field is something the report stage already established: the decode
-/// it performs to measure the picture, the `APP1` segment it reads for the
-/// manifest, and the layout of the artifacts around it.
+/// What is known about one artifact, as far as order goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {
     /// Decoded pixel dimensions, or `None` when the picture did not decode.
@@ -646,14 +537,13 @@ pub struct Evidence {
     pub camera_named: bool,
     /// Whether the picture records when it was taken.
     pub dated: bool,
-    /// How many same-sized neighbours the artifact was found among, when it
-    /// was found among a run of them.
+    /// How many artifacts of the same size it was found among, when it was.
     pub same_size_neighbours: Option<u32>,
 }
 
 impl Evidence {
-    /// The evidence in `capture` and `pixels`. The run of neighbours around
-    /// an artifact is only known once every one has been written.
+    /// The evidence in `capture` and `pixels`. The neighbours are known once
+    /// every artifact has been written.
     #[must_use]
     pub fn measured(pixels: Option<(u32, u32)>, capture: &Capture) -> Self {
         Self {
@@ -670,19 +560,17 @@ impl Evidence {
     }
 }
 
-/// Where an artifact stands, named by the strongest fact that put it there.
+/// Where an artifact stands, by the strongest fact about it, the weakest first.
 ///
-/// Ordered weakest first, so sorting descending puts what a person is looking
-/// for at the top. The order is a claim about *evidence*, not about worth: an
-/// [`Standing::Unremarkable`] artifact may well be a photograph whose metadata
-/// did not survive, which is why nothing is ever hidden by it.
+/// It orders by evidence and not by worth: an [`Standing::Unremarkable`]
+/// artifact may be a photograph whose metadata did not survive.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Standing {
-    /// Found among a run of same-sized neighbours: the layout a thumbnail
-    /// cache has, and what a used disk holds most of.
+    /// Found among a run of the same size, as the entries of a thumbnail cache
+    /// are, which a used disk holds most of.
     CacheNeighbour,
     /// Nothing recorded about it suggests a photograph either way.
     #[default]
@@ -691,8 +579,7 @@ pub enum Standing {
     PhotographSized,
     /// It records when it was taken.
     Dated,
-    /// It names the camera that took it — the one property a cache entry, an
-    /// icon and a sprite never have.
+    /// It names the camera that took it, which icons and sprites never do.
     CameraNamed,
 }
 
@@ -713,12 +600,8 @@ impl FromStr for Standing {
 
 /// Where `evidence` places an artifact.
 ///
-/// The strongest recorded fact wins, with one exception that runs the other
-/// way: an artifact found among same-sized neighbours is a cache entry
-/// whatever else it carries, because a cache of photographs still keeps the
-/// camera metadata of the pictures it previews. The run of identical
-/// dimensions is the stronger statement, and it is a fact about the medium's
-/// layout rather than about the picture.
+/// The strongest fact wins, except that an entry of a cache is one whatever
+/// else it carries, because caches keep the camera of the pictures they show.
 #[must_use]
 pub fn standing(evidence: &Evidence) -> Standing {
     if evidence.same_size_neighbours.is_some() {
@@ -736,34 +619,23 @@ pub fn standing(evidence: &Evidence) -> Standing {
     Standing::Unremarkable
 }
 
-/// Artifacts that must share dimensions in a row before the run is a cache.
-///
-/// Two pictures of one size are a coincidence and three are a set; a cache
-/// holds hundreds. The threshold sits low enough to catch a small one and high
-/// enough that a burst of photographs from one camera — which vary in
-/// orientation, and whose sizes therefore alternate — never reaches it.
+/// Artifacts of one size in a row that make a cache. Two are a coincidence and
+/// a cache has hundreds. A burst from one camera varies in orientation and does
+/// not get here.
 const MIN_RUN: usize = 8;
 
-/// How far apart two entries of one cache may sit and still be one run.
-///
-/// Entries of a cache file are consecutive; the slack is for the records
-/// between them and for entries a scan could not recover.
+/// How far apart two entries of one cache may lie, to allow for what is between
+/// them and for entries that did not come back.
 const MAX_GAP_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Tells each stored artifact how many same-sized neighbours it was found
-/// among, when it was found among a run of them.
+/// Tells each stored artifact how many of the same size it was found among,
+/// when it was.
 ///
-/// A desktop or a phone keeps previews of every picture it has shown, in one
-/// file, written once. That file survives long after the photographs it
-/// describes are overwritten, so a recovery of a used disk turns up far more
-/// cache entries than photographs — and each one looks, on its own, exactly
-/// like a small photograph, because that is what it is a copy of. What gives a
-/// cache away is the run: a cache writes one size, so its entries share
-/// dimensions to the pixel and sit next to each other.
-///
-/// Naming it is what stops the report from presenting a preview of a lost
-/// photograph as the photograph (`A-CONFIDENCE-HONEST`). Nothing here removes
-/// or reclassifies anything.
+/// A desktop keeps previews of every picture it has shown in one file, which
+/// survives the pictures. Each entry looks like a small photograph, because it
+/// is a copy of one. The run gives them away: one size, one after the other.
+/// Saying so keeps a report from presenting the preview of a lost photograph as
+/// the photograph (`A-CONFIDENCE-HONEST`).
 ///
 /// `stored` holds where each artifact starts and what is known about it, in
 /// medium order.
@@ -894,8 +766,8 @@ mod tests {
             state ^= state >> 7;
             state ^= state << 17;
             out.push(match index % 7 {
-                // Every so often, a hash a hair away from an earlier one: at
-                // the distance limit, one bit inside it, and one bit outside.
+                // Now and then a hash close to an earlier one: at the limit,
+                // one bit inside it and one outside.
                 1 if !out.is_empty() => out[index / 7] ^ 0b111,
                 2 if !out.is_empty() => out[index / 7] ^ 0b1,
                 3 if !out.is_empty() => out[index / 7] ^ 0b1111,
@@ -907,9 +779,7 @@ mod tests {
 
     #[test]
     fn the_banded_lookup_finds_exactly_what_comparing_against_everything_found() {
-        // The index is an optimisation, and an optimisation that changes which
-        // artifact speaks for a group changes the manifest. The pigeonhole
-        // argument in `BANDS` says it cannot; this checks it.
+        // The lookup must not change which artifact speaks for a group.
         let mut groups = Groups::default();
         let mut mirror: Vec<u64> = Vec::new();
         let score = TriageScore {
@@ -937,8 +807,8 @@ mod tests {
 
     #[test]
     fn every_band_of_a_hash_is_a_distinct_slice_of_it() {
-        // The pigeonhole holds only if the bands partition the hash. A band
-        // that overlapped another would leave bits unaccounted for.
+        // The argument in `BANDS` holds only when the bands share no bit and
+        // leave none out.
         let hash = 0x0123_4567_89AB_CDEF_u64;
         let rebuilt = (0..BANDS).fold(0_u64, |acc, index| {
             acc | (u64::from(band(hash, index)) << (index * BAND_BITS))
@@ -948,8 +818,7 @@ mod tests {
 
     #[test]
     fn two_hashes_at_the_distance_limit_always_share_a_band() {
-        // The property the whole lookup rests on, checked over every way of
-        // spreading three differing bits across the sixty-four.
+        // Every way of spreading three different bits over the sixty-four.
         for a in 0..u64::BITS {
             for b in 0..u64::BITS {
                 for c in 0..u64::BITS {

@@ -1,35 +1,25 @@
-//! The reassembly search timed at the size the field runs it.
+//! The reassembly search timed at the size a real disk gives it.
 //!
-//! `benches/engine.rs` measures the search over a 320x240 frame in a 256 KiB
-//! disk. The queue a real medium produces is neither: its cost is concentrated
-//! in 4128x3096 frames sitting in regions packed with other photographs, and
-//! `docs/defects/07` measured two orders of magnitude between those and the
-//! same code over noise. A ratio measured on the small fixture therefore says
-//! nothing about the stage, which is how a 3x decoder speedup was reported as
-//! 61 h becoming 21 h.
+//! `benches/engine.rs` times it on a small image in a small region. On a real
+//! disk the time goes to frames of 4128x3096 among other photographs, which
+//! cost a hundred times what the same search costs in noise.
 //!
-//! This harness replays the search at field dimensions: a region of
-//! [`REGION_BYTES`] filled with whole photographs the tool recovered from the
-//! medium under audit, one of them cut at a block boundary with its
-//! continuation absent, so the search runs to its ceiling and assembles
-//! nothing — the case the field spends its time in.
+//! So this fills a region of [`REGION_BYTES`] with whole photographs, cuts one
+//! of them at a block and leaves out its rest. The search tries all it may and
+//! finds nothing, which is what it does most of the time.
 //!
-//! # Supplying a corpus
+//! # The photographs
 //!
-//! The photographs are real evidence and not this project's to commit, so the
-//! harness reads them from `ARGOS_REPLAY_CORPUS`: a directory of whole `.jpg`
-//! files a scan already wrote. Without that variable it says what it needs and
-//! exits.
+//! They are somebody's, so none is in this repository. `ARGOS_REPLAY_CORPUS`
+//! names a folder of whole `.jpg` files that a scan wrote. Without it, this
+//! says what it needs and ends.
 //!
-//! # Reading the numbers
+//! # The numbers
 //!
-//! The ceiling is `ARGOS_REPLAY_CEILING` (default [`BENCH_CEILING`]) rather
-//! than the shipped [`reassemble::MAX_HYPOTHESES`], because one field item at
-//! the shipped ceiling took 4112 s and nothing is iterated on in units of an
-//! hour. That is a property of *this instrument*, not of the search: the
-//! shipped ceiling is untouched, and `linearity` measures whether cost per
-//! hypothesis is flat, which is what makes a cost at this ceiling stand for a
-//! cost at that one. Read `linearity` before reading anything else.
+//! `ARGOS_REPLAY_CEILING` sets how many hypotheses are tried, [`BENCH_CEILING`]
+//! by default. The engine tries up to [`reassemble::MAX_HYPOTHESES`], which
+//! took 4,112 s for one image. Read `linearity` first: it says whether what is
+//! measured here also holds there.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -48,10 +38,8 @@ const BLOCK_BYTES: u64 = blocks::BLOCK_BYTES as u64;
 /// Bytes one region holds, as the reassembly stage sets it.
 const REGION_BYTES: usize = 256 * 1024 * 1024;
 
-/// Hypotheses one stratum is timed over.
-///
-/// Two orders below the shipped ceiling so a cycle is minutes. Sound only
-/// while `linearity` reports a ratio near the ceiling ratio.
+/// Hypotheses each case is timed over, a hundredth of what the engine tries, so
+/// that a run takes minutes. `linearity` says whether that is allowed.
 const BENCH_CEILING: u64 = 2_048;
 
 /// What one stratum of the queue costs.
@@ -76,8 +64,8 @@ impl Timing {
         self.elapsed.as_secs_f64() / real(self.cost.hypotheses)
     }
 
-    /// What one item would cost at the shipped ceiling, if cost per hypothesis
-    /// is flat. `linearity` is what licenses this.
+    /// What one item would cost at the engine's own limit, if each hypothesis
+    /// costs the same.
     fn at_shipped_ceiling(&self) -> f64 {
         self.per_hypothesis() * real(reassemble::MAX_HYPOTHESES)
     }
@@ -178,15 +166,12 @@ fn main() {
     scaling(&photos, &region, ceiling);
 }
 
-/// What the wall clock above was spent on, by kind of work.
+/// What the time went to, by kind of work.
 ///
-/// The per-hypothesis figure treats a search as a stream of equal probes. It is
-/// not: a probe costs the bytes of the continuation it appends, while three
-/// other things cost the whole *image* — a path decoded from `SOI` to prepare
-/// an oracle, a complete assembly re-decoded so every splice is judged, and a
-/// frame rendered to pixels for the seam check. At 320x240 the difference is
-/// invisible. This is the table that says what it is at 4128x3096, and
-/// therefore which of the three is worth attacking.
+/// A hypothesis costs the bytes it appends. Three other things cost the whole
+/// image: to decode a path from its start, to decode a complete assembly again,
+/// and to render a frame for the check of its seams. In a small image nobody
+/// sees the difference.
 fn breakdown(timings: &[Timing]) {
     println!(
         "\n{:<38} {:>10} {:>7} {:>10} {:>7} {:>11} {:>7} {:>9}",
@@ -208,15 +193,10 @@ fn breakdown(timings: &[Timing]) {
     }
 }
 
-/// Throughput as workers are added, over one shared region.
+/// Throughput with more workers over one shared region.
 ///
-/// The stage gives every worker its own view of
-/// the held bytes and its own buffers, so nothing is locked and the ideal is
-/// linear. What it does not give them is their own memory bandwidth: each
-/// hypothesis copies trial bytes out of a 256 MiB region, and twelve of those
-/// at once is a different machine from one. The field ran twelve workers on
-/// six physical cores, so what this measures is whether the stage's projected
-/// cost may be divided by twelve, by six, or by less.
+/// Nothing is locked, because each has its own view and its own buffers. What
+/// they share is the memory they read from, and that is what this measures.
 fn scaling(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     let Some((disk, broken)) = planted(photos, 0, region) else {
         return;
@@ -256,13 +236,9 @@ fn scaling(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     }
 }
 
-/// Whether cost per hypothesis is flat, which is what lets a cost measured at
-/// the bench ceiling stand for a cost at the shipped one.
-///
-/// Two ceilings an octave apart over the same candidate. A ratio near two says
-/// the search spends its budget at a constant rate; anything else says the
-/// instrument does not extrapolate and the numbers above are only about
-/// themselves.
+/// Whether each hypothesis costs the same, from two limits, one twice the
+/// other. When the time doubles as well, the figures above also hold for the
+/// engine's own limit.
 fn linearity(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     let Some(low) = time_stratum("linearity/1x", photos, 0, region, ceiling) else {
         return;
@@ -281,8 +257,7 @@ fn linearity(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     );
 }
 
-/// Times one search over `region` with `photos[index]` cut and its
-/// continuation absent.
+/// Times one search over `region` with `photos[index]` cut and its rest absent.
 fn time_stratum(
     stratum: &'static str,
     photos: &[Vec<u8>],
@@ -310,11 +285,8 @@ fn time_stratum(
     })
 }
 
-/// Times the graph walk over the same candidate.
-///
-/// The stage counts every header twice — the gap search, then the walk over
-/// the region's classified blocks — so half the queue's steps are this, and a
-/// measurement of the search that omits it measures half a stage.
+/// Times the graph walk for the same image. The stage searches every header in
+/// both ways.
 fn time_walk(
     stratum: &'static str,
     photos: &[Vec<u8>],
@@ -351,12 +323,10 @@ fn time_walk(
 }
 
 /// The region with `photos[index]` cut into it, and where the decoder gives up
-/// on it — the `Broken` a validation pass would have recorded.
+/// on it, as validation would record it.
 fn planted(photos: &[Vec<u8>], index: usize, region: &[u8]) -> Option<(Vec<u8>, Broken)> {
     let photo = photos.get(index)?;
-    // The prefix the medium still holds: whole blocks, half the frame. The
-    // field's tail items break at `progress` 0.9998 over a 4-5 MB span, which
-    // is what an 8 MB photograph cut here produces.
+    // Whole blocks, half of the frame.
     let keep = (photo.len() / 2 / BLOCK * BLOCK).max(BLOCK);
     let at = plant_at(region.len(), keep);
     let mut disk = region.to_vec();
@@ -387,8 +357,8 @@ fn limits(ceiling: u64) -> Limits {
     }
 }
 
-/// The region's blocks that could hold image data, as the reassembly stage
-/// picks them: every 4 KiB chunk whose profile can carry a compressed stream.
+/// The blocks of the region that could hold image data, as the stage picks
+/// them.
 fn blocks_of(region: &[u8]) -> Vec<ByteOffset> {
     region
         .as_chunks::<BLOCK>()
@@ -400,15 +370,15 @@ fn blocks_of(region: &[u8]) -> Vec<ByteOffset> {
         .collect()
 }
 
-/// Where the cut photograph is planted: on the block grid, far enough in that
-/// the search sweeps whole photographs either side of it.
+/// Where the cut photograph lies: on a block, with whole photographs on both
+/// sides of it.
 fn plant_at(region_len: usize, keep: usize) -> usize {
     let at = region_len / 3 / BLOCK * BLOCK;
     at.min(region_len.saturating_sub(keep))
 }
 
-/// A region of [`REGION_BYTES`] packed with whole photographs, which is what
-/// makes a rejected hypothesis walk instead of stopping on an illegal code.
+/// A region of [`REGION_BYTES`] full of whole photographs. In noise a
+/// hypothesis stops at the first illegal code, and here it goes on.
 fn region_of(photos: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(REGION_BYTES);
     let mut which = 0_usize;
@@ -416,8 +386,7 @@ fn region_of(photos: &[Vec<u8>]) -> Vec<u8> {
         let photo = &photos[which % photos.len()];
         let take = photo.len().min(REGION_BYTES - out.len());
         out.extend_from_slice(&photo[..take]);
-        // Photographs land on allocation boundaries, as a filesystem writes
-        // them; the padding is what a real region has between files.
+        // A file system begins each file on a block.
         while !out.len().is_multiple_of(BLOCK) && out.len() < REGION_BYTES {
             out.push(0);
         }
@@ -427,12 +396,8 @@ fn region_of(photos: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Photographs enough to fill a region, plus small ones for the other end of
-/// the queue's size distribution.
-///
-/// Reading the whole directory would be gigabytes for a 256 MiB region, so the
-/// largest [`REGION_PHOTOS`] are taken for the filler and the tail stratum and
-/// the smallest few for the median one.
+/// Enough photographs to fill a region: the largest [`REGION_PHOTOS`], and the
+/// smallest few for the other end of the scale.
 fn load_photos(dir: &std::path::Path) -> Vec<Vec<u8>> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();

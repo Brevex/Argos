@@ -1,21 +1,13 @@
-//! Full pixel decoding, as the oracle a reassembly search needs.
+//! Images decoded to pixels, for what the bytes alone cannot tell.
 //!
-//! Structural validation asks "could these bytes be a JPEG?". For contiguous
-//! carving that is enough, because a false positive would need a whole file's
-//! worth of valid structure to appear by chance behind a real `SOI`.
-//! Reassembly is different: it tests thousands of hypotheses, so an oracle that
-//! is wrong one time in a thousand is wrong on every scan.
+//! Reassembly tests thousands of hypotheses, and one wrong in a thousand would
+//! be a wrong result on every scan. Structure is too permissive for that:
+//! random bytes regularly read as a segment to skip, after which the walk
+//! wanders on to some `FF D9` and calls the whole an image. Entropy decoding
+//! refuses that, and the picture itself refuses what decodes and is not one
+//! photograph. A PNG needs none of this, because every chunk carries a CRC.
 //!
-//! And the JPEG marker grammar *is* that permissive. Random bytes spliced into
-//! an entropy-coded scan regularly produce a byte pair that reads as a
-//! length-prefixed segment, which skips an arbitrary span and lets the scan
-//! wander on until it meets an `FF D9` — a complete, entirely fabricated
-//! image. Only entropy-decoding the scan rejects that: the Huffman tables, the
-//! coefficient counts and the frame dimensions all have to agree.
-//!
-//! So reassembled JPEGs are accepted on a real decode. PNG needs no equivalent
-//! here: its per-chunk CRC32 already makes a chance assembly impossible, and
-//! the structural validator verifies every one.
+//! Triage, previews and labels take their pixels here too.
 
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -23,45 +15,31 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::finding::{Format, PixelImage};
 
-/// Largest image this module will decode.
-///
-/// Decoding needs the compressed bytes and the pixel plane in memory at once,
-/// so the bound is what keeps a hypothesis from turning into an allocation the
-/// medium chose (A-BOUNDED-ALLOC). Far above any photograph; an assembly
-/// larger than this is not verifiable here and is therefore not claimed.
+/// Largest image this module decodes. Its bytes and its pixels are in memory at
+/// once, so the bound keeps a medium from choosing an allocation
+/// (`A-BOUNDED-ALLOC`). Far above any photograph.
 pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Largest pixel count a decoded image may have, so a crafted frame header
-/// cannot demand an enormous plane.
-///
-/// 512 megapixels is roughly twenty times the largest consumer sensor.
+/// Largest pixel count a decoded image may have: about twenty times the largest
+/// consumer sensor.
 const MAX_PIXELS: usize = 512 * 1024 * 1024;
 
 /// Most pixels one byte of a whole JPEG can stand for.
 ///
-/// Every block is coded in at least one bit, and the sampling factors that
-/// spread blocks thinnest give each of them 128 pixels: one component sampled
-/// four by one and another one by four, eight blocks to a unit of 32 by 32.
-/// Source: ITU-T T.81, A.2.3 and F.1.2.
+/// Every block takes at least one bit, and the sampling factors that spread
+/// blocks thinnest give each of them 128 pixels: one component sampled four by
+/// one and another one by four, eight blocks to a unit of 32 by 32. Source:
+/// ITU-T T.81, A.2.3 and F.1.2.
 const MAX_PIXELS_PER_BYTE: usize = 128 * 8;
 
-/// Rows a frame needs before a seam ratio means anything.
-///
-/// The ratio is against the median row difference, so a frame with only a
-/// handful of rows has no reliable median to compare with.
+/// Rows a frame needs before a join can be judged against its median row.
 const MIN_ROWS_FOR_SEAM: usize = 16;
 
-/// Rows in a JPEG DCT block, and therefore the spacing of the boundaries a
-/// fragment splice can land on. Fixed by the format at 8 for every baseline
-/// and extended sequential frame.
+/// Rows of a JPEG block, and so the spacing of the boundaries where a join can
+/// show.
 const DCT_BLOCK_ROWS: usize = 8;
 
-/// Block boundaries a frame must hold before a seam can be judged against
-/// them.
-///
-/// [`MIN_ROWS_FOR_SEAM`] rows hold this many boundaries, so the two bounds
-/// admit the same frames; stated separately because they count different
-/// things.
+/// Block boundaries a frame needs before a join can be judged against them.
 const MIN_BOUNDARIES_FOR_SEAM: usize = MIN_ROWS_FOR_SEAM / DCT_BLOCK_ROWS;
 
 /// A decoded image, reduced to what reassembly needs to judge it.
@@ -78,26 +56,21 @@ pub struct Decoded {
 impl Decoded {
     /// How much the worst of `rows` stands out from the picture around it.
     ///
-    /// This is the stitch-row measure the reassembly spec calls for, and it is
-    /// what a whole-frame average cannot do. Two photographs from one camera
-    /// share Huffman tables, so a splice from one scan into the other decodes
-    /// cleanly — the entropy decoder cannot tell them apart. What gives it away
-    /// is the picture: the coefficients after a splice are decoded against the
-    /// wrong predecessor, so the whole row moves.
+    /// Two photographs from one camera share their Huffman tables, so a splice
+    /// from one into the other decodes cleanly. What gives it away is the
+    /// picture: after the splice every coefficient is added to the wrong
+    /// predecessor, and the whole row moves.
     ///
-    /// The result is the seam's row difference over the median row difference
-    /// **of the frame's other block-boundary rows**, so a seamless frame scores
-    /// `1.0` whatever its content and whatever it was quantized with. The
-    /// comparison is with block boundaries rather than with every row because a
-    /// seam always lands on one, and JPEG quantizes each 8x8 block
-    /// independently: the step between two blocks is larger than the step
-    /// inside one, by a factor that follows the encoder's quality setting and
-    /// was measured to range over 7x across a fixture sweep.
+    /// The answer is the difference between that row and the one above, over
+    /// the median difference at the frame's other block boundaries. A join
+    /// always lands on such a boundary, and quantization makes the step there
+    /// larger than inside a block, by a factor that follows the encoder's
+    /// quality and was measured to vary seven times. Against its own kind, a
+    /// frame without a join scores 1.0 whatever it shows.
     ///
-    /// `None` when any of `rows` cannot be judged — it is not in the frame, or
-    /// the frame has too few block boundaries to have a median. An assembly is
-    /// only a file when every one of its joins holds, so a seam that cannot be
-    /// measured is a reason to refuse it, never to leave it out of the answer.
+    /// `None` when one of `rows` is not in the frame or has nothing to be
+    /// compared with. A join that cannot be measured is a reason to refuse the
+    /// assembly.
     #[must_use]
     pub(super) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
         let width = self.width as usize;
@@ -105,8 +78,7 @@ impl Decoded {
         if width == 0 || height < MIN_ROWS_FOR_SEAM || rows.is_empty() {
             return None;
         }
-        // The expensive half, paid once: one pass over the luma plane per
-        // block boundary. The per-seam work below is a few hundred floats.
+        // The expensive half, once per frame.
         let boundaries: Vec<(usize, f32)> = (1..height)
             .filter(|index| index.is_multiple_of(DCT_BLOCK_ROWS))
             .filter_map(|index| self.row_difference(index).map(|value| (index, value)))
@@ -140,15 +112,13 @@ impl Decoded {
         Some(worst)
     }
 
-    /// Absolute luminance difference between row `row` and the one above,
-    /// averaged over the middle half of the row's columns.
+    /// Luminance difference between row `row` and the one above, averaged over
+    /// the middle half of the columns.
     ///
-    /// The two things this has to tell apart differ in how many columns they
-    /// touch. An edge in the picture is somewhere: it raises the difference in
-    /// the columns it crosses, which land in the top quarter and are left out.
-    /// A splice is everywhere, so it moves the middle too. A plain mean cannot
-    /// separate a large local change from a small global one, and a median
-    /// takes too few values to resolve a frame of low contrast.
+    /// An edge of the picture crosses some columns, which land in the top
+    /// quarter and are left out. A splice moves all of them. A plain mean could
+    /// not tell a large local change from a small global one, and a median
+    /// would not resolve a frame of low contrast.
     fn row_difference(&self, row: usize) -> Option<f32> {
         let width = self.width as usize;
         let above = self.luma.get((row - 1) * width..row * width)?;
@@ -177,38 +147,25 @@ impl Decoded {
     }
 }
 
-/// Largest pixel count [`decode_rgba`] will materialize.
+/// Largest pixel count [`decode_rgba`] decodes, above every consumer sensor.
 ///
-/// Above every consumer camera sensor shipped, the largest of which are ~61
-/// megapixels. The plane is four bytes per pixel, so 256 MiB at most, and
-/// decoding a progressive frame holds up to 384 MiB of coefficients besides.
-/// A frame claiming more is not scored rather than allowed to size an
-/// allocation (A-BOUNDED-ALLOC).
+/// At four bytes per pixel that is 256 MiB, and a progressive frame holds up to
+/// 384 MiB of coefficients besides.
 pub const MAX_RGBA_PIXELS: u64 = 64 * 1024 * 1024;
 
-/// Longest edge either decoder is allowed to report.
-///
-/// A second, per-axis bound below the area bound, because a decoder applies
-/// its own limits while parsing the header and this is the one it understands.
-/// 32768 is twice the widest consumer sensor; a frame past it on either axis
-/// is not a photograph anyone took.
+/// Longest edge either decoder accepts, twice the widest consumer sensor. The
+/// decoders apply this one themselves while they parse the header.
 const MAX_FRAME_EDGE: usize = 32768;
 
-/// Decodes a validated artifact's bytes to RGBA pixels for triage.
+/// Decodes a validated artifact to RGBA pixels.
 ///
-/// `None` when the bytes do not decode, when a dimension is zero, or when the
-/// frame exceeds [`MAX_RGBA_PIXELS`] or `bytes` exceeds [`MAX_DECODE_BYTES`] —
-/// an artifact that cannot be decoded within bounds is left unscored, never
-/// dropped.
+/// `None` when the bytes do not decode, or when the frame is empty or exceeds
+/// [`MAX_RGBA_PIXELS`]. Such an artifact is reported without a label.
 ///
-/// The pixel ceiling is enforced against the frame header **before** the
-/// decoder is allowed to run, because a decoder sizes its output buffer from
-/// that header the moment it has parsed it. Checking the returned buffer
-/// instead would check a number that only exists once the allocation it was
-/// meant to prevent has already been made: a one-kilobyte PNG declaring
-/// 65535x65535 RGBA-16 asks for about 34 GB, and a refused allocation aborts
-/// the process rather than failing the artifact (A-BOUNDED-ALLOC,
-/// A-UNTRUSTED-ONDISK).
+/// The frame is checked before the decoder runs, because a decoder allocates
+/// what its header asks for: a PNG of one kilobyte declaring 65,535 x 65,535 at
+/// sixteen bits asks for 34 GB, and a refused allocation ends the process
+/// (`A-BOUNDED-ALLOC`, `A-UNTRUSTED-ONDISK`).
 #[must_use]
 pub fn decode_rgba(format: Format, bytes: &[u8]) -> Option<PixelImage> {
     if bytes.len() > MAX_DECODE_BYTES {
@@ -218,23 +175,15 @@ pub fn decode_rgba(format: Format, bytes: &[u8]) -> Option<PixelImage> {
         Format::Jpeg => jpeg_rgba(bytes)?,
         Format::Png => png_rgba(bytes)?,
     };
-    // An output that does not match its own header is a decoder disagreement
-    // over hostile input; refuse it rather than construct a lying image.
+    // A plane that does not match its own header comes from hostile input.
     let pixels = u64::from(width) * u64::from(height);
     (rgba.len() as u64 == pixels * PixelImage::BYTES_PER_PIXEL as u64)
         .then(|| PixelImage::new(width, height, rgba))
 }
 
-/// The frame dimensions `bytes` declares, without decoding a pixel of it.
-///
-/// Same bounds as [`decode_rgba`], because it is the same header parse: a frame
-/// this module would refuse to materialize has no dimensions to report either.
-///
-/// Where the full decode succeeds the two agree by construction —
-/// [`decode_rgba`] sizes its expectation from these numbers and refuses an
-/// image whose plane does not match. They differ only for bytes whose header
-/// parses and whose scan data does not decode, which this answers for and
-/// [`decode_rgba`] does not.
+/// The frame dimensions `bytes` declares, without decoding a pixel of it, on
+/// the same terms as [`decode_rgba`]. The two differ only for an image whose
+/// header is whole and whose data is not.
 #[must_use]
 pub fn dimensions(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() > MAX_DECODE_BYTES {
@@ -246,9 +195,8 @@ pub fn dimensions(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// A frame as a decoder states it, when it is one this module will materialize.
-///
-/// `None` for an empty frame or one past [`MAX_RGBA_PIXELS`].
+/// A frame as a decoder states it, or `None` when it is empty or exceeds
+/// [`MAX_RGBA_PIXELS`].
 fn affordable((width, height): (usize, usize)) -> Option<(u32, u32)> {
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     let pixels = u64::from(width).checked_mul(u64::from(height))?;
@@ -265,11 +213,8 @@ fn jpeg_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
-/// A decoder over `bytes`, bounded the way this module bounds every decode.
-///
-/// Not strict: triage scores images that already passed structural validation,
-/// so a tolerant decode that yields pixels is the useful one — this is
-/// scoring, not the reassembly oracle above.
+/// A decoder with this module's bounds. Not strict: these images passed their
+/// validation, and pixels from a damaged one are better than none.
 fn jpeg_decoder(bytes: &[u8]) -> JpegDecoder<std::io::Cursor<&[u8]>> {
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
@@ -278,11 +223,8 @@ fn jpeg_decoder(bytes: &[u8]) -> JpegDecoder<std::io::Cursor<&[u8]>> {
     JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options)
 }
 
-/// The frame `decoder` declares, checked against what this module will
-/// materialize, leaving the decoder ready to decode it.
-///
-/// Headers first: this parses the frame header without sizing anything from
-/// it, so the area check happens before the decoder allocates.
+/// The frame `decoder` declares, checked before anything is allocated for it.
+/// Leaves the decoder ready to decode.
 fn jpeg_frame(decoder: &mut JpegDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
     affordable(decoder.dimensions()?)
@@ -298,11 +240,8 @@ fn png_decoder(bytes: &[u8]) -> zune_png::PngDecoder<std::io::Cursor<&[u8]>> {
     zune_png::PngDecoder::new_with_options(std::io::Cursor::new(bytes), options)
 }
 
-/// The frame `decoder` declares, checked against what this module will
-/// materialize, leaving the decoder ready to decode it.
-///
-/// Same reasoning as the JPEG path: `IHDR` is parsed here, and the area it
-/// declares is checked before `decode_raw` sizes a buffer from it.
+/// The frame `decoder` declares, checked before anything is allocated for it.
+/// Leaves the decoder ready to decode.
 fn png_frame(decoder: &mut zune_png::PngDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
     affordable(decoder.dimensions()?)
@@ -321,8 +260,7 @@ fn png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let depth = decoder.depth()?;
     let color = decoder.colorspace()?;
 
-    // 16-bit samples arrive as big-endian byte pairs; keep the high byte.
-    // Triage needs tone, not tonal depth.
+    // 16-bit samples arrive as big-endian pairs, whose high byte is the tone.
     let samples: Vec<u8> = match depth {
         BitDepth::Sixteen => samples
             .as_chunks::<2>()
@@ -367,30 +305,23 @@ fn png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((frame_width, frame_height, rgba))
 }
 
-/// Decodes `bytes` as a JPEG, to its luma plane.
-///
-/// `None` when the bytes are not a decodable image — which, for a reassembly
-/// hypothesis, is the answer that matters. Nothing here trusts a dimension or
-/// a length read from the stream: the decoder is given explicit bounds and its
-/// output is checked against them.
+/// Decodes `bytes` as a whole JPEG to its luma plane, or `None` when they are
+/// not one.
 #[must_use]
 pub fn decode_jpeg_luma(bytes: &[u8]) -> Option<Decoded> {
     if bytes.len() > MAX_DECODE_BYTES {
         return None;
     }
-    // Strict mode is the whole point. Left lenient, the decoder pads a
-    // truncated or spliced scan with flat grey and returns success — and flat
-    // grey is *smooth*, so it would sail through the seam check as well.
-    // Strict makes a stream that does not match its own frame an error, which
-    // is what turns "decoded" into evidence.
+    // Strict, or the decoder would fill what is missing or wrong with flat grey
+    // and call it a success, and flat grey passes for a smooth join.
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::Luma)
         .set_strict_mode(true)
         .set_max_width(u16::MAX as usize)
         .set_max_height(u16::MAX as usize);
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
-    // Judged before decoding, because the decoder sizes its planes from the
-    // header: a frame its bytes are too few to describe is not a whole image.
+    // The decoder sizes its planes from the header, so a frame its bytes are
+    // too few to describe is refused first.
     decoder.decode_headers().ok()?;
     let (width, height) = decoder.dimensions()?;
     let pixels = width.checked_mul(height)?;
@@ -439,16 +370,9 @@ mod tests {
         scores
     }
 
-    /// A frame with no splice in it must not look spliced at any of its block
-    /// boundaries, whatever the encoder quantized it with.
-    ///
-    /// This is the property the seam measure exists to have and the one it did
-    /// not have: judged against a median over every row, a seamless frame
-    /// scored up to 7.1 here, because a block boundary is a sharper row than a
-    /// row inside a block and heavier quantization makes it sharper still. Any
-    /// threshold clearing that also clears a real splice, and every threshold
-    /// below it refuses correct assemblies — which is what the search was
-    /// doing to one candidate in eight.
+    /// Judged against a median over every row, a whole frame scored up to 7.1:
+    /// a block boundary is a sharper row than one inside a block, the more so
+    /// the heavier the quantization. No threshold can tell that from a splice.
     #[test]
     fn a_frame_with_no_splice_does_not_look_spliced_at_any_block_boundary() {
         let mut scores = seamless_scores();

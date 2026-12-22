@@ -16,17 +16,16 @@ use crate::disks::{DeviceInfo, MountPoint, Overlap, is_own_share, mounts_of, nod
 use crate::source::Buffer;
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
-/// `BLKGETSIZE64` ioctl: writes the total device size in bytes into a `u64`.
-/// Encoding `_IOR(0x12, 114, size_t)`; the encoded size field follows the
-/// target's `size_t` width, hence the per-width constants.
+/// Asks for the size of a device in bytes, a `u64`: `_IOR(0x12, 114, size_t)`.
+/// The code holds the width of `size_t`, hence one for each.
 #[cfg(target_pointer_width = "64")]
 const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
 /// See the 64-bit `BLKGETSIZE64` doc; 4-byte `size_t` encoding.
 #[cfg(target_pointer_width = "32")]
 const BLKGETSIZE64: libc::c_ulong = 0x8004_1272;
 
-/// `BLKSSZGET` ioctl: writes the logical sector size in bytes into a `c_int`.
-/// Plain (non-`_IOR`) historical encoding `0x1268`.
+/// Asks for the size of a logical sector in bytes, a `c_int`. The code is older
+/// than `_IOR`.
 const BLKSSZGET: libc::c_ulong = 0x1268;
 
 /// A block device opened `O_RDONLY`.
@@ -86,16 +85,11 @@ impl Disk {
 }
 
 /// Total size of the block device behind `file`, in bytes.
-///
-/// The request is hardcoded so the payload width can never disagree with the
-/// local slot: `BLKGETSIZE64` is defined to write exactly one `u64`.
 fn device_size_bytes(file: &File) -> io::Result<u64> {
     let mut value: u64 = 0;
-    // SAFETY: `file` owns a descriptor that stays open for the duration of the
-    // call. The request is the hardcoded BLKGETSIZE64, whose kernel handler
-    // writes exactly one u64 through the pointer — matching `value`, a live
-    // stack slot that outlives the call. The kernel neither retains the
-    // pointer nor reads from it.
+    // SAFETY: `file` keeps its descriptor open for the call. The handler of
+    // `BLKGETSIZE64` writes one `u64` through the pointer: `value`, which
+    // outlives the call. The kernel does not keep the pointer.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &raw mut value) };
     if rc == 0 {
         Ok(value)
@@ -105,16 +99,11 @@ fn device_size_bytes(file: &File) -> io::Result<u64> {
 }
 
 /// Logical sector size of the block device behind `file`, in bytes.
-///
-/// The request is hardcoded so the payload width can never disagree with the
-/// local slot: `BLKSSZGET` is defined to write exactly one `c_int`.
 fn logical_sector_bytes(file: &File) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
-    // SAFETY: `file` owns a descriptor that stays open for the duration of the
-    // call. The request is the hardcoded BLKSSZGET, whose kernel handler
-    // writes exactly one c_int through the pointer — matching `value`, a live
-    // stack slot that outlives the call. The kernel neither retains the
-    // pointer nor reads from it.
+    // SAFETY: `file` keeps its descriptor open for the call. The handler of
+    // `BLKSSZGET` writes one `c_int` through the pointer: `value`, which
+    // outlives the call. The kernel does not keep the pointer.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET, &raw mut value) };
     if rc == 0 {
         Ok(value)
@@ -214,16 +203,12 @@ fn describe(entry: &Path, mounts: &[MountPoint]) -> Option<DeviceInfo> {
     })
 }
 
-/// The kernel's list of what is mounted where.
-///
-/// Read rather than `/proc/mounts` because it numbers its entries and escapes
-/// the spaces in them.
+/// The kernel's list of what is mounted where. Unlike `/proc/mounts` it numbers
+/// its entries.
 const MOUNT_TABLE: &str = "/proc/self/mountinfo";
 
-/// The entries of a mount table whose source is a path.
-///
-/// Any other source is a filesystem with no device — `proc`, `tmpfs`,
-/// `cgroup` — and belongs to no medium.
+/// The entries of a mount table whose source is a path. The others, as `proc`
+/// and `tmpfs`, are on no medium.
 fn mount_points(table: &str) -> Vec<MountPoint> {
     mounts(table)
         .filter(|mount| mount.source.starts_with('/'))
@@ -341,9 +326,8 @@ const OFF_DISK: [&str; 17] = [
 
 /// How many devices and directories one destination is followed through.
 ///
-/// A partition, its encryption, a volume group and an array are four, and
-/// every member of a pool is one more. An arrangement past this is not one
-/// Argos can vouch for (`M-DOCUMENTED-MAGIC`).
+/// A partition, its encryption, a volume group and an array are four, and every
+/// member of a pool is one more. Nobody can vouch for an arrangement past this.
 const MAX_PLACES: usize = 256;
 
 pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
@@ -633,8 +617,7 @@ mod tests {
             .expect("/boot is in the fixture");
         assert!(boot.read_only);
 
-        // `errors=remount-ro` is not a read-only mount, and matching the
-        // option as a substring would say it was.
+        // `errors=remount-ro` does not make a mount read-only.
         let root = mounts
             .iter()
             .find(|mount| mount.target == Path::new("/"))
@@ -659,18 +642,14 @@ mod tests {
     fn a_disk_inherits_the_mounts_of_its_partitions() {
         let mounts = mount_points(TABLE);
 
-        // The whole disk: both of its partitions count, even though neither
-        // mount names the disk itself.
+        // Both of its partitions count, though no mount names the disk.
         let sda = mounts_of(Path::new("/dev/sda"), &mounts);
         assert_eq!(sda.len(), 2, "sda1 and sda2 both sit on /dev/sda");
 
-        // An NVMe namespace uses a different partition convention, and the
-        // join must follow it too.
+        // An NVMe disk names its partitions in another way.
         let nvme = mounts_of(Path::new("/dev/nvme0n1"), &mounts);
         assert_eq!(nvme.len(), 1);
 
-        // A disk with nothing mounted on it comes back empty rather than
-        // inheriting some other disk's mounts.
         let idle = mounts_of(Path::new("/dev/sdz"), &mounts);
         assert!(idle.is_empty());
     }
@@ -685,8 +664,6 @@ mod tests {
 
     #[test]
     fn a_mountinfo_line_without_a_separator_is_skipped_not_guessed_at() {
-        // Truncated or unexpected input yields nothing rather than a
-        // half-parsed mount that would misreport which disk is busy.
         assert!(mount_points("garbage").is_empty());
         assert!(mount_points("").is_empty());
         assert!(mount_points("21 27 0:20 / /proc rw - proc").is_empty());

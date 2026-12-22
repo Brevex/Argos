@@ -1,12 +1,10 @@
 //! macOS: disks through `/dev/rdiskN`, their `DKIOC` ioctls, and what
 //! `getfsstat` and `diskutil` say of them.
 //!
-//! The `unsafe` is two ioctl wrappers, each one call wide, and the two
-//! `getfsstat` calls that read the mount table.
+//! The `unsafe` is two ioctls and the two calls that read the mount table.
 //!
-//! There is no sysfs here: the disks are the `/dev/diskN` nodes themselves.
-//! Their capacity and class need the disk open, which takes privileges, so a
-//! list leaves them out rather than guess.
+//! The disks are the `/dev/diskN` nodes. Their size and class need the disk
+//! open, which takes an administrator, so the list leaves them out.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -22,31 +20,23 @@ use crate::disks::{
 };
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
-/// `DKIOCGETBLOCKSIZE`: writes the logical block size into a `u32`.
+/// Asks for the size of a logical block, a `u32`.
 ///
-/// Darwin encodes ioctls as `_IOR(group, number, type)`, which is
-/// `0x4000_0000 | ((size & 0x1fff) << 16) | (group << 8) | number`. For
-/// `('d', 24, u32)` that is `0x4000_0000 | 0x0004_0000 | 0x6400 | 0x18`.
+/// Darwin writes `_IOR(group, number, type)` as `0x4000_0000 | ((size & 0x1fff)
+/// << 16) | (group << 8) | number`, and this is `_IOR('d', 24, u32)`.
 const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
 
-/// `DKIOCGETBLOCKCOUNT`: writes the block count into a `u64`.
-/// `_IOR('d', 25, u64)` by the encoding above.
+/// Asks for the number of blocks, a `u64`: `_IOR('d', 25, u64)`.
 const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
 
-/// `DKIOCISSOLIDSTATE`: writes a boolean into a `u32`.
-/// `_IOR('d', 79, u32)` by the encoding above.
-///
-/// Unlike the two geometry requests, this one is advisory: a driver that does
-/// not implement it answers `ENOTTY`, which leaves the class `Unknown` rather
-/// than wrong.
+/// Asks whether the disk has no moving parts, as a `u32`: `_IOR('d', 79, u32)`.
+/// A driver that does not know answers `ENOTTY`, and the class stays `Unknown`.
 const DKIOCISSOLIDSTATE: libc::c_ulong = 0x4004_644F;
 
-/// `DKIOCGETFEATURES`: writes the medium's feature flags into a `u32`.
-/// `_IOR('d', 76, u32)` by the encoding above.
+/// Asks for the feature flags of the medium, a `u32`: `_IOR('d', 76, u32)`.
 const DKIOCGETFEATURES: libc::c_ulong = 0x4004_644C;
 
-/// `DK_FEATURE_UNMAP`: the feature bit reporting UNMAP — the SCSI/NVMe name
-/// for what ATA calls TRIM.
+/// The feature flag for UNMAP, which is what SCSI calls TRIM.
 const DK_FEATURE_UNMAP: u32 = 0x0000_0010;
 
 /// A raw disk device opened `O_RDONLY`.
@@ -86,24 +76,20 @@ impl Disk {
         })
     }
 
-    /// The raw node bypasses the cache but, unlike `O_DIRECT`, asks nothing of
-    /// the memory: only that offset and length are whole sectors.
+    /// The raw node takes whole sectors only, but memory at any address, unlike
+    /// `O_DIRECT`.
     pub(crate) fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.file.read_exact_at(buf, offset)
     }
 }
 
-/// Issues a `DKIOC` request that writes exactly one `u32`.
-///
-/// The request codes are hardcoded above, so the payload width can never
-/// disagree with the local slot.
+/// Issues one of the requests above that write a `u32`.
 fn u32_ioctl(file: &File, request: libc::c_ulong) -> io::Result<u32> {
     let mut value: u32 = 0;
-    // SAFETY: `file` owns a descriptor that stays open for the duration of the
-    // call. `request` is one of the hardcoded `_IOR(…, u32)` codes above,
-    // whose handler writes exactly one u32 through the pointer — matching
-    // `value`, a live stack slot that outlives the call. The kernel neither
-    // retains the pointer nor reads from it.
+    // SAFETY: `file` keeps its descriptor open for the call. `request` is one
+    // of the `_IOR(…, u32)` codes above, whose handler writes one `u32` through
+    // the pointer: `value`, which outlives the call. The kernel does not keep
+    // the pointer.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), request, &raw mut value) };
     if rc == 0 {
         Ok(value)
@@ -128,8 +114,8 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
     let mounts = read_mounts();
     let nodes = fs::read_dir("/dev").into_iter().flatten().flatten();
     nodes
-        // Every disk has a second node, without the cache. The first is the
-        // name people and `diskutil` use.
+        // Each disk has a second node, past the cache. People and `diskutil`
+        // use the name of the first.
         .filter(|node| !node.file_name().to_string_lossy().starts_with('r'))
         .filter_map(|node| {
             let path = node.path();
@@ -146,10 +132,8 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
         .collect()
 }
 
-/// The mounts that name a device node.
-///
-/// Any other source is a pseudo-filesystem or a share, and belongs to no
-/// medium, exactly as on Linux.
+/// The mounts of a device node. Any other source is a pseudo file system or a
+/// share, and is on no medium.
 fn read_mounts() -> Vec<MountPoint> {
     mount_table()
         .into_iter()
@@ -165,15 +149,12 @@ struct Mount {
     is_local: bool,
 }
 
-/// The mount table, via `getfsstat(2)`.
-///
-/// Called twice on purpose: once with a null buffer to learn the count, then
-/// once to fill. The count can grow between the two calls — someone may mount
-/// a volume — so the second call's return value bounds what is read, never the
-/// first's.
+/// The mount table, from `getfsstat(2)`: first how many entries there are, then
+/// the entries. A volume may be mounted in between, so the second call says how
+/// many were written.
 fn mount_table() -> Vec<Mount> {
-    // SAFETY: a null buffer with a zero size is the documented way to ask
-    // `getfsstat` for the number of mounted filesystems; it writes nothing.
+    // SAFETY: a null buffer of size zero is the documented way to ask for the
+    // number alone, and nothing is written.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
@@ -186,18 +167,16 @@ fn mount_table() -> Vec<Mount> {
     let Ok(bytes) = libc::c_int::try_from(count * size_of::<libc::statfs>()) else {
         return Vec::new();
     };
-    // SAFETY: `buffer` has capacity for `count` `statfs` records and the size
-    // passed is exactly that capacity in bytes, so the kernel cannot write
-    // past it. The pointer is valid for the call and the allocation outlives
-    // it. The return value is the number of records actually written, which
-    // bounds the `set_len` below.
+    // SAFETY: `buffer` has room for `count` records, and the size passed is
+    // that room in bytes, so the kernel cannot write past it. It outlives the
+    // call.
     let written = unsafe { libc::getfsstat(buffer.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
     let Ok(written) = usize::try_from(written) else {
         return Vec::new();
     };
     let written = written.min(count);
-    // SAFETY: `getfsstat` initialised exactly `written` records, and `written`
-    // is clamped to the capacity allocated above.
+    // SAFETY: `getfsstat` filled `written` records, and `written` is clamped to
+    // the room there is.
     unsafe { buffer.set_len(written) };
 
     let has = |entry: &libc::statfs, flag: libc::c_int| entry.f_flags & flag.cast_unsigned() != 0;
@@ -216,7 +195,7 @@ fn mount_table() -> Vec<Mount> {
 
 pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
     let mut medium = BTreeSet::new();
-    // Reading an attached image changes nothing on the disk its file is on, so
+    // Reading an attached image writes nothing to the disk its file is on, so
     // for a medium the image is the end.
     let node = canonical(source);
     let mut complete = collect_disks(&node.to_string_lossy(), &mut medium).is_some();
@@ -268,10 +247,9 @@ fn collect_disks(node: &str, disks: &mut BTreeSet<PathBuf>) -> Option<Hardware> 
     Some(hardware)
 }
 
-/// What the system's own disk tool says about `node`.
-///
-/// Nothing else answers this without linking `IOKit`. The path is absolute, so
-/// what runs with this program's privileges is the tool macOS ships.
+/// What the system's own disk tool says about `node`, which nothing else says
+/// without linking `IOKit`. The path is absolute, so what runs with the
+/// privileges of this program is the tool macOS ships.
 fn diskutil(node: &str) -> Option<NodeInfo> {
     let answer = Command::new("/usr/sbin/diskutil")
         .args(["info", "-plist", node])

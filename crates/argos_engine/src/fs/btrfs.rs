@@ -79,9 +79,9 @@ const MAX_NODE_BYTES: u64 = 65_536;
 /// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
 
-/// What crafted trees can cost (A-BOUNDED-ALLOC): blocks read and queued in one
-/// recovery, records of each kind and extents kept from one generation, extents
-/// of one file, chunks mapped, and stripes of one chunk.
+/// What crafted trees can cost (`A-BOUNDED-ALLOC`): blocks read and queued in
+/// one recovery, records of each kind and extents kept from one generation,
+/// extents of one file, chunks mapped, and stripes of one chunk.
 const MAX_NODES: usize = 65_536;
 const MAX_QUEUED: usize = 8_192;
 const MAX_RECORDS: usize = 1 << 16;
@@ -381,8 +381,8 @@ impl Btrfs {
     /// the medium.
     ///
     /// `budget` is the number of blocks that may still be read, over every tree
-    /// that shares it. A block is one node of a tree, so one that several others
-    /// name is read once, and a cycle ends (A-UNTRUSTED-ONDISK).
+    /// that shares it. A block is one node of a tree, so one that several
+    /// others name is read once, and a cycle ends (`A-UNTRUSTED-ONDISK`).
     fn walk<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -540,7 +540,7 @@ struct FileRecord {
     /// Its extents, by where each begins in the file.
     parts: BTreeMap<u64, ByteRange>,
     /// Whether one of its extents could not be placed. The others would then be
-    /// spliced into something the file never was (A-CONFIDENCE-HONEST).
+    /// spliced into something the file never was (`A-CONFIDENCE-HONEST`).
     is_broken: bool,
 }
 

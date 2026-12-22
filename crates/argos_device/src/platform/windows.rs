@@ -1,15 +1,14 @@
 //! Windows: disks through `CreateFileW` on `\\.\PhysicalDriveN`, their storage
 //! ioctls, and the volumes that are on them.
 //!
-//! The `unsafe` is what opens a handle, asks a driver and walks the volumes.
-//! From there on a disk is a `File`, and reading it is safe code.
+//! The `unsafe` opens a handle, asks a driver and walks the volumes. From there
+//! on a disk is a `File`, and reading it is safe code.
 //!
-//! Listing goes two ways that meet: the drives are tried one by one, and the
-//! volumes say which drives they are on. That is how a scan of
-//! `\\.\PhysicalDrive0` can tell that `C:` is mounted on it. Those handles are
-//! opened with **no access rights at all**, which Windows documents as enough
-//! to ask questions. Reading a drive takes an administrator, and a list that
-//! did would be one nobody could see before deciding to become one.
+//! The drives are tried one by one, and the volumes say which drives they are
+//! on, which is how a scan of `\\.\PhysicalDrive0` learns that `C:` is mounted
+//! on it. Both open handles with no rights at all, which Windows lets anybody
+//! do. Reading a drive takes an administrator, and the list is there to decide
+//! what to read.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -42,11 +41,9 @@ use crate::disks::{
 use crate::source::Buffer;
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
-/// A physical drive opened `GENERIC_READ`, unbuffered.
-///
-/// `FILE_FLAG_NO_BUFFERING` is what `O_DIRECT` is on Linux: a sweep of the
-/// whole surface must not push everything else out of the system's cache, nor
-/// be handed what another program happened to read.
+/// A physical drive opened `GENERIC_READ`, past the system's cache
+/// (`FILE_FLAG_NO_BUFFERING`, as `O_DIRECT` on Linux). A sweep of a whole disk
+/// would push everything else out of it.
 #[derive(Debug)]
 pub(crate) struct Disk {
     file: File,
@@ -72,7 +69,7 @@ impl Disk {
         Ok(Self {
             geometry: Geometry::new(sector_size, length_bytes(&file)?),
             // Several USB bridges and every virtual disk leave these two
-            // unanswered. A seek penalty is what a rotational disk has.
+            // unanswered. A rotational disk has a seek penalty.
             class: DeviceClass::from_rotational(seek_penalty(&file)),
             trim: TrimState::from_flag(trim_enabled(&file)),
             file,
@@ -91,10 +88,9 @@ impl Disk {
 
 /// Reads exactly `buf.len()` bytes at `offset`.
 ///
-/// Windows has no `read_exact_at`; `seek_read` may come back short at a device
-/// boundary or under memory pressure, so the loop is written out. A short read
-/// that reaches zero bytes is the medium ending early, which is an error here
-/// because the range was already checked against the geometry.
+/// `seek_read` may return fewer than asked, so it is asked again. None at all
+/// is the medium ending early, which is an error, because the range was checked
+/// against its geometry.
 fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         match file.seek_read(buf, offset) {
@@ -118,22 +114,18 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
 /// Opens what exists at `path` with the rights of `access`, which are to read
 /// or none at all.
 ///
-/// `FILE_SHARE_WRITE` is no right of this handle. Windows holds every disk with
-/// a mounted volume open for writing, and refusing to share would make every
-/// scan of a live system fail.
+/// `FILE_SHARE_WRITE` gives this handle no right. It lets others keep theirs,
+/// and Windows holds every disk with a mounted volume open for writing.
 fn open_handle(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide` is a null-terminated UTF-16 string that outlives the
-    // call, which is `CreateFileW`'s only requirement of the name. Every other
-    // argument is a number or null; the security-attributes and template
-    // parameters are null, which the API documents as "defaults, no
-    // inheritance". The call returns an owned handle or the sentinel, and
-    // nothing is retained by the OS beyond the handle we take ownership of
-    // below.
+    // SAFETY: `wide` is a null-terminated UTF-16 string that outlives the call,
+    // which is all `CreateFileW` requires of the name. Every other argument is
+    // a number or null, and null is documented for the security attributes and
+    // the template. The system keeps nothing but the handle it returns.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -148,10 +140,9 @@ fn open_handle(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> 
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `raw` is a valid, exclusively-owned handle that `CreateFileW`
-    // just returned and that nothing else holds; the sentinel and null were
-    // rejected above. Ownership transfers to `OwnedHandle`, which closes it
-    // exactly once on drop.
+    // SAFETY: `raw` is an open handle that `CreateFileW` just returned and
+    // nothing else holds; the sentinel and null were refused above.
+    // `OwnedHandle` closes it once.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
 }
 
@@ -206,22 +197,14 @@ fn property_query(property: i32) -> [u8; size_of::<STORAGE_PROPERTY_QUERY>()] {
 
 /// Issues `code` on `file`, sending `input` and filling `reply`.
 ///
-/// Both payloads are plain byte buffers, and every field is read back out at
-/// its own offset by the callers above. That is deliberate rather than
-/// incidental: the obvious shape here is a generic over the reply *type* with
-/// `MaybeUninit::assume_init`, and it is unsound. Two of the descriptors this
-/// module reads — `DEVICE_SEEK_PENALTY_DESCRIPTOR` and
-/// `DEVICE_TRIM_DESCRIPTOR` — carry a Win32 `BOOLEAN`, which is an unsigned
-/// char whose contract is *any non-zero byte is true*, and which the bindings
-/// project as a Rust `bool`, whose validity invariant is exactly `0` or `1`.
-/// A driver answering `0xFF` — legal, and what several storage filters
-/// write — would make `assume_init` produce an invalid `bool` and hand
-/// undefined behaviour to safe code (`M-UNSOUND`). Bytes have no validity
-/// invariant, so there is nothing left to get wrong.
+/// Both are plain bytes, and callers read each field at its offset. A generic
+/// over the type of the reply would be unsound:
+/// `DEVICE_SEEK_PENALTY_DESCRIPTOR` and `DEVICE_TRIM_DESCRIPTOR` hold a Win32
+/// `BOOLEAN`, of which any byte but zero is true, and the bindings make it a
+/// `bool`, which may only be 0 or 1. A driver may answer `0xFF` (`M-UNSOUND`).
 ///
-/// The reply must arrive whole: a driver that returns fewer bytes than the
-/// caller's buffer has answered a different question, and the remainder would
-/// be the zeros this buffer started as rather than anything the medium said.
+/// The reply has to fill the buffer. What a shorter one leaves are the zeros
+/// the buffer began with, and nothing the medium said.
 fn control(file: &File, code: u32, input: &[u8], reply: &mut [u8]) -> io::Result<usize> {
     let mut returned: u32 = 0;
     let input_len = u32::try_from(input.len())
@@ -229,14 +212,11 @@ fn control(file: &File, code: u32, input: &[u8], reply: &mut [u8]) -> io::Result
     let reply_len = u32::try_from(reply.len())
         .map_err(|_too_large| io::Error::other("ioctl reply does not fit a u32 length"))?;
 
-    // SAFETY: the handle is live for the call. The input pointer addresses
-    // `input`, which is `input.len()` readable bytes and outlives the call;
-    // the output pointer addresses `reply`, which is `reply.len()` writable
-    // bytes and likewise outlives it — both lengths come from those very
-    // slices, so neither can disagree with its buffer. `returned` is a live
-    // `u32` slot. The overlapped pointer is null, which for a synchronous
-    // handle means the call does not return until the buffers are no longer
-    // in use, so nothing is retained.
+    // SAFETY: the handle is open for the call. Each pointer goes with the
+    // length of the slice it comes from, `input` to be read and `reply` to be
+    // written, and both outlive the call. `returned` is a live `u32`. The
+    // overlapped pointer is null, so the call is synchronous and keeps none of
+    // them.
     let ok = unsafe {
         DeviceIoControl(
             file.as_raw_handle().cast(),
@@ -277,13 +257,8 @@ fn read_i64(buffer: &[u8], offset: usize) -> Option<i64> {
     Some(i64::from_le_bytes(bytes.try_into().ok()?))
 }
 
-/// Highest physical drive index probed.
-///
-/// Windows numbers drives from zero with no gaps in practice, but a machine
-/// with many enclosures can reach into the dozens. The probe stops at this
-/// index rather than at the first miss, so one absent number does not hide the
-/// drives above it; each probe is a handle open that costs microseconds
-/// (`M-DOCUMENTED-MAGIC`).
+/// Highest drive number tried. All of them are, because a missing number does
+/// not mean that the ones above it are missing. Each costs one open.
 const MAX_PHYSICAL_DRIVE: u32 = 64;
 
 /// Bytes of the `VOLUME_DISK_EXTENTS` head, before its extent array.
@@ -292,18 +267,13 @@ const EXTENTS_HEAD_BYTES: usize = size_of::<VOLUME_DISK_EXTENTS>();
 /// Bytes of one `DISK_EXTENT` record.
 const EXTENT_BYTES: usize = size_of::<DISK_EXTENT>();
 
-/// Disk extents one volume may report before the rest are ignored.
-///
-/// A volume spanning more disks than this is a storage-space or dynamic-disk
-/// arrangement Argos does not recover from; reading the first few still
-/// attributes it to a disk for the mount warning (A-BOUNDED-ALLOC).
+/// Most disks one volume may say it lies on. One on more than this is a storage
+/// space, and the first few are enough to warn that it is mounted
+/// (`A-BOUNDED-ALLOC`).
 const MAX_VOLUME_EXTENTS: usize = 16;
 
-/// UTF-16 code units in the volume-name buffer.
-///
-/// `cchBufferLength` counts code units, not bytes, which is why the buffer is
-/// `[u16; _]` and this is passed unscaled. `MAX_PATH` is 260, so the `u32` the
-/// calls take cannot truncate it.
+/// Length of the buffer for a volume name, in UTF-16 units, which is what the
+/// calls count.
 const VOLUME_NAME_UNITS: u32 = MAX_PATH;
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
@@ -328,8 +298,8 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
                 .collect(),
             path,
             kind: NodeKind::WholeDisk,
-            // Both need a `GENERIC_READ` handle, which needs Administrator.
-            // Enumeration must work without it.
+            // Both take a handle that can read, and so an administrator. The
+            // list must not.
             capacity_bytes: None,
             class: DeviceClass::Unknown,
             trim: TrimState::Unknown,
@@ -371,9 +341,8 @@ fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
     indices.iter().map(|index| windows_drive(*index)).collect()
 }
 
-/// Whether drive `index` is an image file attached as one.
-///
-/// Its file is on another drive, and this query does not say which.
+/// Whether drive `index` is an image file attached as one. Its file is on
+/// another drive, and this request does not say which.
 fn is_image(index: u32) -> bool {
     let Some(handle) = query_handle(&windows_drive(index)) else {
         return false;
@@ -407,9 +376,8 @@ fn read_volumes() -> Vec<Volume> {
     let mut volumes = Vec::new();
     let mut name = [0_u16; VOLUME_NAME_UNITS as usize];
 
-    // SAFETY: `name` is a live buffer of exactly the length passed. The call
-    // writes a null-terminated name into it and returns a search handle or the
-    // sentinel.
+    // SAFETY: `name` is a live buffer of the length passed. The call writes a
+    // null-terminated name into it and returns a search handle or the sentinel.
     let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), VOLUME_NAME_UNITS) };
     if search == INVALID_HANDLE_VALUE || search.is_null() {
         return volumes;
@@ -419,15 +387,15 @@ fn read_volumes() -> Vec<Volume> {
         if let Some(volume) = describe_volume(&name) {
             volumes.push(volume);
         }
-        // SAFETY: `search` is the live handle from `FindFirstVolumeW`, not yet
-        // closed; `name` is a live buffer of exactly the length passed.
+        // SAFETY: `search` is the open handle from `FindFirstVolumeW`, and
+        // `name` a live buffer of the length passed.
         let more = unsafe { FindNextVolumeW(search, name.as_mut_ptr(), VOLUME_NAME_UNITS) };
         if more == 0 {
             break;
         }
     }
-    // SAFETY: `search` is the live handle from `FindFirstVolumeW` and is not
-    // used again after this call.
+    // SAFETY: `search` is the open handle from `FindFirstVolumeW`, and is not
+    // used again.
     unsafe { FindVolumeClose(search) };
     volumes
 }
@@ -439,8 +407,8 @@ fn describe_volume(name: &[u16]) -> Option<Volume> {
         return None;
     }
 
-    // `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` needs the name without its
-    // trailing backslash; `GetVolumePathNamesForVolumeNameW` needs it with.
+    // This request takes the name without its backslash, and
+    // `GetVolumePathNamesForVolumeNameW` with it.
     let disks = volume_disks(Path::new(text.trim_end_matches('\\')));
     Some(Volume {
         mount_points: volume_mount_points(&text),
@@ -456,18 +424,15 @@ fn volume_disks(path: &Path) -> Vec<u32> {
         return Vec::new();
     };
 
-    // `VOLUME_DISK_EXTENTS` is variable-length: a count followed by that many
-    // `DISK_EXTENT`s. The buffer is sized for the cap above, and every field
-    // is read out explicitly at its own offset rather than transmuted — the
-    // same discipline every on-disk structure in this workspace follows.
+    // `VOLUME_DISK_EXTENTS` is a count and as many `DISK_EXTENT`s. Each field
+    // is read at its offset.
     let mut buffer = vec![0_u8; EXTENTS_HEAD_BYTES + MAX_VOLUME_EXTENTS * EXTENT_BYTES];
     let mut returned: u32 = 0;
 
-    // SAFETY: the handle is live for the call. The input pointer is null with
-    // a zero length, which this request takes. The output pointer addresses
-    // `buffer`, which is exactly the number of writable bytes passed and
-    // outlives the call; `returned` is a live `u32` slot. The overlapped
-    // pointer is null, so the call is synchronous and retains nothing.
+    // SAFETY: the handle is open for the call. The input is null with a length
+    // of zero, which this request takes. The output is `buffer` with its own
+    // length, and outlives the call; `returned` is a live `u32`. The overlapped
+    // pointer is null, so the call is synchronous and keeps none of them.
     let ok = unsafe {
         DeviceIoControl(
             handle.as_raw_handle().cast(),
@@ -480,9 +445,8 @@ fn volume_disks(path: &Path) -> Vec<u32> {
             std::ptr::null_mut(),
         )
     };
-    // A driver that answered less than the head has answered a different
-    // question; the rest of the buffer is the zeros it started as, and reading
-    // an extent count out of those would attribute the volume to disk zero.
+    // A count read from an answer that short would be the zeros of the buffer,
+    // and put the volume on disk zero.
     if ok == 0 || (returned as usize) < EXTENTS_HEAD_BYTES {
         return Vec::new();
     }
@@ -506,9 +470,8 @@ fn volume_mount_points(volume: &str) -> Vec<String> {
     let mut buffer = vec![0_u16; 1024];
     let mut needed: u32 = 0;
 
-    // SAFETY: both pointers address live buffers; the length passed is exactly
-    // `buffer`'s length and `needed` is a live `u32` slot. The name is a
-    // null-terminated UTF-16 string outliving the call.
+    // SAFETY: the name is a null-terminated UTF-16 string, and `buffer` goes
+    // with its own length; both outlive the call. `needed` is a live `u32`.
     let ok = unsafe {
         GetVolumePathNamesForVolumeNameW(
             wide_name.as_ptr(),
@@ -520,9 +483,8 @@ fn volume_mount_points(volume: &str) -> Vec<String> {
     if ok == 0 {
         return Vec::new();
     }
-    // The reply is a sequence of null-terminated strings ending in an empty
-    // one. A volume with no mount point — an unlettered recovery partition —
-    // yields nothing, which is the correct answer.
+    // Null-terminated strings, and an empty one at the end. A volume that is
+    // mounted nowhere has none.
     buffer
         .split(|unit| *unit == 0)
         .take_while(|part| !part.is_empty())
@@ -534,9 +496,9 @@ fn volume_mount_points(volume: &str) -> Vec<String> {
 fn volume_is_read_only(volume: &str) -> bool {
     let wide_name = wide(volume);
     let mut flags: u32 = 0;
-    // SAFETY: the name is a null-terminated UTF-16 string outliving the call.
-    // Every buffer pointer is null with a zero length, which the API takes for
-    // the fields the caller does not want; `flags` is a live `u32` slot.
+    // SAFETY: the name is a null-terminated UTF-16 string that outlives the
+    // call. The buffers are null with a length of zero, which is documented for
+    // what a caller does not want, and `flags` is a live `u32`.
     let ok = unsafe {
         GetVolumeInformationW(
             wide_name.as_ptr(),

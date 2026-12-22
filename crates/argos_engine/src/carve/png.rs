@@ -1,12 +1,10 @@
-//! PNG validation state machine (ISO 15948 / RFC 2083).
+//! The walk that validates a PNG (ISO 15948, RFC 2083).
 //!
-//! Walks a candidate as signature → `IHDR` → chunk sequence → `IEND`. Every
-//! chunk length is bounds-checked, every chunk CRC32 is verified, `IHDR`
-//! dimensions and bit-depth/colour combinations are checked against the
-//! specification, and the concatenated `IDAT` zlib stream is inflated
-//! incrementally — output is discarded, capped, and never buffered whole, so
-//! a crafted stream cannot balloon memory. The first violation becomes a
-//! [`Verdict::Corrupt`] carrying the exact fragmentation point.
+//! It goes through a candidate as signature, `IHDR`, chunks, `IEND`. The length
+//! and the CRC of every chunk are checked, and so are the size and the colour
+//! type of `IHDR`. The `IDAT` stream is inflated as it goes by and dropped, up
+//! to a limit, so that no crafted stream can fill the memory. The first
+//! violation is a [`Verdict::Corrupt`] with its position.
 
 use std::io::{Read, Seek};
 
@@ -16,33 +14,26 @@ use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use super::{Bytes, PNG_SIGNATURE, Scratch, Verdict};
 use crate::finding::{ByteOffset, MediumError};
 
-/// Largest chunk data length the spec allows (2^31 − 1). Source: ISO 15948
-/// §5.3: "length … must not exceed 2^31 − 1 bytes".
+/// Largest chunk the format allows. Source: ISO 15948 §5.3.
 const MAX_CHUNK_BYTES: u32 = 0x7FFF_FFFF;
 
-/// Sanity cap on either image dimension. Far beyond any camera or scanner
-/// output (gigapixel panoramas stay under ~200 000 px on a side); a corrupt
-/// `IHDR` past this is rejected instead of driving huge inflate budgets.
+/// Largest width or height taken seriously. Panoramas of gigapixels stay under
+/// 200,000 pixels on a side.
 const MAX_DIMENSION: u32 = 1_000_000;
 
-/// Cap on total decompressed `IDAT` output. Bounds validation CPU/time on a
-/// crafted high-ratio stream; 1 GiB exceeds the raw size of any plausible
-/// photograph this tool targets.
+/// Most `IDAT` output inflated, more than any photograph decompresses to. It
+/// bounds the time a crafted stream can take.
 const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Bytes of chunk data processed per step; matches the cursor refill size so
-/// each step is one buffered read.
+/// Bytes of a chunk taken per step: one refill of the reader.
 const PIECE_BYTES: usize = 64 * 1024;
 
-/// Validates the PNG candidate starting at `start`.
-///
-/// Consumes at most `limit - start` bytes of `src`; the caller caps `limit`
-/// at the medium end and [`super::MAX_IMAGE_BYTES`].
+/// Validates the PNG at `start`, reading at most `limit - start` bytes.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails. Structural violations are
-/// a [`Verdict::Corrupt`], not an error — corruption is the expected input.
+/// Fails when `src` cannot be read. A violation of the format is a
+/// [`Verdict::Corrupt`].
 pub fn validate<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -68,8 +59,8 @@ pub fn validate<R: Read + Seek>(
         return Ok(corrupt(bytes.pos()));
     };
 
-    // Decompressed cap: twice the non-interlaced raw size covers the Adam7
-    // per-pass filter-byte overhead with margin.
+    // Twice the size without interlacing covers the filter bytes that Adam7
+    // adds.
     let Some(inflate_cap) = ihdr
         .raw_bytes()
         .and_then(|raw| raw.checked_mul(2))
@@ -144,8 +135,8 @@ fn walk_chunks<R: Read + Seek>(
             remaining -= take;
         }
         if !check_crc(bytes, crc)? {
-            // A CRC mismatch cannot localize the damage inside the chunk; the
-            // chunk data start is the earliest offset corruption may begin.
+            // A CRC cannot tell where in the chunk the damage is, so it may
+            // begin with the data.
             return Ok(corrupt(data_start));
         }
 
@@ -179,9 +170,8 @@ fn read_chunk_header<R: Read + Seek>(
     }))
 }
 
-/// Feeds one piece of `IDAT` data through the inflater, discarding output.
-/// On failure returns the offset *within this piece* where inflation stopped,
-/// so the caller can report the exact fragmentation point.
+/// Inflates one piece of `IDAT` data and drops the output. On failure returns
+/// the offset within the piece where it stopped.
 fn feed_inflater(
     inflater: &mut InflateState,
     mut input: &[u8],
@@ -217,21 +207,16 @@ fn feed_inflater(
     Ok(())
 }
 
-/// Pixel dimensions the candidate's `IHDR` declares, without validating the
-/// rest of it.
+/// Pixel dimensions the `IHDR` declares, without validating the rest.
 ///
-/// A frame states its size before its data, so what a candidate claims to be
-/// is known for the cost of thirty-three bytes. That is what lets a search
-/// spend its budget on photograph-sized frames: a used disk holds two orders
-/// of magnitude more cache entries and icons than pictures, and no reassembly
-/// of a 48x48 icon could produce anything but the icon it already is.
-///
-/// `None` when the signature or the `IHDR` does not verify — including its
-/// CRC, so a coincidence does not get to state a size.
+/// It costs thirty-three bytes, which lets a search spend its budget on frames
+/// the size of photographs: a used disk holds two orders of magnitude more
+/// icons and cache entries. `None` when the signature or the CRC of the `IHDR`
+/// does not match.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub(super) fn header_dimensions<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -246,10 +231,9 @@ pub(super) fn header_dimensions<R: Read + Seek>(
     Ok(ihdr.map(|ihdr| (ihdr.width, ihdr.height)))
 }
 
-/// Reads the `IHDR` chunk, which must follow the signature.
-///
-/// `None` when it is anything else, declares an image the specification does
-/// not allow, or does not match its CRC; the cursor stands past what was read.
+/// Reads the `IHDR` chunk, which must follow the signature. `None` when it is
+/// anything else, declares an image the format does not allow, or does not
+/// match its CRC.
 fn read_ihdr<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<Ihdr>, MediumError> {
     match read_chunk_header(bytes)? {
         Some(ChunkHeader { length, kind }) if &kind == b"IHDR" && length == IHDR_BYTES => {}
@@ -338,8 +322,8 @@ impl Ihdr {
         }
     }
 
-    /// Raw (decompressed, non-interlaced) image size: per row, the pixel bits
-    /// rounded up to bytes plus one filter byte.
+    /// Size of the image decompressed: per row, one filter byte and the bits of
+    /// the pixels rounded up to bytes.
     fn raw_bytes(&self) -> Option<u64> {
         let row_bits = u64::from(self.width)
             .checked_mul(self.channels())?

@@ -49,7 +49,7 @@ const MAX_CHECKPOINTS: u32 = 32;
 /// Maximum child blocks queued during one tree walk, and maximum records of
 /// each kind kept from one checkpoint. Both bound the memory and the time a
 /// crafted tree can demand independently of any on-disk count
-/// (A-BOUNDED-ALLOC, A-UNTRUSTED-ONDISK).
+/// (`A-BOUNDED-ALLOC`, `A-UNTRUSTED-ONDISK`).
 const MAX_QUEUED: usize = 8192;
 const MAX_RECORDS: usize = 1 << 16;
 

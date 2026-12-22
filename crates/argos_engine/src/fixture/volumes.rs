@@ -1,19 +1,22 @@
-//! Synthetic filesystem-image builders (`test-util` only).
+//! Synthetic file system images (`test-util` only).
 //!
-//! Each builder produces a structurally valid volume with a known deleted
-//! file, plus helpers for the corrupt variants every parser must survive:
-//! truncation, overflowed length/count fields, cycled cross-references and
-//! zero-fill. Content is synthetic — never real files.
+//! Each builder makes a valid volume with one deleted file that is known, and
+//! there are helpers to corrupt it: truncation, fields with too large a length
+//! or count, references in a circle. The contents are made up.
+//!
+//! What cannot be built as asked is a mistake in the test, and panics.
 #![expect(
     clippy::cast_possible_truncation,
-    reason = "fixture layouts are fixed compile-time constants that fit their on-disk fields, \
-              and byte patterns intentionally wrap"
+    reason = "the layouts are constants that fit their fields, and the byte patterns wrap"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "every builder here panics on what it cannot build, as the module says"
 )]
 
 use crate::fs::apfs::fletcher64;
 
-/// Sector size every builder addresses in. 512 bytes is the addressing unit
-/// of raw images this tool ingests.
+/// Sector size every builder addresses in.
 pub const SECTOR: usize = 512;
 
 /// A byte medium under construction.
@@ -32,10 +35,6 @@ impl Image {
     }
 
     /// Writes `bytes` at `offset`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the write runs past the end, with the values.
     #[must_use]
     pub fn with(mut self, offset: usize, bytes: &[u8]) -> Self {
         assert!(
@@ -74,9 +73,9 @@ pub struct FilePlan {
     pub name: String,
     /// File content, in file order.
     pub content: Vec<u8>,
-    /// Where the content lives in the image: (absolute offset, length) in
-    /// file order. One part for a contiguous file, several for a fragmented
-    /// one — the case filesystem metadata exists to describe.
+    /// Where the content lies in the image, as (absolute offset, length) in the
+    /// order of the file: one part when it is contiguous, several when it is
+    /// not.
     pub parts: Vec<(usize, usize)>,
 }
 
@@ -91,12 +90,8 @@ impl FilePlan {
         }
     }
 
-    /// A file whose content is split across `parts`, given as (absolute
-    /// offset, length) pairs in file order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `parts` is empty.
+    /// A file whose content lies in `parts`, as (absolute offset, length) in
+    /// the order of the file.
     #[must_use]
     pub fn fragmented(name: &str, parts: &[(usize, usize)]) -> Self {
         assert!(!parts.is_empty(), "a file plan needs at least one part");
@@ -108,12 +103,8 @@ impl FilePlan {
         }
     }
 
-    /// Replaces the generated pattern with specific bytes — a real image, for
-    /// tests that follow the content all the way out of the pipeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `content` is exactly as long as the plan's parts.
+    /// Gives the file this content, which must be as long as its parts: a real
+    /// image, for tests that follow it to the end of a scan.
     #[must_use]
     pub fn with_content(mut self, content: Vec<u8>) -> Self {
         let planned: usize = self.parts.iter().map(|&(_, len)| len).sum();
@@ -167,12 +158,8 @@ pub fn mbr(start_lba: u32, sectors: u32, type_byte: u8) -> Vec<u8> {
     sector
 }
 
-/// A GPT-partitioned image of `len` bytes covering the given inclusive LBA
-/// ranges, written with primary and backup headers.
-///
-/// # Panics
-///
-/// Panics if `len` is not a multiple of the sector size.
+/// A GPT disk of `len` bytes with a partition for each inclusive range of LBAs,
+/// and both copies of its header.
 #[must_use]
 pub fn gpt_image(len: usize, partitions: &[std::ops::RangeInclusive<u64>]) -> Vec<u8> {
     assert!(
@@ -215,15 +202,11 @@ pub fn gpt_image(len: usize, partitions: &[std::ops::RangeInclusive<u64>]) -> Ve
         .into_bytes()
 }
 
-/// Recomputes both checksums of the GPT whose header sits at `at` in `image`:
-/// the one over the entry array the header points at, then the header's own.
+/// Recomputes both checksums of the GPT whose header lies at `at` in `image`:
+/// that of the entries it points at, then its own.
 ///
-/// An array the header puts outside the image keeps the checksum it had, and
-/// so does a header that claims more than its sector.
-///
-/// # Panics
-///
-/// Panics if `at` does not leave a whole sector in `image`.
+/// Entries outside the image keep the checksum they had, and so does a header
+/// that claims more than its sector.
 pub fn gpt_reseal(image: &mut [u8], at: usize) {
     let field = |image: &[u8], offset: usize| {
         let raw = &image[at + offset..at + offset + 4];
@@ -267,15 +250,8 @@ pub const NTFS_CLUSTER: usize = 4096;
 /// Bytes per MFT record in NTFS fixtures.
 const NTFS_RECORD: usize = 1024;
 
-/// An NTFS volume of `len` bytes whose `$MFT` holds one deleted file.
-///
-/// The `$MFT` sits at `mft_offset` (volume-relative); the file's content is
-/// placed at `file.offset` (image-absolute) and described by a non-resident
-/// `$DATA` run.
-///
-/// # Panics
-///
-/// Panics if the layout does not fit the requested length.
+/// An NTFS volume of `len` bytes whose `$MFT`, at `mft_offset` in the volume,
+/// holds one deleted file with a non-resident `$DATA`.
 #[must_use]
 pub fn ntfs_volume(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
     assert!(
@@ -311,9 +287,8 @@ pub fn ntfs_volume(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
     file.place(
         Image::new(len)
             .with(0, &boot)
-            // The copy NTFS keeps in the volume's last sector. A fixture
-            // without it is not an NTFS volume, and a sweep that tests every
-            // sector meets both — which is the case that has to work.
+            // The copy of the boot sector, which a sweep that looks at every
+            // sector meets as well.
             .with(len - SECTOR, &boot)
             .with(mft_offset, &mft_record)
             .with(mft_offset + NTFS_RECORD, &deleted),
@@ -321,17 +296,11 @@ pub fn ntfs_volume(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
     .into_bytes()
 }
 
-/// An NTFS volume whose deleted file keeps half its runs in an extension
-/// record, named by an `$ATTRIBUTE_LIST`.
+/// An NTFS volume whose deleted file keeps half of its runs in another record,
+/// which an `$ATTRIBUTE_LIST` names. `file` needs two parts or more.
 ///
-/// The shape NTFS gives a file whose run list outgrew one MFT record, which
-/// happens to the most heavily fragmented files on a volume. A recovery that
-/// reads only the base record reports the file truncated at whatever fitted.
-///
-/// # Panics
-///
-/// Panics if the volume cannot hold the layout, or if the plan has fewer than
-/// two parts — there would be nothing to split across records.
+/// NTFS writes this when a run list outgrows one record, so it is the most
+/// fragmented files that need it.
 #[must_use]
 pub fn ntfs_volume_with_attribute_list(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
     assert!(
@@ -378,8 +347,8 @@ pub fn ntfs_volume_with_attribute_list(len: usize, mft_offset: usize, file: &Fil
     .into_bytes()
 }
 
-/// A deleted-file record whose `$ATTRIBUTE_LIST` names `extensions` as holding
-/// the rest of its unnamed `$DATA`.
+/// The record of a deleted file whose `$ATTRIBUTE_LIST` says that `extensions`
+/// hold the rest of its unnamed `$DATA`.
 #[must_use]
 pub fn ntfs_record_with_attribute_list(
     name: &str,
@@ -388,16 +357,15 @@ pub fn ntfs_record_with_attribute_list(
     extensions: &[u64],
 ) -> Vec<u8> {
     let mut record = ntfs_record(false, Some(name), 0, Some(runs), size);
-    // Rebuild with the list spliced in: the attribute walk stops at the end
-    // marker, so the list has to sit before it.
+    // The list has to come before the marker that ends the attributes.
     let usa_at = 48_usize;
     let usa_count = NTFS_RECORD / SECTOR + 1;
     unapply_fixups(&mut record, usa_at, usa_count);
     let end = u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize - 8;
 
     let mut list = Vec::new();
-    // One entry per extension: type $DATA, starting VCN 1, base reference the
-    // extension record. Source: NTFS on-disk $ATTRIBUTE_LIST layout.
+    // An entry for each: type `$DATA`, first VCN 1, and the record that holds
+    // it.
     for &record_number in extensions {
         let mut entry = vec![0_u8; 32];
         entry[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
@@ -415,8 +383,8 @@ pub fn ntfs_record_with_attribute_list(
     record
 }
 
-/// An NTFS boot sector for a volume of `len` bytes with its `$MFT` at
-/// `mft_offset` (a multiple of the cluster size).
+/// The NTFS boot sector of a volume of `len` bytes whose `$MFT` lies at
+/// `mft_offset`, a multiple of the cluster size.
 #[must_use]
 pub fn ntfs_boot_sector(len: usize, mft_offset: usize) -> Vec<u8> {
     let mut sector = vec![0_u8; SECTOR];
@@ -432,11 +400,11 @@ pub fn ntfs_boot_sector(len: usize, mft_offset: usize) -> Vec<u8> {
     sector
 }
 
-/// One `FILE` record with update-sequence fixups applied.
+/// One `FILE` record with its update sequence applied, marked deleted unless
+/// `in_use`.
 ///
-/// `in_use` false marks the record deleted. When `runs` is given the `$DATA`
-/// attribute is non-resident with `size` as its real size; otherwise the
-/// record has no content stream.
+/// With `runs`, its `$DATA` is non-resident and `size` long. Without, it has
+/// none.
 #[must_use]
 pub fn ntfs_record(
     in_use: bool,
@@ -488,11 +456,8 @@ pub fn ntfs_record(
     record
 }
 
-/// A `FILE` record for `$UsnJrnl`, whose change journal is a named `$DATA`
-/// stream rather than the file's own content.
-///
-/// The shape a reader has to handle to reach a change journal at all: the
-/// unnamed `$DATA` is empty, and everything is in the alternate stream.
+/// The `FILE` record of `$UsnJrnl`: its unnamed `$DATA` is empty, and the
+/// journal is in the one named `stream`.
 #[must_use]
 pub fn ntfs_usn_record(stream: &str, runs: &[u8], size: u64) -> Vec<u8> {
     let mut record = vec![0_u8; NTFS_RECORD];
@@ -582,8 +547,7 @@ fn push_nonresident_data(record: &mut [u8], at: usize, runs: &[u8], size: u64) -
     at + len
 }
 
-/// A deleted `FILE` record whose `$DATA` is resident — the common shape for
-/// files under a few hundred bytes, whose content lives inside the record.
+/// The record of a deleted file small enough to lie inside it.
 #[must_use]
 pub fn ntfs_record_resident(name: &str, payload: &[u8]) -> Vec<u8> {
     let mut record = vec![0_u8; NTFS_RECORD];
@@ -621,12 +585,7 @@ pub fn ntfs_record_resident(name: &str, payload: &[u8]) -> Vec<u8> {
     record
 }
 
-/// The byte offset of a resident `$DATA` payload within a record built by
-/// [`ntfs_record_resident`], so a test can state where the bytes really are.
-///
-/// # Panics
-///
-/// Panics if `payload` is not present in `record`.
+/// Where `payload` lies in a record of [`ntfs_record_resident`].
 #[must_use]
 pub fn resident_payload_offset(record: &[u8], payload: &[u8]) -> usize {
     record
@@ -658,8 +617,7 @@ fn min_le_bytes(value: u64) -> Vec<u8> {
     while bytes.len() > 1 && bytes[bytes.len() - 1] == 0 {
         bytes.pop();
     }
-    // A high bit set would read as negative in the signed offset field; the
-    // length field is unsigned, so only trailing zeros are trimmed here.
+    // A length has no sign, so a high bit needs no byte more.
     bytes
 }
 
@@ -690,8 +648,8 @@ fn apply_fixups(record: &mut [u8], usa_at: usize, usa_count: usize) {
     }
 }
 
-/// Puts back the bytes an update sequence array replaced, so a finished record
-/// can be edited and fixed up again.
+/// Puts back the bytes an update sequence replaced, so that a finished record
+/// can be edited and sealed again.
 fn unapply_fixups(record: &mut [u8], usa_at: usize, usa_count: usize) {
     for index in 1..usa_count {
         let tail = index * SECTOR - 2;
@@ -709,8 +667,8 @@ pub fn ntfs_indx(entries: &[(&str, u64)]) -> Vec<u8> {
     let usa_count = (NTFS_RECORD / SECTOR + 1) as u16;
     buf[4..6].copy_from_slice(&usa_at.to_le_bytes());
     buf[6..8].copy_from_slice(&usa_count.to_le_bytes());
-    // Index header at 0x18; entries start at 0x40, clear of the update
-    // sequence array at 0x28.
+    // The index header is at 0x18, and the entries begin at 0x40, after the
+    // update sequence at 0x28.
     buf[0x18..0x1C].copy_from_slice(&0x28_u32.to_le_bytes());
 
     let mut at = 0x40_usize;
@@ -769,17 +727,13 @@ const EXT4_INODES_PER_GROUP: u32 = 16;
 /// Bytes per inode in ext4 fixtures.
 const EXT4_INODE_BYTES: u16 = 128;
 
-/// An ext4 volume of `len` bytes whose journal holds a stale inode-table
-/// block describing `file` as deleted.
-///
-/// # Panics
-///
-/// Panics if the fixed fixture layout does not fit `len`.
+/// An ext4 volume of `len` bytes whose journal holds an older copy of an inode
+/// table block, with `file` deleted in it.
 #[must_use]
 pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    // Layout (blocks of 1 KiB): 0 boot, 1 superblock, 2 group descriptors,
-    // 3 inode table, 4 journal inode table copy, 5.. journal blocks,
-    // then file content.
+    // Blocks of 1 KiB: 0 boot, 1 superblock, 2 group descriptors, 3 inode
+    // table, 4 its copy in the journal, 5 and on the rest of the journal, then
+    // content.
     const INODE_TABLE_BLOCK: u64 = 3;
     const JOURNAL_DESC_BLOCK: u64 = 8;
     const JOURNAL_DATA_BLOCK: u64 = 9;
@@ -793,8 +747,7 @@ pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     let mut gdt = vec![0_u8; EXT4_BLOCK];
     gdt[8..12].copy_from_slice(&u32::try_from(INODE_TABLE_BLOCK).unwrap_or(0).to_le_bytes());
 
-    // The journal inode (8) lives in the live inode table; its extent tree
-    // points at the journal blocks.
+    // The live table holds the journal's own inode, 8.
     let mut inode_table = vec![0_u8; EXT4_BLOCK];
     let journal_inode = ext4_inode_with_extents(
         0x8000,
@@ -809,9 +762,7 @@ pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     let root_slot = usize::from(EXT4_INODE_BYTES);
     inode_table[root_slot..root_slot + root.len()].copy_from_slice(&root);
 
-    // The journal's descriptor block maps the following data block onto the
-    // live inode table; that data block is a *stale copy* holding the deleted
-    // file's inode with its extent tree intact.
+    // Says that the next block of the journal is a copy of the inode table.
     let descriptor = jbd2_descriptor(&[INODE_TABLE_BLOCK]);
     let mut stale = vec![0_u8; EXT4_BLOCK];
     let extents: Vec<(u64, u16)> = file
@@ -831,8 +782,6 @@ pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
         file.content.len() as u64,
         &extents,
     );
-    // The journalled copy is one inode-table block; place the deleted inode
-    // in a slot inside it (a 1 KiB block holds 8 inodes of 128 bytes).
     let deleted_slot = 5 * usize::from(EXT4_INODE_BYTES);
     stale[deleted_slot..deleted_slot + deleted.len()].copy_from_slice(&deleted);
 
@@ -845,15 +794,9 @@ pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     file.place(image).into_bytes()
 }
 
-/// An ext4 volume whose deleted file's extent tree is one index level deep.
-///
-/// The same journal-mined recovery as [`ext4_volume`], but with the inode's
-/// extents pushed out into a leaf block — the shape ext4 gives a file with more
-/// extents than fit in the inode, which is a heavily fragmented one.
-///
-/// # Panics
-///
-/// Panics if the volume is too small to hold the layout.
+/// [`ext4_volume`] with the extents of the file in a leaf block, one level
+/// below its inode. That is where a file with more than four extents keeps
+/// them.
 #[must_use]
 pub fn ext4_volume_deep_extents(len: usize, file: &FilePlan) -> Vec<u8> {
     const INODE_TABLE_BLOCK: u64 = 3;
@@ -923,9 +866,8 @@ pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
     const BLOCKS_PER_GROUP: u32 = 8192;
     let blocks = u32::try_from(blocks).unwrap_or(u32::MAX);
     let mut sb = vec![0_u8; EXT4_BLOCK];
-    // The counts have to agree the way mke2fs writes them, or the anchor
-    // validator is right to reject this: one inode count per group, and the
-    // first data block that a 1 KiB block size implies.
+    // These agree with each other as `mke2fs` writes them, or the anchor would
+    // be refused.
     let groups = blocks.div_ceil(BLOCKS_PER_GROUP);
     sb[0..4].copy_from_slice(&(groups * EXT4_INODES_PER_GROUP).to_le_bytes());
     sb[4..8].copy_from_slice(&blocks.to_le_bytes());
@@ -939,10 +881,8 @@ pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
     sb
 }
 
-/// A backup superblock of the filesystem `primary` describes, for `group`.
-///
-/// Byte-identical to the primary but for the group number it carries, which is
-/// the only thing that says where the volume it belongs to really starts.
+/// The copy of `primary` that group `group` keeps. Only the group number in it
+/// differs, and says where the volume begins.
 #[must_use]
 pub fn ext4_backup_superblock(primary: &[u8], group: u16) -> Vec<u8> {
     let mut backup = primary.to_vec();
@@ -950,10 +890,8 @@ pub fn ext4_backup_superblock(primary: &[u8], group: u16) -> Vec<u8> {
     backup
 }
 
-/// The root directory inode every ext filesystem has at inode 2.
-///
-/// A fixture without one describes a filesystem that could not be mounted, and
-/// the anchor confirmation is right to refuse it.
+/// Inode 2, the root directory. A volume without one could not be mounted, and
+/// the anchor would be refused.
 #[must_use]
 fn ext4_root_inode() -> Vec<u8> {
     // Mode `S_IFDIR | 0755`, and the two links `.` and `..` give it.
@@ -1003,12 +941,8 @@ pub fn ext4_inode_with_extents(
     inode
 }
 
-/// An inode whose extent tree is one index level deep.
-///
-/// The shape ext4 gives a file with more extents than fit in its inode — a
-/// heavily fragmented one, which is exactly what a recovery is looking for.
-/// The index entries point at `leaf_blocks`, and [`ext4_extent_leaf`] builds
-/// what has to be written at each.
+/// An inode whose extent tree is one level deep: its entries point at
+/// `leaf_blocks`, which [`ext4_extent_leaf`] builds.
 #[must_use]
 fn ext4_inode_with_index(
     mode: u16,
@@ -1092,10 +1026,6 @@ fn jbd2_descriptor(targets: &[u64]) -> Vec<u8> {
 pub const FAT_CLUSTER: usize = 4096;
 
 /// A FAT32 volume of `len` bytes with `file` deleted in the root directory.
-///
-/// # Panics
-///
-/// Panics if the fixed fixture layout does not fit `len`.
 #[must_use]
 pub fn fat32_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     const RESERVED_SECTORS: usize = 32;
@@ -1113,15 +1043,8 @@ pub fn fat32_volume(len: usize, file: &FilePlan) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A FAT32 volume whose deleted file sits in a subdirectory of the root.
-///
-/// The shape a person's own files actually have: the root holds folders, and
-/// the photographs are inside one of them. A recovery that reads only the root
-/// finds nothing here.
-///
-/// # Panics
-///
-/// Panics if the volume is too small to hold the layout.
+/// A FAT32 volume whose deleted file was in a folder of the root, as a person's
+/// files are.
 #[must_use]
 pub fn fat32_volume_with_subdirectory(len: usize, folder: &str, file: &FilePlan) -> Vec<u8> {
     const RESERVED_SECTORS: usize = 32;
@@ -1132,8 +1055,7 @@ pub fn fat32_volume_with_subdirectory(len: usize, folder: &str, file: &FilePlan)
         "fat32 fixture needs more than {len} bytes"
     );
     let boot = fat32_boot_sector(len);
-    // Cluster 2 is the root, cluster 3 the subdirectory; the file's content
-    // sits wherever the plan put it.
+    // The root is in cluster 2, and the folder in the next.
     let child_cluster = 3_u32;
     let child_at = data_start + (child_cluster as usize - 2) * FAT_CLUSTER;
     let root = fat_dir_subdirectory(folder, child_cluster);
@@ -1243,10 +1165,6 @@ fn fat_dir_deleted(name: &str, cluster: u32, size: u32) -> Vec<u8> {
 }
 
 /// An exFAT volume of `len` bytes with `file` deleted in the root directory.
-///
-/// # Panics
-///
-/// Panics if the fixed fixture layout does not fit `len`.
 #[must_use]
 pub fn exfat_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     const HEAP_SECTOR: usize = 64;
@@ -1315,11 +1233,7 @@ fn exfat_dir_deleted(name: &str, cluster: u32, size: u64) -> Vec<u8> {
 pub const APFS_BLOCK: usize = 4096;
 
 /// An APFS container of `len` bytes whose previous checkpoint still describes
-/// `file`, deleted in the newest checkpoint.
-///
-/// # Panics
-///
-/// Panics if the fixed fixture layout does not fit `len`.
+/// `file`, deleted in the newest one.
 #[must_use]
 pub fn apfs_container(len: usize, file: &FilePlan) -> Vec<u8> {
     // Block layout: 0 newest NXSB, 1 descriptor NXSB (older xid),
@@ -1360,8 +1274,8 @@ pub fn apfs_container(len: usize, file: &FilePlan) -> Vec<u8> {
     file.place(image).into_bytes()
 }
 
-/// A container superblock; `desc_base`/`desc_blocks` locate the checkpoint
-/// ring, `volume_oid` the volume this checkpoint's omap resolves.
+/// A container superblock. The checkpoints are at `desc_base` and take
+/// `desc_blocks`, and the object map of this one resolves `volume_oid`.
 #[must_use]
 fn apfs_nxsb(
     blocks: u64,
@@ -1462,8 +1376,7 @@ fn apfs_fs_tree(records: &[FsRecord]) -> Vec<u8> {
     btree_leaf(&entries)
 }
 
-/// An APFS filesystem tree whose index node points back at its own block —
-/// the crafted cycle a bounded walker must terminate on.
+/// An APFS tree whose index node points back at itself.
 #[must_use]
 pub fn apfs_cyclic_tree(self_block: u64) -> Vec<u8> {
     let key = vec![0_u8; 8];
@@ -1518,11 +1431,7 @@ fn btree_node(entries: &[(Vec<u8>, Vec<u8>)], leaf: bool) -> Vec<u8> {
     seal(block)
 }
 
-/// Recomputes the Fletcher-64 checksum of the APFS object at `at` in `image`.
-///
-/// # Panics
-///
-/// Panics if `at` does not leave a whole block in `image`.
+/// Recomputes the checksum of the APFS object at `at` in `image`.
 pub fn apfs_reseal(image: &mut [u8], at: usize) {
     let block = &mut image[at..at + APFS_BLOCK];
     let checksum = fletcher64(&block[8..]);
@@ -1537,11 +1446,7 @@ fn seal(mut block: Vec<u8>) -> Vec<u8> {
 
 // corrupt variants
 
-/// `bytes` truncated after `keep` bytes.
-///
-/// # Panics
-///
-/// Panics if `keep` exceeds the input length, with both values.
+/// `bytes` cut off after `keep` bytes.
 #[must_use]
 pub fn truncated(bytes: &[u8], keep: usize) -> Vec<u8> {
     assert!(
@@ -1553,10 +1458,6 @@ pub fn truncated(bytes: &[u8], keep: usize) -> Vec<u8> {
 }
 
 /// `bytes` with a little-endian `u16` written at `at`.
-///
-/// # Panics
-///
-/// Panics if the write runs past the end, with the values.
 #[must_use]
 pub fn with_u16_le(bytes: &[u8], at: usize, value: u16) -> Vec<u8> {
     assert!(
@@ -1570,10 +1471,6 @@ pub fn with_u16_le(bytes: &[u8], at: usize, value: u16) -> Vec<u8> {
 }
 
 /// `bytes` with a little-endian `u32` written at `at`.
-///
-/// # Panics
-///
-/// Panics if the write runs past the end, with the values.
 #[must_use]
 pub fn with_u32_le(bytes: &[u8], at: usize, value: u32) -> Vec<u8> {
     assert!(
@@ -1606,15 +1503,12 @@ pub const BTRFS_SUPERBLOCK_AT: usize = 0x1_0000;
 /// The filesystem identity every block of a fixture volume carries.
 const BTRFS_FSID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
 
-/// Logical address the fixture's metadata chunk starts at.
-///
-/// Deliberately different from its physical offset: a parser that treats
-/// logical addresses as physical ones reads the wrong bytes, and a fixture
-/// where the two coincide would not catch it.
+/// Logical address of the metadata chunk. It differs from the physical one, so
+/// that a reader that takes one for the other reads wrong bytes.
 const META_LOGICAL: u64 = 0x100_0000;
 
-/// Logical address the fixture's data chunk starts at. It maps to physical
-/// zero, so a file's planted offset is `DATA_LOGICAL + offset`.
+/// Logical address of the data chunk, which lies at physical zero: content at
+/// `offset` has the address `DATA_LOGICAL + offset`.
 const DATA_LOGICAL: u64 = 0x200_0000;
 
 /// Physical offset the fixture's metadata chunk starts at.
@@ -1623,10 +1517,8 @@ const META_PHYSICAL: u64 = 0x2_0000;
 /// Bytes the fixture's metadata chunk spans.
 const META_LENGTH: u64 = 0x4_0000;
 
-/// First offset a fixture volume's file content may occupy.
-///
-/// Everything below it is the superblock and the metadata chunk holding the
-/// trees, so content planted there would overwrite the metadata describing it.
+/// First offset the content of a file may have. The superblock and the trees
+/// lie below.
 pub const BTRFS_DATA_AT: usize = (META_PHYSICAL + META_LENGTH) as usize;
 
 /// Logical address of tree block `index` in the fixture's metadata chunk.
@@ -1642,54 +1534,32 @@ pub fn btrfs_node_offset(index: u64) -> usize {
 }
 
 /// A btrfs volume of `len` bytes whose previous generation still describes
-/// `file`, deleted in the newest.
+/// `file`, deleted in the newest. Its content must lie at [`BTRFS_DATA_AT`] or
+/// after.
 ///
-/// Block map, in the metadata chunk: 0 chunk tree, 1 current root tree,
-/// 2 current filesystem tree (empty), 3 past root tree, 4 past filesystem tree
-/// (holds `file`).
-///
-/// Content must be planted at or after [`BTRFS_DATA_AT`]: the metadata chunk
-/// holds the trees that describe the file, and a plan that overlapped it would
-/// overwrite its own metadata.
-///
-/// # Panics
-///
-/// Panics if the fixed fixture layout does not fit `len`, or if any part of
-/// `file` lands inside the metadata chunk, with the offending offset.
+/// Blocks of the metadata chunk: 0 chunk tree, 1 root tree, 2 file system tree
+/// (empty), 3 previous root tree, 4 previous file system tree, with `file` in
+/// it.
 #[must_use]
 pub fn btrfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     btrfs_image(len, file, BTRFS_PROFILE_SINGLE, 0)
 }
 
-/// A btrfs volume whose data chunk uses a striped profile.
-///
-/// `RAID0` puts part of every stripe on another device, which this scan cannot
-/// see, so the chunk must not be mapped at all and the file must yield nothing
-/// rather than bytes read from the wrong place.
-///
-/// # Panics
-///
-/// As [`btrfs_volume`].
+/// [`btrfs_volume`] with its data striped over two devices (`RAID0`). A part of
+/// it is not on this medium, so the file must not come back at all.
 #[must_use]
 pub fn btrfs_volume_striped_data(len: usize, file: &FilePlan) -> Vec<u8> {
     btrfs_image(len, file, BTRFS_PROFILE_RAID0, 0)
 }
 
-/// A btrfs volume whose deleted file has a compressed extent.
-///
-/// The bytes on the medium are then not the file's bytes, so the file must not
-/// be reported at all.
-///
-/// # Panics
-///
-/// As [`btrfs_volume`].
+/// [`btrfs_volume`] with a compressed extent. What is on the medium are not the
+/// bytes of the file, so it must not come back at all.
 #[must_use]
 pub fn btrfs_volume_compressed(len: usize, file: &FilePlan) -> Vec<u8> {
     btrfs_image(len, file, BTRFS_PROFILE_SINGLE, 1)
 }
 
-/// `BTRFS_BLOCK_GROUP_SYSTEM`, an unstriped profile. Source: btrfs block-group
-/// flags.
+/// `BTRFS_BLOCK_GROUP_SYSTEM`, which is not striped.
 const BTRFS_PROFILE_SINGLE: u64 = 1 << 1;
 
 /// `BTRFS_BLOCK_GROUP_RAID0`, which splits a stripe across devices.
@@ -1775,9 +1645,8 @@ fn btrfs_image(len: usize, file: &FilePlan, data_profile: u64, compression: u8) 
 
 /// A superblock copy for a volume of `total` bytes.
 ///
-/// `bytenr` is the physical offset this copy sits at, which is what a reader
-/// uses to work back to the volume's start; `backups` are the historical
-/// (generation, root-tree) pairs `super_roots` retains.
+/// `bytenr` is where in the volume this copy lies, and `backups` are the
+/// earlier (generation, root tree) pairs it keeps.
 #[must_use]
 pub fn btrfs_superblock(
     bytenr: u64,
@@ -1797,8 +1666,7 @@ pub fn btrfs_superblock(
     block[112..120].copy_from_slice(&total.to_le_bytes());
     block[144..148].copy_from_slice(&(BTRFS_SECTOR as u32).to_le_bytes());
     block[148..152].copy_from_slice(&(BTRFS_NODE as u32).to_le_bytes());
-    // csum_type 0 (crc32c) is already zero; dev_item.devid at 201, its
-    // total_bytes at 209.
+    // Of the device item: its number, and its size at 209.
     block[201..209].copy_from_slice(&1_u64.to_le_bytes());
     block[209..217].copy_from_slice(&total.to_le_bytes());
 
@@ -1820,8 +1688,8 @@ pub fn btrfs_superblock(
     btrfs_seal(block)
 }
 
-/// One (key, `btrfs_chunk`) pair as `sys_chunk_array` and the chunk tree store
-/// it, mapping `logical` to `physical` for `length` bytes.
+/// A chunk with its key, as the superblock and the chunk tree store it:
+/// `length` bytes at `logical` that lie at `physical`.
 #[must_use]
 fn btrfs_chunk_item(logical: u64, length: u64, physical: u64, profile: u64) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1853,8 +1721,7 @@ fn btrfs_chunk_tree(bytenr: u64, chunks: &[(u64, u64, u64, u64)]) -> Vec<u8> {
         .iter()
         .map(|&(logical, length, physical, profile)| {
             let item = btrfs_chunk_item(logical, length, physical, profile);
-            // The key is stored in the item header, so only the chunk body
-            // itself is the payload.
+            // The key goes into the header of the item.
             (256, 228, logical, item[17..].to_vec())
         })
         .collect();
@@ -1945,8 +1812,7 @@ fn btrfs_extent_item(logical: u64, bytes: u64) -> Vec<u8> {
     item
 }
 
-/// A filesystem tree whose interior node points back at its own block — the
-/// crafted cycle a bounded walker must terminate on.
+/// A tree whose interior node points back at itself.
 #[must_use]
 pub fn btrfs_cyclic_tree(bytenr: u64) -> Vec<u8> {
     let mut block = vec![0_u8; BTRFS_NODE];
@@ -1971,8 +1837,8 @@ fn btrfs_leaf(
 
     let mut block = vec![0_u8; BTRFS_NODE];
     btrfs_header(&mut block, bytenr, generation, owner, 0, items.len() as u32);
-    // Item descriptors grow forward from the header; their payloads grow
-    // backwards from the end of the block.
+    // The items grow from the front of the block and their contents from its
+    // end.
     let mut payload_at = BTRFS_NODE - HEADER;
     for (index, (objectid, key_type, key_offset, data)) in items.iter().enumerate() {
         let at = HEADER + index * ITEM;
@@ -1997,15 +1863,8 @@ fn btrfs_header(block: &mut [u8], bytenr: u64, generation: u64, owner: u64, leve
     block[100] = level;
 }
 
-/// Recomputes the CRC-32C of the superblock or tree block at `at` in `image`.
-///
-/// Editing a field of a checksummed block otherwise only ever tests the
-/// checksum; re-sealing is what makes the edit a *semantic* corruption the
-/// parser has to reject on its own terms.
-///
-/// # Panics
-///
-/// Panics if `at` does not leave a whole block in `image`.
+/// Recomputes the checksum of the superblock or tree block at `at` in `image`,
+/// so that an edited field reaches the reader.
 pub fn btrfs_reseal(image: &mut [u8], at: usize) {
     let end = at
         + if at == BTRFS_SUPERBLOCK_AT {

@@ -1,8 +1,7 @@
-//! Phase 3 exit criteria: per-filesystem fixture suites recover deleted files
-//! with names, timestamps and byte-accurate extents — contiguous and
-//! fragmented — and a double-reformatted image still yields the pre-format
-//! filesystem through the residue sweep. Damaged and self-referencing
-//! metadata is rejected or bounded, never misread.
+//! The file systems: deleted files come back with their names, times and the
+//! extents that hold their bytes, also from a volume a later format left
+//! behind. Damaged metadata, and metadata that points at itself, is refused or
+//! bounded and never misread.
 
 use std::io::Cursor;
 
@@ -29,11 +28,9 @@ fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
         .collect()
 }
 
-/// Asserts the recovery is byte-accurate: the claimed extents must hold, in
-/// file order, exactly the bytes that were planted.
-///
-/// This is the property the whole tool rests on. Comparing offsets alone
-/// would pass on a recovery pointing at the wrong physical bytes.
+/// Asserts that the claimed extents hold, in the order of the file, the bytes
+/// that were planted. Offsets alone would also match a recovery that points at
+/// the wrong bytes.
 fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[ByteRange]) {
     assert_eq!(extents, expect_extents(file), "claimed extents");
     let mut recovered = Vec::with_capacity(file.content.len());
@@ -193,22 +190,16 @@ fn ntfs_recovers_a_deleted_file_with_name_timestamps_and_extents() {
 
 #[test]
 fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
-    // NTFS keeps its boot sector twice: at the volume's first sector and at its
-    // last. A sweep that tests every sector meets both, and they are identical,
-    // so nothing in the bytes says which is which — only where the geometry
-    // they imply lands does.
-    //
-    // Read as a start, the copy puts the volume, and its `$MFT`, almost a
-    // volume's length past where they are. Every extent resolved from it points
-    // at unrelated bytes, and every orphaned record inside the real volume
-    // falls outside the range it reports — which is how a disk full of
-    // surviving metadata reports none of it.
+    // NTFS keeps its boot sector at the first sector of a volume and at the
+    // last, and the two are alike. Taken for a start, the copy puts the volume
+    // and its `$MFT` a volume's length past where they are, and none of its
+    // files would come back.
     let volume_len = 2 * 1024 * 1024;
     let planted_at = 8 * 1024 * 1024;
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
     let volume = ntfs_volume(volume_len, 64 * NTFS_CLUSTER, &file);
-    // Placed away from zero, so "the volume starts at the anchor" and "the
-    // volume starts at zero" cannot both be right by coincidence.
+    // Not at zero, where "it starts at the anchor" and "it starts at zero"
+    // would be the same.
     let image = Image::new(16 * 1024 * 1024)
         .with(planted_at, &volume)
         .into_bytes();
@@ -248,10 +239,8 @@ fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
 
 #[test]
 fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
-    // The one thing on an NTFS volume that records *when* a file stopped
-    // existing. A `FILE` record keeps creation and modification times, not the
-    // moment of deletion — so a hundred files removed in one action are
-    // recognisable only here, as a hundred entries sharing a timestamp.
+    // The journal is the only place where NTFS records when a file was deleted:
+    // a hundred files removed at once are a hundred entries with one time.
     let volume_len = 2 * 1024 * 1024;
     let mft_at = 64 * NTFS_CLUSTER;
     let journal_at = 96 * NTFS_CLUSTER;
@@ -267,8 +256,8 @@ fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
         (journal.len() as u64).div_ceil(NTFS_CLUSTER as u64),
     )]);
 
-    // Record 0 is the $MFT; record 1 is $UsnJrnl, whose journal is the named
-    // stream rather than its own content.
+    // Record 0 is the `$MFT`, and record 1 `$UsnJrnl`, whose journal is a named
+    // stream.
     let mft_run = run_list(&[(mft_at as u64 / NTFS_CLUSTER as u64, 1)]);
     let mft_record = ntfs_record(true, None, 0, Some(&mft_run), NTFS_CLUSTER as u64);
     let usn_record = ntfs_usn_record("$J", &runs, journal.len() as u64);
@@ -302,8 +291,8 @@ fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
     assert_eq!(stamps.len(), 1, "a batch deletion shares one moment");
     assert!(stamps.iter().next().expect("a stamp").is_some());
 
-    // And each event points at where its record sat, which is what ties it to
-    // a recovery rather than to a name that happens to match.
+    // Each event points at its record, which ties it to a recovery better than
+    // a name.
     assert_eq!(
         events[0].source_object,
         (mft_at + 7 * 1024) as u64,
@@ -331,10 +320,9 @@ fn a_volume_without_a_change_journal_reports_no_events_rather_than_failing() {
 
 #[test]
 fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
-    // A sweep of a terabyte meets these in quantity: 512 bytes that satisfy the
-    // structural checks and describe a volume that is not there. Reporting one
-    // costs a scan the time to walk a `$MFT` of noise, and — worse — offers a
-    // geometry that orphaned records would be resolved against.
+    // A terabyte holds many sectors that look like a boot sector and describe
+    // no volume. Kept, one costs the walk of an `$MFT` of noise, and orphaned
+    // records would be placed by it.
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
     let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     // The boot sector alone, with no volume behind it.
@@ -359,9 +347,8 @@ fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
 
 #[test]
 fn ntfs_recovers_a_fragmented_file_in_run_order() {
-    // Three runs, deliberately out of physical order: a recovery that
-    // concatenated them by address instead of by run order would fail the
-    // byte comparison even though every offset looks plausible.
+    // Not in the order of the medium: joined by address, the bytes would
+    // differ.
     let file = FilePlan::fragmented(
         "fragmented.jpg",
         &[
@@ -387,8 +374,7 @@ fn ntfs_recovers_a_fragmented_file_in_run_order() {
 fn ntfs_orphan_scan_finds_records_outside_any_mft() {
     let file = FilePlan::new("orphan.png", 700 * 1024, 4096);
     let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    // Copy the deleted record far from the $MFT and wipe the boot sector:
-    // the state a re-format leaves behind.
+    // A format leaves the record and no boot sector.
     let record_at = 64 * NTFS_CLUSTER + 1024;
     let record = volume[record_at..record_at + 1024].to_vec();
     let mut image = volume;
@@ -405,10 +391,9 @@ fn ntfs_orphan_scan_finds_records_outside_any_mft() {
 
 #[test]
 fn an_orphaned_record_names_and_dates_its_file_without_any_volume() {
-    // What survives a re-format when the boot sector does not: the record is
-    // on the surface, the geometry that would place its content is gone, and
-    // its identity does not depend on that geometry. Naming the file is what
-    // says it existed; locating it is a separate claim this must not make.
+    // A format left the record, and nothing that says where its volume began.
+    // The record still names the file. Where the content lies is another claim,
+    // and this must not make it.
     let file = FilePlan::new("carousel.jpg", 700 * 1024, 40960);
     let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let record_at = 64 * NTFS_CLUSTER + 1024;
@@ -438,8 +423,8 @@ fn an_orphaned_record_names_and_dates_its_file_without_any_volume() {
         !lost.timestamps.is_empty(),
         "a record carries the times the file was made and last written"
     );
-    // The run list in the volume's own units, which is what makes a candidate
-    // geometry testable: these clusters at this cluster size are that size.
+    // The runs count the clusters of the volume, so a guess at its geometry can
+    // be tested against them.
     assert!(
         lost.first_cluster.is_some(),
         "the run list gave a first cluster"
@@ -463,8 +448,8 @@ fn a_record_truncated_at_any_boundary_is_never_misread() {
         let mut probe = vec![0_u8; 4096];
         probe[..cut.len()].copy_from_slice(&cut);
         let found = orphan_scan(&probe, 0, 0, 1024);
-        // Either the record is rejected, or it parses — but a parsed record
-        // must never claim an extent that overflows the address space.
+        // Refused or parsed, but never with an extent past the end of the
+        // address space.
         for recovered in found {
             for extent in recovered.extents {
                 assert!(
@@ -600,9 +585,8 @@ fn ext4_recovers_a_fragmented_file_in_extent_order() {
 
 #[test]
 fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
-    // The ext magic is sixteen bits, so a terabyte of arbitrary content holds
-    // it constantly. Consistency is not existence: what settles an anchor is
-    // whether the root directory it implies is really there.
+    // The magic of ext has sixteen bits, so a terabyte holds it everywhere.
+    // What settles an anchor is whether the root directory it implies is there.
     let sb = ext4_superblock(256);
     let stray = Image::new(256 * EXT4_BLOCK)
         .with(EXT4_BLOCK, &sb)
@@ -632,9 +616,8 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
 
 #[test]
 fn a_superblock_whose_counts_disagree_is_not_an_anchor() {
-    // Each of these is a relation `mke2fs` always satisfies, and arbitrary
-    // bytes satisfy only by accident. Losing any one of them is what let a
-    // sweep report 15,157 ext4 "volumes" on a disk that had at most a few.
+    // Relations `mke2fs` always keeps and arbitrary bytes keep by accident.
+    // Without them a sweep reported 15,157 ext4 volumes on one disk.
     for (at, wrong, what) in [
         (
             0_usize,
@@ -672,8 +655,7 @@ fn a_superblock_whose_counts_disagree_is_not_an_anchor() {
 fn ext4_falls_back_to_a_backup_superblock() {
     let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
     let mut image = ext4_volume(256 * EXT4_BLOCK, &file);
-    // Grow the image so group 1's backup superblock exists, then copy the
-    // primary there and destroy the primary.
+    // The copy in group 1, with the first one destroyed.
     image.resize(8200 * EXT4_BLOCK, 0);
     let primary = image[EXT4_BLOCK..2 * EXT4_BLOCK].to_vec();
     let backup_at = 8192 * EXT4_BLOCK + 1024;
@@ -688,10 +670,8 @@ fn ext4_falls_back_to_a_backup_superblock() {
 
 #[test]
 fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
-    // The case the confirmation exists for and the case it could have broken:
-    // the primary superblock is gone, so the only anchor left is a backup at
-    // the start of some group. Read as a primary it puts the volume — and
-    // every block resolved against it — a whole number of groups too far.
+    // Only a backup superblock is left. Taken for the first one, it puts the
+    // volume and all its blocks a whole number of groups too far.
     let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
     let mut image = ext4_volume(256 * EXT4_BLOCK, &file);
     image.resize(8200 * EXT4_BLOCK, 0);
@@ -700,8 +680,8 @@ fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
     image[backup_at..backup_at + EXT4_BLOCK].copy_from_slice(&ext4_backup_superblock(&primary, 1));
     image[EXT4_BLOCK..2 * EXT4_BLOCK].fill(0);
 
-    // The sweep's anchor: a superblock's own position, less the 1024 bytes a
-    // primary sits at. For a backup that start is wrong by a whole group.
+    // Where the sweep would place the volume: 1,024 bytes before the
+    // superblock.
     let anchor = ByteOffset::new((backup_at - 1024) as u64);
     let located = ext4::Ext4::locate(&mut Cursor::new(&image), anchor)
         .expect("in-memory read")
@@ -727,9 +707,8 @@ fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
     };
     assert_eq!(recovered(&image).len(), 1);
 
-    // Nine levels, where the format stops at five: the walk must refuse the
-    // tree rather than follow whatever its bytes point at. The inode is the
-    // sixth in the block the journal kept, and its depth is at byte 46.
+    // Nine levels, where the format stops at five. The inode is the sixth in
+    // the block the journal kept, and its depth is at byte 46.
     let depth_at = 9 * EXT4_BLOCK + 5 * 128 + 46;
     assert_eq!(recovered(&with_u16_le(&image, depth_at, 9)), []);
 }
@@ -844,8 +823,8 @@ fn apfs_rejects_an_object_whose_checksum_does_not_match() {
 fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
     let file = FilePlan::new("shot.jpg", 32 * APFS_BLOCK, APFS_BLOCK);
     let mut image = apfs_container(64 * APFS_BLOCK, &file);
-    // Replace the older checkpoint's filesystem tree with an index node
-    // pointing back at its own block: a crafted cycle.
+    // The tree of the older checkpoint becomes a node that points back at
+    // itself.
     let cyclic = apfs_cyclic_tree(9);
     image[9 * APFS_BLOCK..10 * APFS_BLOCK].copy_from_slice(&cyclic);
 
@@ -863,8 +842,8 @@ fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
 
 // btrfs
 
-/// The fixture volume size every btrfs case uses: enough for the metadata
-/// chunk plus room to plant content past it.
+/// Size of the volume in every btrfs case: the metadata chunk, and room for
+/// content.
 const BTRFS_VOLUME: usize = 1 << 20;
 
 #[test]
@@ -914,8 +893,7 @@ fn btrfs_recovers_a_fragmented_file_in_extent_order() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3);
-    // Extents must come back in *file* order, not in medium order — the parts
-    // above are deliberately out of order on the medium.
+    // In the order of the file, which is not that of the medium.
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
 }
 
@@ -932,9 +910,8 @@ fn btrfs_resolves_extents_through_the_chunk_tree() {
     let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
 
     assert_eq!(found.len(), 1);
-    // The fixture maps the metadata chunk to a physical offset well away from
-    // its logical address, so a parser that skipped the chunk tree and read the
-    // logical address as a physical one could not have got here at all.
+    // The two addresses differ, so a reader that took one for the other would
+    // not have got here.
     assert_ne!(
         btrfs_node_logical(0),
         btrfs_node_offset(0) as u64,
@@ -963,8 +940,8 @@ fn a_stale_tree_block_no_root_reaches_still_names_its_file() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("gone.jpg"));
-    // A leaf no live root reaches names a file whose extents may since have
-    // been reallocated, so it is residue rather than current metadata.
+    // No live tree reaches the leaf, so the extents may belong to another file
+    // by now.
     assert_eq!(found[0].confidence, Confidence::JournalResidue);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
 }
@@ -1010,8 +987,8 @@ fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
 fn a_cyclic_btrfs_tree_terminates_instead_of_looping() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // Replace the past generation's filesystem tree with an interior node
-    // pointing back at its own block: a crafted cycle.
+    // The tree of the past generation becomes a node that points back at
+    // itself.
     let cyclic = btrfs_cyclic_tree(btrfs_node_logical(4));
     let at = btrfs_node_offset(4);
     image[at..at + BTRFS_NODE].copy_from_slice(&cyclic);
@@ -1048,9 +1025,7 @@ fn a_truncated_btrfs_superblock_is_never_misread() {
 fn an_overflowed_item_count_is_rejected_before_any_allocation() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // `nritems` at offset 96 of the block header, claiming the u32 maximum —
-    // then re-sealed, so the count itself is what has to be rejected rather
-    // than the checksum.
+    // The number of items, at byte 96, with the checksum made right again.
     let at = btrfs_node_offset(4);
     image[at + 96..at + 100].copy_from_slice(&u32::MAX.to_le_bytes());
     btrfs_reseal(&mut image, at);
@@ -1059,8 +1034,7 @@ fn an_overflowed_item_count_is_rejected_before_any_allocation() {
     let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the superblock must validate");
-    // Bounded by what the block can hold, so this returns rather than walking
-    // four billion items.
+    // It ends at what the block can hold.
     let live = fs.live(&mut src).expect("in-memory read");
     let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
     assert!(
@@ -1109,9 +1083,8 @@ fn a_compressed_extent_is_not_reported_as_the_file() {
 fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // A re-format overwrites the head of the volume. The superblock states
-    // which copy it is, so a surviving copy still fixes the volume's start —
-    // here the primary is destroyed and the anchor must come from elsewhere.
+    // The first superblock is destroyed. A copy says which one it is, and so
+    // where the volume begins.
     let mirror = argos_engine::fixture::volumes::btrfs_superblock(
         BTRFS_SUPERBLOCK_AT as u64,
         image.len() as u64,
@@ -1141,9 +1114,8 @@ fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
 fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
     let file = FilePlan::new("old.jpg", BTRFS_DATA_AT, 2 * BTRFS_SECTOR);
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // Re-formatted as NTFS: a fresh boot sector at the volume's first sector,
-    // while the btrfs superblock a further 64 KiB in survives, along with the
-    // trees and the content.
+    // Formatted as NTFS: a boot sector at the start, and the superblock 64 KiB
+    // in is still there, as are the trees and the content.
     let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
     image[..SECTOR].copy_from_slice(&boot);
 
@@ -1174,9 +1146,8 @@ fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
 
 #[test]
 fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
-    // An ext4 volume, then re-formatted as NTFS: the NTFS boot sector lands
-    // at offset 0, while the ext4 superblock a kibibyte in survives, along
-    // with the ext4 volume's file content.
+    // An ext4 volume formatted as NTFS: a boot sector at offset 0, and the
+    // superblock 1 KiB in is still there, as is the content.
     let file = FilePlan::new("old.jpg", 64 * EXT4_BLOCK, 2 * EXT4_BLOCK);
     let mut image = ext4_volume(512 * EXT4_BLOCK, &file);
     // The re-format writes a fresh NTFS boot sector and its $MFT area only.
@@ -1195,8 +1166,7 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
         "the pre-format ext4 volume must still be found: {kinds:?}"
     );
 
-    // And its journalled deleted file is still recoverable from the residue,
-    // byte for byte.
+    // And its deleted file comes back, byte for byte.
     let residual = sweep
         .volumes
         .iter()
@@ -1229,9 +1199,8 @@ fn residue_sweep_marks_volumes_listed_in_the_current_table() {
 
 #[test]
 fn windows_scanned_in_any_order_give_one_sweep() {
-    // Workers finish their windows in no fixed order, and an artifact's name can
-    // come from the first index buffer that has one for it. Two scans of one
-    // medium must not name it differently.
+    // Workers finish their windows in any order, and a name can come from the
+    // first index that has one. Two scans of a medium must give one name.
     const WINDOW: usize = 32 * 1024;
     let volume = ntfs_volume(256 * 1024, 16 * NTFS_CLUSTER, &FilePlan::new("a.jpg", 0, 1));
     let mut image = Image::new(volume.len()).with(0, &volume);
@@ -1292,9 +1261,8 @@ fn zero_filled_and_random_regions_yield_no_anchors() {
 
 #[test]
 fn a_resident_data_extent_points_at_the_payload_in_the_record() {
-    // Files under a few hundred bytes keep their content inside the MFT
-    // record. The extent must name where those bytes really are — not an
-    // offset relative to the record, which would land in the boot sector.
+    // A file of a few hundred bytes lies inside its record. Its extent must say
+    // where on the medium, and not where in the record.
     let payload: Vec<u8> = (0..200_u16).map(|i| (i % 251) as u8).collect();
     let record = ntfs_record_resident("note.txt", &payload);
     let record_at = 1024 * 1024;
@@ -1323,8 +1291,7 @@ fn a_resident_data_extent_points_at_the_payload_in_the_record() {
 
 #[test]
 fn orphan_extents_are_resolved_against_the_volume_they_belong_to() {
-    // Run lists store volume-relative clusters, so a volume that does not
-    // start at zero must be told its own offset.
+    // Runs count clusters from the start of the volume, wherever that is.
     const VOLUME_AT: usize = 8 * 1024 * 1024;
     let file = FilePlan::new("orphan.jpg", VOLUME_AT + 64 * NTFS_CLUSTER, 4096);
     let inner = FilePlan::new("orphan.jpg", 64 * NTFS_CLUSTER, 4096);
@@ -1342,10 +1309,8 @@ fn orphan_extents_are_resolved_against_the_volume_they_belong_to() {
 
 #[test]
 fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
-    // The run list is the one thing about a record that cannot be re-derived
-    // once the record is gone. Keeping only its first cluster would leave a
-    // candidate geometry one trial per file where the map offers one per
-    // fragment — and would silently lose every fragment after the first.
+    // The runs are what a guess at the geometry is tested against, one trial
+    // for each, and nothing else holds them once the record is gone.
     let runs = run_list(&[(4, 2), (64, 3), (9, 1)]);
     let record = ntfs_record(
         false,
@@ -1376,8 +1341,6 @@ fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
         vec![(Some(4), 2), (Some(64), 3), (Some(9), 1)],
         "every run the record states must survive, in file order"
     );
-    // The two figures the map used to be collapsed into still agree with it,
-    // so nothing that read them reads something else now.
     assert_eq!(lost.first_cluster, Some(4));
     assert_eq!(lost.clusters, 6);
     assert_eq!(
@@ -1389,9 +1352,8 @@ fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
 
 #[test]
 fn the_census_counts_the_records_the_scan_does_not_report() {
-    // A recovery count with no denominator cannot tell a thin medium from a
-    // stage that failed on it. What the region held has to be counted even
-    // when — especially when — none of it is reported.
+    // What the region held is counted even when none of it is reported, or a
+    // thin medium would look like a stage that failed.
     let deleted = ntfs_record(
         false,
         Some("holiday.jpg"),
@@ -1469,8 +1431,6 @@ fn a_census_adds_the_second_region_to_the_first() {
 
 #[test]
 fn the_orphan_scan_ignores_records_still_in_use() {
-    // Reporting live files as deleted would assert something false about
-    // every file on the volume.
     let live = ntfs_record(true, Some("live.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
     let image = Image::new(64 * 1024).with(0, &live).into_bytes();
 
@@ -1497,8 +1457,7 @@ fn every_recovery_records_its_source_filesystem_object() {
 
 #[test]
 fn an_absurd_exfat_cluster_size_is_rejected_before_any_allocation() {
-    // A one-byte edit to SectorsPerClusterShift would otherwise ask for a
-    // 512 TiB root-directory read.
+    // One changed byte in the size of a cluster asks for 512 TiB.
     let boot = exfat_boot_sector(4 * 1024 * 1024, 64);
     let mut absurd = boot.clone();
     absurd[109] = 40;
@@ -1562,9 +1521,8 @@ fn an_absurd_gpt_entry_size_is_rejected_before_any_allocation() {
 
 #[test]
 fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
-    // The shape a person's own files have: the root holds folders, and the
-    // photographs are inside one of them. Reading only the root directory —
-    // which is all this did — makes a whole library invisible on a FAT volume.
+    // The root of a person's volume holds folders, and the photographs are in
+    // those.
     let file = FilePlan::new("childhood-birthday.jpg", 256 * FAT_CLUSTER, 5000);
     let image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
         1024 * FAT_CLUSTER,
@@ -1588,9 +1546,8 @@ fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
 
 #[test]
 fn a_fat_directory_chain_that_loops_terminates() {
-    // Every cluster number in a chain comes from the medium. One that points
-    // back at itself must stop the walk rather than drive it for as long as
-    // the ceiling allows (A-UNTRUSTED-ONDISK).
+    // A cluster that points back at itself ends the walk
+    // (`A-UNTRUSTED-ONDISK`).
     let file = FilePlan::new("looped.jpg", 256 * FAT_CLUSTER, 4000);
     let mut image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
         1024 * FAT_CLUSTER,
@@ -1615,10 +1572,8 @@ fn a_fat_directory_chain_that_loops_terminates() {
 
 #[test]
 fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
-    // ext4 keeps a file's extents in the inode until there are too many, then
-    // pushes them into index blocks. A file with a deep tree is a heavily
-    // fragmented one — which is exactly the file worth recovering, and which
-    // this dropped silently.
+    // An inode has room for four extents. A more fragmented file keeps them in
+    // blocks of their own.
     let file = FilePlan::fragmented(
         "scattered.jpg",
         &[
@@ -1647,11 +1602,9 @@ fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
 
 #[test]
 fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
-    // NTFS keeps a file's run list in its MFT record until it no longer fits,
-    // then moves the rest into extension records and names them in an
-    // $ATTRIBUTE_LIST. That happens to the most heavily fragmented files on a
-    // volume — and reading only the base record reports them truncated at
-    // whatever fitted, which looks like a successful recovery.
+    // A run list that outgrows its record goes on in others, which an
+    // `$ATTRIBUTE_LIST` names. Read from the first alone, the file comes back
+    // cut short and looks recovered.
     let cluster = argos_engine::fixture::volumes::NTFS_CLUSTER;
     let file = argos_engine::fixture::volumes::FilePlan::fragmented(
         "scattered.jpg",

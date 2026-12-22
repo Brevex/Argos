@@ -22,7 +22,7 @@ use crate::finding::{ByteOffset, ByteRange, MediumError};
 const SECTOR: usize = 512;
 
 /// Most entries a GPT may state, and the largest each may be. The specification
-/// has 128 entries of 128 bytes and lets both grow (A-BOUNDED-ALLOC).
+/// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).
 const MAX_GPT_ENTRIES: usize = 1024;
 const MAX_GPT_ENTRY_BYTES: usize = 512;
 
@@ -156,7 +156,8 @@ pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 const INDEX_BUFFER_BYTES: u64 = 4096;
 
 /// Most volumes, and most regions of each NTFS kind, one sweep reports. A disk
-/// has a handful and a crafted one an anchor in every sector (A-BOUNDED-ALLOC).
+/// has a handful and a crafted one an anchor in every sector
+/// (`A-BOUNDED-ALLOC`).
 const MAX_VOLUMES: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
 

@@ -2,9 +2,8 @@
 //!
 //! This crate decides how a medium is scanned and in what order the evidence is
 //! trusted. Where the bytes come from, where the results go and how progress is
-//! shown are the caller's: they arrive as `impl Read + Seek` views of the
-//! medium, an [`ArtifactSink`](crate::finding::ArtifactSink) and a
-//! [`ProgressSink`].
+//! shown are the caller's: `impl Read + Seek` views of the medium, an
+//! [`ArtifactSink`](crate::finding::ArtifactSink) and a [`ProgressSink`].
 //!
 //! ```no_run
 //! # use std::io::Cursor;
@@ -20,16 +19,14 @@
 //! # }
 //! ```
 //!
-//! What the engine will not do: raise a finding's confidence tier, fabricate
-//! bytes for a region the medium refused, or report a signature hit that did
-//! not validate. Unreadable regions and rejected candidates are counted in the
-//! [`ScanReport`] instead.
+//! It never raises the confidence of a finding, invents bytes for a region the
+//! medium refused, or reports a signature that did not validate. Those regions
+//! and candidates are counted in the [`ScanReport`].
 //!
 //! Inside, [`fs`] reads filesystems, [`carve`] recognises images by their own
 //! bytes and [`triage`] describes what was recovered. Each speaks [`finding`]
-//! and nothing else of this crate, so any of them can be read, tested or
-//! replaced alone; the pipeline is what joins them. A test at the end of this
-//! file reads their imports and fails when that stops being true.
+//! and nothing else of this crate, and the pipeline joins them. A test at the
+//! end of this file reads their imports and fails when that stops being true.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
@@ -59,12 +56,9 @@ pub use session::{
     ScanReport, ScanSession, Stages, Unit,
 };
 
-/// A scan could not be completed.
-///
-/// Corruption never reaches this type: bad sectors, truncated structures and
-/// unknown filesystems are recorded in the [`ScanReport`] and the scan
-/// continues. Only a failure that makes the *run* meaningless — the sink
-/// refusing output — stops a scan.
+/// A scan could not be completed, because the sink refused output or the medium
+/// changed while it was read. Damage never gets here: it is counted in the
+/// [`ScanReport`].
 #[derive(Debug)]
 pub struct ScanError {
     kind: ScanErrorKind,

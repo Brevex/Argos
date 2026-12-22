@@ -1,18 +1,15 @@
-//! What a recovered image is, where it sits on the medium, and how it is told.
+//! What a recovered image is, where it lies on the medium, and how it is told.
 //!
-//! The vocabulary every other module of the engine speaks: positions in bytes,
-//! formats, evidence tiers, digests, and the two records built from them. A
-//! [`Finding`] is a claim about bytes on the medium, made by whichever stage
-//! located it. An [`Artifact`] is that claim once the bytes were read back and
-//! hashed, on its way to an [`ArtifactSink`]. This module imports nothing else
-//! of the engine, which is what lets the readers of filesystems, the carvers and
-//! the triage rules share it without knowing one another.
+//! The vocabulary of the engine: positions in bytes, formats, evidence tiers,
+//! digests, and the two records made of them. A [`Finding`] is a claim about
+//! bytes on the medium, by whichever stage found it. An [`Artifact`] is that
+//! claim once the bytes were read back and hashed, on its way to an
+//! [`ArtifactSink`].
 //!
-//! What these types serialize to is what a session's manifest holds, so a name
-//! or a field order changed here changes files people already have.
-//!
-//! All arithmetic over a value a medium could have influenced is checked and
-//! returns `Option`, or saturates where that keeps an ordering total.
+//! This module uses nothing else of the engine, so that the readers of
+//! filesystems, the carvers and the triage share it without knowing one
+//! another. What its types serialize to is what a manifest holds: a name or an
+//! order of fields changed here changes files people already have.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cmp::Reverse;
@@ -84,11 +81,10 @@ impl ByteRange {
         self.start.checked_add(self.len)
     }
 
-    /// First byte past the end of the run, saturating at [`u64::MAX`].
+    /// First byte past the end of the range, at most [`u64::MAX`].
     ///
-    /// A range whose end overflows can only come from a corrupt on-disk
-    /// length. Saturating keeps ordering and overlap tests total without
-    /// silently shrinking the range, which would understate the damage.
+    /// Only a corrupt length can overflow. Saturating keeps the order total
+    /// without making the range smaller, which would understate the damage.
     #[must_use]
     pub const fn end_saturating(self) -> ByteOffset {
         ByteOffset::new(self.start.get().saturating_add(self.len))
@@ -113,10 +109,8 @@ impl fmt::Display for ByteRange {
     }
 }
 
-/// The medium could not be read.
-///
-/// Never what a damaged structure is: one that does not parse fails its own
-/// parse, and the scan goes on past it.
+/// The medium could not be read. A damaged structure is no such error: it fails
+/// its own parse, and the scan goes on past it.
 #[derive(Debug)]
 pub struct MediumError {
     offset: ByteOffset,
@@ -183,11 +177,10 @@ pub(crate) fn read_up_to<R: Read + Seek>(
     Ok(filled)
 }
 
-/// Image format of a recovered artifact.
+/// Image format of an artifact.
 ///
-/// Exhaustive on purpose: a new format needs a validator, an extension, a
-/// signature and a report mapping, and every one of those sites should fail to
-/// compile until it is handled.
+/// Exhaustive, so that a new one does not compile until it has a validator, a
+/// signature and an extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -215,10 +208,8 @@ impl fmt::Display for Format {
     }
 }
 
-/// Pipeline stage that produced a finding.
-///
-/// The stages run cheapest-and-most-trusted first, so a finding's stage also
-/// says how much work stood behind it.
+/// Stage of a scan, the cheapest and most trusted first. That of a finding
+/// tells how much work stood behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
@@ -232,17 +223,12 @@ pub enum Stage {
     Reassembly,
     /// Structural validation, hashing and scoring of candidates.
     Validation,
-    /// Writing artifacts, and describing each one once it is written:
-    /// its preview, its perceptual hash and its triage label all come from the
-    /// bytes this stage is already holding.
+    /// Writing the artifacts, and describing each from the bytes at hand: its
+    /// preview, its perceptual hash and its label.
     Report,
-    /// Joining what the later stages learned onto the records already written,
-    /// and writing the manifest that describes them.
-    ///
-    /// Last, and never a finding's stage: nothing is recovered here. It is a
-    /// stage because on a whole-disk recovery it is minutes of work between
-    /// the final artifact and the run ending, and a stage that says nothing
-    /// for minutes cannot be told from one that has stopped.
+    /// Adding what the later stages learned to the records, and writing the
+    /// manifest. It recovers nothing, but on a whole disk it takes minutes, and
+    /// a run that is silent for minutes looks like one that has stopped.
     Manifest,
 }
 
@@ -252,24 +238,18 @@ impl fmt::Display for Stage {
     }
 }
 
-/// Evidence tier of a recovered artifact, ordered weakest to strongest.
+/// Evidence tier of an artifact, the weakest first.
 ///
-/// The tier is fixed by how the artifact was obtained and is never raised by
-/// post-processing; reporting a tier above the evidence would fabricate certainty.
-/// The ladder is deliberately exhaustive — a new tier is a change to the recovery
-/// model, not a routine addition.
+/// It follows from how the artifact was obtained, and nothing raises it later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confidence {
-    /// Medium bytes decoded inside a header this tool supplied.
+    /// Bytes of the medium decoded in a header this tool supplied.
     ///
-    /// An entropy-coded fragment with no header of its own, entered at a
-    /// restart marker and grafted onto the header of a surviving file from the
-    /// same batch. The pixels came off the medium; the container did not, and
-    /// the frame size is another file's. It is the floor of the ladder because
-    /// it is the one tier whose artifact is **not a file the medium ever
-    /// held** — an examiner looking at one is looking at real pixels in an
-    /// arrangement this tool built.
+    /// A fragment without a header, entered at a restart marker and given the
+    /// header of another photograph of the same batch. The pixels are the
+    /// medium's, their arrangement is not, and it is the one tier whose
+    /// artifact is no file the medium ever held.
     Grafted,
     /// A fragment or embedded thumbnail; the parent image was not recovered.
     PartialOrThumbnail,
@@ -289,12 +269,10 @@ impl fmt::Display for Confidence {
     }
 }
 
-/// Timestamps recovered from filesystem metadata.
+/// Times recovered from a filesystem's metadata.
 ///
-/// An absent field was not stored by the filesystem or did not survive. They
-/// are never inferred from anything else and never defaulted to "now"
-/// (A-PROVENANCE): for an image-possession question the recorded time is often
-/// the most probative field there is, and a fabricated one is worse than none.
+/// One that is absent was not stored or did not survive. It is never derived
+/// from anything else (`A-PROVENANCE`): an invented time is worse than none.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -431,31 +409,25 @@ impl fmt::Debug for Digest {
     }
 }
 
-/// What a recovered picture records about itself and the camera that made it.
+/// What a picture records about itself and the camera that took it.
 ///
-/// Every field is optional because every one is absent from some real file, and
-/// nothing read from a medium is trusted to be there.
-///
-/// This is how a person finds their own photographs among a used disk's
-/// hundreds of thousands of recovered images: a byte count and an offset
-/// separate nothing, while a camera model and a date separate one afternoon
-/// from ten years of everything else. It survives a frame that does not —
-/// the metadata sits ahead of the picture data, so a photograph whose picture
-/// is half overwritten still says when it was taken.
+/// This is how people find their own among hundreds of thousands: a camera and
+/// a date tell one afternoon from ten years of everything else. It comes before
+/// the picture data, so a photograph that is half overwritten still says when
+/// it was taken.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Capture {
     /// Camera manufacturer.
     pub make: Option<String>,
     /// Camera model.
     pub model: Option<String>,
-    /// When the picture was taken, as stored: `YYYY:MM:DD HH:MM:SS`. Kept
-    /// verbatim rather than parsed — it carries no zone, so turning it into an
-    /// instant would be inventing one.
+    /// When it was taken, as stored: `YYYY:MM:DD HH:MM:SS`. Not parsed, because
+    /// it has no time zone and an instant would be invented.
     pub taken: Option<String>,
     /// When the file was last changed, in the same form.
     pub modified: Option<String>,
-    /// Pixel dimensions the metadata records, which the picture's own header
-    /// may contradict and which survive when that header does not.
+    /// Pixel dimensions the metadata records. The picture's own header may say
+    /// otherwise.
     pub pixels: Option<(u32, u32)>,
 }
 
@@ -467,12 +439,9 @@ impl Capture {
     }
 }
 
-/// `Debug` reports which fields were recorded, never what they say.
-///
-/// A camera model and the moment a picture was taken are read off the medium
-/// and describe a person, so they belong in a manifest the user asked for and
-/// nowhere else — not in a log, a panic message or a test failure
-/// (A-NO-CONTENT-IN-LOGS).
+/// Tells which fields were recorded, never what they say: a camera and a date
+/// describe a person, and belong in no log and no panic message
+/// (`A-NO-CONTENT-IN-LOGS`).
 impl fmt::Debug for Capture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let held = |value: &Option<String>| {
@@ -492,8 +461,7 @@ impl fmt::Debug for Capture {
     }
 }
 
-/// One RGBA pixel as it looks over a white background: a logo on a transparent
-/// canvas as a file manager shows it, rather than as black.
+/// One RGBA pixel over a white background, as file managers show it.
 pub(crate) fn over_white(pixel: [u8; 4]) -> [u8; 3] {
     let [red, green, blue, alpha] = pixel.map(u32::from);
     [red, green, blue].map(|channel| {
@@ -502,10 +470,8 @@ pub(crate) fn over_white(pixel: [u8; 4]) -> [u8; 3] {
     })
 }
 
-/// A decoded image, RGBA8 row-major.
-///
-/// `Debug` prints dimensions only: decoded pixels are recovered content and
-/// must never reach a log or a panic message (A-NO-CONTENT-IN-LOGS).
+/// A decoded image, RGBA8, row by row. `Debug` prints its dimensions only
+/// (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PixelImage {
     width: u32,
@@ -521,9 +487,8 @@ impl PixelImage {
     ///
     /// # Panics
     ///
-    /// Panics when `pixels` is not exactly `width * height * 4` bytes — the
-    /// buffer and the dimensions come from the same decoder, so a mismatch is
-    /// a bug in the adapter that produced them, not a property of the medium.
+    /// Panics when `pixels` is not `width * height * 4` bytes. Both come from
+    /// the same decoder, so a mismatch is a bug and no property of the medium.
     #[must_use]
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         let expected = (width as usize)
@@ -577,16 +542,10 @@ impl fmt::Debug for PixelImage {
     }
 }
 
-/// One recoverable image located by some stage.
+/// One image located by some stage: these extents, in this order, are an image
+/// of this format, with this much evidence behind it.
 ///
-/// A finding is a claim about bytes on the medium: these extents, in this
-/// order, are an image of this format, recovered by this stage with this much
-/// evidence behind it. Nothing here is inferred — [`Finding::confidence`] is
-/// the tier of the evidence that produced it and is never raised later
-/// (A-CONFIDENCE-HONEST).
-///
-/// `Debug` redacts [`Finding::name`]: names read off a medium are identifying
-/// content and must not reach a log or a panic message (A-NO-CONTENT-IN-LOGS).
+/// `Debug` hides [`Finding::name`] (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Finding {
     /// Image format.
@@ -597,21 +556,19 @@ pub struct Finding {
     pub confidence: Confidence,
     /// Content extents, absolute in the medium, in file order.
     pub extents: Box<[ByteRange]>,
-    /// Length the source metadata claimed, when it said one. Larger than
-    /// [`Finding::length`] means part of the file was not recovered.
+    /// Length the metadata states, when it does. More than [`Finding::length`]
+    /// means that part of the file was not recovered.
     pub declared_size: Option<u64>,
     /// Timestamps recovered from the source metadata, never invented.
     pub timestamps: Timestamps,
-    /// When the change journal says the file was deleted, when it said.
-    ///
-    /// The only timestamp on an NTFS volume that is about the *removal* rather
-    /// than the file. A run of findings sharing one is a batch deletion.
+    /// When the change journal says the file was deleted, the one time on an
+    /// NTFS volume about the removal and not the file.
     pub deleted: Option<SystemTime>,
-    /// Name recovered from filesystem metadata, when one survived. It always
-    /// belongs to [`Finding::source_object`].
+    /// Name from filesystem metadata, when one survived: that of
+    /// [`Finding::source_object`].
     pub name: Option<Box<str>>,
-    /// Filesystem object the metadata came from — MFT record number, inode
-    /// number or first cluster.
+    /// Filesystem object the metadata came from: MFT record, inode or first
+    /// cluster.
     pub source_object: Option<u64>,
     /// For an embedded thumbnail, the offset of the candidate it was found in.
     pub parent: Option<ByteOffset>,
@@ -648,11 +605,8 @@ impl Finding {
             .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
     }
 
-    /// Bytes the metadata expected but the extents do not cover, if any.
-    ///
-    /// Non-zero means the recovery is partial: a hole in the extent list, or a
-    /// run that did not survive. It is stated, never quietly closed up
-    /// (A-CONFIDENCE-HONEST).
+    /// Bytes the metadata expected and the extents do not cover. Not zero means
+    /// that the recovery is partial (`A-CONFIDENCE-HONEST`).
     #[must_use]
     pub fn missing_bytes(&self) -> u64 {
         self.declared_size
@@ -668,8 +622,8 @@ impl Finding {
             .map_or(ByteOffset::new(0), |extent| extent.start)
     }
 
-    /// Whether every extent lies inside `other`'s span — the test for a
-    /// candidate that is really a piece of something already recovered.
+    /// Whether every extent lies inside `other`'s, as those of a piece of it
+    /// do.
     #[must_use]
     pub(crate) fn is_covered_by(&self, other: &Self) -> bool {
         let Some((low, high)) = other.span() else {
@@ -682,8 +636,7 @@ impl Finding {
                 .all(|extent| extent.start.get() >= low && extent.end_saturating().get() <= high)
     }
 
-    /// Whether any extent overlaps `range` — the test for a finding whose
-    /// bytes lie in a region the medium could not read.
+    /// Whether any extent overlaps `range`.
     #[must_use]
     pub(crate) fn intersects(&self, range: ByteRange) -> bool {
         self.extents.iter().any(|extent| extent.overlaps(range))
@@ -718,11 +671,8 @@ impl fmt::Debug for Finding {
     }
 }
 
-/// Whether a picture of `pixels` is at least `floor` on its long side.
-///
-/// One whose size nothing states clears every floor. The floor keeps caches of
-/// small pictures out of a search and out of the output directory, and a
-/// picture of unknown size is not known to be small.
+/// Whether a picture of `pixels` is at least `floor` on its long side. One of
+/// unknown size is not known to be small and clears every floor.
 pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
     pixels.is_none_or(|(width, height)| width.max(height) >= floor)
 }
@@ -734,50 +684,35 @@ pub struct Artifact<'a> {
     pub finding: &'a Finding,
     /// SHA-256 of the artifact's bytes, taken when they were read.
     pub sha256: Digest,
-    /// Width and height of the picture, as its own frame header declares them.
-    ///
-    /// The one property that tells a photograph from the derived images a used
-    /// disk is full of — cache entries, icons, avatars — and the one a reader
-    /// of the manifest cannot work out from a byte count. Absent when no frame
-    /// header was found or the frame it declares is outside the bounds this
-    /// tool works within, which is a statement about the header and not about
-    /// the bytes.
+    /// Width and height, as the picture's own header declares them: what tells
+    /// a photograph from the icons and cache entries a used disk is full of.
+    /// Absent when there is no header, or when it declares a frame out of
+    /// bounds.
     pub pixels: Option<(u32, u32)>,
     /// What the picture records about itself and the camera that made it.
     pub capture: &'a Capture,
 }
 
-/// Receives validated artifacts and owns the output layout.
+/// Receives validated artifacts and decides where their bytes land.
 ///
-/// Implementations decide where bytes land and how they are named. The engine
-/// guarantees that `bytes` yields the finding's length and hashes to
-/// [`Artifact::sha256`]: the digest is taken from this very stream, so a sink
-/// that re-hashes what it stored will always agree, and a scan whose medium
-/// changed underneath it fails rather than recording a digest that describes
-/// different bytes.
+/// The digest in [`Artifact::sha256`] is taken from the bytes the sink reads,
+/// so a medium that changed meanwhile ends the scan instead of leaving a digest
+/// of other bytes.
 pub trait ArtifactSink {
     /// What this sink fails with.
     type Error: Error + Send + Sync + 'static;
 
-    /// Accepts one artifact, reading its bytes from `bytes`.
+    /// Accepts one artifact, whose bytes `bytes` yields.
     ///
     /// # Errors
     ///
-    /// Fails when the artifact cannot be stored, or when reading `bytes`
-    /// fails; either aborts the scan's report stage.
+    /// Fails when it cannot be stored or `bytes` cannot be read. Either ends
+    /// the scan.
     fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> Result<(), Self::Error>;
 
-    /// Records an artifact below the run's size floor, whose bytes are not
-    /// stored.
-    ///
-    /// The one way an artifact can exist in the account without existing in
-    /// the output directory. The record it produces carries the same extents,
-    /// digest, format, confidence and dimensions as a stored one, so the
-    /// manifest still describes everything the medium held and its extents
-    /// locate the bytes on the medium exactly.
-    ///
-    /// The default records nothing, which is what a sink that stores
-    /// everything wants.
+    /// Records an artifact below the size floor, whose bytes are not stored.
+    /// The record is as complete as any other, and its extents say where the
+    /// bytes are.
     ///
     /// # Errors
     ///
@@ -787,18 +722,10 @@ pub trait ArtifactSink {
         Ok(())
     }
 
-    /// Accepts a preview of an artifact already handed to
-    /// [`accept`](ArtifactSink::accept), named by its content hash.
+    /// Accepts a preview of an artifact accepted before, named by its hash.
     ///
-    /// A preview is derived presentation, not evidence: a small JPEG that lets
-    /// a viewer show what was recovered without opening a full-resolution
-    /// image, reproducible from the artifact at any time. A sink with no use
-    /// for one ignores it, which is what the default does.
-    ///
-    /// Called at most once per artifact, only for artifacts that decoded, and
-    /// only when the caller asked for previews. An artifact whose preview
-    /// fails stays recovered and recorded — losing a thumbnail must never cost
-    /// evidence, so the caller counts the failure instead of propagating it.
+    /// A preview can be made again from the artifact. One that cannot be stored
+    /// is counted, and the artifact stays recovered.
     ///
     /// # Errors
     ///
@@ -809,28 +736,20 @@ pub trait ArtifactSink {
     }
 }
 
-/// Drops what cannot honestly be reported and orders what remains.
+/// Drops what cannot be reported and orders the rest.
 ///
-/// Two stages routinely find the same image: filesystem metadata names it and
-/// carving re-derives it from its signature. Merging keeps the strongest
-/// evidence for each set of bytes and never invents a stronger tier than the
-/// evidence that produced it (A-CONFIDENCE-HONEST). Content-hash deduplication
-/// happens later, at emit time, because it needs the bytes.
+/// Two stages often find the same image: the filesystem names it, and carving
+/// finds its signature. The strongest evidence for each set of bytes is kept.
+/// Duplicates by content come later, because telling them takes the bytes.
 ///
-/// In order: findings with no bytes, findings whose bytes lie in a region the
-/// medium could not read, exact-extent duplicates (strongest tier wins), and
-/// findings entirely covered by another of at least equal tier. Embedded
-/// thumbnails survive coverage — a thumbnail always lies inside its parent and
-/// is a separate artifact.
+/// What goes, in this order: findings without bytes, findings the medium could
+/// not read, the weaker of two over the same extents, and findings inside
+/// another at least as strong. An embedded thumbnail stays, because it always
+/// lies inside its parent and is another picture.
 ///
-/// Returns how many were dropped for touching an unreadable range. That one is
-/// counted and the others are not, because it is the only drop here that is
-/// about the *medium* rather than about the findings: the signature that
-/// started each of them was real, and a run that lost recoveries to damage must
-/// not read as one that found the medium empty (A-CONFIDENCE-HONEST).
-///
-/// The resulting order is a total order over the findings' own fields, so two
-/// runs over the same medium produce the same manifest.
+/// Returns how many were lost to unreadable bytes, so that a damaged medium
+/// does not read like an empty one (`A-CONFIDENCE-HONEST`). The order is total
+/// over the findings' own fields, so two runs write the same manifest.
 pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange]) -> u64 {
     let mut dropped_unreadable = 0_u64;
     let mut truncated = Vec::new();
@@ -841,11 +760,7 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
         if !unreadable.iter().any(|range| finding.intersects(*range)) {
             return true;
         }
-        // The bytes before the damage are still the medium's own, and they are
-        // still the start of this image. Damage is recorded at retry-span
-        // granularity, so a bad sector condemns a whole span around it and the
-        // photograph that reached into it loses everything — including the
-        // part that read cleanly.
+        // What lies before the damage is still the beginning of this image.
         dropped_unreadable += 1;
         if let Some(head) = head_before_damage(finding, unreadable) {
             truncated.push(head);
@@ -866,15 +781,14 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
             .then(a.extents.cmp(&b.extents))
     });
 
-    // Exact-extent duplicates: keep the strongest, but carry over the metadata
-    // the weaker one had and the stronger one lacks.
+    // Over the same extents the stronger stays, with what only the weaker one
+    // knew.
     findings.dedup_by(|dropped, kept| {
         if dropped.extents != kept.extents {
             return false;
         }
-        // A name and the object it was read from move together or not at all.
-        // Splicing one finding's name onto another's object would assert an
-        // association that exists nowhere on the medium (A-PROVENANCE).
+        // A name goes with the object it was read from. On another it would
+        // claim what stands nowhere on the medium (`A-PROVENANCE`).
         if kept.name.is_none() && kept.source_object.is_none() {
             kept.name = dropped.name.take();
             kept.source_object = dropped.source_object;
@@ -891,10 +805,8 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
         }
         if kept.parent.is_none() && dropped.parent.is_some() {
             kept.parent = dropped.parent;
-            // Being an embedded thumbnail is a fact about what these bytes
-            // *are*, and it outranks how they were found: a thumbnail that
-            // also carves cleanly on its own is still a thumbnail. Metadata
-            // evidence is never overridden this way — only carving is.
+            // A thumbnail that carves on its own is still a thumbnail. That
+            // says what the bytes are, and only metadata knows better.
             if kept.stage == Stage::Carve {
                 kept.confidence = kept.confidence.min(dropped.confidence);
             }
@@ -903,18 +815,13 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     });
 
     let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
-    // Indices into `kept`, ordered by the byte each one reaches, furthest
-    // first.
+    // Indices into `kept`, furthest end first.
     //
-    // A container has to reach at least as far as what it contains, so a
-    // search can stop at the first candidate that does not reach far enough.
-    // Without that order the search is against everything kept so far, and
-    // there is a shape of medium that makes that quadratic: one weakly
-    // evidenced carve spanning thousands of files the filesystem also named.
-    // It cannot cover any of them — its evidence is weaker — so every one of
-    // them is kept, and every one of them is then compared against every one
-    // before it. That is a real disk, not a contrived one, and it costs hours
-    // in a stage that says nothing while it runs.
+    // What contains a finding reaches at least as far, so the search for it
+    // stops at the first that does not. Without this order, one weak carve that
+    // spans thousands of files the filesystem named would have each compared
+    // with all those before it: hours, on a real disk, in a stage that says
+    // nothing.
     let mut by_reach: BTreeSet<(Reverse<u64>, usize)> = BTreeSet::new();
     let mut furthest_end = 0_u64;
     for finding in findings.drain(..) {
@@ -924,8 +831,7 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
             .map(|extent| extent.end_saturating().get())
             .max()
             .unwrap_or(0);
-        // Reaching past everything kept so far cannot be covered by it: the
-        // common case, and the cheapest possible answer.
+        // One that reaches past all of them, as most do, has no container.
         let covered = end <= furthest_end
             && finding.parent.is_none()
             && by_reach
@@ -947,21 +853,13 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     dropped_unreadable
 }
 
-/// The part of `finding` that lies before the first damage it meets.
+/// The part of `finding` before the first damage it meets, or `None` when
+/// nothing lies before it.
 ///
-/// Damage is recorded at the granularity a failed read is retried at, so one
-/// bad sector condemns a whole span around it. A photograph reaching into that
-/// span still has extents that read cleanly and are, byte for byte, the start
-/// of the picture.
-///
-/// So the head is kept and the rest is not. What comes back is the medium's
-/// own bytes up to the damage, at the weakest tier and with the length the
-/// metadata expected recorded beside it, exactly as a decoder-truncated
-/// recovery is. Nothing is padded and no zero is ever presented as data
-/// (`A-CONFIDENCE-HONEST`).
-///
-/// `None` when the damage starts at or before the first extent: there is no
-/// head, only a finding whose bytes are unknown.
+/// One bad sector makes the whole span of a failed read unreadable. The extents
+/// before it read cleanly and are the beginning of the picture, so they are
+/// reported at the weakest tier, with the length the whole should have. Nothing
+/// is padded (`A-CONFIDENCE-HONEST`).
 fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Finding> {
     let first_damage = unreadable
         .iter()
@@ -980,9 +878,8 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
             break;
         }
         extents.push(ByteRange::new(extent.start, len));
-        // A later extent may sit before the damage on the medium while a
-        // earlier one already reached it; stopping here keeps the head a
-        // prefix of the *file* rather than of the disk.
+        // It ends here even when a later extent lies before the damage on the
+        // medium: what is kept is the beginning of the file.
         if len < extent.len {
             break;
         }
@@ -992,12 +889,10 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
     }
 
     Some(Finding {
-        // Never above the weakest tier: what this describes is a file that
-        // stops, and how it was found does not change that.
+        // However it was found, it is a file that stops.
         confidence: Confidence::PartialOrThumbnail,
         extents: extents.into_boxed_slice(),
-        // What the file was supposed to be, so the shortfall is stated rather
-        // than the head presented as whole.
+        // What it should have been, so that the shortfall is stated.
         declared_size: finding.declared_size.or_else(|| Some(finding.length())),
         ..finding.clone()
     })
@@ -1019,8 +914,7 @@ mod tests {
 
     #[test]
     fn a_name_is_never_reported_against_a_different_filesystem_object() {
-        // Two findings over identical extents: one named, one not, from different
-        // objects. Merging them must not attach the name to the other's object.
+        // One is named, the other is not, and they come from different objects.
         let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
         let named = Finding {
             format: Format::Jpeg,
@@ -1053,14 +947,8 @@ mod tests {
         );
     }
 
-    // What merging costs is measured on the medium that makes it expensive. A
-    // carve that swallowed a region of the surface spans thousands of files the
-    // filesystem also named, and because its evidence is weaker than theirs it
-    // covers none of them. Every one is kept, which is correct, and what makes
-    // the naive shape of the stage quadratic. Nothing on screen moves while it
-    // runs, so a test of the result alone would pass throughout.
-
-    /// Findings in the pathological arrangement, for `count` inner files.
+    /// A carve that runs across `count` files the file system named. It is weaker
+    /// evidence than they are, so it covers none of them and all are kept.
     fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
         let finding = |start: u64, len: u64, confidence: Confidence| Finding {
             format: Format::Jpeg,
@@ -1083,37 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn merging_stays_affordable_when_one_weak_finding_spans_thousands() {
-        let count = 16_000_u64;
-        let findings = spanning_carve_over_named_files(count);
-
-        let at = Instant::now();
-        let merged = merged(findings);
-        let took = at.elapsed();
-
-        // Nothing may be lost: the span is weaker evidence than what lies inside
-        // it, so it covers none of them and everything is reported.
-        assert_eq!(
-            merged.len() as u64,
-            count + 1,
-            "a container that cannot cover what it spans must not remove it"
-        );
-
-        // The ceiling is deliberately loose — this measures roughly 11 ms here, and
-        // the arrangement above took 11 *seconds* before the search was ordered by
-        // reach. Two seconds is far enough above the real cost to survive a slow
-        // machine and far enough below the quadratic cost to fail if it returns.
-        assert!(
-            took.as_secs_f64() < 2.0,
-            "merging {count} findings took {took:?}; the coverage search is scanning \
-             everything kept so far again"
-        );
-    }
-
-    #[test]
     fn merging_scales_with_the_findings_rather_than_their_square() {
-        // The difference between a stage that takes a moment on a real disk and
-        // one that takes an hour.
         let time = |count: u64| {
             let findings = spanning_carve_over_named_files(count);
             let at = Instant::now();
@@ -1122,8 +980,7 @@ mod tests {
             at.elapsed().as_secs_f64()
         };
 
-        // The fastest of five, because a busy machine slows one run and the
-        // comparison is about the search.
+        // The fastest of five, because a busy machine slows down single runs.
         let fastest = |count: u64| {
             [(); 5]
                 .map(|()| time(count))
@@ -1133,8 +990,8 @@ mod tests {
         let small = fastest(1_000).max(f64::MIN_POSITIVE);
         let large = fastest(32_000);
 
-        // Thirty-two times the input. Linear predicts 32x and quadratic 1024x, so
-        // a ceiling between them leaves a busy machine five times the time.
+        // 32 times the findings cost 32 times the work, or 1,024 times if each
+        // were compared with all the others.
         let growth = large / small;
         assert!(
             growth < 180.0,

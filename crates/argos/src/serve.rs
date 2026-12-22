@@ -624,9 +624,8 @@ mod tests {
 
     #[test]
     fn only_the_newest_of_a_cumulative_run_is_sent() {
-        // Ten thousand progress events between two ticks must cost one
-        // message, and it must be the last one: the figures are cumulative, so
-        // the newest says everything the ones before it said.
+        // The figures are cumulative, so the last one says all that the others
+        // said.
         let mut waiting = Waiting::default();
         for done in 1..=10_000 {
             assert!(waiting.keep(progress(done)));
@@ -645,9 +644,8 @@ mod tests {
 
     #[test]
     fn unreadable_regions_arrive_as_a_running_total() {
-        // A failing medium produces these faster than any client can draw
-        // them, and what a client needs is how much was lost. The extents
-        // themselves are in the manifest.
+        // A failing medium has more of these than a client can draw. Where they
+        // are is in the manifest.
         let mut waiting = Waiting::default();
         let total = |regions, bytes| Notification::Unreadable(dto::Unreadable { regions, bytes });
         for start in 0..500_u64 {
@@ -664,9 +662,8 @@ mod tests {
 
     #[test]
     fn a_quiet_wire_repeats_the_last_progress_and_a_busy_one_does_not() {
-        // This is what makes a silent stage impossible. A stage that cannot
-        // say how far along it is still has to prove it is running, or a
-        // person watching cannot tell it from a stopped engine.
+        // A person watching a silent stage cannot tell it from an engine that
+        // stopped.
         let mut waiting = Waiting::default();
         assert!(waiting.keep(progress(42)));
         assert_eq!(waiting.take(false), messages(&[progress(42)]));
@@ -685,8 +682,8 @@ mod tests {
 
     #[test]
     fn a_stage_that_has_reported_nothing_is_repeated_as_itself() {
-        // One volume can take minutes, and the stage reports after each. What
-        // is repeated meanwhile must not be the stage before it.
+        // One volume can take minutes. What is said again meanwhile must not be
+        // the stage before.
         let mut waiting = Waiting::default();
         assert!(waiting.keep(progress(100)));
         let _ = waiting.take(false);

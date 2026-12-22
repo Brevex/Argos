@@ -1,24 +1,18 @@
 //! The staged scan: one sequential reader, a pool of workers, bounded queues.
 //!
-//! Stages run cheapest-and-most-trusted first and all feed one merged findings
-//! set:
-//!
-//! 1. **Sweep** — one thread reads the medium end to end in chunks; a pool of
-//!    workers matches image signatures and filesystem anchors in those chunks.
-//!    The medium is read exactly once for both, because reading it is the
-//!    expensive part.
-//! 2. **Filesystem** — sequential, targeted reads over the volumes the sweep
-//!    located: current and residual alike.
-//! 3. **Validation** — every signature hit is driven through its format's
-//!    state machine, in parallel, each worker on its own view of the medium.
-//! 4. **Reassembly** — what broke in validation is searched for its missing
+//! 1. **Sweep.** One thread reads the medium from end to end, once, and workers
+//!    look for image signatures and file system structures in what it read.
+//! 2. **File systems.** Targeted reads over the volumes the sweep located,
+//!    current and residual.
+//! 3. **Validation.** Every signature hit goes through its format's state
+//!    machine, in parallel, each worker with a view of the medium of its own.
+//! 4. **Reassembly.** What broke in validation is searched for its missing
 //!    pieces, region by region, from memory.
-//! 5. **Report** — findings are merged, hashed in medium order and handed to
-//!    the sink. Sequential, so the manifest is identical across runs.
+//! 5. **Report.** Findings are merged, hashed in medium order and handed to the
+//!    sink, one by one, so that two runs write the same manifest.
 //!
-//! The reader is a single thread on purpose: rotational throughput collapses
-//! under seek storms, and the medium — not the CPU — is the bottleneck of the
-//! sweep.
+//! One thread reads because a disk that has to seek between several is slower
+//! than any processor here.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -36,7 +30,7 @@ mod reassembly;
 mod sweep;
 
 /// One scan under way: what it was asked for, what it reads, and what it has
-/// established so far. Each stage is a method on it, in the file named for it.
+/// found. Each stage is a method on it, in the file named for it.
 struct Run<'a, V> {
     config: &'a ScanConfig,
     control: &'a Control,
@@ -53,8 +47,8 @@ struct Run<'a, V> {
 /// Runs every configured stage over `medium`.
 ///
 /// Given `broken`, the fragmentation points an earlier run located, the stages
-/// that locate them are skipped. They are what a scan of a large medium spends
-/// its hours on, and they establish the same points every time.
+/// that locate them are skipped. A scan of a large medium spends hours on
+/// those.
 pub(crate) fn run<V, S>(
     config: &ScanConfig,
     control: &Control,
@@ -93,10 +87,10 @@ where
     Ok(run.report)
 }
 
-/// Hands `items` out to one thread per worker, each taking the next item as it
-/// finishes the last, until none is left or `stop` says so.
+/// Hands `items` out to one thread per worker, until none is left or `stop`
+/// says so.
 ///
-/// What a thread learns stays in its worker, which comes back at the end: the
+/// What a thread learns stays in its worker, which comes back at the end. The
 /// threads share a position in the queue and nothing else (`M-THROUGHPUT`).
 fn share_out<T: Sync, W: Send>(
     items: &[T],
@@ -125,21 +119,16 @@ fn read_exact_at<V: Read + Seek>(view: &mut V, at: u64, buf: &mut [u8]) -> io::R
     view.read_exact(buf)
 }
 
-/// Most progress events a stage counted in items will emit.
-///
-/// A stage handling a million candidates must not emit a million events
-/// (`M-LOG-OVERHEAD`); at this cap a progress bar still moves in steps too
-/// small for an eye to catch.
+/// Most progress events a stage counted in items emits, so that a million
+/// candidates are not a million events (`M-LOG-OVERHEAD`). A progress bar still
+/// moves smoothly.
 const PROGRESS_STEPS: u64 = 200;
 
 /// Longest a stage may work without saying so, in milliseconds.
 ///
-/// The stride is a fraction of the total, which says nothing about how long a
-/// step takes. Reassembly's items range over two orders of magnitude — a
-/// hypothesis costs what the decoder walks through before rejecting it, and a
-/// region of photographs is a hundred times a region of noise — so a stride of
-/// a fraction of a percent can be hours apart. A stage that goes quiet exactly
-/// when it is slowest is a stage that cannot be told from a stalled one.
+/// An item of reassembly can take a hundred times as long as the next, so the
+/// steps above may lie hours apart. A stage that is silent for that long looks
+/// stalled.
 const PROGRESS_INTERVAL_MS: u64 = 5_000;
 
 /// What a stage's progress is measured against.
@@ -161,11 +150,8 @@ enum Bound {
     },
 }
 
-/// Reports how far a stage has got, against the amount of work it has to do or
-/// against the clock it ends on.
-///
-/// Shared by the workers of a parallel stage, so the count is one number for
-/// the stage rather than one per thread.
+/// Reports how far a stage has got. The workers of a stage share one, so the
+/// count is the stage's.
 struct Counter<'a> {
     control: &'a Control,
     progress: &'a dyn ProgressSink,
@@ -230,8 +216,8 @@ impl<'a> Counter<'a> {
         }
     }
 
-    /// Records one item handled, reporting on stride boundaries, at the end,
-    /// and whenever the stage has been quiet for [`PROGRESS_INTERVAL_MS`].
+    /// Records one item handled. Reports at every stride, at the end, and when
+    /// the stage has been quiet for [`PROGRESS_INTERVAL_MS`].
     fn step(&self) {
         let done = self.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if let Bound::Work { total, stride, .. } = self.bound
@@ -243,17 +229,14 @@ impl<'a> Counter<'a> {
         }
     }
 
-    /// Reports without advancing, for a caller watching the clock rather than
-    /// the work: nothing calls [`Counter::step`] until an item finishes, and
-    /// one item can take tens of minutes.
+    /// Reports without advancing, for whoever watches the clock: one item can
+    /// take tens of minutes.
     fn tick(&self) {
         self.report_if_quiet(self.done.load(Ordering::Relaxed));
     }
 
-    /// Reports if nothing has for [`PROGRESS_INTERVAL_MS`].
-    ///
-    /// One caller wins the interval and speaks for the stage; the others go
-    /// straight back to work.
+    /// Reports if nothing has for [`PROGRESS_INTERVAL_MS`]. Of several callers
+    /// one speaks, and the others go back to work.
     fn report_if_quiet(&self, done: u64) {
         let now = self.millis();
         if now.saturating_sub(self.spoke_at.load(Ordering::Relaxed)) < PROGRESS_INTERVAL_MS {
@@ -265,8 +248,7 @@ impl<'a> Counter<'a> {
         }
     }
 
-    /// How long the stage has worked: the time since it began, less what the
-    /// run spent paused.
+    /// How long the stage has worked, without the time the run was paused.
     fn elapsed(&self) -> Duration {
         let paused = self
             .control
@@ -288,8 +270,7 @@ impl<'a> Counter<'a> {
         self.spoke_at.store(self.millis(), Ordering::Relaxed);
         let (unit, done, total) = match self.bound {
             Bound::Work { total, unit, .. } => (unit, done, total),
-            // Capped at the budget: a stage that overran its deadline waiting
-            // for an item to finish must not report more than all of it.
+            // The last item may end after the deadline.
             Bound::Deadline { budget } => {
                 let spent = self.elapsed().min(budget);
                 (Unit::Seconds, spent.as_secs(), budget.as_secs())
@@ -314,8 +295,7 @@ mod tests {
     use crate::finding::Stage;
     use crate::session::{Control, ProgressSink, ScanEvent, Unit};
 
-    /// A sink that counts what a stage said, for the tests below about *when*
-    /// it speaks rather than about what it found.
+    /// Counts what a stage said, for tests about when it speaks.
     #[derive(Default)]
     struct Spoken {
         progress: AtomicU64,
@@ -345,9 +325,7 @@ mod tests {
         }
     }
 
-    /// A stage whose items take tens of minutes still has to speak on the
-    /// clock: one field run spent 4,112 s on a single item, and a stage that
-    /// says nothing for that long cannot be told from a stalled one.
+    /// A field run spent 4,112 s on a single item.
     #[test]
     fn a_tick_speaks_for_a_stage_that_has_not_finished_an_item() {
         let (control, sink) = (Control::default(), Spoken::default());
@@ -386,8 +364,7 @@ mod tests {
         assert_eq!(sink.count(), 1, "one caller wins the interval");
     }
 
-    /// A budget buys searching. A run paused overnight must find all of it
-    /// still there in the morning.
+    /// A run paused overnight has all of its budget left in the morning.
     #[test]
     fn time_spent_paused_is_not_taken_from_a_budget() {
         let (control, sink) = (Control::default(), Spoken::default());
@@ -406,8 +383,6 @@ mod tests {
         );
     }
 
-    /// A deadline-bounded stage that overran its budget waiting for an item to
-    /// finish reports all of it, never more.
     #[test]
     fn a_stage_that_overran_its_budget_reports_it_full_and_not_past_full() {
         let (control, sink) = (Control::default(), Spoken::default());

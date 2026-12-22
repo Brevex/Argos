@@ -1,16 +1,19 @@
 //! Synthetic images, and disks that hold them (`test-util` only).
 //!
-//! Three kinds, all drawn from a seed and none from a real photograph:
+//! All are drawn from a seed, and none from a real photograph:
 //!
-//! - structurally valid JPEG and PNG bytes, with deliberately corrupt variants;
-//! - filler disks to plant them in, whole or in fragments;
-//! - the labelled corpus triage is measured over ([`sample`]). A photograph
-//!   there is what a sensor produces: smooth shading, hue variation and noise
-//!   on every pixel. An asset is what authoring tools produce: flat fills, hard
-//!   edges, transparency and noiseless gradients. The high-resolution-asset
-//!   slice exists because resolution alone cannot separate the two. The set
-//!   that grades the rules is fixed by its seeds, disjoint from the ones their
-//!   thresholds were derived over (A-EVAL-GATED).
+//! - valid JPEG and PNG files, and deliberately corrupt ones;
+//! - disks to plant them in, whole or in fragments;
+//! - the labelled pictures triage is measured over ([`sample`]). A photograph
+//!   there is what a sensor produces, and an asset what drawing tools produce.
+//!   The pictures that grade the rules are other than those their thresholds
+//!   came from (`A-EVAL-GATED`).
+//!
+//! What cannot be built as asked is a mistake in the test, and panics.
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "every builder here panics on what it cannot build, as the module says"
+)]
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
@@ -19,9 +22,8 @@ use crate::carve::blocks::{BLOCK_BYTES, classify};
 use crate::finding::{ByteOffset, ByteRange, PixelImage};
 use crate::triage::TriageLabel;
 
-/// A synthetic baseline JPEG, configurable enough to exercise every branch of
-/// the validator: restart markers, EXIF thumbnails, progressive-style extra
-/// segments.
+/// A synthetic baseline JPEG with every kind of segment the validator knows:
+/// restart markers, EXIF thumbnails, comments.
 #[derive(Clone, Debug, Default)]
 pub struct Jpeg {
     restart_interval: Option<u16>,
@@ -129,14 +131,12 @@ impl Jpeg {
         out
     }
 
-    /// Entropy payload: high-entropy bytes the way a real compressed scan is,
-    /// with genuine stuffed `0xFF 0x00` pairs and cyclic restart markers when
-    /// an interval is set.
+    /// Entropy-coded data as a camera writes it: bytes close to random, stuffed
+    /// `0xFF 0x00` pairs and, when an interval is set, restart markers in their
+    /// cycle.
     ///
-    /// The payload has to be *statistically* realistic, not merely valid: a
-    /// low-entropy filler would classify as something other than a JPEG scan
-    /// and would let a wrong splice glide through the entropy scan, so tests
-    /// built on it would flatter both the classifier and reassembly.
+    /// Plainer bytes would not pass for a scan, and a wrong splice would go
+    /// unnoticed in them.
     fn push_entropy(&self, out: &mut Vec<u8>) {
         let mut rst = 0_u8;
         let mut noise = Noise::new(0x9E37_79B9_7F4A_7C15);
@@ -147,8 +147,8 @@ impl Jpeg {
                 out.extend_from_slice(&[0xFF, 0xD0 + rst]);
                 rst = (rst + 1) % 8;
             } else {
-                // Any byte but 0xFF: a literal 0xFF must be stuffed, and the
-                // stuffing above is where that is exercised deliberately.
+                // A literal 0xFF has to be stuffed, and those are written
+                // above.
                 let byte = noise.next_byte();
                 out.push(if byte == 0xFF { 0xFE } else { byte });
             }
@@ -156,12 +156,8 @@ impl Jpeg {
     }
 }
 
-/// A structurally valid truecolour PNG of `width` x `height` with a patterned
-/// payload and a real zlib-compressed `IDAT`.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero — a fixture bug, not a medium condition.
+/// A valid truecolour PNG of `width` x `height` with a pattern in a real
+/// compressed `IDAT`.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -194,11 +190,7 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Wraps already-filtered raw scanlines into a truecolour PNG.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero.
+/// Wraps scanlines that are already filtered into a truecolour PNG.
 #[must_use]
 pub fn png_from_raw(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a png needs both dimensions");
@@ -213,11 +205,7 @@ pub fn png_from_raw(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `bytes` cut off after `keep` bytes — truncation at an arbitrary boundary.
-///
-/// # Panics
-///
-/// Panics if `keep` exceeds the input length, with both values.
+/// `bytes` cut off after `keep` bytes.
 #[must_use]
 pub fn truncated(bytes: &[u8], keep: usize) -> Vec<u8> {
     assert!(
@@ -228,12 +216,7 @@ pub fn truncated(bytes: &[u8], keep: usize) -> Vec<u8> {
     bytes[..keep].to_vec()
 }
 
-/// `bytes` with a big-endian `u16` written at `at` — for overflowing 16-bit
-/// length/count fields.
-///
-/// # Panics
-///
-/// Panics if the write runs past the end, with the values.
+/// `bytes` with a big-endian `u16` written at `at`.
 #[must_use]
 pub fn with_u16_be(bytes: &[u8], at: usize, value: u16) -> Vec<u8> {
     assert!(
@@ -246,12 +229,7 @@ pub fn with_u16_be(bytes: &[u8], at: usize, value: u16) -> Vec<u8> {
     out
 }
 
-/// `bytes` with a big-endian `u32` written at `at` — for overflowing 32-bit
-/// length fields.
-///
-/// # Panics
-///
-/// Panics if the write runs past the end, with the values.
+/// `bytes` with a big-endian `u32` written at `at`.
 #[must_use]
 pub fn with_u32_be(bytes: &[u8], at: usize, value: u32) -> Vec<u8> {
     assert!(
@@ -270,26 +248,21 @@ pub fn zero_filled(len: usize) -> Vec<u8> {
     vec![0_u8; len]
 }
 
-/// An EXIF `APP1` payload (after the JPEG segment length) embedding
-/// `thumbnail`; `cyclic` makes IFD0's next-IFD pointer point back at IFD0,
-/// the crafted chain a bounded walker must terminate on.
+/// The payload of an EXIF `APP1` that embeds `thumbnail`. With `cyclic`, the
+/// pointer to the next directory leads back to the first.
 #[must_use]
 pub fn exif_payload(thumbnail: &[u8], cyclic: bool) -> Vec<u8> {
     let mut payload = exif_app1_payload(thumbnail);
     if cyclic {
-        // The next-IFD pointer sits after IFD0's single 12-byte entry:
-        // TIFF offset 8 (IFD0) + 2 (count) + 12 (entry) = 22; +6 EXIF header.
+        // After the 6-byte EXIF header, the first directory begins at 8 and
+        // holds a count and one entry of 12 bytes.
         const NEXT_IFD_PTR: usize = 6 + 22;
         payload[NEXT_IFD_PTR..NEXT_IFD_PTR + 4].copy_from_slice(&8_u32.to_le_bytes());
     }
     payload
 }
 
-/// `bytes` with the byte at `at` bit-flipped — a single-byte corruption.
-///
-/// # Panics
-///
-/// Panics if `at` is out of range, with both values.
+/// `bytes` with every bit of the byte at `at` flipped.
 #[must_use]
 pub fn with_flipped_byte(bytes: &[u8], at: usize) -> Vec<u8> {
     assert!(
@@ -302,16 +275,15 @@ pub fn with_flipped_byte(bytes: &[u8], at: usize) -> Vec<u8> {
     out
 }
 
-/// A synthetic medium: patterned filler guaranteed free of image signatures,
-/// with images placed at chosen offsets.
+/// A synthetic medium with images at chosen offsets.
 #[derive(Clone, Debug)]
 pub struct Disk {
     data: Vec<u8>,
 }
 
 impl Disk {
-    /// A disk of `len` filler bytes containing no `0xFF` and no PNG
-    /// signature lead byte, so only placed images produce signature hits.
+    /// A disk of `len` filler bytes with no signature among them, so only what
+    /// is placed is ever found.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
@@ -332,10 +304,6 @@ impl Disk {
     }
 
     /// Places `bytes` at `offset`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the placement runs past the end of the disk, with the values.
     #[must_use]
     pub fn with(mut self, offset: usize, bytes: &[u8]) -> Self {
         assert!(
@@ -348,18 +316,14 @@ impl Disk {
         self
     }
 
-    /// A disk of `len` pseudo-random bytes: what free space on a used medium
-    /// actually looks like.
+    /// A disk of `len` pseudo-random bytes, as the free space of a used one.
     ///
-    /// Unlike [`Disk::filled`], this contains `0xFF` bytes followed by
-    /// arbitrary ones, so it breaks a JPEG entropy scan the way real
-    /// unrelated data does. That is what makes a fragmented fixture actually
-    /// fragmented: filler with no `0xFF` would let the scan glide across the
-    /// gap and the image would carve as if it were contiguous.
+    /// Unlike [`Disk::filled`] it holds `0xFF` bytes, which break an entropy
+    /// scan as unrelated data does. Without them a scan would run across a gap,
+    /// and a fragmented image would be carved as if it were whole.
     ///
-    /// File *signatures* are scrubbed so only deliberately placed images
-    /// produce header hits; footers are left alone, because false footers are
-    /// a real condition reassembly has to cope with.
+    /// No signature is among them, so only what is placed gives a header. False
+    /// footers stay, because reassembly has to cope with those.
     #[must_use]
     pub fn noisy(len: usize, seed: u64) -> Self {
         let mut noise = Noise::new(seed);
@@ -451,8 +415,8 @@ fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.finalize().to_be_bytes());
 }
 
-/// An EXIF `APP1` payload (little-endian TIFF, IFD0 → IFD1) embedding
-/// `thumbnail` via the `JPEGInterchangeFormat` tags.
+/// The payload of an EXIF `APP1` (little-endian, two directories) that embeds
+/// `thumbnail`.
 fn exif_app1_payload(thumbnail: &[u8]) -> Vec<u8> {
     let mut tiff = Vec::new();
     tiff.extend_from_slice(b"II");
@@ -484,13 +448,12 @@ fn exif_app1_payload(thumbnail: &[u8]) -> Vec<u8> {
     payload
 }
 
-/// An EXIF `APP1` payload describing the camera and the moment.
+/// The payload of an EXIF `APP1` that names the camera and the moment.
 ///
-/// The shape a camera writes: `Make` and `Model` in IFD0, a pointer to the Exif
-/// private IFD, and `DateTimeOriginal` and the pixel dimensions inside it. Text
-/// values are longer than four bytes, so they are stored out of line and
-/// reached through an offset — the case a walker has to get right and the one a
-/// crafted file abuses.
+/// `Make` and `Model` are in the first directory, and the date and the size in
+/// the Exif one it points at, as a camera writes them. Texts longer than four
+/// bytes lie elsewhere and are reached through an offset, which is where a
+/// crafted file misleads.
 #[must_use]
 pub fn exif_capture(make: &str, model: &str, taken: &str, pixels: (u32, u32)) -> Vec<u8> {
     const HEADER_BYTES: u32 = 8;
@@ -504,8 +467,8 @@ pub fn exif_capture(make: &str, model: &str, taken: &str, pixels: (u32, u32)) ->
     const TYPE_ASCII: u16 = 2;
     const TYPE_LONG: u16 = 4;
 
-    // Text values, `NUL`-terminated as the format requires, laid out after both
-    // IFDs so their offsets are known before either is written.
+    // The texts come after both directories, so that their offsets are known
+    // first.
     let make_bytes = format!("{make}\0").into_bytes();
     let model_bytes = format!("{model}\0").into_bytes();
     let taken_bytes = format!("{taken}\0").into_bytes();
@@ -572,14 +535,12 @@ fn ifd_entry(tiff: &mut Vec<u8>, tag: u16, kind: u16, value: u32) {
     tiff.extend_from_slice(&value.to_le_bytes());
 }
 
-/// A fragmented image planted on a disk, with the ground truth to check
-/// against.
+/// A fragmented image on a disk, and the answer to check a recovery against.
 #[derive(Clone, Debug)]
 pub struct Fragmented {
     /// The whole image, as it was before being split.
     pub image: Vec<u8>,
-    /// Where each fragment landed, in file order — the answer a reassembly
-    /// has to arrive at.
+    /// Where each fragment lies, in the order of the file.
     pub extents: Vec<ByteRange>,
     /// The composed disk.
     pub disk: Vec<u8>,
@@ -592,8 +553,7 @@ impl Fragmented {
         std::io::Cursor::new(&self.disk)
     }
 
-    /// Concatenates the planted fragments, so a test can assert that its
-    /// recovered extents describe these exact bytes.
+    /// The planted fragments, joined.
     #[must_use]
     pub fn planted_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.image.len());
@@ -617,18 +577,12 @@ impl Fragmented {
     }
 }
 
-/// Splits `image` into fragments starting at `starts` and plants them on a
-/// disk of `len` bytes.
+/// Splits `image` into fragments that begin at `starts`, on a disk of `len`
+/// bytes.
 ///
-/// Every fragment but the last is a whole number of `block` bytes, which is
-/// how a filesystem allocates, and therefore what a reassembly search assumes.
-/// `starts` is in **file order**: the second entry holds the bytes that follow
-/// the first, wherever it sits on the medium, so a test can deliberately place
-/// a later fragment at a lower offset.
-///
-/// # Panics
-///
-/// Panics if the fragments do not fit, overlap, or if `starts` is empty.
+/// Every fragment but the last is a whole number of `block` bytes, as a file
+/// system allocates them. `starts` is in the order of the file, so a later
+/// fragment may lie at a lower offset.
 #[must_use]
 pub fn fragmented(len: usize, image: &[u8], starts: &[usize], block: usize) -> Fragmented {
     assert!(!starts.is_empty(), "a fragmented layout needs a start");
@@ -640,8 +594,6 @@ pub fn fragmented(len: usize, image: &[u8], starts: &[usize], block: usize) -> F
         );
     }
 
-    // Every fragment but the last is a whole number of blocks; the remainder
-    // is the tail.
     let pieces = starts.len();
     let per_piece = (image.len() / pieces / block).max(1) * block;
     let mut extents = Vec::with_capacity(pieces);
@@ -667,40 +619,24 @@ pub fn fragmented(len: usize, image: &[u8], starts: &[usize], block: usize) -> F
     }
 }
 
-/// A real, decodable JPEG of `width` x `height` with photograph-like content.
+/// A JPEG of `width` x `height` that decodes, with content like a photograph's.
 ///
-/// Unlike [`Jpeg`], which builds a structurally valid stream to exercise the
-/// state machine, this is an actual encoded image: it survives a full pixel
-/// decode. Reassembly is accepted on a real decode, so any test that measures
-/// reassembly has to work on images that can be decoded.
-///
-/// The content is smooth gradients with gentle texture — what a photograph
-/// looks like to the vertical-difference measure reassembly ranks by — so a
-/// correct assembly scores far below a spliced one.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero, or if encoding fails, which would be a
-/// fixture bug rather than a medium condition.
+/// Reassembly accepts what decodes and compares neighbouring rows, so its tests
+/// need this and not a [`Jpeg`]: soft gradients with a fine texture, in which a
+/// wrong splice shows.
 #[must_use]
 pub fn photo_jpeg(width: u16, height: u16, seed: u64) -> Vec<u8> {
     photo_jpeg_quality(width, height, seed, DEFAULT_PHOTO_QUALITY)
 }
 
-/// Quality [`photo_jpeg`] encodes at: high enough that the grain survives
-/// quantization, which is what makes the fixture behave like a photograph.
+/// Quality [`photo_jpeg`] encodes at. The grain survives it, as in a
+/// photograph.
 const DEFAULT_PHOTO_QUALITY: u8 = 85;
 
-/// [`photo_jpeg`] with `RST` markers every `interval` MCUs.
+/// [`photo_jpeg`] with restart markers every `interval` units.
 ///
-/// A camera that writes restart markers leaves re-entry points a decoder can
-/// resynchronize on, which is what makes a fragment of one decodable without
-/// the fragment before it. A fixture without them cannot pose that case.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero, if `interval` is zero, or if encoding
-/// fails, which would be a fixture bug rather than a medium condition.
+/// A decoder can begin at one of them, so a fragment of such a file decodes
+/// without the one before it.
 #[must_use]
 pub fn photo_jpeg_with_restarts(width: u16, height: u16, seed: u64, interval: u16) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a photo needs both dimensions");
@@ -715,15 +651,8 @@ pub fn photo_jpeg_with_restarts(width: u16, height: u16, seed: u64, interval: u1
     out
 }
 
-/// [`photo_jpeg`] at a chosen encoder quality.
-///
-/// Two qualities of one seed are the same picture in different bytes — a
-/// re-encoded copy, which is exactly what perceptual-hash dedup exists to
-/// recognize and content-hash dedup cannot.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero, or if encoding fails.
+/// [`photo_jpeg`] at a chosen quality. Two qualities of one seed are one
+/// picture in different bytes, which only a perceptual hash can tell.
 #[must_use]
 pub fn photo_jpeg_quality(width: u16, height: u16, seed: u64, quality: u8) -> Vec<u8> {
     let pixels = photo_pixels(width, height, seed);
@@ -735,20 +664,14 @@ pub fn photo_jpeg_quality(width: u16, height: u16, seed: u64, quality: u8) -> Ve
     out
 }
 
-/// The luma plane [`photo_jpeg`] and its variants encode.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero.
+/// The luma [`photo_jpeg`] and its variants encode.
 #[must_use]
 fn photo_pixels(width: u16, height: u16, seed: u64) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a photo needs both dimensions");
     let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height));
     let mut noise = Noise::new(seed);
-    // The subject has to depend on the seed, not just the grain. Two fixtures
-    // that differ only in texture are effectively the same photograph, and a
-    // splice between them has no seam to find — which would let a reassembly
-    // test pass while proving nothing about telling two files apart.
+    // The seed chooses the subject and not only the grain. Between two pictures
+    // that differ in grain alone, a splice has no seam to find.
     let subject = Noise::new(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut subject = subject;
     let slope_x = u32::from(subject.next_byte()) % 200 + 25;
@@ -757,8 +680,7 @@ fn photo_pixels(width: u16, height: u16, seed: u64) -> Vec<u8> {
     let bands = u32::from(subject.next_byte()) % 5 + 1;
     for y in 0..u32::from(height) {
         for x in 0..u32::from(width) {
-            // Smooth gradients so adjacent rows stay similar — the property a
-            // seam breaks — but with a subject the seed chooses.
+            // Neighbouring rows are alike, which is what a seam breaks.
             let base = (x * slope_x / u32::from(width)
                 + y * slope_y / u32::from(height)
                 + offset
@@ -771,14 +693,7 @@ fn photo_pixels(width: u16, height: u16, seed: u64) -> Vec<u8> {
     pixels
 }
 
-/// A real, decodable colour JPEG with chroma subsampling.
-///
-/// Three components with 2x2 luma sampling is what a camera writes, and it is
-/// the interleaved-MCU geometry a single-component fixture never exercises.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero, or if encoding fails.
+/// A colour JPEG that decodes, with the 2x2 chroma subsampling a camera writes.
 #[must_use]
 pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a photo needs both dimensions");
@@ -801,16 +716,8 @@ pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
     out
 }
 
-/// A real PNG whose `IDAT` payload is incompressible, the way photographic
-/// data is.
-///
-/// [`png`] builds a patterned image that compresses to almost nothing, which
-/// makes its payload low-entropy and unrepresentative of what a block
-/// classifier meets on a medium.
-///
-/// # Panics
-///
-/// Panics if either dimension is zero.
+/// A PNG whose `IDAT` does not compress, as that of a photograph. The one
+/// [`png`] makes shrinks to almost nothing.
 #[must_use]
 pub fn noisy_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a png needs both dimensions");
@@ -826,18 +733,9 @@ pub fn noisy_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
     png_from_raw(width, height, &raw)
 }
 
-/// A PNG of flat colour blocks with hard edges: the shape of an icon.
-///
-/// Not [`png`], which draws a dithered gradient and is genuinely unclear to
-/// the triage rules. This is the shape those rules were measured against — a
-/// handful of exact colours, long runs of identical pixels, no high-frequency
-/// content anywhere — so a test that needs an artifact every asset rule agrees
-/// on can plant one. `seed` varies the palette, so a disk full of these does
-/// not deduplicate to a single artifact.
-///
-/// # Panics
-///
-/// Panics if `size` is zero.
+/// A PNG of flat colours with hard edges, as an icon: what every rule for
+/// assets agrees on. `seed` varies the colours, so that a disk full of these
+/// holds no two alike.
 #[must_use]
 pub fn icon_png(size: u32, seed: u32) -> Vec<u8> {
     assert!(size > 0, "an icon needs a non-zero size");
@@ -849,8 +747,8 @@ pub fn icon_png(size: u32, seed: u32) -> Vec<u8> {
         for x in 0..size {
             let cell = (x / block) + (y / block) * 4 + seed;
             let colour = palette[(cell % 4) as usize];
-            // One channel carries the seed so different seeds are different
-            // images rather than the same four colours in a different order.
+            // The seed is in the colours themselves, or two seeds would give
+            // one picture in another order.
             raw.extend_from_slice(&[
                 colour[0],
                 colour[1],
@@ -861,12 +759,10 @@ pub fn icon_png(size: u32, seed: u32) -> Vec<u8> {
     png_from_raw(size, size, &raw)
 }
 
-/// Filler byte at `at`, from a position-keyed generator.
+/// The filler of the eight bytes at `index`.
 ///
-/// [`Noise`] is a stream: reaching byte *n* costs *n* steps, so it cannot fill
-/// a medium a search reads out of order. This is `splitmix64` over the offset
-/// instead, which makes any byte reachable in constant time and keeps the
-/// medium identical however it is read.
+/// It depends on the position alone (`splitmix64`), so a medium is the same in
+/// whatever order it is read. [`Noise`] is a stream and could not do that.
 fn filler_word(seed: u64, index: u64) -> u64 {
     let mut z = (seed ^ index).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -883,12 +779,9 @@ fn filler_raw(seed: u64, at: u64) -> u8 {
     filler_word(seed, at / FILLER_WORD_BYTES).to_le_bytes()[lane]
 }
 
-/// Removes an accidental file signature from the filler.
-///
-/// Only placed images may produce header hits, or a fixture would be measuring
-/// the medium's luck. `0xFF` itself is kept: filler that breaks a JPEG entropy
-/// scan the way unrelated data does is what makes a fragmented fixture
-/// fragmented.
+/// Removes a signature that came about by chance, so that only placed images
+/// give headers. `0xFF` itself stays, because it is what breaks an entropy
+/// scan.
 fn scrub_signature(previous: u8, byte: u8) -> u8 {
     match (previous, byte) {
         (0xFF, 0xD8) => 0x55,
@@ -897,15 +790,12 @@ fn scrub_signature(previous: u8, byte: u8) -> u8 {
     }
 }
 
-/// A large synthetic medium that is never materialized.
+/// A large medium that is never held in memory.
 ///
-/// Reassembly is bounded by how far it searches, so a fixture that measures it
-/// has to be bigger than the search. Holding one in a `Vec` costs its length
-/// per sample; generating it per byte read costs the placed images only, which
-/// is what lets a suite plant fragments hundreds of megabytes apart.
-///
-/// Reads outside a placement yield filler, and reads past the end yield
-/// nothing, so a search that runs off the medium fails rather than wrapping.
+/// A test of how far reassembly searches needs a medium larger than the search.
+/// This one makes its filler as it is read and holds only what was placed, so
+/// fragments may lie hundreds of megabytes apart. Past its end it reads
+/// nothing.
 #[derive(Clone, Debug)]
 pub struct SparseDisk {
     len: u64,
@@ -927,12 +817,7 @@ impl SparseDisk {
         }
     }
 
-    /// Places `bytes` at `offset`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the placement runs past the end of the medium or overlaps an
-    /// earlier one, with the values — both are fixture bugs.
+    /// Places `bytes` at `offset`, where nothing lies yet.
     #[must_use]
     pub fn with(mut self, offset: u64, bytes: &[u8]) -> Self {
         let end = offset
@@ -974,11 +859,7 @@ impl SparseDisk {
         self.len == 0
     }
 
-    /// Concatenates the bytes `extents` name, in the order given.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an extent runs past the end of the medium — a fixture bug.
+    /// The bytes `extents` name, joined.
     #[must_use]
     pub fn read_extents(&self, extents: &[ByteRange]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -992,10 +873,6 @@ impl SparseDisk {
     }
 
     /// Writes the medium's bytes from `start` into `buf`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the span runs past the end of the medium.
     fn fill(&self, start: u64, buf: &mut [u8]) {
         assert!(
             start.saturating_add(buf.len() as u64) <= self.len,
@@ -1005,8 +882,7 @@ impl SparseDisk {
         );
         let mut lane = usize::try_from(start % FILLER_WORD_BYTES).unwrap_or(0);
         let mut word = filler_word(self.seed, start / FILLER_WORD_BYTES).to_le_bytes();
-        // The scrub looks at the byte before the one being written, so a span
-        // starting mid-pattern has to fetch it rather than assume it.
+        // Whether a byte is scrubbed depends on the one before it.
         let mut previous = if start == 0 {
             0
         } else {
@@ -1080,8 +956,7 @@ impl std::io::Seek for SparseDisk {
 pub struct Planted {
     /// The whole image, as it was before being split.
     pub image: Vec<u8>,
-    /// Where each fragment landed, in file order — the answer a reassembly has
-    /// to arrive at.
+    /// Where each fragment lies, in the order of the file.
     pub extents: Vec<ByteRange>,
     /// The composed medium.
     pub disk: SparseDisk,
@@ -1094,23 +969,14 @@ impl Planted {
         self.disk.clone()
     }
 
-    /// Concatenates the planted fragments, so a test can assert that its
-    /// recovered extents describe these exact bytes.
+    /// The planted fragments, joined.
     #[must_use]
     pub fn planted_bytes(&self) -> Vec<u8> {
         self.disk.read_extents(&self.extents)
     }
 }
 
-/// Splits `image` into fragments starting at `starts` and plants them on a
-/// medium of `len` bytes.
-///
-/// The [`fragmented`] layout at a scale no `Vec` would hold. `starts` is in
-/// **file order**, so a test can place a later fragment at a lower offset.
-///
-/// # Panics
-///
-/// Panics if the fragments do not fit, overlap, or if `starts` is empty.
+/// [`fragmented`] on a [`SparseDisk`].
 #[must_use]
 pub fn planted(len: u64, image: &[u8], starts: &[u64], block: u64) -> Planted {
     assert!(!starts.is_empty(), "a planted layout needs a start");
@@ -1148,7 +1014,7 @@ pub fn planted(len: u64, image: &[u8], starts: &[u64], block: u64) -> Planted {
     }
 }
 
-/// Recomputes the CRC32 of every chunk of the PNG in `image`, for as long as
+/// Recomputes the checksum of every chunk of the PNG in `image`, for as long as
 /// the lengths they state stay inside it.
 pub fn png_reseal(image: &mut [u8]) {
     let mut at = PNG_SIGNATURE.len();
@@ -1167,11 +1033,7 @@ pub fn png_reseal(image: &mut [u8]) {
     }
 }
 
-/// Absolute offset of the first `IDAT` chunk's payload in a PNG.
-///
-/// # Panics
-///
-/// Panics if `bytes` holds no `IDAT` chunk — a fixture bug.
+/// Where the content of the first `IDAT` begins in a PNG.
 #[must_use]
 pub fn idat_payload_offset(bytes: &[u8]) -> usize {
     let mut at = 8; // past the signature
@@ -1194,10 +1056,8 @@ pub enum Slice {
     Photograph,
     /// A photograph at thumbnail resolution — small is not synthetic.
     PhotographThumbnail,
-    /// A monochrome photograph. Its own slice because greyscale collapses
-    /// every colour statistic a rule could use, so it is the shape most
-    /// likely to be mistaken for flat artwork — and a black-and-white
-    /// photograph is evidence like any other.
+    /// A monochrome photograph. Without colour, it is the one most easily taken
+    /// for flat artwork.
     PhotographGreyscale,
     /// A small icon: flat shapes, transparency.
     Icon,
@@ -1205,8 +1065,7 @@ pub enum Slice {
     Sprite,
     /// Application or web UI chrome: bars, cards, separators, text-like rows.
     UiChrome,
-    /// A high-resolution vector-style asset — the slice resolution alone
-    /// cannot decide.
+    /// A large vector-like asset, which its size cannot tell from a photograph.
     HighResAsset,
 }
 
@@ -1235,8 +1094,8 @@ impl Slice {
         }
     }
 
-    /// Position of the slice in [`Slice::ALL`], used to decorrelate seeds
-    /// between slices.
+    /// Its position in [`Slice::ALL`], which keeps the seeds of two slices
+    /// apart.
     #[must_use]
     pub fn index(self) -> u8 {
         Self::ALL
@@ -1353,8 +1212,8 @@ fn clamp_channel(value: i64) -> u8 {
     u8::try_from(value.clamp(0, 255)).unwrap_or(0)
 }
 
-/// What a sensor produces: smooth shading, hue variation, objects, and noise
-/// on every pixel.
+/// What a sensor produces: soft shading, varied hues, objects, and noise on
+/// every pixel.
 fn photograph(width: usize, height: usize, noise: &mut Noise) -> PixelImage {
     let span_x = i64::try_from(width).unwrap_or(1).max(1);
     let span_y = i64::try_from(height).unwrap_or(1).max(1);
@@ -1424,10 +1283,7 @@ fn photograph(width: usize, height: usize, noise: &mut Noise) -> PixelImage {
     )
 }
 
-/// Collapses an image to grey, keeping its luminance and its grain.
-///
-/// This is what a monochrome camera mode or a desaturating edit produces: the
-/// picture is intact, but every colour statistic a rule might use is gone.
+/// `image` in grey, with its luminance and its grain.
 fn desaturated(image: &PixelImage) -> PixelImage {
     let mut rgba = image.rgba().to_vec();
     for px in rgba.as_chunks_mut::<{ PixelImage::BYTES_PER_PIXEL }>().0 {
@@ -1509,8 +1365,8 @@ fn sprite(noise: &mut Noise) -> PixelImage {
     canvas.into_image()
 }
 
-/// Application chrome: flat panels, one gradient bar, separators and
-/// text-like dashes.
+/// The frame of an application: flat panels, a gradient bar, separators, dashes
+/// in place of text.
 fn ui_chrome(noise: &mut Noise) -> PixelImage {
     let (width, height) = [(360, 640), (800, 600), (1280, 720)][noise.below(3)];
     let background = flat_gray(noise, 230, 25);
@@ -1552,8 +1408,7 @@ fn ui_chrome(noise: &mut Noise) -> PixelImage {
     canvas.into_image()
 }
 
-/// A wallpaper-class vector asset: smooth noiseless gradient plus large flat
-/// shapes. Large on purpose — this is the slice resolution cannot decide.
+/// A wallpaper: a gradient without noise and large flat shapes.
 fn high_res_asset(noise: &mut Noise) -> PixelImage {
     let (width, height) = [(1920, 1080), (2560, 1440)][noise.below(2)];
     let from = flat_color(noise);

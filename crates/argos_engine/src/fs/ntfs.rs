@@ -56,7 +56,7 @@ const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
 /// Bytes of a `USN_RECORD_V2` before its name.
 const USN_RECORD_BYTES: usize = 60;
 
-/// Caps on what a crafted record can make a walk do (A-BOUNDED-ALLOC):
+/// Caps on what a crafted record can make a walk do (`A-BOUNDED-ALLOC`):
 /// attributes in a record, runs in a run list, characters in a name, and
 /// records one file's run list may continue in. A real file needs a handful of
 /// the last, and only when it is among the most fragmented on its volume.
@@ -151,7 +151,7 @@ impl Ntfs {
     /// every extent resolved from it points at the wrong bytes. So the reading
     /// that puts a real file record where it says the `$MFT` begins is the
     /// volume, and a sector for which neither does parsed by coincidence, which
-    /// a sweep of a terabyte produces in quantity (A-CONFIDENCE-HONEST).
+    /// a sweep of a terabyte produces in quantity (`A-CONFIDENCE-HONEST`).
     ///
     /// # Errors
     ///
@@ -285,7 +285,7 @@ impl Ntfs {
     /// Nothing else on an NTFS volume says *when* a file was deleted: a file
     /// record keeps when the file was made and last written. An event names a
     /// file and dates its removal, and is no evidence that its bytes survived
-    /// (A-CONFIDENCE-HONEST).
+    /// (`A-CONFIDENCE-HONEST`).
     ///
     /// # Errors
     ///
@@ -430,8 +430,8 @@ pub(super) fn is_index(raw: &[u8]) -> bool {
 ///
 /// It says how many records there were to come back from, without which a run
 /// that recovers little cannot be told from a medium that kept little
-/// (A-CONFIDENCE-HONEST). Counts only: nothing here identifies a file
-/// (A-NO-CONTENT-IN-LOGS).
+/// (`A-CONFIDENCE-HONEST`). Counts only: nothing here identifies a file
+/// (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Census {
     /// Record-sized positions carrying the record signature.
@@ -548,9 +548,9 @@ impl Census {
 /// placed because nothing says where its volume began.
 ///
 /// Evidence that the file existed, and never a claim about any bytes
-/// (A-CONFIDENCE-HONEST). The run list is kept whole because it is what makes a
-/// candidate geometry testable: a cluster size is right when the runs resolve to
-/// the file the record names.
+/// (`A-CONFIDENCE-HONEST`). The run list is kept whole because it is what makes
+/// a candidate geometry testable: a cluster size is right when the runs resolve
+/// to the file the record names.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LostFile {
     /// File name, when one survived.

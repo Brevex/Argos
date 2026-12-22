@@ -1,26 +1,24 @@
-//! Fragment reassembly: recovering images whose bytes are not contiguous.
+//! Fragment reassembly: images whose bytes do not lie in one piece.
 //!
-//! A contiguous carve recovers most images. The rest were split by a
-//! filesystem that had no run long enough, and for those a signature and a
-//! footer are not enough: the extents in between have to be *found*.
+//! A file is split when the filesystem finds no free run long enough for it.
+//! Its signature and its footer are still there, and the pieces between them
+//! have to be found.
 //!
-//! Both searches here work the same way. Propose an extent list, hand it to
-//! the format's own decoder through [`Assembled`], and keep only what decodes
-//! end to end and looks like one picture at every join. Nothing is accepted
-//! because it looked plausible.
+//! Both searches propose a list of extents, hand it to the format's own decoder
+//! through [`Assembled`], and keep only what decodes from end to end and looks
+//! like one picture at every join.
 //!
-//! - [`bifragment`] covers the dominant real-world pattern — two fragments
-//!   with a gap between them (Garfinkel, "Carving contiguous and fragmented
-//!   files with fast object validation", DFRWS 2007).
-//! - [`parallel_unique_path`] covers more than two, growing the best path from
-//!   a header through blocks no other recovery has claimed (Pal, Sencar &
-//!   Memon, DFRWS 2008; Pal & Memon, IEEE SPM 2009).
+//! - [`bifragment`] looks for two fragments with a gap between them, by far the
+//!   most common case (Garfinkel, "Carving contiguous and fragmented files with
+//!   fast object validation", DFRWS 2007).
+//! - [`parallel_unique_path`] looks for more, growing the best path from a
+//!   header through blocks no other recovery has claimed (Pal, Sencar & Memon,
+//!   DFRWS 2008; Pal & Memon, IEEE SPM 2009).
 //!
-//! Everything produced here is [`Confidence::Reassembled`] — below a
-//! contiguous carve, because a reconstruction is a claim about which bytes
-//! belong together, and that claim rests on the decoder accepting them rather
-//! than on the medium having stored them side by side. The exact extent list
-//! is recorded so the result is reproducible (A-PROVENANCE).
+//! What they find is [`Confidence::Reassembled`], below a contiguous carve:
+//! that its bytes belong together is what the decoder accepted, not how the
+//! medium stored them. The extents are recorded, so that anyone can put it
+//! together again (`A-PROVENANCE`).
 //!
 //! [`Confidence::Reassembled`]: crate::finding::Confidence
 
@@ -32,93 +30,76 @@ use serde::{Deserialize, Serialize};
 use super::{Scratch, Verdict, blocks, decode, entropy, png};
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, clears_floor};
 
-/// Granularity of a fragment boundary.
+/// Step between the places where a fragment may begin or end.
 ///
-/// Filesystems allocate in clusters, so a file's fragments start and end on
-/// multiples of the cluster size. 4 KiB is the smallest cluster any filesystem
-/// Argos handles uses, which makes it the safe search step: a coarser one
-/// would step over real boundaries.
+/// Filesystems allocate in clusters, and 4 KiB is the smallest in ordinary use.
+/// A larger step would pass over real boundaries.
 pub const BLOCK_BYTES: u64 = blocks::BLOCK_BYTES as u64;
 
-/// Largest gap [`bifragment`] will search between two fragments.
+/// Largest gap [`bifragment`] searches between two fragments.
 ///
-/// Fragmentation happens because an allocator could not find one long enough
-/// run; the second fragment usually lands within the same allocation region,
-/// so gaps are small. Searching further multiplies the hypothesis count
-/// without finding much, and every hypothesis is a full decode.
+/// An allocator that splits a file takes the nearest free run, so gaps are
+/// small, and every step further is one more decode.
 pub const MAX_GAP_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Largest number of fragments [`parallel_unique_path`] will assemble.
+/// Largest number of fragments [`parallel_unique_path`] assembles.
 ///
-/// Real fragmented images run to a handful of pieces. The bound is what stops
-/// a crafted medium from driving an unbounded search (A-BOUNDED-ALLOC).
+/// Real ones run to a handful. The bound keeps a crafted medium from driving
+/// the search (`A-BOUNDED-ALLOC`).
 pub const MAX_FRAGMENTS: usize = 16;
 
-/// Largest number of decode attempts one reassembly may make.
+/// Largest number of decode attempts one reassembly makes.
 ///
-/// This is what bounds the time a single fragmented candidate can take,
-/// independent of anything read from the medium. It is set to what a complete
-/// search proposes rather than below it, so a candidate whose remainder is on
-/// the medium is not missed for want of budget: `MAX_PREFIX_CANDIDATES`
-/// splices, each sweeping [`MAX_GAP_BYTES`] either side of the header in
-/// [`BLOCK_BYTES`] steps, is 8 x 2 x 16384.
+/// It is what a complete search proposes, so nothing is missed for want of it:
+/// `MAX_PREFIX_CANDIDATES` ends of the first fragment, each with
+/// [`MAX_GAP_BYTES`] on either side of the header in steps of [`BLOCK_BYTES`],
+/// is 8 x 2 x 16,384.
 pub const MAX_HYPOTHESES: u64 = 262_144;
 
-/// How far from the end of a path the walk looks for its continuation.
+/// How far from the end of a path the walk looks for what follows.
 ///
-/// A fragmented file's pieces lie near one another: the allocator split it
-/// because no single run was long enough, and took the nearest runs it had.
-/// Beyond this the candidates are other files' blocks, and testing them costs
+/// Beyond it the candidates are blocks of other files, and testing them takes
 /// the budget the near ones need.
 const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
 
-/// How far the stitch row may stand out before an assembly is refused.
+/// How far the picture may stand out at a join before an assembly is refused.
 ///
-/// The entropy decoder settles whether bytes decode; it cannot settle whether
-/// they belong together, because two photographs from one camera share Huffman
-/// tables and a splice between them decodes cleanly. What separates them is the
-/// picture at the splice: a real image's rows change gradually, so the stitch
-/// row is unremarkable against the block boundaries around it, while a spliced
-/// one is decoded against the wrong predecessor and every column of it moves.
+/// Two photographs from one camera share their Huffman tables, so a splice
+/// between them decodes cleanly. The picture tells them apart: in a real one
+/// each row is close to the row above, and after a wrong splice every column
+/// moves at once.
 ///
-/// The measure scores a seamless frame at 1.0 by construction. Swept over 2264
-/// block boundaries — eight subjects at four encoder qualities, plus chroma
-/// subsampled frames — no seamless boundary reached 1.3. Two is above every one
-/// of them with room for photographs more varied than a fixture, and the
-/// measured recovery rates hold with nothing fabricated at it.
+/// A picture without a join measures 1.0 by construction. Over 2,264 block
+/// boundaries of whole pictures (eight subjects at four qualities, and
+/// subsampled frames) none reached 1.3. Two leaves room for photographs more
+/// varied than the fixtures, and the measured recovery rates hold at it with
+/// nothing fabricated.
 pub(super) const MAX_SEAM_RATIO: f32 = 2.0;
 
-/// Candidate first-fragment ends tried per header.
+/// Ends of the first fragment tried per header.
 ///
-/// The decoder's break point is an upper bound on where the first fragment
-/// ends; the true boundary is the block boundary at or below it. Trying the
-/// nearest few covers the case where the next fragment's bytes happened to
-/// keep parsing for a while past the real splice.
+/// The real one is a block boundary at or below the point where the decoder
+/// stopped, and not always the nearest: the bytes of the next fragment can have
+/// parsed for a while.
 const MAX_PREFIX_CANDIDATES: usize = 8;
 
-/// Continuations one step keeps when its best candidate may be the wrong one.
+/// Continuations one step keeps, because the best one may be wrong.
 ///
-/// Committing only the furthest-reaching fragment and never reconsidering
-/// loses the path for good whenever the best candidate is not the true
-/// continuation, which with three fragments happens often enough to cost most
-/// of them. The value is measured on frames of camera resolution, where a
-/// file's own later fragments crowd the true continuation out: keeping three
-/// recovers 62% of three-fragment images and 25% of four, keeping five
-/// recovers 87% of both with nothing fabricated. What more would cost is
-/// hypotheses, and those are what the stage's time budget rations.
+/// In a photograph of camera size the file's own later fragments often look
+/// better than the next one. Measured on such frames, keeping three recovers
+/// 62% of the images in three fragments and 25% of those in four; five recovers
+/// 87% of both, with nothing fabricated. More would cost hypotheses, and those
+/// are what the time budget rations.
 const MAX_BRANCH: usize = 5;
 
 /// Fragments a path may hold and still have its steps reconsidered.
 ///
-/// Every branch is another chance for an assembly that decodes and whose joins
-/// look like a photograph's to be the wrong one, so how wide the search may go
-/// is a question about what the joins can tell apart, not about the budget.
-/// Measured against planted ground truth, three fragments is where that holds.
-/// Branching at four produced an assembly of the right length, decoding end to
-/// end, whose three joins all passed, and which was not the planted bytes; no
-/// value of [`MAX_SEAM_RATIO`] refuses it without refusing true recoveries
-/// too. Past this depth the walk commits its best candidate and does not look
-/// back.
+/// Every branch is one more chance for a wrong assembly that decodes and whose
+/// joins look right. Against planted originals, three fragments is as far as
+/// the joins can tell: branching at four produced an assembly of the right
+/// length whose three joins all passed and which was not the planted bytes, and
+/// no value of [`MAX_SEAM_RATIO`] refuses it without refusing true ones. Past
+/// this depth the walk takes its best candidate and does not look back.
 const MAX_BRANCHING_FRAGMENTS: usize = 3;
 
 /// How hard a reassembly is allowed to try.
@@ -134,19 +115,13 @@ pub struct Limits {
     pub block_bytes: u64,
     /// How far from a path's end the graph walk considers a continuation.
     pub search_radius_bytes: u64,
-    /// Lowest offset a fragment may be proposed at.
-    ///
-    /// The searchable region's far end is `medium_len`; this is its near end.
-    /// A caller serving the search from a held region sets both to the region,
-    /// so no hypothesis asks for bytes it does not have.
+    /// Lowest offset a fragment may begin at, as `medium_len` is the highest. A
+    /// caller that holds a region in memory sets both to the region, so that
+    /// nothing is asked of bytes it does not have.
     pub search_floor: u64,
-    /// Offset the block grid is counted from.
-    ///
-    /// A filesystem allocates in units counted from *its own* start, not the
-    /// medium's, so a volume that does not begin on a multiple of its cluster
-    /// size puts every real fragment boundary off the absolute grid. Setting
-    /// this to the volume's start is what makes the search step on the
-    /// boundaries an allocator actually produced.
+    /// Offset the block grid is counted from: the start of the volume. A
+    /// filesystem counts its clusters from there, and a volume need not begin
+    /// on a multiple of its cluster size.
     pub block_origin: u64,
 }
 
@@ -189,41 +164,34 @@ pub struct Broken {
     /// Where the image starts on the medium.
     #[serde(rename = "offset")]
     pub header: ByteOffset,
-    /// Earliest offset at which the stream stopped being this file — the
-    /// fragmentation point the decoder localized.
+    /// Earliest offset at which the stream stopped being this file: where the
+    /// fragment ends, as far as the decoder can tell.
     pub break_at: ByteOffset,
-    /// First byte past the last unit that decoded whole.
-    ///
-    /// `[header, decoded_end)` is the part of the image the medium still holds
-    /// and the decoder confirmed, which is what a caller reports when the rest
-    /// cannot be found. It is at or below [`Broken::break_at`], which marks
-    /// where the stream stopped being this file rather than where the file
-    /// stopped.
+    /// First byte past the last unit that decoded whole, at or below
+    /// [`Broken::break_at`]. `[header, decoded_end)` is what the medium still
+    /// holds of the image, and what is reported when the rest is not found.
     pub decoded_end: ByteOffset,
     /// Format the header claimed.
     pub format: Format,
-    /// Pixel dimensions the frame header declares, when the format states them
-    /// before its data.
+    /// Size the frame header declares, when the format states one before its
+    /// data.
     ///
-    /// Known without decoding anything, which is what makes it usable as a
-    /// gate: a search can tell a photograph-sized frame from a cache entry for
-    /// the cost of reading a header, and spend its budget accordingly.
+    /// Known without decoding anything, so that the search can spend its budget
+    /// on photographs and not on cache entries.
     #[serde(flatten, with = "declared")]
     pub declared: Option<(u32, u32)>,
-    /// Units of the image the decoder accounted for before it stopped — MCUs
-    /// for JPEG. Zero for a format that does not count in them.
+    /// Units of the image the decoder accounted for: MCUs for a JPEG, and zero
+    /// for a format that does not count in them.
     pub decoded: u32,
-    /// Units the whole image requires, in the same counting.
+    /// Units the whole image takes, in the same counting.
     pub required: u32,
-    /// MCUs between the restart markers the frame declared, or zero when it
-    /// declared none.
+    /// MCUs between the restart markers the frame declares, zero when it
+    /// declares none.
     ///
-    /// A restart marker resets the DC predictors and carries a three-bit
-    /// counter, so a fragment beginning after one is decodable without the
-    /// fragment before it, and its position in the picture is constrained by
-    /// which marker it is (Uzun & Sencar, 2015). Whether a frame carries them
-    /// is a property of the encoder that wrote it, so this states how much of
-    /// a medium a technique resting on them could reach.
+    /// After a restart marker the DC predictors start over, so a fragment can
+    /// be decoded from there without the one before it, and the number of the
+    /// marker narrows down where in the picture it belongs (Uzun & Sencar,
+    /// 2015).
     #[serde(default)]
     pub restarts: u16,
 }
@@ -269,10 +237,8 @@ impl Broken {
         clears_floor(self.declared, floor)
     }
 
-    /// How much of the image the decoder reached, as a fraction.
-    ///
-    /// Zero when the image's size is unknown, so a caller cannot mistake "not
-    /// counted" for "nothing decoded".
+    /// How much of the image the decoder reached, from 0 to 1. Zero when its
+    /// size is unknown.
     #[must_use]
     pub fn progress(&self) -> f64 {
         if self.required == 0 {
@@ -291,42 +257,37 @@ pub struct Reassembly {
     pub length: u64,
 }
 
-/// What one search produced and what it cost.
+/// What one search found and what it cost.
 ///
-/// The cost is reported whether or not anything was found, because a caller
-/// rationing a budget across a medium's candidates has to charge what a search
-/// actually spent.
+/// The cost is there whether or not anything was found, because the budget all
+/// the broken images of a medium share is charged for both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
     /// The image, when the decoder and the picture confirmed one.
     pub reassembly: Option<Reassembly>,
-    /// What the search spent getting there.
+    /// What the search spent.
     pub cost: Cost,
 }
 
-/// What a search spent, by the kind of work it spent it on.
+/// What a search spent, by kind of work.
 ///
-/// [`Cost::hypotheses`] is the figure [`Limits::max_hypotheses`] rations, and
-/// it counts probes only: a probe costs the bytes of the continuation it
-/// appends. The rest count the work that scales with the *image* instead — a
-/// path decoded from `SOI`, an assembly re-decoded exactly, a frame rendered
-/// to pixels — which on camera-sized frames is most of what a search costs.
+/// [`Cost::hypotheses`] is what [`Limits::max_hypotheses`] rations. Each costs
+/// the bytes of the continuation it tries. The other kinds grow with the image
+/// itself, and on photographs of camera size they are most of the cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
     /// Continuations put to the decoder.
     pub hypotheses: u64,
-    /// Bytes those continuations decoded before the decoder stopped.
-    ///
-    /// A wrong splice into a region packed with scans from the same encoder
-    /// keeps decoding until something is illegal, so this is the figure that
-    /// says whether the hypothesis count stands for the work or hides it.
+    /// Bytes those continuations decoded before the decoder stopped. Among
+    /// scans from one encoder a wrong continuation goes on for long, and then
+    /// the number of hypotheses says little about the work.
     pub probe_bytes: u64,
     /// Paths decoded from their start, or carried on over a new fragment.
     pub path_decodes: u64,
     /// Bytes those path decodes covered.
     pub path_bytes: u64,
-    /// Complete assemblies re-decoded from `SOI`, so that every join is judged
-    /// rather than only the last.
+    /// Complete assemblies decoded again from `SOI`, to judge every join and
+    /// not only the last.
     pub exact_decodes: u64,
     /// Bytes those exact decodes covered.
     pub exact_bytes: u64,
@@ -337,10 +298,8 @@ pub struct Cost {
 }
 
 impl Cost {
-    /// Adds what another search spent.
-    ///
-    /// Saturating throughout: these count loops a medium's contents drive, and
-    /// a total that wrapped would misreport a long run rather than fail it.
+    /// Adds what another search spent. The sums saturate: a total that wrapped
+    /// would misreport a long run.
     pub fn merge(&mut self, other: Self) {
         self.hypotheses = self.hypotheses.saturating_add(other.hypotheses);
         self.probe_bytes = self.probe_bytes.saturating_add(other.probe_bytes);
@@ -353,23 +312,19 @@ impl Cost {
     }
 }
 
-/// Locates the fragmentation point of a candidate that failed to carve.
+/// Finds where an image that failed to carve stopped being itself.
 ///
-/// The break point has to come from the decoder that actually reads the image
-/// data, not from the marker grammar. Handed unknown bytes, the grammar reads
-/// a segment length out of them and skips forward by up to 65533 — repeatedly
-/// — so its idea of where the file stopped can sit tens of kilobytes past the
-/// real splice, and every search that starts from it starts in the wrong
-/// place. The entropy decoder stops on the byte where the data stopped being
-/// this image.
+/// The decoder of the image data has to say, not the grammar of the segments:
+/// given unknown bytes, the grammar reads a length out of them and skips up to
+/// 65,533 at a time, which can put the answer tens of kilobytes past the real
+/// splice.
 ///
-/// `None` when the candidate is whole, when nothing decoded at all, or when
-/// the frame uses a coding the entropy decoder cannot check — in each case
-/// there is no fragmentation point to hand on.
+/// `None` when the image is whole, when nothing of it decoded, or when its
+/// coding is one the entropy decoder cannot check.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn locate_break<R: Read + Seek>(
     src: &mut R,
     header: ByteOffset,
@@ -400,14 +355,12 @@ pub fn locate_break<R: Read + Seek>(
             }
         }
         Format::Png => {
-            // The size is read separately and cheaply: what a candidate
-            // declares itself to be is what lets a search skip the icons and
-            // cache entries that outnumber photographs on a used disk.
+            // What lets the search skip the icons and cache entries that
+            // outnumber photographs on a used disk.
             let declared = png::header_dimensions(src, header, limit, scratch)?;
-            // A PNG's per-chunk CRC32 stops the structural walk exactly where
-            // the data stops being the file, so it needs no other decoder. It
-            // counts verified bytes rather than picture units, so nothing is
-            // claimed about how much of the picture that is.
+            // The CRC of each chunk stops the walk where the data stops being
+            // the file. It counts bytes and not units of the picture, so
+            // nothing is said about how much of that there is.
             let Verdict::Corrupt { at, .. } = super::validate(format, src, header, limit, scratch)?
             else {
                 return Ok(None);
@@ -429,23 +382,20 @@ pub fn locate_break<R: Read + Seek>(
 
 /// Searches for a second fragment that completes `broken`.
 ///
-/// The decoder stopped at [`Broken::break_at`], so the first fragment ends at
-/// a block boundary at or below it, and the second starts at another block
-/// boundary. Hypotheses are tried smallest gap first, because an allocator
-/// that split a file usually put the remainder nearby: ahead of the first
-/// fragment, then behind the header, which is where a remainder lands when the
-/// allocator fills a hole it had passed over.
+/// The first fragment ends at a block boundary at or below
+/// [`Broken::break_at`], and the second begins at another. The smallest gap is
+/// tried first, because an allocator that split a file usually put the rest
+/// nearby: ahead of the first fragment, then behind the header, where the rest
+/// lands when it fills a hole passed over before.
 ///
-/// The second fragment is offered as running to the end of the searchable
-/// region rather than to a located footer: the decoder is what knows where the
-/// image ends, and the accepted extents are trimmed to the length it reports.
-/// Enumerating footers instead would make the result depend on which of the
-/// many false `FF D9` hits on a medium happened to be tried first.
+/// The second fragment is offered up to the end of the region and cut to the
+/// length the decoder reports. Looking for footers instead would make the
+/// answer depend on which of the many false `FF D9` came first.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails. A hypothesis that does not
-/// decode is not an error — it is the expected outcome for most of them.
+/// Fails when `src` cannot be read. A hypothesis that does not decode is no
+/// error: most do not.
 pub fn bifragment<R: Read + Seek>(
     src: &mut R,
     broken: Broken,
@@ -458,26 +408,22 @@ pub fn bifragment<R: Read + Seek>(
     Ok(search.ended(found))
 }
 
-/// Grows the best extent path from one broken candidate, block by block.
+/// Grows the best path of extents from one broken image, block by block.
 ///
 /// `candidates` are the starts of the blocks that could hold image data, in
-/// medium order: block classification is what makes the search finite.
+/// medium order. `spoken_for` are the extents other recoveries account for:
+/// offered again, one file could be reported twice, under two hashes that
+/// nothing can merge (`A-PROVENANCE`).
 ///
-/// `spoken_for` are extents another recovery accounts for, which must not be
-/// offered here as free space. Two artifacts claiming the same bytes would be
-/// two reports of one file that the merge step cannot collapse, because their
-/// content hashes differ (A-PROVENANCE).
-///
-/// The walk does **not** stop at the first assembly that decodes. A shorter,
-/// wrong path routinely decodes: splice a later fragment straight onto the
-/// first and the decoder will often accept it, producing an image whose
-/// remaining rows are reconstructed from mismatched coefficients. So every
-/// complete assembly is scored by its joins, and the smoothest wins. A path
-/// that never completes yields nothing.
+/// The walk does not stop at the first assembly that decodes, because a shorter
+/// and wrong one often does: with a later fragment right after the first, the
+/// decoder may accept it and draw the remaining rows from coefficients that do
+/// not match. Every complete assembly is scored by its joins, and the smoothest
+/// wins.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn parallel_unique_path<R: Read + Seek>(
     src: &mut R,
     broken: Broken,
@@ -498,9 +444,6 @@ pub fn parallel_unique_path<R: Read + Seek>(
     };
     let mut search = Search::new(src, broken, medium_len, limits, scratch);
     let mut best = None;
-    // Every splice the break point allows, as the gap search tries them: a
-    // walk that only ever tried the nearest block boundary could not reach the
-    // file behind a break that parsed on past it.
     for first_end in search.first_ends() {
         if search.is_spent() {
             break;
@@ -534,44 +477,34 @@ struct Joined {
     seam: f32,
 }
 
-/// What one hypothesis told the decoder.
-///
-/// Both figures are in the path's own coordinates, so a caller cannot tell an
-/// answer that resumed inside the path from one that repeated it.
+/// What one hypothesis told the decoder, in the path's own coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Probed {
-    /// How much of the file the decoder accounted for: MCUs for JPEG, bytes
-    /// of verified structure for PNG. Comparable only within one format, and
-    /// deliberately **not** a stream position — a position is inflated by the
-    /// segment skips that unknown bytes provoke, so ranking candidates by one
-    /// ranks them by where they sat on the disk.
+    /// How much of the file the decoder accounted for: MCUs of a JPEG, verified
+    /// bytes of a PNG. Not a position in the stream: unknown bytes provoke
+    /// segment skips that inflate one, and candidates would be ranked by where
+    /// they lie on the disk.
     progress: u64,
-    /// First byte past what the decoder consumed, which is what a committed
-    /// fragment is trimmed to.
+    /// First byte past what the decoder consumed, where a committed fragment is
+    /// cut.
     consumed: u64,
     /// Whether that was all of the image.
     complete: bool,
 }
 
-/// A path prepared once, so that testing a continuation of it costs that
-/// continuation's bytes rather than the path's.
-///
-/// Both searches ask the same question thousands of times over: given these
-/// bytes so far, how far does appending those carry the decoder? Decoding
-/// "these bytes so far" from `SOI` each time would make every answer cost the
-/// path, which can be megabytes.
+/// A path prepared once, so that each continuation costs its own bytes and not
+/// those of the path, which can be megabytes.
 #[derive(Debug)]
 enum Decoder {
     /// The entropy decoder stopped inside the path, ready to carry on.
     Jpeg {
         resume: Box<entropy::Resume>,
-        /// The path from where the decoder stopped to its end. A resumed
-        /// decode replays these before it reaches the continuation; they are
-        /// at most one MCU's worth, since it stops at an MCU boundary.
+        /// The path from where the decoder stopped to its end, read again
+        /// before each continuation. It stops at an MCU boundary, so this is
+        /// one MCU at most.
         replay: Vec<ByteRange>,
     },
-    /// A PNG needs none of this: its per-chunk CRC32 already makes a chance
-    /// assembly impossible, and its walk is cheap enough to repeat.
+    /// The walk over the chunks of a PNG is cheap enough to repeat.
     Png,
 }
 
@@ -622,9 +555,6 @@ impl<'a, R: Read + Seek> Search<'a, R> {
 
     /// Block boundaries where the first fragment could end, nearest the break
     /// first.
-    ///
-    /// The break is an upper bound rather than the splice: a wrong
-    /// continuation often parses on past the real boundary.
     fn first_ends(&self) -> Vec<u64> {
         let (header, break_at) = (self.broken.header.get(), self.broken.break_at.get());
         let step = self.limits.block_bytes.max(1);
@@ -634,8 +564,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         .take_while(|end| *end > header)
         .take(MAX_PREFIX_CANDIDATES)
         .collect();
-        // A file whose header sits mid-block still has a first fragment; when
-        // no block boundary falls inside it, the break point itself is the
+        // With no boundary between the header and the break, the break is the
         // only candidate.
         if ends.is_empty() && break_at > header {
             ends.push(break_at);
@@ -643,10 +572,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         ends
     }
 
-    /// Everything a fragment starting at `start` may run to.
-    ///
-    /// Capped by [`super::MAX_IMAGE_BYTES`], so a trial can never ask the
-    /// decoder to walk the whole medium. `None` when nothing is left there.
+    /// Everything a fragment starting at `start` may run to, at most
+    /// [`super::MAX_IMAGE_BYTES`]. `None` when nothing is left there.
     fn rest_from(&self, start: u64) -> Option<ByteRange> {
         let len = self
             .medium_len
@@ -656,10 +583,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     }
 
     /// Starts the path over with a first fragment ending at `first_end`, and
-    /// decodes it.
-    ///
-    /// `None` when nothing decodable starts there, which is the answer for
-    /// most signature hits on a used medium.
+    /// decodes it. `None` when nothing decodable is there, which is the answer
+    /// for most signatures on a used medium.
     fn begin(&mut self, first_end: u64) -> Result<Option<Decoder>, MediumError> {
         let header = self.broken.header;
         self.path.clear();
@@ -674,8 +599,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             return Ok(Some(Decoder::Png));
         }
         let length = total_len(&self.path);
-        // Charged before the decode rather than after it, so a path that turns
-        // out not to decode still shows what asking cost.
+        // Before the decode, so that a path that does not decode is charged
+        // too.
         self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
         self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
         let mut stream = Assembled::new(self.src, &self.path);
@@ -683,11 +608,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         Ok(resume.and_then(|resume| Decoder::stopped(resume, &self.path)))
     }
 
-    /// Carries `decoder` on over the fragment the path has just gained.
-    ///
-    /// Only the path's tail and that fragment are decoded, which is what lets
-    /// a search prepare a path per node without reading every byte again once
-    /// per level.
+    /// Carries `decoder` on over the fragment the path has just gained,
+    /// decoding that fragment and the path's tail and nothing else.
     fn carry(&mut self, decoder: &Decoder) -> Result<Option<Decoder>, MediumError> {
         let Decoder::Jpeg { resume, replay } = decoder else {
             return Ok(Some(Decoder::Png));
@@ -700,8 +622,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
         let mut stream = Assembled::new(self.src, &self.trial);
         let (_, reached) = entropy::scan_resumed(resume, &mut stream, length, self.scratch)?;
-        // A fragment that carried the decoder past no MCU boundary leaves it
-        // where it stood, and what it replays grows by the fragment.
+        // A fragment without an MCU boundary leaves the decoder where it stood,
+        // with that much more to replay.
         let resume = reached.map_or_else(|| (**resume).clone(), |reached| resume.carry(reached));
         Ok(Decoder::stopped(resume, &self.path))
     }
@@ -740,18 +662,15 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 (reached, probed)
             }
         };
-        // What this probe read, not where it landed in the path: the replay is
-        // decoded again every time and is part of what the probe costs.
+        // What was read, the replay included, and not where in the path it
+        // ended.
         self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(read);
         Ok(probed)
     }
 
     /// Decodes the path followed by `second` from its start, and judges every
-    /// join by the picture there.
-    ///
-    /// A probe cannot see the joins before the point it resumed at, and an
-    /// assembly is only a file when *every* join holds — so what is cheap
-    /// answers "how far", and what is exact answers "is it".
+    /// join by the picture there. A probe sees no join before the point it
+    /// resumed at, and an assembly is a file only when all of them hold.
     fn confirm(&mut self, second: ByteRange) -> Result<Option<Joined>, MediumError> {
         self.trial.clear();
         self.trial.extend_from_slice(&self.path);
@@ -766,7 +685,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             return Ok(None);
         }
         let seam = match self.broken.format {
-            // Its per-chunk CRC32 already proves the pieces belong together.
+            // The CRC of each chunk proves that the pieces belong together.
             Format::Png => Some(0.0),
             Format::Jpeg => self.worst_seam(&extents, &rows)?,
         };
@@ -801,8 +720,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             .then(|| (outcome.end.get(), outcome.seam_rows())))
     }
 
-    /// Runs the PNG chunk walk over the trial. Every chunk carries a CRC32, so
-    /// the position it reaches is bounded by verified structure.
+    /// Walks the chunks of the trial. Each carries a CRC, so the walk goes no
+    /// further than what it verified.
     fn walk_chunks(&mut self) -> Result<Verdict, MediumError> {
         let length = total_len(&self.trial);
         let mut stream = Assembled::new(self.src, &self.trial);
@@ -815,21 +734,17 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         )
     }
 
-    /// How far the worst join of a complete JPEG assembly stands out.
-    ///
-    /// `None` refuses it. The entropy decoder has settled that the bytes
-    /// decode; the picture settles whether they are one file, which decoding
-    /// alone cannot (see [`MAX_SEAM_RATIO`]). A single wrong join makes the
-    /// result a file that never existed, so the worst one decides.
+    /// How far the worst join of a complete JPEG stands out, or `None` to
+    /// refuse it (see [`MAX_SEAM_RATIO`]). One wrong join makes a file that
+    /// never existed, so the worst decides.
     fn worst_seam(
         &mut self,
         extents: &[ByteRange],
         rows: &[u32],
     ) -> Result<Option<f32>, MediumError> {
         let length = total_len(extents);
-        // A join the decoder never crossed produced no row to look at, and an
-        // unjudged join is exactly what a fabrication hides behind. An image
-        // too large to render cannot be judged either.
+        // A join with no row to look at, or a picture too large to draw, cannot
+        // be judged, and what cannot be judged is refused.
         if rows.len() + 1 != extents.len() || length > decode::MAX_DECODE_BYTES as u64 {
             return Ok(None);
         }
@@ -860,9 +775,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let header = self.broken.header.get();
         let first_ends = self.first_ends();
         for (tried, &first_end) in first_ends.iter().enumerate() {
-            // Each prefix gets a share of what is left, so an early one that
-            // finds nothing cheaply does not deny a later one its turn — and
-            // whatever it leaves unspent rolls forward.
+            // An equal share of what is left for each, so that the first cannot
+            // spend it all.
             let share = limits
                 .max_hypotheses
                 .saturating_sub(self.cost.hypotheses)
@@ -881,9 +795,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 .min(self.medium_len);
             let ahead = successors(Some(nearest), |at| at.checked_add(step))
                 .take_while(|at| *at < furthest);
-            // A fragment proposed behind the header still runs forward from
-            // there, so it may reach back across it; an assembly whose extents
-            // overlap is refused rather than reported.
+            // From behind the header a fragment can run on across it. `confirm`
+            // refuses extents that overlap.
             let lowest = header
                 .saturating_sub(limits.max_gap_bytes)
                 .max(limits.search_floor);
@@ -914,8 +827,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// leaving the smoothest complete assembly met in `best`.
     ///
     /// `reached` is how far the path already carried the decoder, as
-    /// [`Probed::progress`] counts it. A branch that does not beat it is not a
-    /// continuation, and following one would let the search circle.
+    /// [`Probed::progress`] counts it. What does not go beyond it is no
+    /// continuation, and following it would let the search circle.
     fn grow(
         &mut self,
         decoder: &Decoder,
@@ -926,10 +839,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         if self.path.len() >= self.limits.max_fragments || self.is_spent() {
             return Ok(());
         }
-        // A file's next fragment lies near the end of its last one: the
-        // allocator was writing forward and took the nearest run it could.
-        // Sweeping the candidates in medium order instead would spend the
-        // whole budget on whatever sits lowest on the disk.
+        // The allocator was writing forward and took the nearest run it could.
+        // In medium order the budget would go to whatever lies lowest on the
+        // disk.
         let pivot = self
             .path
             .last()
@@ -942,16 +854,10 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let mut branches: Vec<(Probed, u64)> = Vec::with_capacity(width + 1);
 
         for start in nearest_first(free.candidates, pivot, self.limits.search_radius_bytes) {
-            // Before the tests below, not after them: a spent budget must end
-            // the loop rather than go on paying for questions whose answers it
-            // can no longer act on.
             if self.is_spent() {
                 break;
             }
-            // A block inside an extent this path already holds, or one another
-            // recovery claimed, is not free space. The whole range is tested,
-            // not the start offset, so that no path reads the same bytes twice
-            // and reports a layout no allocator could have produced.
+            // Held by another recovery, or by this path already.
             if free.claimed.covers(start) || covers(&self.path, start) {
                 continue;
             }
@@ -982,10 +888,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let Some(rest) = self.rest_from(start) else {
                 continue;
             };
-            // Commit the fragment at the length the decoder consumed, rounded
-            // to the grid. Left at the full tail it was offered, it would
-            // swallow the rest of the medium and no further fragment could
-            // ever be reached.
+            // The fragment is as long as what the decoder consumed, rounded to
+            // the grid. All of what it was offered would leave no place for the
+            // next.
             let consumed = probed.consumed.saturating_sub(total_len(&self.path));
             let len = self
                 .limits
@@ -1009,16 +914,13 @@ struct Free<'a> {
     claimed: Claimed,
 }
 
-/// The bytes some other recovery already accounts for, answered in log time.
+/// The bytes other recoveries account for.
 ///
-/// The walk asks "is this block spoken for?" once per candidate block — up to
-/// 65,536 of them for a 256 MiB region — about a set that holds one extent per
-/// artifact the run has recovered, which on a terabyte is over a million.
-/// Scanning the list per question would make the stage cost the *product* of
-/// the two.
+/// The walk asks about each of the 65,536 blocks of a region, and on a terabyte
+/// there are over a million ranges to ask about, so the answer takes
+/// logarithmic time.
 struct Claimed {
-    /// Disjoint ranges in ascending order, so that at most one can contain any
-    /// offset.
+    /// Disjoint and ascending, so that at most one can contain an offset.
     ranges: Vec<ByteRange>,
 }
 
@@ -1054,11 +956,8 @@ impl Claimed {
     }
 }
 
-/// Candidates ordered by distance from `pivot`, nearest first, within
-/// `radius`.
-///
-/// The list is in medium order, so the nearest is found by binary search and
-/// the two sides are walked outwards together.
+/// Candidates within `radius` of `pivot`, nearest first. They come in medium
+/// order, so both sides are walked outwards from where `pivot` would be.
 fn nearest_first(
     candidates: &[ByteOffset],
     pivot: u64,
@@ -1092,11 +991,8 @@ fn covers(extents: &[ByteRange], at: u64) -> bool {
         .any(|extent| extent.start.get() <= at && at < extent.end_saturating().get())
 }
 
-/// Whether an extent list describes each byte at most once.
-///
-/// A trial fragment runs forward to the end of the searchable region, so one
-/// proposed behind the header can reach back over it. Extents that overlap
-/// describe a layout no allocator produced, and reporting them would claim the
+/// Whether an extent list describes each byte at most once. A fragment proposed
+/// behind the header can run on across it, and no allocator gives a file the
 /// same bytes twice (`A-PROVENANCE`).
 fn disjoint(extents: &[ByteRange]) -> bool {
     extents.iter().enumerate().all(|(index, first)| {
@@ -1106,24 +1002,19 @@ fn disjoint(extents: &[ByteRange]) -> bool {
     })
 }
 
-/// Whether the extents describe a layout an allocator could have written.
+/// Whether an allocator could have written the extents in this order.
 ///
-/// Two extents that meet on the medium — one ending exactly where the next
-/// begins — were one free run when the file was written, and an allocator
-/// filling a run fills it forwards. So a run may appear in a file split into
-/// pieces only if those pieces stay in run order and stay together; anything
-/// else describes an allocator that seeked backwards inside a run it was
-/// already writing into.
+/// Two extents that meet on the medium were one free run when the file was
+/// written, and a run is filled forwards. So its pieces lie in the file in
+/// order and together.
 ///
-/// This is the tell of a reassembly built from the right blocks in the wrong
-/// order, which the entropy decoder cannot see at all — the bytes decode, and
-/// JPEG's differential DC coding leaves no step at the join for a picture
-/// measure to find either.
+/// It gives away the right blocks in the wrong order: their bytes decode, and a
+/// JPEG stores differences, which leaves no step at the join for the picture to
+/// show.
 fn runs_in_order(extents: &[ByteRange]) -> bool {
     extents.iter().enumerate().all(|(index, extent)| {
         let end = extent.end_saturating();
-        // Meeting the fragment that follows it in the file is the one legal
-        // way for an extent to meet another.
+        // An extent may meet only the one that follows it in the file.
         extents
             .iter()
             .enumerate()
@@ -1132,9 +1023,6 @@ fn runs_in_order(extents: &[ByteRange]) -> bool {
 }
 
 /// The part of `path` from assembled offset `from` to its end.
-///
-/// A resume point sits inside one of the path's extents, so the extent holding
-/// it is cut and the rest are carried whole.
 fn tail_extents(path: &[ByteRange], from: u64) -> Vec<ByteRange> {
     let mut out = Vec::new();
     let mut at = 0_u64;
@@ -1152,12 +1040,8 @@ fn tail_extents(path: &[ByteRange], from: u64) -> Vec<ByteRange> {
     out
 }
 
-/// Cuts an extent list down to exactly `length` bytes.
-///
-/// A trial fragment runs to a candidate end of file, which is usually past the
-/// image's real end; the decoder reports where that end actually is, and the
-/// recorded extents must describe the image and nothing more, or the manifest
-/// would claim bytes the file does not contain.
+/// Cuts an extent list down to `length` bytes, where the decoder found the end
+/// of the image. The manifest must not claim bytes the file does not contain.
 fn trim_to(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
     let mut kept = Vec::with_capacity(extents.len());
     let mut remaining = length;
@@ -1172,12 +1056,9 @@ fn trim_to(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
     kept
 }
 
-/// A list of source extents presented as one contiguous byte stream.
-///
-/// This is what lets a hypothesis be tested: a format state machine
-/// validates the proposed extents without knowing the bytes were ever
-/// apart. Offsets addressed through it are **file offsets**, not medium
-/// offsets — position zero is the file's first byte, wherever it lives.
+/// Extents of a medium read as one stream, so that a decoder need not know the
+/// bytes were ever apart. Offsets are those of the file: zero is its first
+/// byte, wherever that lies.
 #[derive(Debug)]
 pub struct Assembled<'a, R> {
     src: &'a mut R,
@@ -1191,11 +1072,8 @@ pub struct Assembled<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Assembled<'a, R> {
-    /// Presents `extents` of `src`, in the given order, as one stream.
-    ///
-    /// The order is the file's order, which is not necessarily the medium's:
-    /// a fragmented file's later bytes routinely sit at a lower offset than
-    /// its earlier ones.
+    /// Presents `extents` of `src` as one stream, in the given order. That is
+    /// the order of the file, whose later bytes often lie at lower offsets.
     pub fn new(src: &'a mut R, extents: &'a [ByteRange]) -> Self {
         Self {
             src,
@@ -1228,8 +1106,8 @@ impl<'a, R: Read + Seek> Assembled<'a, R> {
     }
 }
 
-/// Total length of an extent list, saturating rather than wrapping on a length
-/// that could only come from a corrupt medium.
+/// Length of an extent list. It saturates: one that overflows can only come
+/// from a corrupt medium.
 #[must_use]
 fn total_len(extents: &[ByteRange]) -> u64 {
     extents
@@ -1297,9 +1175,8 @@ impl<R: Read + Seek> Seek for Assembled<'_, R> {
             ));
         };
 
-        // Walk to the extent holding `target`. Extent lists are bounded by the
-        // caller (a fragment budget, or a filesystem's own run count), so this
-        // stays short.
+        // Extent lists are short: a fragment budget bounds them, or the run
+        // count of a filesystem.
         let mut remaining = target;
         self.index = self.extents.len();
         self.consumed = 0;
@@ -1326,21 +1203,15 @@ mod tests {
 
     use super::*;
 
-    /// Carrying the decoder over a committed fragment must leave it in the
-    /// state decoding the joined path from `SOI` would have left it in.
-    ///
-    /// This is what licenses the saving: the walk prepares a decoder per node,
-    /// and carrying its parent's costs the fragment rather than the path — but
-    /// only if the two are the same decoder. They are compared by what they
-    /// are for: where the replay picks up, which extents it covers, and the
-    /// answer they give to the same continuations.
+    /// The walk carries a decoder over each fragment instead of decoding the
+    /// path again, which is right only if both leave it in the same state. They
+    /// are compared by what they are for: where the replay picks up, which
+    /// extents it covers, and what they answer about the same continuations.
     #[test]
     fn carrying_the_decoder_matches_decoding_the_joined_path() {
         let block = blocks::BLOCK_BYTES;
         for sample in 0..8_u64 {
             let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
-            // The prefix is the first fragment and the continuation is the
-            // second, so the joined path is a real two-fragment assembly.
             let image = crate::fixture::images::photo_jpeg(640, 480, seed);
             let planted = crate::fixture::images::fragmented(
                 96 * block,

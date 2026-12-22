@@ -1,13 +1,9 @@
-//! Benchmarks for what a scan spends its time on.
+//! What a scan spends its time on (`M-HOTPATH`).
 //!
-//! The whole scan comes first, because it is what a person waits for. The rest
-//! measures apart the three very different costs inside it. Detection and
-//! classification run over **every byte of the medium**, so they are judged in
-//! bytes per second. Validation and entropy decoding run per candidate, and
-//! entropy decoding runs thousands of times per fragmented candidate during
-//! reassembly, so they are judged per image. Triage runs once per recovered
-//! artifact, and what matters there is that it stays small beside the other two
-//! (`M-HOTPATH`).
+//! The whole scan comes first, because it is what a person waits for. Detection
+//! and classification run over every byte of the medium and are timed in bytes
+//! per second. Validation and decoding run per image, and decoding runs
+//! thousands of times for each one in pieces. Triage runs once per artifact.
 
 use std::io::Cursor;
 
@@ -21,8 +17,8 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 /// Surface a whole-medium pass is measured over.
 const SURFACE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Medium a whole scan is measured over. Its filler is noise, so the detector
-/// meets the false `FF D8 FF` hits a real one produces.
+/// Size of the medium a whole scan is timed on. It is noise, so the detector
+/// meets the false signatures a real one holds.
 const MEDIUM_BYTES: usize = 256 * 1024 * 1024;
 
 /// Bytes from one picture planted in it to the next.
@@ -105,8 +101,7 @@ fn per_image(c: &mut Criterion) {
         });
     });
 
-    // The reassembly oracle: one of these runs per hypothesis, so its cost is
-    // what bounds how wide a search can be.
+    // Runs once per hypothesis of the search.
     group.bench_function("entropy decode", |b| {
         let mut scratch = Scratch::new();
         b.iter(|| {
@@ -122,18 +117,13 @@ fn per_image(c: &mut Criterion) {
     group.finish();
 }
 
-/// The reassembly search itself.
-///
-/// This is what the stage's decode budget is spent on, so it is the number
-/// that says whether reassembly can run by default. Both the case that
-/// succeeds and the case that exhausts its budget are measured: a scan meets
-/// far more of the second than the first.
+/// The reassembly search, when it finds the rest and when there is none. A scan
+/// meets the second far more often.
 fn reassembly_search(c: &mut Criterion) {
     let block = blocks::BLOCK_BYTES;
     let image = photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
     let found = images::fragmented(64 * block, &image, &[4 * block, 20 * block], block);
-    // The same image with nothing to find: the second fragment is absent, so
-    // the search runs to its budget and gives up.
+    // The second fragment is absent, so the search tries all it may.
     let missing = Disk::noisy(64 * block, 0x1357_9BDF_2468_ACE0)
         .with(4 * block, &image[..2 * block])
         .into_bytes();
@@ -176,8 +166,8 @@ fn reassembly_search(c: &mut Criterion) {
     group.finish();
 }
 
-/// What triage costs per artifact: its statistics, the whole label, and the
-/// hash near-duplicates are grouped by.
+/// What triage costs per artifact: its statistics, its label, and its
+/// perceptual hash.
 fn triage_of_one(c: &mut Criterion) {
     let image = sample(Slice::Photograph, 12_345).image;
     let mut group = c.benchmark_group("triage");

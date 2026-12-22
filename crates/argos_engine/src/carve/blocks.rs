@@ -1,66 +1,47 @@
-//! Block classification: what a block of the medium probably is.
+//! What a block of the medium probably holds.
 //!
-//! Reassembly is a search over which blocks join which file, and the search
-//! space is the whole surface. Classification is what makes it tractable: a
-//! cheap feature vector per block partitions the medium into plausible image
-//! blocks and everything else, so a graph walk considers thousands of
-//! candidates instead of billions (Garfinkel, DFRWS 2007; Fitzgerald et al.
-//! on fragment classification).
+//! Reassembly searches for the blocks that belong to a file, and the whole
+//! medium is where it could look. A cheap measure of each block leaves it
+//! thousands of candidates instead of billions (Garfinkel, DFRWS 2007).
 //!
-//! Nothing here decides a recovery. A class is a *hint* that gates which
-//! blocks enter a reassembly graph; every extent that survives the graph is
-//! still validated by the real decoder before it can be reported.
+//! A class is a hint and decides no recovery: what the search assembles still
+//! has to pass the real decoder.
 //!
-//! This runs over every byte of the medium, so it makes exactly one pass over
-//! a block, allocates nothing, and uses integer arithmetic throughout.
+//! This runs over every byte of the medium, so it makes one pass over a block,
+//! allocates nothing and computes with integers.
 
 use super::jpeg;
 
-/// Bytes per classified block.
-///
-/// 4 KiB is the smallest allocation unit any filesystem Argos handles uses, so
-/// a fragment boundary always falls on a multiple of it; smaller blocks would
-/// classify sub-fragment noise, larger ones would straddle boundaries.
+/// Bytes per classified block: 4 KiB is the smallest cluster in ordinary use,
+/// so a fragment begins and ends on a multiple of it.
 pub const BLOCK_BYTES: usize = 4096;
 
-/// Shortest block worth classifying. Below this the byte histogram is too
-/// sparse for entropy to mean anything.
+/// Shortest block worth classifying. A histogram of fewer bytes is too sparse
+/// for its entropy to mean anything.
 const MIN_BLOCK_BYTES: usize = 256;
 
-/// Entropy at or above which a block is treated as compressed or encrypted.
-///
-/// Shannon entropy of 8-bit symbols runs 0..=8 bits. Compressed data measures
-/// ~7.9; natural text and structured records stay below ~6. The gap is wide,
-/// so 7.0 separates them without being sensitive to where exactly it sits.
+/// Entropy, in bits per byte, from which a block counts as compressed or
+/// encrypted. Compressed data measures about 7.9, text and records less than 6.
 const HIGH_ENTROPY_BITS: f32 = 7.0;
 
 /// Entropy at or below which a block is treated as sparse or padding.
 const LOW_ENTROPY_BITS: f32 = 2.0;
 
-/// Minimum `0xFF 0x00` stuffing occurrences per block before the JPEG-stream
-/// detector will claim a block.
+/// Fewest `FF 00` pairs in a block of JPEG data.
 ///
-/// A JPEG entropy stream must escape every `0xFF` it emits, and `0xFF` occurs
-/// about once per 256 bytes in compressed data, so a 4 KiB block of real
-/// entropy-coded scan holds ~16 stuffed pairs. Requiring several keeps random
-/// high-entropy data from passing.
+/// A scan has to escape every `0xFF`, which comes about once in 256 bytes of
+/// compressed data, so 4 KiB of it hold about sixteen pairs. Asking for several
+/// keeps other data of high entropy out.
 const MIN_STUFFING_PER_BLOCK: u32 = 4;
 
-/// Fraction of `0xFF` bytes that must be legal (stuffing or a restart marker)
-/// for a block to read as a JPEG entropy stream, in percent.
-///
-/// Inside a scan every `0xFF` is followed by `0x00` or an `RSTn`; anything
-/// else ends the scan. A block with many `0xFF`s followed by arbitrary bytes
-/// is not scan data.
+/// Percentage of the `0xFF` bytes that must be followed by `0x00` or a restart
+/// marker. Inside a scan all of them are.
 const MIN_LEGAL_FF_PERCENT: u32 = 80;
 
 /// zlib compression method nibble for deflate. Source: RFC 1950 §2.2.
 const ZLIB_DEFLATE_METHOD: u8 = 8;
 
-/// What a block of the medium looks like.
-///
-/// Ordering is by usefulness to reassembly, weakest first, so the most
-/// promising class compares greatest.
+/// What a block of the medium looks like, the least useful to reassembly first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BlockClass {
     /// Zeros, padding or a long run of one byte: never file content.
@@ -77,11 +58,9 @@ pub enum BlockClass {
 }
 
 impl BlockClass {
-    /// Whether a block of this class can be part of a reassembled image.
-    ///
-    /// Deliberately permissive: excluding a block wrongly loses a recovery,
-    /// while including one wrongly only costs search time, because the
-    /// decoder still has to accept it.
+    /// Whether such a block can be part of an image. Leaving one out loses a
+    /// recovery, and letting one in costs time, because the decoder still has
+    /// to accept it.
     #[must_use]
     pub const fn can_hold_image_data(self) -> bool {
         matches!(self, Self::JpegStream | Self::Deflate | Self::HighEntropy)
@@ -101,10 +80,8 @@ impl std::fmt::Display for BlockClass {
     }
 }
 
-/// One block's classification and the measurements behind it.
-///
-/// The measurements are kept so a caller can rank blocks within a class rather
-/// than only between classes.
+/// One block's class and what was measured to find it, by which blocks of one
+/// class can be ordered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockProfile {
     /// What the block looks like.
@@ -131,11 +108,8 @@ impl Default for BlockProfile {
     }
 }
 
-/// Classifies one block.
-///
-/// A block shorter than `MIN_BLOCK_BYTES` is reported as
-/// [`BlockClass::LowEntropy`] with a zero score: there is not enough of it to
-/// measure, and claiming otherwise would put noise into a reassembly graph.
+/// Classifies one block. One shorter than `MIN_BLOCK_BYTES` has too little in
+/// it to measure and is [`BlockClass::LowEntropy`], with a score of zero.
 #[must_use]
 pub fn classify(block: &[u8]) -> BlockProfile {
     if block.len() < MIN_BLOCK_BYTES {
@@ -149,8 +123,8 @@ pub fn classify(block: &[u8]) -> BlockProfile {
     let entropy = shannon_entropy(&histogram, block.len());
     let jpeg = jpeg_stream_features(block);
 
-    // A JPEG scan is high-entropy data with a signature no other high-entropy
-    // data has: every 0xFF escaped, and restart markers in cyclic order.
+    // What no other data of high entropy has: every `0xFF` escaped, and restart
+    // markers in order.
     if entropy >= HIGH_ENTROPY_BITS
         && jpeg.stuffing >= MIN_STUFFING_PER_BLOCK
         && jpeg.legal_percent() >= MIN_LEGAL_FF_PERCENT
@@ -252,16 +226,16 @@ impl JpegFeatures {
     }
 }
 
-/// Measures the `0xFF` handling that distinguishes an entropy-coded scan from
-/// any other high-entropy data (T.81 §B.2.1: stuffing and restart cadence).
+/// Measures how a block uses `0xFF`, which tells a scan from other data of high
+/// entropy. Source: T.81 §B.2.1.
 fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
     let mut features = JpegFeatures {
         stuffing: 0,
         restarts: 0,
         illegal: 0,
     };
-    // Restart markers cycle RST0..RST7; a block starts mid-cycle, so the first
-    // one seen sets the phase and later ones must follow it.
+    // Restart markers run RST0 to RST7. A block starts anywhere in that cycle,
+    // so its first marker sets the phase.
     let mut expected: Option<u8> = None;
 
     let mut index = 0_usize;
@@ -298,12 +272,9 @@ fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
     features
 }
 
-/// Whether a block opens with a plausible zlib header (RFC 1950 §2.2).
-///
-/// PNG `IDAT` payload is a zlib stream, so this recognises the first block of
-/// an image's compressed data. Later blocks are raw deflate with no header and
-/// fall through to the entropy classes, which is why
-/// [`BlockClass::HighEntropy`] still enters reassembly.
+/// Whether a block opens with a plausible zlib header, as the first block of a
+/// PNG's image data does. Later ones are deflate without a header and count as
+/// high entropy. Source: RFC 1950 §2.2.
 fn starts_zlib_stream(block: &[u8]) -> bool {
     let (Some(&cmf), Some(&flg)) = (block.first(), block.get(1)) else {
         return false;
@@ -311,8 +282,8 @@ fn starts_zlib_stream(block: &[u8]) -> bool {
     if cmf & 0x0F != ZLIB_DEFLATE_METHOD {
         return false;
     }
-    // The window size must be one deflate defines, and the header's two bytes
-    // form a multiple of 31. Source: RFC 1950 §2.2.
+    // The window size must be one deflate defines, and the two bytes a multiple
+    // of 31.
     if cmf >> 4 > 7 {
         return false;
     }

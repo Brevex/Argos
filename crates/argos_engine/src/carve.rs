@@ -1,21 +1,17 @@
-//! Structure-validated signature carving over `impl Read + Seek`.
+//! Images found by what they look like, with no help from a filesystem.
 //!
-//! [`Detector`] finds image signatures in a buffer, and [`validate`] drives a
-//! candidate through its format's whole state machine ([`jpeg`], [`png`]) — a
-//! magic-byte hit alone never becomes a finding. Everything here is sans-IO;
-//! disk content is untrusted input, so all lengths and offsets read from the
-//! medium are bounds-checked before use.
+//! [`Detector`] finds the signatures in a buffer, and [`validate`] takes a
+//! candidate through the whole of its format ([`jpeg`], [`png`]). A signature
+//! alone is never a finding. An image that breaks on the way is counted as
+//! rejected, and [`reassemble`] looks for the rest of it. What was written over
+//! is gone.
 //!
-//! Performance note: the detector runs over every byte of the medium, so it is
-//! judged in bytes per second and allocates nothing per hit.
+//! Nothing here opens a file: the bytes come from whatever can be read and
+//! sought. They are untrusted, and every read ends at a limit fixed before the
+//! first, so that a corrupt length cannot lead a validator away.
 //!
-//! What carving cannot do: a candidate whose stream breaks mid-file is counted
-//! as rejected, not recovered — fragmented images need the reassembly stage,
-//! and overwritten bytes are gone. Overstating that would be a correctness bug.
-//!
-//! The validators read the medium through the bounded cursor declared here:
-//! every read is capped by an absolute end limit fixed at construction, so a
-//! corrupt length field cannot drive a validator past its candidate budget.
+//! The detector runs over every byte of the medium. It is judged in bytes per
+//! second, and allocates nothing per hit.
 
 use std::io::{Read, Seek};
 
@@ -31,31 +27,23 @@ pub mod jpeg;
 pub mod png;
 pub mod reassemble;
 
-/// Upper bound on a single carved image, in bytes.
-///
-/// Chosen far above any real photograph (a 200-megapixel uncompressed TIFF
-/// stays under 1 GiB; JPEG/PNG photos are orders of magnitude smaller) so a
-/// corrupt length field or a missing terminator cannot make a validator walk
-/// the whole device.
+/// Largest image carved, in bytes. Far above any photograph, so that a corrupt
+/// length or a missing end cannot make a validator walk the whole medium.
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// JPEG start-of-image marker followed by the first marker-introducing byte.
-///
-/// Every JFIF/EXIF file begins with these bytes. Changing this breaks
-/// detection of all JPEG variants. Source: ITU-T T.81, Annex B.1.
+/// How a JPEG begins: the start of the image, and the `0xFF` of the next
+/// marker. Source: ITU-T T.81, Annex B.1.
 const JPEG_SOI: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 /// PNG file signature. Source: RFC 2083 / ISO 15948 §5.2.
 pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Bytes a caller must carry between consecutive buffers handed to
-/// [`Detector::hits_in`], so a signature straddling the boundary is still
-/// found. Feeding disjoint buffers silently loses those candidates.
+/// Bytes consecutive buffers given to [`Detector::hits_in`] have to share, or a
+/// signature across the boundary is lost.
 pub const SIGNATURE_OVERLAP_BYTES: usize = PNG_SIGNATURE.len() - 1;
 
-/// An unvalidated signature hit: a position that *might* start an image.
-///
-/// A candidate becomes evidence only by passing [`validate`].
+/// A signature hit: a position that might start an image, until [`validate`]
+/// says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Candidate {
     /// Absolute byte position of the signature in the medium.
@@ -64,11 +52,7 @@ pub struct Candidate {
     pub format: Format,
 }
 
-/// Multi-pattern signature matcher over in-memory buffers.
-///
-/// This is the surface-rate half of carving: it runs over every byte of the
-/// medium, so it does no I/O, allocates nothing per hit beyond the caller's
-/// output vector, and matches all signatures in one pass.
+/// Finds all signatures in a buffer in one pass.
 #[derive(Debug)]
 pub struct Detector {
     jpeg_header: Finder<'static>,
@@ -91,15 +75,12 @@ impl Detector {
         }
     }
 
-    /// Appends every signature hit in `window` to `out`, ordered by offset.
+    /// Appends every signature in `window` to `out`, in order of offset, and
+    /// returns whether all of them fit under `cap`.
     ///
-    /// `start` is the absolute position of `window[0]`; consecutive windows
-    /// must overlap by [`SIGNATURE_OVERLAP_BYTES`].
-    ///
-    /// The cap matters: a medium whose free space is a repeated signature —
-    /// trivial to produce deliberately — yields a hit every few bytes, and an
-    /// uncapped collector would exhaust memory before the scan could report
-    /// anything at all (A-BOUNDED-ALLOC). Returns whether every hit fit.
+    /// `start` is the absolute position of `window[0]`. Without the cap, free
+    /// space filled with a repeated signature would exhaust the memory
+    /// (`A-BOUNDED-ALLOC`).
     pub fn hits_in(
         &self,
         window: &[u8],
@@ -134,11 +115,8 @@ impl Detector {
 /// Bytes of a buffer [`identify`] needs to reach a verdict.
 pub const MAX_SIGNATURE_BYTES: usize = PNG_SIGNATURE.len();
 
-/// The format `prefix` signals, if any.
-///
-/// This is a signature test, not validation: it answers "could these bytes
-/// begin an image?" and nothing more. A caller that needs an answer it can
-/// report must run [`validate`].
+/// The format `prefix` looks like, if any. Only [`validate`] gives an answer to
+/// report.
 #[must_use]
 pub fn identify(prefix: &[u8]) -> Option<Format> {
     if prefix.starts_with(&PNG_SIGNATURE) {
@@ -150,16 +128,14 @@ pub fn identify(prefix: &[u8]) -> Option<Format> {
     }
 }
 
-/// Re-validates an embedded thumbnail as a standalone JPEG, returning its
-/// confirmed length.
+/// Validates an embedded thumbnail as a JPEG of its own and returns its length.
 ///
-/// `None` when the thumbnail does not itself validate: a corrupt thumbnail is
-/// not evidence, even when the EXIF metadata pointing at it parsed cleanly.
-/// `end` is the medium end, which caps the read.
+/// `None` when it does not validate, however whole the EXIF that points at it
+/// is. `end` is the end of the medium.
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails.
+/// Fails when `src` cannot be read.
 pub fn validate_thumbnail<R: Read + Seek>(
     src: &mut R,
     thumbnail: Thumbnail,
@@ -173,15 +149,14 @@ pub fn validate_thumbnail<R: Read + Seek>(
     }
 }
 
-/// Validates the candidate at `start` as `format`.
-///
-/// Consumes at most `limit - start` bytes of `src`; callers cap `limit` at the
-/// medium end and at [`MAX_IMAGE_BYTES`].
+/// Validates the candidate at `start` as `format`, reading at most `limit -
+/// start` bytes. Callers cap `limit` at the end of the medium and at
+/// [`MAX_IMAGE_BYTES`].
 ///
 /// # Errors
 ///
-/// Fails only when reading or seeking `src` fails. A structural violation is a
-/// [`Verdict::Corrupt`], not an error — corruption is the expected input.
+/// Fails when `src` cannot be read. A violation of the format is a
+/// [`Verdict::Corrupt`].
 pub fn validate<R: Read + Seek>(
     format: Format,
     src: &mut R,
@@ -207,12 +182,11 @@ pub enum Verdict {
     },
     /// The structure broke; `at` is the fragmentation point.
     Corrupt {
-        /// Earliest absolute offset at which the corruption can begin: exact
-        /// for structural violations, the chunk data start for a PNG CRC
-        /// mismatch (a CRC cannot localize damage within its chunk).
+        /// Earliest offset at which the damage can begin. For a PNG chunk that
+        /// does not match its CRC, that is the beginning of its data.
         at: ByteOffset,
-        /// Embedded EXIF thumbnail parsed before the break, when any — a
-        /// thumbnail may survive when its parent does not.
+        /// EXIF thumbnail found before the break. It can be whole when the
+        /// image is not.
         thumbnail: Option<Thumbnail>,
     },
 }
@@ -226,8 +200,7 @@ pub struct Thumbnail {
     pub length: u64,
 }
 
-/// Reusable validator working memory, so scanning many candidates does not
-/// allocate per candidate.
+/// Memory the validators use again for each candidate.
 #[derive(Debug, Default)]
 pub struct Scratch {
     stream: Vec<u8>,
@@ -243,19 +216,13 @@ impl Scratch {
     }
 }
 
-/// Bytes the cursor buffers per refill once it has grown. 64 KiB covers the
-/// largest JPEG marker segment (u16 length) in at most two refills while
-/// staying cache-friendly.
+/// Bytes of one refill of the reader once it has grown: the largest JPEG
+/// segment takes two.
 const REFILL_BYTES: usize = 64 * 1024;
 
-/// Bytes the first refill reads.
-///
-/// A reassembly hypothesis reads a few bytes of a proposed fragment and stops,
-/// because unrelated data fails on the first Huffman code outside the table.
-/// Reading 64 KiB to look at 30 of them is what the search would spend its
-/// time on, so the cursor starts small and doubles: a validator walking a real
-/// image reaches the full size within a few refills, while a rejected
-/// hypothesis never pays for it.
+/// Bytes the first refill reads. A wrong hypothesis fails within a few bytes,
+/// and reading 64 KiB for them is where a search would spend its time. Each
+/// refill doubles, so a real image reaches the full size within a few.
 const FIRST_REFILL_BYTES: usize = 1024;
 
 /// Forward-only bounded cursor; positions are absolute source offsets.
@@ -318,14 +285,9 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         Ok(Some(out))
     }
 
-    /// `n` buffered bytes containing no `0xFF`, packed big-endian and consumed.
-    ///
-    /// `None` when fewer than `n` are buffered or any of them is `0xFF`, and it
-    /// never refills. Both are what make it safe for a caller reading
-    /// entropy-coded data: `0xFF` introduces stuffing, fill bytes or a marker,
-    /// and resolving those is the byte-at-a-time path's business. A window this
-    /// returns is one physical byte per logical byte, which is what lets
-    /// [`Bytes::rewind`] give it back.
+    /// Takes `n` buffered bytes, packed big-endian, when that many are there
+    /// and none is `0xFF`. Each is then one byte of the data as well as of the
+    /// medium, and [`Bytes::rewind`] can give them back.
     #[inline]
     fn take_clean(&mut self, n: usize) -> Option<u64> {
         debug_assert!(n <= 8, "a window wider than a u64 cannot be packed: {n}");
@@ -345,17 +307,15 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         Some(packed)
     }
 
-    /// Gives back `n` bytes taken through [`Bytes::take_clean`].
-    ///
-    /// Only ever called with a count taken from the same buffer and not yet
-    /// crossed by a refill, so the bytes are still there to give back.
+    /// Gives back `n` bytes taken with [`Bytes::take_clean`] since the last
+    /// refill.
     #[inline]
     fn rewind(&mut self, n: usize) {
         self.idx = self.idx.saturating_sub(n);
     }
 
-    /// Appends exactly `n` bytes to `out`; `false` when the limit or EOF cuts
-    /// the read short (partial bytes are not appended).
+    /// Appends exactly `n` bytes to `out`. `false`, and nothing appended, when
+    /// the limit or the end of the medium comes first.
     fn read_into(&mut self, out: &mut Vec<u8>, n: usize) -> Result<bool, MediumError> {
         let mark = out.len();
         out.reserve(n);
@@ -397,9 +357,8 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         true
     }
 
-    /// Refills the buffer at the current position; `false` at limit or EOF.
-    ///
-    /// A failure leaves the cursor where it was, and names that position.
+    /// Refills the buffer at the current position; `false` at the limit or the
+    /// end. A failure names that position and leaves it where it was.
     fn refill(&mut self) -> Result<bool, MediumError> {
         let pos = self.pos();
         if pos >= self.end {

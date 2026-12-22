@@ -1,14 +1,12 @@
-//! Stages A, B and D: reading the medium once, and validating what looked
-//! like an image.
+//! Reading the medium once, and validating what looked like an image.
 //!
 //! The sweep detects everything a buffer alone can show: image signatures and
-//! filesystem anchors. Buffers travel between the reader and the workers
-//! through a pool channel, so the queue both bounds memory and applies
-//! backpressure (`M-MEM-REUSE`, `M-THROUGHPUT`).
+//! file system structures. Buffers go back and forth between the reader and the
+//! workers, so their number bounds both memory and how far the reader runs
+//! ahead (`M-MEM-REUSE`, `M-THROUGHPUT`).
 //!
-//! A magic-byte hit is not a recovery. Every candidate is then driven through
-//! its format's state machine, and only a stream that validates end to end
-//! becomes a contiguous-carve finding.
+//! A signature is not a recovery. Every candidate goes through its format's
+//! state machine, and only one that validates to its end becomes a finding.
 
 use std::io::{Read, Seek};
 use std::panic;
@@ -24,25 +22,23 @@ use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
-/// Bytes carried between consecutive chunks so a structure straddling the
-/// boundary is still found whole: the larger of what the two detectors need.
+/// Bytes two consecutive chunks share, so that what lies across the boundary is
+/// whole in one of them: the larger of what the two detectors need.
 const CHUNK_OVERLAP_BYTES: usize = if WINDOW_OVERLAP_BYTES > SIGNATURE_OVERLAP_BYTES {
     WINDOW_OVERLAP_BYTES
 } else {
     SIGNATURE_OVERLAP_BYTES
 };
 
-/// Bytes re-read individually when a whole chunk fails to read, so damage is
-/// reported at this granularity instead of a whole chunk's worth.
+/// Bytes read at a time when a whole chunk fails to read, so that damage is
+/// reported at this size and not at a chunk's.
 const RETRY_SPAN_BYTES: usize = 64 * 1024;
 
-/// Cap on signature hits one worker collects during a sweep.
+/// Most signature hits one worker keeps in a sweep.
 ///
-/// Candidates are held in memory until validation, so a medium whose free
-/// space is a repeated signature would otherwise exhaust memory before the
-/// scan could report anything (A-BOUNDED-ALLOC). A 4 TB disk of 3 MB photos
-/// holds under two million files, so a worker reaching this has found a
-/// pattern, not a library; the overflow is reported, never silently dropped.
+/// They stay in memory until validation, and a medium filled with one repeated
+/// signature must not exhaust it (`A-BOUNDED-ALLOC`). A 4 TB disk full of 3 MB
+/// photographs holds fewer. The report says when the limit was reached.
 const MAX_CANDIDATES_PER_WORKER: usize = 2_000_000;
 
 /// One chunk of the medium on its way from the reader to a worker.
@@ -61,8 +57,8 @@ pub(super) struct Swept {
 }
 
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Reads the medium once and detects, in parallel, everything detectable
-    /// from a buffer alone.
+    /// Reads the medium once and detects, in parallel, what a buffer alone can
+    /// show.
     pub(super) fn sweep(&mut self) -> Swept {
         self.progress.emit(ScanEvent::StageStarted {
             stage: Stage::Carve,
@@ -103,9 +99,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                             found.truncated |=
                                 !volumes::scan_window(&buf, start, medium_len, residue);
                         }
-                        // Return the buffer to the pool; a closed pool means
-                        // the reader is gone and this worker is about to be
-                        // too.
+                        // A closed pool means that the reader is gone.
                         if recycle.send(buf).is_err() {
                             break;
                         }
@@ -122,8 +116,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
             let mut all = Swept::default();
             for worker in workers {
-                // A worker that panicked is a bug in a detector, and a bug
-                // means stop rather than report a partial surface as complete.
+                // A worker that panicked met a bug, and a surface searched in
+                // part must not pass for a whole one.
                 let found = worker
                     .join()
                     .unwrap_or_else(|bug| panic::resume_unwind(bug));
@@ -147,8 +141,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         swept
     }
 
-    /// The sequential reader: the only thing in the pipeline that touches the
-    /// medium during the sweep.
+    /// The sequential reader: during the sweep, nothing else touches the
+    /// medium.
     fn read_chunks(&mut self, chunks: &Sender<Chunk>, pool: &Receiver<Vec<u8>>) {
         let (start, end) = (self.range.start.get(), self.range.end_saturating().get());
         let mut pos = start;
@@ -162,11 +156,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let want = usize::try_from(end - pos)
                 .unwrap_or(usize::MAX)
                 .min(self.config.chunk_bytes);
-            // Deliberately no `clear()` first: a pooled buffer already has the
-            // previous chunk's length, so `resize` is a no-op and the reader
-            // skips a chunk-sized memset it would immediately overwrite.
-            // `fill_chunk` leaves no stale byte behind: every byte is either
-            // read from the medium or explicitly zeroed as unreadable.
+            // Not cleared first: a buffer from the pool has this length
+            // already, and clearing it would write a chunk of zeros for
+            // nothing. `fill_chunk` writes every byte.
             buf.resize(want, 0);
             self.fill_chunk(pos, &mut buf);
 
@@ -188,26 +180,23 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             if read_to >= end {
                 return;
             }
-            // Step back by the overlap so a structure straddling the boundary
-            // is whole in the next chunk. The chunk size is validated to
-            // exceed it.
+            // A chunk is larger than the overlap, or this would not advance.
             pos = read_to - CHUNK_OVERLAP_BYTES as u64;
         }
     }
 
-    /// Fills `buf` from `at`, recording what the medium refused to give.
+    /// Fills `buf` from `at`, and records what the medium refused to give.
     ///
-    /// A failed span is zeroed rather than left stale and its range is
-    /// recorded; every finding overlapping a recorded range is dropped before
-    /// reporting, so no zero ever reaches an artifact.
+    /// A failed span is filled with zeros. No artifact ever holds them, because
+    /// a finding that touches a recorded range is dropped before it is
+    /// reported.
     fn fill_chunk(&mut self, at: u64, buf: &mut [u8]) {
         let view = &mut self.views[0];
         if read_exact_at(view, at, buf).is_ok() {
             return;
         }
-        // Something in this chunk is unreadable. Narrow it down so the damage
-        // is reported at retry-span granularity and the readable rest is still
-        // swept.
+        // Read again in small spans: what can be read is searched, and what
+        // cannot is recorded.
         for (index, span) in buf.chunks_mut(RETRY_SPAN_BYTES).enumerate() {
             let offset = at.saturating_add((index * RETRY_SPAN_BYTES) as u64);
             if read_exact_at(view, offset, span).is_err() {
@@ -219,14 +208,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         }
     }
 
-    /// Drives every signature hit through its format's state machine.
-    ///
-    /// Each worker owns one view of the medium, so validation is parallel
-    /// without the views ever being shared. A hit that fails to validate is
-    /// counted, never reported: a magic number is not evidence.
+    /// Drives every signature hit through its format's state machine. One that
+    /// fails is counted and not reported: a magic number is no evidence.
     pub(super) fn validate(&mut self, candidates: &[Candidate]) {
-        // Announced even when there is nothing to do, so the stage order a
-        // client sees is the stage order that ran.
+        // Announced even with nothing to do, so that a client sees every stage.
         let counter = Counter::start(
             self.control,
             self.progress,
@@ -252,8 +237,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             broken.extend(worker.broken);
             self.report.rejected_candidates += worker.rejected;
         }
-        // Deterministic order, so the stage that follows does not depend on
-        // which worker finished first.
+        // The stage after this must not depend on which worker finished first.
         broken.sort_unstable_by_key(|entry: &Broken| (entry.header, entry.break_at));
         self.report.fragmentation = broken;
         self.progress.emit(ScanEvent::StageFinished {
@@ -264,16 +248,15 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     }
 }
 
-/// One validating thread: its view of the medium, its working memory, and what
-/// it has established.
+/// One validating thread: its view of the medium, its working memory and what
+/// it found.
 struct Validator<'a, V> {
     view: &'a mut V,
     scratch: Scratch,
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
-    /// Where each stream that broke stopped being its file. This is what
-    /// reassembly starts from, so it comes from the entropy decoder rather
-    /// than the marker grammar (see [`reassemble::locate_break`]).
+    /// Where each broken stream stopped being its file, for reassembly to start
+    /// from. The entropy decoder says where (see [`reassemble::locate_break`]).
     broken: Vec<Broken>,
     /// Candidates that produced no finding at all.
     rejected: u64,
@@ -290,11 +273,8 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
         }
     }
 
-    /// Validates one candidate.
-    ///
-    /// A candidate that breaks is not simply discarded: it may still carry an
-    /// embedded thumbnail, and it always carries a fragmentation point, which
-    /// is the only thing that makes reassembly tractable.
+    /// Validates one candidate. One that breaks may still carry a thumbnail,
+    /// and leaves the point it broke at for reassembly.
     fn validate(&mut self, candidate: Candidate, medium_end: u64) {
         let (format, start) = (candidate.format, candidate.offset);
         let limit = medium_end.min(start.get().saturating_add(carve::MAX_IMAGE_BYTES));

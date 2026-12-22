@@ -844,21 +844,17 @@ pub fn on_key(act: impl Fn(&str) + Send + 'static) {
 mod tests {
     use super::clock;
 
-    /// A budget and how much of it is gone are read side by side, so the two
-    /// must never be shown in different units or in a form that has to be
-    /// counted out. These are the boundaries where that could slip.
+    /// A budget and what is gone of it are read side by side, so both take the
+    /// same form.
     #[test]
     fn a_clock_carries_the_largest_two_units_that_say_anything() {
         assert_eq!(clock(0), "0s");
         assert_eq!(clock(9), "9s");
         assert_eq!(clock(59), "59s");
-        // A minute is the first thing worth naming, and the seconds beside it
-        // stay two digits so 1m05s does not read as 1m50s.
+        // Two digits, or 1m05s reads as 1m50s.
         assert_eq!(clock(60), "1m00s");
         assert_eq!(clock(65), "1m05s");
         assert_eq!(clock(3599), "59m59s");
-        // Past an hour the seconds stop earning their place and the minutes
-        // take the same two digits for the same reason.
         assert_eq!(clock(3600), "1h00m");
         assert_eq!(clock(3661), "1h01m");
         assert_eq!(clock(7200), "2h00m");

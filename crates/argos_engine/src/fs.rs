@@ -10,8 +10,8 @@
 //! only reachable by carving.
 //!
 //! Every byte parsed here is untrusted. The checked reads in this file return
-//! `Option`, so a field that runs off the end of a buffer fails the parse of its
-//! own structure and nothing else (A-UNTRUSTED-ONDISK, A-PARSER-SAFE).
+//! `Option`, so a field that runs off the end of a buffer fails the parse of
+//! its own structure and nothing else (`A-UNTRUSTED-ONDISK`, `A-PARSER-SAFE`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -87,7 +87,7 @@ pub struct Volume {
 /// A deleted file recovered from filesystem metadata.
 ///
 /// `Debug` redacts the name: names read off a medium are identifying content
-/// (A-NO-CONTENT-IN-LOGS).
+/// (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeletedFile {
     /// File name, when one survived.
@@ -122,8 +122,8 @@ impl fmt::Debug for DeletedFile {
 /// Largest single structure any parser here reads in one call.
 ///
 /// Every structure Argos interprets is far smaller, the biggest being an ext4
-/// or APFS block of 64 KiB. This is what stops a corrupt size field from turning
-/// one read into a multi-terabyte allocation (A-BOUNDED-ALLOC).
+/// or APFS block of 64 KiB. This is what stops a corrupt size field from
+/// turning one read into a multi-terabyte allocation (`A-BOUNDED-ALLOC`).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`.
@@ -170,7 +170,7 @@ fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
 /// A UTF-16LE name of at most `max_chars` units, up to the first zero.
 ///
 /// Units that are not valid decode lossily, and the cap bounds the allocation
-/// whatever length the medium states (A-BOUNDED-ALLOC).
+/// whatever length the medium states (`A-BOUNDED-ALLOC`).
 fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
     let (units, _) = raw.as_chunks::<2>();
     let units: Vec<u16> = units

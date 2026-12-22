@@ -1,15 +1,11 @@
-//! ext2/3/4 deleted-file recovery, primarily through the jbd2 journal.
+//! ext2, ext3 and ext4: deleted files, from the journal.
 //!
-//! On-disk layout implemented (source: the ext4 disk layout documentation and
-//! the jbd2 format): the superblock (magic `0xEF53` at offset 56 of the 1024
-//! byte superblock area) and its backups, the group descriptor table, inodes
-//! with extent trees (`0xF30A` header magic), linked directory blocks, and
-//! jbd2 descriptor/data blocks.
+//! Deleting a file on ext4 clears the extent tree in its inode, so the inode
+//! itself says nothing any more. The journal keeps older copies of the blocks
+//! of the inode tables, and in those the trees are whole.
 //!
-//! Why the journal: deleting a file on ext4 zeroes the inode's extent tree in
-//! place, so an in-place inode yields nothing. The journal retains *older
-//! copies* of those inode-table blocks, whose extent trees are intact — that
-//! is where deleted extents come from, at tier `JournalResidue`.
+//! Layout from the ext4 disk layout documentation of the Linux kernel, which
+//! describes the journal (jbd2) as well.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
@@ -21,35 +17,32 @@ use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps}
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
 
-/// Byte offset of the primary superblock within a volume. Source: ext4 layout
-/// (the first 1024 bytes are reserved for boot code).
+/// Where the first superblock lies in a volume. The bytes before it are for
+/// boot code.
 pub(super) const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Size of the superblock structure in bytes.
 const SUPERBLOCK_BYTES: usize = 1024;
 
-/// Inode number of the root directory. Source: ext4 layout — inode 1 is the
-/// bad-block list, 2 is `/`, and the first 10 are reserved.
+/// Inode of the root directory.
 const ROOT_INODE: u32 = 2;
 
-/// Mask selecting the file-type bits of `i_mode`, and the value meaning a
-/// directory. Source: `stat(2)` `S_IFMT` and `S_IFDIR`.
+/// The bits of `i_mode` that say what an inode is, and what they are for a
+/// directory.
 const MODE_FORMAT: u16 = 0xF000;
 const MODE_DIRECTORY: u16 = 0x4000;
 
 /// Extent tree node header magic. Source: ext4 `ext4_extent_header`.
 const EXTENT_MAGIC: u16 = 0xF30A;
 
-/// Maximum extent-tree depth the walker follows. The format caps real trees
-/// at 5 levels; deeper is corrupt.
+/// Deepest extent tree the format allows.
 const MAX_EXTENT_DEPTH: u16 = 5;
 
-/// Bytes of one extent-tree entry, and of the header before the first.
-/// Source: ext4 `ext4_extent`, `ext4_extent_idx` and `ext4_extent_header`.
+/// Bytes of one entry of an extent tree, and of the header before the first.
 const EXTENT_ENTRY_BYTES: usize = 12;
 
-/// Longest extent that holds content, in blocks; a larger length marks space
-/// allotted and never written. Source: ext4 `EXT_INIT_MAX_LEN`.
+/// Longest extent that holds content, in blocks. A larger length marks space
+/// allotted and never written (`EXT_INIT_MAX_LEN`).
 const MAX_EXTENT_BLOCKS: u16 = 32_768;
 
 /// jbd2 block header magic (big-endian). Source: jbd2 `journal_header_t`.
@@ -65,18 +58,17 @@ const JBD2_FLAG_LAST_TAG: u32 = 8;
 /// Cap on journal blocks walked, so a crafted journal cannot spin forever.
 const MAX_JOURNAL_BLOCKS: usize = 1 << 20;
 
-/// Cap on block groups walked. A 1 KiB-block filesystem tops out near 512 Ki
-/// groups at the format's maximum size; a superblock claiming more has
-/// inconsistent counts, and without this bound the group walk is driven
-/// directly by two unvalidated fields (A-UNTRUSTED-ONDISK).
+/// Most block groups walked. The largest volume of 1 KiB blocks has half as
+/// many, and a crafted superblock could claim any number
+/// (`A-UNTRUSTED-ONDISK`).
 const MAX_GROUPS: u64 = 1 << 20;
 
-/// Cap on extent-tree entries read outside the inodes of one volume.
+/// Most extent entries read outside the inodes of one volume.
 ///
-/// Copies of an inode share the blocks of its tree, so these are read again for
-/// every copy, and one budget for all of them is what stops a few crafted
-/// blocks from standing for any amount of work or memory. It is room for some
-/// twelve thousand files of 340 extents each, the most one 4 KiB block holds.
+/// The copies of an inode share the blocks of its tree, so these are read for
+/// every copy. One budget for all keeps a few crafted blocks from standing for
+/// any amount of work. It is room for twelve thousand files of 340 extents, the
+/// most a block of 4 KiB holds.
 const MAX_TREE_ENTRIES: usize = 1 << 22;
 
 /// Geometry of an ext filesystem, parsed from its superblock.
@@ -101,12 +93,12 @@ pub struct Ext4 {
 }
 
 impl Ext4 {
-    /// Reads the superblock at `volume_offset`, falling back to backup
-    /// superblocks at the conventional group starts when the primary fails.
+    /// Reads the superblock at `volume_offset` or, when that is none, the first
+    /// of its copies that is.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults.
+    /// Fails only when the medium cannot be read.
     pub fn open<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
@@ -119,11 +111,10 @@ impl Ext4 {
             return Ok(Some(fs));
         }
 
-        // Backup superblocks live at the start of groups 1, 3, 5^n, 7^n, 9^n
-        // (sparse_super). Trying the first few recovers a wiped primary.
+        // The groups that hold a copy (`sparse_super`), as many as it takes.
         for group in [1_u64, 3, 5, 7, 9, 25, 27, 49, 81] {
-            // Block size is unknown without a superblock; probe the standard
-            // 1/2/4 KiB block sizes.
+            // Only the superblock says how large a block is, so each size is
+            // tried.
             for block_bytes in [1024_u64, 2048, 4096] {
                 let blocks_per_group = block_bytes * 8;
                 let at = volume_offset
@@ -145,16 +136,13 @@ impl Ext4 {
         Ok(None)
     }
 
-    /// Interprets `raw` as a superblock (also the residue-sweep anchor
-    /// validator: self-consistency decides, never position).
+    /// Reads `raw` as a superblock, wherever it lies.
     ///
-    /// The magic is sixteen bits, which on a terabyte of arbitrary content
-    /// occurs constantly, so the magic alone decides nothing. What decides is
-    /// that the fields agree with each other the way `mke2fs` writes them: the
-    /// first data block follows from the block size, the bitmaps bound the
-    /// per-group counts, the inode table fits in its group, and the inode
-    /// count is exactly the per-group count times the number of groups. Bytes
-    /// that are not a superblock do not satisfy those at once.
+    /// Its magic number has sixteen bits, and a terabyte holds those
+    /// everywhere. So the fields have to agree with each other as `mke2fs`
+    /// writes them: the first data block follows from the block size, one block
+    /// holds the bitmaps of a group, its inode table fits into it, and the
+    /// inodes are those of one group times the groups.
     #[must_use]
     pub fn from_superblock(raw: &[u8], volume_offset: ByteOffset) -> Option<Self> {
         if u16_le(raw, 56)? != SUPERBLOCK_MAGIC {
@@ -177,15 +165,14 @@ impl Ext4 {
             return None;
         }
 
-        // The first 1024 bytes are reserved for boot code, so with 1 KiB
-        // blocks the filesystem starts at block 1 and otherwise at block 0.
-        // There is no third possibility.
+        // The first 1,024 bytes are for boot code, which take a block of their
+        // own only when blocks are that small.
         let first_data_block = u32_le(raw, 20)?;
         if first_data_block != u32::from(block_bytes == 1024) {
             return None;
         }
-        // One block holds each group's block bitmap and each group's inode
-        // bitmap, so neither per-group count can exceed the bits in a block.
+        // One block holds the bitmap of a group's blocks, and one that of its
+        // inodes.
         let block_bits = block_bytes.checked_mul(8)?;
         if u64::from(blocks_per_group) > block_bits || u64::from(inodes_per_group) > block_bits {
             return None;
@@ -200,9 +187,6 @@ impl Ext4 {
         if block_count == 0 {
             return None;
         }
-        // Every group holds the same number of inodes, so the total is the
-        // per-group count times the group count — exactly, with no remainder
-        // to absorb a coincidence.
         let groups = block_count.div_ceil(u64::from(blocks_per_group));
         if u64::from(u32_le(raw, 0)?) != groups.checked_mul(u64::from(inodes_per_group))? {
             return None;
@@ -221,24 +205,19 @@ impl Ext4 {
         })
     }
 
-    /// Resolves an anchor to the filesystem it claims, or to nothing.
+    /// The volume the superblock at an anchor describes, or nothing.
     ///
-    /// The counterpart of [`super::ntfs::Ntfs::locate`], and for the same reason: a
-    /// sweep reports an anchor for any sector whose fields are consistent, and
-    /// consistency is not existence. This settles it by the one thing that
-    /// does — whichever anchor has a real root directory behind it is a
-    /// filesystem. An anchor that cannot be confirmed is not reported
-    /// (`A-CONFIDENCE-HONEST`).
+    /// As [`super::ntfs::Ntfs::locate`]: that the fields agree does not mean
+    /// that the volume is there, and what settles it is a root directory where
+    /// it should be. A copy of the superblock is corrected to the volume it
+    /// belongs to, through the group number in it.
     ///
-    /// Reads only this anchor's own superblock: the backup search in
-    /// [`Ext4::open`] exists to rescue a volume already known to be there, and
-    /// running it here would let one filesystem confirm a different anchor.
-    /// A backup superblock is instead corrected to the volume it belongs to,
-    /// by the group number it carries.
+    /// Only this superblock is read. With the search of [`Ext4::open`] for
+    /// others, one volume could confirm the anchor of another.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults.
+    /// Fails only when the medium cannot be read.
     pub fn locate<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
@@ -255,13 +234,9 @@ impl Ext4 {
             return Ok(Some(primary));
         }
 
-        // Read instead as one of the backups ext writes at the start of some
-        // groups. A backup is byte-identical to the primary but for the group
-        // it names, and taken as a primary it puts the volume — and every
-        // block address resolved against it — a whole number of groups past
-        // where it is. The same correction `Ntfs::locate` makes for the boot
-        // sector's copy, and the reason a volume whose primary superblock a
-        // later format overwrote is still reachable.
+        // A copy differs from the first superblock in its group number alone.
+        // Taken for the first, it puts the volume and all its blocks a whole
+        // number of groups too far.
         let Some(group) = u16_le(&buf, 90).map(u64::from).filter(|&group| group != 0) else {
             return Ok(None);
         };
@@ -280,12 +255,8 @@ impl Ext4 {
         Ok(backup.has_root_directory(src)?.then_some(backup))
     }
 
-    /// Whether group 0's inode table holds a plausible root directory.
-    ///
-    /// Inode 2 of any ext filesystem is `/`, so a filesystem that is here has
-    /// one here, with at least the two links `.` and `..` give it. Unreadable
-    /// is not confirmation: a geometry that cannot be checked is one that must
-    /// not be acted on.
+    /// Whether the inode table of group 0 holds a root directory, which has two
+    /// links at least, `.` and `..`. One that cannot be read does not count.
     fn has_root_directory<R: Read + Seek>(&self, src: &mut R) -> Result<bool, MediumError> {
         let Some(table) = self.inode_table_block(src, 0)? else {
             return Ok(false);
@@ -345,12 +316,12 @@ impl Ext4 {
         Ok(Some(u64::from(lo) | (u64::from(hi) << 32)))
     }
 
-    /// Mines the jbd2 journal for stale inode-table copies and returns the
-    /// deleted files whose extent trees survive there.
+    /// The deleted files whose extent trees survive in the journal, in older
+    /// copies of inode table blocks.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults; corrupt journal blocks are skipped.
+    /// Fails only when the medium cannot be read; a corrupt block is skipped.
     pub fn recover_from_journal<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -401,9 +372,7 @@ impl Ext4 {
                 if !read_at(src, at, block_len, &mut payload)? {
                     break;
                 }
-                // The journalled block is a stale copy of an inode-table
-                // block: every slot in it is an inode as it was before the
-                // deletion, extent tree intact.
+                // Every slot is an inode as it was then.
                 for (slot, raw) in payload
                     .chunks_exact(usize::from(self.inode_bytes))
                     .enumerate()
@@ -431,8 +400,8 @@ impl Ext4 {
         Ok(tables)
     }
 
-    /// Where the journal file lies, from its inode. Empty when that inode
-    /// cannot be read or is not one.
+    /// Where the journal lies, from its inode. Empty when that cannot be read
+    /// or is none.
     fn journal_extents<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -455,8 +424,7 @@ impl Ext4 {
         self.extents(src, &inode, budget)
     }
 
-    /// Interprets a journalled inode copy: a deleted file keeps its extent
-    /// tree here even though the in-place inode has it zeroed.
+    /// The deleted file that the copy of an inode describes.
     fn deleted_from_inode<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -489,17 +457,16 @@ impl Ext4 {
         })
     }
 
-    /// Where an inode's content lies, in file order.
+    /// Where the content of an inode lies, in the order of the file.
     ///
-    /// The extents are inside the inode while a file has few of them; past that
-    /// ext4 moves them out into blocks of their own, so a file with a deep tree
-    /// is a heavily fragmented one, which is what this stage exists to recover.
+    /// An inode has room for four extents. A more fragmented file keeps them in
+    /// blocks of their own, as a tree.
     ///
-    /// The tree is read as far as it holds together: what follows a node that
-    /// cannot be read would land at the wrong place in the file. A crafted one
-    /// ends as well, because each level is one below the last, a block is one
+    /// The tree is read as far as it holds together, because what follows a
+    /// node that cannot be read would land at the wrong place in the file. A
+    /// crafted one ends too: each level is one below the last, a block is one
     /// node of one tree, no file is larger than its volume, and `budget` is
-    /// shared by every tree of the volume (`A-UNTRUSTED-ONDISK`).
+    /// shared by all trees of the volume (`A-UNTRUSTED-ONDISK`).
     fn extents<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -548,10 +515,9 @@ struct ExtentTree {
 }
 
 impl ExtentTree {
-    /// Takes one node's entries: extents at the bottom, more nodes above it.
-    ///
-    /// Returns how many there were; `None` when `node` is not an extent node of
-    /// that depth.
+    /// Takes the entries of one node: extents at the bottom, more nodes above
+    /// it. Returns how many there were, or `None` when `node` is no extent node
+    /// of that depth.
     fn absorb(&mut self, fs: &Ext4, node: &[u8], depth: u16) -> Option<usize> {
         if u16_le(node, 0)? != EXTENT_MAGIC || u16_le(node, 6)? != depth {
             return None;
