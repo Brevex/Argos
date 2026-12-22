@@ -236,13 +236,16 @@ of the surface has already put it in the manifest.
   where it says that is not longer than the file and at least half as long. Until then only that
   proof gives one of its files a place, and what never gets one is reported without.
 - **Which files are gone.** An entry whose first cluster is that of an existing file or folder was
-  left by a move, or its place was given away. It is not reported.
+  left by a move, or its place was given away. It is not reported, unless that number is only half
+  of one and an image completes it, as below.
 - **Where the content lies**, from the first cluster on:
   - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
     table. FAT32 clears the chain.
+  - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
+    size takes from the first on. None of them is given to a deleted one.
   - What is on record holds up to the first cluster that was given to another file. When the first
-    cluster itself is in use, the deletion was cut short if all of them are, and otherwise the entry
-    says nothing.
+    cluster itself is in use, the deletion was cut short if all of them are and no file that exists
+    has any. Otherwise the entry says nothing.
   - Past the record, a file goes on in the next clusters that no other file has, because that is how
     the drivers allocate.
 - **Files deleted after it** were in the way as well, and only their content tells where they lay. So

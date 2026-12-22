@@ -1270,15 +1270,22 @@ impl FatVolume {
         }
     }
 
-    /// Writes `entries` behind those `folder` has, and says where each lies.
+    /// Writes `entries` behind those `folder` has, and says where each lies. The
+    /// root takes another cluster when it is full.
     fn append(&mut self, folder: usize, entries: &[[u8; 32]]) -> Vec<usize> {
         let room = self.cluster_bytes / 32;
         let mut places = Vec::new();
         for entry in entries {
-            let FatFolder {
-                clusters, count, ..
-            } = &self.folders[folder];
-            let at = self.at(clusters[count / room]) + count % room * 32;
+            let count = self.folders[folder].count;
+            if folder == Self::ROOT && count == self.folders[folder].clusters.len() * room {
+                let next = self.allocate(1);
+                let start = self.at(next[0]);
+                self.image[start..start + self.cluster_bytes].fill(0);
+                self.folders[folder].clusters.extend(next);
+                self.join(&self.folders[folder].clusters.clone());
+            }
+            let cluster = self.folders[folder].clusters[count / room];
+            let at = self.at(cluster) + count % room * 32;
             self.image[at..at + 32].copy_from_slice(entry);
             self.folders[folder].count += 1;
             places.push(at);

@@ -299,20 +299,24 @@ impl Fat {
         images: &[ByteOffset],
         whole: &mut dyn FnMut(&mut R, &[ByteRange]) -> Option<u64>,
     ) -> Vec<DeletedFile> {
-        let table = self.read_table(src);
+        let mut clusters = Clusters {
+            table: self.read_table(src),
+            taken: Spans::default(),
+            settled: Spans::default(),
+        };
         let Listing {
             mut lost,
             kept,
             bitmap,
-        } = self.walk(src, &table);
-        let mut taken = self.in_use(src, &table, bitmap.as_ref());
-        let mut is_ours = self.add_stray(src, folders, &mut taken, &mut lost);
+        } = self.walk(src, &mut clusters);
+        self.add_in_use(src, bitmap.as_ref(), &mut clusters);
+        let mut is_ours = self.add_stray(src, folders, &mut clusters.taken, &mut lost);
 
         // Windows clears the upper half of the cluster number when it deletes a
         // file from FAT32. It did here when images lie past the clusters that a
         // half can name, and no entry says so. A stray folder may be of another
         // time than the rest, so it answers for itself.
-        let halves = self.by_half(images, &taken);
+        let halves = self.by_half(images, &clusters.taken);
         let high = lost
             .iter()
             .filter(|file| file.is_deleted && file.first >= HALF);
@@ -324,8 +328,10 @@ impl Fat {
             !is_half(file) && file.stray.is_none_or(|folder| is_ours[folder])
         };
 
-        // Moving a file leaves an entry behind as well.
-        lost.retain(|file| !kept.contains(&file.first));
+        // Moving a file leaves an entry behind as well. Half a number does not say
+        // whether that is what happened.
+        let was_moved = |file: &Listed| kept.contains(&file.first);
+        lost.retain(|file| is_half(file) || !was_moved(file));
         // When several entries state one place, the last to have it is the one
         // that the image there fits best.
         lost.sort_by_key(|file| file.size);
@@ -340,24 +346,22 @@ impl Fat {
         //    too little for this, and so does one that may be of another volume.
         let mut proof = 1;
         let mut found = Vec::new();
-        let mut settled = Spans::default();
         for _ in 0..MAX_ROUNDS {
             let before = found.len();
             if proof == 3 {
                 judge_stray(&lost, &mut is_ours, |file| {
-                    let place = self.content(file, file.first, &table, &taken)?;
+                    let place = self.content(file, file.first, &clusters)?;
                     whole(src, &place.extents)
                 });
             }
             lost.retain(|file| {
                 let is_known = is_known(file, &is_ours);
-                let stated = Some(file.first).filter(|&first| !settled.has(first));
                 let others = halves
                     .range((file.first, 0)..=(file.first, u64::MAX))
                     .map(|&(_, first)| first)
-                    .filter(|&first| proof >= 2 && is_half(file) && !taken.has(first));
-                let place = stated.into_iter().chain(others).find_map(|first| {
-                    let place = self.content(file, first, &table, &taken)?;
+                    .filter(|_| proof >= 2 && is_half(file));
+                let place = iter::once(file.first).chain(others).find_map(|first| {
+                    let place = self.content(file, first, &clusters)?;
                     let len = whole(src, &place.extents)?;
                     let is_proven = len == file.written || proof == 3 && is_known;
                     is_proven.then_some(place)
@@ -367,8 +371,8 @@ impl Fat {
                     is_ours[folder] = true;
                 }
                 for &extent in &place.extents {
-                    taken.add(self.run_of(extent));
-                    settled.add(self.run_of(extent));
+                    clusters.taken.add(self.run_of(extent));
+                    clusters.settled.add(self.run_of(extent));
                 }
                 found.push(file.at(Some(place)));
                 false
@@ -383,9 +387,10 @@ impl Fat {
 
         // What is left is no image, or not all of it is there. An entry may also
         // be older than that of the file found in its place.
+        lost.retain(|file| !was_moved(file));
         found.extend(lost.iter().map(|file| {
-            let is_free = is_known(file, &is_ours) && !settled.has(file.first);
-            let place = is_free.then(|| self.content(file, file.first, &table, &taken));
+            let is_known = is_known(file, &is_ours);
+            let place = is_known.then(|| self.content(file, file.first, &clusters));
             file.at(place.flatten())
         }));
         found
@@ -501,23 +506,33 @@ impl Fat {
     }
 
     /// Where the content of `file` lies if it begins in cluster `first`, around
-    /// the clusters in `taken`. `None` when nothing says.
-    fn content(&self, file: &Listed, first: u64, table: &Table, taken: &Spans) -> Option<Place> {
+    /// the `clusters` of others. `None` when nothing says, or when it is another
+    /// file that begins there or goes through it.
+    fn content(&self, file: &Listed, first: u64, clusters: &Clusters) -> Option<Place> {
+        let Clusters {
+            table,
+            taken,
+            settled,
+        } = clusters;
         let end = self.numbers().end;
         if !self.numbers().contains(&first) {
             return None;
         }
-        let recorded = table.recorded(file, first, file.written.div_ceil(self.cluster_bytes));
+        let needed = file.written.div_ceil(self.cluster_bytes);
+        let recorded = table.recorded(file, first, needed).take(MAX_PIECES);
+        let recorded: Vec<Range<u64>> = recorded.collect();
         let mut content = Pieces::of(file.written);
 
         if taken.has(first) {
             // Either none was ever freed, or that cluster is another file's.
-            let is_held = |run: &Range<u64>| taken.first_out(run.start) >= run.end;
-            let was_freed = !recorded.iter().all(is_held);
+            let is_held = |run: &Range<u64>| {
+                taken.first_out(run.start) >= run.end && !settled.overlaps(run.clone())
+            };
+            let is_kept = recorded.iter().all(is_held);
             for run in recorded {
                 content.push(content.len, self.extent(run));
             }
-            return (content.is_whole() && !was_freed).then_some(Place {
+            return (content.is_whole() && is_kept).then_some(Place {
                 extents: content.extents,
                 is_recorded: true,
             });
@@ -580,42 +595,48 @@ impl Fat {
         Table(links)
     }
 
-    /// The clusters that hold something: in exFAT those that `bitmap` says, and
-    /// in FAT32 those that the table has an entry for.
-    fn in_use<R: Read + Seek>(&self, src: &mut R, table: &Table, bitmap: Option<&Listed>) -> Spans {
-        let mut taken = Spans::default();
+    /// Adds the clusters that hold something: in exFAT those that `bitmap` says,
+    /// and in FAT32 those that the table has an entry for.
+    fn add_in_use<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        bitmap: Option<&Listed>,
+        clusters: &mut Clusters,
+    ) {
         if self.kind == FsKind::Fat32 {
-            for link in &table.0 {
-                taken.add(link.run.clone());
+            for link in &clusters.table.0 {
+                clusters.taken.add(link.run.clone());
             }
         }
-        let Some(bitmap) = bitmap else { return taken };
-        let held = self.content(bitmap, bitmap.first, table, &Spans::default());
+        let Some(bitmap) = bitmap else { return };
+        let held = self.content(bitmap, bitmap.first, clusters);
         // The cluster that the first bit of the next piece is about.
         let mut first = 2;
         for extent in held.map(|place| place.extents).unwrap_or_default() {
             read_pieces(src, &[extent.start.get()], extent.len, |at, piece| {
-                taken.add_marked(first + at * 8, 1, piece);
+                clusters.taken.add_marked(first + at * 8, 1, piece);
                 true
             });
             first += extent.len * 8;
         }
-        taken
     }
 
-    /// Reads every folder that can be reached from the root.
-    fn walk<R: Read + Seek>(&self, src: &mut R, table: &Table) -> Listing {
+    /// Reads every folder that can be reached from the root, and settles the
+    /// `clusters` of what they still have.
+    fn walk<R: Read + Seek>(&self, src: &mut R, clusters: &mut Clusters) -> Listing {
         let mut listing = Listing::default();
         let mut read = Spans::default();
+        let root = Listed::system(self.root, MAX_FOLDER_BYTES);
+        self.keep(&root, &mut listing, clusters);
         // Breadth first, so a tree that reaches the limit still yields what lies
         // nearest the root, where a person's own folders are.
-        let mut queue = VecDeque::from([Listed::system(self.root, MAX_FOLDER_BYTES)]);
+        let mut queue = VecDeque::from([root]);
         let mut folders = 0;
         while folders < MAX_FOLDERS
             && listing.lost.len() + listing.kept.len() < MAX_HELD
             && let Some(folder) = queue.pop_front()
         {
-            let entries = self.read_folder(src, &folder, table, &mut read);
+            let entries = self.read_folder(src, &folder, &clusters.table, &mut read);
             folders += 1;
             if self.kind == FsKind::ExFat && listing.bitmap.is_none() {
                 let mut held = entries.iter().filter(|entry| entry[0] == EXFAT_BITMAP);
@@ -627,7 +648,7 @@ impl Fat {
             }
             for listed in self.listed(&entries) {
                 if !listed.is_deleted {
-                    listing.kept.insert(listed.first);
+                    self.keep(&listed, &mut listing, clusters);
                     if listed.is_folder && queue.len() < MAX_FOLDERS {
                         queue.push_back(listed);
                     }
@@ -637,6 +658,30 @@ impl Fat {
             }
         }
         listing
+    }
+
+    /// Notes a file or folder that the volume still has, and that the clusters it
+    /// is in are no other's.
+    fn keep(&self, file: &Listed, listing: &mut Listing, clusters: &mut Clusters) {
+        listing.kept.insert(file.first);
+        // It may have more than its size takes, up to where its chain ends.
+        let needed = if file.is_contiguous {
+            file.size.div_ceil(self.cluster_bytes)
+        } else {
+            u64::MAX
+        };
+        let mut runs = clusters.table.recorded(file, file.first, needed).peekable();
+        // It has the one it begins in, even when the table does not say so.
+        let first = file.first..file.first.saturating_add(1);
+        let first = runs.peek().is_none().then_some(first);
+        for run in first.into_iter().chain(runs) {
+            clusters.taken.add(run.clone());
+            // A chain that leads into another file, or back into itself, is
+            // corrupt from there on.
+            if !clusters.settled.add(run) {
+                break;
+            }
+        }
     }
 
     /// The entries of `folder`, up to the one that ends it.
@@ -653,13 +698,12 @@ impl Fat {
         // FAT32 states no size for a folder, and one always has a cluster.
         let stated = folder.is_contiguous.then_some(folder.written);
         let needed = stated.unwrap_or(u64::MAX).min(MAX_FOLDER_BYTES);
-        let mut runs = table.recorded(folder, folder.first, needed.div_ceil(self.cluster_bytes));
-        if runs.is_empty() {
-            runs.push(folder.first..folder.first.saturating_add(1));
-        }
+        let needed = needed.div_ceil(self.cluster_bytes);
+        let runs = table.recorded(folder, folder.first, needed);
+        let clusters = iter::once(folder.first).chain(runs.flatten().skip(1));
 
         let mut entries: Vec<Entry> = Vec::new();
-        for cluster in runs.into_iter().flatten() {
+        for cluster in clusters {
             if !self.numbers().contains(&cluster) || !read.add(cluster..cluster + 1) {
                 break;
             }
@@ -696,6 +740,16 @@ struct Place {
     extents: Vec<ByteRange>,
     /// Whether the volume says so, for all of it.
     is_recorded: bool,
+}
+
+/// What is known of the clusters of a volume.
+struct Clusters {
+    table: Table,
+    /// Those that hold something.
+    taken: Spans,
+    /// Those of them that are known to be a file's: one that exists, or a
+    /// deleted one that was found in them.
+    settled: Spans,
 }
 
 /// What the folders of a volume list.
@@ -840,24 +894,25 @@ struct Link {
 
 impl Table {
     /// The runs of clusters that the volume records for `needed` clusters of
-    /// `file` from its cluster `first` on.
-    fn recorded(&self, file: &Listed, first: u64, needed: u64) -> Vec<Range<u64>> {
-        if file.is_contiguous {
-            return iter::once(first..first.saturating_add(needed)).collect();
-        }
-        let (mut runs, mut next, mut left) = (Vec::new(), first, needed);
-        while left > 0
-            && runs.len() < MAX_PIECES
-            && let after = self.0.partition_point(|link| link.run.start <= next)
-            && let Some(link) = self.0[..after].last()
-            && link.run.contains(&next)
-        {
-            let run = next..link.run.end.min(next.saturating_add(left));
+    /// `file` from its cluster `first` on. A chain that is corrupt may go round
+    /// in a circle.
+    fn recorded(&self, file: &Listed, first: u64, needed: u64) -> impl Iterator<Item = Range<u64>> {
+        let is_contiguous = file.is_contiguous;
+        let (mut next, mut left) = (first, needed);
+        iter::from_fn(move || {
+            let end = next.saturating_add(left);
+            let (run, after) = if is_contiguous {
+                (next..end, end)
+            } else {
+                let after = self.0.partition_point(|link| link.run.start <= next);
+                let link = self.0[..after].last();
+                let link = link.filter(|link| link.run.contains(&next))?;
+                (next..link.run.end.min(end), link.next)
+            };
             left -= run.end - run.start;
-            next = link.next;
-            runs.push(run);
-        }
-        runs
+            next = after;
+            (!run.is_empty()).then_some(run)
+        })
     }
 }
 
