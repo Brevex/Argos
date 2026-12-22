@@ -512,17 +512,18 @@ fn ifd_entry(tiff: &mut Vec<u8>, tag: u16, kind: u16, value: u32) {
     tiff.extend_from_slice(&value.to_le_bytes());
 }
 
-/// `picture` with `other` appended as cameras do: from the next multiple of
-/// `align` on, where an index in the file says it is.
+/// `picture` with `others` appended as cameras do: each from the next multiple
+/// of `align` on, where an index in the file says it is.
 #[must_use]
-pub fn with_appended(picture: &[u8], other: &[u8], align: usize) -> Vec<u8> {
+pub fn with_appended(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"MPF\0";
-    /// Bytes of the index: its header, three entries, and one row an image.
-    const INDEX: usize = 8 + 2 + 3 * 12 + 4 + 2 * 16;
+    /// Bytes of the index before its rows: its header and three entries.
+    const HEAD: usize = 8 + 2 + 3 * 12 + 4;
+    const ROW: usize = 16;
     let number = |value: usize| u32::try_from(value).expect("a small fixture").to_le_bytes();
-    let segment = PREFIX.len() + INDEX + 2;
+    let rows = ROW * (1 + others.len());
+    let segment = PREFIX.len() + HEAD + rows + 2;
     let first = picture.len() + segment + 2;
-    let at = first.next_multiple_of(align);
     // Places in the file count from the index itself.
     let index_at = 2 + 4 + PREFIX.len();
 
@@ -533,8 +534,8 @@ pub fn with_appended(picture: &[u8], other: &[u8], align: usize) -> Vec<u8> {
     out.extend_from_slice(b"II\x2A\0\x08\0\0\0\x03\0");
     for (tag, kind, count, value) in [
         (0xB000_u16, 7_u16, 4, *b"0100"),
-        (0xB001, 4, 1, number(2)),
-        (0xB002, 7, 2 * 16, number(INDEX - 2 * 16)),
+        (0xB001, 4, 1, number(1 + others.len())),
+        (0xB002, 7, rows, number(HEAD)),
     ] {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&kind.to_le_bytes());
@@ -542,11 +543,16 @@ pub fn with_appended(picture: &[u8], other: &[u8], align: usize) -> Vec<u8> {
         out.extend_from_slice(&value);
     }
     out.extend_from_slice(&[0; 4]);
-    for (kind, len, at) in [
-        (0x03_0000, first, 0),
-        (0x01_0002, other.len(), at - index_at),
-    ] {
+    let mut row = |kind, len, at| {
         out.extend_from_slice(&[number(kind), number(len), number(at), [0; 4]].concat());
+    };
+    row(0x03_0000, first, 0);
+    let mut end = first;
+    for other in others {
+        let at = end.next_multiple_of(align);
+        let len = other.as_ref().len();
+        row(0x01_0002, len, at - index_at);
+        end = at + len;
     }
     out.extend_from_slice(&picture[2..]);
     assert_eq!(
@@ -554,8 +560,10 @@ pub fn with_appended(picture: &[u8], other: &[u8], align: usize) -> Vec<u8> {
         first,
         "the index took another size than it states"
     );
-    out.resize(at, 0);
-    out.extend_from_slice(other);
+    for other in others {
+        out.resize(out.len().next_multiple_of(align), 0);
+        out.extend_from_slice(other.as_ref());
+    }
     out
 }
 

@@ -343,12 +343,13 @@ fn the_images_that_follow_one_are_where_its_index_says() {
             .expect("memory has no bad sectors")
     };
     let (photo, preview) = (photo_jpeg(320, 240, 0xA1B2_C3D4), png(8, 8));
-    let file = with_appended(&photo, &preview, 4096);
-    let place = (file.len() - preview.len()) as u64;
+    let file = with_appended(&photo, &[&preview; 2], 4096);
+    let last = (file.len() - preview.len()) as u64;
+    let places = [last - 4096, last];
 
-    assert_eq!(listed_by(&file, 0), [place]);
+    assert_eq!(listed_by(&file, 0), places);
     // It counts from the image, wherever that lies.
-    assert_eq!(listed_by(&[&[0x11; 700][..], &file].concat(), 700), [place]);
+    assert_eq!(listed_by(&[&[0x11; 700][..], &file].concat(), 700), places);
     assert!(listed_by(&photo, 0).is_empty());
 }
 

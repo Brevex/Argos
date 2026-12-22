@@ -261,7 +261,9 @@ fn read_fat(medium: &[u8]) {
             .step_by(4096)
             .map(ByteOffset::new)
             .collect();
-        let files = volume.recover_deleted(src, &images, &mut |_, extents| {
+        // And all of the medium to be folders.
+        let folders = [ByteRange::new(START, medium.len() as u64)];
+        let files = volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
             extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
         });
         check_files(&files, medium);
@@ -461,7 +463,7 @@ fn jpeg_streams() {
     let inputs = [
         Jpeg::new().with_restart_interval(4).build(),
         Jpeg::new().with_exif_thumbnail(&thumbnail).build(),
-        images::with_appended(&thumbnail, &thumbnail, 512),
+        images::with_appended(&thumbnail, &[&thumbnail; 2], 512),
         camera_jpeg(),
         photo_jpeg(32, 24, 0x51ED_2A11),
         photo_jpeg_rgb(32, 24, 0x0F1E_2D3C),

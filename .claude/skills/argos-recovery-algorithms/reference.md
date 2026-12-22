@@ -51,7 +51,8 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   do and `residual` otherwise, fed to stage C parsers, plus the regions that hold NTFS `FILE` records,
   recognised by signature *and* a verifying update sequence. Those go to the NTFS orphan scan with the
   geometry of the volume they belong to: run lists are volume-relative, so the wrong volume start yields
-  extents pointing at the wrong bytes.
+  extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, for
+  the reader of those.
 
 ## Spec: the content of a deleted file
 
@@ -76,9 +77,10 @@ everywhere:
   4,096 bytes, and list them in an `APP2` segment of the first image (`MPF\0`, then a TIFF structure
   whose tag `0xB002` has 16 bytes for each image and its place at byte 8, counted from the byte
   order mark; CIPA DC-007 §5). An image at such a place is the file's own.
-- **An image that ends exactly where the metadata says the file does proves the place.** One of the
-  two is in the metadata and the other in the bytes, so those bytes are the file's own, whoever else
-  had their place before or was given it since. Any other file ends before them.
+- **Images that end exactly where the metadata says the file does prove the place**: the first, or
+  the last of those it lists when both are whole. One of the two is in the metadata and the other in
+  the bytes, so those bytes are the file's own, whoever else had their place before or was given it
+  since. Any other file ends before them.
 
 A file with nothing left is counted and not reported. One whose image breaks off, or reaches past
 what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
@@ -215,6 +217,24 @@ of the surface has already put it in the manifest.
 - **exFAT entries.** Those of one file are a set, deleted when their in-use bits are clear. The set
   has a checksum, made while the bits were set. One that does not add up is no file, and the entries
   it claims are looked at by themselves. Times carry their distance to UTC.
+- **Folders that nothing leads to.** The files of a deleted folder have entries that no folder leads
+  to, and after a quick format so has everything that was in a folder: a format clears the root and
+  the tables. The sweep therefore notes each sector that holds entries of files and nothing else.
+  Every entry has to have values that the format allows, which are zeros where it reserves bytes.
+  Behind the first empty one there may only be empty ones, as in every folder. Of these sectors the
+  reader takes those in clusters that are free. A new folder begins behind a gap, behind an empty
+  entry, and in FAT32 with an entry that names the folder itself (`.`).
+  - No file has a cluster that begins with entries, or its content would be there. So files are laid
+    out around these folders too.
+  - A long name at the start of such a folder may have begun before it. Its last part comes first
+    and says that it is the last, until the file is deleted; then the name counts as whole when it
+    does not fill that part. Otherwise the short name is given.
+- **Whether such a folder is of this volume.** One from before a format may number the clusters in
+  another way, and its entries would give their names to the files of others. A FAT32 folder is of
+  this volume when it states the cluster that it lies in. Any other is when one of its files is
+  proved by its length, or when most of the pictures it lists, and more than one, have an image
+  where it says that is not longer than the file and at least half as long. Until then only that
+  proof gives one of its files a place, and what never gets one is reported without.
 - **Which files are gone.** An entry whose first cluster is that of an existing file or folder was
   left by a move, or its place was given away. It is not reported.
 - **Where the content lies**, from the first cluster on:
@@ -227,15 +247,16 @@ of the surface has already put it in the manifest.
     the drivers allocate.
 - **Files deleted after it** were in the way as well, and only their content tells where they lay. So
   files are settled in rounds, each around those settled before. A file is settled when an image lies
-  where it was laid out, on the strength of the strictest proof that still finds one: an image of the
-  very length the entry states; one in a cluster that completes half a cluster number, as below; and
-  an image shorter than the file, because many cameras append previews. Of several entries for one
-  place the smallest that fits is taken, and the others are older.
+  where it was laid out, on the strength of the strictest proof that still finds one: images that end
+  exactly where the entry says the file does; such images in a cluster that completes half a cluster
+  number, as below; and an image shorter than the file, because many phones append data. Of several
+  entries for one place the smallest that fits is taken, and the others are older.
 - **Half a cluster number.** Windows clears the upper half of the number when it deletes from FAT32.
   An image that begins in a free cluster with the same lower half, and has the very length, completes
   it. When images begin past cluster 65,535 and no deleted entry states such a cluster, the halves
   were cleared: then an entry nothing completes gets no place, and an image shorter than its file
-  proves nothing.
+  proves nothing. A folder that nothing leads to is judged by its own entries. One that was never
+  marked as deleted has the whole number.
 - What was not settled is reported as laid out, except where a settled file lies. The validator
   judges it like any other claim.
 - **Tier**: `FsMetadata` when the volume records all of the content. `ContiguousCarve` when it was

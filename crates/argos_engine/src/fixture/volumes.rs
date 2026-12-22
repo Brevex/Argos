@@ -1152,8 +1152,18 @@ pub struct FatVolume {
     /// The allocation table, and whether each cluster is in use.
     table: Vec<u32>,
     used: Vec<bool>,
-    /// The clusters of every folder and how many entries it has, the root first.
-    folders: Vec<(Vec<u32>, usize)>,
+    /// The root first.
+    folders: Vec<FatFolder>,
+}
+
+/// A folder in a [`FatVolume`].
+#[derive(Clone, Debug, Default)]
+struct FatFolder {
+    clusters: Vec<u32>,
+    /// How many entries it has.
+    count: usize,
+    /// Where the entries lie that lead to it.
+    entries: Vec<usize>,
 }
 
 /// A file in a [`FatVolume`].
@@ -1215,7 +1225,10 @@ impl FatVolume {
         volume.join(&held);
         let root = volume.allocate(1);
         volume.join(&root);
-        volume.folders.push((root, 0));
+        volume.folders.push(FatFolder {
+            clusters: root,
+            ..FatFolder::default()
+        });
         if let Some(first) = held.first() {
             let mut entry = [0_u8; 32];
             entry[0] = 0x81;
@@ -1262,10 +1275,12 @@ impl FatVolume {
         let room = self.cluster_bytes / 32;
         let mut places = Vec::new();
         for entry in entries {
-            let (clusters, count) = &self.folders[folder];
+            let FatFolder {
+                clusters, count, ..
+            } = &self.folders[folder];
             let at = self.at(clusters[count / room]) + count % room * 32;
             self.image[at..at + 32].copy_from_slice(entry);
-            self.folders[folder].1 += 1;
+            self.folders[folder].count += 1;
             places.push(at);
         }
         places
@@ -1304,14 +1319,18 @@ impl FatVolume {
     /// Makes a folder with room for the entries of `clusters` clusters.
     pub fn folder(&mut self, within: usize, name: &str, clusters: usize) -> usize {
         let clusters = self.take(clusters);
-        self.list(within, name, 0, &clusters);
-        self.folders.push((clusters.clone(), 0));
+        let entries = self.list(within, name, 0, &clusters);
+        self.folders.push(FatFolder {
+            clusters: clusters.clone(),
+            count: 0,
+            entries,
+        });
         let folder = self.folders.len() - 1;
         if !self.is_exfat {
             let above = if within == Self::ROOT {
                 0
             } else {
-                self.folders[within].0[0]
+                self.folders[within].clusters[0]
             };
             let link = |name: &[u8; 11], first| {
                 let mut entry = fat32_entry(name, 0x10, first, 0);
@@ -1372,7 +1391,35 @@ impl FatVolume {
     /// Deletes `file`.
     pub fn delete(&mut self, file: &FatFile) {
         self.unlist(file);
-        for &cluster in &file.clusters {
+        self.free(&file.clusters);
+    }
+
+    /// Deletes `folder`, which comes after the files in it.
+    pub fn delete_folder(&mut self, folder: usize) {
+        let folder = self.folders[folder].clone();
+        self.mark(&folder.entries);
+        self.free(&folder.clusters);
+    }
+
+    /// Marks the entries of `file` and leaves its clusters as they are, which is
+    /// as far as a deletion gets when the power fails.
+    pub fn unlist(&mut self, file: &FatFile) {
+        self.mark(&file.entries);
+    }
+
+    /// Marks `entries` as those of something deleted.
+    fn mark(&mut self, entries: &[usize]) {
+        for &at in entries {
+            self.image[at] = if self.is_exfat {
+                self.image[at] & 0x7F
+            } else {
+                0xE5
+            };
+        }
+    }
+
+    fn free(&mut self, clusters: &[u32]) {
+        for &cluster in clusters {
             self.used[cluster as usize] = false;
             if !self.is_exfat {
                 self.table[cluster as usize] = 0;
@@ -1380,16 +1427,14 @@ impl FatVolume {
         }
     }
 
-    /// Marks the entries of `file` and leaves its clusters as they are, which is
-    /// as far as a deletion gets when the power fails.
-    pub fn unlist(&mut self, file: &FatFile) {
-        for &at in &file.entries {
-            self.image[at] = if self.is_exfat {
-                self.image[at] & 0x7F
-            } else {
-                0xE5
-            };
-        }
+    /// An empty volume over the bytes of this one, as a quick format leaves it:
+    /// all is new up to the end of the root directory.
+    #[must_use]
+    pub fn formatted(self, cluster_bytes: usize) -> Self {
+        let mut volume = Self::empty(self.is_exfat, self.image.len(), cluster_bytes);
+        let end = volume.offset_of(Self::ROOT) + cluster_bytes;
+        volume.image[end..].copy_from_slice(&self.into_bytes()[end..]);
+        volume
     }
 
     /// Gives cluster `index` of `file`, which was deleted, to something else that
@@ -1405,7 +1450,7 @@ impl FatVolume {
     /// Where the entries of `folder` begin in the image.
     #[must_use]
     pub fn offset_of(&self, folder: usize) -> usize {
-        self.at(self.folders[folder].0[0])
+        self.at(self.folders[folder].clusters[0])
     }
 
     /// The volume with its boot sector and its tables, both of which it has
@@ -1448,7 +1493,7 @@ impl FatVolume {
         let word = |value: usize| (value as u32).to_le_bytes();
         let sectors = self.image.len() / SECTOR;
         let per_cluster = self.cluster_bytes / SECTOR;
-        let root = self.folders[Self::ROOT].0[0].to_le_bytes();
+        let root = self.folders[Self::ROOT].clusters[0].to_le_bytes();
         put(510, &[0x55, 0xAA]);
         if self.is_exfat {
             put(0, b"\xEB\x76\x90EXFAT   ");

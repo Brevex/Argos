@@ -464,6 +464,59 @@ fn photographs_deleted_from_a_card_come_back_whole_and_named() {
 }
 
 #[test]
+fn a_photograph_from_a_deleted_folder_has_its_own_name() {
+    let photo = images::photo_jpeg(640, 480, 5);
+    let (len, cluster, root) = (4 * 1024 * 1024, 4096, volumes::FatVolume::ROOT);
+    for mut card in [
+        volumes::FatVolume::fat32(len, cluster),
+        volumes::FatVolume::exfat(len, cluster),
+    ] {
+        let trip = card.folder(root, "trip", 1);
+        // The photograph begins where this one was, whose entry a folder that
+        // still exists has.
+        let older = card.write(root, "older.txt", &[0x11; 3000]);
+        card.write(root, "still here.txt", &[0; 100]);
+        card.delete(&older);
+        let file = card.write(trip, "photo.jpg", &photo);
+        assert_eq!(file.plan.parts.len(), 2);
+        card.delete(&file);
+        card.delete_folder(trip);
+
+        let (artifacts, report) = scan(&card.into_bytes());
+
+        assert_eq!(artifacts.len(), 1);
+        let name = artifacts[0].finding.name.as_deref();
+        assert_eq!(name, Some("photo.jpg"));
+        assert_eq!(artifacts[0].bytes, photo);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn a_camera_file_from_before_a_format_is_told_by_its_last_image() {
+    // Nothing in a folder of exFAT says that it is one of this volume. The size
+    // of a file in it does when its images end exactly there.
+    let photos = [5, 6].map(|seed| images::photo_jpeg(640, 480, seed));
+    let previews = [(320, 7), (160, 8)].map(|(width, seed)| images::photo_jpeg(width, 120, seed));
+    let listed = images::with_appended(&photos[0], &previews, 512);
+    let trailed = [&*photos[1], &[7; 900]].concat();
+    let (cluster, root) = (4096, volumes::FatVolume::ROOT);
+    let mut card = volumes::FatVolume::exfat(4 * 1024 * 1024, cluster);
+    for (name, content) in [("listed.jpg", &listed), ("trailed.jpg", &trailed)] {
+        let folder = card.folder(root, name, 1);
+        card.write(folder, name, content);
+    }
+
+    let (artifacts, _) = scan(&card.formatted(cluster).into_bytes());
+
+    let found: Vec<(Option<&str>, &[u8])> = artifacts
+        .iter()
+        .map(|found| (found.finding.name.as_deref(), &*found.bytes))
+        .collect();
+    assert_eq!(found, [(Some("listed.jpg"), &*listed), (None, &photos[1])]);
+}
+
+#[test]
 fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     // A format left the record and no boot sector. The clusters cannot be
     // placed, but the record still says which file it was, how large and when.
@@ -621,7 +674,13 @@ fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
     let block = volumes::EXT4_BLOCK;
     let mut appended = picture.clone();
     appended.resize(8 * block, 0x5A);
-    for content in [&picture, &appended] {
+    // Its images end where the file does, as the picture alone would.
+    let listed = images::with_appended(&picture, &[images::Jpeg::new().build()], block);
+    for (content, kept) in [
+        (&picture, &picture),
+        (&appended, &picture),
+        (&listed, &listed),
+    ] {
         let file = volumes::FilePlan::new("photo.jpg", 64 * block, content.len());
         let file = file.with_content(content.clone());
         let mut image = volumes::ext4_volume(CHUNK * 6, &file);
@@ -631,7 +690,7 @@ fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
 
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");
         assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
-        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(artifacts[0].bytes, *kept);
     }
 }
 
@@ -643,15 +702,18 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
     // Some cameras append to their pictures.
     let mut appended = picture.clone();
     appended.resize((clusters + 3) * cluster, 0x5A);
+    // That the last image is whole says nothing of what lies before it.
+    let listed = images::with_appended(&picture, &[images::photo_jpeg(320, 240, 7)], cluster);
     // The first of these stops a decoder. The other decodes for a while.
     let others = [
         vec![0xFF; cluster],
         images::Disk::noisy(cluster, 7).into_bytes(),
     ];
-    for (content, kept, confidence) in [
-        (picture, 3, Confidence::PartialOrThumbnail),
+    for (content, kept, confidence, others_found) in [
+        (picture, 3, Confidence::PartialOrThumbnail, 0),
+        (listed, 3, Confidence::PartialOrThumbnail, 1),
         // All of the picture is there.
-        (appended, clusters + 1, Confidence::FsMetadata),
+        (appended, clusters + 1, Confidence::FsMetadata, 0),
     ] {
         for other in &others {
             let len = content.len();
@@ -670,7 +732,7 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
 
             let (artifacts, _) = scan(&volume.into_bytes());
 
-            assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+            assert_eq!(artifacts.len(), 1 + others_found, "{artifacts:?}");
             assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
             assert_eq!(artifacts[0].finding.confidence, confidence);
             assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
@@ -738,7 +800,7 @@ fn the_further_pictures_of_a_file_stay_in_it() {
     described.splice(2..2, segment);
 
     for mut content in [
-        images::with_appended(&picture, &preview, cluster),
+        images::with_appended(&picture, &[&preview], cluster),
         [&*picture, &preview].concat(),
         described,
         // Shorter than a cluster.

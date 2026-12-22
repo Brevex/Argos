@@ -12,7 +12,7 @@
 use std::io::{Read, Seek};
 
 use super::ext4::Ext4;
-use super::fat::Fat;
+use super::fat::{self, Fat};
 use super::ntfs::{self, Ntfs};
 use super::{FsKind, SECTOR, apfs, btrfs, read_at, u32_le, u64_le};
 use crate::finding::{ByteOffset, ByteRange};
@@ -140,6 +140,10 @@ const INDEX_BUFFER_BYTES: u64 = 4096;
 const MAX_ANCHORS: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
 
+/// Most regions of FAT folders one sweep keeps. A large disk can have more, and
+/// then goes without the names in the rest: it is no reason to end the sweep.
+const MAX_FOLDERS: usize = 1 << 18;
+
 /// What reads as the boot sector or a superblock of a volume, or as a copy of
 /// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,6 +163,8 @@ pub struct Sweep {
     pub ntfs_records: Vec<ByteRange>,
     /// NTFS index buffers, whose slack names files a directory no longer lists.
     pub ntfs_indexes: Vec<ByteRange>,
+    /// Sectors of FAT32 and exFAT folders, for [`Fat::recover_deleted`].
+    pub fat_folders: Vec<ByteRange>,
 }
 
 impl Sweep {
@@ -167,24 +173,28 @@ impl Sweep {
         self.anchors.extend(other.anchors);
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_indexes.extend(other.ntfs_indexes);
+        self.fat_folders.extend(other.fat_folders);
     }
 
     /// Orders every list, so that windows scanned in any order give one result,
-    /// drops what two windows both saw, and joins the record regions that touch.
+    /// drops what two windows both saw, and joins the regions that touch, of
+    /// records and of folders.
     pub fn normalize(&mut self) {
         self.anchors.sort_unstable();
         self.anchors.dedup();
         self.ntfs_indexes.sort_unstable();
         self.ntfs_indexes.dedup();
-        self.ntfs_records.sort_unstable();
-        self.ntfs_records.dedup_by(|next, last| {
-            let touch = next.start <= last.end_saturating();
-            if touch {
-                let end = last.end_saturating().max(next.end_saturating());
-                last.len = end.get() - last.start.get();
-            }
-            touch
-        });
+        for regions in [&mut self.ntfs_records, &mut self.fat_folders] {
+            regions.sort_unstable();
+            regions.dedup_by(|next, last| {
+                let touch = next.start <= last.end_saturating();
+                if touch {
+                    let end = last.end_saturating().max(next.end_saturating());
+                    last.len = end.get() - last.start.get();
+                }
+                touch
+            });
+        }
     }
 }
 
@@ -208,17 +218,19 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         if let Some(anchor) = anchor_at(raw, ByteOffset::new(at)) {
             out.anchors.push(anchor);
         } else if let Some(len) = ntfs::record_len(raw) {
-            push_record(&mut out.ntfs_records, at, len as u64);
+            push_joined(&mut out.ntfs_records, at, len as u64);
         } else if ntfs::is_index(raw) {
             let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);
+        } else if fat::is_folder(raw) && out.fat_folders.len() < MAX_FOLDERS {
+            push_joined(&mut out.fat_folders, at, SECTOR as u64);
         }
     }
     true
 }
 
-/// Adds the record at `at`, to the last region when it begins where that ends.
-fn push_record(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
+/// Adds `len` bytes at `at`, to the last region when they begin where that ends.
+fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
     match regions.last_mut() {
         Some(last) if last.end_saturating().get() == at => last.len += len,
         _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),

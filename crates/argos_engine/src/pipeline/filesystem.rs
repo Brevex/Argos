@@ -67,9 +67,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 break;
             }
             let mut images = Images::new(&located.volume, &starts, &goes_on);
-            let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.len;
+            let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
             let journaled = &mut coverage.journal_deletions;
-            let files = located.recover_deleted(view, &starts, &mut whole, journaled);
+            let files = located.recover_deleted(view, sweep, &starts, &mut whole, journaled);
             located.in_use = files.in_use;
             coverage.metadata_unconfirmed +=
                 images.confirm(view, files.deleted, &located.in_use, &mut claims);
@@ -223,11 +223,13 @@ impl Located {
     ///
     /// FAT does not say where a file went on, so its reader needs to know where
     /// images begin and which extents are `whole`, and leaves out what others
-    /// have itself. NTFS keeps a journal, whose deletions are added to
+    /// have itself. Of folders that nothing leads to any more, it learns from
+    /// the `sweep`. NTFS keeps a journal, whose deletions are added to
     /// `journaled`.
     fn recover_deleted<V: Read + Seek>(
         &self,
         view: &mut V,
+        sweep: &Sweep,
         starts: &[ByteOffset],
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
         journaled: &mut u64,
@@ -239,7 +241,7 @@ impl Located {
                 return fs.recover_deleted(view, &deletions);
             }
             Reader::Ext4(fs) => return fs.recover_deleted(view),
-            Reader::Fat(fs) => fs.recover_deleted(view, starts, whole),
+            Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
             Reader::Apfs(fs) => fs.recover_deleted(view),
             // Two ways, and on a used volume the second finds more: the backup
             // roots go back four generations, while a stale leaf stays on the
@@ -316,11 +318,11 @@ struct Claim {
 }
 
 impl Claim {
-    /// Whether the image is exactly as long as the file was. One of them is in
-    /// the metadata and the other in the bytes, so these are the file's own,
-    /// whoever else had their place before or was given it since.
+    /// Whether the images end exactly where the file did. One of them is in the
+    /// metadata and the other in the bytes, so these are the file's own, whoever
+    /// else had their place before or was given it since.
     fn is_exact(&self) -> bool {
-        self.image.len == Some(self.file.size)
+        self.image.whole == Some(self.file.size)
     }
 
     /// Ends the file before the first byte that is in `others`, unless it is
@@ -408,13 +410,18 @@ struct Images<'a> {
 }
 
 /// The image that some extents begin with.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Image {
     format: Format,
     /// Its length, when all of it is there.
     len: Option<u64>,
     /// Where it ends or breaks off.
     end: u64,
+    /// Where the images begin that it says a camera appended to it.
+    listed: Vec<u64>,
+    /// Where the last of these ends, or it does itself when that is not all
+    /// there. `None` when it is not either.
+    whole: Option<u64>,
 }
 
 impl<'a> Images<'a> {
@@ -451,7 +458,7 @@ impl<'a> Images<'a> {
             };
             let mut claim = Claim { file, image };
             claim.end_before(in_use);
-            if let Some(next) = self.next_file(view, &claim) {
+            if let Some(next) = self.next_file(&claim) {
                 claim.end_before(&Spans::from_iter([ByteRange::new(next, 1)]));
             }
             claims.push(claim);
@@ -464,11 +471,9 @@ impl<'a> Images<'a> {
     /// An image that begins on a cluster, behind the one of the claim, is the
     /// first of another file. Cameras append images to their files as well, but
     /// list them in the first.
-    fn next_file<V: Read + Seek>(&mut self, view: &mut V, claim: &Claim) -> Option<ByteOffset> {
-        let extents = &claim.file.extents;
-        let mut listed = None;
+    fn next_file(&self, claim: &Claim) -> Option<ByteOffset> {
         let mut before = 0_u64;
-        for extent in extents {
+        for extent in &claim.file.extents {
             let end = extent.end_saturating();
             let first = self.starts.partition_point(|start| *start < extent.start);
             let after = self.starts.partition_point(|start| *start < end);
@@ -476,15 +481,8 @@ impl<'a> Images<'a> {
                 let within = start.get() - extent.start.get();
                 let at = before.saturating_add(within);
                 let is_behind = at > 0 && at.saturating_add(self.cluster) > claim.image.end;
-                if !within.is_multiple_of(self.cluster) || !is_behind {
-                    continue;
-                }
-                let listed = listed.get_or_insert_with(|| {
-                    let mut file = Assembled::new(view, extents);
-                    let (start, limit) = (ByteOffset::new(0), file.len());
-                    jpeg::appended(&mut file, start, limit, &mut self.scratch).unwrap_or_default()
-                });
-                if !listed.contains(&at) {
+                let is_first = within.is_multiple_of(self.cluster) && is_behind;
+                if is_first && !claim.image.listed.contains(&at) {
                     return Some(start);
                 }
             }
@@ -496,14 +494,14 @@ impl<'a> Images<'a> {
     /// The image that `extents` begin with, if they do with one. A run that was
     /// cancelled looks no further than what it knows.
     fn at<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
-        if let Some(&image) = self.known.get(extents) {
-            return image;
+        if let Some(image) = self.known.get(extents) {
+            return image.clone();
         }
         if !(self.goes_on)() {
             return None;
         }
         let image = self.look(view, extents);
-        self.known.insert(extents.to_vec(), image);
+        self.known.insert(extents.to_vec(), image.clone());
         image
     }
 
@@ -512,14 +510,32 @@ impl<'a> Images<'a> {
         read_exact_at(view, extents.first()?.start.get(), &mut prefix).ok()?;
         let format = carve::identify(&prefix)?;
 
+        let scratch = &mut self.scratch;
         let mut bytes = Assembled::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
-        let verdict = carve::validate(format, &mut bytes, start, limit, &mut self.scratch);
+        let verdict = carve::validate(format, &mut bytes, start, limit, scratch);
         let (len, end) = match verdict {
             Ok(Verdict::Whole(length)) => (Some(length), length),
             Ok(Verdict::Broken(broken)) => (None, broken.break_at.get()),
             Ok(Verdict::Nothing) | Err(_) => (None, 0),
         };
-        Some(Image { format, len, end })
+        let mut image = Image {
+            format,
+            len,
+            end,
+            listed: Vec::new(),
+            whole: len,
+        };
+        if format == Format::Jpeg && end < limit {
+            image.listed = jpeg::appended(&mut bytes, start, limit, scratch).unwrap_or_default();
+            let last = image.listed.iter().copied().max();
+            if let Some(at) = last.filter(|at| len.is_some() && (end..limit).contains(at)) {
+                let last = jpeg::validate(&mut bytes, ByteOffset::new(at), limit, scratch);
+                if let Ok(Verdict::Whole(length)) = last {
+                    image.whole = at.checked_add(length);
+                }
+            }
+        }
+        Some(image)
     }
 }
