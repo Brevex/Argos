@@ -46,7 +46,7 @@ pub const MAX_GAP_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// Real ones run to a handful. The bound keeps a crafted medium from driving
 /// the search (`A-BOUNDED-ALLOC`).
-pub const MAX_FRAGMENTS: usize = 16;
+pub const MAX_FRAGMENTS: usize = entropy::MAX_SEAMS + 1;
 
 /// Largest number of decode attempts one reassembly makes.
 ///

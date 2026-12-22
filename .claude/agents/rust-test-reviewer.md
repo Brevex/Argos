@@ -30,7 +30,7 @@ code it introduces.
 
 1. `git diff --stat` then `git diff`.
 2. Read the reference file.
-3. Grep the changed files for `#[test]`, `#[cfg(test)]`, `mod tests`, `assert`, `new_mocked`,
+3. Grep the changed files for `#[test]`, `#[cfg(test)]`, `mod tests`, `assert`, `in_memory`,
    `test-util`, and list what lives in `tests/` versus inline in `src/`.
 4. Run `cargo test --workspace` if the toolchain allows, and report failures.
 5. For each new test, answer one question before anything else: **could this test ever fail?**

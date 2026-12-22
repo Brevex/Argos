@@ -23,8 +23,8 @@ Read [reference.md](reference.md) for the full rule text. This file is the decis
 ## Modules
 
 `M-BALANCED-MODULES` — treat it as menu design: the few essential items in the crate root, the rest
-grouped by **use case**. A `argos_carve` crate has `Carver` in the root; modules are named `jpeg`,
-`png`, `signature` — never `traits`, `types` or `errors`. Neither extreme is acceptable: a flat root
+grouped by **use case**. `argos_engine` has `ScanSession` in the root; modules are named `fs`,
+`carve`, `triage` — never `traits`, `types` or `errors`. Neither extreme is acceptable: a flat root
 with dozens of items, or a root with nothing but `mod` declarations.
 
 Modules are also the right place for subsystem documentation (see `rust-docs`).
@@ -59,13 +59,16 @@ primitive obsession, testable APIs, and real test coverage over observable behav
 
 ## Argos application
 
-- Root of `argos_carve`: `Carver`, `Finding`. Modules: `jpeg`, `png`, `heic`, `signature`.
-- Root of `argos_device`: `Device`, `DeviceInfo`. Modules: `geometry`, `hal`.
+- Root of `argos_engine`: what runs a scan, `ScanSession`, `ScanConfig`, `Medium`, `ScanEvent`.
+  Modules: `finding`, `fs`, `carve`, `triage`, `store`, `manifest`.
+- Root of `argos_device`: `Source` and what describes it. Modules: `disks`, `acquire`.
+- `pub(crate)` unless another crate uses it. What only the children of a file share is private in
+  that file, and what siblings share is `pub(super)`.
 - Names to avoid on sight: `RecoveryManager`, `ScannerService`, `CarverFactory`, `FileUtils`,
   `DiskHelper`.
-- Prefer `Lba` in `argos_core` over `LbaAddress`, and let callers write `core::Lba` if ambiguous.
-- Third-party parsers (`nom`, image crates) stay internal — their types must not appear in
-  `argos_carve`'s public signatures.
+- `Lba`, not `LbaAddress`. Where a name alone is ambiguous, callers write `carve::Candidate`.
+- Third-party decoders (`zune-jpeg`, `zune-png`, `miniz_oxide`) stay internal: their types must not
+  appear in `argos_engine`'s public signatures.
 
 ## Full rule text
 

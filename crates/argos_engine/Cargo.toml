@@ -7,7 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Collecting artifact sink and scan fixtures shared with dependent crates' tests.
+# `fixture`: synthetic disks and pictures, for the tests of this crate and of
+# those that use it. No program can reach it.
 test-util = []
 
 [dependencies]

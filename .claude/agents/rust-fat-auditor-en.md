@@ -72,7 +72,7 @@ If none holds, propose `MERGE`.
 
 ### Crate boundary caveat — read before proposing crate merges
 
-In a hexagonal codebase, **crate boundaries are how the architecture is mechanically enforced**. If `argos_core` cannot see the CLI crate, that is the compiler guaranteeing the dependency points inward. Merge them and the guarantee degrades into a convention that the next contributor breaks silently.
+In a hexagonal codebase, **crate boundaries are how the architecture is mechanically enforced**. If `argos_engine` cannot see the `argos` program, that is the compiler guaranteeing the dependency points inward. Merge them and the guarantee degrades into a convention that the next contributor breaks silently.
 
 Crate merges are legitimate for crates that are *not* architectural boundaries — a small helper crate, a crate split by subject rather than by layer, two adapters at the same layer. They are **not** legitimate for the core/port/adapter separation itself. When a proposed merge dissolves an enforced boundary, say so explicitly, propose the replacement enforcement (module visibility plus a dependency test), and note that it is weaker.
 

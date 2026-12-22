@@ -70,7 +70,7 @@ Any type wrapping an OS handle (`M-ESCAPE-HATCHES`) should offer:
 
 ```rust,ignore
 impl DeviceHandle {
-    pub fn open(path: &Path) -> Result<Self, DeviceError> { /* safe construction */ }
+    pub fn open(path: &Path) -> Result<Self, OpenError> { /* safe construction */ }
     pub unsafe fn from_native(fd: RawFd) -> Self { /* documents its safety contract */ }
     pub fn to_native(&self) -> RawFd { /* borrowed */ }
     pub fn into_native(self) -> RawFd { /* owned, caller must close */ }
@@ -80,8 +80,8 @@ impl DeviceHandle {
 ## Argos application
 
 - **Raw device I/O** (`open("/dev/sdX")`, `pread`, `O_DIRECT` alignment, `BLKGETSIZE64`/
-  `BLKSSZGET` ioctls) is FFI: it belongs in a dedicated platform crate, wrapped in a safe API. The
-  carvers and filesystem parsers must never contain `unsafe`.
+  `BLKSSZGET` ioctls) is FFI: it belongs in `argos_device/src/platform/`, wrapped in a safe API. The
+  other four crates forbid `unsafe`.
 - **`O_DIRECT` buffers** need alignment invariants — encode them in a type whose constructor
   guarantees alignment, so the `unsafe` read has one auditable precondition instead of many.
 - **Zero-copy parsing** of on-disk structures (MFT records, superblocks, EXIF) is the classic place
@@ -90,8 +90,9 @@ impl DeviceHandle {
   **untrusted input**.
 - **Read-only by construction:** forensic soundness argues for opening devices `O_RDONLY` at the
   lowest layer, so no write path exists to be reviewed.
-- Platform differences (Linux/Windows/macOS) go behind a HAL module with per-target `mod`s, not
-  `cfg!` scattered through logic.
+- Platform differences (Linux/Windows/macOS) go into one file per system behind the same names, not
+  `cfg!` scattered through logic. What can be decided without a syscall is compiled, and tested, on
+  every system.
 
 ## Full rule text
 

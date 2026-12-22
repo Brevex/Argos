@@ -148,7 +148,7 @@ impl ScanOutcome {
 }
 
 /// Joins one scan can watch: those of the longest assembly a search makes.
-pub const MAX_SEAMS: usize = super::reassemble::MAX_FRAGMENTS - 1;
+pub const MAX_SEAMS: usize = 15;
 
 /// Decodes the entropy-coded data of the JPEG at `start`.
 ///

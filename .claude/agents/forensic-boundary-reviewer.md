@@ -1,6 +1,6 @@
 ---
 name: forensic-boundary-reviewer
-description: Audits Rust changes for untrusted-input parsing, evidence-handling invariants (read-only media, provenance, honest confidence, no content in logs), ML-triage policy and the UI/IPC boundary against the Argos A-* rules. Use after writing code that touches a parser of on-disk bytes, device/image access, artifact reporting, `argos_classify`, `argos_ui`, or the `--serve` IPC surface. Read-only; reports findings.
+description: Audits Rust changes for untrusted-input parsing, evidence-handling invariants (read-only media, provenance, honest confidence, no content in logs), ML-triage policy and the UI/IPC boundary against the Argos A-* rules. Use after writing code that touches a parser of on-disk bytes, device/image access, artifact reporting, `argos_engine/src/triage.rs`, `argos_ui`, `argos_ipc` or `argos serve`. Read-only; reports findings.
 tools: Read, Grep, Glob, Bash, Skill
 model: opus
 ---
@@ -55,7 +55,7 @@ Pre-existing issues in untouched code are out of scope unless the change makes t
 ## What to look for, in severity order
 
 1. **Any write capability aimed at a source medium** (A-READ-ONLY) — including a writable open
-   mode, a `BlockSource` growing a mutating method, a destination path that can resolve onto the
+   mode, a `Source` growing a mutating method, a destination path that can resolve onto the
    source device, or a test opening a device node.
 2. **Trusted on-disk values** (A-UNTRUSTED-ONDISK) — unchecked arithmetic, `[]` indexing, or
    allocation sized by a medium-derived value; unbounded loops over self-referencing structures;
@@ -68,7 +68,7 @@ Pre-existing issues in untouched code are out of scope unless the change makes t
    fabricated/zero-filled reads presented as data, artifacts without extents or hashes.
 6. **Classifier given power over evidence** (A-TRIAGE-NOT-VERDICT) — any path from a score to
    skipping, filtering or deleting an artifact; also A-MODEL-PINNED / A-INFERENCE-PURE-RUST /
-   A-EVAL-GATED violations in `argos_classify`.
+   A-EVAL-GATED violations in `argos_engine/src/triage.rs`.
 7. **Content in logs** (A-NO-CONTENT-IN-LOGS) — recovered content, medium-derived filenames or
    paths in any log, event, error `Display` or panic message.
 8. **Boundary erosion** (A-SHELL-NO-DOMAIN, A-CLI-FIRST, A-DTO-VERSIONED, A-EVENTS-NOT-POLLING)

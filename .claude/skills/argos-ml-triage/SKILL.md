@@ -1,38 +1,37 @@
 ---
 name: argos-ml-triage
-description: Use BEFORE writing or reviewing anything in `argos_classify` — model loading, inference, classification thresholds, perceptual-hash dedup — or touching the model artifact and its eval harness. Covers A-MODEL-PINNED, A-TRIAGE-NOT-VERDICT, A-INFERENCE-PURE-RUST, A-EVAL-GATED.
+description: Use BEFORE writing or reviewing anything in `argos_engine/src/triage.rs` — the rules that label a picture, their thresholds, perceptual-hash duplicates, the order of the results — or proposing a model for any of it. Covers A-MODEL-PINNED, A-TRIAGE-NOT-VERDICT, A-INFERENCE-PURE-RUST, A-EVAL-GATED.
 ---
 
-# ML triage
+# Triage
 
 Read [reference.md](reference.md) for the full rule text. This file is the decision layer.
-The classifier orders and labels recovered images (photograph vs synthetic asset); it exists to
-save the examiner's time, never to decide what the examiner sees.
+
+Triage labels a recovered picture (photograph or synthetic asset), groups near duplicates and orders
+the results. It saves the examiner's time and never decides what the examiner sees. It is
+deterministic image statistics: there is no model.
 
 ## The boundary that must never move
 
-`A-TRIAGE-NOT-VERDICT` — classifier output is a score attached to an artifact. It may sort, group
-and label. It may **never** remove an artifact from the manifest, skip its recovery, or trigger
-deletion. There is no code path from a classifier score to artifact disposal — structurally, the
-`Classifier` port is consumed only after artifacts are persisted and hashed.
+`A-TRIAGE-NOT-VERDICT` — a label is something written beside an artifact. It may sort, group and
+narrow a view. It may **never** keep an artifact out of the manifest, skip its recovery or delete
+it. The structure says so: triage is given the bytes of artifacts already stored and hashed, and
+what it returns is an `Annotation`, which holds nothing that could remove one.
 
 ## Operational rules
 
-- `A-MODEL-PINNED` — the model is a local file, versioned in the manifest, verified against a
-  SHA-256 recorded in the source tree before first use. No runtime downloads, no network access
-  in `argos_classify` at all. A hash mismatch disables triage (scan proceeds, `AcceptAll`
-  behaviour) and is reported.
-- `A-INFERENCE-PURE-RUST` — inference uses a pure-Rust runtime (`tract` or `candle`; decide by
-  benchmark at P6). No C/C++ runtime dependencies: `unsafe` stays confined to `argos_device`.
-- `A-EVAL-GATED` — the eval harness (fixed labeled set: photos vs icons/sprites/UI assets,
-  including high-resolution assets) gates every model or threshold change; precision/recall are
-  recorded in the harness output, and thresholds are named constants with documented derivation
-  (`M-DOCUMENTED-MAGIC`).
+- `A-MODEL-PINNED` — a label can be reproduced only by the rules that gave it, so every manifest
+  records `RULES_VERSION`. Change it with every rule and every threshold.
+- `A-EVAL-GATED` — `crates/argos_engine/tests/triage.rs` holds the precision and recall of the rules
+  over a labelled corpus, and shows that every threshold lies between what photographs and assets
+  measure. Thresholds are named constants that say how they were derived (`M-DOCUMENTED-MAGIC`).
+- `A-INFERENCE-PURE-RUST` — should a model ever return, it runs in pure Rust. A native runtime is an
+  architecture decision, because `unsafe` is confined to `argos_device`.
 
 ## Also invoke
 
-`rust-performance` for the batch worker; `argos-evidence-handling` — decoded pixel data counts as
-recovered content (`A-NO-CONTENT-IN-LOGS`).
+`rust-performance`, because every stored picture is decoded once for this; `argos-evidence-handling`,
+because decoded pixels are recovered content (`A-NO-CONTENT-IN-LOGS`).
 
 ## Full rule text
 

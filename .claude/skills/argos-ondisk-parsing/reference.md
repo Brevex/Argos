@@ -21,8 +21,8 @@ let bytes_per_sector = buf
   `argos_device` (`M-UNSAFE`, CLAUDE.md).
 - Field offsets are named constants carrying the on-disk meaning and the specification source in
   their doc comment (`M-DOCUMENTED-MAGIC`).
-- Each parsing crate may define one small checked-cursor helper over `&[u8]` to keep call sites
-  terse; the helper returns `Result` on every read and never panics.
+- One set of checked reads over `&[u8]` serves every reader (`argos_engine/src/fs.rs`), so that call
+  sites stay terse. It answers `None` for what lies outside the bytes and never panics.
 
 ## Parser memory use is bounded by the format, not the medium (A-BOUNDED-ALLOC) { #A-BOUNDED-ALLOC }
 

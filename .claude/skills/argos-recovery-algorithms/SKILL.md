@@ -21,7 +21,7 @@ exists only in code drifts, and two agents will implement it two ways.
 | --- | --- |
 | Acquisition (multi-pass imaging) | A |
 | Residue sweep (orphaned volume anchors after re-formats) | B |
-| NTFS deleted/orphan MFT recovery, `$I30` slack, `$UsnJrnl` | C |
+| NTFS deleted and orphaned MFT records, `$I30` slack, change journal | C |
 | ext4 backup superblocks + jbd2 journal inode mining | C |
 | FAT32/exFAT deleted dirents + contiguity assumption | C |
 | APFS checkpoint history, omap, snapshots | C |

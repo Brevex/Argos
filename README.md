@@ -12,6 +12,8 @@ It supports:
 
 ![Argos](docs/images/argos.png)
 
+How the code is organised is on one page, in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Dependencies
 
 ### All platforms

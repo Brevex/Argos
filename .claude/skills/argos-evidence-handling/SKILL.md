@@ -12,8 +12,8 @@ irreplaceable. These rules exist so neither is ever put at risk.
 ## The two absolutes
 
 - `A-READ-ONLY` — no code path may open a source medium writable, and no API for writing to a
-  `BlockSource` may exist. Output always goes to a destination the user chose. This is structural:
-  the port trait has no write method, so a violation cannot compile.
+  `Source` may exist. Output always goes to a destination the user chose. This is structural: the
+  type has no write method, so a violation cannot compile.
 - `A-UNTRUSTED-ONDISK` — every length, offset, count, or flag read from the medium is attacker-
   controlled until proven otherwise. Concretely:
   - arithmetic on medium-derived values uses `checked_*`/`saturating_*`, never bare `+`/`*`;

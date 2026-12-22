@@ -33,12 +33,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # A link in a comment that no longer leads anywhere is the first sign of
+      # a comment that is no longer true.
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   miri:
-    # `argos_device` is the only crate with `unsafe`, and each OS has its own
-    # HAL — so each OS gets its own Miri run. The syscalls themselves are
-    # unsupported under Miri and the platform tests that touch one are
-    # `#[ignore]`d there; what this checks is the logic around them.
+    # `argos_device` is the only crate with `unsafe`, and each system has a file
+    # of its own in it, so each gets its own Miri run. The syscalls themselves
+    # are unsupported under Miri and the tests that make one are `#[ignore]`d
+    # there; what this checks is the logic around them.
     strategy:
       fail-fast: false
       matrix:
@@ -54,8 +59,8 @@ jobs:
 
   cross-targets:
     # The three-OS matrix above is the real check, but it needs three runners
-    # and the slowest of them gates the result. This lane type-checks every
-    # HAL from one machine in seconds, so a change that breaks the Windows or
+    # and the slowest of them gates the result. This lane checks all three
+    # platforms from one machine in seconds, so a change that breaks the Windows or
     # macOS build is reported before the matrix has finished booting.
     runs-on: ubuntu-latest
     steps:
@@ -65,9 +70,9 @@ jobs:
           targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Windows HAL
+      - name: Windows
         run: cargo clippy -p argos_device --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - name: macOS HAL
+      - name: macOS
         run: cargo clippy -p argos_device --all-targets --target aarch64-apple-darwin -- -D warnings
 
   audit:
@@ -239,7 +244,8 @@ jobs:
           TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/argos_ui/ui
         run: npx tauri build --target x86_64-unknown-linux-gnu --bundles deb
       - name: The engine ships beside the shell
-        # What `Engine::locate` depends on: the two binaries in one directory.
+        # What `locate` in `argos_ui/src/engine.rs` depends on: the two
+        # programs in one directory.
         # A packaging change that separated them would install a window that
         # cannot start a scan.
         run: |

@@ -16,7 +16,7 @@ tier), and the source literature.
 
 ## Spec: acquisition (multi-pass imaging)
 
-Copies a `BlockSource` into a raw image before analysis (stage A).
+Copies a medium into a raw image before analysis (stage A).
 
 - **Procedure** (ddrescue-derived): pass 1 sweeps sequentially in fixed chunks; a failed chunk is
   zero-filled in the image and recorded as suspect, and the sweep moves on so a dying medium
@@ -72,11 +72,10 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   meet only through the geometry of the volume the index belongs to — so an index no located volume
   covers names nothing, and a fragmented `$MFT` means a miss rather than a wrong name. A finding
   that still has its own name keeps it: its record is the better evidence.
-- Parse `$UsnJrnl:$J` for delete records (names, timestamps, file reference numbers). The parser
-  exists and is tested; it is **not yet wired**, because reaching `$J` means reading a *named*
-  `$DATA` stream and the record walker deliberately reads only the unnamed one. Removing this
-  limitation updates this paragraph in the same change.
-- On a live Windows source, enumerate Volume Shadow Copies as additional read-only block sources.
+- Read the tail of the change journal, `$UsnJrnl:$J`, a *named* `$DATA` stream of a file in
+  `$Extend`, for records of deletions: name, time and file reference. It is the only place where NTFS
+  records when a file was deleted.
+- On a live Windows system, list the Volume Shadow Copies as further media to read.
 - **Tier**: `FsMetadata` when extents come from a validated record; names from `$I30`/`$UsnJrnl`
   alone attach as metadata to carved artifacts, they do not create extents.
 
@@ -92,10 +91,7 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   the very file this stage exists for. Each node is accepted only with the extent magic and a
   depth exactly one below its parent's, and the walk is bounded by `MAX_EXTENT_DEPTH` and
   `MAX_TREE_BLOCKS`, so a crafted tree cannot descend for ever.
-- Carve directory-entry blocks (recognizable by `rec_len`/`name_len` self-consistency chains) for
-  orphaned names. The parser exists and is tested; it is **not yet wired**, because nothing yet
-  offers it directory blocks — the journal walker reads inode tables, not directories. Removing
-  this limitation updates this paragraph in the same change.
+- An inode holds no name, so a file that comes from the journal has none.
 - **Tier**: `JournalResidue` for journal-mined extents; `FsMetadata` only for extents from
   currently valid metadata (e.g. snapshot-like cases).
 
@@ -104,8 +100,7 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **The walk leaves the root.** A person's files sit in folders, and folders nest, so recovery
   follows the root's cluster chain and descends into every live subdirectory it names, breadth
   first — bounded by `MAX_DIRECTORIES`, `MAX_DIRECTORY_DEPTH` and `MAX_DIRECTORY_BYTES`, and by a
-  visited set so a chain that loops terminates. Reading only the root's first cluster, which is
-  what this did, makes a whole photo library invisible on a FAT volume.
+  visited set so a chain that loops terminates.
   Only *live* subdirectories are descended into: a deleted directory has lost its chain, so
   following it would read whatever now occupies those clusters and report the names found there as
   if they were its.
@@ -198,8 +193,7 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   candidate range before use.
 - In the entropy-coded scan, `0xFF` must be followed by `0x00` (stuffing), `RSTn` in cyclic order
   when `DRI` set, or a legal marker; anything else marks a **fragmentation point** at the offset
-  of the `0xFF` that introduced the violation, and the candidate is queued for stage E carrying
-  the decoded-so-far state (the decode-state summary lands with stage E itself).
+  of the `0xFF` that introduced the violation, and the candidate is queued for stage E.
 - EXIF `APP1` thumbnails are extracted as separate artifacts, tier `PartialOrThumbnail`. When the
   same extent also validates as a standalone contiguous image (the thumbnail carved directly out
   of a broken parent), the finding-merge rule applies: the merged finding keeps
@@ -226,8 +220,7 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   incrementally (bounded output per step), `IEND` terminates.
 - First CRC or inflate failure marks the fragmentation point; queue for stage E with the offset
   (an inflate failure localizes it exactly; a CRC mismatch cannot localize damage within its
-  chunk, so the chunk data start is reported as the earliest offset corruption may begin) and
-  the inflate state summary (carried once stage E lands).
+  chunk, so the chunk data start is reported as the earliest offset corruption may begin).
 
 ## Spec: the search grid
 
@@ -284,9 +277,8 @@ decides whether the results are evidence:
   fragment that can be megabytes, so a full sweep costs hours. The path is decoded once to the last
   MCU boundary inside it; each hypothesis restores that position (predictors, bit accumulator,
   restart phase, MCU index) and decodes only the bytes between it and the path's end — at most one
-  MCU — plus the continuation. Measured against planted photographs, this holds a rejected
-  hypothesis at roughly 7 us whatever the path's size, against 166 us for a 6 KB fragment and
-  10.6 ms for a 315 KB one before it.
+  MCU — plus the continuation. Measured on planted photographs, a rejected hypothesis costs about
+  7 us whatever the size of the path; decoding a path of 315 KB again costs 10.6 ms.
 - **The decode is carried down the search, not rebuilt at each node.** The gap search prepares one
   resume per candidate splice and spends thousands of hypotheses against it, so its preparation is
   amortized. The walk's is not: it commits a fragment and goes a level deeper, and preparing the
@@ -294,9 +286,7 @@ decides whether the results are evidence:
   with the frame while the probes it feeds grow only with the continuation. The child is built from
   the parent instead: the decoder stopped at an MCU boundary and knows how to go on, so preparing it
   costs the committed fragment and one copy of the Huffman tables. Measured on camera-sized frames,
-  this takes the bytes a walk re-decodes from 364 MiB to 89 MiB on the three-fragment pattern and
-  459 MiB to 107 MiB on the four, with every rate, hypothesis count and recovered artifact
-  unchanged.
+  a walk decodes a quarter of the bytes for it, and finds the same.
 - A resumed decode cannot see the splices before its resume point, and an assembly is a file only
   when *every* join holds. So the cheap answer settles **how far**, and a candidate it reports as
   complete is then re-decoded from the start over the whole assembly to settle **whether it is** —
@@ -399,8 +389,8 @@ magnitude — the difference between a hypothesis costing microseconds and costi
 - A region is built to hold each of its headers' whole reach either side, *and* that header's first
   fragment — the splices a gap search tries run from the header to the break point, so a region
   ending between the two would offer the decoder a prefix it cannot read.
-- Consecutive regions therefore overlap by at most that reach, which caps the medium at being read
-  twice over — against once per header before (`docs/defects/01`).
+- Consecutive regions therefore overlap by at most that reach, so the medium is read twice over at
+  most.
 - Hypotheses are bounded to the held region at both ends. An offset outside it reads as
   end-of-input, so a hypothesis that reaches past what was held fails rather than being answered
   with anything else.
@@ -458,23 +448,16 @@ For candidates with > 2 fragments:
   the true continuation, which at three fragments happens often enough to cost most of them. Each
   step instead keeps the `MAX_BRANCH` furthest-reaching and tries each in turn, depth first, under
   the one shared hypothesis ceiling.
-- **How deep it may reconsider is settled by measurement.** Against planted ground truth, three
-  fragments recovers every planted layout of two and three fragments with nothing fabricated.
-  Reconsidering to four costs twice the hypotheses — 67k to 117k on the three-fragment pattern, 55k
-  to 104k on the four — and recovers nothing more at either depth. So the bound stays at three:
-  past it the walk commits its best candidate and does not look back.
-- **How wide it may reconsider depends on the frame, which the fixtures hid.** `MAX_BRANCH` was
-  derived on 640x480 fixtures, where three continuations per step suffice. At camera frame sizes
-  they do not: the true continuation is crowded out of the best three by candidates from the file's
-  own other fragments, and three-fragment recovery falls from complete to 62% while four stays at
-  25%. Neither the budget nor the seam check is why — thirty times the hypothesis ceiling changes
-  nothing, and every assembly that reached the seam check passed it. **The width is five**, which
-  recovers 87% of both patterns with nothing fabricated, and which is affordable only because the
-  decode is carried down the search: at five the walk re-decodes 212 MiB and 270 MiB of those
-  patterns, against 364 MiB and 459 MiB at three before it was. What five does cost is hypotheses —
-  186k to 445k, 319k to 795k — and those are what the wall-clock budget rations, so a run that
-  reaches its deadline reaches fewer candidates. Any derivation of this constant that does not state
-  the frame it was measured at is describing the fixture.
+- **How deep it may reconsider is settled by measurement.** Against planted ground truth, four costs
+  twice the hypotheses of three and recovers nothing more; and branching at four is where it
+  produced an assembly that decoded, showed no seam and was not what was planted. So the bound is
+  three: past it the walk commits its best candidate and does not look back.
+- **How wide it may reconsider is measured at camera frame sizes.** On 640x480 frames three
+  continuations per step suffice. On camera frames the file's own later fragments crowd the true
+  continuation out of the best three, and recovery falls to 62% at three fragments and 25% at four;
+  neither a larger budget nor the seam check changes that. **The width is five**, which recovers 87%
+  of both with nothing fabricated. It costs about two and a half times the hypotheses, and those are
+  what the wall-clock budget rations. A derivation of this constant states the frame it was measured at.
 - Progress and offsets inside a path are measured in the **assembled** stream, which is a
   different coordinate system from the medium once a path has more than one fragment.
 
@@ -490,26 +473,19 @@ where in the picture it belongs (Uzun & Sencar, *Carving Orphaned JPEG File Frag
   many of its fragmented candidates declare one. That fraction is the **ceiling** on any technique
   resting on restart markers: a medium whose frames carry none cannot be helped by one, however good
   it is.
-- **What they are worth, when a frame has them, is measured and it is large.** The same layouts, the
-  same eight samples and the same code, differing only in whether the encoder wrote restart markers:
-  four-fragment recovery goes from 87% to **complete**, the bytes probes decode fall from 2370 MiB to
-  86 MiB, and the suite runs in an sixth of the time — with nothing fabricated either way. Nothing had
-  to be built for this. A marker resets the DC predictors and carries a cyclic index, and the decoder
-  already refuses a stream whose next marker is not the one it expects, so a wrong splice is rejected
-  at the next interval boundary instead of decoding on through whatever followed it on the medium.
-  The technique is not a feature to add; it is a property of the evidence.
+- **Where a frame has them, the decoder alone collects what they are worth.** It refuses a stream
+  whose next marker is not the one it expects, so a wrong splice ends at the next interval instead of
+  decoding on through whatever followed it. On the same layouts and samples, restart markers take
+  the recovery of four fragments from 87% to complete, and the bytes decoded from 2370 MiB to 86.
 - **Nothing further is built on them until the prevalence is known for a real medium.** A pruning
-  rule or an index that reaches an unmeasured fraction of the queue is surface with an unknown
-  consumer (`A-NO-SPECULATIVE-SURFACE`), and what the measurement above shows is that the decoder
-  already collects the whole win wherever the markers exist. What is left to gain is the path
-  preparation, which at that point is a fifteenth of what a search spends.
+  rule that reaches an unmeasured fraction of the queue is surface with an unknown consumer
+  (`A-NO-SPECULATIVE-SURFACE`), and what is left to gain is a fifteenth of what a search spends.
 - The technique itself, when it is built: a candidate block whose first `RSTn` is not the index the
   path's decoder expects next cannot be its continuation and is refused without decoding; and with
   the interval known, a fragment's restart phase gives its position in the frame modulo eight
   intervals. Neither raises the tier — an assembly reached this way is still `Reassembled`, because
   the marker constrains where a fragment fits and does not prove the fragment is this file's.
-- `restart_points` already locates them; [`graft.rs`](crates/argos_engine/src/graft.rs)
-  already enters an orphaned run at one. The search does not use them.
+- `carve/graft.rs` enters an orphaned run at one. The search does not use them.
 
 ### The seam check
 
@@ -558,14 +534,14 @@ The suite includes a **competing photograph from the same encoder** between the 
 is the condition that defeats an entropy-only oracle; a suite that plants one image in noise does
 not test the guarantee it asserts.
 
-Two and three fragments are recovered in most cases, forwards or backwards, and the seam check
-refuses rather than guesses when it cannot judge, which costs some recall. Past three the walk
-commits greedily and gives up often — deliberately, because the measurement showed that
-reconsidering deeper is where it starts fabricating rather than where it starts finding.
+`crates/argos_engine/tests/recovery_rate.rs` prints the rates. Over eight photographs of camera size
+for each pattern: two fragments come back every time, across a small or a large gap, forwards or
+backwards, and with a competing photograph between them; three and four come back in seven of eight,
+and four with restart markers every time. Nothing is fabricated.
 
-The rates are also what fixes the search's width: it was widened until the suite reported an answer
-that was not the planted bytes, and then bounded to the depth before that. A rate is therefore not
-just a record of how well the search does — it is the evidence for how far it is allowed to go.
+What does not come back is a choice as well as a limit: the seam check refuses when it cannot judge,
+and past three fragments the walk does not look back, because reconsidering deeper is where it starts
+to fabricate and not where it starts to find. A rate is the evidence for how far the search may go.
 
 ## Spec: confidence tiers and finding merge
 

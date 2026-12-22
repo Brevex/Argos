@@ -17,12 +17,12 @@ pub struct SectorSize(u32);
 
 impl SectorSize {
     /// Fails unless `bytes` is a power of two in 512..=4096.
-    pub fn from_u32(bytes: u32) -> Result<Self, GeometryError> { … }   // required, fallible
-    pub const fn new(bytes: u32) -> Self { … }                          // optional, panicking, const
+    pub const fn new(bytes: u32) -> Option<Self> { … }
 }
 ```
 
-- [ ] At least one fallible constructor (`from_*` → `Result`)
+- [ ] At least one fallible constructor (`Option` when there is one way to fail, `Result` when the
+      caller needs to know which)
 - [ ] Extra panicking constructor is fine and should be `const` (so `const { SectorSize::new(511) }`
       fails at compile time)
 - [ ] Weak → strong conversions are `TryFrom`/`FromStr`; **never** `impl From<u32>`
@@ -80,13 +80,13 @@ acceptable, `Scanner<Device<Cache<File>>>` is not.
 
 ## Argos application
 
-- Model the disk domain with guarded newtypes, not `u64` everywhere: `Lba`, `ByteOffset`,
-  `SectorSize`, `ClusterCount`, `Signature`. Mixing an LBA with a byte offset is the classic
-  data-recovery bug, and the type system can make it unrepresentable.
-- Carvers and filesystem parsers take `impl Read + Seek`, so unit tests run on synthetic images in
-  memory and the production path passes a real device handle. No carver should know what a `File` is.
-- `ScanConfig` (device, sector size, offset range, signature set, output dir, recursion depth,
-  parallelism) is well past 4 permutations → builder with validation in `.build()`.
+- Model the disk domain with guarded newtypes, not `u64` everywhere: `Lba` and `SectorSize` in
+  `argos_device`, `ByteOffset` and `ByteRange` in `argos_engine`. Mixing a sector number with a byte
+  offset is the classic data-recovery bug, and the type system can make it unrepresentable.
+- Carvers and filesystem readers take `impl Read + Seek`, so tests run on synthetic disks in memory
+  and the program passes a real one. No carver should know what a `File` is.
+- `ScanConfig` (workers, chunk size, range, stages, size floor, time for reassembly, previews,
+  labels) is well past 4 permutations → builder with validation in `.build()`.
 - Range-based APIs (`scan(0..)`, `scan(offset..end)`) use `impl RangeBounds<ByteOffset>`.
 - Recovered artifacts may contain personal data: any type holding file content gets a manual
   redacting `Debug` (see also `rust-telemetry`).

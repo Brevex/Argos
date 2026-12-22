@@ -60,7 +60,7 @@ references it; no rule requires it; no lane runs it; the code that loaded it was
    `dead_code`.
 2. **Two implementations of one behaviour** (`A-ONE-IMPLEMENTATION`) — same algorithm in two
    crates, two cursor helpers, two functions deciding one thing. Not a finding: per-crate `fixture`
-   modules, per-OS HAL modules, `src/X.rs` beside `tests/X.rs`.
+   modules, one file per operating system in `platform/`, `src/X.rs` beside `tests/X.rs`.
 3. **Support nothing runs** (`A-SUPPORT-DECLARED`) — a `benches/`, `examples/` or fixture directory
    that no lane executes and no rule mandates, or that runs but never says so.
 4. **Orphans of a removal** (`A-NO-ORPHANS`) — model files, corpora, generators, benchmarks,
@@ -80,8 +80,9 @@ looks exactly like abandoned scaffolding: `A-FIXTURE-BUILDER` requires corrupt-f
 feature. Never judge any of these by shape;
 find the lane in `ci.yml` and the rule that names them, or find their absence, and say which.
 
-Two more traps: `M-SMALLER-CRATES` means a thin crate is not a finding, and `argos_ipc` is consumed
-by `argos_ui`, outside the workspace, so `cargo udeps --workspace` misses half its use. When a thing
+Two more traps: a crate that protects a boundary is not a finding however thin it is, while one that
+protects none is (`M-SMALLER-CRATES`), and `argos_ipc` is consumed by `argos_ui`, outside the
+workspace, so `cargo udeps --workspace` misses half its use. When a thing
 touches recovered artifacts, provenance or the manifest, downgrade rather than recommend removal.
 
 ## Output

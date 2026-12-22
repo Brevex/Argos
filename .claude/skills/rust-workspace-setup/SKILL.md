@@ -15,29 +15,35 @@ verbatim there and must be applied as-is. This file is the decision layer.
 Cargo.toml            # workspace root: members, [workspace.package], [workspace.dependencies], [workspace.lints]
 .cargo/config.toml    # target-cpu per platform
 crates/
-  argos/              # the CLI binary
-  argos_core/         # domain types shared by everything
-  …
+  argos/              # the terminal and the engine process
+  argos_engine/       # all recovery
+  argos_device/       # the disks, and the only `unsafe`
+  argos_ipc/          # what the engine process and the window say to each other
+  argos_ui/           # the window, a workspace of its own
 ```
 
 - [ ] One workspace `Cargo.toml`; all crates are **flat siblings** under `crates/`
       (`M-CRATES-FLAT-FOLDER`). A crate inside another crate's directory — and above all inside its
       `src/` — is never acceptable. Relationships are expressed by name prefix (`argos`,
-      `argos_core`, `argos_device`).
+      `argos_engine`, `argos_device`).
 - [ ] Every crate is a workspace member **and** declared in `[workspace.dependencies]` with a
       version, so siblings depend via `foo.workspace = true`, never `path = "../foo"`
-      (`M-CRATES-IN-WORKSPACE`).
+      (`M-CRATES-IN-WORKSPACE`). `argos_ui` is the one exception: it is excluded, so that Tauri's
+      dependency tree does not decide the audits of the code that reads evidence.
 - [ ] Shared metadata, dependency versions and lints are inherited from the root
       (`M-CARGO-WORKSPACE`). Crate-specific dependencies are still declared in the workspace, with
       `default-features = false`.
 - [ ] `edition = "2024"` (`M-LATEST-EDITION`); `resolver` is not needed.
 - [ ] Set an MSRV at creation and bump it conservatively, a few releases behind stable (`M-MSRV`).
 
-## Split early, split often
+## A crate protects a boundary
 
-`M-SMALLER-CRATES` — err toward too many crates: dramatically faster incremental builds and no
-cyclic dependencies. If a submodule could stand on its own, it should be a crate. Losing
-`pub(crate)` access during the split is a feature, not a problem — it forces a real abstraction.
+`M-SMALLER-CRATES` — make a crate where the compiler then guarantees something a module cannot: who
+may depend on whom, where `unsafe` may be, which dependencies come along, what is released on its
+own. Say which of these it is. Code that one crate uses and that guards nothing is a module.
+
+Modules of one crate that must not know each other get a test that reads their imports, as `fs`,
+`carve` and `triage` do in `argos_engine/src/lib.rs`.
 
 Crates vs features: a **crate** is something usable on its own; a **feature** unlocks functionality
 that cannot live alone.
@@ -94,19 +100,15 @@ These apply to the `argos` binary, never to the libraries:
 
 ## Argos application
 
-Proposed split (revisit as features land):
-
-| Crate | Role |
+| Crate | What the boundary guarantees |
 | --- | --- |
-| `argos` | CLI binary: arg parsing, output, `mimalloc`, may use `anyhow` |
-| `argos_core` | Domain newtypes (`Lba`, `ByteOffset`, `SectorSize`), shared errors |
-| `argos_device` | Raw device access + HAL per OS; the only crate with `unsafe` |
-| `argos_carve` | Signature-based carving over `impl Read + Seek`, sans-IO |
-| `argos_fs` | Filesystem metadata parsing (NTFS/ext4/APFS), one crate per FS if it grows |
-| `argos_report` | Findings, manifests, hashes, chain-of-custody output |
+| `argos_device` | `unsafe`, `libc` and `windows-sys` are here and nowhere else |
+| `argos_engine` | recovery knows no disk, no window and no terminal |
+| `argos_ipc` | no engine type reaches a client |
+| `argos_ui` | the window cannot recover anything, because it cannot reach what does |
+| `argos` | the program that joins them; it alone uses `mimalloc` and `anyhow` |
 
-`argos_device` is the only place that may depend on `libc`/`windows`; everything above it stays
-platform-neutral and testable.
+A sixth crate needs a sixth guarantee. A new file system or image format is a file in the engine.
 
 ## Full rule text
 

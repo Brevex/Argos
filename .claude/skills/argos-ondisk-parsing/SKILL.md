@@ -14,8 +14,8 @@ are built.
 
 - `A-PARSER-SAFE` — parsers contain zero `unsafe`. Fixed layouts are decoded with explicit
   checked reads (`u32::from_le_bytes` over `get(..)` slices), never by casting bytes to a
-  `#[repr(C)]` struct. A helper "cursor over `&[u8]` returning `Result`" pattern per crate keeps
-  this terse; write offsets once, as named constants with the on-disk meaning documented
+  `#[repr(C)]` struct. The checked reads at the top of `argos_engine/src/fs.rs` keep this terse, and
+  every reader uses them; write offsets once, as named constants with the on-disk meaning documented
   (`M-DOCUMENTED-MAGIC`).
 - `A-BOUNDED-ALLOC` — a parser's memory use is bounded by named constants derived from the format
   specification, independent of any value read from the medium.

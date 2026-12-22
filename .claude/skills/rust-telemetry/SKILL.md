@@ -12,8 +12,9 @@ Read [reference.md](reference.md) for the full rule text. This file is the decis
 `M-LOG-NOT-PRINT` — production paths emit through the telemetry framework. `println!` is reserved for
 a CLI writing its actual user interface to stdout. `dbg!` never survives a commit.
 
-For Argos this draws a clean line: the `argos` binary prints results and progress to the terminal;
-every library crate below it emits events only.
+For Argos this draws a clean line: `argos/src/console.rs` prints to the terminal, and nothing else
+does. A lint enforces it, because under `argos serve` one stray byte on stdout ends the conversation
+with the window.
 
 ## Structured events, never formatted strings
 
@@ -68,9 +69,11 @@ formatting preference.
 - Recovered filenames, paths and content are personal data. Never log recovered content; log the
   offset, size and type. Log output paths redacted or relative to the case directory.
 - Never log the raw bytes of a candidate artifact "for debugging", not even at `TRACE`.
-- Event names to standardise on: `device.open.success`, `device.read.error`, `scan.batch.started`,
-  `carve.candidate.found`, `carve.artifact.written`, `report.manifest.written`.
-- Per-sector or per-candidate logging will dominate the scan cost — batch it (see
+- The libraries log nothing. What happens during a scan is a `ScanEvent` given to a `ProgressSink`,
+  and what a scan did is in its `ScanReport`; the program decides what becomes a line on the
+  terminal, a message to the window or a line of `scan.log`. A log framework, if one is ever needed,
+  goes behind that same port.
+- Per-sector or per-candidate events will dominate the scan cost — batch them (see
   `rust-performance`).
 - Chain-of-custody records (device identifier, examiner, timestamps, hashes) are **audit output**,
   not telemetry: they belong in the report artifact with their own format and retention, not in the

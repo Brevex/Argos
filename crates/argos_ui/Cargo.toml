@@ -12,10 +12,9 @@ description = "Argos presentation shell"
 # reads evidence.
 [workspace]
 
-# The whole dependency list. `argos_ipc` is the only thing from this project,
-# and it is the wire format alone: no engine, no carver, no filesystem parser,
-# no device HAL. The shell cannot contain recovery logic because it cannot
-# reach any (`A-SHELL-NO-DOMAIN`).
+# `argos_ipc`, the wire format, is the only thing from this project. The window
+# cannot contain recovery logic because it cannot reach any
+# (`A-SHELL-NO-DOMAIN`).
 [dependencies]
 argos_ipc = { path = "../argos_ipc" }
 serde_json = "1"

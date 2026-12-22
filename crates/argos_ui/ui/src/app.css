@@ -89,14 +89,13 @@ html {
   --type-xl: 1.571rem;
   --type-2xl: 1.929rem;
 
-  /* The spacing scale: 2, 4, 8, 12, 16, 20 and 24 pixels at the floor. */
+  /* The spacing scale: 2, 4, 8, 12, 16 and 20 pixels at the floor. */
   --space-1: 0.143rem;
   --space-2: 0.286rem;
   --space-3: 0.571rem;
   --space-4: 0.857rem;
   --space-5: 1.143rem;
   --space-6: 1.429rem;
-  --space-7: 1.714rem;
 
   /*
    * The two measures that give way first on a short window: the caption's
