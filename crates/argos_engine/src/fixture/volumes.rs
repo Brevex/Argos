@@ -14,6 +14,8 @@
     reason = "every builder here panics on what it cannot build, as the module says"
 )]
 
+use std::collections::BTreeSet;
+
 use crate::fs::apfs::fletcher64;
 
 /// Sector size every builder addresses in.
@@ -144,6 +146,16 @@ fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
 }
 
+/// Writes `value` at `at`.
+fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+/// `text` as Windows stores it.
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
 // MBR / GPT
 
 /// An MBR with one partition of `sectors` sectors starting at `start_lba`.
@@ -244,476 +256,538 @@ fn gpt_header(entries_lba: u64, entry_count: u32, entry_size: u32, array_crc: u3
 
 // NTFS
 
-/// Bytes per cluster in NTFS fixtures.
-pub const NTFS_CLUSTER: usize = 4096;
-
-/// Bytes per MFT record in NTFS fixtures.
-const NTFS_RECORD: usize = 1024;
-
-/// An NTFS volume of `len` bytes whose `$MFT`, at `mft_offset` in the volume,
-/// holds one deleted file with a non-resident `$DATA`.
-#[must_use]
-pub fn ntfs_volume(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
-    assert!(
-        mft_offset + 4 * NTFS_RECORD <= len,
-        "the $MFT at {mft_offset} does not fit a {len}-byte volume"
-    );
-    let boot = ntfs_boot_sector(len, mft_offset);
-
-    // Record 0: $MFT itself, one run covering four records.
-    let mft_run = run_list(&[(mft_offset as u64 / NTFS_CLUSTER as u64, 1)]);
-    let mft_record = ntfs_record(true, None, 0, Some(&mft_run), NTFS_CLUSTER as u64);
-
-    // Record 1: the deleted file, one run per content part.
-    let runs: Vec<(u64, u64)> = file
-        .parts
-        .iter()
-        .map(|&(offset, len)| {
-            (
-                offset as u64 / NTFS_CLUSTER as u64,
-                (len as u64).div_ceil(NTFS_CLUSTER as u64),
-            )
-        })
-        .collect();
-    let file_run = run_list(&runs);
-    let deleted = ntfs_record(
-        false,
-        Some(&file.name),
-        0,
-        Some(&file_run),
-        file.content.len() as u64,
-    );
-
-    file.place(
-        Image::new(len)
-            .with(0, &boot)
-            // The copy of the boot sector, which a sweep that looks at every
-            // sector meets as well.
-            .with(len - SECTOR, &boot)
-            .with(mft_offset, &mft_record)
-            .with(mft_offset + NTFS_RECORD, &deleted),
-    )
-    .into_bytes()
+/// How the volume of an NTFS fixture is laid out.
+#[derive(Clone, Debug)]
+pub struct NtfsLayout {
+    /// Bytes of a sector, a cluster and a file record.
+    pub sector: usize,
+    pub cluster: usize,
+    pub record: usize,
+    /// Where the `$MFT` lies: runs of a first cluster and a count.
+    pub table: Vec<(u64, u64)>,
 }
 
-/// An NTFS volume whose deleted file keeps half of its runs in another record,
-/// which an `$ATTRIBUTE_LIST` names. `file` needs two parts or more.
-///
-/// NTFS writes this when a run list outgrows one record, so it is the most
-/// fragmented files that need it.
-#[must_use]
-pub fn ntfs_volume_with_attribute_list(len: usize, mft_offset: usize, file: &FilePlan) -> Vec<u8> {
-    assert!(
-        mft_offset + 4 * NTFS_RECORD <= len,
-        "the $MFT at {mft_offset} does not fit a {len}-byte volume"
-    );
-    assert!(
-        file.parts.len() >= 2,
-        "an attribute-list fixture needs at least two content runs"
-    );
-    let boot = ntfs_boot_sector(len, mft_offset);
-    let mft_run = run_list(&[(mft_offset as u64 / NTFS_CLUSTER as u64, 1)]);
-    let mft_record = ntfs_record(true, None, 0, Some(&mft_run), NTFS_CLUSTER as u64);
-
-    let runs: Vec<(u64, u64)> = file
-        .parts
-        .iter()
-        .map(|&(offset, len)| {
-            (
-                offset as u64 / NTFS_CLUSTER as u64,
-                (len as u64).div_ceil(NTFS_CLUSTER as u64),
-            )
-        })
-        .collect();
-    let (first, rest) = runs.split_at(1);
-
-    // Record 1 is the base: the first run, plus a list naming record 2.
-    let base = ntfs_record_with_attribute_list(
-        &file.name,
-        &run_list(first),
-        file.content.len() as u64,
-        &[2],
-    );
-    // Record 2 carries the rest of the run list and nothing else.
-    let extension = ntfs_record(false, None, 0, Some(&run_list(rest)), 0);
-
-    file.place(
-        Image::new(len)
-            .with(0, &boot)
-            .with(mft_offset, &mft_record)
-            .with(mft_offset + NTFS_RECORD, &base)
-            .with(mft_offset + 2 * NTFS_RECORD, &extension),
-    )
-    .into_bytes()
-}
-
-/// The record of a deleted file whose `$ATTRIBUTE_LIST` says that `extensions`
-/// hold the rest of its unnamed `$DATA`.
-#[must_use]
-pub fn ntfs_record_with_attribute_list(
-    name: &str,
-    runs: &[u8],
-    size: u64,
-    extensions: &[u64],
-) -> Vec<u8> {
-    let mut record = ntfs_record(false, Some(name), 0, Some(runs), size);
-    // The list has to come before the marker that ends the attributes.
-    let usa_at = 48_usize;
-    let usa_count = NTFS_RECORD / SECTOR + 1;
-    unapply_fixups(&mut record, usa_at, usa_count);
-    let end = u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize - 8;
-
-    let mut list = Vec::new();
-    // An entry for each: type `$DATA`, first VCN 1, and the record that holds
-    // it.
-    for &record_number in extensions {
-        let mut entry = vec![0_u8; 32];
-        entry[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
-        entry[4..6].copy_from_slice(&32_u16.to_le_bytes());
-        entry[6] = 0; // no attribute name
-        entry[7] = 26; // name offset
-        entry[8..16].copy_from_slice(&1_u64.to_le_bytes()); // starting VCN
-        entry[16..24].copy_from_slice(&record_number.to_le_bytes());
-        list.extend_from_slice(&entry);
-    }
-    let at = push_resident_attr(&mut record, end, 0x20, &list);
-    record[at..at + 4].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-    record[24..28].copy_from_slice(&((at + 8) as u32).to_le_bytes());
-    apply_fixups(&mut record, usa_at, usa_count);
-    record
-}
-
-/// The NTFS boot sector of a volume of `len` bytes whose `$MFT` lies at
-/// `mft_offset`, a multiple of the cluster size.
-#[must_use]
-pub fn ntfs_boot_sector(len: usize, mft_offset: usize) -> Vec<u8> {
-    let mut sector = vec![0_u8; SECTOR];
-    sector[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
-    sector[3..11].copy_from_slice(b"NTFS    ");
-    sector[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
-    sector[13] = (NTFS_CLUSTER / SECTOR) as u8;
-    sector[40..48].copy_from_slice(&((len / SECTOR) as u64).to_le_bytes());
-    sector[48..56].copy_from_slice(&((mft_offset / NTFS_CLUSTER) as u64).to_le_bytes());
-    // Negative clusters-per-record: 2^10 = 1024 bytes.
-    sector[64] = (-10_i8).cast_unsigned();
-    sector[510..512].copy_from_slice(&0xAA55_u16.to_le_bytes());
-    sector
-}
-
-/// One `FILE` record with its update sequence applied, marked deleted unless
-/// `in_use`.
-///
-/// With `runs`, its `$DATA` is non-resident and `size` long. Without, it has
-/// none.
-#[must_use]
-pub fn ntfs_record(
-    in_use: bool,
-    name: Option<&str>,
-    _parent: u64,
-    runs: Option<&[u8]>,
-    size: u64,
-) -> Vec<u8> {
-    let mut record = vec![0_u8; NTFS_RECORD];
-    record[0..4].copy_from_slice(b"FILE");
-    let usa_at = 48_u16;
-    let usa_count = (NTFS_RECORD / SECTOR + 1) as u16;
-    record[4..6].copy_from_slice(&usa_at.to_le_bytes());
-    record[6..8].copy_from_slice(&usa_count.to_le_bytes());
-    record[20..22].copy_from_slice(&64_u16.to_le_bytes()); // attributes offset
-    record[22..24].copy_from_slice(&u16::from(in_use).to_le_bytes());
-
-    let mut at = 64_usize;
-
-    // $STANDARD_INFORMATION with fixed FILETIMEs.
-    let mut si = vec![0_u8; 48];
-    si[0..8].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-    si[8..16].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-    at = push_resident_attr(&mut record, at, 0x10, &si);
-
-    if let Some(name) = name {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let mut fname = vec![0_u8; 66 + units.len() * 2];
-        fname[8..16].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-        fname[16..24].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-        fname[64] = u8::try_from(units.len()).unwrap_or(u8::MAX);
-        fname[65] = 1; // Win32 namespace
-        for (index, unit) in units.iter().enumerate() {
-            fname[66 + index * 2..68 + index * 2].copy_from_slice(&unit.to_le_bytes());
+impl Default for NtfsLayout {
+    /// What a format makes on nearly every disk, with a `$MFT` of 32 records.
+    fn default() -> Self {
+        Self {
+            sector: SECTOR,
+            cluster: NTFS_CLUSTER,
+            record: NTFS_RECORD,
+            table: vec![(4, 8)],
         }
-        at = push_resident_attr(&mut record, at, 0x30, &fname);
     }
-
-    if let Some(runs) = runs {
-        at = push_nonresident_data(&mut record, at, runs, size);
-    }
-
-    record[at..at + 4].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-    let used = (at + 8) as u32;
-    record[24..28].copy_from_slice(&used.to_le_bytes());
-    record[28..32].copy_from_slice(&(NTFS_RECORD as u32).to_le_bytes());
-
-    apply_fixups(&mut record, usize::from(usa_at), usize::from(usa_count));
-    record
 }
 
-/// The `FILE` record of `$UsnJrnl`: its unnamed `$DATA` is empty, and the
-/// journal is in the one named `stream`.
+/// Bytes of a cluster and of a file record in the default [`NtfsLayout`].
+pub const NTFS_CLUSTER: usize = 4096;
+pub const NTFS_RECORD: usize = 1024;
+
+/// Number of the first record that is not one of the system's, and where it
+/// lies in the default [`NtfsLayout`].
+pub const NTFS_FILE: u64 = 24;
+pub const NTFS_FILE_AT: usize = 4 * NTFS_CLUSTER + NTFS_FILE as usize * NTFS_RECORD;
+
+/// When the files of NTFS fixtures were made, written and deleted: hundreds of
+/// nanoseconds since 1601.
+pub const NTFS_CREATED: u64 = 132_000_000_000_000_000;
+pub const NTFS_WRITTEN: u64 = 132_100_000_000_000_000;
+pub const NTFS_DELETED: u64 = 132_200_000_000_000_000;
+
+/// Stands for the first cluster of a run that is a hole.
+pub const NTFS_HOLE: u64 = u64::MAX;
+
+/// An NTFS volume with the files of the system that say how it is laid out.
+#[derive(Clone, Debug)]
+pub struct NtfsVolume {
+    bytes: Vec<u8>,
+    layout: NtfsLayout,
+    /// Number of the next record that is free.
+    next: u64,
+    /// The clusters in use, which `$Bitmap` lists.
+    used: BTreeSet<u64>,
+}
+
+impl NtfsVolume {
+    /// Where `$Bitmap` lies. The boot sector is in the first cluster.
+    const BITMAP: u64 = 3;
+
+    /// An empty volume of `len` bytes.
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        Self::laid_out(len, NtfsLayout::default())
+    }
+
+    /// The same, laid out as `layout` says.
+    #[must_use]
+    pub fn laid_out(len: usize, layout: NtfsLayout) -> Self {
+        let table = layout.table.clone();
+        let clusters: u64 = table.iter().map(|&(_, count)| count).sum();
+        let table_bytes = clusters * layout.cluster as u64;
+        let mirror_bytes = 4 * layout.record;
+        let mut volume = Self {
+            bytes: vec![0; len],
+            layout,
+            next: NTFS_FILE,
+            used: BTreeSet::from([0]),
+        };
+        let mirror = [(volume.mirror(), volume.clusters(mirror_bytes))];
+        let bitmap_bytes = (len / volume.layout.cluster).div_ceil(8);
+        let bitmap = [(Self::BITMAP, volume.clusters(bitmap_bytes))];
+        for (number, name, runs, size) in [
+            (0, "$MFT", table.as_slice(), table_bytes),
+            (1, "$MFTMirr", &mirror, mirror_bytes as u64),
+            (6, "$Bitmap", &bitmap, bitmap_bytes as u64),
+        ] {
+            volume.set(number, NtfsRecord::live(name).stream("", runs, size));
+        }
+        volume
+    }
+
+    /// How many clusters `len` bytes take.
+    fn clusters(&self, len: usize) -> u64 {
+        len.div_ceil(self.layout.cluster) as u64
+    }
+
+    /// First cluster of `$MFTMirr`, which here is the last thing before the
+    /// copy of the boot sector.
+    fn mirror(&self) -> u64 {
+        let clusters = (self.bytes.len() / self.layout.cluster) as u64;
+        clusters - 1 - self.clusters(4 * self.layout.record)
+    }
+
+    fn at(&self, cluster: u64) -> usize {
+        cluster as usize * self.layout.cluster
+    }
+
+    /// Where record `number` lies.
+    #[must_use]
+    pub fn offset_of(&self, number: u64) -> usize {
+        let mut skip = number as usize * self.layout.record;
+        for &(first, count) in &self.layout.table {
+            let len = self.at(count);
+            if skip < len {
+                return self.at(first) + skip;
+            }
+            skip -= len;
+        }
+        panic!("the $MFT has no record {number}")
+    }
+
+    /// Makes `record` the one with this number.
+    pub fn set(&mut self, number: u64, record: NtfsRecord) {
+        for (first, count) in record.live_runs() {
+            self.used.extend(first..first + count);
+        }
+        let raw = record.into_bytes(number, self.layout.record);
+        let at = self.offset_of(number);
+        self.bytes[at..at + raw.len()].copy_from_slice(&raw);
+    }
+
+    /// Puts `record` where the next one is free, and returns its number.
+    pub fn add(&mut self, record: NtfsRecord) -> u64 {
+        let number = self.next;
+        self.next += 1;
+        self.set(number, record);
+        number
+    }
+
+    /// Writes `bytes` from `cluster` on, and returns the run they take.
+    pub fn write(&mut self, cluster: u64, bytes: &[u8]) -> (u64, u64) {
+        let at = self.at(cluster);
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        (cluster, self.clusters(bytes.len()))
+    }
+
+    /// Writes the content of `file` where it lies, and adds it to `record`.
+    #[must_use]
+    pub fn hold(&mut self, record: NtfsRecord, file: &FilePlan) -> NtfsRecord {
+        let mut content = file.content.as_slice();
+        let mut runs = Vec::new();
+        for &(at, len) in &file.parts {
+            let (part, rest) = content.split_at(len);
+            runs.push(self.write((at / self.layout.cluster) as u64, part));
+            content = rest;
+        }
+        record.stream("", &runs, file.content.len() as u64)
+    }
+
+    /// The volume, with what depends on all of its files.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let mut bitmap = vec![0; (self.bytes.len() / self.layout.cluster).div_ceil(8)];
+        for &cluster in &self.used {
+            bitmap[cluster as usize / 8] |= 1_u8 << (cluster % 8);
+        }
+        self.write(Self::BITMAP, &bitmap);
+        let first = self.offset_of(0);
+        let first = self.bytes[first..first + self.layout.record].to_vec();
+        self.write(self.mirror(), &first);
+
+        // The copy lies behind the sectors that the volume counts.
+        let sector = self.layout.sector;
+        let boot = self.boot_sector();
+        for at in [0, self.bytes.len() / sector * sector - sector] {
+            self.bytes[at..at + SECTOR].copy_from_slice(&boot);
+        }
+        self.bytes
+    }
+
+    fn boot_sector(&self) -> Vec<u8> {
+        /// A count in one byte: past 128, the power of two it is, below 256.
+        fn count(value: usize) -> u8 {
+            match value {
+                0..=128 => value as u8,
+                _ => (256 - value.ilog2()) as u8,
+            }
+        }
+        let NtfsLayout {
+            sector,
+            cluster,
+            record,
+            ref table,
+        } = self.layout;
+        let mut boot = vec![0; SECTOR];
+        boot[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        put(&mut boot, 11, &(sector as u16).to_le_bytes());
+        boot[13] = count(cluster / sector);
+        let counted = (self.bytes.len() / sector - 1) as u64;
+        put(&mut boot, 40, &counted.to_le_bytes());
+        put(&mut boot, 48, &table[0].0.to_le_bytes());
+        put(&mut boot, 56, &self.mirror().to_le_bytes());
+        // A record smaller than a cluster is given in bytes, as a power of two.
+        boot[64] = if record < cluster {
+            (256 - record.ilog2()) as u8
+        } else {
+            (record / cluster) as u8
+        };
+        put(&mut boot, 510, &[0x55, 0xAA]);
+        boot
+    }
+}
+
+/// An NTFS volume of `len` bytes with one deleted file, in record
+/// [`NTFS_FILE`].
 #[must_use]
-pub fn ntfs_usn_record(stream: &str, runs: &[u8], size: u64) -> Vec<u8> {
-    let mut record = vec![0_u8; NTFS_RECORD];
-    record[0..4].copy_from_slice(b"FILE");
-    let usa_at = 48_u16;
-    let usa_count = (NTFS_RECORD / SECTOR + 1) as u16;
-    record[4..6].copy_from_slice(&usa_at.to_le_bytes());
-    record[6..8].copy_from_slice(&usa_count.to_le_bytes());
-    record[20..22].copy_from_slice(&64_u16.to_le_bytes());
-    record[22..24].copy_from_slice(&1_u16.to_le_bytes()); // in use
+pub fn ntfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
+    let mut volume = NtfsVolume::new(len);
+    let record = volume.hold(NtfsRecord::deleted(&file.name), file);
+    volume.add(record);
+    volume.into_bytes()
+}
 
-    let mut at = 64_usize;
-    let mut si = vec![0_u8; 48];
-    si[0..8].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-    si[8..16].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-    at = push_resident_attr(&mut record, at, 0x10, &si);
+/// A file record, put together attribute by attribute.
+#[derive(Clone, Debug)]
+pub struct NtfsRecord {
+    /// Bit 0 for a file that exists, and bit 1 for a folder.
+    flags: u16,
+    base: Option<u64>,
+    sequence_at: usize,
+    attributes: Vec<u8>,
+    /// Where the last attribute begins.
+    last: usize,
+    runs: Vec<(u64, u64)>,
+}
 
-    let units: Vec<u16> = "$UsnJrnl".encode_utf16().collect();
-    let mut fname = vec![0_u8; 66 + units.len() * 2];
-    fname[8..16].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-    fname[16..24].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-    fname[64] = u8::try_from(units.len()).unwrap_or(u8::MAX);
-    fname[65] = 1;
-    for (index, unit) in units.iter().enumerate() {
-        fname[66 + index * 2..68 + index * 2].copy_from_slice(&unit.to_le_bytes());
+impl NtfsRecord {
+    /// The record of a file that exists.
+    #[must_use]
+    pub fn live(name: &str) -> Self {
+        Self {
+            flags: 1,
+            ..Self::deleted(name)
+        }
     }
-    at = push_resident_attr(&mut record, at, 0x30, &fname);
 
-    at = push_named_nonresident_data(&mut record, at, stream, runs, size);
-
-    record[at..at + 4].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-    let used = (at + 8) as u32;
-    record[24..28].copy_from_slice(&used.to_le_bytes());
-    record[28..32].copy_from_slice(&(NTFS_RECORD as u32).to_le_bytes());
-
-    apply_fixups(&mut record, usize::from(usa_at), usize::from(usa_count));
-    record
-}
-
-/// Appends a non-resident `$DATA` attribute carrying a stream name.
-fn push_named_nonresident_data(
-    record: &mut [u8],
-    at: usize,
-    stream: &str,
-    runs: &[u8],
-    size: u64,
-) -> usize {
-    let units: Vec<u16> = stream.encode_utf16().collect();
-    let name_at = 64_usize;
-    let runs_at = name_at + units.len() * 2;
-    let len = (runs_at + runs.len()).next_multiple_of(8);
-    record[at..at + 4].copy_from_slice(&0x80_u32.to_le_bytes());
-    record[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
-    record[at + 8] = 1; // non-resident
-    record[at + 9] = u8::try_from(units.len()).unwrap_or(u8::MAX);
-    record[at + 10..at + 12].copy_from_slice(&(name_at as u16).to_le_bytes());
-    record[at + 32..at + 34].copy_from_slice(&(runs_at as u16).to_le_bytes());
-    record[at + 48..at + 56].copy_from_slice(&size.to_le_bytes());
-    for (index, unit) in units.iter().enumerate() {
-        let to = at + name_at + index * 2;
-        record[to..to + 2].copy_from_slice(&unit.to_le_bytes());
+    /// The record of a deleted file. One with no name has lost it.
+    #[must_use]
+    pub fn deleted(name: &str) -> Self {
+        let mut times = vec![0; 48];
+        put(&mut times, 0, &NTFS_CREATED.to_le_bytes());
+        put(&mut times, 8, &NTFS_WRITTEN.to_le_bytes());
+        put(&mut times, 16, &NTFS_WRITTEN.to_le_bytes());
+        let record = Self {
+            base: None,
+            ..Self::extension(0)
+        };
+        let record = record.attribute(0x10, &times);
+        if name.is_empty() {
+            return record;
+        }
+        record.attribute(0x30, &ntfs_name(name, NTFS_CREATED, 0))
     }
-    record[at + runs_at..at + runs_at + runs.len()].copy_from_slice(runs);
-    at + len
+
+    /// The record of a deleted file that goes on with the one numbered `base`.
+    #[must_use]
+    pub fn extension(base: u64) -> Self {
+        Self {
+            flags: 0,
+            base: Some(base),
+            sequence_at: 48,
+            attributes: Vec::new(),
+            last: 0,
+            runs: Vec::new(),
+        }
+    }
+
+    /// Makes it the record of a folder.
+    #[must_use]
+    pub fn folder(mut self) -> Self {
+        self.flags |= 2;
+        self
+    }
+
+    /// The record as Linux writes it: with its update sequence where others
+    /// have the number of the record.
+    #[must_use]
+    pub fn unnumbered(mut self) -> Self {
+        self.sequence_at = 42;
+        self
+    }
+
+    /// Makes the last stream added a compressed one, sixteen clusters at a time.
+    #[must_use]
+    pub fn compressed(mut self) -> Self {
+        put(&mut self.attributes, self.last + 12, &1_u16.to_le_bytes());
+        put(&mut self.attributes, self.last + 34, &4_u16.to_le_bytes());
+        self
+    }
+
+    /// The clusters it holds while its file exists.
+    fn live_runs(&self) -> impl Iterator<Item = (u64, u64)> {
+        let is_live = self.flags & 1 != 0;
+        let runs = self.runs.iter().copied().filter(move |_| is_live);
+        runs.filter(|&(first, _)| first != NTFS_HOLE)
+    }
+
+    /// Adds an attribute whose value the record itself holds.
+    #[must_use]
+    pub fn attribute(mut self, kind: u32, value: &[u8]) -> Self {
+        let mut bytes = vec![0; 24 + value.len().next_multiple_of(8)];
+        put(&mut bytes, 0, &kind.to_le_bytes());
+        let len = bytes.len() as u32;
+        put(&mut bytes, 4, &len.to_le_bytes());
+        put(&mut bytes, 16, &(value.len() as u32).to_le_bytes());
+        put(&mut bytes, 20, &24_u16.to_le_bytes());
+        put(&mut bytes, 24, value);
+        self.last = self.attributes.len();
+        self.attributes.extend(bytes);
+        self
+    }
+
+    /// Adds a stream of `size` bytes in `runs` of clusters. A file's content is
+    /// the one with no name.
+    #[must_use]
+    pub fn stream(self, name: &str, runs: &[(u64, u64)], size: u64) -> Self {
+        self.part(name, 0, runs, size, size)
+    }
+
+    /// Adds the part of a stream that begins with its cluster `first`. Only the
+    /// one at zero says how large the stream is, and how much was written.
+    #[must_use]
+    pub fn part(
+        mut self,
+        name: &str,
+        first: u64,
+        runs: &[(u64, u64)],
+        size: u64,
+        written: u64,
+    ) -> Self {
+        let name = utf16(name);
+        let runs_at = (64 + name.len()).next_multiple_of(8);
+        let list = run_list(runs);
+        let mut bytes = vec![0; (runs_at + list.len()).next_multiple_of(8)];
+        put(&mut bytes, 0, &0x80_u32.to_le_bytes());
+        let len = bytes.len() as u32;
+        put(&mut bytes, 4, &len.to_le_bytes());
+        bytes[8] = 1;
+        bytes[9] = (name.len() / 2) as u8;
+        put(&mut bytes, 10, &64_u16.to_le_bytes());
+        put(&mut bytes, 16, &first.to_le_bytes());
+        put(&mut bytes, 32, &(runs_at as u16).to_le_bytes());
+        put(&mut bytes, 48, &size.to_le_bytes());
+        put(&mut bytes, 56, &written.to_le_bytes());
+        put(&mut bytes, 64, &name);
+        put(&mut bytes, runs_at, &list);
+        self.last = self.attributes.len();
+        self.attributes.extend(bytes);
+        self.runs.extend(runs);
+        self
+    }
+
+    /// Adds an `$ATTRIBUTE_LIST`: which records hold the parts of a stream,
+    /// each with the cluster it begins with.
+    #[must_use]
+    pub fn list(self, stream: &str, parts: &[(u64, u64)]) -> Self {
+        let name = utf16(stream);
+        let entry = |&(first, record): &(u64, u64)| {
+            let mut entry = vec![0; (26 + name.len()).next_multiple_of(8)];
+            put(&mut entry, 0, &0x80_u32.to_le_bytes());
+            let len = entry.len() as u16;
+            put(&mut entry, 4, &len.to_le_bytes());
+            entry[6] = (name.len() / 2) as u8;
+            entry[7] = 26;
+            put(&mut entry, 8, &first.to_le_bytes());
+            put(&mut entry, 16, &ntfs_reference(record).to_le_bytes());
+            put(&mut entry, 26, &name);
+            entry
+        };
+        let list: Vec<u8> = parts.iter().flat_map(entry).collect();
+        self.attribute(0x20, &list)
+    }
+
+    /// The record as number `number` of a table with records of `len` bytes.
+    #[must_use]
+    pub fn into_bytes(self, number: u64, len: usize) -> Vec<u8> {
+        let mut raw = vec![0; len];
+        let sectors = len / SECTOR;
+        let sequence_at = self.sequence_at;
+        let attributes_at = (sequence_at + 2 * (sectors + 1)).next_multiple_of(8);
+        let end = attributes_at + self.attributes.len();
+        put(&mut raw, 0, b"FILE");
+        put(&mut raw, 4, &(sequence_at as u16).to_le_bytes());
+        put(&mut raw, 6, &(sectors as u16 + 1).to_le_bytes());
+        put(&mut raw, 16, &1_u16.to_le_bytes());
+        put(&mut raw, 20, &(attributes_at as u16).to_le_bytes());
+        put(&mut raw, 22, &self.flags.to_le_bytes());
+        put(&mut raw, 24, &(end as u32 + 8).to_le_bytes());
+        put(&mut raw, 28, &(len as u32).to_le_bytes());
+        let base = self.base.map_or(0, ntfs_reference);
+        put(&mut raw, 32, &base.to_le_bytes());
+        if sequence_at > 44 {
+            put(&mut raw, 44, &(number as u32).to_le_bytes());
+        }
+        put(&mut raw, attributes_at, &self.attributes);
+        put(&mut raw, end, &u32::MAX.to_le_bytes());
+        ntfs_seal(&mut raw);
+        raw
+    }
 }
 
-fn push_resident_attr(record: &mut [u8], at: usize, kind: u32, value: &[u8]) -> usize {
-    let len = 24 + value.len().next_multiple_of(8);
-    record[at..at + 4].copy_from_slice(&kind.to_le_bytes());
-    record[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
-    record[at + 8] = 0; // resident
-    record[at + 16..at + 20].copy_from_slice(&(value.len() as u32).to_le_bytes());
-    record[at + 20..at + 22].copy_from_slice(&24_u16.to_le_bytes());
-    record[at + 24..at + 24 + value.len()].copy_from_slice(value);
-    at + len
+/// A reference to a record: its number, and in the top bits how many files it
+/// has had.
+const fn ntfs_reference(number: u64) -> u64 {
+    number | 1 << 48
 }
 
-fn push_nonresident_data(record: &mut [u8], at: usize, runs: &[u8], size: u64) -> usize {
-    let runs_at = 64_usize;
-    let len = (runs_at + runs.len()).next_multiple_of(8);
-    record[at..at + 4].copy_from_slice(&0x80_u32.to_le_bytes());
-    record[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
-    record[at + 8] = 1; // non-resident
-    record[at + 32..at + 34].copy_from_slice(&(runs_at as u16).to_le_bytes());
-    record[at + 48..at + 56].copy_from_slice(&size.to_le_bytes()); // real size
-    record[at + runs_at..at + runs_at + runs.len()].copy_from_slice(runs);
-    at + len
-}
-
-/// The record of a deleted file small enough to lie inside it.
+/// The value of a `$FILE_NAME` attribute, which directory indexes copy.
 #[must_use]
-pub fn ntfs_record_resident(name: &str, payload: &[u8]) -> Vec<u8> {
-    let mut record = vec![0_u8; NTFS_RECORD];
-    record[0..4].copy_from_slice(b"FILE");
-    let usa_at = 48_u16;
-    let usa_count = (NTFS_RECORD / SECTOR + 1) as u16;
-    record[4..6].copy_from_slice(&usa_at.to_le_bytes());
-    record[6..8].copy_from_slice(&usa_count.to_le_bytes());
-    record[20..22].copy_from_slice(&64_u16.to_le_bytes());
-    record[22..24].copy_from_slice(&0_u16.to_le_bytes()); // deleted
+pub fn ntfs_name(name: &str, created: u64, size: u64) -> Vec<u8> {
+    let units = utf16(name);
+    let mut value = vec![0; 66];
+    put(&mut value, 0, &ntfs_reference(5).to_le_bytes());
+    put(&mut value, 8, &created.to_le_bytes());
+    put(&mut value, 16, &NTFS_WRITTEN.to_le_bytes());
+    put(&mut value, 48, &size.to_le_bytes());
+    value[64] = (units.len() / 2) as u8;
+    value[65] = 1;
+    value.extend(units);
+    value
+}
 
-    let mut at = 64_usize;
-    let mut si = vec![0_u8; 48];
-    si[0..8].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-    si[8..16].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-    at = push_resident_attr(&mut record, at, 0x10, &si);
-
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let mut fname = vec![0_u8; 66 + units.len() * 2];
-    fname[8..16].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-    fname[16..24].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-    fname[64] = u8::try_from(units.len()).unwrap_or(u8::MAX);
-    fname[65] = 1;
-    for (index, unit) in units.iter().enumerate() {
-        fname[66 + index * 2..68 + index * 2].copy_from_slice(&unit.to_le_bytes());
+/// Stamps the update sequence of a file record or an index buffer: the last two
+/// bytes of each sector move into the array that its header gives the place of.
+fn ntfs_seal(raw: &mut [u8]) {
+    let field = |raw: &[u8], at: usize| usize::from(u16::from_le_bytes([raw[at], raw[at + 1]]));
+    let (array_at, entries) = (field(raw, 4), field(raw, 6));
+    raw[array_at] = 1;
+    for sector in 1..entries {
+        let end = sector * SECTOR;
+        raw.copy_within(end - 2..end, array_at + 2 * sector);
+        put(raw, end - 2, &1_u16.to_le_bytes());
     }
-    at = push_resident_attr(&mut record, at, 0x30, &fname);
-
-    at = push_resident_attr(&mut record, at, 0x80, payload);
-
-    record[at..at + 4].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-    record[24..28].copy_from_slice(&((at + 8) as u32).to_le_bytes());
-    record[28..32].copy_from_slice(&(NTFS_RECORD as u32).to_le_bytes());
-    apply_fixups(&mut record, usize::from(usa_at), usize::from(usa_count));
-    record
 }
 
-/// Where `payload` lies in a record of [`ntfs_record_resident`].
-#[must_use]
-pub fn resident_payload_offset(record: &[u8], payload: &[u8]) -> usize {
-    record
-        .windows(payload.len())
-        .position(|window| window == payload)
-        .unwrap_or_else(|| panic!("the resident payload must be present in the record"))
-}
-
-/// Encodes a run list of (starting LCN, cluster count) pairs.
+/// Encodes a run list of (first cluster, count) pairs.
 #[must_use]
 pub fn run_list(runs: &[(u64, u64)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut previous = 0_i64;
-    for &(lcn, clusters) in runs {
-        let delta = lcn.cast_signed() - previous;
-        previous = lcn.cast_signed();
-        let len_bytes = min_le_bytes(clusters);
-        let off_bytes = min_signed_le_bytes(delta);
-        out.push((off_bytes.len() as u8) << 4 | len_bytes.len() as u8);
-        out.extend_from_slice(&len_bytes);
-        out.extend_from_slice(&off_bytes);
-    }
-    out.push(0);
-    out
-}
-
-fn min_le_bytes(value: u64) -> Vec<u8> {
-    let mut bytes = value.to_le_bytes().to_vec();
-    while bytes.len() > 1 && bytes[bytes.len() - 1] == 0 {
-        bytes.pop();
-    }
-    // A length has no sign, so a high bit needs no byte more.
-    bytes
-}
-
-fn min_signed_le_bytes(value: i64) -> Vec<u8> {
-    let mut bytes = value.to_le_bytes().to_vec();
-    let fill = if value < 0 { 0xFF } else { 0x00 };
-    while bytes.len() > 1 {
-        let last = bytes[bytes.len() - 1];
-        let prev_sign = bytes[bytes.len() - 2] & 0x80;
-        if last == fill && ((fill == 0 && prev_sign == 0) || (fill == 0xFF && prev_sign != 0)) {
-            bytes.pop();
-        } else {
-            break;
+    let mut list = Vec::new();
+    let mut previous = 0;
+    // Every number has a bit more than it needs, for its sign.
+    let signed = |value: i64| {
+        let bits = 65 - value.unsigned_abs().leading_zeros();
+        value.to_le_bytes()[..bits.div_ceil(8) as usize].to_vec()
+    };
+    for &(first, count) in runs {
+        let count = signed(count.cast_signed());
+        let mut distance = Vec::new();
+        if first != NTFS_HOLE {
+            distance = signed(first.cast_signed() - previous);
+            previous = first.cast_signed();
         }
+        list.push((distance.len() << 4 | count.len()) as u8);
+        list.extend(count);
+        list.extend(distance);
     }
-    bytes
+    list.push(0);
+    list
 }
 
-/// Writes the update-sequence array and stamps each sector's last two bytes.
-fn apply_fixups(record: &mut [u8], usa_at: usize, usa_count: usize) {
-    let usn = 0x0001_u16;
-    record[usa_at..usa_at + 2].copy_from_slice(&usn.to_le_bytes());
-    for index in 1..usa_count {
-        let tail = index * SECTOR - 2;
-        let saved = [record[tail], record[tail + 1]];
-        record[usa_at + index * 2..usa_at + index * 2 + 2].copy_from_slice(&saved);
-        record[tail..tail + 2].copy_from_slice(&usn.to_le_bytes());
-    }
-}
-
-/// Puts back the bytes an update sequence replaced, so that a finished record
-/// can be edited and sealed again.
-fn unapply_fixups(record: &mut [u8], usa_at: usize, usa_count: usize) {
-    for index in 1..usa_count {
-        let tail = index * SECTOR - 2;
-        let saved = [record[usa_at + index * 2], record[usa_at + index * 2 + 1]];
-        record[tail..tail + 2].copy_from_slice(&saved);
-    }
-}
-
-/// An `INDX` index buffer holding one entry per (name, MFT record) pair.
+/// A directory index buffer with an entry for each record and [`ntfs_name`]
+/// given, from which those of the `removed` records were taken in that order.
+///
+/// An entry is taken out by moving those behind it over it, the mark of the end
+/// among them. So older copies follow the list, and the first of them has lost
+/// its header to that mark.
 #[must_use]
-pub fn ntfs_indx(entries: &[(&str, u64)]) -> Vec<u8> {
-    let mut buf = vec![0_u8; NTFS_RECORD];
-    buf[0..4].copy_from_slice(b"INDX");
-    let usa_at = 40_u16;
-    let usa_count = (NTFS_RECORD / SECTOR + 1) as u16;
-    buf[4..6].copy_from_slice(&usa_at.to_le_bytes());
-    buf[6..8].copy_from_slice(&usa_count.to_le_bytes());
-    // The index header is at 0x18, and the entries begin at 0x40, after the
-    // update sequence at 0x28.
-    buf[0x18..0x1C].copy_from_slice(&0x28_u32.to_le_bytes());
+pub fn ntfs_indx(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
+    const HEADER: usize = 0x18;
+    const FIRST: usize = 0x40;
+    const END: usize = 16;
 
-    let mut at = 0x40_usize;
-    for &(name, record) in entries {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let entry_len = (16 + 66 + units.len() * 2).next_multiple_of(8);
-        buf[at..at + 8].copy_from_slice(&record.to_le_bytes());
-        buf[at + 8..at + 10].copy_from_slice(&(entry_len as u16).to_le_bytes());
-        let fname = at + 16;
-        buf[fname + 8..fname + 16].copy_from_slice(&132_000_000_000_000_000_u64.to_le_bytes());
-        buf[fname + 16..fname + 24].copy_from_slice(&132_100_000_000_000_000_u64.to_le_bytes());
-        buf[fname + 64] = u8::try_from(units.len()).unwrap_or(u8::MAX);
-        buf[fname + 65] = 1;
-        for (index, unit) in units.iter().enumerate() {
-            buf[fname + 66 + index * 2..fname + 68 + index * 2]
-                .copy_from_slice(&unit.to_le_bytes());
-        }
-        at += entry_len;
+    let mut buffer = vec![0; 4096];
+    let mut end = FIRST;
+    let mut places = Vec::new();
+    for (record, key) in entries {
+        let len = (16 + key.len()).next_multiple_of(8);
+        put(&mut buffer, end, &ntfs_reference(*record).to_le_bytes());
+        put(&mut buffer, end + 8, &(len as u16).to_le_bytes());
+        put(&mut buffer, end + 10, &(key.len() as u16).to_le_bytes());
+        put(&mut buffer, end + 16, key);
+        places.push((*record, len));
+        end += len;
     }
-    apply_fixups(&mut buf, usize::from(usa_at), usize::from(usa_count));
-    buf
+    put(&mut buffer, end + 8, &(END as u16).to_le_bytes());
+    buffer[end + 12] = 2;
+    for record in removed {
+        let at = places.iter().position(|(listed, _)| listed == record);
+        let at = at.unwrap_or_else(|| panic!("no entry for record {record}"));
+        let before: usize = places[..at].iter().map(|&(_, len)| len).sum();
+        let (_, len) = places.remove(at);
+        buffer.copy_within(FIRST + before + len..end + END, FIRST + before);
+        end -= len;
+    }
+
+    put(&mut buffer, 0, b"INDX");
+    put(&mut buffer, 4, &40_u16.to_le_bytes());
+    put(&mut buffer, 6, &9_u16.to_le_bytes());
+    put(
+        &mut buffer,
+        HEADER,
+        &((FIRST - HEADER) as u32).to_le_bytes(),
+    );
+    let used = (end + END - HEADER) as u32;
+    put(&mut buffer, HEADER + 4, &used.to_le_bytes());
+    ntfs_seal(&mut buffer);
+    buffer
 }
 
-/// A `$UsnJrnl:$J` byte run with one delete record per (name, record) pair.
+/// The entry of a change journal that says that a file was deleted at `time`.
 #[must_use]
-pub fn usn_journal(entries: &[(&str, u64)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &(name, record) in entries {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let name_bytes = units.len() * 2;
-        let len = (60 + name_bytes).next_multiple_of(8);
-        let mut buf = vec![0_u8; len];
-        buf[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-        buf[4..6].copy_from_slice(&2_u16.to_le_bytes()); // major version 2
-        buf[8..16].copy_from_slice(&record.to_le_bytes());
-        buf[32..40].copy_from_slice(&132_200_000_000_000_000_u64.to_le_bytes());
-        buf[40..44].copy_from_slice(&0x0000_0200_u32.to_le_bytes()); // FILE_DELETE
-        buf[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
-        buf[58..60].copy_from_slice(&60_u16.to_le_bytes());
-        for (index, unit) in units.iter().enumerate() {
-            buf[60 + index * 2..62 + index * 2].copy_from_slice(&unit.to_le_bytes());
-        }
-        out.extend_from_slice(&buf);
-    }
-    out
+pub fn usn_deletion(name: &str, record: u64, time: u64) -> Vec<u8> {
+    let name = utf16(name);
+    let mut entry = vec![0; (60 + name.len()).next_multiple_of(8)];
+    let len = entry.len() as u32;
+    put(&mut entry, 0, &len.to_le_bytes());
+    put(&mut entry, 4, &2_u16.to_le_bytes());
+    put(&mut entry, 8, &ntfs_reference(record).to_le_bytes());
+    put(&mut entry, 32, &time.to_le_bytes());
+    put(&mut entry, 40, &0x8000_0200_u32.to_le_bytes());
+    put(&mut entry, 56, &(name.len() as u16).to_le_bytes());
+    put(&mut entry, 58, &60_u16.to_le_bytes());
+    put(&mut entry, 60, &name);
+    entry
 }
 
 // ext4

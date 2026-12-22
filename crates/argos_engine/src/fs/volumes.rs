@@ -207,8 +207,8 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         let at = start.get().saturating_add(sector as u64);
         if let Some(anchor) = anchor_at(raw, ByteOffset::new(at)) {
             out.anchors.push(anchor);
-        } else if ntfs::is_plausible_record(raw) {
-            push_record(&mut out.ntfs_records, at);
+        } else if let Some(len) = ntfs::record_len(raw) {
+            push_record(&mut out.ntfs_records, at, len as u64);
         } else if ntfs::is_index(raw) {
             let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);
@@ -218,8 +218,7 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
 }
 
 /// Adds the record at `at`, to the last region when it begins where that ends.
-fn push_record(regions: &mut Vec<ByteRange>, at: u64) {
-    let len = u64::from(ntfs::DEFAULT_RECORD_SIZE);
+fn push_record(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
     match regions.last_mut() {
         Some(last) if last.end_saturating().get() == at => last.len += len,
         _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),

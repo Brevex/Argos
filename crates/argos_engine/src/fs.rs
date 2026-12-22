@@ -300,38 +300,41 @@ impl Pieces {
     }
 }
 
-/// `extents` without the ones that overlap an earlier one, each as far as the
-/// medium goes.
+/// `extents` up to the first that overlaps an earlier one or runs past the end of
+/// the medium.
 ///
 /// A filesystem allots each block of its own tables to one place in them. One
-/// whose table claims the same blocks twice is damaged or crafted, and what
-/// they hold is read once however often it is claimed.
-fn each_once<S: Seek>(src: &mut S, mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
+/// whose table claims the same blocks twice is damaged or crafted, and what they
+/// hold is read once however often it is claimed. What would come after a gap is
+/// left out with it, because a table counts what it holds from its start.
+fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
     let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
     // Where every extent kept so far begins and ends. They are disjoint, so of
     // those that begin before a new one ends, only the last can reach into it.
-    let mut kept: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
-    extents.retain_mut(|extent| {
-        extent.len = extent
-            .len
-            .min(medium_len.saturating_sub(extent.start.get()));
-        let end = extent.end_saturating();
-        let apart = extent.len > 0
-            && kept
-                .range(..end)
-                .next_back()
-                .is_none_or(|(_, &before)| before <= extent.start);
-        if apart {
-            kept.insert(extent.start, end);
+    let mut ends: BTreeMap<ByteOffset, ByteOffset> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(extents.len());
+    for extent in extents {
+        let left = medium_len.saturating_sub(extent.start.get());
+        let held = ByteRange::new(extent.start, extent.len.min(left));
+        let end = held.end_saturating();
+        let before = ends.range(..end).next_back();
+        if held.len == 0 || before.is_some_and(|(_, &before)| before > held.start) {
+            break;
         }
-        apart
-    });
-    extents
+        ends.insert(held.start, end);
+        kept.push(held);
+        if held.len < extent.len {
+            break;
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Pieces;
+    use std::io::Cursor;
+
+    use super::{Pieces, each_once};
     use crate::finding::{ByteOffset, ByteRange};
 
     #[test]
@@ -348,5 +351,23 @@ mod tests {
         content.push(100, held(8000, 4096));
         assert_eq!(content.extents, [held(5000, 40), held(7000, 60)]);
         assert!(content.is_whole());
+    }
+
+    #[test]
+    fn a_table_is_read_up_to_the_first_piece_that_cannot_be_its_own() {
+        // Without a piece in the middle, all that follows would be counted from
+        // a wrong place.
+        let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
+        let (first, last) = (held(0, 100), held(200, 100));
+        for (second, expected) in [
+            (held(300, 100), vec![first, held(300, 100), last]),
+            (held(50, 100), vec![first]),
+            (held(1000, 100), vec![first]),
+            (held(950, 100), vec![first, held(950, 50)]),
+        ] {
+            let medium = &mut Cursor::new([0; 1000]);
+            let read = each_once(medium, vec![first, second, last]);
+            assert_eq!(read, expected, "{second:?}");
+        }
     }
 }

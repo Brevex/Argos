@@ -192,15 +192,23 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
     let jpeg = images::Jpeg::new().build();
     let file =
         volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
-    let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+    let record = volume.hold(volumes::NtfsRecord::deleted(&file.name), &file);
+    let number = volume.add(record);
+    let entry = volumes::usn_deletion(&file.name, number, volumes::NTFS_DELETED);
+    let run = volume.write(20, &entry);
+    let journal = volumes::NtfsRecord::live("$UsnJrnl");
+    volume.add(journal.stream("$J", &[run], entry.len() as u64));
 
-    let (artifacts, _) = scan(&image);
+    let (artifacts, report) = scan(&volume.into_bytes());
 
     let recovered = artifacts
         .iter()
         .find(|artifact| artifact.finding.name.is_some())
         .expect("the deleted file must come back with its name");
     assert_eq!(recovered.finding.name.as_deref(), Some("holiday.jpg"));
+    assert!(recovered.finding.timestamps.deleted.is_some());
+    assert_eq!(report.coverage.journal_deletions, 1);
     assert_eq!(recovered.finding.stage, Stage::Filesystem);
     assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert!(
@@ -305,7 +313,7 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
     let jpeg = images::Jpeg::new().build();
     let file =
         volumes::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
-    let volume = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let volume = volumes::ntfs_volume(CHUNK * 6, &file);
 
     // Wipe the primary boot sector, leaving the copy at the last sector.
     let mut image = volume;
@@ -343,7 +351,7 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
         ],
     )
     .with_content(jpeg.clone());
-    let image = volumes::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, &file);
 
     let (artifacts, report) = scan(&image);
 
@@ -412,15 +420,13 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     // placed, but the record still says which file it was, how large and when.
     let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
-    let mft_at = 32 * 1024;
-    let mut image = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
+    let mut image = volumes::ntfs_volume(CHUNK * 6, &file);
     // Neither boot sector: with one of the two the volume could still be
     // placed.
     let sector = volumes::SECTOR;
     image[..sector].fill(0);
     let end = image.len() - sector;
     image[end..].fill(0);
-    let record_at = mft_at + 1024;
 
     let (_, report) = scan(&image);
 
@@ -439,7 +445,8 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
         "the record carries the times the file was made and last written"
     );
     assert_eq!(
-        named.record_at, record_at as u64,
+        named.record_at,
+        volumes::NTFS_FILE_AT as u64,
         "where the record lay is where the lost $MFT lay"
     );
     assert!(
@@ -471,8 +478,7 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     // counted: "the bytes were overwritten" is not "nobody looked".
     let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
-    let mft_at = 32 * 1024;
-    let intact = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
+    let intact = volumes::ntfs_volume(CHUNK * 6, &file);
 
     // Control: with the clusters still holding the file, the claim confirms.
     let (_, before) = scan(&intact);
@@ -487,16 +493,9 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     reused[at..at + file.content.len()].fill(0x5A);
 
     let (_, after) = scan(&reused);
-    // Twice: once through the `$MFT`, and once as an orphan of the region that
-    // holds it. Two findings would have been merged.
-    assert!(
-        after.coverage.attributed_residue > 0,
-        "the `$MFT` sits in a region the located volume covers"
-    );
-    assert_eq!(
-        after.coverage.metadata_unconfirmed, 2,
-        "one claim per path that resolved it, and neither path reported one"
-    );
+    assert_eq!(after.coverage.metadata_unconfirmed, 1);
+    // The records of a volume's own `$MFT` are not residue as well.
+    assert_eq!(after.coverage.attributed_residue, 0);
     assert!(
         !after
             .lost_files
@@ -516,9 +515,9 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     let file =
         volumes::FilePlan::new("older.jpg", 64 * block, jpeg.len()).with_content(jpeg.clone());
     let mut image = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &file);
-    let boot = volumes::ntfs_boot_sector(image.len(), 64 * volumes::NTFS_CLUSTER);
+    let formatted = volumes::NtfsVolume::new(image.len()).into_bytes();
     image[..8 * 1024].fill(0);
-    image[..volumes::SECTOR].copy_from_slice(&boot);
+    image[..volumes::SECTOR].copy_from_slice(&formatted[..volumes::SECTOR]);
 
     let (artifacts, report) = scan(&image);
 
@@ -544,14 +543,14 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 
 #[test]
 fn a_volume_is_listed_once_and_says_whether_it_is_current() {
-    // The NTFS volume has a copy of its boot sector at its end, and the
-    // partition table lists it. The ext4 volume, which has a superblock in each
-    // of its two groups, is what an earlier table listed.
+    // The NTFS volume has a copy of its boot sector behind the sectors it
+    // counts, and the partition table lists it. The ext4 volume, which has a
+    // superblock in each of its two groups, is what an earlier table listed.
     let (first, sectors) = (128, 768);
     let ntfs_at = first as usize * volumes::SECTOR;
     let ext4_at = 1024 * 1024;
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
-    let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, 32 * 1024, &file);
+    let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, &file);
     let ext4_blocks = volumes::EXT4_GROUP + 256;
     let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
     let image = volumes::Image::new(10 * 1024 * 1024)
@@ -568,8 +567,9 @@ fn a_volume_is_listed_once_and_says_whether_it_is_current() {
         .map(|volume| (volume.kind, volume.origin, volume.range))
         .collect();
     let covers = |at: usize, len: usize| ByteRange::new(ByteOffset::new(at as u64), len as u64);
+    let counted = ntfs.len() - volumes::SECTOR;
     let expected = [
-        (FsKind::Ntfs, Origin::Current, covers(ntfs_at, ntfs.len())),
+        (FsKind::Ntfs, Origin::Current, covers(ntfs_at, counted)),
         (FsKind::Ext4, Origin::Residual, covers(ext4_at, ext4.len())),
     ];
     assert_eq!(listed, expected);
@@ -579,7 +579,7 @@ fn a_volume_is_listed_once_and_says_whether_it_is_current() {
 fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
     // Without a signature at the start there is no image to claim, at any tier.
     let file = volumes::FilePlan::new("stale.jpg", 128 * 1024, 4096).with_content(vec![0x5A; 4096]);
-    let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let image = volumes::ntfs_volume(CHUNK * 6, &file);
 
     let (artifacts, report) = scan(&image);
 
@@ -1181,7 +1181,7 @@ fn a_pause_is_kept_and_announced_in_whatever_stage_it_lands() {
     let deleted = images::Jpeg::new().build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, deleted.len())
         .with_content(deleted.clone());
-    let volume = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let volume = volumes::ntfs_volume(CHUNK * 6, &file);
     let photo = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
     let mut image =
         images::fragmented(256 * block, &photo, &[160 * block, 180 * block], block).disk;
@@ -1642,7 +1642,7 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
     .with_content(jpeg[..kept].to_vec());
     // The metadata insists the file is longer than the extents describe.
     file.content = jpeg[..kept].to_vec();
-    let image = volumes::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -1791,32 +1791,126 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     );
 }
 
-#[test]
-fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
-    // An entry removed from a directory stays in the slack of its index buffer,
-    // and holds the number of the record it belonged to.
+/// The names that deleted files come back with from a volume that has `records`,
+/// with the same picture in each, and an index with `names` for them, given as
+/// record and entry, of which those of the `removed` records were taken out.
+fn named_by_an_index(
+    records: &[volumes::NtfsRecord],
+    names: &[(u64, Vec<u8>)],
+    removed: &[u64],
+) -> Vec<Option<String>> {
     let jpeg = images::Jpeg::new().build();
-    // The record is planted nameless; only the index knows what it was called.
-    let file = volumes::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
-    let mut image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
-
-    // Names record 1, where the deleted file is.
-    let index = volumes::ntfs_indx(&[("childhood-birthday.jpg", 1)]);
-    let at = CHUNK * 4;
-    image[at..at + index.len()].copy_from_slice(&index);
-
-    let (artifacts, _) = scan(&image);
-
-    let recovered = artifacts
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+    for (record, at) in records.iter().zip((CHUNK * 2..).step_by(CHUNK / 2)) {
+        let file = volumes::FilePlan::new("", at, jpeg.len()).with_content(jpeg.clone());
+        let record = volume.hold(record.clone(), &file);
+        volume.add(record);
+    }
+    volume.write(20, &volumes::ntfs_indx(names, removed));
+    let (artifacts, _) = scan(&volume.into_bytes());
+    let of_records = artifacts
         .iter()
-        .find(|artifact| artifact.finding.stage == Stage::Filesystem)
-        .expect("the deleted file must be recovered from its record");
-    assert_eq!(
-        recovered.finding.name.as_deref(),
-        Some("childhood-birthday.jpg"),
-        "a name surviving only in index slack must reach the artifact"
-    );
-    assert_eq!(recovered.bytes, jpeg, "and it names the right bytes");
+        .filter(|artifact| artifact.finding.stage == Stage::Filesystem);
+    of_records
+        .map(|artifact| artifact.finding.name.as_deref().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
+    // Linux takes the name out of the record of a file it deletes. The index of
+    // the folder keeps the entry until another is written there.
+    const MADE: u64 = volumes::NTFS_CREATED;
+    let size = images::Jpeg::new().build().len() as u64;
+    let nameless = || volumes::NtfsRecord::deleted("");
+    let own = volumes::NTFS_FILE;
+    let name = |name, made, size| volumes::ntfs_name(name, made, size);
+    let photo = || name("childhood.jpg", MADE, size);
+    // The same file under another name, which it had since `changed`.
+    let since = |mut entry: Vec<u8>, changed: u64| {
+        entry[24..32].copy_from_slice(&changed.to_le_bytes());
+        entry
+    };
+    let alias = |mut entry: Vec<u8>| {
+        entry[65] = 2;
+        entry
+    };
+
+    for (records, names, removed, expected) in [
+        // By the number of the record. By the times and the size when the entry
+        // lost its number, or has one that leads to no such file.
+        (
+            vec![nameless()],
+            vec![(own, photo())],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        (
+            vec![nameless()],
+            vec![(own, photo())],
+            vec![own],
+            Some("childhood.jpg"),
+        ),
+        (
+            vec![nameless()],
+            vec![(own + 5, photo())],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        // Of a file that had the record before, or of another size.
+        (
+            vec![nameless()],
+            vec![(own, name("older.jpg", MADE - 1, size))],
+            vec![],
+            None,
+        ),
+        (
+            vec![nameless()],
+            vec![(own, name("other.jpg", MADE, size + 1))],
+            vec![own],
+            None,
+        ),
+        // Of a file made at the same moment, that is still there.
+        (
+            vec![nameless(), volumes::NtfsRecord::live("copy.jpg")],
+            vec![(own + 1, name("copy.jpg", MADE, size))],
+            vec![],
+            None,
+        ),
+        // It could be that of either.
+        (
+            vec![nameless(), nameless()],
+            vec![(own, photo())],
+            vec![own],
+            None,
+        ),
+        // The last of the names it had, and never the alias of one.
+        (
+            vec![nameless()],
+            vec![
+                (own, since(photo(), MADE + 2)),
+                (own, since(name("draft.jpg", MADE, size), MADE + 1)),
+                (
+                    own,
+                    alias(since(name("CHILDH~1.JPG", MADE, size), MADE + 3)),
+                ),
+            ],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        // What the record itself says is better evidence.
+        (
+            vec![volumes::NtfsRecord::deleted("own.jpg")],
+            vec![(own, photo())],
+            vec![],
+            Some("own.jpg"),
+        ),
+    ] {
+        let found = named_by_an_index(&records, &names, &removed);
+
+        // Two with the same content are one artifact.
+        assert_eq!(found, [expected.map(str::to_owned)], "{names:?}");
+    }
 }
 
 #[test]

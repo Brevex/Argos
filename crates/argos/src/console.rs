@@ -303,13 +303,13 @@ fn metadata(report: &ScanReport) {
                 census.resident, census.non_resident, census.image_named
             ),
         );
-        count(
-            "",
-            coverage.metadata_unconfirmed,
-            "claims pointed at bytes that are not the file they name; nothing was reported for \
-             them",
-        );
     }
+    count(
+        "stale",
+        coverage.metadata_unconfirmed,
+        "metadata claims pointed at bytes that are not the file they name; nothing was reported \
+         for them",
+    );
     // Apart from the artifacts, because not one byte of these was read. That
     // the medium still remembers them is worth saying: without it, a disk that
     // was formatted again would pass for one that never held anything.

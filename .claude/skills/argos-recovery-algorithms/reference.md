@@ -48,10 +48,10 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   by position. A volume is listed once, however many anchors it has. Volumes that overlap are all
   kept: one may be what a later format left of another.
 - **Output**: the volumes, `current` when the partition table has a partition that begins where they
-  do and `residual` otherwise, fed to stage C parsers, plus the regions
-  holding orphaned NTFS `FILE` records (recognised by signature *and* a verifying fixup array),
-  fed to the NTFS orphan scan together with the geometry of the volume they belong to — run lists
-  are volume-relative, so the wrong volume start yields extents pointing at the wrong bytes.
+  do and `residual` otherwise, fed to stage C parsers, plus the regions that hold NTFS `FILE` records,
+  recognised by signature *and* a verifying update sequence. Those go to the NTFS orphan scan with the
+  geometry of the volume they belong to: run lists are volume-relative, so the wrong volume start yields
+  extents pointing at the wrong bytes.
 
 ## Spec: the content of a deleted file
 
@@ -71,32 +71,51 @@ the surface has already put it in the manifest.
 
 ## Spec: NTFS deleted-file recovery
 
-- Walk the live `$MFT`: records with the `FILE` signature and the in-use flag clear are deleted
-  files; parse `$STANDARD_INFORMATION`, `$FILE_NAME` (name, timestamps), and `$DATA` (resident
-  payload, or non-resident run list decoded with checked arithmetic — runs are signed deltas).
-- A file whose run list outgrew its record keeps the rest in **extension records**, named by an
-  `$ATTRIBUTE_LIST` (0x20) in the base one. Follow every entry of type `$DATA` with no attribute
-  name, in the order the list gives them — that is starting-VCN order, so the runs append in file
-  order — resolving each record number through the `$MFT`'s own extents rather than at a fixed
-  stride, since a fragmented `$MFT` puts record *n* wherever its runs place it. Bounded by
-  `MAX_EXTENSION_RECORDS`. This is the shape NTFS gives its most fragmented files, and reading only
-  the base record reports them truncated at whatever fitted — which looks like a success.
-- Independently, signature-scan the surface for **orphaned `FILE` records** (records whose LBA is
-  outside any known `$MFT`): after a re-format the new `$MFT` lands elsewhere, so old records
-  survive in place. Validate by fixup array before trusting any field.
-- Mine `$I30` index slack for directory entries of deleted files. A directory that removes an entry
-  leaves it in the index buffer's slack, so a name can outlive the `$FILE_NAME` in the file's own
-  record. The residue sweep locates `INDX` buffers the same way it locates `FILE` records.
-  An entry numbers an MFT record while a finding is identified by where its record sat, and the two
-  meet only through the geometry of the volume the index belongs to — so an index no located volume
-  covers names nothing, and a fragmented `$MFT` means a miss rather than a wrong name. A finding
-  that still has its own name keeps it: its record is the better evidence.
-- Read the tail of the change journal, `$UsnJrnl:$J`, a *named* `$DATA` stream of a file in
-  `$Extend`, for records of deletions: name, time and file reference. It is the only place where NTFS
-  records when a file was deleted.
+- **Finding the volume.** The boot sector has a copy behind the last sector the volume counts, and
+  nothing in either says which of the two it is. The volume is the reading that has a file record
+  where the `$MFT` or its mirror should begin.
+- **The `$MFT`** says in its first record where it lies, and the mirror keeps a copy of that record.
+  It grows in pieces. When their list outgrows the record it goes on in others, which the pieces
+  known so far hold, so record *n* is wherever those pieces put it and at no fixed distance. A
+  volume that lost both first records still gives its geometry to the orphaned ones.
+- **A record** has 1,024 bytes, or 4,096 on a disk with sectors of that size, and a cluster up to 2
+  MiB. The last two bytes of every 512 are in the update sequence, which has to verify before any
+  field is trusted. The number a record states for itself is only there when the update sequence
+  begins behind it: Linux, like the first versions of NTFS, has the sequence in its place.
+- **Which files are gone.** Those of the records not flagged in use. A folder is no file, a record
+  with neither name nor content says nothing of one, and a record with a base reference is a part of
+  what that other one describes.
+- **Where the content lies.** In the `$DATA` that has no name. A small file is in the record itself,
+  and is put together around the bytes the update sequence took. Any other is in runs of clusters,
+  whose starts are signed distances from one another.
+- A file whose runs outgrew its record keeps the rest in **extension records**, which an
+  `$ATTRIBUTE_LIST` names in the order of the file. These are the most fragmented files, and read
+  from the first record alone they would come back cut short and look recovered. A record counts as
+  the next part when it still names this file as its base and begins at the cluster where the last
+  part ended. Otherwise the file ends there.
+- A file also ends where writing did, which is its valid size. A compressed file ends before its
+  first unit with a hole in it, because that is how a unit with compressed bytes is told.
+- **Orphaned records** are those outside the `$MFT` and the mirror of the volume they lie in. After
+  a format the new `$MFT` is elsewhere and the old records stay where they were. They are resolved
+  against the volume that covers them. Where none does, they are reported as lost files, with their
+  runs and without extents.
+- **Names in directory indexes.** An entry is removed by moving those behind it over it, so the last
+  ones stay behind the new end as they were, and the first of them has lost its header to the mark
+  of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
+  out of the record. An entry names the file whose record it numbers, when both have the same
+  creation time: a record has one file after another. An entry whose number is gone names the one
+  file without a name that has its times and its size, and no file when there are two. A finding
+  that has a name keeps it.
+- **The change journal**, the stream `$J` of `$Extend\$UsnJrnl`, is the only place where NTFS
+  records when a file was deleted. Its front is a hole, because Windows trims it, and its end is
+  read. The newest deletion of a record is that of the file it describes when nothing changed the
+  record later and the names agree. A record without a name takes that of the deletion.
 - On a live Windows system, list the Volume Shadow Copies as further media to read.
-- **Tier**: `FsMetadata` when extents come from a validated record; names from `$I30`/`$UsnJrnl`
-  alone attach as metadata to carved artifacts, they do not create extents.
+- **Tier**: `FsMetadata`. A name from an index or from the journal is added to a finding and never
+  makes an extent.
+- **Not read**: compressed content, and a list of attributes that outgrew its own record.
+- Sources: ntfs-3g and libntfs for the layout, Microsoft's *Master File Table* and *USN_RECORD_V2*
+  pages.
 
 ## Spec: ext4 deleted-file recovery
 

@@ -5,26 +5,27 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::time::{Duration, UNIX_EPOCH};
+use std::slice;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXFAT_TABLE_AT,
     EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_GROUP,
     EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume,
-    FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree,
-    btrfs_node_logical, btrfs_node_offset, btrfs_reseal, btrfs_superblock, btrfs_volume,
-    btrfs_volume_compressed, btrfs_volume_striped_data, exfat_checksum, ext4_directory,
-    ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, ntfs_boot_sector,
-    ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
-    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
-    zero_filled,
+    FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE,
+    NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container,
+    apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset, btrfs_reseal,
+    btrfs_superblock, btrfs_volume, btrfs_volume_compressed, btrfs_volume_striped_data,
+    exfat_checksum, ext4_directory, ext4_superblock, ext4_volume, ext4_volume_with_journal,
+    gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume, truncated, usn_deletion, with_u16_le,
+    with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::Btrfs;
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::Fat;
-use argos_engine::fs::ntfs::{self, Ntfs};
+use argos_engine::fs::ntfs::{self, LostFile, Ntfs};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
 use argos_engine::fs::{DeletedFile, FsKind};
 
@@ -62,7 +63,8 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
 fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
     let mut src = Cursor::new(image);
     let fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
-    fs.recover_deleted(&mut src)
+    let deletions = fs.change_journal(&mut src);
+    fs.recover_deleted(&mut src, &deletions)
 }
 
 fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
@@ -94,22 +96,6 @@ fn residue(image: &[u8]) -> Sweep {
     assert!(whole, "the sweep must reach the end of the image");
     found.normalize();
     found
-}
-
-/// The deleted files that orphaned records in `len` bytes from `at` describe,
-/// for a volume that began at `volume`.
-fn orphan_scan(image: &[u8], volume: usize, at: usize, len: u64) -> Vec<DeletedFile> {
-    let volume = ByteOffset::new(volume as u64);
-    let geometry = Ntfs {
-        volume_offset: volume,
-        cluster_bytes: NTFS_CLUSTER as u64,
-        mft_offset: volume,
-        record_size: 1024,
-        volume_bytes: 0,
-    };
-    let range = ByteRange::new(ByteOffset::new(at as u64), len);
-    let census = &mut ntfs::Census::default();
-    geometry.orphan_scan(&mut Cursor::new(image), range, census)
 }
 
 /// A medium that refuses to read one of its sectors.
@@ -155,11 +141,10 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let start = ByteOffset::new(0);
     let file = FilePlan::new("kept.jpg", BTRFS_DATA_AT, 4096);
 
-    let image = ntfs_volume(BTRFS_VOLUME, 64 * NTFS_CLUSTER, &file);
-    let third_record = 64 * NTFS_CLUSTER + 2 * 1024;
-    let mut src = Damaged::at(&image, third_record);
+    let image = ntfs_volume(BTRFS_VOLUME, &file);
+    let mut src = Damaged::at(&image, NTFS_FILE_AT - NTFS_RECORD);
     let ntfs = Ntfs::locate(&mut src, start).expect("NTFS");
-    let from_ntfs = ntfs.recover_deleted(&mut src);
+    let from_ntfs = ntfs.recover_deleted(&mut src, &[]);
 
     let image = ext4_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, 11 * EXT4_BLOCK);
@@ -297,337 +282,646 @@ fn plain_mbr_partitions_are_listed() {
 
 // NTFS
 
-#[test]
-fn ntfs_recovers_a_deleted_file_with_name_timestamps_and_extents() {
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
-    let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
+/// Bytes of a volume with room for every case here.
+const NTFS_VOLUME: usize = 256 * NTFS_CLUSTER;
 
-    let found = from_ntfs(&image);
+/// A time of an NTFS fixture.
+fn windows_time(ticks: u64) -> SystemTime {
+    /// 1970-01-01, in hundreds of nanoseconds since 1601.
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let since = ticks - EPOCH;
+    let nanos = u32::try_from(since % 10_000_000 * 100).expect("less than a second");
+    UNIX_EPOCH + Duration::new(since / 10_000_000, nanos)
+}
 
-    assert_eq!(found.len(), 1);
-    let recovered = &found[0];
-    assert_eq!(recovered.name.as_deref(), Some("evidence.jpg"));
-    assert_eq!(recovered.size, file.content.len() as u64);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
-    assert!(recovered.timestamps.created.is_some());
-    assert!(recovered.timestamps.modified.is_some());
-    assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
+/// What a deleted file called `name` comes back as, when its record lies at
+/// `record_at` and says that its `size` bytes are in `extents`.
+fn ntfs_file(name: &str, record_at: usize, size: u64, extents: Vec<ByteRange>) -> DeletedFile {
+    DeletedFile {
+        name: Some(name.to_owned()).filter(|name| !name.is_empty()),
+        timestamps: Timestamps {
+            created: Some(windows_time(NTFS_CREATED)),
+            modified: Some(windows_time(NTFS_WRITTEN)),
+            deleted: None,
+        },
+        size,
+        extents,
+        confidence: Confidence::FsMetadata,
+        source_object: Some(record_at as u64),
+    }
+}
+
+/// `len` bytes from the start of `cluster` on, in the default layout.
+fn from_cluster(cluster: u64, len: u64) -> ByteRange {
+    ByteRange::new(ByteOffset::new(cluster * NTFS_CLUSTER as u64), len)
 }
 
 #[test]
-fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
-    // NTFS keeps its boot sector at the first sector of a volume and at the
-    // last, and the two are alike. Taken for a start, the copy puts the volume
-    // and its `$MFT` a volume's length past where they are, and none of its
-    // files would come back.
-    let volume_len = 2 * 1024 * 1024;
-    let planted_at = 8 * 1024 * 1024;
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
-    let volume = ntfs_volume(volume_len, 64 * NTFS_CLUSTER, &file);
-    // Not at zero, where "it starts at the anchor" and "it starts at zero"
-    // would be the same.
-    let image = Image::new(16 * 1024 * 1024)
-        .with(planted_at, &volume)
-        .into_bytes();
-    let mut src = Cursor::new(&image);
-
-    let primary = ByteOffset::new(planted_at as u64);
-    let copy = ByteOffset::new((planted_at + volume_len - SECTOR) as u64);
-
-    // Both anchors parse as boot sectors — that is the whole problem.
-    assert!(
-        Ntfs::from_boot_sector(&image[planted_at + volume_len - SECTOR..], copy).is_some(),
-        "the copy must look exactly like a boot sector, or this test is not the case"
-    );
-
-    // Confirmed against the `$MFT`, both resolve to the same volume.
-    let from_primary = Ntfs::locate(&mut src, primary).expect("the primary must resolve");
-    let from_copy =
-        Ntfs::locate(&mut src, copy).expect("the copy must resolve to the volume it belongs to");
-
-    assert_eq!(from_primary.volume_offset, primary);
-    assert_eq!(
-        from_copy.volume_offset, primary,
-        "the copy must name the volume's start, not its own position"
-    );
-    assert_eq!(from_copy.mft_offset, from_primary.mft_offset);
-
-    // And what that buys: the file comes back from either anchor.
-    let found = from_copy.recover_deleted(&mut src);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name.as_deref(), Some("evidence.jpg"));
-}
-
-#[test]
-fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
-    // The journal is the only place where NTFS records when a file was deleted:
-    // a hundred files removed at once are a hundred entries with one time.
-    let volume_len = 2 * 1024 * 1024;
-    let mft_at = 64 * NTFS_CLUSTER;
-    let journal_at = 96 * NTFS_CLUSTER;
-
-    let batch = [
-        ("infancia-001.jpg", 7_u64),
-        ("infancia-002.jpg", 8),
-        ("infancia-003.jpg", 9),
+fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
+    // Not at the start of the medium, where a place in the volume and one on
+    // the medium are the same.
+    const VOLUME_AT: usize = 1 << 20;
+    let usual = NtfsLayout::default;
+    let layouts = [
+        usual(),
+        NtfsLayout {
+            sector: 4096,
+            record: 4096,
+            table: vec![(4, 32)],
+            ..usual()
+        },
+        // More sectors in a cluster than one byte counts.
+        NtfsLayout {
+            cluster: 128 * 1024,
+            table: vec![(4, 1)],
+            ..usual()
+        },
+        // The file is in the last piece.
+        NtfsLayout {
+            table: vec![(4, 2), (40, 3), (30, 3)],
+            ..usual()
+        },
     ];
-    let journal = usn_journal(&batch);
-    let runs = run_list(&[(
-        journal_at as u64 / NTFS_CLUSTER as u64,
-        (journal.len() as u64).div_ceil(NTFS_CLUSTER as u64),
-    )]);
+    for layout in layouts {
+        let (sector, cluster) = (layout.sector, layout.cluster);
+        let mut volume = NtfsVolume::laid_out(64 * cluster, layout);
+        // Not in the order of the medium: joined by address, the bytes would
+        // differ.
+        let parts = [(50 * cluster, cluster), (45 * cluster, 900)];
+        let file = FilePlan::fragmented("evidence.jpg", &parts);
+        let record = volume.hold(NtfsRecord::deleted(&file.name), &file);
+        let number = volume.add(record);
+        let record_at = VOLUME_AT + volume.offset_of(number);
+        let volume = volume.into_bytes();
+        let image = Image::new(2 * VOLUME_AT + volume.len()).with(VOLUME_AT, &volume);
+        let image = image.into_bytes();
 
-    // Record 0 is the `$MFT`, and record 1 `$UsnJrnl`, whose journal is a named
-    // stream.
-    let mft_run = run_list(&[(mft_at as u64 / NTFS_CLUSTER as u64, 1)]);
-    let mft_record = ntfs_record(true, None, 0, Some(&mft_run), NTFS_CLUSTER as u64);
-    let usn_record = ntfs_usn_record("$J", &runs, journal.len() as u64);
+        let mut src = Cursor::new(&image);
+        // The copy of the boot sector is as good as the first.
+        let copy = VOLUME_AT + volume.len() - sector;
+        for anchor in [VOLUME_AT, copy] {
+            let anchor = ByteOffset::new(anchor as u64);
+            let fs = Ntfs::locate(&mut src, anchor).expect("an NTFS volume");
 
-    let image = Image::new(volume_len)
-        .with(0, &ntfs_boot_sector(volume_len, mft_at))
-        .with(mft_at, &mft_record)
-        .with(mft_at + 1024, &usn_record)
-        .with(journal_at, &journal)
-        .into_bytes();
-
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("the volume must resolve");
-    let events = volume.change_journal(&mut src);
-
-    assert_eq!(events.len(), batch.len(), "every deletion must be reported");
-    let names: Vec<&str> = events
-        .iter()
-        .map(|entry| entry.event.name.as_str())
-        .collect();
-    assert_eq!(
-        names,
-        ["infancia-001.jpg", "infancia-002.jpg", "infancia-003.jpg"]
-    );
-
-    // One timestamp across the batch: the signature of a single action.
-    let stamps: std::collections::BTreeSet<_> =
-        events.iter().map(|entry| entry.event.timestamp).collect();
-    assert_eq!(stamps.len(), 1, "a batch deletion shares one moment");
-    assert!(stamps.iter().next().expect("a stamp").is_some());
-
-    // Each event points at its record, which ties it to a recovery better than
-    // a name.
-    assert_eq!(
-        events[0].source_object,
-        (mft_at + 7 * 1024) as u64,
-        "an event must resolve through the volume's own geometry"
-    );
-}
-
-#[test]
-fn a_volume_without_a_change_journal_reports_no_events_rather_than_failing() {
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
-    let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("the volume must resolve");
-
-    assert!(
-        volume.change_journal(&mut src).is_empty(),
-        "no journal is not a failure — most residual volumes have none"
-    );
-}
-
-#[test]
-fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
-    // A terabyte holds many sectors that look like a boot sector and describe
-    // no volume. Kept, one costs the walk of an `$MFT` of noise, and orphaned
-    // records would be placed by it.
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
-    let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    // The boot sector alone, with no volume behind it.
-    let image = Image::new(4 * 1024 * 1024)
-        .with(1024 * 1024, &volume[..SECTOR])
-        .into_bytes();
-    let mut src = Cursor::new(&image);
-
-    let stray = ByteOffset::new(1024 * 1024);
-    assert!(
-        Ntfs::from_boot_sector(&volume, stray).is_some(),
-        "it must still parse, or the test proves nothing"
-    );
-    assert_eq!(
-        Ntfs::locate(&mut src, stray),
-        None,
-        "no $MFT behind it means no volume to report"
-    );
-}
-
-#[test]
-fn ntfs_recovers_a_fragmented_file_in_run_order() {
-    // Not in the order of the medium: joined by address, the bytes would
-    // differ.
-    let file = FilePlan::fragmented(
-        "fragmented.jpg",
-        &[
-            (128 * NTFS_CLUSTER, NTFS_CLUSTER),
-            (64 * NTFS_CLUSTER, NTFS_CLUSTER),
-            (200 * NTFS_CLUSTER, 3000),
-        ],
-    );
-    let image = ntfs_volume(4 * 1024 * 1024, 16 * NTFS_CLUSTER, &file);
-
-    let found = from_ntfs(&image);
-
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].extents.len(), 3, "one extent per data run");
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-}
-
-#[test]
-fn ntfs_orphan_scan_finds_records_outside_any_mft() {
-    let file = FilePlan::new("orphan.png", 700 * 1024, 4096);
-    let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    // A format leaves the record and no boot sector.
-    let record_at = 64 * NTFS_CLUSTER + 1024;
-    let record = volume[record_at..record_at + 1024].to_vec();
-    let mut image = volume;
-    image[..SECTOR].fill(0);
-    let orphan_at = 1_500_000_usize.next_multiple_of(1024);
-    image[orphan_at..orphan_at + 1024].copy_from_slice(&record);
-
-    let found = orphan_scan(&image, 0, orphan_at, 1024 * 16);
-
-    assert_eq!(found.len(), 1, "the orphaned record must still be readable");
-    assert_eq!(found[0].name.as_deref(), Some("orphan.png"));
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-}
-
-#[test]
-fn an_orphaned_record_names_and_dates_its_file_without_any_volume() {
-    // A format left the record, and nothing that says where its volume began.
-    // The record still names the file. Where the content lies is another claim,
-    // and this must not make it.
-    let file = FilePlan::new("carousel.jpg", 700 * 1024, 40960);
-    let volume = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let record_at = 64 * NTFS_CLUSTER + 1024;
-    let record = volume[record_at..record_at + 1024].to_vec();
-    let mut image = volume;
-    image[..SECTOR].fill(0);
-    let orphan_at = 1_500_000_usize.next_multiple_of(1024);
-    image[orphan_at..orphan_at + 1024].copy_from_slice(&record);
-
-    let found = ntfs::orphan_records(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(orphan_at as u64), 1024 * 16),
-        &mut ntfs::Census::default(),
-    );
-
-    let [lost] = found.as_slice() else {
-        panic!("expected exactly one orphaned record, got {}", found.len());
-    };
-    assert_eq!(lost.name.as_deref(), Some("carousel.jpg"));
-    assert_eq!(lost.size, 40960, "the record states its own content length");
-    assert_eq!(
-        lost.record_at, orphan_at as u64,
-        "the record's own position is where the lost $MFT lay"
-    );
-    assert!(
-        !lost.timestamps.is_empty(),
-        "a record carries the times the file was made and last written"
-    );
-    // The runs count the clusters of the volume, so a guess at its geometry can
-    // be tested against them.
-    assert!(
-        lost.first_cluster.is_some(),
-        "the run list gave a first cluster"
-    );
-    assert_eq!(
-        lost.clusters * NTFS_CLUSTER as u64,
-        40960,
-        "the runs account for exactly the stated size at the true cluster size"
-    );
-}
-
-#[test]
-fn a_record_truncated_at_any_boundary_is_never_misread() {
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 4096);
-    let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let record_at = 64 * NTFS_CLUSTER + 1024;
-    let record = &image[record_at..record_at + 1024];
-
-    for keep in (0..1024).step_by(7) {
-        let cut = truncated(record, keep);
-        let mut probe = vec![0_u8; 4096];
-        probe[..cut.len()].copy_from_slice(&cut);
-        let found = orphan_scan(&probe, 0, 0, 1024);
-        // Refused or parsed, but never with an extent past the end of the
-        // address space.
-        for recovered in found {
-            for extent in recovered.extents {
-                assert!(
-                    extent.end().is_some(),
-                    "a record truncated at {keep} produced an unbounded extent"
-                );
-            }
+            let start = ByteOffset::new(VOLUME_AT as u64);
+            let counted = (volume.len() - sector) as u64;
+            assert_eq!(fs.volume().range, ByteRange::new(start, counted));
+            assert_eq!(fs.volume().allocation_bytes, cluster as u64);
+            let extents = parts.map(|(at, len)| {
+                let at = ByteOffset::new((VOLUME_AT + at) as u64);
+                ByteRange::new(at, len as u64)
+            });
+            assert_eq!(held(&image, &extents), file.content);
+            let size = file.content.len() as u64;
+            let expected = ntfs_file(&file.name, record_at, size, extents.to_vec());
+            assert_eq!(fs.recover_deleted(&mut src, &[]), [expected]);
         }
     }
 }
 
 #[test]
-fn an_overflowed_attribute_length_is_rejected() {
-    // The first attribute's length field claims far more than the record.
-    let record = ntfs_record(false, Some("x.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
-    let broken = with_u16_le(&record, 64 + 4, u16::MAX);
-    let mut probe = vec![0_u8; 4096];
-    probe[..broken.len()].copy_from_slice(&broken);
-
-    let found = orphan_scan(&probe, 0, 0, 1024);
-    assert!(
-        found.is_empty(),
-        "an attribute claiming more than the record must fail the parse"
+fn a_table_whose_runs_outgrew_its_record_is_read_to_its_end() {
+    // The rest of the runs is in two other records, the second of which lies in
+    // the piece that the first one gives.
+    let layout = NtfsLayout {
+        table: vec![(4, 4), (40, 4), (60, 4)],
+        ..NtfsLayout::default()
+    };
+    let size = 12 * NTFS_CLUSTER as u64;
+    let mut volume = NtfsVolume::laid_out(NTFS_VOLUME, layout);
+    let first = NtfsRecord::live("$MFT")
+        .list("", &[(0, 0), (4, 15), (8, 26)])
+        .part("", 0, &[(4, 4)], size, size);
+    volume.set(0, first);
+    volume.set(15, NtfsRecord::extension(0).part("", 4, &[(40, 4)], 0, 0));
+    volume.set(26, NtfsRecord::extension(0).part("", 8, &[(60, 4)], 0, 0));
+    volume.set(
+        40,
+        NtfsRecord::deleted("late.jpg").stream("", &[(100, 1)], 4000),
     );
+    let record_at = volume.offset_of(40);
+
+    let found = from_ntfs(&volume.into_bytes());
+
+    let extents = vec![from_cluster(100, 4000)];
+    assert_eq!(found, [ntfs_file("late.jpg", record_at, 4000, extents)]);
 }
 
 #[test]
-fn ntfs_index_slack_yields_names_with_no_surviving_record() {
-    let buffer = ntfs_indx(&[("holiday.jpg", 42), ("receipt.png", 43)]);
-    let ghosts = ntfs::indx_names(&buffer);
+fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
+    let file = FilePlan::new("evidence.jpg", 50 * NTFS_CLUSTER, 9000);
+    let mut image = ntfs_volume(NTFS_VOLUME, &file);
+    let expected = ntfs_file(&file.name, NTFS_FILE_AT, 9000, expect_extents(&file));
+    let table = 4 * NTFS_CLUSTER..4 * NTFS_CLUSTER + NTFS_RECORD;
+    image[table.clone()].fill(0);
+    assert_eq!(from_ntfs(&image), slice::from_ref(&expected));
 
-    let names: Vec<&str> = ghosts.iter().map(|ghost| ghost.name.as_str()).collect();
-    assert!(names.contains(&"holiday.jpg"));
-    assert!(names.contains(&"receipt.png"));
-    assert_eq!(ghosts[0].mft_record, 42);
+    // With neither, a record that is there still shows that the volume is one.
+    // Nothing says which records are its own, and all are resolved against it.
+    let bitmap = table.start + 6 * NTFS_RECORD;
+    image.copy_within(bitmap..bitmap + NTFS_RECORD, table.start);
+    let mirror = image.len() - 2 * NTFS_CLUSTER;
+    image[mirror..mirror + NTFS_RECORD].fill(0);
+    assert_eq!(from_ntfs(&image), []);
+    let (found, _) = orphans(&image, 0);
+    assert_eq!(found, [expected]);
 }
 
 #[test]
-fn usn_journal_yields_deletion_events() {
-    let journal = usn_journal(&[("deleted.jpg", 77)]);
-    let deletions = ntfs::usn_deletions(&journal);
+fn a_boot_sector_with_no_volume_behind_it_locates_none() {
+    // A terabyte holds many sectors that look like a boot sector and describe
+    // no volume. Kept, one costs the walk of an `$MFT` of noise, and orphaned
+    // records would be placed by it.
+    let boot = &NtfsVolume::new(NTFS_VOLUME).into_bytes()[..SECTOR];
+    let stray = ByteOffset::new(1 << 20);
+    let image = Image::new(4 << 20).with(1 << 20, boot).into_bytes();
 
-    assert_eq!(deletions.len(), 1);
-    assert_eq!(deletions[0].name, "deleted.jpg");
-    assert_eq!(deletions[0].mft_record, 77);
-    assert!(deletions[0].timestamp.is_some());
+    assert!(Ntfs::from_boot_sector(boot, stray).is_some());
+    assert_eq!(Ntfs::locate(&mut Cursor::new(&image), stray), None);
+}
+
+#[test]
+fn an_ntfs_file_ends_where_its_own_bytes_do() {
+    let cluster = NTFS_CLUSTER as u64;
+    let size = 20 * cluster;
+    let deleted = || NtfsRecord::deleted("photo.jpg");
+    for (record, len) in [
+        // Room was made for all of it, and a part was written.
+        (deleted().part("", 0, &[(40, 20)], size, 5000), 5000),
+        // What the last run holds is three clusters into the file, not one.
+        (
+            deleted().stream("", &[(40, 1), (NTFS_HOLE, 2), (41, 17)], size),
+            cluster,
+        ),
+        // Sixteen clusters are as they are, and four compressed to three.
+        (
+            deleted()
+                .stream("", &[(40, 16), (56, 3), (NTFS_HOLE, 13)], size)
+                .compressed(),
+            16 * cluster,
+        ),
+    ] {
+        let mut volume = NtfsVolume::new(NTFS_VOLUME);
+        volume.add(record);
+
+        let found = from_ntfs(&volume.into_bytes());
+
+        // The size says that more is missing.
+        let extents = vec![from_cluster(40, len)];
+        assert_eq!(found, [ntfs_file("photo.jpg", NTFS_FILE_AT, size, extents)]);
+    }
+}
+
+#[test]
+fn content_in_a_record_is_put_together_from_where_its_bytes_are() {
+    // A small file lies in its record, whose update sequence has the last two
+    // bytes of every sector.
+    let content: Vec<u8> = (0..600_u32).map(|i| (i % 251) as u8).collect();
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    volume.add(NtfsRecord::deleted("small.png").attribute(0x80, &content));
+    let image = volume.into_bytes();
+    let record = &image[NTFS_FILE_AT..NTFS_FILE_AT + NTFS_RECORD];
+    let mut windows = record.windows(100);
+    let begins = windows.position(|bytes| *bytes == content[..100]);
+    let begins = begins.expect("the record has the content");
+
+    // From where it was put, and from the last byte of a sector on.
+    for skip in [0, SECTOR - 1 - begins] {
+        let content = &content[skip..];
+        let len = u32::try_from(content.len()).expect("fits a record");
+        let at = u16::try_from(24 + skip).expect("fits a record");
+        let attribute = NTFS_FILE_AT + begins - 24;
+        let image = with_u32_le(&image, attribute + 16, len);
+        let image = with_u16_le(&image, attribute + 20, at);
+
+        let found = from_ntfs(&image);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, u64::from(len));
+        assert_eq!(held(&image, &found[0].extents), content);
+    }
+}
+
+#[test]
+fn a_file_is_called_by_its_long_name() {
+    // Windows makes an alias for programs that know no long names. Which of the
+    // two comes first in the record differs.
+    let long = ntfs_name("holiday at sea.jpg", NTFS_CREATED, 0);
+    let mut alias = ntfs_name("HOLIDA~1.JPG", NTFS_CREATED, 0);
+    alias[65] = 2;
+    for (names, expected) in [
+        (vec![&alias, &long], "holiday at sea.jpg"),
+        (vec![&long, &alias], "holiday at sea.jpg"),
+        (vec![&alias], "HOLIDA~1.JPG"),
+    ] {
+        let mut record = NtfsRecord::deleted("");
+        for name in names {
+            record = record.attribute(0x30, name);
+        }
+        let mut volume = NtfsVolume::new(NTFS_VOLUME);
+        volume.add(record);
+
+        let found = from_ntfs(&volume.into_bytes());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn a_file_whose_runs_outgrew_its_record_is_read_from_the_others() {
+    let cluster = NTFS_CLUSTER as u64;
+    let size = 4 * cluster;
+    let deleted = || NtfsRecord::deleted("scattered.jpg");
+    let first = |record: NtfsRecord| record.part("", 0, &[(40, 1)], size, size);
+    let part = |base, from| NtfsRecord::extension(base).part("", from, &[(60, 2)], 0, 0);
+    let last = NtfsRecord::extension(NTFS_FILE).part("", 3, &[(50, 1)], 0, 0);
+    let whole = [(40, 1), (60, 2), (50, 1)];
+
+    for (own, list, second, expected) in [
+        (true, [(0, 24), (1, 25), (3, 26)], part(24, 1), &whole[..]),
+        // The record of the file has the list alone.
+        (false, [(0, 27), (1, 25), (3, 26)], part(24, 1), &whole),
+        // Another file has the second record by now, or it has another part.
+        (true, [(0, 24), (1, 25), (3, 26)], part(9, 1), &whole[..1]),
+        (true, [(0, 24), (1, 25), (3, 26)], part(24, 2), &whole[..1]),
+    ] {
+        let mut volume = NtfsVolume::new(NTFS_VOLUME);
+        let base = deleted().list("", &list);
+        volume.add(if own { first(base) } else { base });
+        volume.add(second);
+        volume.add(last.clone());
+        volume.add(first(NtfsRecord::extension(NTFS_FILE)));
+
+        let found = from_ntfs(&volume.into_bytes());
+
+        let extents = expected.iter();
+        let extents = extents.map(|&(at, count)| from_cluster(at, count * cluster));
+        let expected = ntfs_file("scattered.jpg", NTFS_FILE_AT, size, extents.collect());
+        assert_eq!(found, [expected]);
+    }
+}
+
+#[test]
+fn a_record_of_no_deleted_file_is_not_reported() {
+    let stream = |record: NtfsRecord| record.stream("", &[(40, 1)], 4096);
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    // A file that exists, a folder, a record made for a file that never came,
+    // one of a file that nothing is left of, and a part of another record.
+    volume.add(stream(NtfsRecord::live("live.jpg")));
+    volume.add(NtfsRecord::deleted("DCIM").folder());
+    volume.add(NtfsRecord::extension(0));
+    volume.add(NtfsRecord::deleted(""));
+    volume.add(stream(NtfsRecord::extension(NTFS_FILE)));
+    // This one lost no more than its name.
+    let number = volume.add(stream(NtfsRecord::deleted("")));
+    let record_at = volume.offset_of(number);
+    let mut image = volume.into_bytes();
+
+    let expected = ntfs_file("", record_at, 4096, vec![from_cluster(40, 4096)]);
+    assert_eq!(from_ntfs(&image), slice::from_ref(&expected));
+
+    // The same holds of the records of a volume that is gone.
+    let boot = image[..SECTOR].to_vec();
+    image[..5 * NTFS_CLUSTER].fill(0);
+    let fs = Ntfs::from_boot_sector(&boot, ByteOffset::new(0)).expect("a boot sector");
+    let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+    let (src, census) = (&mut Cursor::new(&image), &mut ntfs::Census::default());
+    assert_eq!(fs.orphan_scan(src, whole, census), [expected]);
+    assert_eq!((census.valid, census.in_use), (7, 2));
+}
+
+/// Adds the file of a change journal, which begins with a hole as those of
+/// Windows do, and whose entries lie in `runs`.
+fn add_journal(volume: &mut NtfsVolume, runs: &[(u64, u64)], len: usize) {
+    let hole = (NTFS_HOLE, 1000);
+    let runs: Vec<_> = [&[hole], runs].concat();
+    let size = 1000 * NTFS_CLUSTER + len;
+    volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
+}
+
+/// The names of deleted files that the change journal in `src` has.
+fn journaled<R: Read + Seek>(mut src: R) -> Vec<String> {
+    let fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
+    let deletions = fs.change_journal(&mut src).into_iter();
+    deletions.map(|deletion| deletion.name).collect()
+}
+
+#[test]
+fn a_change_journal_is_read_wherever_it_lies() {
+    // The entry of a file that got a new name, which is no deletion.
+    const RENAMED: u64 = 50;
+    let name = |index: u64| format!("file-{index:04}.jpg");
+    let entry = |index: u64| {
+        let mut entry = usn_deletion(&name(index), index, NTFS_DELETED);
+        if index == RENAMED {
+            entry[40..44].copy_from_slice(&0x8000_2000_u32.to_le_bytes());
+        }
+        entry
+    };
+    let names = |indexes: Range<u64>| -> Vec<String> {
+        indexes.filter(|&i| i != RENAMED).map(name).collect()
+    };
+    let journal: Vec<u8> = (0..100).flat_map(entry).collect();
+    assert!(journal.len() > 2 * NTFS_CLUSTER);
+    assert_eq!(journal.len() % 100, 0, "all entries are alike");
+
+    // In two pieces, not in the order of the medium.
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    let (start, rest) = journal.split_at(NTFS_CLUSTER);
+    let runs = [volume.write(90, start), volume.write(80, rest)];
+    add_journal(&mut volume, &runs, journal.len());
+    let image = volume.into_bytes();
+    assert_eq!(journaled(Cursor::new(&image)), names(0..100));
+
+    // A sector that does not read costs the entries it holds a part of.
+    let bad = 90 * NTFS_CLUSTER + SECTOR;
+    let len = (journal.len() / 100) as u64;
+    let lost = SECTOR as u64 / len..(2 * SECTOR as u64).div_ceil(len);
+    let kept = [names(0..lost.start), names(lost.end..100)].concat();
+    assert_eq!(journaled(Damaged::at(&image, bad)), kept);
+
+    // More than is read of any, which is the end of it.
+    let mut volume = NtfsVolume::new(68 << 20);
+    let filled = [entry(0), vec![0; 64 << 20], journal.clone()].concat();
+    let run = volume.write(100, &filled);
+    add_journal(&mut volume, &[run], filled.len());
+    assert_eq!(journaled(Cursor::new(volume.into_bytes())), names(0..100));
+
+    // Its runs go on in another record.
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    let runs = [volume.write(80, start), volume.write(90, rest)];
+    let size = journal.len() as u64;
+    let record = NtfsRecord::live("$UsnJrnl").list("$J", &[(0, 24), (1, 25)]);
+    volume.add(record.part("$J", 0, &runs[..1], size, size));
+    volume.add(NtfsRecord::extension(24).part("$J", 1, &runs[1..], 0, 0));
+    assert_eq!(journaled(Cursor::new(volume.into_bytes())), names(0..100));
+
+    // From the middle of an entry on, which is where a long one is cut. What
+    // comes first there is the number 96, which could be the length of one.
+    let found = ntfs::usn_deletions(&journal[96 * journal.len() / 100 + 8..]);
+    let expected = [97, 98, 99].map(|record| ntfs::UsnDeletion {
+        name: name(record),
+        record,
+        timestamp: Some(windows_time(NTFS_DELETED)),
+    });
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_deletion_is_that_of_the_last_file_a_record_had() {
+    let photo = "photo.jpg";
+    let later = NTFS_DELETED + 1;
+    for (own, entries, name, deleted) in [
+        (
+            photo,
+            vec![(photo, NTFS_DELETED)],
+            photo,
+            Some(NTFS_DELETED),
+        ),
+        (
+            photo,
+            vec![(photo, NTFS_DELETED), (photo, later)],
+            photo,
+            Some(later),
+        ),
+        // Of files that had the record before.
+        (photo, vec![(photo, NTFS_CREATED)], photo, None),
+        (photo, vec![("other.txt", NTFS_DELETED)], photo, None),
+        (
+            photo,
+            vec![(photo, NTFS_DELETED), ("other.txt", later)],
+            photo,
+            None,
+        ),
+        ("", vec![("other.txt", NTFS_CREATED)], "", None),
+        // A record can lose its name.
+        ("", vec![(photo, NTFS_DELETED)], photo, Some(NTFS_DELETED)),
+        (photo, vec![], photo, None),
+    ] {
+        let mut volume = NtfsVolume::new(NTFS_VOLUME);
+        let number = volume.add(NtfsRecord::deleted(own).stream("", &[(40, 1)], 4096));
+        let entries = entries.iter();
+        let journal: Vec<u8> = entries
+            .flat_map(|&(name, time)| usn_deletion(name, number, time))
+            .collect();
+        let run = volume.write(80, &journal);
+        add_journal(&mut volume, &[run], journal.len());
+
+        let found = from_ntfs(&volume.into_bytes());
+
+        let extents = vec![from_cluster(40, 4096)];
+        let mut expected = ntfs_file(name, NTFS_FILE_AT, 4096, extents);
+        expected.timestamps.deleted = deleted.map(windows_time);
+        assert_eq!(found, [expected]);
+    }
+}
+
+#[test]
+fn an_index_still_has_the_names_that_were_taken_out_of_it() {
+    let entries = ["a.jpg", "b.jpg", "c.jpg"].map(|name| ntfs_name(name, NTFS_CREATED, 9000));
+    let entries: Vec<_> = (26..).zip(entries).collect();
+    for (removed, expected) in [
+        (
+            &[][..],
+            &[
+                ("a.jpg", Some(26)),
+                ("b.jpg", Some(27)),
+                ("c.jpg", Some(28)),
+            ][..],
+        ),
+        // The mark of the end took the header of the last one, and its number.
+        (
+            &[28],
+            &[("a.jpg", Some(26)), ("b.jpg", Some(27)), ("c.jpg", None)],
+        ),
+        // What was behind the one removed moved, and is there twice.
+        (
+            &[26],
+            &[("b.jpg", Some(27)), ("c.jpg", Some(28)), ("c.jpg", None)],
+        ),
+        (
+            &[26, 27],
+            &[("c.jpg", Some(28)), ("c.jpg", None), ("c.jpg", None)],
+        ),
+    ] {
+        let names = ntfs::indx_names(&ntfs_indx(&entries, removed));
+
+        let found: Vec<_> = names
+            .iter()
+            .map(|name| (name.name.as_str(), name.record))
+            .collect();
+        assert_eq!(found, expected, "{removed:?} removed");
+        let facts = |name: &ntfs::FileName| (name.timestamps.created, name.size, name.is_alias);
+        let expected = (Some(windows_time(NTFS_CREATED)), 9000, false);
+        assert!(names.iter().all(|name| facts(name) == expected));
+    }
+
+    // Lengths that do not fit its name are something else's, and so is the
+    // number beside them. The next entry is not where they say.
+    let first = 64;
+    let index = with_u16_le(&ntfs_indx(&entries, &[]), first + 8, 400);
+    let index = with_u16_le(&index, first + 10, 300);
+    let names = ntfs::indx_names(&index);
+    let records: Vec<_> = names.iter().map(|name| name.record).collect();
+    assert_eq!(records, [None, Some(27), Some(28)]);
+}
+
+/// The deleted files that records outside the `$MFT` of the volume at `start`
+/// describe, wherever in the volume they lie, and what the pass counted.
+fn orphans(image: &[u8], start: usize) -> (Vec<DeletedFile>, ntfs::Census) {
+    let mut src = Cursor::new(image);
+    let start = ByteOffset::new(start as u64);
+    let fs = Ntfs::locate(&mut src, start).expect("an NTFS volume");
+    let mut census = ntfs::Census::default();
+    let found = fs.orphan_scan(&mut src, fs.volume().range, &mut census);
+    (found, census)
+}
+
+#[test]
+fn an_orphaned_record_is_resolved_against_the_volume_it_lies_in() {
+    const VOLUME_AT: usize = 8 << 20;
+    let file = FilePlan::new("orphan.jpg", 50 * NTFS_CLUSTER, 9000);
+    let volume = ntfs_volume(NTFS_VOLUME, &file);
+    // Written again where no table is. Those of the volume's own table, and
+    // their copies in the mirror, are no orphans.
+    let record = &volume[NTFS_FILE_AT..NTFS_FILE_AT + NTFS_RECORD];
+    let record_at = VOLUME_AT + 100 * NTFS_CLUSTER;
+    let image = Image::new(VOLUME_AT + NTFS_VOLUME)
+        .with(VOLUME_AT, &volume)
+        .with(record_at, record)
+        .into_bytes();
+
+    let (found, census) = orphans(&image, VOLUME_AT);
+
+    let start = ByteOffset::new((VOLUME_AT + file.offset()) as u64);
+    let extents = vec![ByteRange::new(start, 9000)];
+    assert_eq!(held(&image, &extents), file.content);
+    assert_eq!(found, [ntfs_file(&file.name, record_at, 9000, extents)]);
+    assert_eq!(census.seen, 1);
+}
+
+/// What the records in `image` say of deleted files, with no volume to resolve
+/// them against.
+fn lost_files(image: &[u8], census: &mut ntfs::Census) -> Vec<LostFile> {
+    let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+    ntfs::orphan_records(&mut Cursor::new(image), whole, census)
+}
+
+#[test]
+fn an_orphaned_record_says_what_it_can_without_a_volume() {
+    // A format left the record, and nothing that says where its volume began.
+    // The record still names the file, and has the runs that a guess at the
+    // geometry can be tested against.
+    let runs = [(4, 2), (64, 3), (9, 1)];
+    let size = 6 * NTFS_CLUSTER as u64;
+    let record = || {
+        // So long that the update sequence has something of it.
+        let record = NtfsRecord::deleted("split.jpg").attribute(0x50, &[7; 500]);
+        record.stream("", &runs, size)
+    };
+    for (record, record_number) in [
+        (record().into_bytes(77, NTFS_RECORD), 77),
+        (record().into_bytes(77, 4 * NTFS_RECORD), 77),
+        (record().unnumbered().into_bytes(77, NTFS_RECORD), 0),
+    ] {
+        let record_at = 5 * SECTOR;
+        let image = Image::new(64 * 1024).with(record_at, &record).into_bytes();
+
+        let found = lost_files(&image, &mut ntfs::Census::default());
+
+        let runs = runs.map(|(first, clusters)| ntfs::Run {
+            lcn: Some(first),
+            clusters,
+        });
+        let expected = LostFile {
+            name: Some("split.jpg".to_owned()),
+            size,
+            record_at: record_at as u64,
+            timestamps: ntfs_file("", 0, 0, Vec::new()).timestamps,
+            record_number,
+            first_cluster: Some(4),
+            clusters: 6,
+            runs: runs.into(),
+        };
+        assert_eq!(found, [expected]);
+    }
+}
+
+#[test]
+fn a_record_that_is_not_all_there_is_void() {
+    let record = NtfsRecord::deleted("photo.jpg").stream("", &[(4, 1)], 4096);
+    let record = record.into_bytes(24, NTFS_RECORD);
+    let read = |record: &[u8]| lost_files(record, &mut ntfs::Census::default());
+    assert_eq!(read(&record).len(), 1);
+
+    // Written over from somewhere in it on.
+    for keep in (0..NTFS_RECORD - 1).step_by(7) {
+        let mut cut = truncated(&record, keep);
+        cut.resize(NTFS_RECORD, 0);
+        assert_eq!(read(&cut), [], "{keep} bytes are left");
+    }
+    // Its first attribute says that it is longer than the record.
+    let first = usize::from(u16::from_le_bytes([record[20], record[21]]));
+    assert_eq!(read(&with_u32_le(&record, first + 4, 0xFFFF)), []);
+}
+
+#[test]
+fn the_census_counts_the_records_the_scan_does_not_report() {
+    // What the region held is counted even when none of it is reported, or a
+    // thin medium would look like a stage that failed.
+    let record = |record: NtfsRecord, runs| record.stream("", runs, 4096);
+    let deleted = record(NtfsRecord::deleted("holiday.JPG"), &[(4, 1), (9, 1)]);
+    let live = record(NtfsRecord::live("live.jpg"), &[(20, 1)]);
+    let note = record(NtfsRecord::deleted("notes.txt"), &[(30, 1)]);
+    let small = NtfsRecord::deleted("small.txt").attribute(0x80, b"held in the record");
+    let mut image = Image::new(64 * 1024);
+    let records = [deleted, live, note, small];
+    for (at, record) in (0..).step_by(NTFS_RECORD).zip(records) {
+        image = image.with(at, &record.into_bytes(24, NTFS_RECORD));
+    }
+    // One that a later write cut in two.
+    let image = image.with(4 * NTFS_RECORD, b"FILE").into_bytes();
+
+    let mut census = ntfs::Census::default();
+    // The counts of a second region add to those of the first.
+    for pass in 1..=2 {
+        let found = lost_files(&image, &mut census);
+
+        assert_eq!(found.len(), 3, "the live file is not reported");
+        let expected = ntfs::Census {
+            seen: 5 * pass,
+            valid: 4 * pass,
+            in_use: pass,
+            resident: pass,
+            non_resident: 2 * pass,
+            image_named: pass,
+            runs: [pass, pass, 0, 0, 0, 0, 0, 0],
+            ..ntfs::Census::default()
+        };
+        assert_eq!(census, expected);
+    }
 }
 
 #[test]
 fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
-    let file = FilePlan::new("private-photo.jpg", 512 * 1024, 2048);
-    let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let planted = FilePlan::new("private-photo.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
+    let name = "private-photo.jpg";
+    let image = ntfs_volume(NTFS_VOLUME, &FilePlan::new(name, 50 * NTFS_CLUSTER, 2048));
+    let planted = FilePlan::new(name, BTRFS_DATA_AT, BTRFS_SECTOR);
+    let index = ntfs_indx(&[(1, ntfs_name(name, NTFS_CREATED, 1))], &[]);
+    let journal = usn_deletion(name, 1, NTFS_DELETED);
+    let lost = lost_files(&image, &mut ntfs::Census::default());
 
     let rendered = [
         format!("{:?}", from_ntfs(&image)[0]),
-        format!(
-            "{:?}",
-            ntfs::indx_names(&ntfs_indx(&[("private-photo.jpg", 1)]))
-        ),
-        format!(
-            "{:?}",
-            ntfs::usn_deletions(&usn_journal(&[("private-photo.jpg", 1)]))
-        ),
-        format!("{:?}", from_btrfs(&btrfs_volume(BTRFS_VOLUME, &planted))),
+        format!("{:?}", lost[0]),
+        format!("{:?}", ntfs::indx_names(&index)[0]),
+        format!("{:?}", ntfs::usn_deletions(&journal)[0]),
+        format!("{:?}", from_btrfs(&btrfs_volume(BTRFS_VOLUME, &planted))[0]),
     ];
     for output in rendered {
-        assert!(
-            !output.contains("private-photo"),
-            "Debug leaked a name read off the medium: {output}"
-        );
+        assert!(output.contains("redacted"), "{output}");
+        assert!(!output.contains("private-photo"), "{output}");
     }
 }
 
@@ -1866,8 +2160,8 @@ fn a_volume_is_still_found_under_a_later_format() {
             from_btrfs,
         ),
     ] {
-        let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
-        image[..SECTOR].copy_from_slice(&boot);
+        let formatted = NtfsVolume::new(image.len()).into_bytes();
+        image[..SECTOR].copy_from_slice(&formatted[..SECTOR]);
 
         let now = anchor(ByteOffset::new(0), FsKind::Ntfs);
         assert_eq!(residue(&image).anchors, [now, before]);
@@ -1878,14 +2172,29 @@ fn a_volume_is_still_found_under_a_later_format() {
 }
 
 #[test]
+fn a_region_of_records_is_as_long_as_they_say() {
+    let record = |len| NtfsRecord::deleted("photo.jpg").into_bytes(NTFS_FILE, len);
+    let image = Image::new(64 * 1024)
+        .with(8192, &record(1024))
+        .with(9216, &record(1024))
+        .with(16384, &record(4096))
+        .into_bytes();
+
+    let region = |at, len| ByteRange::new(ByteOffset::new(at), len);
+    let expected = [region(8192, 2048), region(16384, 4096)];
+    assert_eq!(residue(&image).ntfs_records, expected);
+}
+
+#[test]
 fn windows_scanned_in_any_order_give_one_sweep() {
     // Workers finish their windows in any order, and a name can come from the
     // first index that has one. Two scans of a medium must give one name.
     const WINDOW: usize = 32 * 1024;
-    let volume = ntfs_volume(256 * 1024, 16 * NTFS_CLUSTER, &FilePlan::new("a.jpg", 0, 1));
+    let volume = NtfsVolume::new(256 * 1024).into_bytes();
+    let buffer = ntfs_indx(&[(42, ntfs_name("old-name.jpg", NTFS_CREATED, 1))], &[]);
     let mut image = Image::new(volume.len()).with(0, &volume);
     for at in (128 * 1024..256 * 1024).step_by(24 * 1024) {
-        image = image.with(at, &ntfs_indx(&[("old-name.jpg", 42)]));
+        image = image.with(at, &buffer);
     }
     let image = image.into_bytes();
 
@@ -1928,217 +2237,6 @@ fn zero_filled_and_random_regions_yield_no_anchors() {
         .collect();
     assert_eq!(residue(&patterned).anchors, []);
 }
-
-// regressions: extents must point at the real bytes
-
-#[test]
-fn a_resident_data_extent_points_at_the_payload_in_the_record() {
-    // A file of a few hundred bytes lies inside its record. Its extent must say
-    // where on the medium, and not where in the record.
-    let payload: Vec<u8> = (0..200_u16).map(|i| (i % 251) as u8).collect();
-    let record = ntfs_record_resident("note.txt", &payload);
-    let record_at = 1024 * 1024;
-    let payload_at = record_at + resident_payload_offset(&record, &payload);
-    let image = Image::new(2 * 1024 * 1024)
-        .with(record_at, &record)
-        .into_bytes();
-
-    let found = orphan_scan(&image, 0, record_at, 1024);
-
-    assert_eq!(found.len(), 1);
-    assert_eq!(
-        found[0].extents,
-        vec![ByteRange::new(
-            ByteOffset::new(payload_at as u64),
-            payload.len() as u64
-        )],
-    );
-    let start = payload_at;
-    assert_eq!(
-        &image[start..start + payload.len()],
-        &*payload,
-        "the claimed extent must hold the resident payload"
-    );
-}
-
-#[test]
-fn orphan_extents_are_resolved_against_the_volume_they_belong_to() {
-    // Runs count clusters from the start of the volume, wherever that is.
-    const VOLUME_AT: usize = 8 * 1024 * 1024;
-    let file = FilePlan::new("orphan.jpg", VOLUME_AT + 64 * NTFS_CLUSTER, 4096);
-    let inner = FilePlan::new("orphan.jpg", 64 * NTFS_CLUSTER, 4096);
-    let volume = ntfs_volume(2 * 1024 * 1024, 16 * NTFS_CLUSTER, &inner);
-    let image = Image::new(VOLUME_AT + 2 * 1024 * 1024)
-        .with(VOLUME_AT, &volume)
-        .into_bytes();
-
-    let record_at = VOLUME_AT + 16 * NTFS_CLUSTER + 1024;
-    let found = orphan_scan(&image, VOLUME_AT, record_at, 1024);
-
-    assert_eq!(found.len(), 1);
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-}
-
-#[test]
-fn an_ntfs_file_ends_before_a_hole_in_it() {
-    // One cluster at 4, two that are nowhere, and one at 9: what the last holds
-    // belongs three clusters into the file, not one.
-    let runs = [0x11, 1, 4, 0x01, 2, 0x11, 1, 5, 0];
-    let size = 4 * NTFS_CLUSTER as u64;
-    let record = ntfs_record(false, Some("holed.jpg"), 0, Some(&runs), size);
-    let image = Image::new(64 * 1024).with(4096, &record).into_bytes();
-
-    let found = orphan_scan(&image, 0, 4096, 1024);
-
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].size, size, "the size says that more is missing");
-    let first = ByteOffset::new(4 * NTFS_CLUSTER as u64);
-    assert_eq!(
-        found[0].extents,
-        [ByteRange::new(first, NTFS_CLUSTER as u64)]
-    );
-}
-
-#[test]
-fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
-    // The runs are what a guess at the geometry is tested against, one trial
-    // for each, and nothing else holds them once the record is gone.
-    let runs = run_list(&[(4, 2), (64, 3), (9, 1)]);
-    let record = ntfs_record(
-        false,
-        Some("split.jpg"),
-        0,
-        Some(&runs),
-        6 * NTFS_CLUSTER as u64,
-    );
-    let image = Image::new(64 * 1024).with(0, &record).into_bytes();
-
-    let found = ntfs::orphan_records(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(0), 1024),
-        &mut ntfs::Census::default(),
-    );
-
-    let [lost] = found.as_slice() else {
-        panic!("expected exactly one orphaned record, got {}", found.len());
-    };
-    let stated: Vec<(Option<u64>, u64)> = lost
-        .runs
-        .iter()
-        .map(|run| (run.lcn, run.clusters))
-        .collect();
-    assert_eq!(
-        stated,
-        vec![(Some(4), 2), (Some(64), 3), (Some(9), 1)],
-        "every run the record states must survive, in file order"
-    );
-    assert_eq!(lost.first_cluster, Some(4));
-    assert_eq!(lost.clusters, 6);
-    assert_eq!(
-        lost.clusters * NTFS_CLUSTER as u64,
-        lost.size,
-        "the runs account for exactly the stated size at the true cluster size"
-    );
-}
-
-#[test]
-fn the_census_counts_the_records_the_scan_does_not_report() {
-    // What the region held is counted even when none of it is reported, or a
-    // thin medium would look like a stage that failed.
-    let deleted = ntfs_record(
-        false,
-        Some("holiday.jpg"),
-        0,
-        Some(&run_list(&[(4, 1), (9, 1)])),
-        2 * NTFS_CLUSTER as u64,
-    );
-    let live = ntfs_record(true, Some("live.jpg"), 0, Some(&run_list(&[(20, 1)])), 4096);
-    let ledger = ntfs_record(
-        false,
-        Some("notes.txt"),
-        0,
-        Some(&run_list(&[(30, 1)])),
-        4096,
-    );
-    let image = Image::new(64 * 1024)
-        .with(0, &deleted)
-        .with(1024, &live)
-        .with(2048, &ledger)
-        .into_bytes();
-
-    let mut census = ntfs::Census::default();
-    let found = ntfs::orphan_records(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(0), 3 * 1024),
-        &mut census,
-    );
-
-    assert_eq!(found.len(), 2, "only the records marked free are reported");
-    assert_eq!(
-        census.seen, 3,
-        "every `FILE` signature in the region is seen"
-    );
-    assert_eq!(census.valid, 3, "all three records parse");
-    assert_eq!(
-        census.in_use, 1,
-        "the record the scan declines to report is what this exists to count"
-    );
-    assert_eq!(census.non_resident, 2, "both deleted records carry a map");
-    assert_eq!(census.resident, 0);
-    assert_eq!(
-        census.image_named, 1,
-        "only one of the deleted records names an image"
-    );
-    assert_eq!(
-        (census.runs[0], census.runs[1]),
-        (1, 1),
-        "the one-run list and the two-run list land in their own buckets"
-    );
-    assert_eq!(
-        census.runs.iter().sum::<u64>(),
-        census.non_resident,
-        "every record with a map is in exactly one bucket"
-    );
-}
-
-#[test]
-fn a_census_adds_the_second_region_to_the_first() {
-    let record = ntfs_record(false, Some("one.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
-    let image = Image::new(64 * 1024).with(0, &record).into_bytes();
-    let region = ByteRange::new(ByteOffset::new(0), 1024);
-
-    let mut census = ntfs::Census::default();
-    for pass in 1..=2 {
-        ntfs::orphan_records(&mut Cursor::new(&image), region, &mut census);
-        assert_eq!(
-            (census.seen, census.valid, census.non_resident),
-            (pass, pass, pass)
-        );
-        assert_eq!((census.image_named, census.runs[0]), (pass, pass));
-    }
-}
-
-#[test]
-fn the_orphan_scan_ignores_records_still_in_use() {
-    let live = ntfs_record(true, Some("live.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
-    let image = Image::new(64 * 1024).with(0, &live).into_bytes();
-
-    let found = orphan_scan(&image, 0, 0, 1024);
-    assert!(found.is_empty(), "an in-use record is not a deleted file");
-}
-
-#[test]
-fn every_recovery_records_its_source_filesystem_object() {
-    let file = FilePlan::new("evidence.jpg", 512 * 1024, 4096);
-    let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let found = from_ntfs(&image);
-    assert!(
-        found[0].source_object.is_some(),
-        "a finding must be traceable to the metadata object it came from"
-    );
-}
-
-// regressions: corrupt geometry must not drive allocation
 
 #[test]
 fn an_absurd_exfat_cluster_size_is_rejected_before_any_allocation() {
@@ -2221,36 +2319,4 @@ fn a_fat_directory_chain_that_loops_terminates() {
 
     assert_placed(&found, &[(&file, Confidence::ContiguousCarve)]);
     assert_eq!(found.len(), 1, "the directory is read once");
-}
-
-#[test]
-fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
-    // A run list that outgrows its record goes on in others, which an
-    // `$ATTRIBUTE_LIST` names. Read from the first alone, the file comes back
-    // cut short and looks recovered.
-    let cluster = argos_engine::fixture::volumes::NTFS_CLUSTER;
-    let file = argos_engine::fixture::volumes::FilePlan::fragmented(
-        "scattered.jpg",
-        &[(64 * cluster, cluster), (96 * cluster, 2 * cluster)],
-    );
-    let image = argos_engine::fixture::volumes::ntfs_volume_with_attribute_list(
-        512 * cluster,
-        4 * cluster,
-        &file,
-    );
-
-    let found = from_ntfs(&image);
-
-    let recovered = found
-        .iter()
-        .find(|entry| entry.name.as_deref() == Some("scattered.jpg"))
-        .expect("the deleted file must be recovered");
-    assert_eq!(
-        recovered.extents.len(),
-        2,
-        "both the base record's run and the extension record's must be \
-         reported, got {:?}",
-        recovered.extents
-    );
-    assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
 }

@@ -25,7 +25,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,9 @@ use argos_engine::carve::graft::Reference;
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format};
-use argos_engine::fixture::volumes::{self, FatVolume, FilePlan};
+use argos_engine::fixture::volumes::{
+    self, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
+};
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
@@ -84,21 +86,19 @@ fn partition_tables() {
 }
 
 fn read_ntfs(medium: &[u8]) {
+    // A volume so large that its own records are not on this medium.
+    static LARGE: LazyLock<ntfs::Ntfs> = LazyLock::new(|| {
+        let boot = NtfsVolume::new(1 << 20).into_bytes();
+        ntfs::Ntfs::from_boot_sector(&boot, START).expect("a boot sector")
+    });
     let src = &mut Metered::new(medium);
     let whole = ByteRange::new(START, medium.len() as u64);
-    let _ = ntfs::is_plausible_record(medium);
-    assert!(ntfs::indx_names(medium).len() <= medium.len() / 16);
+    assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
+    assert!(ntfs::indx_names(medium).len() <= medium.len() / 8);
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
-    let geometry = ntfs::Ntfs {
-        volume_offset: START,
-        cluster_bytes: 4096,
-        mft_offset: START,
-        record_size: 1024,
-        volume_bytes: whole.len,
-    };
     let mut census = ntfs::Census::default();
-    let orphans = geometry.orphan_scan(src, whole, &mut census);
+    let orphans = LARGE.orphan_scan(src, whole, &mut census);
     check_files(&orphans, medium);
     let lost = ntfs::orphan_records(src, whole, &mut census);
     assert_eq!(
@@ -111,70 +111,79 @@ fn read_ntfs(medium: &[u8]) {
     let Some(volume) = ntfs::Ntfs::locate(src, START) else {
         return;
     };
-    let files = volume.recover_deleted(src);
+    let deletions = volume.change_journal(src);
+    let _ = volume.created(src, volumes::NTFS_FILE);
+    let files = volume.recover_deleted(src, &deletions);
     check_files(&files, medium);
     let records: BTreeSet<_> = files.iter().map(|file| file.source_object).collect();
     assert_eq!(records.len(), files.len(), "one record reported twice");
-    let _ = volume.change_journal(src);
 }
 
-/// An NTFS volume with a deleted file split across two records, a change
-/// journal, a directory index, and a table in more pieces than a run has bytes.
+/// Two names in a directory index, the second of which was taken out.
+fn ntfs_index() -> Vec<u8> {
+    let name = |name| volumes::ntfs_name(name, volumes::NTFS_CREATED, 8192);
+    volumes::ntfs_indx(&[(24, name("seed.jpg")), (25, name("other.jpg"))], &[25])
+}
+
+/// Two deletions in a change journal.
+fn ntfs_journal() -> Vec<u8> {
+    let entry = |name, record| volumes::usn_deletion(name, record, volumes::NTFS_DELETED);
+    [entry("seed.jpg", 24), entry("other.jpg", 25)].concat()
+}
+
+/// An NTFS volume with a deleted file split across two records, one held in its
+/// record, a change journal, a directory index, and a table in four pieces.
 fn ntfs_volume() -> Vec<u8> {
-    let file = blank(&[(40 * 1024, 4096), (48 * 1024, 4096)]);
-    let mut volume = volumes::ntfs_volume_with_attribute_list(64 * 1024, 4096, &file);
-    let runs = volumes::run_list(&[1, 2, 3, 4, 5, 6].map(|cluster| (cluster, 1)));
-    let table = volumes::ntfs_record(true, None, 0, Some(&runs), 6 * 4096);
-    put(&mut volume, 4096, &table);
-    let journal = volumes::usn_journal(&[("seed.jpg", 1), ("other.jpg", 2)]);
-    let runs = volumes::run_list(&[(8, 1)]);
-    let record = volumes::ntfs_usn_record("$J", &runs, journal.len() as u64);
-    put(&mut volume, 4096 + 3 * 1024, &record);
-    put(&mut volume, 8 * 4096, &journal);
-    let index = volumes::ntfs_indx(&[("seed.jpg", 1), ("other.jpg", 2)]);
-    put(&mut volume, 9 * 4096, &index);
-    volume
+    let layout = NtfsLayout {
+        table: vec![(4, 3), (8, 2), (7, 1), (10, 2)],
+        ..NtfsLayout::default()
+    };
+    let mut volume = NtfsVolume::laid_out(64 * 1024, layout);
+    let first = NtfsRecord::deleted("seed.jpg").list("", &[(0, 24), (1, 25)]);
+    volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
+    volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
+    volume.add(NtfsRecord::deleted("small.png").attribute(0x80, &[7; 600]));
+    let journal = ntfs_journal();
+    let runs = [(volumes::NTFS_HOLE, 3), volume.write(1, &journal)];
+    let size = 3 * volumes::NTFS_CLUSTER + journal.len();
+    volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
+    volume.write(2, &ntfs_index());
+    volume.into_bytes()
 }
 
 /// An NTFS volume whose `$MFT` claims the same cluster many times over.
 fn ntfs_repeated_table() -> Vec<u8> {
-    let mut volume = volumes::ntfs_volume(64 * 1024, 4096, &blank(&[(40 * 1024, 4096)]));
-    let runs = volumes::run_list(&[(1, 1); 200]);
-    let table = volumes::ntfs_record(true, None, 0, Some(&runs), 200 * 4096);
-    put(&mut volume, 4096, &table);
-    volume
+    let mut volume = NtfsVolume::new(64 * 1024);
+    let table = NtfsRecord::live("$MFT").stream("", &[(4, 1); 200], 200 * 4096);
+    volume.set(0, table);
+    volume.into_bytes()
 }
 
-/// An NTFS volume where every deleted file claims the same twenty records as
-/// the rest of its own.
-fn ntfs_shared_extensions() -> Vec<u8> {
-    const RECORD: usize = 1024;
-    let mut volume = volumes::ntfs_volume(128 * 1024, 4096, &blank(&[(4096, 1)]));
-    let runs = volumes::run_list(&[(1, 30)]);
-    let table = volumes::ntfs_record(true, None, 0, Some(&runs), 30 * 4096);
-    let shared: Vec<u64> = (100..120).collect();
-    let runs = volumes::run_list(&[(1, 1)]);
-    let file = volumes::ntfs_record_with_attribute_list("seed.jpg", &runs, 4096, &shared);
-    let extension = volumes::ntfs_record(false, None, 0, Some(&runs), 0);
-    for (at, record) in (4096..).step_by(RECORD).zip(0..120) {
-        let record = match record {
-            0 => &table,
-            1..100 => &file,
-            _ => &extension,
-        };
-        put(&mut volume, at, record);
+/// An NTFS volume where every deleted file names a record of its own, which
+/// holds nothing, twenty times over as the next part of its content.
+fn ntfs_repeated_parts() -> Vec<u8> {
+    let layout = NtfsLayout {
+        table: vec![(4, 25)],
+        ..NtfsLayout::default()
+    };
+    let mut volume = NtfsVolume::laid_out(128 * 1024, layout);
+    for number in (volumes::NTFS_FILE..100).step_by(2) {
+        let file = NtfsRecord::deleted("seed.jpg").list("", &[(0, number + 1); 20]);
+        volume.set(number, file);
+        let part = NtfsRecord::extension(number).part("", 0, &[], 0, 0);
+        volume.set(number + 1, part);
     }
-    volume
+    volume.into_bytes()
 }
 
 #[test]
 fn ntfs_volumes_and_records() {
-    let record = volumes::ntfs_record_resident("seed.jpg", &[7; 64]);
-    let index = volumes::ntfs_indx(&[("seed.jpg", 42), ("other.jpg", 43)]);
-    let journal = volumes::usn_journal(&[("seed.jpg", 42), ("other.jpg", 43)]);
-    let inputs = [ntfs_volume(), record, index, journal].map(Input::from);
-    withstands(read_ntfs, 1, inputs);
-    let crafted = [ntfs_repeated_table(), ntfs_shared_extensions()];
+    let record = NtfsRecord::deleted("seed.jpg").attribute(0x80, &[7; 64]);
+    let record = record.into_bytes(42, volumes::NTFS_RECORD);
+    withstands(read_ntfs, 3, [ntfs_volume().into()]);
+    let parts = [record, ntfs_index(), ntfs_journal()];
+    withstands(read_ntfs, 1, parts.map(Input::from));
+    let crafted = [ntfs_repeated_table(), ntfs_repeated_parts()];
     withstands(read_ntfs, 0, crafted.map(Input::from));
 }
 
@@ -682,7 +691,7 @@ fn whole_scans() {
     let btrfs_at = volumes::BTRFS_DATA_AT;
     let far = FilePlan::new("seed.jpg", btrfs_at, photo.len()).with_content(photo.clone());
     let inputs = [
-        volumes::ntfs_volume(128 * 1024, 4096, &file),
+        volumes::ntfs_volume(128 * 1024, &file),
         volumes::ext4_volume(128 * 1024, &file),
         fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
