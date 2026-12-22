@@ -8,6 +8,9 @@
 //! Printing lives in [`console`]; this module defines the commands and
 //! dispatches them.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 mod console;
 mod medium;
 mod results;

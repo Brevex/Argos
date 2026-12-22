@@ -12,6 +12,11 @@
 //! Stage names, counts and durations only: nothing here can name a recovered
 //! file, a path or a byte of content (A-NO-CONTENT-IN-LOGS).
 
+#![expect(
+    clippy::print_stderr,
+    reason = "a diagnostic asked for by name, kept off the protocol on stdout"
+)]
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

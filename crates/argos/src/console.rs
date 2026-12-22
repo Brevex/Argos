@@ -7,6 +7,12 @@
 //! That includes what a run shows while it is still running: the live status
 //! line a scan redraws, and the keys that pause and stop it.
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "what the terminal shows is written here and nowhere else"
+)]
+
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -11,6 +11,8 @@
 //! because they are not the same type. All arithmetic over a value a medium
 //! could have influenced is checked and returns `Option`.
 
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::error::Error;
 use std::fmt;

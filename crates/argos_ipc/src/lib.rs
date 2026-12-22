@@ -38,6 +38,9 @@
 //!
 //! Progress is pushed. No method fetches it (`A-EVENTS-NOT-POLLING`).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 pub mod dto;
 pub mod wire;
 
