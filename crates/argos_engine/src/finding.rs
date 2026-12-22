@@ -762,12 +762,6 @@ impl Finding {
             around.is_some_and(|run| run.contains(*extent))
         })
     }
-
-    /// Whether any extent overlaps `range`.
-    #[must_use]
-    pub(crate) fn intersects(&self, range: ByteRange) -> bool {
-        self.extents.iter().any(|extent| extent.overlaps(range))
-    }
 }
 
 impl fmt::Debug for Finding {
@@ -866,23 +860,21 @@ pub trait ArtifactSink {
 /// does not read like an empty one (`A-CONFIDENCE-HONEST`). The order is total
 /// over the findings' own fields, so two runs write the same manifest.
 pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange]) -> u64 {
+    let unreadable: Spans = unreadable.iter().copied().collect();
     let mut dropped_unreadable = 0_u64;
-    let mut truncated = Vec::new();
     findings.retain_mut(|finding| {
-        if finding.extents.is_empty() || finding.length() == 0 {
-            return false;
+        let whole = finding.length();
+        finding.extents = unreadable.before(&finding.extents).into();
+        if finding.length() < whole {
+            // What lies before the damage reads and is the beginning of the
+            // picture. Nothing is padded, and the length the whole should have
+            // states what is missing.
+            dropped_unreadable += 1;
+            finding.confidence = Confidence::PartialOrThumbnail;
+            finding.declared_size.get_or_insert(whole);
         }
-        if !unreadable.iter().any(|range| finding.intersects(*range)) {
-            return true;
-        }
-        // What lies before the damage is still the beginning of this image.
-        dropped_unreadable += 1;
-        if let Some(head) = head_before_damage(finding, unreadable) {
-            truncated.push(head);
-        }
-        false
+        finding.length() > 0
     });
-    findings.append(&mut truncated);
 
     findings.sort_by(|a, b| {
         a.start()
@@ -978,51 +970,6 @@ fn drop_parts(findings: &mut Vec<Finding>) {
     findings.retain(|_| is_part.next() == Some(false));
 }
 
-/// The part of `finding` before the first damage it meets, or `None` when
-/// nothing lies before it.
-///
-/// One bad sector makes the whole span of a failed read unreadable. The extents
-/// before it read cleanly and are the beginning of the picture, so they are
-/// reported at the weakest tier, with the length the whole should have. Nothing
-/// is padded (`A-CONFIDENCE-HONEST`).
-fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Finding> {
-    let first_damage = unreadable
-        .iter()
-        .filter(|range| finding.intersects(**range))
-        .map(|range| range.start.get())
-        .min()?;
-
-    let mut extents = Vec::new();
-    for extent in &finding.extents {
-        let start = extent.start.get();
-        if start >= first_damage {
-            break;
-        }
-        let len = extent.len.min(first_damage.saturating_sub(start));
-        if len == 0 {
-            break;
-        }
-        extents.push(ByteRange::new(extent.start, len));
-        // It ends here even when a later extent lies before the damage on the
-        // medium: what is kept is the beginning of the file.
-        if len < extent.len {
-            break;
-        }
-    }
-    if extents.is_empty() {
-        return None;
-    }
-
-    Some(Finding {
-        // However it was found, it is a file that stops.
-        confidence: Confidence::PartialOrThumbnail,
-        extents: extents.into_boxed_slice(),
-        // What it should have been, so that the shortfall is stated.
-        declared_size: finding.declared_size.or_else(|| Some(finding.length())),
-        ..finding.clone()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1092,6 +1039,26 @@ mod tests {
         ] {
             assert_eq!(set.before(&file(&extents)), *file(&before), "{extents:?}");
         }
+    }
+
+    #[test]
+    fn a_picture_ends_before_the_first_damage_it_meets() {
+        let damage = [ByteRange::new(ByteOffset::new(100), 10)];
+        // Its pieces are not in the order of the medium.
+        let mut findings = vec![
+            finding(Confidence::FsMetadata, &[(200, 10), (95, 10), (300, 10)]),
+            finding(Confidence::ContiguousCarve, &[(110, 10)]),
+            finding(Confidence::ContiguousCarve, &[(105, 60)]),
+        ];
+        let whole = findings[1].clone();
+
+        assert_eq!(consolidate(&mut findings, &damage), 2);
+
+        let head = Finding {
+            declared_size: Some(30),
+            ..finding(Confidence::PartialOrThumbnail, &[(200, 10), (95, 5)])
+        };
+        assert_eq!(findings, [whole, head]);
     }
 
     #[test]
