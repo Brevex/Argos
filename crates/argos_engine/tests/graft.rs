@@ -5,10 +5,12 @@
 //! enters only where a decoder's state is known and reports what it produces
 //! as the floor tier it is.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 
+use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::graft::{self, Reference};
-use argos_engine::finding::Confidence;
+use argos_engine::finding::{Confidence, Format};
 use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use.
@@ -54,6 +56,13 @@ fn a_headerless_fragment_is_recovered_as_pixels_at_the_floor_tier() {
             grafted.dimensions,
             (1024, 768),
             "the frame is the reference's, which is the fact that makes it not a file"
+        );
+        let pixels = decode_rgba(Format::Jpeg, &grafted.bytes).expect("a graft must decode");
+        let shades: HashSet<_> = pixels.rgba().as_chunks::<4>().0.iter().collect();
+        assert!(
+            shades.len() > 64,
+            "a decoded orphan must carry picture, not {} flat colours",
+            shades.len()
         );
     }
 }

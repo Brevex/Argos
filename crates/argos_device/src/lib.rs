@@ -1,53 +1,91 @@
-//! Read-only access to a medium: block devices, raw image files, and the
-//! multi-pass acquisition of one into the other.
+//! Read-only access to a medium: the disks of this machine, files holding the
+//! image of one, and the copy of the first into the second.
+//!
+//! [`Source`] is the medium being read, whichever kind it is. [`disks`] says
+//! which disks there are and which of them a path is on. [`acquire`] copies a
+//! medium that is failing before anything else reads it.
 //!
 //! This is the only crate in the workspace allowed to contain `unsafe`, and the
-//! `unsafe` is confined to the platform syscall layer. Every open is read-only at
-//! the lowest layer; no write path to a source medium exists.
+//! `unsafe` is confined to the platform files. Every open is read-only at the
+//! lowest layer, and nothing here offers a way to write to a medium.
 //!
-//! The root holds what a medium is measured in — [`Lba`], [`SectorSize`],
-//! [`Geometry`] — and how reading one fails. Positions here count sectors and
-//! nothing else does: a sector number is never mistaken for a byte offset,
-//! because they are not the same type. All arithmetic over a value a medium
-//! could have influenced is checked and returns `Option`.
+//! The root holds what a medium is measured in. Positions count sectors, and
+//! an [`Lba`] is never mistaken for a byte offset because the two are not the
+//! same type.
 
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
-use std::backtrace::{Backtrace, BacktraceStatus};
-use std::error::Error;
 use std::fmt;
-use std::io;
 
 pub mod acquire;
-pub mod class;
 pub mod disks;
-pub mod inventory;
-pub mod mount;
-pub mod naming;
 
-mod device;
+mod source;
 
-/// Everything this crate asks an operating system, one file per platform.
+/// What this crate asks an operating system, one file per system.
 ///
-/// The decisions — which node is a whole disk, what a rotational flag means,
-/// where two paths share a disk — live in [`naming`], [`class`] and [`disks`],
-/// compiled and tested on every target. Only what has to ask the system is
-/// behind `cfg`, and it is here.
+/// Each answers the same three questions: `Disk` opens and reads a disk,
+/// `list` names the disks of the machine, and `overlap` says whether a
+/// directory is on the disk being read. Whatever can be decided without asking
+/// is decided in [`disks`], which is compiled and tested on every target.
 mod platform {
     #[cfg(target_os = "linux")]
-    pub mod linux;
+    mod linux;
+    #[cfg(target_os = "linux")]
+    pub(crate) use linux::{Disk, list, overlap};
+
     #[cfg(target_os = "macos")]
-    pub(crate) mod macos;
+    mod macos;
+    #[cfg(target_os = "macos")]
+    pub(crate) use macos::{Disk, list, overlap};
+
     #[cfg(windows)]
-    pub(crate) mod windows;
+    mod windows;
+    #[cfg(windows)]
+    pub(crate) use windows::{Disk, list, overlap};
+
+    /// A system this crate does not know: images can be read, disks cannot.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    mod unknown {
+        use std::io;
+        use std::path::Path;
+
+        use crate::disks::{DeviceInfo, Overlap};
+        use crate::{DeviceClass, Geometry, TrimState};
+
+        #[derive(Debug)]
+        pub(crate) struct Disk {
+            pub(crate) geometry: Geometry,
+            pub(crate) class: DeviceClass,
+            pub(crate) trim: TrimState,
+        }
+
+        impl Disk {
+            pub(crate) fn open(_path: &Path) -> io::Result<Self> {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "disks cannot be read on this system, only image files",
+                ))
+            }
+
+            pub(crate) fn read_exact_at(&mut self, _buf: &mut [u8], _at: u64) -> io::Result<()> {
+                unreachable!("no disk opens on this system")
+            }
+        }
+
+        pub(crate) fn list() -> Vec<DeviceInfo> {
+            Vec::new()
+        }
+
+        pub(crate) fn overlap(_source: &Path, _out: &Path) -> Overlap {
+            Overlap::Unknown
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub(crate) use unknown::{Disk, list, overlap};
 }
 
-pub use class::TrimState;
-pub use device::{BlockReader, Device, DeviceError, ImageSource};
-pub use inventory::{DeviceInfo, MountPoint, ShadowCopy};
-
-#[cfg(feature = "test-util")]
-pub use device::{Ctrl, MemDisk};
+pub use source::{OpenError, ReadError, Source};
 
 /// Logical block address: a position on a medium, counted in sectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,21 +103,6 @@ impl Lba {
     pub const fn get(self) -> u64 {
         self.0
     }
-
-    /// Address `sectors` past `self`, or `None` on overflow.
-    #[must_use]
-    pub const fn checked_add(self, sectors: u64) -> Option<Self> {
-        match self.0.checked_add(sectors) {
-            Some(sector) => Some(Self(sector)),
-            None => None,
-        }
-    }
-
-    /// Byte position of the first byte of this sector, or `None` on overflow.
-    #[must_use]
-    pub const fn to_byte_offset(self, sector_size: SectorSize) -> Option<u64> {
-        self.0.checked_mul(sector_size.as_u64())
-    }
 }
 
 impl fmt::Display for Lba {
@@ -88,75 +111,30 @@ impl fmt::Display for Lba {
     }
 }
 
-/// Size of a logical sector in bytes; guarded to a power of two in
-/// `SectorSize::MIN_BYTES..=SectorSize::MAX_BYTES`.
+/// Size of a logical sector: a power of two from 512 bytes, the least any disk
+/// has, to 4,096.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SectorSize(u32);
 
 impl SectorSize {
-    /// Smallest supported logical sector size — 512 bytes, the floor for every
-    /// ATA/SCSI/NVMe block device.
-    pub(crate) const MIN_BYTES: u32 = 512;
-
-    /// Largest supported logical sector size — 4096 bytes (4Kn devices).
-    pub(crate) const MAX_BYTES: u32 = 4096;
-
-    /// Validates `bytes` as a sector size.
-    ///
-    /// # Errors
-    ///
-    /// Fails unless `bytes` is a power of two in `MIN_BYTES..=MAX_BYTES`.
-    pub fn from_u32(bytes: u32) -> Result<Self, GeometryError> {
-        if bytes.is_power_of_two() && (Self::MIN_BYTES..=Self::MAX_BYTES).contains(&bytes) {
-            Ok(Self(bytes))
+    /// A sector of `bytes`, or `None` if no disk has one that size.
+    #[must_use]
+    pub const fn new(bytes: u32) -> Option<Self> {
+        if bytes.is_power_of_two() && 512 <= bytes && bytes <= 4096 {
+            Some(Self(bytes))
         } else {
-            Err(GeometryError::new(bytes))
+            None
         }
     }
 
-    /// Like [`SectorSize::from_u32`], for values known at compile time.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bytes` is not a power of two in `MIN_BYTES..=MAX_BYTES`; in a
-    /// `const` context this is a compile error.
-    #[must_use]
-    pub const fn new(bytes: u32) -> Self {
-        assert!(
-            bytes.is_power_of_two() && bytes >= Self::MIN_BYTES && bytes <= Self::MAX_BYTES,
-            "sector size must be a power of two in 512..=4096"
-        );
-        Self(bytes)
-    }
-
-    /// The sector size in bytes.
+    /// The size in bytes.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
     }
-
-    /// The sector size in bytes, widened for offset arithmetic.
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0 as u64
-    }
 }
 
-impl fmt::Display for SectorSize {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} bytes", self.0)
-    }
-}
-
-impl TryFrom<u32> for SectorSize {
-    type Error = GeometryError;
-
-    fn try_from(bytes: u32) -> Result<Self, Self::Error> {
-        Self::from_u32(bytes)
-    }
-}
-
-/// A contiguous run of sectors: `start` inclusive, `sectors` long.
+/// A run of sectors: the first of them, and how many there are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SectorRange {
     /// First sector of the run.
@@ -175,7 +153,10 @@ impl SectorRange {
     /// First sector past the end of the run, or `None` on overflow.
     #[must_use]
     pub const fn end(self) -> Option<Lba> {
-        self.start.checked_add(self.sectors)
+        match self.start.0.checked_add(self.sectors) {
+            Some(end) => Some(Lba(end)),
+            None => None,
+        }
     }
 }
 
@@ -185,90 +166,56 @@ impl fmt::Display for SectorRange {
     }
 }
 
-/// A value could not be interpreted as valid storage geometry.
-#[derive(Debug)]
-pub struct GeometryError {
-    bytes: u32,
-    backtrace: Backtrace,
-}
-
-impl GeometryError {
-    fn new(bytes: u32) -> Self {
-        Self {
-            bytes,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    /// The rejected value.
-    #[must_use]
-    pub fn bytes(&self) -> u32 {
-        self.bytes
-    }
-
-    /// Backtrace captured where the value was rejected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for GeometryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid sector size: {} bytes (must be a power of two in {}..={})",
-            self.bytes,
-            SectorSize::MIN_BYTES,
-            SectorSize::MAX_BYTES
-        )?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for GeometryError {}
-
-/// Geometry of a medium: sector size, extent and device class.
+/// How a medium is addressed: how large its sectors are and how many it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
-    /// Logical sector size used for all addressing on this medium.
-    pub sector_size: SectorSize,
-    /// Total number of addressable sectors.
-    pub sector_count: u64,
-    /// What kind of medium this is.
-    pub class: DeviceClass,
+    sector_size: SectorSize,
+    sector_count: u64,
 }
 
 impl Geometry {
-    /// Geometry of a `class` medium with `sector_count` sectors of `sector_size`.
+    /// The whole sectors of `sector_size` that `bytes` hold.
     #[must_use]
-    pub const fn new(sector_size: SectorSize, sector_count: u64, class: DeviceClass) -> Self {
+    pub const fn new(sector_size: SectorSize, bytes: u64) -> Self {
         Self {
             sector_size,
-            sector_count,
-            class,
+            sector_count: bytes / sector_size.0 as u64,
         }
     }
 
-    /// Total capacity in bytes, or `None` on overflow.
+    /// Size of every sector.
     #[must_use]
-    pub const fn capacity_bytes(&self) -> Option<u64> {
-        self.sector_count.checked_mul(self.sector_size.as_u64())
+    pub const fn sector_size(self) -> SectorSize {
+        self.sector_size
     }
 
-    /// Whether `range` (starting at `lba`, `sectors` long) lies within the medium.
+    /// Number of sectors.
     #[must_use]
-    pub const fn contains(&self, lba: Lba, sectors: u64) -> bool {
-        match lba.get().checked_add(sectors) {
-            Some(end) => end <= self.sector_count,
-            None => false,
+    pub const fn sector_count(self) -> u64 {
+        self.sector_count
+    }
+
+    /// Bytes in all the sectors together.
+    #[must_use]
+    pub const fn capacity_bytes(self) -> u64 {
+        // No more than the bytes this was made from.
+        self.sector_count * self.sector_size.0 as u64
+    }
+
+    /// Byte position of the first sector of `range`, or `None` unless every
+    /// sector of it is on the medium.
+    #[must_use]
+    pub const fn locate(self, range: SectorRange) -> Option<u64> {
+        match range.end() {
+            Some(end) if end.0 <= self.sector_count => {
+                Some(range.start.0 * self.sector_size.0 as u64)
+            }
+            _ => None,
         }
     }
 }
 
-/// Kind of medium behind a [`BlockSource`].
+/// What kind of medium is being read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceClass {
     /// Rotational disk: sequential access dominates throughput.
@@ -281,145 +228,116 @@ pub enum DeviceClass {
     Unknown,
 }
 
+impl DeviceClass {
+    /// Class of a disk, from whether the system calls it rotational.
+    ///
+    /// `None` is a driver that declined to answer, as several USB bridges and
+    /// virtual disks do. It is never made into a guess: one way would tell the
+    /// user that the data is probably gone when it may not be, and the other
+    /// way the reverse.
+    pub(crate) const fn from_rotational(rotational: Option<bool>) -> Self {
+        match rotational {
+            Some(true) => Self::Hdd,
+            Some(false) => Self::Ssd,
+            None => Self::Unknown,
+        }
+    }
+}
+
 impl fmt::Display for DeviceClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
+        f.write_str(match self {
             Self::Hdd => "hdd",
             Self::Ssd => "ssd",
             Self::ImageFile => "image file",
             Self::Unknown => "unknown",
-        };
-        f.write_str(name)
+        })
     }
 }
 
-/// Sector-addressed, read-only access to a medium under analysis.
-///
-/// Implementations report unreadable regions as [`ReadError`]s — corruption and bad
-/// sectors are the expected operating condition, never a reason to panic — and must
-/// never fabricate data for sectors they could not read.
-pub trait BlockSource: Send {
-    /// The medium's geometry, queried once at open time.
-    fn geometry(&self) -> Geometry;
-
-    /// Reads exactly `buf.len()` bytes starting at the first byte of sector `lba`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the range lies outside the medium, when the underlying medium
-    /// reports unreadable sectors, or on an I/O fault. On error the contents of
-    /// `buf` are unspecified and must not be used.
-    ///
-    /// # Panics
-    ///
-    /// Implementations panic if `buf.len()` is zero or not a multiple of the sector
-    /// size — that is a caller bug, not a property of the medium.
-    fn read_at(&mut self, lba: Lba, buf: &mut [u8]) -> Result<(), ReadError>;
+/// Whether the medium reports the TRIM/UNMAP command as enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrimState {
+    /// The medium reports TRIM enabled: deleted blocks are likely already
+    /// zeroed by the controller.
+    Enabled,
+    /// The medium reports TRIM unavailable or disabled.
+    Disabled,
+    /// The medium did not say, or the platform has no way to ask.
+    Unknown,
 }
 
-/// A read from a [`BlockSource`] failed.
-///
-/// Carries the failed range so reports can map damage precisely; accessors expose
-/// what a caller can act on without making internal failure modes public API.
-#[derive(Debug)]
-pub struct ReadError {
-    lba: Lba,
-    sectors: u64,
-    kind: ReadErrorKind,
-    backtrace: Backtrace,
-}
-
-#[derive(Debug)]
-enum ReadErrorKind {
-    BadSector,
-    OutOfRange { sector_count: u64 },
-    Io(io::Error),
-}
-
-impl ReadError {
-    /// The medium reported the range starting at `lba` unreadable.
-    #[must_use]
-    pub fn bad_sector(lba: Lba, sectors: u64) -> Self {
-        Self::with_kind(lba, sectors, ReadErrorKind::BadSector)
-    }
-
-    /// The requested range does not fit a medium of `sector_count` sectors.
-    #[must_use]
-    pub fn out_of_range(lba: Lba, sectors: u64, sector_count: u64) -> Self {
-        Self::with_kind(lba, sectors, ReadErrorKind::OutOfRange { sector_count })
-    }
-
-    /// An I/O fault occurred while reading the range.
-    #[must_use]
-    pub fn io(lba: Lba, sectors: u64, source: io::Error) -> Self {
-        Self::with_kind(lba, sectors, ReadErrorKind::Io(source))
-    }
-
-    fn with_kind(lba: Lba, sectors: u64, kind: ReadErrorKind) -> Self {
-        Self {
-            lba,
-            sectors,
-            kind,
-            backtrace: Backtrace::capture(),
+impl TrimState {
+    /// TRIM state from a reported flag; `None` is a driver that declined.
+    pub(crate) const fn from_flag(enabled: Option<bool>) -> Self {
+        match enabled {
+            Some(true) => Self::Enabled,
+            Some(false) => Self::Disabled,
+            None => Self::Unknown,
         }
     }
-
-    /// First sector of the failed range.
-    #[must_use]
-    pub fn lba(&self) -> Lba {
-        self.lba
-    }
-
-    /// Length of the failed range in sectors.
-    #[must_use]
-    pub fn sectors(&self) -> u64 {
-        self.sectors
-    }
-
-    /// Whether the medium itself reported the sectors unreadable.
-    #[must_use]
-    pub fn is_bad_sector(&self) -> bool {
-        matches!(self.kind, ReadErrorKind::BadSector)
-    }
-
-    /// Whether the request lay outside the medium.
-    #[must_use]
-    pub fn is_out_of_range(&self) -> bool {
-        matches!(self.kind, ReadErrorKind::OutOfRange { .. })
-    }
-
-    /// Backtrace captured where the failure was detected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
 }
 
-impl fmt::Display for ReadError {
+impl fmt::Display for TrimState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "read of sectors {}..+{} failed: ",
-            self.lba, self.sectors
-        )?;
-        match &self.kind {
-            ReadErrorKind::BadSector => f.write_str("medium reports bad sector"),
-            ReadErrorKind::OutOfRange { sector_count } => {
-                write!(f, "range exceeds medium of {sector_count} sectors")
-            }
-            ReadErrorKind::Io(source) => write!(f, "i/o fault: {source}"),
-        }?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
+        f.write_str(match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        })
     }
 }
 
-impl Error for ReadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match &self.kind {
-            ReadErrorKind::Io(source) => Some(source),
-            ReadErrorKind::BadSector | ReadErrorKind::OutOfRange { .. } => None,
+/// Whether a medium is still expected to hold what was deleted from it.
+///
+/// After TRIM a solid-state controller returns zeros for the blocks a deletion
+/// released. A solid-state disk with TRIM off, which is usual behind a USB
+/// bridge, keeps them exactly as a spinning one does.
+pub(crate) fn expects_deleted_content(class: DeviceClass, trim: TrimState) -> bool {
+    match class {
+        // A platter has no controller that erases behind a deletion. One that
+        // reports discard support is a virtual or mapped device.
+        DeviceClass::Hdd | DeviceClass::ImageFile => true,
+        // TRIM is on nearly everywhere, so silence is not evidence it is off.
+        DeviceClass::Ssd => trim == TrimState::Disabled,
+        // Discard support is then the only evidence there is.
+        DeviceClass::Unknown => trim != TrimState::Enabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceClass, TrimState, expects_deleted_content};
+
+    #[test]
+    fn a_driver_that_declines_leaves_the_class_unknown() {
+        assert_eq!(DeviceClass::from_rotational(Some(true)), DeviceClass::Hdd);
+        assert_eq!(DeviceClass::from_rotational(Some(false)), DeviceClass::Ssd);
+        assert_eq!(DeviceClass::from_rotational(None), DeviceClass::Unknown);
+    }
+
+    #[test]
+    fn an_ssd_with_trim_off_still_expects_its_deleted_content() {
+        let ssd = |trim| expects_deleted_content(DeviceClass::Ssd, trim);
+        assert!(ssd(TrimState::Disabled));
+        assert!(!ssd(TrimState::Enabled));
+        assert!(!ssd(TrimState::Unknown));
+    }
+
+    #[test]
+    fn a_rotational_disk_always_expects_its_deleted_content() {
+        for trim in [TrimState::Enabled, TrimState::Disabled, TrimState::Unknown] {
+            for class in [DeviceClass::Hdd, DeviceClass::ImageFile] {
+                assert!(expects_deleted_content(class, trim), "{class} {trim}");
+            }
         }
+    }
+
+    #[test]
+    fn an_unknown_class_only_warns_on_evidence() {
+        let unknown = |trim| expects_deleted_content(DeviceClass::Unknown, trim);
+        assert!(unknown(TrimState::Unknown));
+        assert!(unknown(TrimState::Disabled));
+        assert!(!unknown(TrimState::Enabled));
     }
 }

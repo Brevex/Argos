@@ -1,28 +1,17 @@
-//! The Windows syscall layer: `CreateFileW` on `\\.\PhysicalDriveN`, disk
-//! geometry and storage-property ioctls, and enumeration from the device
-//! namespace and the volume list.
+//! Windows: disks through `CreateFileW` on `\\.\PhysicalDriveN`, their storage
+//! ioctls, and the volumes that are on them.
 //!
-//! Two `unsafe` surfaces on the read path, both one call wide: opening the
-//! handle, and `DeviceIoControl`. Everything after the open goes through a
-//! `File` built from the owned handle, so the read path is ordinary safe Rust —
-//! exactly as the Linux HAL reads through `read_exact_at`.
+//! The `unsafe` is what opens a handle, asks a driver and walks the volumes.
+//! From there on a disk is a `File`, and reading it is safe code.
 //!
-//! The read handle is opened `GENERIC_READ` with no write access requested.
-//! There is no write path here to review (A-READ-ONLY).
-//!
-//! Enumeration is two walks that meet in the middle. `\\.\PhysicalDriveN` is
-//! probed for the disks; `FindFirstVolumeW` walks the volumes, and each
-//! volume's disk extents say which physical drive it sits on. Joining them is
-//! what lets a scan of `\\.\PhysicalDrive0` know that `C:` is mounted on it and
-//! warn accordingly. Every handle on that path is opened with **no access
-//! rights at all** — `0` for `dwDesiredAccess`, which Windows documents as a
-//! query-only handle. That is what lets an unprivileged user list their disks:
-//! asking for `GENERIC_READ` on a physical drive requires Administrator, and a
-//! listing that needed elevation would be a listing nobody could get before
-//! deciding to elevate.
+//! Listing goes two ways that meet: the drives are tried one by one, and the
+//! volumes say which drives they are on. That is how a scan of
+//! `\\.\PhysicalDrive0` can tell that `C:` is mounted on it. Those handles are
+//! opened with **no access rights at all**, which Windows documents as enough
+//! to ask questions. Reading a drive takes an administrator, and a list that
+//! did would be one nobody could see before deciding to become one.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -46,139 +35,57 @@ use windows_sys::Win32::System::Ioctl::{
 };
 use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 
-use crate::class::{self, TrimState};
-use crate::device::{DeviceError, aligned_slice};
-use crate::disks::{Overlap, is_own_share, windows_mount_point};
-use crate::inventory::{DeviceInfo, MountPoint};
-use crate::naming::{self, NodeKind};
-use crate::{DeviceClass, Geometry, Lba, ReadError, SectorSize};
+use crate::disks::{
+    self, DeviceInfo, MountPoint, NodeKind, Overlap, is_own_share, windows_drive,
+    windows_drive_index, windows_mount_point,
+};
+use crate::source::Buffer;
+use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
 /// A physical drive opened `GENERIC_READ`, unbuffered.
 ///
-/// `FILE_FLAG_NO_BUFFERING` is the counterpart of Linux' `O_DIRECT`: a
-/// full-surface sweep must not evict the machine's page cache, and must not be
-/// served pages some other process happened to have read. It obliges every
-/// read to be sector-aligned in both offset and length, which the bounce
-/// buffer below provides.
-pub(crate) struct Native {
+/// `FILE_FLAG_NO_BUFFERING` is what `O_DIRECT` is on Linux: a sweep of the
+/// whole surface must not push everything else out of the system's cache, nor
+/// be handed what another program happened to read.
+#[derive(Debug)]
+pub(crate) struct Disk {
     file: File,
-    geometry: Geometry,
-    trim: TrimState,
-    /// Reused bounce buffer providing the alignment unbuffered I/O requires.
-    bounce: Vec<u8>,
+    pub(crate) geometry: Geometry,
+    pub(crate) class: DeviceClass,
+    pub(crate) trim: TrimState,
+    /// Where reads land, since unbuffered ones need memory aligned to a sector.
+    buffer: Buffer,
 }
 
-/// Manual, redacting impl: `bounce` holds raw bytes read off the evidence
-/// medium after any read; its content must never render (A-NO-CONTENT-IN-LOGS).
-impl std::fmt::Debug for Native {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Native")
-            .field("file", &self.file)
-            .field("geometry", &self.geometry)
-            .field("trim", &self.trim)
-            // Deliberately the length and not the bytes.
-            .field("bounce_len", &self.bounce.len())
-            .finish()
-    }
-}
-
-impl Native {
-    pub(crate) fn open(path: &Path) -> Result<Self, DeviceError> {
-        let text = path.to_string_lossy();
-        // A path with no device-namespace convention is not something to open
-        // and hope: an image file belongs to `ImageSource`, and a drive letter
-        // would scan one partition while reporting a whole-disk recovery.
-        //
-        // Shadow copies are the other thing worth opening here. They live in
-        // their own namespace rather than under `\\.\`, so `windows_node_kind`
-        // does not recognise them — and without this they would every one be
-        // refused, which would make the snapshots the `devices` listing
-        // advertises impossible to actually scan.
-        let known = naming::windows_node_kind(&text).is_some()
-            || crate::inventory::shadow_copy_index(&text).is_some();
-        if !known {
-            return Err(DeviceError::not_block_device(path));
-        }
-
-        let file = open_read_only(path)?;
-        let bytes = length_bytes(&file).map_err(|source| DeviceError::geometry(path, source))?;
-        let sector_bytes =
-            logical_sector_bytes(&file).map_err(|source| DeviceError::geometry(path, source))?;
-        let sector_size = SectorSize::from_u32(sector_bytes).map_err(|_unusable| {
-            DeviceError::geometry(
-                path,
-                io::Error::other(format!(
-                    "the storage driver reported an unusable logical sector size: {sector_bytes}"
-                )),
-            )
-        })?;
-
-        // Neither property query is required to succeed: several USB bridges
-        // and every virtual disk decline them, and an unanswered query means
-        // `Unknown`, never a guess.
-        let class = class::from_seek_penalty(seek_penalty(&file));
-        let trim = TrimState::from_flag(trim_enabled(&file));
-
-        Ok(Self {
-            file,
-            geometry: Geometry::new(sector_size, bytes / sector_size.as_u64(), class),
-            trim,
-            bounce: Vec::new(),
-        })
-    }
-
-    pub(crate) fn geometry(&self) -> Geometry {
-        self.geometry
-    }
-
-    pub(crate) fn trim(&self) -> TrimState {
-        self.trim
-    }
-
-    pub(crate) fn read_at(&mut self, lba: Lba, buf: &mut [u8]) -> Result<(), ReadError> {
-        let sector_bytes = self.geometry.sector_size.get() as usize;
-        assert!(
-            !buf.is_empty() && buf.len().is_multiple_of(sector_bytes),
-            "read buffer of {} bytes is not a non-zero multiple of the sector size {}",
-            buf.len(),
-            self.geometry.sector_size
-        );
-        let sectors = (buf.len() / sector_bytes) as u64;
-
-        if !self.geometry.contains(lba, sectors) {
-            return Err(ReadError::out_of_range(
-                lba,
-                sectors,
-                self.geometry.sector_count,
+impl Disk {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        if !disks::is_device(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "it is not a disk",
             ));
         }
-        let offset = lba
-            .to_byte_offset(self.geometry.sector_size)
-            .unwrap_or_else(|| {
-                panic!(
-                    "byte offset of sector {lba} at {} overflowed although the range was checked \
-                     against the geometry",
-                    self.geometry.sector_size
-                )
-            });
-
-        // Unbuffered reads need an aligned buffer; the caller's makes no such
-        // promise, so read into an aligned bounce buffer and copy out.
-        let aligned = aligned_slice(&mut self.bounce, buf.len(), sector_bytes);
-        let result =
-            read_exact_at(&self.file, aligned, offset).map(|()| buf.copy_from_slice(aligned));
-
-        result.map_err(|source| {
-            // `ERROR_CRC` (23) and `ERROR_SECTOR_NOT_FOUND` (27) are what a
-            // failing medium reports; everything else is an I/O fault the
-            // report keeps separate.
-            const ERROR_CRC: i32 = 23;
-            const ERROR_SECTOR_NOT_FOUND: i32 = 27;
-            match source.raw_os_error() {
-                Some(ERROR_CRC | ERROR_SECTOR_NOT_FOUND) => ReadError::bad_sector(lba, sectors),
-                _ => ReadError::io(lba, sectors, source),
-            }
+        let file = File::from(open_handle(path, GENERIC_READ, FILE_FLAG_NO_BUFFERING)?);
+        let reported = logical_sector_bytes(&file)?;
+        let sector_size = SectorSize::new(reported)
+            .ok_or_else(|| io::Error::other(format!("its sectors are of {reported} bytes")))?;
+        Ok(Self {
+            geometry: Geometry::new(sector_size, length_bytes(&file)?),
+            // Several USB bridges and every virtual disk leave these two
+            // unanswered. A seek penalty is what a rotational disk has.
+            class: DeviceClass::from_rotational(seek_penalty(&file)),
+            trim: TrimState::from_flag(trim_enabled(&file)),
+            file,
+            buffer: Buffer::default(),
         })
+    }
+
+    pub(crate) fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let sector_bytes = self.geometry.sector_size().get() as usize;
+        let aligned = self.buffer.aligned(buf.len(), sector_bytes);
+        read_exact_at(&self.file, aligned, offset)?;
+        buf.copy_from_slice(aligned);
+        Ok(())
     }
 }
 
@@ -208,21 +115,21 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
-/// Opens `path` for reading only, unbuffered.
+/// Opens what exists at `path` with the rights of `access`, which are to read
+/// or none at all.
 ///
-/// `FILE_SHARE_READ | FILE_SHARE_WRITE` is required rather than permissive:
-/// Windows keeps a handle on any disk carrying a mounted volume, and refusing
-/// to share would make every scan of a live system fail. Sharing *write* does
-/// not grant Argos write access — the handle is `GENERIC_READ`.
-fn open_read_only(path: &Path) -> Result<File, DeviceError> {
-    let wide: Vec<u16> = OsStr::new(path)
+/// `FILE_SHARE_WRITE` is no right of this handle. Windows holds every disk with
+/// a mounted volume open for writing, and refusing to share would make every
+/// scan of a live system fail.
+fn open_handle(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> {
+    let wide: Vec<u16> = path
+        .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-
     // SAFETY: `wide` is a null-terminated UTF-16 string that outlives the
     // call, which is `CreateFileW`'s only requirement of the name. Every other
-    // argument is a constant or null; the security-attributes and template
+    // argument is a number or null; the security-attributes and template
     // parameters are null, which the API documents as "defaults, no
     // inheritance". The call returns an owned handle or the sentinel, and
     // nothing is retained by the OS beyond the handle we take ownership of
@@ -230,24 +137,22 @@ fn open_read_only(path: &Path) -> Result<File, DeviceError> {
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING,
+            flags,
             std::ptr::null_mut(),
         )
     };
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-        return Err(DeviceError::open(path, io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
-
     // SAFETY: `raw` is a valid, exclusively-owned handle that `CreateFileW`
     // just returned and that nothing else holds; the sentinel and null were
     // rejected above. Ownership transfers to `OwnedHandle`, which closes it
     // exactly once on drop.
-    let owned = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    Ok(File::from(owned))
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
 }
 
 /// Total addressable length of the device behind `file`, in bytes.
@@ -405,11 +310,10 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
     let volumes = read_volumes();
     let mut found = Vec::new();
     for index in 0..MAX_PHYSICAL_DRIVE {
-        let path = PathBuf::from(naming::windows_physical_drive(index));
-        let Some(handle) = query_handle(&path) else {
+        let path = windows_drive(index);
+        if query_handle(&path).is_none() {
             continue;
-        };
-        drop(handle);
+        }
         found.push(DeviceInfo {
             mounts: volumes
                 .iter()
@@ -436,10 +340,9 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 }
 
 pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
-    let source = source.to_string_lossy();
-    let medium = match naming::windows_drive_index(&source) {
+    let medium = match windows_drive_index(source) {
         Some(index) => vec![index],
-        None => volume_disks(&source),
+        None => volume_disks(source),
     };
     let out = out.to_string_lossy();
     let (destination, complete) = if let Some(share) = out.strip_prefix(r"\\?\UNC\") {
@@ -465,18 +368,14 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
 
 /// The paths that open the drives numbered `indices`.
 fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
-    indices
-        .iter()
-        .map(|index| PathBuf::from(naming::windows_physical_drive(*index)))
-        .collect()
+    indices.iter().map(|index| windows_drive(*index)).collect()
 }
 
 /// Whether drive `index` is an image file attached as one.
 ///
 /// Its file is on another drive, and this query does not say which.
 fn is_image(index: u32) -> bool {
-    let path = PathBuf::from(naming::windows_physical_drive(index));
-    let Some(handle) = query_handle(&path).map(File::from) else {
+    let Some(handle) = query_handle(&windows_drive(index)) else {
         return false;
     };
     let mut reply = [0_u8; size_of::<STORAGE_DEVICE_DESCRIPTOR>()];
@@ -498,31 +397,9 @@ struct Volume {
     read_only: bool,
 }
 
-/// Opens `path` for querying only: no read, no write, no access at all.
-fn query_handle(path: &std::path::Path) -> Option<OwnedHandle> {
-    let wide = wide(&path.to_string_lossy());
-    // SAFETY: `wide` is a null-terminated UTF-16 string outliving the call.
-    // `dwDesiredAccess` is zero — the documented query-only handle, which
-    // grants neither read nor write. The security-attributes and template
-    // parameters are null, which the API documents as defaults. The returned
-    // handle is taken into an `OwnedHandle` below, which closes it once.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-        return None;
-    }
-    // SAFETY: `raw` is a valid handle `CreateFileW` just returned and nothing
-    // else holds; the sentinel and null were rejected above.
-    Some(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+/// Opens `path` to ask questions of it: no read, no write, no access at all.
+fn query_handle(path: &Path) -> Option<File> {
+    open_handle(path, 0, 0).ok().map(File::from)
 }
 
 /// Every volume the OS knows, with its disks and mount points.
@@ -564,21 +441,18 @@ fn describe_volume(name: &[u16]) -> Option<Volume> {
 
     // `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` needs the name without its
     // trailing backslash; `GetVolumePathNamesForVolumeNameW` needs it with.
-    let device_name = text.trim_end_matches('\\').to_owned();
-    let disks = volume_disks(&device_name);
+    let disks = volume_disks(Path::new(text.trim_end_matches('\\')));
     Some(Volume {
         mount_points: volume_mount_points(&text),
         read_only: volume_is_read_only(&text),
         name: text,
         disks,
-        // `read_only` and `mount_points` are set above; the struct order is
-        // for readability, not initialisation order.
     })
 }
 
-/// Physical drive indices the volume at `device_name` occupies.
-fn volume_disks(device_name: &str) -> Vec<u32> {
-    let Some(handle) = query_handle(std::path::Path::new(device_name)) else {
+/// Physical drive indices the volume at `path` occupies.
+fn volume_disks(path: &Path) -> Vec<u32> {
+    let Some(handle) = query_handle(path) else {
         return Vec::new();
     };
 

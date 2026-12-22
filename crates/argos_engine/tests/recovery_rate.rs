@@ -24,7 +24,8 @@
 use std::fmt::Write as _;
 
 use argos_engine::carve::Scratch;
-use argos_engine::carve::reassemble::{self, Candidate, Cost, Limits};
+use argos_engine::carve::blocks::classify;
+use argos_engine::carve::reassemble::{self, Cost, Limits};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
@@ -99,7 +100,7 @@ impl Case {
             let blocks = self.candidate_blocks();
             let walk = reassemble::parallel_unique_path(
                 &mut src,
-                &[broken],
+                broken,
                 &blocks,
                 &[],
                 medium_len,
@@ -108,10 +109,7 @@ impl Case {
             )
             .expect("in-memory read");
             spent.merge(walk.cost);
-            walk.assembled
-                .into_iter()
-                .next()
-                .map(|(_, reassembly)| reassembly)
+            walk.reassembly
         });
         let Some(recovered) = recovered else {
             return (None, spent);
@@ -126,16 +124,13 @@ impl Case {
         (Some(bytes), spent)
     }
 
-    fn candidate_blocks(&self) -> Vec<Candidate> {
+    fn candidate_blocks(&self) -> Vec<ByteOffset> {
         self.layout
             .disk
             .chunks(BLOCK)
             .enumerate()
-            .map(|(index, block)| Candidate {
-                start: ByteOffset::new((index * BLOCK) as u64),
-                profile: argos_engine::carve::blocks::classify(block),
-            })
-            .filter(|candidate| candidate.profile.class.can_hold_image_data())
+            .filter(|(_, block)| classify(block).class.can_hold_image_data())
+            .map(|(index, _)| ByteOffset::new((index * BLOCK) as u64))
             .collect()
     }
 }
@@ -165,7 +160,7 @@ impl Rate {
     /// matches it by spending everything does not. `None` when nothing was
     /// recovered, because a cost per recovery needs a recovery.
     fn per_recovery(&self) -> Option<u64> {
-        (self.recovered > 0).then(|| u64::from(self.cost.hypotheses) / self.recovered as u64)
+        (self.recovered > 0).then(|| self.cost.hypotheses / self.recovered as u64)
     }
 }
 

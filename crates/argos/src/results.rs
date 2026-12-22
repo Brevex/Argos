@@ -178,7 +178,7 @@ pub fn run(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> 
         // extents the record carries — so it is reported as omitted rather
         // than as damage.
         let Some(name) = record.name.clone() else {
-            exported.omitted.push(record.sha256.clone());
+            exported.omitted.push(record.sha256.to_string());
             continue;
         };
         let source = from.join(&name);
@@ -208,26 +208,18 @@ pub fn run(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> 
     // The destination gets a manifest of exactly what landed in it — an export
     // that carried the whole session's manifest would describe artifacts that
     // are not there.
+    //
+    // What describes the run rather than its files stays, and stays true of a
+    // subset: a reader of the export still needs to know that the scan omitted
+    // eleven thousand artifacts under its floor, and which volumes it found
+    // them among (A-CONFIDENCE-HONEST). A fragmentation point and a lost file
+    // are places on the source medium and no file at all, so they stay with
+    // the session that can still reach that medium.
     let subset = Manifest {
-        tool_version: manifest.tool_version.clone(),
-        source: manifest.source.clone(),
-        scan_state: manifest.scan_state.clone(),
-        rejected_candidates: manifest.rejected_candidates,
-        unreadable: manifest.unreadable.clone(),
-        triage: manifest.triage.clone(),
-        // Both describe the run that produced these files rather than the
-        // files, and both stay true of a subset: a reader of the export still
-        // needs to know the scan omitted eleven thousand artifacts under its
-        // floor, and which volumes it found them among (A-CONFIDENCE-HONEST).
-        coverage: manifest.coverage.clone(),
-        volumes: manifest.volumes.clone(),
-        // An export describes the files it carried, and a fragmentation point
-        // is a place on the source medium rather than a file. It stays with
-        // the session that can still reach that medium. So does a lost file,
-        // which is a place on that medium and no file at all.
         fragmentation: Vec::new(),
         lost_files: Vec::new(),
         artifacts: kept,
+        ..manifest
     };
     subset
         .write(to)
@@ -266,7 +258,7 @@ fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a
         let matched: Vec<&ArtifactRecord> = manifest
             .artifacts
             .iter()
-            .filter(|record| record.sha256.starts_with(&hash))
+            .filter(|record| record.sha256.to_string().starts_with(&hash))
             .collect();
         match matched.as_slice() {
             [record] => chosen.push(record),
@@ -276,7 +268,7 @@ fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a
                 several.len(),
                 several
                     .iter()
-                    .map(|record| record.sha256.as_str())
+                    .map(|record| record.sha256.to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -294,7 +286,7 @@ fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a
 }
 
 /// Copies `from` to `to`, returning the SHA-256 of what was copied.
-fn copy_verified(from: &Path, to: &Path) -> anyhow::Result<String> {
+fn copy_verified(from: &Path, to: &Path) -> anyhow::Result<Digest> {
     let mut input = File::open(from).with_context(|| format!("cannot read {}", from.display()))?;
     let mut output = File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
     let mut hasher = Sha256::new();
@@ -310,7 +302,7 @@ fn copy_verified(from: &Path, to: &Path) -> anyhow::Result<String> {
         std::io::Write::write_all(&mut output, &buf[..read])
             .with_context(|| format!("cannot write {}", to.display()))?;
     }
-    Ok(Digest::new(hasher.finalize().into()).to_string())
+    Ok(Digest::new(hasher.finalize().into()))
 }
 
 /// Copies one preview file, keeping its position relative to the session
@@ -346,42 +338,19 @@ fn copy_preview(from: &Path, to: &Path, relative: &str) -> std::io::Result<()> {
 /// computes it from the same four facts it then writes down.
 #[must_use]
 pub fn standing_of(record: &ArtifactRecord) -> Standing {
-    if let Some(recorded) = record
-        .standing
-        .as_deref()
-        .and_then(|text| text.parse::<Standing>().ok())
-    {
-        return recorded;
-    }
-
-    // The picture's measured size, falling back to what its metadata declares
-    // when the decode produced nothing — exactly as the export filter does.
-    let pixels = match (
-        record.width.or(record.declared_width),
-        record.height.or(record.declared_height),
-    ) {
-        (Some(width), Some(height)) => Some((width, height)),
-        _ => None,
-    };
-    let evidence = Evidence {
-        pixels,
-        camera_named: record.camera_make.is_some() || record.camera_model.is_some(),
-        dated: record.taken.is_some(),
-        same_size_neighbours: record.same_size_neighbours,
-    };
-    triage::standing(&evidence)
-}
-
-/// Sort order of a record's standing, strongest last.
-#[must_use]
-pub fn rank(record: &ArtifactRecord) -> u8 {
-    match standing_of(record) {
-        Standing::CacheNeighbour => 0,
-        Standing::Unremarkable => 1,
-        Standing::PhotographSized => 2,
-        Standing::Dated => 3,
-        Standing::CameraNamed => 4,
-    }
+    record.standing.unwrap_or_else(|| {
+        triage::standing(&Evidence {
+            // The picture's measured size, falling back to what its metadata
+            // declares when no frame header gave one.
+            pixels: record
+                .width
+                .or(record.declared_width)
+                .zip(record.height.or(record.declared_height)),
+            camera_named: record.camera_make.is_some() || record.camera_model.is_some(),
+            dated: record.taken.is_some(),
+            same_size_neighbours: record.same_size_neighbours,
+        })
+    })
 }
 
 /// Long side of a record's picture, zero when nothing said what it was.
@@ -421,8 +390,8 @@ pub fn ordered(
     };
     let mut chosen: Vec<&ArtifactRecord> = manifest.artifacts.iter().filter(admits).collect();
     chosen.sort_by(|left, right| {
-        rank(right)
-            .cmp(&rank(left))
+        standing_of(right)
+            .cmp(&standing_of(left))
             .then(long_side(right).cmp(&long_side(left)))
             .then(right.length.cmp(&left.length))
             .then(left.sha256.cmp(&right.sha256))

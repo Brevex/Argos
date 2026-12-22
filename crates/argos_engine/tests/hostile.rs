@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use argos_engine::carve::graft::Reference;
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Candidate, Limits, Reassembly};
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format};
 use argos_engine::fixture::volumes::{self, FilePlan};
@@ -66,9 +66,9 @@ fn check_files(files: &[DeletedFile], medium: &[u8]) {
 
 fn read_partitions(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let tables = fs::volumes::partition_tables(src, medium.len() as u64).expect("read");
-    assert!(tables.partitions.len() <= 1024, "more slots than are read");
-    assert!(tables.partitions.iter().all(|slot| slot.range.len > 0));
+    let partitions = fs::volumes::partition_tables(src, medium.len() as u64).expect("read");
+    assert!(partitions.len() <= 1024, "more slots than are read");
+    assert!(partitions.iter().all(|partition| partition.len > 0));
 }
 
 #[test]
@@ -89,8 +89,15 @@ fn read_ntfs(medium: &[u8]) {
     assert!(ntfs::indx_names(medium).len() <= medium.len() / 16);
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
+    let geometry = ntfs::Ntfs {
+        volume_offset: START,
+        cluster_bytes: 4096,
+        mft_offset: START,
+        record_size: 1024,
+        volume_bytes: whole.len,
+    };
     let mut census = ntfs::Census::default();
-    let orphans = ntfs::orphan_scan(src, whole, START, 4096, &mut census).expect("read");
+    let orphans = geometry.orphan_scan(src, whole, &mut census).expect("read");
     check_files(&orphans, medium);
     let lost = ntfs::orphan_records(src, whole, &mut census).expect("read");
     assert_eq!(
@@ -100,7 +107,7 @@ fn read_ntfs(medium: &[u8]) {
     );
     assert!(census.seen >= census.valid && census.valid >= census.in_use);
 
-    let _ = ntfs::locate(src, START).expect("read");
+    let _ = ntfs::Ntfs::locate(src, START).expect("read");
     let Some(volume) = ntfs::Ntfs::open(src, START).expect("read") else {
         return;
     };
@@ -388,7 +395,7 @@ fn read_jpeg(bytes: &[u8]) {
     );
     assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
 
-    let _ = carve::metadata(bytes);
+    let _ = jpeg::metadata(bytes);
     if let Ok(reference) = Reference::read(bytes) {
         assert!(reference.graft(bytes).len() >= reference.prefix().len());
     }
@@ -431,7 +438,7 @@ fn jpeg_streams() {
 fn read_exif(tiff: &[u8]) {
     let _ = jpeg::exif::metadata(tiff);
     if let Some(found) = jpeg::exif::thumbnail(tiff) {
-        assert!(found.offset + found.length <= tiff.len(), "{found:?}");
+        assert!(!found.is_empty() && found.end <= tiff.len(), "{found:?}");
     }
 }
 
@@ -527,8 +534,6 @@ fn read_block(block: &[u8]) {
     let profile = blocks::classify(block);
     assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
     assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
-    let points = reassemble::restart_points(block, START);
-    assert!(points.iter().all(|at| at.get() <= block.len() as u64));
 }
 
 #[test]
@@ -577,32 +582,20 @@ fn read_fragments(medium: &[u8]) {
             decoded_end: break_at,
         });
     }
-    let candidates: Vec<Candidate> = medium
-        .as_chunks::<{ blocks::BLOCK_BYTES }>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, block)| Candidate {
-            start: ByteOffset::new((index * blocks::BLOCK_BYTES) as u64),
-            profile: blocks::classify(block),
-        })
+    let candidates: Vec<ByteOffset> = (0..medium.len() / blocks::BLOCK_BYTES)
+        .map(|index| ByteOffset::new((index * blocks::BLOCK_BYTES) as u64))
         .collect();
     for header in broken {
         let src = &mut Metered::new(medium);
         let gap = reassemble::bifragment(src, header, len, limits, scratch);
         let src = &mut Metered::new(medium);
-        let one = std::slice::from_ref(&header);
         let walk =
-            reassemble::parallel_unique_path(src, one, &candidates, &[], len, limits, scratch);
+            reassemble::parallel_unique_path(src, header, &candidates, &[], len, limits, scratch);
         let (Ok(gap), Ok(walk)) = (gap, walk) else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
         };
-        for found in gap
-            .reassembly
-            .iter()
-            .chain(walk.assembled.iter().map(|(_, found)| found))
-        {
+        for found in gap.reassembly.iter().chain(&walk.reassembly) {
             check_reassembly(found, header.format, medium);
         }
     }
@@ -664,7 +657,7 @@ fn read_everything(medium: &[u8]) {
         .expect("a scan that ends");
     for artifact in sink.artifacts() {
         let mut held = Vec::new();
-        for extent in &artifact.extents {
+        for extent in &artifact.finding.extents {
             let start = usize::try_from(extent.start.get()).expect("an offset");
             let len = usize::try_from(extent.len).expect("a length");
             held.extend_from_slice(&medium[start..][..len]);

@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use argos_engine::finding::ByteOffset;
-use argos_engine::manifest::Manifest;
+use argos_engine::fs::{FsKind, Origin};
+use argos_engine::manifest::{Ceiling, Manifest, TriageStatus};
+use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, ScanSession, Unit};
 
 use crate::scan::Notice;
@@ -140,7 +142,7 @@ pub fn acquired(report: &argos_device::acquire::Report) {
 
 /// Prints the media this machine exposes, and the shadow copies it holds.
 pub fn devices() {
-    let devices = argos_device::inventory::list();
+    let devices = argos_device::disks::list();
     if devices.is_empty() {
         println!(
             "no media found. Argos can still scan a raw image file, or a device path given \
@@ -150,8 +152,8 @@ pub fn devices() {
     }
     for device in &devices {
         let kind = match device.kind {
-            argos_device::naming::NodeKind::WholeDisk => "disk",
-            argos_device::naming::NodeKind::Partition => "partition",
+            argos_device::disks::NodeKind::WholeDisk => "disk",
+            argos_device::disks::NodeKind::Partition => "partition",
         };
         print!("{:<24} {kind:<9}", device.path.display());
         match device.capacity_bytes {
@@ -171,7 +173,7 @@ pub fn devices() {
         }
     }
 
-    let shadows = argos_device::inventory::shadow_copies();
+    let shadows = argos_device::disks::shadow_copies();
     if !shadows.is_empty() {
         println!();
         println!(
@@ -192,29 +194,30 @@ pub fn devices() {
               scatter the output format across functions without making any of it clearer"
 )]
 pub fn summarize(report: &ScanReport) {
+    let coverage = &report.coverage;
     println!("state     {}", report.state);
-    println!("scanned   {} bytes", report.bytes_swept);
+    println!("scanned   {} bytes", coverage.bytes_swept);
     println!("recovered {} artifacts", report.artifacts);
     println!(
         "rejected  {} candidates that failed validation",
         report.rejected_candidates
     );
-    if report.reassembly_attempted > 0 {
+    if coverage.reassembly_attempted > 0 {
         println!(
             "reassembled {} images from {} fragmented candidates",
-            report.reassembled, report.reassembly_attempted
+            coverage.reassembled, coverage.reassembly_attempted
         );
     }
-    if report.ceilings.reassembly_decodes {
+    if coverage.ceilings.contains(&Ceiling::ReassemblyBudget) {
         println!(
             "budget    reassembly ran out of its decode budget; candidates were left \
              untried and the medium may hold more"
         );
     }
-    if report.duplicates > 0 {
+    if coverage.duplicates > 0 {
         println!(
             "duplicate {} artifacts collapsed by content hash",
-            report.duplicates
+            coverage.duplicates
         );
     }
     if report.previews_written > 0 || report.previews_failed > 0 {
@@ -231,63 +234,60 @@ pub fn summarize(report: &ScanReport) {
             );
         }
     }
-    if let Some(model) = report.triage_model {
+    if let Some(model) = &report.triage.model_version {
         let photographs = report
-            .triage
+            .annotations
             .iter()
-            .filter_map(|outcome| outcome.score)
-            .filter(|score| score.label == argos_engine::triage::TriageLabel::Photograph)
+            .filter_map(|annotation| annotation.score)
+            .filter(|score| score.label == TriageLabel::Photograph)
             .count();
         let near_duplicates = report
-            .triage
+            .annotations
             .iter()
-            .filter(|outcome| outcome.near_duplicate_of.is_some())
+            .filter(|annotation| annotation.near_duplicate_of.is_some())
             .count();
         println!(
             "triage    {photographs} of {} scored artifacts look like photographs \
-             ({near_duplicates} near-duplicates), model {}",
-            report.triage_scored, model.version
+             ({near_duplicates} near-duplicates), model {model}",
+            report.triage.scored
         );
         println!("          labels order the results; every artifact above is in the manifest");
-        if report.triage_unscored > 0 {
+        if report.triage.unscored > 0 {
             println!(
                 "          {} artifacts could not be scored and are reported unlabelled",
-                report.triage_unscored
+                report.triage.unscored
             );
-        }
-        if report.triage_degraded {
-            println!("          the classifier failed partway; artifacts after it are unlabelled");
         }
     }
     if !report.volumes.is_empty() {
         let residual = report
             .volumes
             .iter()
-            .filter(|volume| volume.origin == argos_engine::fs::Origin::Residual)
+            .filter(|volume| volume.origin == Origin::Residual)
             .count();
         println!(
             "volumes   {} found ({residual} left by earlier formats)",
             report.volumes.len()
         );
     }
-    if report.journal_deletions > 0 {
+    if coverage.journal_deletions > 0 {
         println!(
             "journal   {} deletions read from change journals; artifacts sharing one moment \
              were removed in one action",
-            report.journal_deletions
+            coverage.journal_deletions
         );
     }
-    if report.unattributed_residue > 0 {
+    if coverage.unattributed_residue > 0 {
         println!(
             "residue   {} orphaned metadata regions could not be tied to a volume, so \
              their extents were not resolved",
-            report.unattributed_residue
+            coverage.unattributed_residue
         );
     }
     // What the regions held, against what came back from them. A recovery
     // count with no denominator cannot say whether a thin result is a thin
     // medium or a stage that failed on it (A-CONFIDENCE-HONEST).
-    let census = report.orphan_census;
+    let census = &coverage.residue_census;
     if census.seen > 0 {
         println!(
             "records   {} orphaned metadata records read, {} intact; of those {} still \
@@ -299,11 +299,11 @@ pub fn summarize(report: &ScanReport) {
              ({} name an image file)",
             census.resident, census.non_resident, census.image_named
         );
-        if report.metadata_unconfirmed > 0 {
+        if coverage.metadata_unconfirmed > 0 {
             println!(
                 "          {} claims pointed at bytes that are not the file they name; \
                  nothing was reported for them",
-                report.metadata_unconfirmed
+                coverage.metadata_unconfirmed
             );
         }
     }
@@ -333,43 +333,43 @@ pub fn summarize(report: &ScanReport) {
             report.unreadable.len()
         );
     }
-    if report.ceilings.detection {
+    if coverage.ceilings.contains(&Ceiling::Detection) {
         println!(
             "capped    the surface held more signature or anchor matches than one scan \
              reports; results are incomplete"
         );
     }
-    if report.unrecoverable > 0 {
+    if coverage.unrecoverable > 0 {
         println!(
             "dropped   {} findings whose bytes could not be read back",
-            report.unrecoverable
+            coverage.unrecoverable
         );
     }
-    if report.dropped_unreadable > 0 {
+    if coverage.dropped_unreadable > 0 {
         println!(
             "lost      {} findings overlapped a damaged region and were dropped; the \
              signature that started each was real",
-            report.dropped_unreadable
+            coverage.dropped_unreadable
         );
     }
-    if report.omitted_assets > 0 {
+    if coverage.omitted_assets > 0 {
         println!(
             "omitted   {} artifacts were under the size floor and not written; each is in \
              the manifest with its dimensions and extents",
-            report.omitted_assets
+            coverage.omitted_assets
         );
     }
-    if report.partial_prefixes > 0 {
+    if coverage.partial_prefixes > 0 {
         println!(
             "partial   {} images were reported as the part of themselves that decodes",
-            report.partial_prefixes
+            coverage.partial_prefixes
         );
     }
-    if report.reassembly_skipped_small > 0 {
+    if coverage.reassembly_skipped_small > 0 {
         println!(
             "skipped   {} fragmented candidates declare a picture under the size floor and \
              were not searched; a run with a lower floor searches them",
-            report.reassembly_skipped_small
+            coverage.reassembly_skipped_small
         );
     }
 }
@@ -386,17 +386,17 @@ fn volumes(manifest: &Manifest) {
     let residual = manifest
         .volumes
         .iter()
-        .filter(|volume| volume.origin == "residual")
+        .filter(|volume| volume.origin == Origin::Residual)
         .count();
     println!(
         "volumes   {} located ({residual} left by earlier formats)",
         manifest.volumes.len()
     );
-    let mut families: Vec<(&str, usize)> = Vec::new();
+    let mut families: Vec<(FsKind, usize)> = Vec::new();
     for volume in &manifest.volumes {
         match families.iter_mut().find(|(kind, _)| *kind == volume.kind) {
             Some((_, count)) => *count += 1,
-            None => families.push((&volume.kind, 1)),
+            None => families.push((volume.kind, 1)),
         }
     }
     families.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -406,7 +406,11 @@ fn volumes(manifest: &Manifest) {
     for volume in manifest.volumes.iter().take(LISTED_BY_DEFAULT) {
         println!(
             "          {:<6} {:<8} at {}, {} bytes, {} per allocation unit",
-            volume.kind, volume.origin, volume.offset, volume.length, volume.allocation_bytes
+            volume.kind,
+            volume.origin,
+            volume.range.start,
+            volume.range.len,
+            volume.allocation_bytes
         );
     }
     if manifest.volumes.len() > LISTED_BY_DEFAULT {
@@ -505,10 +509,6 @@ fn coverage(manifest: &Manifest) {
     }
 }
 
-/// Prints what a session directory holds, read back from its manifest.
-///
-/// The headless counterpart of a results view: it answers "what did that scan
-/// recover?" from the record the scan left, without re-reading the medium.
 /// Artifacts listed by default, before `--all` is needed.
 ///
 /// A scan of a used disk records hundreds of thousands, and a list that long
@@ -517,6 +517,10 @@ fn coverage(manifest: &Manifest) {
 /// else (`M-DOCUMENTED-MAGIC`).
 const LISTED_BY_DEFAULT: usize = 40;
 
+/// Prints what a session directory holds, read back from its manifest.
+///
+/// The headless counterpart of a results view: it answers "what did that scan
+/// recover?" from the record the scan left, without re-reading the medium.
 pub fn manifest(manifest: &Manifest, all: bool) {
     println!("source    {}", manifest.source);
     println!("state     {}", manifest.scan_state);
@@ -539,21 +543,21 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         manifest.rejected_candidates
     );
     if !manifest.unreadable.is_empty() {
-        let bytes: u64 = manifest.unreadable.iter().map(|range| range.length).sum();
+        let bytes: u64 = manifest.unreadable.iter().map(|range| range.len).sum();
         println!(
             "damaged   {} regions ({bytes} bytes) could not be read",
             manifest.unreadable.len()
         );
     }
     if let Some(triage) = &manifest.triage {
-        match triage.status.as_str() {
-            "scored" => println!(
+        match triage.status {
+            TriageStatus::Scored => println!(
                 "triage    {} scored, {} unscored, model {}",
                 triage.scored,
                 triage.unscored,
                 triage.model_version.as_deref().unwrap_or("unknown")
             ),
-            _ => println!(
+            TriageStatus::Disabled => println!(
                 "triage    disabled: {}",
                 triage
                     .disabled_reason
@@ -592,7 +596,7 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         if let Some(deleted) = record.deleted_unix {
             print!("  deleted {deleted}");
         }
-        if let Some(label) = &record.triage_label {
+        if let Some(label) = record.triage_label {
             print!("  {label}");
         }
         if record.preview.is_some() {
@@ -746,8 +750,8 @@ impl ProgressSink for Renderer {
                     Unit::Seconds => format!("{} of {}", clock(done), clock(total)),
                 };
                 match percent {
-                    Some(percent) => eprint!("\r  {stage:<10} {percent:>3}%   {measure}"),
-                    None => eprint!("\r  {stage:<10}         {measure}"),
+                    Some(percent) => eprint!("\r  {stage} {percent:>3}%   {measure}"),
+                    None => eprint!("\r  {stage}         {measure}"),
                 }
                 let _ = std::io::stderr().flush();
                 line.pending = true;
@@ -779,7 +783,7 @@ impl ProgressSink for Renderer {
             }
             ScanEvent::StageFinished { stage, findings } => {
                 Renderer::break_line(&mut line);
-                eprintln!("  {stage:<10} done, {findings} findings");
+                eprintln!("  {stage} done, {findings} findings");
             }
             ScanEvent::StateChanged { state } => {
                 if matches!(state, RunState::Paused | RunState::Cancelled) {
@@ -795,11 +799,10 @@ impl ProgressSink for Renderer {
             // report is still visibly the one running.
             ScanEvent::StageStarted { stage, .. } => {
                 Renderer::break_line(&mut line);
-                eprint!("\r  {stage:<10} started");
+                eprint!("\r  {stage} started");
                 let _ = std::io::stderr().flush();
                 line.pending = true;
             }
-            _ => {}
         }
     }
 }

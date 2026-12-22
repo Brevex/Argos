@@ -17,28 +17,13 @@
 //! (`A-CONFIDENCE-HONEST`).
 
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+use memchr::memmem;
 
 use super::blocks::{self, BlockClass};
-use super::entropy;
-use super::reassemble::restart_points;
-use crate::finding::{ByteOffset, Confidence};
-
-/// Start of image.
-const MARKER_SOI: u8 = 0xD8;
-/// End of image.
-const MARKER_EOI: u8 = 0xD9;
-/// Start of scan: the last segment before the entropy-coded data.
-const MARKER_SOS: u8 = 0xDA;
-/// Baseline sequential frame.
-const MARKER_SOF0: u8 = 0xC0;
-/// Extended sequential frame, Huffman-coded.
-const MARKER_SOF1: u8 = 0xC1;
-
-/// Markers that stand alone: no length field follows them.
-///
-/// `RST0..RST7`, `SOI`, `EOI` and `TEM`. Source: ITU-T T.81 Table B.1.
-const STANDALONE: std::ops::RangeInclusive<u8> = 0xD0..=0xD9;
+use super::{Bytes, entropy, jpeg};
+use crate::finding::{ByteOffset, Confidence, MediumError};
 
 /// Largest reference header accepted, in bytes.
 ///
@@ -102,6 +87,16 @@ impl fmt::Display for ReferenceError {
 
 impl std::error::Error for ReferenceError {}
 
+/// A candidate that stops being readable ends there.
+impl From<MediumError> for ReferenceError {
+    fn from(error: MediumError) -> Self {
+        Self {
+            fault: Fault::Truncated,
+            at: error.offset(),
+        }
+    }
+}
+
 /// The header a batch of images shares, taken verbatim from one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
@@ -125,79 +120,55 @@ impl Reference {
     /// header beyond `MAX_HEADER_BYTES`. Every one of these is a statement
     /// about the file the examiner chose, not about the medium.
     pub fn read(candidate: &[u8]) -> Result<Self, ReferenceError> {
-        let fail = |fault, at: usize| ReferenceError {
+        let fail = |fault, at: u64| ReferenceError {
             fault,
-            at: ByteOffset::new(at as u64),
+            at: ByteOffset::new(at),
         };
-        if candidate.first() != Some(&0xFF) || candidate.get(1) != Some(&MARKER_SOI) {
+        let (mut stream, mut seg) = (Vec::new(), Vec::new());
+        let mut src = Cursor::new(candidate);
+        let mut bytes = Bytes::new(&mut src, 0, candidate.len() as u64, &mut stream);
+        if !jpeg::starts_image(&mut bytes)? {
             return Err(fail(Fault::NotJpeg, 0));
         }
 
-        let mut at = 2_usize;
         let mut dimensions = None;
-        loop {
-            if at >= MAX_HEADER_BYTES {
-                return Err(fail(Fault::HeaderTooLarge, at));
-            }
-            // Fill bytes are legal between segments; skip them one at a time.
-            let Some(&byte) = candidate.get(at) else {
-                return Err(fail(Fault::NoScan, at));
+        while bytes.pos() < MAX_HEADER_BYTES as u64 {
+            let Some(marker) = jpeg::marker(&mut bytes)? else {
+                return Err(fail(Fault::NoScan, bytes.pos()));
             };
-            if byte != 0xFF {
-                return Err(fail(Fault::NoScan, at));
-            }
-            let Some(&marker) = candidate.get(at + 1) else {
-                return Err(fail(Fault::NoScan, at + 1));
-            };
-            if marker == 0xFF {
-                at += 1;
-                continue;
-            }
-            if STANDALONE.contains(&marker) || marker == MARKER_EOI {
+            let at = bytes.pos() - 2;
+            // These stand alone: no length follows them, and none of them can
+            // come before a scan.
+            if (jpeg::RST0..=jpeg::EOI).contains(&marker) {
                 return Err(fail(Fault::NoScan, at));
             }
-
-            let Some(length) = segment_length(candidate, at + 2) else {
-                return Err(fail(Fault::Truncated, at + 2));
-            };
-            let end = at
-                .checked_add(2)
-                .and_then(|start| start.checked_add(length))
-                .ok_or_else(|| fail(Fault::Truncated, at))?;
-            if end > candidate.len() {
+            if !jpeg::read_segment(&mut bytes, &mut seg)? {
                 return Err(fail(Fault::Truncated, at));
             }
-
             match marker {
-                MARKER_SOF0 | MARKER_SOF1 => {
-                    // SOF payload: precision, height, width, component count.
-                    let height =
-                        be16(candidate, at + 5).ok_or_else(|| fail(Fault::Truncated, at))?;
-                    let width =
-                        be16(candidate, at + 7).ok_or_else(|| fail(Fault::Truncated, at))?;
-                    dimensions = Some((width, height));
-                }
-                // Any other frame marker is a coding this tool cannot lend a
-                // header for. T.81 Table B.1: 0xC0..=0xCF less DHT and DAC.
-                0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                    return Err(fail(Fault::NotSequential, at));
-                }
-                MARKER_SOS => {
-                    let Some(dimensions) = dimensions else {
-                        return Err(fail(Fault::NotSequential, at));
+                jpeg::SOF0 | jpeg::SOF1 => {
+                    let [_, h0, h1, w0, w1, ..] = seg[..] else {
+                        return Err(fail(Fault::Truncated, at));
                     };
-                    if end > MAX_HEADER_BYTES {
-                        return Err(fail(Fault::HeaderTooLarge, end));
-                    }
+                    dimensions = Some((u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])));
+                }
+                _ if jpeg::is_frame(marker) => return Err(fail(Fault::NotSequential, at)),
+                jpeg::SOS => {
+                    let dimensions = dimensions.ok_or(fail(Fault::NotSequential, at))?;
+                    let prefix = usize::try_from(bytes.pos())
+                        .ok()
+                        .and_then(|end| candidate.get(..end))
+                        .filter(|prefix| prefix.len() <= MAX_HEADER_BYTES)
+                        .ok_or(fail(Fault::HeaderTooLarge, bytes.pos()))?;
                     return Ok(Self {
-                        prefix: candidate[..end].into(),
+                        prefix: prefix.into(),
                         dimensions,
                     });
                 }
                 _ => {}
             }
-            at = end;
         }
+        Err(fail(Fault::HeaderTooLarge, bytes.pos()))
     }
 
     /// Frame dimensions the reference declares, width then height.
@@ -224,34 +195,13 @@ impl Reference {
         let mut out = Vec::with_capacity(self.prefix.len() + entropy.len() + 2);
         out.extend_from_slice(&self.prefix);
         out.extend_from_slice(entropy);
-        out.extend_from_slice(&[0xFF, MARKER_EOI]);
+        out.extend_from_slice(&[0xFF, jpeg::EOI]);
         out
     }
 }
 
-/// Big-endian `u16` at `at`, or `None` if it does not fit.
-fn be16(bytes: &[u8], at: usize) -> Option<u16> {
-    let pair = bytes.get(at..at.checked_add(2)?)?;
-    Some(u16::from_be_bytes([pair[0], pair[1]]))
-}
-
-/// Payload length of the segment whose length field starts at `at`.
-///
-/// The field counts itself, so a segment shorter than its own field is
-/// malformed and reads as no length at all.
-fn segment_length(bytes: &[u8], at: usize) -> Option<usize> {
-    let declared = usize::from(be16(bytes, at)?);
-    (declared >= 2).then_some(declared)
-}
-
 /// Bytes read from the medium at a time.
 const READ_BYTES: usize = 4 * 1024 * 1024;
-
-/// The last of the eight restart markers, `RST7`. Source: ITU-T T.81 Table B.1.
-///
-/// The eight are cyclic, so this is the one a graft enters after: the marker
-/// following it is `RST0`, which is what a decoder leaving `SOS` expects.
-const MARKER_RST7: u8 = 0xD7;
 
 /// Most consecutive image-bearing blocks treated as one orphan.
 ///
@@ -377,9 +327,15 @@ fn orphan_runs(window: &[u8]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
-/// Enters `run` at its first restart marker and grafts it onto `reference`.
+/// Enters `run` after its first `RST7` and grafts it onto `reference`.
 ///
-/// `None` when the run holds no restart marker — there is then no offset at
+/// A restart marker resynchronizes the entropy decoder, so what follows one
+/// can be decoded without what came before it (Uzun & Sencar, 2015). It has to
+/// be the last of the eight: a decoder leaving `SOS` expects the marker after
+/// the first interval to be `RST0`, so entering after `RST5` presents it `RST6`
+/// and the stream breaks at the first marker it meets.
+///
+/// `None` when the run holds no such marker — there is then no offset at
 /// which a decoder's predictors are known, and none can be invented for it —
 /// or when the graft decodes to nothing a person would call a picture.
 fn graft_run(
@@ -389,21 +345,13 @@ fn graft_run(
     run: &std::ops::Range<usize>,
 ) -> Option<Grafted> {
     let bytes = window.get(run.clone())?;
-    // Not any restart marker: the one after which the cadence lines up. A
-    // decoder leaving `SOS` counts one interval and then expects `RST0`, so
-    // entering after `RST5` presents it `RST6` and the stream breaks at the
-    // first marker it meets. Entering after `RST7` is the only offset whose
-    // next marker is the one the decoder is waiting for.
-    let entry = restart_points(bytes, ByteOffset::new(0))
-        .into_iter()
-        .filter_map(|point| usize::try_from(point.get()).ok())
-        .find(|&point| bytes.get(point.wrapping_sub(1)) == Some(&MARKER_RST7))?;
+    let entry = memmem::find(bytes, &[0xFF, jpeg::RST7])? + 2;
     let entropy = bytes.get(entry..)?;
 
     let grafted = reference.graft(entropy);
     let mut scratch = super::Scratch::new();
     let outcome = entropy::scan(
-        &mut std::io::Cursor::new(&grafted),
+        &mut Cursor::new(&grafted),
         ByteOffset::new(0),
         grafted.len() as u64,
         &mut scratch,

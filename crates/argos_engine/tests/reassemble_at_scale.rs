@@ -18,8 +18,7 @@
 /// than held ([`SparseDisk`]), so the distances are the ones a disk produces.
 mod recovery {
     use argos_engine::carve::Scratch;
-    use argos_engine::carve::blocks::classify;
-    use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::carve::reassemble::{self, Broken, Limits};
     use argos_engine::finding::{ByteOffset, Format};
     use argos_engine::fixture::images::{Planted, SparseDisk, photo_jpeg, planted};
 
@@ -47,15 +46,6 @@ mod recovery {
         )
         .expect("in-memory read")
         .expect("the fixture must actually be fragmented, but it carved contiguously")
-    }
-
-    /// The profile a block of this medium's filler classifies as.
-    ///
-    /// Decoy candidates carry it so they are offered to the walk exactly as the
-    /// filler blocks of a real medium would be.
-    fn filler_profile(disk: &SparseDisk, at: u64) -> argos_engine::carve::blocks::BlockProfile {
-        let block = argos_engine::finding::ByteRange::new(ByteOffset::new(at), BLOCK);
-        classify(&disk.read_extents(&[block]))
     }
 
     #[test]
@@ -129,37 +119,28 @@ mod recovery {
         let layout = planted(256 * MIB, &image, &[header, tail], BLOCK);
         let broken = broken_at(&layout, ByteOffset::new(header));
 
-        let profile = filler_profile(&layout.disk, 0);
         // Filler blocks from the start of the medium, as classification would
         // offer them: far more than one search's hypotheses, and all ahead of the
         // real continuation in medium order.
-        let mut blocks: Vec<Candidate> = (0..20_000)
-            .map(|index| Candidate {
-                start: ByteOffset::new(index * BLOCK),
-                profile,
-            })
+        let mut blocks: Vec<ByteOffset> = (0..20_000)
+            .map(|index| ByteOffset::new(index * BLOCK))
             .collect();
-        blocks.push(Candidate {
-            start: ByteOffset::new(tail),
-            profile,
-        });
+        blocks.push(ByteOffset::new(tail));
 
         let mut src = layout.source();
         let mut scratch = Scratch::new();
-        let assembled = reassemble::parallel_unique_path(
+        let recovered = reassemble::parallel_unique_path(
             &mut src,
-            &[broken],
+            broken,
             &blocks,
             &[],
             layout.disk.len(),
             Limits::default(),
             &mut scratch,
         )
-        .expect("in-memory read");
-
-        let (_, recovered) = assembled.assembled.into_iter().next().expect(
-            "the walk must try the blocks nearest the header, not the lowest-numbered ones",
-        );
+        .expect("in-memory read")
+        .reassembly
+        .expect("the walk must try the blocks nearest the header, not the lowest-numbered ones");
         assert_eq!(recovered.extents, layout.extents, "claimed extents");
         assert_eq!(
             layout.disk.read_extents(&recovered.extents),
@@ -184,12 +165,8 @@ mod recovery {
         };
         let broken = broken_at(&layout, ByteOffset::new(header));
 
-        let profile = filler_profile(&layout.disk, 0);
-        let blocks: Vec<Candidate> = (0..4_000)
-            .map(|index| Candidate {
-                start: ByteOffset::new(header + 4 * MIB + index * BLOCK),
-                profile,
-            })
+        let blocks: Vec<ByteOffset> = (0..4_000)
+            .map(|index| ByteOffset::new(header + 4 * MIB + index * BLOCK))
             .collect();
 
         let mut src = layout.source();
@@ -209,7 +186,7 @@ mod recovery {
 
         let walked = reassemble::parallel_unique_path(
             &mut src,
-            &[broken],
+            broken,
             &blocks,
             &[],
             layout.disk.len(),
@@ -218,7 +195,7 @@ mod recovery {
         )
         .expect("in-memory read");
         assert!(
-            walked.assembled.is_empty(),
+            walked.reassembly.is_none(),
             "the graph walk reported an image whose bytes were never planted"
         );
     }
@@ -255,7 +232,7 @@ mod walk_cost {
 
     use argos_engine::carve::Scratch;
     use argos_engine::carve::blocks::classify;
-    use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::carve::reassemble::{self, Broken, Limits};
     use argos_engine::finding::{ByteOffset, ByteRange, Format};
     use argos_engine::fixture::images::{Fragmented, fragmented, photo_jpeg};
 
@@ -280,16 +257,13 @@ mod walk_cost {
         )
     }
 
-    fn candidate_blocks(layout: &Fragmented) -> Vec<Candidate> {
+    fn candidate_blocks(layout: &Fragmented) -> Vec<ByteOffset> {
         layout
             .disk
             .chunks(BLOCK)
             .enumerate()
-            .map(|(index, block)| Candidate {
-                start: ByteOffset::new((index * BLOCK) as u64),
-                profile: classify(block),
-            })
-            .filter(|candidate| candidate.profile.class.can_hold_image_data())
+            .filter(|(_, block)| classify(block).class.can_hold_image_data())
+            .map(|(index, _)| ByteOffset::new((index * BLOCK) as u64))
             .collect()
     }
 
@@ -332,13 +306,13 @@ mod walk_cost {
     ///
     /// The cost is the fastest of three identical runs: a busy machine slows
     /// one of them, and the comparisons here are about the search.
-    fn walk_with(claimed: &[ByteRange]) -> (usize, f64) {
+    fn walk_with(claimed: &[ByteRange]) -> (bool, f64) {
         let runs = [(); 3].map(|()| walk_once(claimed));
         let fastest = runs.iter().map(|run| run.1).fold(f64::INFINITY, f64::min);
         (runs[0].0, fastest)
     }
 
-    fn walk_once(claimed: &[ByteRange]) -> (usize, f64) {
+    fn walk_once(claimed: &[ByteRange]) -> (bool, f64) {
         let layout = planted();
         let broken = broken_at(&layout);
         let candidates = candidate_blocks(&layout);
@@ -348,7 +322,7 @@ mod walk_cost {
         let at = Instant::now();
         let walk = reassemble::parallel_unique_path(
             &mut src,
-            &[broken],
+            broken,
             &candidates,
             claimed,
             layout.disk.len() as u64,
@@ -356,7 +330,7 @@ mod walk_cost {
             &mut scratch,
         )
         .expect("in-memory read");
-        (walk.assembled.len(), at.elapsed().as_secs_f64())
+        (walk.reassembly.is_some(), at.elapsed().as_secs_f64())
     }
 
     #[test]
@@ -365,7 +339,7 @@ mod walk_cost {
         let (without, _) = walk_with(&[]);
         let (with, _) = walk_with(&claimed_elsewhere(CLAIMED));
 
-        assert_eq!(without, 1, "the planted image must be reassembled");
+        assert!(without, "the planted image must be reassembled");
         assert_eq!(
             with, without,
             "extents claimed elsewhere on the medium must not change the result"

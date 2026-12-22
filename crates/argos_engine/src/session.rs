@@ -1,17 +1,369 @@
-//! The driving port: a scan you can start, watch, pause and stop.
+//! The driving port: a scan you can configure, start, watch, pause and stop.
 
-use std::fmt;
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::error::Error;
 use std::io::{Read, Seek};
+use std::num::NonZeroUsize;
+use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+use std::{fmt, thread};
 
-use crate::annotate::TriageOutcome;
-use crate::carve::reassemble::{Broken, Cost};
-use crate::config::{ConfigError, ScanConfig};
-use crate::finding::{ArtifactSink, ByteRange, Digest, Stage};
-use crate::fs::{Volume, ntfs};
-use crate::triage::{AcceptAll, CacheRun, Classifier, ModelIdentity, Standing};
+use crate::carve::reassemble::Broken;
+use crate::finding::{ArtifactSink, ByteOffset, ByteRange, Stage};
+use crate::fs::Volume;
+use crate::fs::ntfs::LostFile;
+use crate::manifest::{Coverage, TriageRun};
+use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
+
+/// Bytes read per chunk by default.
+///
+/// 8 MiB keeps the reader in large sequential requests — the throughput driver
+/// on rotational media — while bounding both the memory a queued chunk costs
+/// and the cancellation latency, which is one chunk.
+const DEFAULT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Smallest chunk a scan may use. A chunk must exceed the overlap by a wide
+/// margin, or the sweep re-reads more than it advances.
+pub const MIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Largest chunk a scan may use. Above this, one queued chunk per worker
+/// costs more memory than it saves in syscalls.
+pub const MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Workers used when the machine's parallelism cannot be determined.
+const FALLBACK_WORKERS: NonZeroUsize = NonZeroUsize::new(4).expect("4 is not zero");
+
+/// Queued chunks per worker, so a worker always has its next chunk ready
+/// without the reader running arbitrarily far ahead.
+const QUEUE_DEPTH_PER_WORKER: usize = 2;
+
+/// Ceiling on the bytes held in queued chunk buffers at once.
+///
+/// Queue depth follows the worker count, but only up to here. The reader
+/// writes each buffer and a worker reads it moments later, so the set of
+/// buffers in rotation wants to stay inside last-level cache; past that every
+/// worker's first touch of a chunk is a DRAM round trip. Measured on a 2 GiB
+/// image with a 32 MiB L3: 16 MiB in flight sustains ~11.9 GB/s at any worker
+/// count, while 64 MiB drops to ~5.8 GB/s and holds 3x the resident memory
+/// (`M-HOTPATH`, `M-THROUGHPUT`).
+const MAX_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Chunks that must be in flight regardless of the ceiling, so the reader and
+/// a worker can always run at the same time.
+const MIN_QUEUE_DEPTH: usize = 2;
+
+/// How long reassembly may search before it stops looking.
+///
+/// The per-candidate ceiling bounds one search; this bounds the stage, which
+/// runs by default and would otherwise have no end on a medium carrying
+/// thousands of fragmentation points.
+///
+/// It is wall-clock rather than a decode count because a decode's cost is not
+/// a constant: measured over planted photographs, a hypothesis the entropy
+/// decoder rejects costs 58 us against a 6 KB first fragment and 78 us against
+/// a 315 KB one. A count that bounded the small case to seconds bounded the
+/// large one to hours, and the stage cannot tell which it is in until it is
+/// there. A duration bounds both, and the report says when it ran out so a
+/// user knows there was more to try (`M-DOCUMENTED-MAGIC`).
+pub const DEFAULT_REASSEMBLY_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Smallest long side, in pixels, an artifact is written to disk for.
+///
+/// A disk holds far more derived images than photographs, and they are small:
+/// icons, sprites, avatars and — dominating everything else — the thumbnail
+/// caches that desktops and phones keep. Measured over a 1 TB disk of ten
+/// years' use, out of 154,023 images written by a run with no floor, a sample
+/// of 1,499 found 57% at exactly 258x258, 87% at 300 pixels or less, and 1.2%
+/// above 1024. The dimensions cluster because a cache writes one size.
+///
+/// The floor sits above the caches measured there and below 640x480, the
+/// smallest resolution a camera of that era produced, so no photograph on that
+/// medium falls under it. Nothing is discarded: what is not written is still
+/// recorded with its extents and digest (`M-DOCUMENTED-MAGIC`).
+pub const DEFAULT_MIN_LONG_SIDE: u32 = 300;
+
+/// Which recovery stages a scan runs.
+///
+/// All are on by default: filesystem metadata is the strongest evidence and
+/// carving is what finds files whose metadata is gone, so a scan that omits
+/// either reports less than the medium holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stages {
+    /// Partition tables, residue sweep and filesystem metadata recovery.
+    pub filesystem: bool,
+    /// Full-surface signature carving with structural validation.
+    pub carving: bool,
+    /// Reassembly of images the medium stored in pieces, from the candidates
+    /// carving could not complete. Needs `carving`, which is where the
+    /// fragmentation points come from.
+    pub reassembly: bool,
+}
+
+impl Default for Stages {
+    fn default() -> Self {
+        Self {
+            filesystem: true,
+            carving: true,
+            reassembly: true,
+        }
+    }
+}
+
+/// What a scan covers and how much machine it may use, validated.
+///
+/// Built through [`ScanConfig::builder`]; every setter is infallible and all
+/// validation happens in [`ScanConfigBuilder::build`] (`M-BUILD-RESULT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanConfig {
+    pub(crate) workers: NonZeroUsize,
+    pub(crate) chunk_bytes: usize,
+    start: u64,
+    end: Option<u64>,
+    pub(crate) stages: Stages,
+    pub(crate) previews: bool,
+    pub(crate) triage: bool,
+    pub(crate) min_long_side: u32,
+    pub(crate) reassembly_budget: Option<Duration>,
+}
+
+impl Default for ScanConfig {
+    /// The whole medium, every stage, one worker per available core, and
+    /// neither previews nor labels.
+    fn default() -> Self {
+        Self {
+            workers: thread::available_parallelism().unwrap_or(FALLBACK_WORKERS),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            start: 0,
+            end: None,
+            stages: Stages::default(),
+            previews: false,
+            triage: false,
+            min_long_side: DEFAULT_MIN_LONG_SIDE,
+            reassembly_budget: Some(DEFAULT_REASSEMBLY_BUDGET),
+        }
+    }
+}
+
+impl ScanConfig {
+    /// A builder over the defaults.
+    #[must_use]
+    pub fn builder() -> ScanConfigBuilder {
+        ScanConfigBuilder {
+            config: Self::default(),
+        }
+    }
+
+    /// Number of worker threads the sweep and validation stages use.
+    #[must_use]
+    pub fn workers(&self) -> NonZeroUsize {
+        self.workers
+    }
+
+    /// Chunks that may be in flight between the reader and the workers.
+    ///
+    /// A few per worker, capped so the buffers in flight never exceed
+    /// [`MAX_INFLIGHT_BYTES`].
+    pub(crate) fn queue_depth(&self) -> usize {
+        self.workers
+            .get()
+            .saturating_mul(QUEUE_DEPTH_PER_WORKER)
+            .min(MAX_INFLIGHT_BYTES / self.chunk_bytes.max(1))
+            .max(MIN_QUEUE_DEPTH)
+    }
+
+    /// The byte range of a medium of `medium_len` bytes this scan covers,
+    /// clamped to the medium.
+    pub(crate) fn range_within(&self, medium_len: u64) -> ByteRange {
+        let start = self.start.min(medium_len);
+        let end = self.end.unwrap_or(medium_len).min(medium_len).max(start);
+        ByteRange::new(ByteOffset::new(start), end - start)
+    }
+}
+
+/// Chainable builder for [`ScanConfig`].
+#[derive(Clone, Copy, Debug)]
+pub struct ScanConfigBuilder {
+    config: ScanConfig,
+}
+
+impl ScanConfigBuilder {
+    /// Sets the number of worker threads. Defaults to the machine's available
+    /// parallelism — never a hardcoded count.
+    #[must_use]
+    pub fn workers(mut self, workers: NonZeroUsize) -> Self {
+        self.config.workers = workers;
+        self
+    }
+
+    /// Sets the bytes read per chunk.
+    #[must_use]
+    pub fn chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.config.chunk_bytes = chunk_bytes;
+        self
+    }
+
+    /// Smallest long side, in pixels, an artifact is written for. Defaults to
+    /// [`DEFAULT_MIN_LONG_SIDE`]; zero writes everything.
+    ///
+    /// Every artifact below it is still recorded with its extents, digest and
+    /// dimensions, so the manifest stays a complete account of the medium and
+    /// the extents locate the bytes exactly for a rerun with a lower floor.
+    /// `argos export` cannot produce them: it reads the session directory,
+    /// where an unwritten artifact has no file.
+    #[must_use]
+    pub fn min_long_side(mut self, min_long_side: u32) -> Self {
+        self.config.min_long_side = min_long_side;
+        self
+    }
+
+    /// How long reassembly may search; `None` searches every candidate however
+    /// long it takes.
+    ///
+    /// When it runs out the stage stops between candidates and the report
+    /// records the ceiling, so what was not tried is stated rather than
+    /// presented as a medium holding nothing more (`A-CONFIDENCE-HONEST`).
+    #[must_use]
+    pub fn reassembly_budget(mut self, budget: Option<Duration>) -> Self {
+        self.config.reassembly_budget = budget;
+        self
+    }
+
+    /// Whether to render a preview of every artifact that decodes.
+    ///
+    /// Off by default: previews are derived files, and a forensic tool should
+    /// not put bytes in an output directory that nobody asked for.
+    #[must_use]
+    pub fn previews(mut self, previews: bool) -> Self {
+        self.config.previews = previews;
+        self
+    }
+
+    /// Whether to label every stored artifact that decodes, and to tell which
+    /// ones are copies of another. Off by default.
+    ///
+    /// Annotation only: it changes nothing about what is recovered or written
+    /// (`A-TRIAGE-NOT-VERDICT`).
+    #[must_use]
+    pub fn triage(mut self, triage: bool) -> Self {
+        self.config.triage = triage;
+        self
+    }
+
+    /// Restricts the scan to a byte range of the medium. Defaults to all of it.
+    #[must_use]
+    pub fn range(mut self, range: impl RangeBounds<ByteOffset>) -> Self {
+        self.config.start = match range.start_bound() {
+            Bound::Included(at) => at.get(),
+            Bound::Excluded(at) => at.get().saturating_add(1),
+            Bound::Unbounded => 0,
+        };
+        self.config.end = match range.end_bound() {
+            Bound::Included(at) => Some(at.get().saturating_add(1)),
+            Bound::Excluded(at) => Some(at.get()),
+            Bound::Unbounded => None,
+        };
+        self
+    }
+
+    /// Sets which recovery stages run.
+    #[must_use]
+    pub fn stages(mut self, stages: Stages) -> Self {
+        self.config.stages = stages;
+        self
+    }
+
+    /// Validates the accumulated settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the chunk size is outside `MIN_CHUNK_BYTES..=MAX_CHUNK_BYTES`,
+    /// when the range is empty, when no stage is enabled, or when reassembly
+    /// is asked for without the carving it starts from.
+    pub fn build(self) -> Result<ScanConfig, ConfigError> {
+        let ScanConfig {
+            chunk_bytes,
+            start,
+            end,
+            stages,
+            ..
+        } = self.config;
+        let problem = if !(MIN_CHUNK_BYTES..=MAX_CHUNK_BYTES).contains(&chunk_bytes) {
+            ConfigProblem::ChunkSize { chunk_bytes }
+        } else if let Some(end) = end.filter(|end| *end <= start) {
+            ConfigProblem::EmptyRange { start, end }
+        } else if !stages.filesystem && !stages.carving {
+            ConfigProblem::NoStages
+        } else if stages.reassembly && !stages.carving {
+            ConfigProblem::ReassemblyNeedsCarving
+        } else {
+            return Ok(self.config);
+        };
+        Err(ConfigError::new(problem))
+    }
+}
+
+/// A scan could not be configured as asked.
+#[derive(Debug)]
+pub struct ConfigError {
+    problem: ConfigProblem,
+    backtrace: Backtrace,
+}
+
+#[derive(Debug)]
+enum ConfigProblem {
+    ChunkSize { chunk_bytes: usize },
+    EmptyRange { start: u64, end: u64 },
+    NoStages,
+    NoViews,
+    ReassemblyNeedsCarving,
+}
+
+impl ConfigError {
+    fn new(problem: ConfigProblem) -> Self {
+        Self {
+            problem,
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Backtrace captured where the configuration was rejected.
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.problem {
+            ConfigProblem::ChunkSize { chunk_bytes } => write!(
+                f,
+                "chunk size {chunk_bytes} bytes is outside {MIN_CHUNK_BYTES}..={MAX_CHUNK_BYTES}"
+            ),
+            ConfigProblem::EmptyRange { start, end } => {
+                write!(f, "scan range {start}..{end} covers no bytes")
+            }
+            ConfigProblem::NoStages => {
+                f.write_str("a scan with neither filesystem recovery nor carving finds nothing")
+            }
+            ConfigProblem::NoViews => {
+                f.write_str("a scan needs at least one read-only view of the medium")
+            }
+            ConfigProblem::ReassemblyNeedsCarving => f.write_str(
+                "reassembly works on the candidates carving could not complete, so it cannot \
+                 run with carving disabled",
+            ),
+        }?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ConfigError {}
 
 /// One or more independent read-only views of the same medium.
 ///
@@ -20,8 +372,9 @@ use crate::{ScanError, pipeline};
 /// Opening them is the caller's job — that is where the medium is known.
 #[derive(Debug)]
 pub struct Medium<V> {
-    views: Vec<V>,
-    len: u64,
+    /// Never empty.
+    pub(crate) views: Vec<V>,
+    pub(crate) len: u64,
 }
 
 impl<V: Read + Seek + Send> Medium<V> {
@@ -35,31 +388,9 @@ impl<V: Read + Seek + Send> Medium<V> {
     /// Fails when `views` is empty.
     pub fn new(views: Vec<V>, len: u64) -> Result<Self, ConfigError> {
         if views.is_empty() {
-            return Err(ConfigError::no_views());
+            return Err(ConfigError::new(ConfigProblem::NoViews));
         }
         Ok(Self { views, len })
-    }
-
-    /// Length of the medium in bytes.
-    #[must_use]
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Whether the medium holds no bytes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Number of independent views available.
-    #[must_use]
-    pub fn views(&self) -> usize {
-        self.views.len()
-    }
-
-    pub(crate) fn into_parts(self) -> (Vec<V>, u64) {
-        (self.views, self.len)
     }
 }
 
@@ -78,18 +409,10 @@ pub struct ScanSession {
     inner: Arc<Inner>,
 }
 
+#[derive(Debug)]
 struct Inner {
     config: ScanConfig,
     control: Control,
-}
-
-impl fmt::Debug for Inner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Inner")
-            .field("config", &self.config)
-            .field("state", &self.control.state())
-            .finish()
-    }
 }
 
 impl ScanSession {
@@ -99,15 +422,9 @@ impl ScanSession {
         Self {
             inner: Arc::new(Inner {
                 config,
-                control: Control::new(),
+                control: Control::default(),
             }),
         }
-    }
-
-    /// The configuration this session runs.
-    #[must_use]
-    pub fn config(&self) -> &ScanConfig {
-        &self.inner.config
     }
 
     /// The run's current lifecycle state.
@@ -133,9 +450,7 @@ impl ScanSession {
         self.inner.control.cancel();
     }
 
-    /// Runs the scan to completion, to cancellation, or to a sink failure,
-    /// without triage: every artifact is reported unscored, exactly as the
-    /// null classifier would leave it.
+    /// Runs the scan to completion, to cancellation, or to a sink failure.
     ///
     /// Blocks the calling thread. Corruption never stops the scan: unreadable
     /// regions, invalid candidates and unparseable filesystems are recorded in
@@ -143,46 +458,19 @@ impl ScanSession {
     ///
     /// # Errors
     ///
-    /// Fails only when `sink` refuses an artifact.
-    pub fn start<V, S, P>(
+    /// Fails when `sink` refuses an artifact, or when the medium answers two
+    /// reads of one artifact with different bytes.
+    pub fn start<V, S>(
         &self,
         medium: Medium<V>,
         sink: &mut S,
-        progress: &P,
+        progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
     where
         V: Read + Seek + Send,
         S: ArtifactSink,
-        P: ProgressSink + ?Sized,
     {
-        self.run(medium, sink, progress, None::<&mut AcceptAll>)
-    }
-
-    /// Runs the scan with a classifier annotating the persisted artifacts.
-    ///
-    /// The classifier is consulted strictly after every artifact is stored,
-    /// hashed and recorded; its output is carried in
-    /// [`ScanReport::triage`] and cannot change
-    /// what was recovered (A-TRIAGE-NOT-VERDICT).
-    ///
-    /// # Errors
-    ///
-    /// Fails only when `sink` refuses an artifact — never because of the
-    /// classifier, whose failures leave artifacts unscored.
-    pub fn start_with_classifier<V, S, P, C>(
-        &self,
-        medium: Medium<V>,
-        sink: &mut S,
-        progress: &P,
-        classifier: &mut C,
-    ) -> Result<ScanReport, ScanError>
-    where
-        V: Read + Seek + Send,
-        S: ArtifactSink,
-        P: ProgressSink + ?Sized,
-        C: Classifier + Send,
-    {
-        self.run(medium, sink, progress, Some(classifier))
+        self.run(medium, None, sink, progress)
     }
 
     /// Runs the search alone, over fragmentation points a previous run found.
@@ -197,81 +485,41 @@ impl ScanSession {
     ///
     /// # Errors
     ///
-    /// Fails only when `sink` refuses an artifact.
-    pub fn reassemble<V, S, P>(
+    /// Fails on the same terms as [`ScanSession::start`].
+    pub fn reassemble<V, S>(
         &self,
         medium: Medium<V>,
         broken: &[Broken],
         sink: &mut S,
-        progress: &P,
+        progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
     where
         V: Read + Seek + Send,
         S: ArtifactSink,
-        P: ProgressSink + ?Sized,
     {
-        self.inner.control.begin();
-        progress.emit(ScanEvent::StateChanged {
-            state: RunState::Running,
-        });
-        let outcome = pipeline::resume(
-            &self.inner.config,
-            &self.inner.control,
-            medium,
-            broken,
-            sink,
-            progress,
-            None::<&mut AcceptAll>,
-        );
-        let state = if self.inner.control.is_cancelled() {
-            RunState::Cancelled
-        } else {
-            RunState::Finished
-        };
-        self.inner.control.finish(state);
-        progress.emit(ScanEvent::StateChanged { state });
-        outcome.map(|mut report| {
-            report.state = state;
-            report
-        })
+        self.run(medium, Some(broken), sink, progress)
     }
 
-    fn run<V, S, P, C>(
+    fn run<V, S>(
         &self,
         medium: Medium<V>,
+        broken: Option<&[Broken]>,
         sink: &mut S,
-        progress: &P,
-        classifier: Option<&mut C>,
+        progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
     where
         V: Read + Seek + Send,
         S: ArtifactSink,
-        P: ProgressSink + ?Sized,
-        C: Classifier + Send,
     {
-        self.inner.control.begin();
+        let Inner { config, control } = &*self.inner;
+        control.begin();
         progress.emit(ScanEvent::StateChanged {
             state: RunState::Running,
         });
-        let outcome = pipeline::run(
-            &self.inner.config,
-            &self.inner.control,
-            medium,
-            sink,
-            progress,
-            classifier,
-        );
-        let state = if self.inner.control.is_cancelled() {
-            RunState::Cancelled
-        } else {
-            RunState::Finished
-        };
-        self.inner.control.finish(state);
+        let outcome = pipeline::run(config, control, medium, broken, sink, progress);
+        let state = control.end();
         progress.emit(ScanEvent::StateChanged { state });
-        outcome.map(|mut report| {
-            report.state = state;
-            report
-        })
+        outcome.map(|report| ScanReport { state, ..report })
     }
 }
 
@@ -280,7 +528,9 @@ impl ScanSession {
 /// A plain atomic answers "should I stop?" without contention on the hot path;
 /// the mutex and condvar exist only so a *paused* run sleeps instead of
 /// spinning (`M-THROUGHPUT`).
-pub struct Control {
+#[derive(Debug, Default)]
+pub(crate) struct Control {
+    /// A [`RunState`], as its discriminant.
     state: AtomicU8,
     /// How many times a stop has been asked for, so a stage can tell a request
     /// aimed at itself from one an earlier stage was already stopped by.
@@ -289,60 +539,45 @@ pub struct Control {
     resumed: Condvar,
 }
 
-/// [`RunState`] as stored in the atomic.
-const RUNNING: u8 = 0;
-const PAUSED: u8 = 1;
-const CANCELLED: u8 = 2;
-const FINISHED: u8 = 3;
-
 impl Control {
-    fn new() -> Self {
-        Self {
-            state: AtomicU8::new(RUNNING),
-            stops: AtomicU64::new(0),
-            gate: Mutex::new(()),
-            resumed: Condvar::new(),
-        }
-    }
-
     fn state(&self) -> RunState {
-        match self.state.load(Ordering::Acquire) {
-            PAUSED => RunState::Paused,
-            CANCELLED => RunState::Cancelled,
-            FINISHED => RunState::Finished,
-            _ => RunState::Running,
-        }
+        let state = self.state.load(Ordering::Acquire);
+        [RunState::Paused, RunState::Cancelled, RunState::Finished]
+            .into_iter()
+            .find(|known| *known as u8 == state)
+            .unwrap_or(RunState::Running)
     }
 
-    /// Puts a fresh or finished session back into the running state; a
-    /// cancelled session stays cancelled.
+    /// Moves the run from one state to another, unless it is in a third.
+    fn change(&self, from: RunState, to: RunState) -> bool {
+        self.state
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Puts a finished session back into the running state; a cancelled one
+    /// stays cancelled.
     fn begin(&self) {
-        let _ = self
-            .state
-            .compare_exchange(FINISHED, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+        self.change(RunState::Finished, RunState::Running);
     }
 
-    fn finish(&self, state: RunState) {
-        if state == RunState::Finished {
-            let _ =
-                self.state
-                    .compare_exchange(RUNNING, FINISHED, Ordering::AcqRel, Ordering::Acquire);
-        }
+    /// Ends the run, and says how it ended.
+    fn end(&self) -> RunState {
+        self.change(RunState::Running, RunState::Finished);
         self.resumed.notify_all();
+        if self.is_cancelled() {
+            RunState::Cancelled
+        } else {
+            RunState::Finished
+        }
     }
 
     fn pause(&self) {
-        let _ = self
-            .state
-            .compare_exchange(RUNNING, PAUSED, Ordering::AcqRel, Ordering::Acquire);
+        self.change(RunState::Running, RunState::Paused);
     }
 
     fn resume(&self) {
-        if self
-            .state
-            .compare_exchange(PAUSED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if self.change(RunState::Paused, RunState::Running) {
             self.resumed.notify_all();
         }
     }
@@ -351,12 +586,13 @@ impl Control {
         // Counted before the state is published, so a stage that observes the
         // cancellation also observes the request that raised it.
         self.stops.fetch_add(1, Ordering::AcqRel);
-        self.state.store(CANCELLED, Ordering::Release);
+        self.state
+            .store(RunState::Cancelled as u8, Ordering::Release);
         self.resumed.notify_all();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CANCELLED
+        self.state.load(Ordering::Acquire) == RunState::Cancelled as u8
     }
 
     /// How many stops have been asked for over this run's life.
@@ -371,18 +607,14 @@ impl Control {
     /// Blocks while the run is paused. Returns `false` when the run was
     /// cancelled and the caller should stop.
     pub(crate) fn wait_while_paused(&self) -> bool {
-        if self.state.load(Ordering::Acquire) != PAUSED {
-            return !self.is_cancelled();
-        }
-        let mut gate = self
-            .gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.state.load(Ordering::Acquire) == PAUSED {
-            gate = self
-                .resumed
-                .wait(gate)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.state() == RunState::Paused {
+            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            while self.state() == RunState::Paused {
+                gate = self
+                    .resumed
+                    .wait(gate)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         !self.is_cancelled()
     }
@@ -402,68 +634,44 @@ pub enum RunState {
     Finished,
 }
 
-impl RunState {
-    /// Whether no further work will happen in this state.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Cancelled | Self::Finished)
-    }
-}
-
-impl std::fmt::Display for RunState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl fmt::Display for RunState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::Running => "running",
             Self::Paused => "paused",
             Self::Cancelled => "cancelled",
             Self::Finished => "finished",
-        };
-        f.write_str(name)
+        })
     }
 }
 
 /// What a stage counts its work in.
 ///
-/// A stage that reads the medium measures itself in bytes; one that examines
-/// candidates or labels artifacts measures itself in those; one that ends on a
-/// clock measures itself in seconds. Naming the unit is what lets a display say
-/// `43%` for one without claiming a candidate count is a byte count — and what
-/// lets it decline to say it for a unit that cannot support one.
-///
-/// Only [`Unit::Bytes`], [`Unit::Items`] and [`Unit::Seconds`] support a
-/// percentage. [`Unit::Steps`] does not, and a display must not compute one
-/// from it.
+/// Naming the unit is what lets a display say `43%` for one stage without
+/// claiming a candidate count is a byte count, and decline to say it where
+/// [`Unit::supports_percentage`] answers no.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Unit {
     /// Bytes of the medium.
     #[default]
     Bytes,
-    /// Whatever the stage handles one at a time: a candidate to validate, a
-    /// fragment set to reassemble, an artifact to label.
+    /// Whatever the stage handles one at a time: a volume to read, a candidate
+    /// to validate.
     Items,
     /// Units of work, where one item costs more than one of them.
     ///
-    /// A stage whose item is searched in several passes cannot report items
-    /// without either standing still through a pass or counting an item twice.
-    /// It counts steps instead, and says so: `3706 of 16321 steps` invites no
-    /// arithmetic about how many items are left, which `3706 of 16321 items`
-    /// does — wrongly, when an item costs three.
-    ///
-    /// Steps are not equal, and where the queue is ordered by how promising an
-    /// item is rather than by what it costs, they are not even ordered: the
-    /// field run behind `docs/defects/09` measured 3.68 s and 131.65 s per
-    /// header in two regions of the same queue, with the expensive ones first.
-    /// A fraction of the steps is therefore not a fraction of the time, and
-    /// [`Unit::supports_percentage`] answers `false` here for that reason.
+    /// Reassembly searches each header in more than one pass, so it could not
+    /// count headers without standing still through a pass or counting one
+    /// twice. Steps are not equal and are not handed out cheapest-first — one
+    /// field run measured 3.68 s and 131.65 s per header in two regions of the
+    /// same queue — so a fraction of them is not a fraction of the time.
     Steps,
     /// Seconds of wall clock, for a stage that ends on a deadline rather than
     /// on an amount of work.
     ///
-    /// Reassembly is the one. Its budget is wall-clock because a decode's cost
-    /// is not a constant and the stage cannot tell which case it is in until it
-    /// is there, so how far it has got through its queue says nothing about how
-    /// long it has left. Elapsed against that budget says exactly that, and
-    /// reaches its end when the stage does.
+    /// Reassembly with a budget: how far it has got through its queue says
+    /// nothing about how long it has left, and elapsed against that budget
+    /// says exactly that.
     Seconds,
 }
 
@@ -471,21 +679,16 @@ impl Unit {
     /// Whether `done` out of `total` of this unit is a fraction a display may
     /// show as a percentage.
     ///
-    /// False for [`Unit::Steps`], whose units cost different amounts and are
-    /// not handed out cheapest-first. A display that shows one anyway reports a
-    /// run doing its heaviest work as barely started, which is what the run in
-    /// `docs/defects/09` was cancelled for.
+    /// False for [`Unit::Steps`]: shown as one, a run doing its heaviest work
+    /// reads as barely started.
     #[must_use]
     pub const fn supports_percentage(self) -> bool {
-        match self {
-            Self::Bytes | Self::Items | Self::Seconds => true,
-            Self::Steps => false,
-        }
+        !matches!(self, Self::Steps)
     }
 }
 
-impl std::fmt::Display for Unit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Unit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Bytes => "bytes",
             Self::Items => "items",
@@ -497,7 +700,6 @@ impl std::fmt::Display for Unit {
 
 /// One structured progress event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ScanEvent {
     /// A stage began.
     ///
@@ -544,11 +746,6 @@ pub enum ScanEvent {
     },
     /// An artifact reached the sink. Counts are cumulative for the run.
     ///
-    /// Emitted once per artifact, which is the granularity a recovery happens
-    /// at — not per sector and not per candidate (`M-LOG-OVERHEAD`). It exists
-    /// so a display can say what has actually been recovered while it is
-    /// happening, rather than only once the stage ends.
-    ///
     /// Both figures describe artifacts **stored**, never candidates seen: a
     /// signature hit that has not passed its format's state machine is not a
     /// recovery, and counting one as such would overstate the result
@@ -578,50 +775,10 @@ impl ProgressSink for Discard {
     fn emit(&self, _event: ScanEvent) {}
 }
 
-impl<T: ProgressSink + ?Sized> ProgressSink for &T {
-    fn emit(&self, event: ScanEvent) {
-        (**self).emit(event);
-    }
-}
-
-/// The bounds a run reached, each meaning it looked at less than it set out to.
-///
-/// Every one of these is a deliberate limit on how long a stage may take, and
-/// every one of them is reported rather than applied quietly: a scan that
-/// stopped early and said nothing would be telling its reader the medium held
-/// no more, which is a different claim entirely (A-CONFIDENCE-HONEST).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ceilings {
-    /// Reassembly ran out of its decode budget, so candidates were left
-    /// untried.
-    pub reassembly_decodes: bool,
-    /// The block search stopped at its byte ceiling before it had looked at
-    /// every region around a fragmentation point. About how much was *read*,
-    /// where the decode budget is about how much was tried.
-    pub reassembly_search: bool,
-    /// A detector hit its cap and stopped collecting, so the sweep covered the
-    /// surface but did not report everything it saw. A medium that does this
-    /// is patterned, deliberately or otherwise.
-    pub detection: bool,
-}
-
-impl Ceilings {
-    /// Each ceiling reached, named for a reader.
-    pub fn reached(self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.reassembly_decodes, "reassembly decode budget"),
-            (self.reassembly_search, "reassembly search ceiling"),
-            (self.detection, "detection cap"),
-        ]
-        .into_iter()
-        .filter_map(|(hit, name)| hit.then_some(name))
-    }
-}
-
 /// What a completed — or cancelled — scan found.
 ///
 /// Everything here is countable evidence about the run itself; recovered
-/// content leaves through the [`ArtifactSink`](crate::finding::ArtifactSink).
+/// content leaves through the [`ArtifactSink`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScanReport {
     /// How the run ended.
@@ -630,134 +787,31 @@ pub struct ScanReport {
     pub artifacts: u64,
     /// Signature hits that failed structural validation.
     pub rejected_candidates: u64,
-    /// Artifacts dropped because an identical content hash was already
-    /// reported.
-    pub duplicates: u64,
-    /// Findings whose claimed bytes could not be read back from the medium,
-    /// so they were dropped rather than reported from whatever was there.
-    pub unrecoverable: u64,
-    /// Findings dropped because their bytes overlap a range the medium refused.
-    ///
-    /// Distinct from [`ScanReport::unrecoverable`], which is about a read that
-    /// failed at report time; this is about bytes the sweep already knew it
-    /// never got. Counted because the signature that started each of them was
-    /// real: damage that costs recoveries must not read as a medium that held
-    /// nothing (A-CONFIDENCE-HONEST).
-    pub dropped_unreadable: u64,
-    /// Artifacts recognised, recorded and deliberately not written, because
-    /// the run was asked to leave synthetic assets out of the directory. They
-    /// are in the manifest with their extents: the account stays complete.
-    pub omitted_assets: u64,
-    /// Bytes of the medium the sweep covered.
-    pub bytes_swept: u64,
     /// Ranges the medium refused to read. Their content is unknown; nothing
     /// was fabricated for them and no artifact overlaps one.
     pub unreadable: Vec<ByteRange>,
+    /// What the run reached and what it stopped short of.
+    pub coverage: Coverage,
+    /// How triage ran.
+    pub triage: TriageRun,
     /// Volumes located, current and residual.
     pub volumes: Vec<Volume>,
-    /// Every fragmentation point carving localized, in medium order.
-    ///
-    /// Recorded so the search can be run again without sweeping the medium
-    /// again: locating these is what the sweep and the validation stage cost,
-    /// and on a terabyte that is hours, while searching from them is minutes.
-    /// A later run reads them back and starts at stage E.
+    /// Every fragmentation point carving localized, in medium order, which is
+    /// where [`ScanSession::reassemble`] can start from.
     pub fragmentation: Vec<Broken>,
-    /// Images recovered by reassembling fragments.
-    pub reassembled: u64,
-    /// Broken candidates reassembly was offered.
-    pub reassembly_attempted: u64,
-    /// What the searches spent, by the kind of work they spent it on.
-    ///
-    /// The stage is where a scan of a large medium spends most of its hours,
-    /// and the hypothesis count alone cannot say what those hours went on: a
-    /// hypothesis is a resumed probe over one continuation's bytes, while
-    /// preparing a path, re-decoding a complete assembly and rendering a frame
-    /// each cost the whole image. Without this a finished run reports how long
-    /// it took and nothing about what it was doing.
-    pub reassembly_cost: Cost,
-    /// Images reported as the part of themselves that decodes, because their
-    /// remainder is not on the medium to be found.
-    pub partial_prefixes: u64,
-    /// Broken candidates the search left alone because the frame declares a
-    /// picture below the size floor.
-    ///
-    /// They are not lost: what carving established about each is still
-    /// reported, and a run with a lower floor searches them. Counting them
-    /// separately is what keeps "the search found nothing here" distinct from
-    /// "the search did not look here" (`A-CONFIDENCE-HONEST`).
-    pub reassembly_skipped_small: u64,
-    /// Which of the run's ceilings were reached, if any.
-    pub ceilings: Ceilings,
-    /// Deletion events the change journals recorded.
-    ///
-    /// Names and moments, never extents: an event says a file was removed,
-    /// which is not evidence its bytes survived (A-CONFIDENCE-HONEST).
-    pub journal_deletions: u64,
-    /// Residual `FILE`-record regions that could not be attributed to an NTFS
-    /// volume, so their extents could not be resolved. They are counted, not
-    /// guessed at.
-    pub unattributed_residue: u64,
-    /// Residual `FILE`-record regions a confirmed NTFS volume did cover, whose
-    /// run lists were therefore resolved against a real geometry.
-    ///
-    /// The denominator [`ScanReport::unattributed_residue`] never had: without
-    /// it, a run that resolved every region it found and a run that found
-    /// almost none report the same way.
-    pub attributed_residue: u64,
-    /// What the passes over orphaned `FILE` records counted, attributed
-    /// regions and unattributed alike.
-    pub orphan_census: ntfs::Census,
-    /// Filesystem-metadata claims dropped because the first extent carried no
-    /// recognisable signature.
-    ///
-    /// The metadata said a file was here; the bytes here are not that file.
-    /// Counting them is what separates "the clusters were reused" from "the
-    /// geometry these were resolved against is wrong" — two conclusions the
-    /// same silence used to serve (`A-CONFIDENCE-HONEST`).
-    pub metadata_unconfirmed: u64,
     /// Files an orphaned `FILE` record still names, whose content this run
     /// could not place.
     ///
     /// **Not recoveries, and never counted as artifacts**: no bytes were read
-    /// for them and no extent is claimed. What they are is evidence. A record
-    /// keeps a file's name, size and times long after the boot sector that
-    /// would locate its content is gone, and those three survive without any
-    /// geometry at all — so a run that discards them reports a medium as
-    /// emptier than the medium says it is (`A-CONFIDENCE-HONEST`).
-    ///
-    /// Each carries its run list whole, in the volume's own units, which is
-    /// what makes a candidate geometry testable afterwards: the right cluster
-    /// size is the one whose runs resolve to the file the record names.
-    pub lost_files: Vec<ntfs::LostFile>,
-    /// One triage annotation per persisted artifact, in emit order. Empty when
-    /// triage did not run. Annotations only: nothing here can remove an
-    /// artifact (A-TRIAGE-NOT-VERDICT).
-    pub triage: Vec<TriageOutcome>,
-    /// Identity of the model that scored this scan, when one did
-    /// (A-MODEL-PINNED).
-    pub triage_model: Option<ModelIdentity>,
-    /// Artifacts that received a score.
-    pub triage_scored: u64,
-    /// Artifacts triage saw but could not score — too large to decode within
-    /// bounds, undecodable, or left over after a classifier failure.
-    pub triage_unscored: u64,
-    /// Whether the classifier failed mid-run, leaving artifacts unscored that
-    /// a healthy one would have scored.
-    pub triage_degraded: bool,
-    /// Where each written artifact stands in a list, keyed by content hash.
-    ///
-    /// A sort key, not a verdict: a recovery of a used disk writes hundreds of
-    /// thousands of artifacts and a few hundred photographs, and this is what
-    /// lets a reader put the photographs first. Every written artifact has one
-    /// and nothing is removed by it (A-TRIAGE-NOT-VERDICT).
-    pub standings: Vec<(Digest, Standing)>,
-    /// Artifacts found among same-sized neighbours, with how many there were.
-    ///
-    /// The signature of a thumbnail cache, which a used medium holds far more
-    /// of than photographs. It is a count of neighbours and nothing more: no
-    /// artifact is removed, reclassified or ranked by it
-    /// (A-CONFIDENCE-HONEST).
-    pub cache_runs: Vec<CacheRun>,
+    /// for them and no extent is claimed. A record keeps a file's name, size
+    /// and times long after the boot sector that would locate its content is
+    /// gone, so a run that discarded them would report a medium as emptier
+    /// than the medium says it is (`A-CONFIDENCE-HONEST`).
+    pub lost_files: Vec<LostFile>,
+    /// What was learned about each stored artifact, in the order they were
+    /// stored. Annotations only: nothing here can remove an artifact
+    /// (A-TRIAGE-NOT-VERDICT).
+    pub annotations: Vec<Annotation>,
     /// Preview images rendered. Zero when previews were not requested.
     pub previews_written: u64,
     /// Artifacts whose preview could not be written. Each one is a thumbnail
@@ -772,6 +826,6 @@ impl ScanReport {
     pub fn is_complete(&self) -> bool {
         self.state == RunState::Finished
             && self.unreadable.is_empty()
-            && self.ceilings.reached().next().is_none()
+            && self.coverage.ceilings.is_empty()
     }
 }

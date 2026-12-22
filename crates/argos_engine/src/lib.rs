@@ -41,27 +41,22 @@ use std::fmt;
 use crate::finding::ByteOffset;
 
 pub mod carve;
-pub mod config;
 pub mod finding;
 pub mod fs;
 pub mod manifest;
 pub mod store;
 pub mod triage;
 
-mod annotate;
 mod pipeline;
 mod session;
 
 #[cfg(feature = "test-util")]
 pub mod fixture;
 
-pub use annotate::TriageOutcome;
-pub use config::{
-    DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, ScanConfig, ScanConfigBuilder, Stages,
-};
-pub use pipeline::Counter;
 pub use session::{
-    Ceilings, Discard, Medium, ProgressSink, RunState, ScanEvent, ScanReport, ScanSession, Unit,
+    ConfigError, DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, Discard, MAX_CHUNK_BYTES,
+    MIN_CHUNK_BYTES, Medium, ProgressSink, RunState, ScanConfig, ScanConfigBuilder, ScanEvent,
+    ScanReport, ScanSession, Stages, Unit,
 };
 
 /// Merges findings the way a scan does, for tests that need to drive the

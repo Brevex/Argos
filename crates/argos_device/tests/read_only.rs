@@ -1,21 +1,17 @@
 //! No write path to a source medium exists, checked rather than reviewed.
 //!
-//! [`BlockSource`](argos_device::BlockSource) has no write, discard or
-//! passthrough method, so a *caller* cannot modify a medium and the compiler is
-//! what says so. That leaves the one thing the port's shape cannot reach: this
-//! crate's own syscall layer, which is where a handle is actually opened. The
-//! three opens there are read-only — `linux.rs` asks for `O_DIRECT` over
-//! `.read(true)`, `macos.rs` for `O_RDONLY`, `windows.rs` for `GENERIC_READ` —
-//! and nothing fails if a fourth is added that is not.
+//! [`Source`](argos_device::Source) can be read and nothing else, so a *caller*
+//! cannot change a medium and the compiler is what says so. That leaves this
+//! crate itself, which is where a disk is opened. It opens one in three places,
+//! all read-only, and nothing would fail if a fourth were not.
 //!
 //! So this reads the crate's own sources and refuses the spellings that grant
 //! write access. It is a floor rather than a proof: a raw `libc::open` handed a
-//! flag integer computed at run time would pass it. What it covers is every way
-//! the three current opens are written, which is how a fourth would be written.
+//! flag computed at run time would pass it. What it covers is every way the
+//! three opens are written, which is how a fourth would be.
 //!
-//! The acquisition *destination* is written outside this crate, by the binary,
-//! which is why the crate can be held to zero rather than to a list of
-//! exceptions.
+//! The image a copy is written to is opened by the program, which is why this
+//! crate can be held to zero rather than to a list of exceptions.
 
 use std::fs;
 use std::path::{Path, PathBuf};

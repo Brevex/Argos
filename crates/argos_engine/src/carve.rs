@@ -19,14 +19,11 @@
 //! every read is capped by an absolute end limit fixed at construction, so a
 //! corrupt length field cannot drive a validator past its candidate budget.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
-use std::error::Error;
-use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 use memchr::memmem::Finder;
 
-use crate::finding::{ByteOffset, Capture, Confidence, Format};
+use crate::finding::{ByteOffset, Confidence, Format, MediumError, read_up_to};
 
 pub mod blocks;
 pub mod decode;
@@ -180,57 +177,12 @@ pub fn validate_thumbnail<R: Read + Seek>(
     thumbnail: Thumbnail,
     end: u64,
     scratch: &mut Scratch,
-) -> Result<Option<u64>, CarveError> {
+) -> Result<Option<u64>, MediumError> {
     let limit = end.min(thumbnail.offset.get().saturating_add(thumbnail.length));
     match jpeg::validate(src, thumbnail.offset, limit, scratch)? {
         Verdict::Complete { length, .. } => Ok(Some(length)),
         Verdict::Corrupt { .. } => Ok(None),
     }
-}
-
-/// Reads what a recovered image records about itself and its camera.
-///
-/// Walks `bytes` as a JPEG far enough to reach its `APP1` segment; anything
-/// else — a PNG, a truncated header, unrelated data — records nothing. A
-/// corrupt segment is expected input, so this never fails and never panics.
-///
-/// It is deliberately taken from the artifact's own bytes rather than from the
-/// medium: every recovery goes through it the same way, whether it was carved
-/// whole, reassembled, or reported as the part of itself that decoded.
-#[must_use]
-pub fn metadata(bytes: &[u8]) -> Capture {
-    let empty = Capture::default;
-    let Some(rest) = bytes.strip_prefix(&[0xFF, jpeg::MARKER_SOI]) else {
-        return empty();
-    };
-    let mut at = 0_usize;
-    // Marker segments only: the scan data is where lengths stop meaning
-    // lengths, and `APP1` is always ahead of it.
-    while let Some(&[0xFF, code]) = rest.get(at..at + 2) {
-        if code == jpeg::MARKER_SOS || code == jpeg::MARKER_EOI {
-            break;
-        }
-        let Some(len) = rest
-            .get(at + 2..at + 4)
-            .map(|raw| usize::from(u16::from_be_bytes([raw[0], raw[1]])))
-            .filter(|len| *len >= 2)
-        else {
-            break;
-        };
-        let Some(payload) = rest.get(at + 4..at + 2 + len) else {
-            break;
-        };
-        if code == jpeg::MARKER_APP1
-            && let Some(tiff) = payload.strip_prefix(jpeg::EXIF_HEADER.as_slice())
-        {
-            let found = jpeg::exif::metadata(tiff);
-            if !found.is_empty() {
-                return found;
-            }
-        }
-        at += 2 + len;
-    }
-    empty()
 }
 
 /// Validates the candidate at `start` as `format`.
@@ -248,7 +200,7 @@ pub fn validate<R: Read + Seek>(
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
-) -> Result<Verdict, CarveError> {
+) -> Result<Verdict, MediumError> {
     match format {
         Format::Jpeg => jpeg::validate(src, start, limit, scratch),
         Format::Png => png::validate(src, start, limit, scratch),
@@ -330,55 +282,6 @@ impl Scratch {
     }
 }
 
-/// Reading the source failed while carving.
-#[derive(Debug)]
-pub struct CarveError {
-    offset: ByteOffset,
-    source: io::Error,
-    backtrace: Backtrace,
-}
-
-impl CarveError {
-    fn io(offset: ByteOffset, source: io::Error) -> Self {
-        Self {
-            offset,
-            source,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    /// Byte position the failed read concerned.
-    #[must_use]
-    pub fn offset(&self) -> ByteOffset {
-        self.offset
-    }
-
-    /// Backtrace captured where the failure was detected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for CarveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot read source at byte {}: {}",
-            self.offset, self.source
-        )?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for CarveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
 /// Signature sweeper plus per-candidate validation.
 ///
 /// One `Carver` owns its buffers and is reused across scans; create one per
@@ -419,10 +322,10 @@ impl Carver {
     ///
     /// Fails only when reading or seeking `src` fails; structurally invalid
     /// candidates are counted in [`Scan::rejected`], not raised.
-    pub fn scan<R: Read + Seek>(&mut self, src: &mut R) -> Result<Scan, CarveError> {
+    pub fn scan<R: Read + Seek>(&mut self, src: &mut R) -> Result<Scan, MediumError> {
         let end = src
             .seek(SeekFrom::End(0))
-            .map_err(|source| CarveError::io(ByteOffset::new(0), source))?;
+            .map_err(|source| MediumError::new(ByteOffset::new(0), source))?;
 
         let mut findings = Vec::new();
         let mut rejected = 0_u64;
@@ -436,7 +339,7 @@ impl Carver {
             self.window.resize(want, 0);
             src.seek(SeekFrom::Start(pos))
                 .and_then(|_| src.read_exact(&mut self.window))
-                .map_err(|source| CarveError::io(ByteOffset::new(pos), source))?;
+                .map_err(|source| MediumError::new(ByteOffset::new(pos), source))?;
 
             self.hits.clear();
             // One window's worth of hits is already bounded by the window.
@@ -492,7 +395,7 @@ impl Carver {
         parent: u64,
         end: u64,
         findings: &mut Vec<Finding>,
-    ) -> Result<(), CarveError> {
+    ) -> Result<(), MediumError> {
         let Some(thumb) = thumbnail else {
             return Ok(());
         };
@@ -581,13 +484,25 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
 
     /// Next byte, or `None` at the end limit or source EOF.
     #[inline]
-    fn next(&mut self) -> io::Result<Option<u8>> {
+    fn next(&mut self) -> Result<Option<u8>, MediumError> {
         if self.idx == self.buf_len && !self.refill()? {
             return Ok(None);
         }
         let byte = self.buf[self.idx];
         self.idx += 1;
         Ok(Some(byte))
+    }
+
+    /// The next `N` bytes, or `None` when the limit or EOF cuts them short.
+    fn array<const N: usize>(&mut self) -> Result<Option<[u8; N]>, MediumError> {
+        let mut out = [0_u8; N];
+        for slot in &mut out {
+            let Some(byte) = self.next()? else {
+                return Ok(None);
+            };
+            *slot = byte;
+        }
+        Ok(Some(out))
     }
 
     /// `n` buffered bytes containing no `0xFF`, packed big-endian and consumed.
@@ -628,7 +543,7 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
 
     /// Appends exactly `n` bytes to `out`; `false` when the limit or EOF cuts
     /// the read short (partial bytes are not appended).
-    fn read_into(&mut self, out: &mut Vec<u8>, n: usize) -> io::Result<bool> {
+    fn read_into(&mut self, out: &mut Vec<u8>, n: usize) -> Result<bool, MediumError> {
         let mark = out.len();
         out.reserve(n);
         let mut remaining = n;
@@ -670,7 +585,9 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     }
 
     /// Refills the buffer at the current position; `false` at limit or EOF.
-    fn refill(&mut self) -> io::Result<bool> {
+    ///
+    /// A failure leaves the cursor where it was, and names that position.
+    fn refill(&mut self) -> Result<bool, MediumError> {
         let pos = self.pos();
         if pos >= self.end {
             return Ok(false);
@@ -678,15 +595,7 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         let want = usize::try_from((self.end - pos).min(self.step as u64)).unwrap_or(self.step);
         self.step = self.step.saturating_mul(2).min(REFILL_BYTES);
         self.buf.resize(want, 0);
-        self.src.seek(SeekFrom::Start(pos))?;
-        let mut filled = 0;
-        while filled < want {
-            let n = self.src.read(&mut self.buf[filled..])?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
+        let filled = read_up_to(self.src, pos, self.buf)?;
         self.buf.truncate(filled);
         self.buf_start = pos;
         self.buf_len = filled;

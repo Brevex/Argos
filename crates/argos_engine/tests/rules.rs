@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 
 use argos_engine::finding::PixelImage;
 use argos_engine::fixture::images::{Slice, sample};
-use argos_engine::triage::{self, Classifier, Decision, Triage, TriageLabel, features, screen};
+use argos_engine::triage::{self, Decision, TriageLabel, decide, features, screen};
 
 /// The label one image gets.
 fn verdict(image: &PixelImage) -> TriageLabel {
@@ -175,15 +175,15 @@ fn an_image_that_satisfies_neither_direction_is_reported_unclear() {
 }
 
 /// Samples drawn per slice. Fixed: the eval set is these seeds and no others.
-const EVAL_PER_SLICE: u64 = 40;
+const EVAL_PER_SLICE: usize = 40;
 
 /// Seed of the sample at index `i` of a slice.
 ///
 /// Stays under three hundred, far below `500_000`, where the validation range
 /// in `tests/thresholds.rs` starts — so no sample here shaped a threshold it is
 /// graded against.
-fn eval_seed(index: u64) -> u64 {
-    index * 7 + 1
+fn eval_seed(index: usize) -> u64 {
+    index as u64 * 7 + 1
 }
 
 /// A count over a count, as a fraction.
@@ -265,21 +265,14 @@ mod floor {
 
 #[test]
 fn eval_corpus_meets_the_recorded_precision_and_recall() {
-    let mut triage = Triage::new();
-
     let mut results = Vec::new();
     let mut overall = Confusion::default();
 
     for slice in Slice::ALL {
-        let images: Vec<_> = (0..EVAL_PER_SLICE)
-            .map(|index| sample(slice, eval_seed(index)).image)
-            .collect();
-        let scores = triage.score_batch(&images).expect("deciding cannot fail");
-
         let mut correct = 0;
         let mut ambiguous = 0;
-        for score in &scores {
-            let label = score.map_or(TriageLabel::Ambiguous, |score| score.label);
+        for index in 0..EVAL_PER_SLICE {
+            let label = decide(&sample(slice, eval_seed(index)).image).label;
             let truth = slice.truth();
             if label == truth {
                 correct += 1;
@@ -298,7 +291,7 @@ fn eval_corpus_meets_the_recorded_precision_and_recall() {
             slice,
             correct,
             ambiguous,
-            total: images.len(),
+            total: EVAL_PER_SLICE,
         });
     }
 
@@ -346,16 +339,4 @@ fn eval_corpus_meets_the_recorded_precision_and_recall() {
         high_res.accuracy(),
         floor::HIGH_RES_ASSET_ACCURACY
     );
-}
-
-#[test]
-fn the_manifest_can_name_what_labelled_it() {
-    // A label is only reproducible against the procedure that produced it, and
-    // with no model file there is no hash to pin — so what a scan records is
-    // the version of the rules (A-MODEL-PINNED).
-    let triage = Triage::new();
-    let identity = triage
-        .model()
-        .expect("a real classifier names its procedure");
-    assert_eq!(identity.version, triage::RULES_VERSION);
 }

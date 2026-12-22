@@ -15,10 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use super::{DeletedFile, FsError, FsKind, Timestamps, read_at, u16_le, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange, Confidence};
+use super::{DeletedFile, read_at, u16_le, u32_le, u64_le, unix_time};
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
 
 /// Container superblock magic (`NXSB`). Source: APFS reference, `nx_magic`.
 const NX_MAGIC: u32 = 0x4253_584E;
@@ -57,10 +57,6 @@ const MAX_RECORDS: usize = 1 << 16;
 /// it. Source: APFS reference, `J_DREC_LEN_MASK`.
 const MAX_NAME_BYTES: usize = 1023;
 
-/// Nanoseconds per second, for APFS timestamps (nanoseconds since the Unix
-/// epoch). Source: APFS reference, `apfs_inode` time fields.
-const NANOS_PER_SEC: u64 = 1_000_000_000;
-
 /// Fletcher-64 works modulo 2^32 - 1. Source: APFS reference, "Fletcher
 /// 64-bit checksum".
 const FLETCHER_MODULUS: u64 = 0xFFFF_FFFF;
@@ -87,8 +83,6 @@ pub struct Apfs {
     pub block_bytes: u64,
     /// Checkpoints found in the descriptor area, newest last.
     pub checkpoints: Vec<Checkpoint>,
-    /// Container size in bytes, when the superblock's block count is sane.
-    pub total_bytes: Option<u64>,
 }
 
 impl Apfs {
@@ -101,7 +95,7 @@ impl Apfs {
     pub fn open<R: Read + Seek>(
         src: &mut R,
         container_offset: ByteOffset,
-    ) -> Result<Option<Self>, FsError> {
+    ) -> Result<Option<Self>, MediumError> {
         let mut buf = Vec::new();
         // Probe the standard 4 KiB block size for the anchor.
         if !read_at(src, container_offset.get(), 4096, &mut buf)? {
@@ -149,7 +143,6 @@ impl Apfs {
             container_offset,
             block_bytes,
             checkpoints,
-            total_bytes: head.block_count.checked_mul(block_bytes),
         }))
     }
 
@@ -162,7 +155,7 @@ impl Apfs {
     pub fn recover_deleted<R: Read + Seek>(
         &self,
         src: &mut R,
-    ) -> Result<Vec<DeletedFile>, FsError> {
+    ) -> Result<Vec<DeletedFile>, MediumError> {
         let Some(newest) = self.checkpoints.last() else {
             return Ok(Vec::new());
         };
@@ -202,7 +195,6 @@ impl Apfs {
                     timestamps: inode.timestamps,
                     size: inode.size,
                     extents,
-                    fs: FsKind::Apfs,
                     confidence: Confidence::FsMetadata,
                     source_object: Some(inode.id),
                 });
@@ -216,7 +208,7 @@ impl Apfs {
         &self,
         src: &mut R,
         checkpoint: &Checkpoint,
-    ) -> Result<Snapshot, FsError> {
+    ) -> Result<Snapshot, MediumError> {
         let mut snapshot = Snapshot::default();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let mut buf = Vec::new();
@@ -305,17 +297,12 @@ struct NxSuperblock {
     desc_blocks: u32,
 }
 
-/// Whether `raw` begins with a container-superblock magic.
-///
-/// A four-byte test, so the residue sweep can skip the checksum verification
-/// and the block-sized staging read [`Apfs::open`] performs. The sweep runs at
-/// every sector boundary of the whole surface, which makes this the difference
-/// between a scan bounded by the medium and one bounded by memory bandwidth
-/// (`M-HOTPATH`). It decides nothing on its own: the magic is a hint, and
-/// [`Apfs::open`] still verifies everything before a container is reported.
-#[must_use]
-pub(super) fn has_container_magic(raw: &[u8]) -> bool {
-    u32_le(raw, 32) == Some(NX_MAGIC)
+/// The size of a block and of the whole container, in bytes, when `block` is a
+/// container superblock.
+pub(super) fn container_bytes(block: &[u8]) -> Option<(u64, u64)> {
+    let head = NxSuperblock::parse(block)?;
+    let total = head.block_count.checked_mul(head.block_bytes)?;
+    Some((head.block_bytes, total))
 }
 
 impl NxSuperblock {
@@ -323,7 +310,7 @@ impl NxSuperblock {
         if u32_le(raw, 32)? != NX_MAGIC {
             return None;
         }
-        if !fletcher64_ok(raw) {
+        if u64_le(raw, 0)? != fletcher64(raw.get(8..)?) {
             return None;
         }
         let block_bytes = u64::from(u32_le(raw, 36)?);
@@ -381,8 +368,8 @@ impl Snapshot {
                             id: object_id,
                             size,
                             timestamps: Timestamps {
-                                created: apfs_time(create),
-                                modified: apfs_time(modify),
+                                created: unix_time(Duration::from_nanos(create)),
+                                modified: unix_time(Duration::from_nanos(modify)),
                             },
                         });
                     }
@@ -487,57 +474,16 @@ fn omap_lookup(node: &[u8], oid: u64) -> Option<u64> {
     None
 }
 
-/// Verifies the Fletcher-64 checksum in the first 8 bytes of an object.
-/// Source: APFS reference, `obj_phys_t.o_cksum`.
-fn fletcher64_ok(block: &[u8]) -> bool {
-    let Some(body) = block.get(8..) else {
-        return false;
-    };
-    if body.len() % 4 != 0 {
-        return false;
-    }
-    let mut sum1 = 0_u64;
-    let mut sum2 = 0_u64;
-    for word in body.as_chunks::<4>().0 {
-        let value = u64::from(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
-        sum1 = (sum1 + value) % FLETCHER_MODULUS;
-        sum2 = (sum2 + sum1) % FLETCHER_MODULUS;
-    }
-    let check1 = FLETCHER_MODULUS - ((sum1 + sum2) % FLETCHER_MODULUS);
-    let check2 = FLETCHER_MODULUS - ((sum1 + check1) % FLETCHER_MODULUS);
-    let Some(stored) = u64_le(block, 0) else {
-        return false;
-    };
-    stored == (check2 << 32) | check1
-}
-
-/// Computes the Fletcher-64 checksum an object header must carry.
-///
-/// Exists for the fixture builders, which must produce checksummed objects for
-/// the validator to accept them; the validator itself checks a stored sum
-/// rather than computing one, so nothing outside `test-util` calls this.
-#[cfg(feature = "test-util")]
+/// The Fletcher-64 checksum an object carries of what follows it. Source: APFS
+/// reference, `obj_phys_t.o_cksum`.
 #[must_use]
 pub(crate) fn fletcher64(body: &[u8]) -> u64 {
-    let mut sum1 = 0_u64;
-    let mut sum2 = 0_u64;
-    for word in body.as_chunks::<4>().0 {
-        let value = u64::from(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
-        sum1 = (sum1 + value) % FLETCHER_MODULUS;
-        sum2 = (sum2 + sum1) % FLETCHER_MODULUS;
-    }
+    let (words, _) = body.as_chunks::<4>();
+    let (sum1, sum2) = words.iter().fold((0_u64, 0_u64), |(sum1, sum2), word| {
+        let sum1 = (sum1 + u64::from(u32::from_le_bytes(*word))) % FLETCHER_MODULUS;
+        (sum1, (sum2 + sum1) % FLETCHER_MODULUS)
+    });
     let check1 = FLETCHER_MODULUS - ((sum1 + sum2) % FLETCHER_MODULUS);
     let check2 = FLETCHER_MODULUS - ((sum1 + check1) % FLETCHER_MODULUS);
     (check2 << 32) | check1
-}
-
-/// APFS nanosecond timestamp to `SystemTime`; zero means unset.
-fn apfs_time(nanos: u64) -> Option<SystemTime> {
-    if nanos == 0 {
-        return None;
-    }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(
-        nanos / NANOS_PER_SEC,
-        u32::try_from(nanos % NANOS_PER_SEC).ok()?,
-    ))
 }

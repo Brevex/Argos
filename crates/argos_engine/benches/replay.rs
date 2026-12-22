@@ -46,14 +46,14 @@ const BLOCK: usize = blocks::BLOCK_BYTES;
 /// [`BLOCK`] as the search's own offsets count it.
 const BLOCK_BYTES: u64 = blocks::BLOCK_BYTES as u64;
 
-/// Bytes one region holds, as `pipeline::region::REGION_BYTES` sets it.
+/// Bytes one region holds, as the reassembly stage sets it.
 const REGION_BYTES: usize = 256 * 1024 * 1024;
 
 /// Hypotheses one stratum is timed over.
 ///
 /// Two orders below the shipped ceiling so a cycle is minutes. Sound only
 /// while `linearity` reports a ratio near the ceiling ratio.
-const BENCH_CEILING: u32 = 2_048;
+const BENCH_CEILING: u64 = 2_048;
 
 /// What one stratum of the queue costs.
 struct Timing {
@@ -74,13 +74,13 @@ impl Timing {
         if self.cost.hypotheses == 0 {
             return 0.0;
         }
-        self.elapsed.as_secs_f64() / f64::from(self.cost.hypotheses)
+        self.elapsed.as_secs_f64() / real(self.cost.hypotheses)
     }
 
     /// What one item would cost at the shipped ceiling, if cost per hypothesis
     /// is flat. `linearity` is what licenses this.
     fn at_shipped_ceiling(&self) -> f64 {
-        self.per_hypothesis() * f64::from(reassemble::MAX_HYPOTHESES)
+        self.per_hypothesis() * real(reassemble::MAX_HYPOTHESES)
     }
 }
 
@@ -109,7 +109,7 @@ fn main() {
         photos[0].len()
     );
 
-    let ceiling: u32 = std::env::var("ARGOS_REPLAY_CEILING")
+    let ceiling: u64 = std::env::var("ARGOS_REPLAY_CEILING")
         .ok()
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(BENCH_CEILING);
@@ -211,14 +211,14 @@ fn breakdown(timings: &[Timing]) {
 
 /// Throughput as workers are added, over one shared region.
 ///
-/// `pipeline::reassembly::in_parallel` gives every worker its own view of
+/// The stage gives every worker its own view of
 /// the held bytes and its own buffers, so nothing is locked and the ideal is
 /// linear. What it does not give them is their own memory bandwidth: each
 /// hypothesis copies trial bytes out of a 256 MiB region, and twelve of those
 /// at once is a different machine from one. The field ran twelve workers on
 /// six physical cores, so what this measures is whether the stage's projected
 /// cost may be divided by twelve, by six, or by less.
-fn scaling(photos: &[Vec<u8>], region: &[u8], ceiling: u32) {
+fn scaling(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     let Some((disk, broken)) = planted(photos, 0, region) else {
         return;
     };
@@ -264,14 +264,14 @@ fn scaling(photos: &[Vec<u8>], region: &[u8], ceiling: u32) {
 /// the search spends its budget at a constant rate; anything else says the
 /// instrument does not extrapolate and the numbers above are only about
 /// themselves.
-fn linearity(photos: &[Vec<u8>], region: &[u8], ceiling: u32) {
+fn linearity(photos: &[Vec<u8>], region: &[u8], ceiling: u64) {
     let Some(low) = time_stratum("linearity/1x", photos, 0, region, ceiling) else {
         return;
     };
     let Some(high) = time_stratum("linearity/2x", photos, 0, region, ceiling * 2) else {
         return;
     };
-    let hyp_ratio = f64::from(high.cost.hypotheses) / f64::from(low.cost.hypotheses.max(1));
+    let hyp_ratio = real(high.cost.hypotheses) / real(low.cost.hypotheses.max(1));
     let time_ratio = high.elapsed.as_secs_f64() / low.elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
     println!(
         "\nlinearity  {}x the hypotheses cost {:.3}x the time  ({:.1}us vs {:.1}us per hypothesis)",
@@ -289,7 +289,7 @@ fn time_stratum(
     photos: &[Vec<u8>],
     index: usize,
     region: &[u8],
-    ceiling: u32,
+    ceiling: u64,
 ) -> Option<Timing> {
     planted(photos, index, region).map(|(disk, broken)| {
         let medium_len = disk.len() as u64;
@@ -321,8 +321,8 @@ fn time_walk(
     photos: &[Vec<u8>],
     index: usize,
     region: &[u8],
-    blocks: &[reassemble::Candidate],
-    ceiling: u32,
+    blocks: &[ByteOffset],
+    ceiling: u64,
 ) -> Option<Timing> {
     planted(photos, index, region).map(|(disk, broken)| {
         let medium_len = disk.len() as u64;
@@ -331,7 +331,7 @@ fn time_walk(
         let started = Instant::now();
         let walk = reassemble::parallel_unique_path(
             &mut src,
-            std::slice::from_ref(&broken),
+            broken,
             blocks,
             &[],
             medium_len,
@@ -346,7 +346,7 @@ fn time_walk(
             decoded: broken.decoded,
             cost: walk.cost,
             elapsed,
-            assembled: !walk.assembled.is_empty(),
+            assembled: walk.reassembly.is_some(),
         }
     })
 }
@@ -378,7 +378,7 @@ fn planted(photos: &[Vec<u8>], index: usize, region: &[u8]) -> Option<(Vec<u8>, 
 }
 
 /// The search bounded to `ceiling`, on the grid the medium allocates in.
-fn limits(ceiling: u32) -> Limits {
+fn limits(ceiling: u64) -> Limits {
     Limits {
         max_hypotheses: ceiling,
         search_floor: 0,
@@ -388,24 +388,16 @@ fn limits(ceiling: u32) -> Limits {
     }
 }
 
-/// The region's blocks that could hold image data, as `pipeline::region::Region` picks
-/// them: every 4 KiB chunk whose profile can carry a compressed stream.
-fn blocks_of(region: &[u8]) -> Vec<reassemble::Candidate> {
+/// The region's blocks that could hold image data, as the reassembly stage
+/// picks them: every 4 KiB chunk whose profile can carry a compressed stream.
+fn blocks_of(region: &[u8]) -> Vec<ByteOffset> {
     region
         .as_chunks::<BLOCK>()
         .0
         .iter()
         .enumerate()
-        .filter_map(|(index, chunk)| {
-            let profile = blocks::classify(chunk);
-            profile
-                .class
-                .can_hold_image_data()
-                .then(|| reassemble::Candidate {
-                    start: ByteOffset::new(offset_of(index)),
-                    profile,
-                })
-        })
+        .filter(|(_, chunk)| blocks::classify(*chunk).class.can_hold_image_data())
+        .map(|(index, _)| ByteOffset::new(offset_of(index)))
         .collect()
 }
 
@@ -468,6 +460,11 @@ fn load_photos(dir: &std::path::Path) -> Vec<Vec<u8>> {
         .into_iter()
         .filter_map(|path| std::fs::read(path).ok())
         .collect()
+}
+
+/// `count` as a figure to divide by; nothing counted here passes 32 bits.
+fn real(count: u64) -> f64 {
+    u32::try_from(count).map_or(f64::INFINITY, f64::from)
 }
 
 /// Where a block's bytes start, in the region's own coordinates.

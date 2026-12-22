@@ -13,10 +13,10 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use super::{DeletedFile, FsError, FsKind, Timestamps, each_once, read_at, u16_le, u32_be, u32_le};
-use crate::finding::{ByteOffset, ByteRange, Confidence};
+use super::{DeletedFile, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;
@@ -110,7 +110,7 @@ impl Ext4 {
     pub fn open<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, FsError> {
+    ) -> Result<Option<Self>, MediumError> {
         let mut buf = Vec::new();
         let primary = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
         if read_at(src, primary, SUPERBLOCK_BYTES, &mut buf)?
@@ -223,7 +223,7 @@ impl Ext4 {
 
     /// Resolves an anchor to the filesystem it claims, or to nothing.
     ///
-    /// The counterpart of [`super::ntfs::locate`], and for the same reason: a
+    /// The counterpart of [`super::ntfs::Ntfs::locate`], and for the same reason: a
     /// sweep reports an anchor for any sector whose fields are consistent, and
     /// consistency is not existence. This settles it by the one thing that
     /// does — whichever anchor has a real root directory behind it is a
@@ -242,7 +242,7 @@ impl Ext4 {
     pub fn locate<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, FsError> {
+    ) -> Result<Option<Self>, MediumError> {
         let mut buf = Vec::new();
         let at = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
         if !read_at(src, at, SUPERBLOCK_BYTES, &mut buf)? {
@@ -259,7 +259,7 @@ impl Ext4 {
         // groups. A backup is byte-identical to the primary but for the group
         // it names, and taken as a primary it puts the volume — and every
         // block address resolved against it — a whole number of groups past
-        // where it is. The same correction `ntfs::locate` makes for the boot
+        // where it is. The same correction `Ntfs::locate` makes for the boot
         // sector's copy, and the reason a volume whose primary superblock a
         // later format overwrote is still reachable.
         let Some(group) = u16_le(&buf, 90).map(u64::from).filter(|&group| group != 0) else {
@@ -286,7 +286,7 @@ impl Ext4 {
     /// one here, with at least the two links `.` and `..` give it. Unreadable
     /// is not confirmation: a geometry that cannot be checked is one that must
     /// not be acted on.
-    fn has_root_directory<R: Read + Seek>(&self, src: &mut R) -> Result<bool, FsError> {
+    fn has_root_directory<R: Read + Seek>(&self, src: &mut R) -> Result<bool, MediumError> {
         let Some(table) = self.inode_table_block(src, 0)? else {
             return Ok(false);
         };
@@ -317,7 +317,7 @@ impl Ext4 {
         &self,
         src: &mut R,
         group: u32,
-    ) -> Result<Option<u64>, FsError> {
+    ) -> Result<Option<u64>, MediumError> {
         // The group descriptor table starts in the block after the superblock.
         let gdt_block = if self.block_bytes == 1024 { 2 } else { 1 };
         let Some(gdt_at) = self.block_at(gdt_block) else {
@@ -354,7 +354,7 @@ impl Ext4 {
     pub fn recover_from_journal<R: Read + Seek>(
         &self,
         src: &mut R,
-    ) -> Result<Vec<DeletedFile>, FsError> {
+    ) -> Result<Vec<DeletedFile>, MediumError> {
         let mut budget = MAX_TREE_ENTRIES;
         let journal = each_once(self.journal_extents(src, &mut budget)?);
         let tables = self.inode_tables(src)?;
@@ -418,7 +418,7 @@ impl Ext4 {
     }
 
     /// First blocks of every group's inode table, in ascending order.
-    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<u64>, FsError> {
+    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<u64>, MediumError> {
         let groups = self
             .block_count
             .div_ceil(u64::from(self.blocks_per_group))
@@ -437,7 +437,7 @@ impl Ext4 {
         &self,
         src: &mut R,
         budget: &mut usize,
-    ) -> Result<Vec<ByteRange>, FsError> {
+    ) -> Result<Vec<ByteRange>, MediumError> {
         let group = (self.journal_inode - 1) / self.inodes_per_group;
         let index = (self.journal_inode - 1) % self.inodes_per_group;
         let Some(table) = self.inode_table_block(src, group)? else {
@@ -479,12 +479,11 @@ impl Ext4 {
         Some(DeletedFile {
             name: None,
             timestamps: Timestamps {
-                created: unix_time(u32_le(raw, 12)?),
-                modified: unix_time(u32_le(raw, 16)?),
+                created: unix_time(Duration::from_secs(u32_le(raw, 12)?.into())),
+                modified: unix_time(Duration::from_secs(u32_le(raw, 16)?.into())),
             },
             size,
             extents,
-            fs: FsKind::Ext4,
             confidence: Confidence::JournalResidue,
             source_object: Some(inode_number),
         })
@@ -506,7 +505,7 @@ impl Ext4 {
         src: &mut R,
         inode: &[u8],
         budget: &mut usize,
-    ) -> Result<Vec<ByteRange>, FsError> {
+    ) -> Result<Vec<ByteRange>, MediumError> {
         let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
         let mut tree = ExtentTree {
             extents: Vec::new(),
@@ -668,12 +667,4 @@ pub fn dir_entries(block: &[u8]) -> Vec<NameGhost> {
         at += rec_len;
     }
     out
-}
-
-/// Unix seconds to `SystemTime`; zero means unset.
-fn unix_time(secs: u32) -> Option<SystemTime> {
-    if secs == 0 {
-        return None;
-    }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(secs)))
 }

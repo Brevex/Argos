@@ -6,7 +6,7 @@
 
 use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::{BlockClass, classify};
-use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+use argos_engine::carve::reassemble::{self, Broken, Limits};
 use argos_engine::finding::{ByteOffset, ByteRange, Format};
 use argos_engine::fixture::images::{Disk, Fragmented, Jpeg, fragmented, photo_jpeg};
 
@@ -166,19 +166,18 @@ fn a_fragment_stored_before_its_predecessor_is_still_reassembled_in_file_order()
     // The graph walk finds it independently, and lands on the same bytes.
     let candidates = candidate_blocks(&layout);
     let mut src = layout.source();
-    let assembled = reassemble::parallel_unique_path(
+    let walked = reassemble::parallel_unique_path(
         &mut src,
-        &[broken],
+        broken,
         &candidates,
         &[],
         layout.disk.len() as u64,
         Limits::default(),
         &mut scratch,
     )
-    .expect("in-memory read");
-    let [(_, walked)] = assembled.assembled.as_slice() else {
-        panic!("the backwards layout must be reassembled by the walk, got {assembled:?}");
-    };
+    .expect("in-memory read")
+    .reassembly
+    .expect("the backwards layout must be reassembled by the walk");
     assert_eq!(walked.extents, layout.extents, "claimed extents");
 }
 
@@ -197,35 +196,30 @@ fn an_n_fragment_image_is_reassembled_by_the_graph_walk() {
     let candidates = candidate_blocks(&layout);
     let mut src = layout.source();
     let mut scratch = Scratch::new();
-    let assembled = reassemble::parallel_unique_path(
+    let recovered = reassemble::parallel_unique_path(
         &mut src,
-        &[broken],
+        broken,
         &candidates,
         &[],
         layout.disk.len() as u64,
         Limits::default(),
         &mut scratch,
     )
-    .expect("in-memory read");
-
-    let [(_, recovered)] = assembled.assembled.as_slice() else {
-        panic!("the three-fragment image must be reassembled, got {assembled:?}");
-    };
+    .expect("in-memory read")
+    .reassembly
+    .expect("the three-fragment image must be reassembled");
     assert_eq!(recovered.extents, layout.extents, "claimed extents");
     assert_eq!(recovered.length, image.len() as u64);
 }
 
 /// Every block of the disk that classification says could hold image data.
-fn candidate_blocks(layout: &Fragmented) -> Vec<Candidate> {
+fn candidate_blocks(layout: &Fragmented) -> Vec<ByteOffset> {
     layout
         .disk
         .chunks(BLOCK)
         .enumerate()
-        .map(|(index, block)| Candidate {
-            start: ByteOffset::new((index * BLOCK) as u64),
-            profile: classify(block),
-        })
-        .filter(|candidate| candidate.profile.class.can_hold_image_data())
+        .filter(|(_, block)| classify(block).class.can_hold_image_data())
+        .map(|(index, _)| ByteOffset::new((index * BLOCK) as u64))
         .collect()
 }
 
@@ -318,23 +312,6 @@ fn a_png_idat_stream_classifies_as_deflate() {
 }
 
 #[test]
-fn restart_markers_are_offered_as_independent_entry_points() {
-    let image = Jpeg::new()
-        .with_restart_interval(4)
-        .with_entropy_bytes(4 * BLOCK)
-        .build();
-    let points = reassemble::restart_points(&image, ByteOffset::new(0));
-
-    assert!(
-        !points.is_empty(),
-        "an image with restart markers must offer re-entry points"
-    );
-    for point in &points {
-        assert!(point.get() <= image.len() as u64);
-    }
-}
-
-#[test]
 fn a_block_too_short_to_measure_is_not_claimed_as_image_data() {
     let profile = classify(&[0xFF, 0x00, 0xFF, 0x00]);
     assert!(!profile.class.can_hold_image_data());
@@ -360,7 +337,7 @@ fn the_walk_never_reads_the_same_bytes_twice() {
     let mut src = layout.source();
     let assembled = reassemble::parallel_unique_path(
         &mut src,
-        &[broken],
+        broken,
         &candidates,
         &[],
         layout.disk.len() as u64,
@@ -369,7 +346,7 @@ fn the_walk_never_reads_the_same_bytes_twice() {
     )
     .expect("in-memory read");
 
-    for (_, reassembly) in &assembled.assembled {
+    if let Some(reassembly) = &assembled.reassembly {
         for (index, extent) in reassembly.extents.iter().enumerate() {
             for other in &reassembly.extents[index + 1..] {
                 let (a_start, a_end) = (extent.start.get(), extent.end_saturating().get());
@@ -404,7 +381,7 @@ fn bytes_another_recovery_already_claimed_are_not_offered_to_the_walk() {
     let mut src = layout.source();
     let assembled = reassemble::parallel_unique_path(
         &mut src,
-        &[broken],
+        broken,
         &candidates,
         &claimed,
         layout.disk.len() as u64,
@@ -413,7 +390,7 @@ fn bytes_another_recovery_already_claimed_are_not_offered_to_the_walk() {
     )
     .expect("in-memory read");
 
-    for (_, reassembly) in &assembled.assembled {
+    if let Some(reassembly) = &assembled.reassembly {
         for extent in &reassembly.extents {
             let start = extent.start.get();
             assert!(

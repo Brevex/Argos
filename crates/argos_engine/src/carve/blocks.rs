@@ -14,6 +14,8 @@
 //! This runs over every byte of the medium, so it makes exactly one pass over
 //! a block, allocates nothing, and uses integer arithmetic throughout.
 
+use super::jpeg;
+
 /// Bytes per classified block.
 ///
 /// 4 KiB is the smallest allocation unit any filesystem Argos handles uses, so
@@ -275,8 +277,8 @@ fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
                 index += 2;
             }
             // RST0..RST7. Source: T.81 Table B.1.
-            0xD0..=0xD7 => {
-                let marker = next - 0xD0;
+            jpeg::RST0..=jpeg::RST7 => {
+                let marker = next - jpeg::RST0;
                 match expected {
                     None => features.restarts += 1,
                     Some(want) if want == marker => features.restarts += 1,

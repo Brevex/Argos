@@ -25,8 +25,10 @@ fn a_cache_entry_never_outranks_a_photograph_even_carrying_its_camera() {
     // name a camera and a capture date exactly as the original does. What
     // separates them is not the metadata; it is that the entry sits in a run
     // of hundreds of its own size.
-    let entry =
-        Evidence::measured(Some((258, 258)), &camera("2016:03:04 11:00:00")).among_neighbours(51);
+    let entry = Evidence {
+        same_size_neighbours: Some(51),
+        ..Evidence::measured(Some((258, 258)), &camera("2016:03:04 11:00:00"))
+    };
     let original = Evidence::measured(Some((4128, 3096)), &camera("2016:03:04 11:00:00"));
 
     assert_eq!(standing(&entry), Standing::CacheNeighbour);

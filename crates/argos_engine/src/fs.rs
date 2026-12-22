@@ -1,31 +1,26 @@
-//! Partition tables, filesystem metadata recovery and prior-filesystem residue.
+//! Partition tables, filesystem metadata and what earlier filesystems left.
 //!
-//! Everything here parses **untrusted on-disk bytes**: every length, offset and
-//! count is bounds-checked, every self-referencing structure walk is bounded,
-//! and a value that fails validation fails that object's parse — the scan
-//! continues past it. Everything here is sans-IO, over `impl Read + Seek`.
+//! [`volumes`] finds where the filesystems are, the current ones and those a
+//! later format only partly overwrote. The modules named after a filesystem
+//! ([`ntfs`], [`ext4`], [`fat`], [`apfs`], [`btrfs`]) recover its deleted
+//! files: names, times and where the content lay.
 //!
-//! [`volumes`] reads the current partition tables and sweeps the surface for
-//! anchors of *previous* filesystems, which survive re-formatting; the modules
-//! named after a filesystem ([`ntfs`], [`ext4`], [`fat`], [`apfs`], [`btrfs`])
-//! recover deleted files — names, timestamps and extents — from either.
+//! What none of this can do: content overwritten by later writes is gone,
+//! `TRIM`med SSD blocks read as zeros, and a file whose metadata is gone too is
+//! only reachable by carving.
 //!
-//! What this cannot do: content overwritten by later writes is gone, `TRIM`med
-//! SSD blocks read as zeros, and a file whose metadata and content are both
-//! destroyed is only reachable by carving, not from here.
-//!
-//! The vocabulary and the checked reads every parser is built on live in this
-//! file: each field accessor returns `Option`, so a field that
-//! runs off the end of a buffer fails that object's parse instead of
-//! panicking (A-UNTRUSTED-ONDISK, A-PARSER-SAFE).
+//! Every byte parsed here is untrusted. The checked reads in this file return
+//! `Option`, so a field that runs off the end of a buffer fails the parse of its
+//! own structure and nothing else (A-UNTRUSTED-ONDISK, A-PARSER-SAFE).
 
-use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
+use std::time::{Duration, SystemTime};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
+use serde::{Deserialize, Serialize};
+
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps, read_up_to};
 
 pub mod apfs;
 pub mod btrfs;
@@ -34,11 +29,12 @@ pub mod fat;
 pub mod ntfs;
 pub mod volumes;
 
-/// Filesystem family a volume or finding belongs to.
+/// Filesystem family a volume belongs to.
 ///
 /// [`FsKind::Ext4`] covers ext2 and ext3 as well; [`FsKind::Apfs`] is the
 /// container, not a volume inside it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FsKind {
     Ntfs,
     Ext4,
@@ -50,95 +46,63 @@ pub enum FsKind {
 
 impl fmt::Display for FsKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Ntfs => "ntfs",
-            Self::Ext4 => "ext4",
-            Self::Fat32 => "fat32",
-            Self::ExFat => "exfat",
-            Self::Apfs => "apfs",
-            Self::Btrfs => "btrfs",
-        };
-        f.write_str(name)
+        self.serialize(f)
     }
+}
+
+/// How a volume was located.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Listed in the current partition table.
+    Current,
+    /// Left behind by an earlier format, and found by reading the surface.
+    Residual,
 }
 
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Current => "current",
-            Self::Residual => "residual",
-        };
-        f.write_str(name)
+        self.serialize(f)
     }
 }
 
-/// What a residue-sweep anchor turned out to be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Anchor {
-    /// A volume anchor: a boot sector or superblock.
-    Volume(FsKind),
-    /// An orphaned NTFS `FILE` record — metadata of a filesystem whose
-    /// `$MFT` no longer describes it, the primary residue after a re-format.
-    NtfsRecord,
-    /// An NTFS `INDX` directory index buffer.
-    ///
-    /// Its slack holds the `$FILE_NAME` copies of entries a directory has
-    /// removed — names of deleted files, surviving where the directory itself
-    /// no longer lists them.
-    NtfsIndex,
-}
-
-/// How a volume was located.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Origin {
-    /// Listed in the current partition table.
-    Current,
-    /// Found by the residue sweep: a filesystem an earlier format left behind.
-    Residual,
-}
-
-/// A located (current or residual) filesystem volume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A located filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Volume {
-    /// Filesystem family detected at the anchor.
+    /// Filesystem family.
     pub kind: FsKind,
-    /// Byte range of the volume within the medium.
-    pub range: ByteRange,
     /// Whether the volume is current or residue of an earlier format.
     pub origin: Origin,
-    /// Bytes in the unit this filesystem allocates in — cluster or block.
+    /// Bytes of the medium the volume covers.
+    #[serde(flatten)]
+    pub range: ByteRange,
+    /// Bytes in the unit this filesystem allocates in: cluster or block.
     ///
     /// A file's fragments begin and end on multiples of it, counted from the
     /// volume's start, so it is the grid a reassembly search should step on.
-    /// Zero when the anchor did not state a usable one, which a caller reads
-    /// as "assume nothing" rather than as a size.
+    /// Zero when the volume does not state a usable one.
     pub allocation_bytes: u64,
 }
 
 /// A deleted file recovered from filesystem metadata.
 ///
-/// `Debug` redacts the recovered name: names read off a medium are identifying
-/// content and must never leak into logs or panics (A-NO-CONTENT-IN-LOGS);
-/// they are reported only through deliberate report output.
+/// `Debug` redacts the name: names read off a medium are identifying content
+/// (A-NO-CONTENT-IN-LOGS).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeletedFile {
-    /// File name recovered from metadata, when one survived.
+    /// File name, when one survived.
     pub name: Option<String>,
-    /// Timestamps recovered from metadata.
+    /// Timestamps the metadata carries.
     pub timestamps: Timestamps,
-    /// File size in bytes claimed by the metadata.
+    /// File size in bytes the metadata claims.
     pub size: u64,
-    /// Content extents, absolute in the medium, in file order. Empty when
-    /// only the name survived (a directory-entry ghost).
+    /// Content extents, absolute in the medium, in file order. Empty when only
+    /// the name survived.
     pub extents: Vec<ByteRange>,
-    /// Filesystem the metadata came from.
-    pub fs: FsKind,
     /// Evidence tier of this recovery.
     pub confidence: Confidence,
-    /// Identity of the filesystem object the metadata came from — MFT record
-    /// number, inode number or first cluster — so a finding can be correlated
-    /// back to its source and merged across stages (A-PROVENANCE).
+    /// The filesystem object the metadata came from: where its MFT record lay,
+    /// its inode number or its first cluster (A-PROVENANCE).
     pub source_object: Option<u64>,
 }
 
@@ -149,125 +113,81 @@ impl fmt::Debug for DeletedFile {
             .field("timestamps", &self.timestamps)
             .field("size", &self.size)
             .field("extents", &self.extents)
-            .field("fs", &self.fs)
             .field("confidence", &self.confidence)
             .field("source_object", &self.source_object)
             .finish()
     }
 }
 
-/// Reading the medium failed while recovering filesystem metadata.
-///
-/// Corrupt structures are never an error — they fail their own object's parse
-/// and the scan continues. This type is I/O only.
-#[derive(Debug)]
-pub struct FsError {
-    offset: ByteOffset,
-    source: io::Error,
-    backtrace: Backtrace,
-}
-
-impl FsError {
-    fn io(offset: ByteOffset, source: io::Error) -> Self {
-        Self {
-            offset,
-            source,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    /// Byte position the failed read concerned.
-    #[must_use]
-    pub fn offset(&self) -> ByteOffset {
-        self.offset
-    }
-
-    /// Backtrace captured where the failure was detected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for FsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot read medium at byte {}: {}",
-            self.offset, self.source
-        )?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for FsError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
 /// Largest single structure any parser here reads in one call.
 ///
-/// Every on-disk structure Argos interprets is far smaller (the biggest are a
-/// GPT entry array at 128 x 128 bytes and an ext4/APFS block at 64 KiB); this
-/// bound is what stops a corrupt size field from turning one read into a
-/// multi-terabyte allocation (A-BOUNDED-ALLOC).
+/// Every structure Argos interprets is far smaller, the biggest being an ext4
+/// or APFS block of 64 KiB. This is what stops a corrupt size field from turning
+/// one read into a multi-terabyte allocation (A-BOUNDED-ALLOC).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
-
-fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
-    let raw = buf.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
-    let raw = buf.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn u64_le(buf: &[u8], at: usize) -> Option<u64> {
-    let raw = buf.get(at..at.checked_add(8)?)?;
-    let mut bytes = [0_u8; 8];
-    bytes.copy_from_slice(raw);
-    Some(u64::from_le_bytes(bytes))
-}
-
-fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
-    let raw = buf.get(at..at.checked_add(4)?)?;
-    Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
 
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`.
 ///
-/// `Ok(false)` when the medium ends first or when `len` exceeds
-/// [`MAX_READ_BYTES`] — a request that large is a corrupt size field, so it
-/// fails the object's parse rather than allocating. `Err` only on I/O faults.
+/// `Ok(false)` when the medium ends first, or when `len` exceeds
+/// [`MAX_READ_BYTES`]: a request that large comes from a corrupt size field.
 fn read_at<R: Read + Seek>(
     src: &mut R,
     offset: u64,
     len: usize,
     buf: &mut Vec<u8>,
-) -> Result<bool, FsError> {
+) -> Result<bool, MediumError> {
     if len > MAX_READ_BYTES {
         buf.clear();
         return Ok(false);
     }
     buf.resize(len, 0);
-    src.seek(SeekFrom::Start(offset))
-        .map_err(|source| FsError::io(ByteOffset::new(offset), source))?;
-    let mut filled = 0;
-    while filled < len {
-        let n = src
-            .read(&mut buf[filled..])
-            .map_err(|source| FsError::io(ByteOffset::new(offset), source))?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
+    let filled = read_up_to(src, offset, buf)?;
     buf.truncate(filled);
     Ok(filled == len)
+}
+
+/// The `N` bytes of `buf` at `at`, when it holds that many.
+fn array<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
+    buf.get(at..)?.first_chunk().copied()
+}
+
+fn u16_le(buf: &[u8], at: usize) -> Option<u16> {
+    array(buf, at).map(u16::from_le_bytes)
+}
+
+fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
+    array(buf, at).map(u32::from_le_bytes)
+}
+
+fn u64_le(buf: &[u8], at: usize) -> Option<u64> {
+    array(buf, at).map(u64::from_le_bytes)
+}
+
+fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
+    array(buf, at).map(u32::from_be_bytes)
+}
+
+/// A UTF-16LE name of at most `max_chars` units, up to the first zero.
+///
+/// Units that are not valid decode lossily, and the cap bounds the allocation
+/// whatever length the medium states (A-BOUNDED-ALLOC).
+fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
+    let (units, _) = raw.as_chunks::<2>();
+    let units: Vec<u16> = units
+        .iter()
+        .take(max_chars)
+        .map(|unit| u16::from_le_bytes(*unit))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// A time counted from the Unix epoch, where zero means none was recorded.
+fn unix_time(since_epoch: Duration) -> Option<SystemTime> {
+    if since_epoch.is_zero() {
+        return None;
+    }
+    SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
 /// `extents` without the ones that overlap an earlier one.
@@ -291,22 +211,4 @@ fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
         apart
     });
     extents
-}
-
-/// UTF-16LE decode with a documented cap, for names read off the medium.
-/// Invalid units decode lossily; the cap bounds allocation independently of
-/// any on-disk length (A-BOUNDED-ALLOC).
-fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
-    let units: Vec<u16> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .take(max_chars)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|&unit| unit != 0)
-        .collect();
-    if units.is_empty() {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&units))
 }

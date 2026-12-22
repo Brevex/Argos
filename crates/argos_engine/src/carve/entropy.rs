@@ -33,8 +33,8 @@
 
 use std::io::{Read, Seek};
 
-use super::{Bytes, CarveError, Scratch};
-use crate::finding::ByteOffset;
+use super::{Bytes, Scratch, jpeg};
+use crate::finding::{ByteOffset, MediumError};
 
 /// Components a frame may declare.
 ///
@@ -63,17 +63,6 @@ const MAX_SAMPLING: u32 = 4;
 /// above that and stops a crafted frame header from driving an unbounded loop
 /// (A-BOUNDED-ALLOC).
 const MAX_MCUS: u32 = 1 << 27;
-
-/// Marker codes this decoder recognises. Source: T.81 Table B.1.
-const MARKER_SOI: u8 = 0xD8;
-const MARKER_EOI: u8 = 0xD9;
-const MARKER_SOS: u8 = 0xDA;
-const MARKER_DQT: u8 = 0xDB;
-const MARKER_DNL: u8 = 0xDC;
-const MARKER_DRI: u8 = 0xDD;
-const MARKER_DHT: u8 = 0xC4;
-const MARKER_RST0: u8 = 0xD0;
-const MARKER_RST7: u8 = 0xD7;
 
 /// Why an entropy scan stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,6 +153,18 @@ impl ScanOutcome {
         (mcu_index / self.mcus_across).saturating_mul(self.mcu_rows)
     }
 
+    /// Pixel row of every watched offset the decoder crossed.
+    ///
+    /// One it never reached contributes nothing: there is no row to look at.
+    #[must_use]
+    pub fn seam_rows(&self) -> Vec<u32> {
+        self.seam_mcus[..self.seams]
+            .iter()
+            .filter(|mcu| **mcu > 0)
+            .map(|mcu| self.pixel_row_of(*mcu))
+            .collect()
+    }
+
     /// An outcome describing a candidate nothing could be established about.
     fn nothing(end: u64, stop: ScanStop) -> Self {
         Self {
@@ -203,7 +204,7 @@ pub fn scan<R: Read + Seek>(
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
-) -> Result<ScanOutcome, CarveError> {
+) -> Result<ScanOutcome, MediumError> {
     scan_watching(src, start, limit, &[], scratch)
 }
 
@@ -228,7 +229,7 @@ pub fn scan_watching<R: Read + Seek>(
     limit: u64,
     watch: &[u64],
     scratch: &mut Scratch,
-) -> Result<ScanOutcome, CarveError> {
+) -> Result<ScanOutcome, MediumError> {
     let Scratch { stream, seg, .. } = scratch;
     let mut bytes = Bytes::new(src, start.get(), limit, stream);
     let header = match parse_header(&mut bytes, seg)? {
@@ -287,20 +288,18 @@ impl Resume {
 
     /// The same decode carried on to `reached`, keeping the tables it built.
     ///
-    /// `base` is where the resumed stream's coordinates began, stated in the
-    /// coordinates the new [`Resume`] must speak: a decode that resumed at
-    /// offset `base` and reached `at` within its own stream stands at
-    /// `base + at`.
+    /// What `reached` states is in the coordinates of the resumed stream,
+    /// which began where this stands; the result speaks this one's.
     ///
     /// This is the whole of what carrying a decode down a search costs — one
     /// clone of the tables per fragment committed, against re-parsing the
     /// header and re-decoding every byte before it.
     #[must_use]
-    pub fn carry(&self, reached: Reached, base: u64) -> Self {
+    pub fn carry(&self, reached: Reached) -> Self {
         Self {
             header: self.header.clone(),
             cursor: reached.cursor,
-            replay_from: base.saturating_add(reached.at),
+            replay_from: self.replay_from.saturating_add(reached.at),
         }
     }
 }
@@ -318,7 +317,7 @@ pub fn resume_at<R: Read + Seek>(
     start: ByteOffset,
     until: u64,
     scratch: &mut Scratch,
-) -> Result<Option<Resume>, CarveError> {
+) -> Result<Option<Resume>, MediumError> {
     if until <= start.get() {
         return Ok(None);
     }
@@ -357,7 +356,7 @@ pub fn scan_resumed<R: Read + Seek>(
     limit: u64,
     watch: &[u64],
     scratch: &mut Scratch,
-) -> Result<(ScanOutcome, Option<Reached>), CarveError> {
+) -> Result<(ScanOutcome, Option<Reached>), MediumError> {
     let Scratch { stream, .. } = scratch;
     let mut bytes = Bytes::new(src, 0, limit, stream);
     let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, watch, 0)?;
@@ -429,64 +428,50 @@ struct Snapshot {
 fn parse_header<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
-) -> Result<Result<Header, ScanStop>, CarveError> {
+) -> Result<Result<Header, ScanStop>, MediumError> {
     let mut tables = Tables::default();
     let mut frame: Option<Frame> = None;
     let mut restart_interval = 0_u16;
 
-    if next(bytes)? != Some(0xFF) || next(bytes)? != Some(MARKER_SOI) {
+    if !jpeg::starts_image(bytes)? {
         return Ok(Err(ScanStop::Broke));
     }
-
-    loop {
-        let Some(code) = next_marker(bytes)? else {
-            return Ok(Err(ScanStop::Broke));
-        };
-        match code {
-            MARKER_DHT => {
-                let Some(()) = read_payload(bytes, seg)? else {
-                    return Ok(Err(ScanStop::Broke));
+    while let Some(code) = jpeg::marker(bytes)? {
+        let usable = match code {
+            jpeg::DHT => jpeg::read_segment(bytes, seg)? && tables.absorb(seg).is_some(),
+            jpeg::DRI => {
+                let interval = if jpeg::read_segment(bytes, seg)? {
+                    seg.first_chunk().copied()
+                } else {
+                    None
                 };
-                if tables.absorb(seg).is_none() {
-                    return Ok(Err(ScanStop::Broke));
-                }
-            }
-            MARKER_DRI => {
-                let Some(()) = read_payload(bytes, seg)? else {
-                    return Ok(Err(ScanStop::Broke));
-                };
-                let (Some(&hi), Some(&lo)) = (seg.first(), seg.get(1)) else {
-                    return Ok(Err(ScanStop::Broke));
-                };
-                restart_interval = u16::from_be_bytes([hi, lo]);
+                restart_interval = interval.map_or(0, u16::from_be_bytes);
+                interval.is_some()
             }
             // Baseline and extended sequential, Huffman coded.
-            0xC0 | 0xC1 => {
-                let Some(()) = read_payload(bytes, seg)? else {
-                    return Ok(Err(ScanStop::Broke));
+            jpeg::SOF0 | jpeg::SOF1 => {
+                frame = if jpeg::read_segment(bytes, seg)? {
+                    Frame::parse(seg)
+                } else {
+                    None
                 };
-                let Some(parsed) = Frame::parse(seg) else {
-                    return Ok(Err(ScanStop::Broke));
-                };
-                frame = Some(parsed);
+                frame.is_some()
             }
             // Progressive, lossless, hierarchical and every arithmetic-coded
             // frame: outside what this decoder can check.
-            0xC2 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Ok(Err(ScanStop::Unsupported));
-            }
-            MARKER_SOS => {
+            _ if jpeg::is_frame(code) => return Ok(Err(ScanStop::Unsupported)),
+            jpeg::SOS => {
                 let Some(frame) = frame else {
-                    return Ok(Err(ScanStop::Broke));
+                    break;
                 };
-                let Some(()) = read_payload(bytes, seg)? else {
-                    return Ok(Err(ScanStop::Broke));
-                };
+                if !jpeg::read_segment(bytes, seg)? {
+                    break;
+                }
                 let Some(scan) = ScanHeader::parse(seg, &frame) else {
-                    return Ok(Err(ScanStop::Broke));
+                    break;
                 };
                 let Some(geometry) = McuGeometry::of(&frame, &scan) else {
-                    return Ok(Err(ScanStop::Broke));
+                    break;
                 };
                 return Ok(Ok(Header {
                     scan,
@@ -497,18 +482,19 @@ fn parse_header<R: Read + Seek>(
                     height: frame.height,
                 }));
             }
-            MARKER_EOI => return Ok(Err(ScanStop::Broke)),
             // Quantisation tables, comments, application data and the rest:
             // nothing the entropy decoder needs, but their length is trusted
             // only as far as the read limit allows.
-            MARKER_DQT | MARKER_DNL | 0xC8 | 0xCC | 0xE0..=0xEF | 0xFE => {
-                if !skip_payload(bytes)? {
-                    return Ok(Err(ScanStop::Broke));
-                }
+            jpeg::DQT | jpeg::DNL | jpeg::JPG | jpeg::DAC | 0xE0..=0xEF | jpeg::COM => {
+                jpeg::skip_segment(bytes)?
             }
-            _ => return Ok(Err(ScanStop::Broke)),
+            _ => false,
+        };
+        if !usable {
+            break;
         }
     }
+    Ok(Err(ScanStop::Broke))
 }
 
 /// The frame header's geometry and components.
@@ -674,18 +660,12 @@ impl Tables {
 /// codes to byte values, so it can never hold more than there are of those.
 const MAX_SYMBOLS: usize = 256;
 
-/// A canonical Huffman decoding table, in the form T.81 §F.2.2.3 uses.
-///
-/// The symbol list is inline rather than a `Vec`: a table is rebuilt for every
-/// reassembly hypothesis, and thousands of those run per fragmented candidate,
-/// so a heap allocation here would be one per hypothesis (`M-MEM-REUSE`).
 /// Code bits one direct lookup resolves.
 ///
-/// Eight covers the great majority of codes a JPEG encoder emits — the common
+/// Ten covers the great majority of codes a JPEG encoder emits — the common
 /// symbols are the short ones, which is what Huffman coding is for — and costs
-/// a 512-byte table per Huffman table. Longer codes fall through to the
-/// canonical walk, which is the same code that ran before and still decides
-/// them (`M-DOCUMENTED-MAGIC`).
+/// two kilobytes per Huffman table. Longer codes are left to the canonical
+/// walk, which decides them bit by bit.
 const LUT_BITS: u32 = 10;
 
 /// Entries in a direct-lookup table: one per possible `LUT_BITS` prefix.
@@ -697,14 +677,14 @@ const LUT_SIZE: usize = 1 << LUT_BITS;
 /// one in its high byte, so it needs no separate flag.
 const LUT_MISS: u16 = 0;
 
+/// A canonical Huffman decoding table, in the form T.81 §F.2.2.3 uses.
+///
+/// Everything is inline: a candidate builds up to eight of these, and a search
+/// clones them once per fragment it commits to.
 #[derive(Clone, Debug)]
 struct HuffTable {
     /// Symbol and code length for every `LUT_BITS`-bit prefix, packed as
     /// `(length << 8) | symbol`, or [`LUT_MISS`].
-    ///
-    /// Built once per table, and a table is built once per candidate rather
-    /// than per hypothesis, so this is paid for by every hypothesis that
-    /// follows it.
     lut: [u16; LUT_SIZE],
     /// Smallest code of each length, indexed by length.
     mincode: [i32; MAX_CODE_BITS + 1],
@@ -812,11 +792,6 @@ enum Halt {
     Ended,
 }
 
-/// Reads entropy-coded bits, undoing byte stuffing and stopping at markers.
-///
-/// Bytes are pulled one at a time, on demand, so the cursor position stays
-/// within one byte of what has actually been consumed — reassembly trims
-/// fragments to that position, so over-reading ahead would misreport it.
 /// Bytes one fast refill pulls.
 ///
 /// The reader is bit-serial by nature, so what it can amortise is the refill:
@@ -826,6 +801,11 @@ enum Halt {
 /// the top of a `u64` falling off (`M-DOCUMENTED-MAGIC`).
 const FAST_FILL_BYTES: u32 = 7;
 
+/// Reads entropy-coded bits, undoing byte stuffing and stopping at markers.
+///
+/// Reassembly trims fragments to the position this reports, so whatever was
+/// read ahead is handed back ([`BitReader::settle`]) wherever that position is
+/// observed: it is then within one byte of what was really consumed.
 struct BitReader<'a, 'b, R> {
     bytes: &'a mut Bytes<'b, R>,
     /// Bits pulled but not yet consumed, most significant first.
@@ -899,36 +879,27 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
 
     /// Pulls the next byte of entropy data, resolving `FF 00` stuffing and
     /// noting the marker that ends the scan. Source: T.81 §B.1.1.5.
-    fn next_data_byte(&mut self) -> Result<Option<u8>, CarveError> {
+    fn next_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
         if self.halt != Halt::None {
             return Ok(None);
         }
-        let Some(byte) = next(self.bytes)? else {
-            self.halt = Halt::Ended;
-            return Ok(None);
-        };
-        if byte != 0xFF {
-            return Ok(Some(byte));
-        }
         // `0xFF` introduces either stuffing, fill bytes, or a marker.
-        let mut code = 0xFF_u8;
-        while code == 0xFF {
-            let Some(next_byte) = next(self.bytes)? else {
-                self.halt = Halt::Ended;
-                return Ok(None);
-            };
-            code = next_byte;
-        }
-        if code == 0x00 {
-            return Ok(Some(0xFF));
-        }
-        self.halt = Halt::Marker(code);
+        let code = match self.bytes.next()? {
+            Some(0xFF) => jpeg::marker_code(self.bytes)?,
+            Some(byte) => return Ok(Some(byte)),
+            None => None,
+        };
+        self.halt = match code {
+            Some(0x00) => return Ok(Some(0xFF)),
+            Some(code) => Halt::Marker(code),
+            None => Halt::Ended,
+        };
         Ok(None)
     }
 
     /// One bit, most significant first; `None` once the data ends.
     #[inline]
-    fn bit(&mut self) -> Result<Option<u32>, CarveError> {
+    fn bit(&mut self) -> Result<Option<u32>, MediumError> {
         if self.bits == 0 && !self.fast_fill() {
             let Some(byte) = self.next_data_byte()? else {
                 return Ok(None);
@@ -947,7 +918,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     /// and so cannot change where the data ends; otherwise bit by bit, which is
     /// the path that refills and meets the markers.
     #[inline]
-    fn receive(&mut self, count: u32) -> Result<Option<u32>, CarveError> {
+    fn receive(&mut self, count: u32) -> Result<Option<u32>, MediumError> {
         if count == 0 {
             return Ok(Some(0));
         }
@@ -979,7 +950,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     /// what decided every code before the table existed and still decides the
     /// long ones.
     #[inline]
-    fn symbol(&mut self, table: &HuffTable) -> Result<Option<u8>, CarveError> {
+    fn symbol(&mut self, table: &HuffTable) -> Result<Option<u8>, MediumError> {
         if self.bits >= LUT_BITS {
             // The mask bounds the value to LUT_SIZE, so the table indexes it.
             let prefix = usize::try_from(
@@ -1029,30 +1000,17 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
 
     /// The marker that stopped the scan, consuming it if it has not been met
     /// yet.
-    fn marker(&mut self) -> Result<Option<u8>, CarveError> {
-        match self.halt {
-            Halt::Marker(code) => Ok(Some(code)),
-            Halt::Ended => Ok(None),
-            Halt::None => {
-                // Nothing has ended the data yet, so the next bytes must be
-                // the marker themselves.
-                self.align();
-                if next(self.bytes)? != Some(0xFF) {
-                    self.halt = Halt::Ended;
-                    return Ok(None);
-                }
-                let mut code = 0xFF_u8;
-                while code == 0xFF {
-                    let Some(next_byte) = next(self.bytes)? else {
-                        self.halt = Halt::Ended;
-                        return Ok(None);
-                    };
-                    code = next_byte;
-                }
-                self.halt = Halt::Marker(code);
-                Ok(Some(code))
-            }
+    fn marker(&mut self) -> Result<Option<u8>, MediumError> {
+        if self.halt == Halt::None {
+            // Nothing has ended the data yet, so the next bytes must be the
+            // marker themselves.
+            self.align();
+            self.halt = jpeg::marker(self.bytes)?.map_or(Halt::Ended, Halt::Marker);
         }
+        Ok(match self.halt {
+            Halt::Marker(code) => Some(code),
+            Halt::Ended | Halt::None => None,
+        })
     }
 
     /// Clears a consumed restart marker so decoding can resume after it.
@@ -1071,7 +1029,7 @@ fn decode_scan<R: Read + Seek>(
     start: Cursor,
     watch: &[u64],
     origin: u64,
-) -> Result<(ScanOutcome, Option<Snapshot>), CarveError> {
+) -> Result<(ScanOutcome, Option<Snapshot>), MediumError> {
     let Header {
         scan,
         tables,
@@ -1137,9 +1095,7 @@ fn decode_scan<R: Read + Seek>(
             };
             // Restart markers run RST0..RST7 in order. A stream that skips one
             // is not this scan.
-            if !(MARKER_RST0..=MARKER_RST7).contains(&code)
-                || code - MARKER_RST0 != expected_restart
-            {
+            if !(jpeg::RST0..=jpeg::RST7).contains(&code) || code - jpeg::RST0 != expected_restart {
                 reader.settle();
                 return Ok((
                     outcome(&reader, decoded, seam_mcus, snapshot, ScanStop::Broke),
@@ -1181,7 +1137,7 @@ fn decode_scan<R: Read + Seek>(
     // Every MCU accounted for; the frame must now end.
     reader.align();
     let stop = match reader.marker()? {
-        Some(MARKER_EOI) => ScanStop::Complete,
+        Some(jpeg::EOI) => ScanStop::Complete,
         // A `DNL` segment may legally follow, but nothing else, and a frame
         // that needs one has already told us its height.
         _ => ScanStop::Broke,
@@ -1199,7 +1155,7 @@ fn decode_mcu<R: Read + Seek>(
     scan: &ScanHeader,
     tables: &Tables,
     predictors: &mut [i32; MAX_COMPONENTS],
-) -> Result<bool, CarveError> {
+) -> Result<bool, MediumError> {
     for (entry, predictor) in scan
         .entries
         .iter()
@@ -1238,7 +1194,7 @@ fn decode_block<R: Read + Seek>(
     dc: &HuffTable,
     ac: &HuffTable,
     predictor: &mut i32,
-) -> Result<bool, CarveError> {
+) -> Result<bool, MediumError> {
     // DC coefficient: a category, then that many bits of difference.
     // Source: T.81 §F.2.2.1.
     let Some(category) = reader.symbol(dc)? else {
@@ -1347,67 +1303,6 @@ fn ceil_div(value: u32, divisor: u32) -> u32 {
         return 0;
     }
     value.div_ceil(divisor)
-}
-
-/// Reads the next marker code, skipping fill bytes.
-fn next_marker<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u8>, CarveError> {
-    if next(bytes)? != Some(0xFF) {
-        return Ok(None);
-    }
-    loop {
-        match next(bytes)? {
-            Some(0xFF) => {}
-            other => return Ok(other),
-        }
-    }
-}
-
-/// Reads a length-prefixed segment's payload into `out`.
-fn read_payload<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
-    out: &mut Vec<u8>,
-) -> Result<Option<()>, CarveError> {
-    let Some(len) = segment_len(bytes)? else {
-        return Ok(None);
-    };
-    out.clear();
-    if !bytes
-        .read_into(out, usize::from(len))
-        .map_err(|source| CarveError::io(ByteOffset::new(bytes.pos()), source))?
-    {
-        return Ok(None);
-    }
-    Ok(Some(()))
-}
-
-/// Skips a length-prefixed segment.
-fn skip_payload<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<bool, CarveError> {
-    let Some(len) = segment_len(bytes)? else {
-        return Ok(false);
-    };
-    Ok(bytes.skip(u64::from(len)))
-}
-
-/// A segment's payload length: the field minus the two bytes it occupies.
-/// Source: T.81 §B.1.1.4.
-fn segment_len<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u16>, CarveError> {
-    let (Some(hi), Some(lo)) = (next(bytes)?, next(bytes)?) else {
-        return Ok(None);
-    };
-    let len = u16::from_be_bytes([hi, lo]);
-    if len < 2 { Ok(None) } else { Ok(Some(len - 2)) }
-}
-
-/// The offset is read only on the error path, and only `refill` can fail —
-/// which leaves the cursor untouched, so the position after a failure is the
-/// position before it. Taking it eagerly would cost a load and an add on every
-/// byte of every hypothesis for a value almost nothing ever reads.
-#[inline]
-fn next<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u8>, CarveError> {
-    match bytes.next() {
-        Ok(byte) => Ok(byte),
-        Err(source) => Err(CarveError::io(ByteOffset::new(bytes.pos()), source)),
-    }
 }
 
 #[cfg(test)]

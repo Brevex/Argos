@@ -433,7 +433,7 @@ fn run_reassemble(
 ) -> anyhow::Result<()> {
     let manifest = argos_engine::manifest::Manifest::read(from)
         .with_context(|| format!("cannot read the session manifest in {}", from.display()))?;
-    let broken = scan::fragmentation_points(&manifest);
+    let broken = manifest.fragmentation;
     anyhow::ensure!(
         !broken.is_empty(),
         "{} records no fragmentation points; it was written by a scan that found none, or by a \

@@ -1,615 +1,475 @@
-//! FAT32 and exFAT deleted-file recovery.
+//! FAT32 and exFAT: deleted files, from the directories that listed them.
 //!
-//! On-disk layouts implemented (sources: Microsoft's FAT32 File System
-//! Specification 1.03, and the exFAT file system specification): the FAT32
-//! BPB and 32-byte directory entries (deleted entries start `0xE5`, with
-//! long-name entries preceding them), and the exFAT boot sector plus entry
-//! sets (file, stream extension, file name).
+//! Deleting a file marks its directory entry and frees its clusters. The entry
+//! still says where the content began and how long it was, but the chain that
+//! joined its clusters is gone, so the content is taken to be contiguous, as
+//! most camera and card writes are. That is an assumption, and the evidence tier
+//! says so. An exFAT entry can state that its file *is* contiguous, which is
+//! metadata like any other.
 //!
-//! The FAT chain of a deleted FAT32 file is cleared, so only the start
-//! cluster and size survive. Per the spec, extents are reconstructed by
-//! assuming contiguity — valid for most camera and SD-card writes — and the
-//! result is only tier `FsMetadata` once a validator confirms it; until then
-//! it carries the reassembly tier so nothing is overstated.
+//! Layout from Microsoft's FAT32 File System Specification 1.03 and from its
+//! exFAT file system specification.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Seek};
+use std::iter;
 use std::time::{Duration, SystemTime};
 
-use super::{
-    DeletedFile, FsError, FsKind, Timestamps, read_at, u16_le, u32_le, u64_le, utf16le_name,
-};
-use crate::finding::{ByteOffset, ByteRange, Confidence};
+use super::{DeletedFile, FsKind, read_at, u16_le, u32_le, u64_le, unix_time, utf16le_name};
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
 
-/// Boot-sector signature at offset 510, shared by FAT and exFAT.
-const BOOT_SIG: u16 = 0xAA55;
+/// Signature that ends a boot sector of either family.
+const BOOT_SIGNATURE: u16 = 0xAA55;
 
-/// exFAT boot-sector file-system name at offset 3. Source: exFAT spec §3.1.2.
+/// Name an exFAT boot sector holds at byte 3.
 const EXFAT_NAME: &[u8; 8] = b"EXFAT   ";
 
-/// Marker byte for a deleted FAT directory entry. Source: FAT32 spec §6.
+/// First byte of a deleted FAT32 entry.
 const FAT_DELETED: u8 = 0xE5;
 
-/// FAT attribute bits used here. Source: FAT32 spec §6.
-const ATTR_LONG_NAME: u8 = 0x0F;
-const ATTR_DIRECTORY: u8 = 0x10;
+/// Attributes of a FAT32 entry.
 const ATTR_VOLUME_ID: u8 = 0x08;
+const ATTR_DIRECTORY: u8 = 0x10;
+const ATTR_LONG_NAME: u8 = 0x0F;
 
-/// exFAT entry types. Source: exFAT spec §7.
-const EXFAT_ENTRY_FILE: u8 = 0x85;
-const EXFAT_ENTRY_STREAM: u8 = 0xC0;
-const EXFAT_ENTRY_NAME: u8 = 0xC1;
-/// The in-use bit of an entry type byte; cleared marks a deleted entry.
+/// Types of exFAT entries, and the bit that deleting one clears.
+const EXFAT_FILE: u8 = 0x85;
+const EXFAT_STREAM: u8 = 0xC0;
+const EXFAT_FILE_NAME: u8 = 0xC1;
 const EXFAT_IN_USE: u8 = 0x80;
 
-/// Maximum long-name fragments honoured per entry set: FAT32 allows 20
-/// (13 chars each, 255-char names); exFAT allows 17.
-const MAX_NAME_FRAGMENTS: usize = 20;
-
-/// Maximum characters kept from a recovered name.
+/// Entries one name may take, 13 characters each in FAT32 and 15 in exFAT, and
+/// the most characters it can have.
+const MAX_NAME_ENTRIES: usize = 20;
 const MAX_NAME_CHARS: usize = 255;
 
-/// Largest cluster either format allows, in bytes. Source: exFAT spec §3.1.3
-/// (`SectorsPerClusterShift` bounded so a cluster stays at or below 32 MiB);
-/// FAT32 never exceeds 64 KiB. Without this bound a one-byte edit to the boot
-/// sector turns the root-directory read into a terabyte allocation
-/// (A-BOUNDED-ALLOC).
+/// Largest cluster either format allows: 32 MiB, in exFAT. Without a bound, one
+/// wrong byte in a boot sector asks for a terabyte (A-BOUNDED-ALLOC).
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Bytes per allocation-table entry in both families. Source: FAT spec §4
-/// (FAT32) and exFAT spec §7.1.
-const FAT32_ENTRY_BYTES: u64 = 4;
+/// Values of an allocation-table entry from here on end a chain. The first of
+/// them marks a bad cluster.
+const END_OF_CHAIN: u64 = 0x0FFF_FFF7;
 
-/// Smallest allocation-table value that ends a chain rather than continuing
-/// it. Source: FAT spec §4 — `0x0FFFFFF8` and above end a FAT32 chain, and
-/// `0x0FFFFFF7` marks a bad cluster; exFAT ends at `0xFFFFFFFF`.
-const FAT_END_OF_CHAIN: u64 = 0x0FFF_FFF7;
-
-/// Directories one volume walk will read.
-///
-/// A person's photographs sit in a folder, and folders nest, so the walk has
-/// to leave the root — reading only the root is why a whole library could be
-/// invisible on a FAT volume. These bound what a crafted or corrupt directory
-/// tree can cost (`A-BOUNDED-ALLOC`); a volume with more than this many
-/// directories yields the ones nearest its root.
+/// What a crafted directory tree can cost (A-BOUNDED-ALLOC): directories read in
+/// one volume, how far below the root, and bytes of each.
 const MAX_DIRECTORIES: usize = 4096;
-
-/// How deep below the root the walk goes.
 const MAX_DIRECTORY_DEPTH: usize = 16;
-
-/// Bytes of one directory the walk will read before it stops following the
-/// chain. A directory larger than this is not one.
 const MAX_DIRECTORY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Geometry of a FAT32 or exFAT volume.
+/// One directory entry. Both families use this size.
+type Entry = [u8; 32];
+
+/// A FAT32 or exFAT volume, as its boot sector describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fat {
     /// Which of the two families this volume is.
     pub kind: FsKind,
-    /// Absolute byte offset of the volume start.
+    /// Where the volume begins on the medium.
     pub volume_offset: ByteOffset,
     /// Bytes per cluster.
     pub cluster_bytes: u64,
-    /// Absolute byte offset of the first data cluster (cluster 2).
+    /// Where the first cluster, which is number 2, lies on the medium.
     pub data_offset: ByteOffset,
-    /// Absolute byte offset of the root directory.
-    pub root_offset: ByteOffset,
-    /// Root directory length in bytes, when fixed by the format.
-    pub root_bytes: u64,
     /// First cluster of the root directory.
     pub root_cluster: u64,
-    /// Absolute byte offset of the first file allocation table.
+    /// Where the first allocation table lies on the medium.
     pub fat_offset: ByteOffset,
     /// Length of one allocation table in bytes.
     pub fat_bytes: u64,
-    /// Volume length in bytes, from the boot sector's total-sector count.
+    /// Volume length in bytes.
     pub volume_bytes: u64,
 }
 
+/// What a boot sector of either family states, counted in sectors.
+struct Layout {
+    kind: FsKind,
+    sector_bytes: u64,
+    cluster: u64,
+    fat_at: u64,
+    fat: u64,
+    data_at: u64,
+    root_cluster: u64,
+    volume: u64,
+}
+
+impl Layout {
+    fn fat32(sector: &[u8]) -> Option<Self> {
+        let reserved = u64::from(u16_le(sector, 14)?);
+        let fats = u64::from(*sector.get(16)?);
+        let fat = u64::from(u32_le(sector, 36)?);
+        // The number of root entries is zero in FAT32 and in no other FAT.
+        if u16_le(sector, 17)? != 0 || !(1..=4).contains(&fats) || reserved == 0 || fat == 0 {
+            return None;
+        }
+        Some(Self {
+            kind: FsKind::Fat32,
+            sector_bytes: u64::from(u16_le(sector, 11)?),
+            cluster: u64::from(*sector.get(13)?),
+            fat_at: reserved,
+            fat,
+            data_at: reserved.checked_add(fats.checked_mul(fat)?)?,
+            root_cluster: u64::from(u32_le(sector, 44)?),
+            volume: u64::from(u32_le(sector, 32)?),
+        })
+    }
+
+    fn exfat(sector: &[u8]) -> Option<Self> {
+        Some(Self {
+            kind: FsKind::ExFat,
+            sector_bytes: 1_u64.checked_shl(u32::from(*sector.get(108)?))?,
+            cluster: 1_u64.checked_shl(u32::from(*sector.get(109)?))?,
+            fat_at: u64::from(u32_le(sector, 80)?),
+            fat: u64::from(u32_le(sector, 84)?),
+            data_at: u64::from(u32_le(sector, 88)?),
+            root_cluster: u64::from(u32_le(sector, 96)?),
+            volume: u64_le(sector, 72)?,
+        })
+    }
+}
+
 impl Fat {
-    /// Parses the boot sector at `volume_offset`.
+    /// Reads the boot sector at `volume_offset`; `None` when it is not one.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults.
+    /// Fails only when the medium cannot be read.
     pub fn open<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, FsError> {
-        let mut buf = Vec::new();
-        if !read_at(src, volume_offset.get(), 512, &mut buf)? {
+    ) -> Result<Option<Self>, MediumError> {
+        let mut sector = Vec::new();
+        if !read_at(src, volume_offset.get(), 512, &mut sector)? {
             return Ok(None);
         }
-        Ok(Self::from_boot_sector(&buf, volume_offset))
+        Ok(Self::from_boot_sector(&sector, volume_offset))
     }
 
-    /// Interprets `sector` as a FAT32 or exFAT boot sector (also the
-    /// residue-sweep anchor validator).
+    /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
     #[must_use]
     pub fn from_boot_sector(sector: &[u8], volume_offset: ByteOffset) -> Option<Self> {
-        if u16_le(sector, 510)? != BOOT_SIG {
+        if u16_le(sector, 510)? != BOOT_SIGNATURE {
             return None;
         }
-        if sector.get(3..11)? == EXFAT_NAME {
-            return Self::from_exfat(sector, volume_offset);
-        }
-        Self::from_fat32(sector, volume_offset)
-    }
-
-    fn from_fat32(sector: &[u8], volume_offset: ByteOffset) -> Option<Self> {
-        let bytes_per_sector = u64::from(u16_le(sector, 11)?);
-        if !(512..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
+        let layout = if sector.get(3..11)? == EXFAT_NAME {
+            Layout::exfat(sector)?
+        } else {
+            Layout::fat32(sector)?
+        };
+        let sector_bytes = layout.sector_bytes;
+        if !(512..=4096).contains(&sector_bytes)
+            || !sector_bytes.is_power_of_two()
+            || !layout.cluster.is_power_of_two()
+        {
             return None;
         }
-        let sectors_per_cluster = u64::from(*sector.get(13)?);
-        if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
-            return None;
-        }
-        let reserved = u64::from(u16_le(sector, 14)?);
-        let fats = u64::from(*sector.get(16)?);
-        // FAT32 stores zero here and uses the 32-bit field at 36.
-        if u16_le(sector, 17)? != 0 || fats == 0 || fats > 4 || reserved == 0 {
-            return None;
-        }
-        let fat_sectors = u64::from(u32_le(sector, 36)?);
-        if fat_sectors == 0 {
-            return None;
-        }
-        let cluster_bytes = bytes_per_sector.checked_mul(sectors_per_cluster)?;
-        if cluster_bytes > MAX_CLUSTER_BYTES {
-            return None;
-        }
-        let data_start_sector = reserved.checked_add(fats.checked_mul(fat_sectors)?)?;
-        let data_offset =
-            volume_offset.checked_add(data_start_sector.checked_mul(bytes_per_sector)?)?;
-        let root_cluster = u64::from(u32_le(sector, 44)?);
-        if root_cluster < 2 {
-            return None;
-        }
-        let root_offset =
-            data_offset.checked_add((root_cluster - 2).checked_mul(cluster_bytes)?)?;
-        let total_sectors = u64::from(u32_le(sector, 32)?);
-        Some(Self {
-            kind: FsKind::Fat32,
+        let bytes = |sectors: u64| sectors.checked_mul(sector_bytes);
+        let volume = Self {
+            kind: layout.kind,
             volume_offset,
-            cluster_bytes,
-            data_offset,
-            root_offset,
-            root_bytes: cluster_bytes,
-            root_cluster,
-            fat_offset: volume_offset.checked_add(reserved.checked_mul(bytes_per_sector)?)?,
-            fat_bytes: fat_sectors.checked_mul(bytes_per_sector)?,
-            volume_bytes: total_sectors.checked_mul(bytes_per_sector)?,
-        })
+            cluster_bytes: bytes(layout.cluster).filter(|&bytes| bytes <= MAX_CLUSTER_BYTES)?,
+            data_offset: volume_offset.checked_add(bytes(layout.data_at)?)?,
+            root_cluster: layout.root_cluster,
+            fat_offset: volume_offset.checked_add(bytes(layout.fat_at)?)?,
+            fat_bytes: bytes(layout.fat)?,
+            volume_bytes: bytes(layout.volume)?,
+        };
+        volume.cluster_at(volume.root_cluster).map(|_| volume)
     }
 
-    fn from_exfat(sector: &[u8], volume_offset: ByteOffset) -> Option<Self> {
-        let bytes_per_sector = 1_u64.checked_shl(u32::from(*sector.get(108)?))?;
-        let sectors_per_cluster = 1_u64.checked_shl(u32::from(*sector.get(109)?))?;
-        if !(512..=4096).contains(&bytes_per_sector) {
-            return None;
-        }
-        let cluster_bytes = bytes_per_sector.checked_mul(sectors_per_cluster)?;
-        if cluster_bytes > MAX_CLUSTER_BYTES {
-            return None;
-        }
-        let cluster_heap = u64::from(u32_le(sector, 88)?);
-        let root_cluster = u64::from(u32_le(sector, 96)?);
-        if root_cluster < 2 {
-            return None;
-        }
-        let data_offset = volume_offset.checked_add(cluster_heap.checked_mul(bytes_per_sector)?)?;
-        let root_offset =
-            data_offset.checked_add((root_cluster - 2).checked_mul(cluster_bytes)?)?;
-        let total_sectors = u64_le(sector, 72)?;
-        let fat_sector = u64::from(u32_le(sector, 80)?);
-        let fat_sectors = u64::from(u32_le(sector, 84)?);
-        Some(Self {
-            kind: FsKind::ExFat,
-            volume_offset,
-            cluster_bytes,
-            data_offset,
-            root_offset,
-            root_bytes: cluster_bytes,
-            root_cluster,
-            fat_offset: volume_offset.checked_add(fat_sector.checked_mul(bytes_per_sector)?)?,
-            fat_bytes: fat_sectors.checked_mul(bytes_per_sector)?,
-            volume_bytes: total_sectors.checked_mul(bytes_per_sector)?,
-        })
-    }
-
-    /// Absolute byte offset of data cluster `cluster` (clusters start at 2).
+    /// Where cluster `cluster` lies on the medium.
     fn cluster_at(&self, cluster: u64) -> Option<ByteOffset> {
-        if cluster < 2 {
-            return None;
-        }
-        self.data_offset
-            .checked_add((cluster - 2).checked_mul(self.cluster_bytes)?)
+        let from_first = cluster.checked_sub(2)?.checked_mul(self.cluster_bytes)?;
+        self.data_offset.checked_add(from_first)
     }
 
-    /// Recovers deleted entries from the root directory region.
+    /// Every deleted file a directory of this volume still lists.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults; malformed entries are skipped.
+    /// Fails only when the medium cannot be read; a corrupt entry is skipped.
     pub fn recover_deleted<R: Read + Seek>(
         &self,
         src: &mut R,
-    ) -> Result<Vec<DeletedFile>, FsError> {
-        let mut out = Vec::new();
+    ) -> Result<Vec<DeletedFile>, MediumError> {
+        let mut found = Vec::new();
         let mut read = BTreeSet::new();
         let mut directories = 0_usize;
-        // Breadth first from the root, so a volume whose depth ceiling is
-        // reached still yields the directories nearest it — where a person's
-        // own folders are, rather than the deepest branch of one of them.
+        // Breadth first, so a tree that reaches a limit still yields what lies
+        // nearest the root, where a person's own folders are.
         let mut queue = VecDeque::from([(self.root_cluster, 0)]);
         while directories < MAX_DIRECTORIES
             && let Some((cluster, depth)) = queue.pop_front()
         {
-            let bytes = self.read_chain(src, cluster, &mut read)?;
-            if bytes.is_empty() {
+            let dir = self.read_chain(src, cluster, &mut read)?;
+            if dir.is_empty() {
                 continue;
             }
             directories += 1;
-            out.extend(self.deleted_in_directory(&bytes));
+            found.extend(self.deleted_in_directory(&dir));
             if depth < MAX_DIRECTORY_DEPTH {
-                queue.extend(
-                    self.subdirectories(&bytes)
-                        .into_iter()
-                        .map(|child| (child, depth + 1)),
-                );
+                let children = self.subdirectories(&dir);
+                queue.extend(children.into_iter().map(|child| (child, depth + 1)));
             }
         }
-        Ok(out)
+        Ok(found)
     }
 
-    /// Reads a directory by following its cluster chain.
+    /// Reads the directory whose chain begins at cluster `first`.
     ///
-    /// The chain is intact for a directory that still exists, which is what
-    /// makes this different from recovering a deleted *file*: the entries
-    /// naming deleted files live in directories the filesystem still tracks.
-    /// A chain that runs past [`MAX_DIRECTORY_BYTES`] or points outside the
-    /// volume stops there rather than being followed. So does one that reaches
-    /// a cluster in `read`, which holds every cluster this volume's walk has
-    /// been through: a cluster belongs to one chain, so a table that puts it in
-    /// two is corrupt, and what it holds has been taken already
-    /// (`A-UNTRUSTED-ONDISK`).
+    /// The chain of a directory that still exists is intact. It ends here at
+    /// [`MAX_DIRECTORY_BYTES`], at the end of the volume, and at any cluster in
+    /// `read`, which holds every one this walk has been through: a cluster
+    /// belongs to one chain, so a table that puts it in two is corrupt.
     fn read_chain<R: Read + Seek>(
         &self,
         src: &mut R,
         first: u64,
         read: &mut BTreeSet<u64>,
-    ) -> Result<Vec<u8>, FsError> {
-        let mut out = Vec::new();
+    ) -> Result<Vec<u8>, MediumError> {
+        let mut dir = Vec::new();
         let mut piece = Vec::new();
         let volume_end = self.volume_offset.get().saturating_add(self.volume_bytes);
         let step = usize::try_from(self.cluster_bytes).unwrap_or(usize::MAX);
         let mut next = Some(first);
         while let Some(cluster) = next
-            && out.len().saturating_add(step) <= MAX_DIRECTORY_BYTES
-            && let Some(offset) = self.cluster_at(cluster)
-            && offset.get() < volume_end
+            && dir.len().saturating_add(step) <= MAX_DIRECTORY_BYTES
+            && let Some(at) = self.cluster_at(cluster)
+            && at.get() < volume_end
             && read.insert(cluster)
-            && read_at(src, offset.get(), step, &mut piece)?
+            && read_at(src, at.get(), step, &mut piece)?
         {
-            out.extend_from_slice(&piece);
+            dir.extend_from_slice(&piece);
             next = self.next_cluster(src, cluster)?;
         }
-        Ok(out)
+        Ok(dir)
     }
 
-    /// The cluster following `cluster` in the allocation table, if any.
+    /// The cluster after `cluster` in its chain, if any.
     fn next_cluster<R: Read + Seek>(
         &self,
         src: &mut R,
         cluster: u64,
-    ) -> Result<Option<u64>, FsError> {
+    ) -> Result<Option<u64>, MediumError> {
+        /// Bytes of one entry of the table, in both families.
+        const ENTRY_BYTES: u64 = 4;
+
         let Some(at) = cluster
-            .checked_mul(FAT32_ENTRY_BYTES)
-            .filter(|at| at.saturating_add(FAT32_ENTRY_BYTES) <= self.fat_bytes)
+            .checked_mul(ENTRY_BYTES)
+            .filter(|at| at.saturating_add(ENTRY_BYTES) <= self.fat_bytes)
             .and_then(|at| self.fat_offset.checked_add(at))
         else {
             return Ok(None);
         };
-        let mut buf = Vec::new();
-        if !read_at(src, at.get(), 4, &mut buf)? {
+        let mut entry = Vec::new();
+        if !read_at(src, at.get(), 4, &mut entry)? {
             return Ok(None);
         }
-        // Both families use 32-bit entries here; FAT32 reserves the top four
-        // bits. Source: exFAT spec §7.1, FAT spec §4.
-        let raw = u64::from(u32_le(&buf, 0).unwrap_or(0));
-        let next = if self.kind == FsKind::ExFat {
-            raw
-        } else {
-            raw & 0x0FFF_FFFF
+        let next = u64::from(u32_le(&entry, 0).unwrap_or(0));
+        // FAT32 reserves the top four bits.
+        let next = match self.kind {
+            FsKind::ExFat => next,
+            _ => next & 0x0FFF_FFFF,
         };
-        // End-of-chain and bad-cluster marks are both "no next".
-        Ok((2..FAT_END_OF_CHAIN).contains(&next).then_some(next))
+        Ok((2..END_OF_CHAIN).contains(&next).then_some(next))
     }
 
-    /// First clusters of the live subdirectories `dir` names.
+    /// First clusters of the directories `dir` lists.
     ///
-    /// Only directories that still exist: a deleted one has lost its chain,
-    /// so following it would be reading whatever now occupies those clusters
-    /// and reporting the names found there as if they were its.
+    /// Only of those that still exist: what now lies in the clusters of a
+    /// deleted one is not that directory.
     fn subdirectories(&self, dir: &[u8]) -> Vec<u64> {
-        match self.kind {
-            FsKind::ExFat => Self::exfat_subdirectories(dir),
-            _ => Self::fat32_subdirectories(dir),
-        }
+        let clusters: Vec<u64> = match self.kind {
+            FsKind::ExFat => exfat_sets(dir, EXFAT_FILE)
+                .filter(|(file, _)| file[4] & ATTR_DIRECTORY != 0)
+                .flat_map(|(_, rest)| rest)
+                .filter(|entry| entry[0] == EXFAT_STREAM)
+                .filter_map(|stream| u32_le(stream, 20).map(u64::from))
+                .collect(),
+            _ => fat32_entries(dir)
+                .filter(|entry| {
+                    let attributes = entry[11];
+                    // `.` and `..` lead back up.
+                    entry[0] != FAT_DELETED
+                        && entry[0] != b'.'
+                        && !is_long_name(entry)
+                        && attributes & (ATTR_DIRECTORY | ATTR_VOLUME_ID) == ATTR_DIRECTORY
+                })
+                .filter_map(fat32_cluster)
+                .collect(),
+        };
+        clusters
+            .into_iter()
+            .filter(|&cluster| cluster >= 2)
+            .collect()
     }
 
-    fn fat32_subdirectories(dir: &[u8]) -> Vec<u64> {
-        let mut out = Vec::new();
-        for entry in dir.as_chunks::<32>().0 {
-            let first = entry[0];
-            if first == 0 {
-                break;
-            }
-            let attrs = entry[11];
-            // `.` and `..` point back up; following them would loop.
-            if first == FAT_DELETED
-                || first == b'.'
-                || attrs & ATTR_LONG_NAME == ATTR_LONG_NAME
-                || attrs & ATTR_DIRECTORY == 0
-                || attrs & ATTR_VOLUME_ID != 0
-            {
-                continue;
-            }
-            let cluster = u64::from(u16_le(entry, 20).unwrap_or(0)) << 16
-                | u64::from(u16_le(entry, 26).unwrap_or(0));
-            if cluster >= 2 {
-                out.push(cluster);
-            }
-        }
-        out
-    }
-
-    fn exfat_subdirectories(dir: &[u8]) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut index = 0_usize;
-        while (index + 1) * 32 <= dir.len() {
-            let entry = &dir[index * 32..(index + 1) * 32];
-            let kind = entry[0];
-            index += 1;
-            if kind != EXFAT_ENTRY_FILE {
-                continue;
-            }
-            // Bit 4 of the file attributes is the directory flag.
-            // Source: exFAT spec §7.4.4.
-            let directory = u16_le(entry, 4).unwrap_or(0) & 0x0010 != 0;
-            let secondary = usize::from(entry[1]).min(MAX_NAME_FRAGMENTS + 1);
-            for _ in 0..secondary {
-                if (index + 1) * 32 > dir.len() {
-                    break;
-                }
-                let sub = &dir[index * 32..(index + 1) * 32];
-                index += 1;
-                if directory && sub[0] == EXFAT_ENTRY_STREAM {
-                    let cluster = u64::from(u32_le(sub, 20).unwrap_or(0));
-                    if cluster >= 2 {
-                        out.push(cluster);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Parses deleted entries out of one directory region's bytes.
+    /// The deleted files that a directory with the bytes `dir` still lists.
     #[must_use]
     pub fn deleted_in_directory(&self, dir: &[u8]) -> Vec<DeletedFile> {
         match self.kind {
-            FsKind::ExFat => self.exfat_deleted(dir),
+            FsKind::ExFat => exfat_sets(dir, EXFAT_FILE & !EXFAT_IN_USE)
+                .filter_map(|(file, rest)| self.exfat_file(file, rest))
+                .collect(),
             _ => self.fat32_deleted(dir),
         }
     }
 
     fn fat32_deleted(&self, dir: &[u8]) -> Vec<DeletedFile> {
-        let mut out = Vec::new();
-        let mut fragments: Vec<(u8, String)> = Vec::new();
-        for entry in dir.as_chunks::<32>().0 {
-            let first = entry[0];
-            if first == 0 {
-                break; // End of directory.
-            }
-            let attrs = entry[11];
-            if attrs & ATTR_LONG_NAME == ATTR_LONG_NAME {
-                if fragments.len() < MAX_NAME_FRAGMENTS
-                    && let Some(part) = long_name_fragment(entry)
-                {
-                    fragments.push((entry[0] & 0x1F, part));
+        let mut found = Vec::new();
+        let mut long_name = Vec::new();
+        for entry in fat32_entries(dir) {
+            if is_long_name(entry) {
+                if long_name.len() < MAX_NAME_ENTRIES {
+                    long_name.push(entry);
                 }
                 continue;
             }
-            if first != FAT_DELETED || attrs & (ATTR_DIRECTORY | ATTR_VOLUME_ID) != 0 {
-                fragments.clear();
-                continue;
+            // A long name belongs to the entry that follows it, whatever that is.
+            let name = join_long_name(&mut long_name);
+            if entry[0] == FAT_DELETED && entry[11] & (ATTR_DIRECTORY | ATTR_VOLUME_ID) == 0 {
+                found.extend(self.fat32_file(entry, name));
             }
-            let name = assemble_long_name(&mut fragments).or_else(|| short_name(entry, true));
-            let size = u64::from(u32_le(entry, 28).unwrap_or(0));
-            let cluster = u64::from(u16_le(entry, 20).unwrap_or(0)) << 16
-                | u64::from(u16_le(entry, 26).unwrap_or(0));
-            let extents = self.contiguous_extents(cluster, size);
-            out.push(DeletedFile {
-                name,
-                timestamps: Timestamps {
-                    created: dos_time(u16_le(entry, 16), u16_le(entry, 14)),
-                    modified: dos_time(u16_le(entry, 24), u16_le(entry, 22)),
-                },
-                size,
-                extents,
-                fs: FsKind::Fat32,
-                // The FAT chain is gone: contiguity is an assumption, so the
-                // tier stays at the reassembly level until a validator says
-                // otherwise (A-CONFIDENCE-HONEST).
-                confidence: Confidence::Reassembled,
-                source_object: Some(cluster),
-            });
         }
-        out
+        found
     }
 
-    fn exfat_deleted(&self, dir: &[u8]) -> Vec<DeletedFile> {
-        let mut out = Vec::new();
-        let mut index = 0_usize;
-        while (index + 1) * 32 <= dir.len() {
-            let entry = &dir[index * 32..(index + 1) * 32];
-            let kind = entry[0];
-            index += 1;
-            // A deleted file entry has the in-use bit cleared.
-            if kind != EXFAT_ENTRY_FILE & !EXFAT_IN_USE {
-                continue;
-            }
-            let secondary = usize::from(entry[1]).min(MAX_NAME_FRAGMENTS + 1);
-            let mut name_units: Vec<u8> = Vec::new();
-            let mut size = 0_u64;
-            let mut cluster = 0_u64;
-            let mut no_fat_chain = false;
-            for _ in 0..secondary {
-                if (index + 1) * 32 > dir.len() {
-                    break;
+    fn fat32_file(&self, entry: &Entry, long_name: Option<String>) -> Option<DeletedFile> {
+        let size = u64::from(u32_le(entry, 28)?);
+        let cluster = fat32_cluster(entry)?;
+        Some(DeletedFile {
+            name: long_name.or_else(|| short_name(entry)),
+            timestamps: Timestamps {
+                created: dos_time(u16_le(entry, 16)?, u16_le(entry, 14)?),
+                modified: dos_time(u16_le(entry, 24)?, u16_le(entry, 22)?),
+            },
+            size,
+            extents: self.contiguous(cluster, size),
+            confidence: Confidence::Reassembled,
+            source_object: Some(cluster),
+        })
+    }
+
+    fn exfat_file(&self, file: &Entry, rest: &[Entry]) -> Option<DeletedFile> {
+        let mut name = Vec::new();
+        let (mut size, mut cluster, mut stated_contiguous) = (0, 0, false);
+        for entry in rest {
+            match entry[0] | EXFAT_IN_USE {
+                EXFAT_STREAM => {
+                    stated_contiguous = entry[1] & 0x02 != 0;
+                    size = u64_le(entry, 24)?;
+                    cluster = u64::from(u32_le(entry, 20)?);
                 }
-                let sub = &dir[index * 32..(index + 1) * 32];
-                index += 1;
-                match sub[0] | EXFAT_IN_USE {
-                    EXFAT_ENTRY_STREAM => {
-                        // Bit 1 of the general secondary flags: NoFatChain.
-                        no_fat_chain = sub[1] & 0x02 != 0;
-                        size = u64_le(sub, 24).unwrap_or(0);
-                        cluster = u64::from(u32_le(sub, 20).unwrap_or(0));
-                    }
-                    EXFAT_ENTRY_NAME => name_units.extend_from_slice(&sub[2..32]),
-                    _ => {}
-                }
+                EXFAT_FILE_NAME => name.extend_from_slice(&entry[2..]),
+                _ => {}
             }
-            let extents = self.contiguous_extents(cluster, size);
-            out.push(DeletedFile {
-                name: utf16le_name(&name_units, MAX_NAME_CHARS),
-                timestamps: Timestamps {
-                    created: dos_time(u16_le(entry, 10), u16_le(entry, 8)),
-                    modified: dos_time(u16_le(entry, 14), u16_le(entry, 12)),
-                },
-                size,
-                extents,
-                fs: FsKind::ExFat,
-                // A NoFatChain stream stores exact extents; otherwise the
-                // chain is lost and contiguity is only an assumption.
-                confidence: if no_fat_chain {
-                    Confidence::FsMetadata
-                } else {
-                    Confidence::Reassembled
-                },
-                source_object: Some(cluster),
-            });
         }
-        out
+        Some(DeletedFile {
+            name: utf16le_name(&name, MAX_NAME_CHARS),
+            timestamps: Timestamps {
+                created: dos_time(u16_le(file, 10)?, u16_le(file, 8)?),
+                modified: dos_time(u16_le(file, 14)?, u16_le(file, 12)?),
+            },
+            size,
+            extents: self.contiguous(cluster, size),
+            confidence: if stated_contiguous {
+                Confidence::FsMetadata
+            } else {
+                Confidence::Reassembled
+            },
+            source_object: Some(cluster),
+        })
     }
 
-    /// Extents under the contiguity assumption: `size` bytes from `cluster`,
-    /// capped at the volume so a corrupt size field cannot claim a range the
-    /// medium does not contain.
-    fn contiguous_extents(&self, cluster: u64, size: u64) -> Vec<ByteRange> {
-        if size == 0 {
-            return Vec::new();
-        }
-        let (Some(start), Some(volume_end)) = (
-            self.cluster_at(cluster),
-            self.volume_offset.checked_add(self.volume_bytes),
-        ) else {
-            return Vec::new();
-        };
-        let Some(available) = volume_end.get().checked_sub(start.get()) else {
-            return Vec::new();
-        };
-        let bytes = size.min(available);
-        if bytes == 0 {
-            return Vec::new();
-        }
-        vec![ByteRange::new(start, bytes)]
+    /// The `size` bytes from the start of `cluster`, as far as the volume goes.
+    fn contiguous(&self, cluster: u64, size: u64) -> Vec<ByteRange> {
+        let held = self.cluster_at(cluster).and_then(|start| {
+            let end = self.volume_offset.checked_add(self.volume_bytes)?;
+            let len = size.min(end.get().checked_sub(start.get())?);
+            (len > 0).then_some(ByteRange::new(start, len))
+        });
+        held.into_iter().collect()
     }
 }
 
-/// One long-file-name fragment's 13 UTF-16 units, in entry order.
-fn long_name_fragment(entry: &[u8]) -> Option<String> {
-    let mut raw = Vec::with_capacity(26);
-    raw.extend_from_slice(entry.get(1..11)?);
-    raw.extend_from_slice(entry.get(14..26)?);
-    raw.extend_from_slice(entry.get(28..32)?);
-    // Fragments are not NUL-terminated mid-name; stop at padding.
-    let units: Vec<u16> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|&unit| unit != 0 && unit != 0xFFFF)
-        .collect();
-    if units.is_empty() {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&units))
+/// The entries of a FAT32 directory, up to the one that ends it.
+fn fat32_entries(dir: &[u8]) -> impl Iterator<Item = &Entry> {
+    let (entries, _) = dir.as_chunks::<32>();
+    entries.iter().take_while(|entry| entry[0] != 0)
 }
 
-/// Joins collected fragments (stored highest-sequence-first on disk).
-fn assemble_long_name(fragments: &mut Vec<(u8, String)>) -> Option<String> {
-    if fragments.is_empty() {
-        return None;
-    }
-    fragments.sort_by_key(|&(sequence, _)| sequence);
-    let name: String = fragments.iter().map(|(_, part)| part.as_str()).collect();
-    fragments.clear();
-    if name.is_empty() { None } else { Some(name) }
+/// Whether a FAT32 entry holds part of the long name of the entry after it.
+fn is_long_name(entry: &Entry) -> bool {
+    entry[11] & ATTR_LONG_NAME == ATTR_LONG_NAME
 }
 
-/// The 8.3 short name; the first character of a deleted entry is lost to the
-/// `0xE5` marker and is reported as `_`.
-fn short_name(entry: &[u8], deleted: bool) -> Option<String> {
-    let raw = entry.get(..11)?;
-    let base = std::str::from_utf8(raw.get(..8)?).ok()?.trim_end();
-    let ext = std::str::from_utf8(raw.get(8..11)?).ok()?.trim_end();
-    if base.is_empty() {
-        return None;
+/// The cluster where a FAT32 entry says its content begins.
+fn fat32_cluster(entry: &Entry) -> Option<u64> {
+    let (high, low) = (u16_le(entry, 20)?, u16_le(entry, 26)?);
+    Some(u64::from(high) << 16 | u64::from(low))
+}
+
+/// Joins and clears the entries of a long name, which say in their first byte
+/// which part of it each one is.
+fn join_long_name(entries: &mut Vec<&Entry>) -> Option<String> {
+    entries.sort_by_key(|entry| entry[0] & 0x1F);
+    let mut name = Vec::new();
+    for entry in entries.drain(..) {
+        for part in [1..11, 14..26, 28..32] {
+            name.extend_from_slice(&entry[part]);
+        }
     }
-    let mut name = String::with_capacity(12);
-    if deleted {
-        name.push('_');
-        name.push_str(base.get(1..).unwrap_or(""));
-    } else {
-        name.push_str(base);
-    }
-    if !ext.is_empty() {
+    utf16le_name(&name, MAX_NAME_CHARS)
+}
+
+/// The 8.3 name of a deleted entry, whose first character the mark replaced.
+fn short_name(entry: &Entry) -> Option<String> {
+    let base = str::from_utf8(&entry[..8]).ok()?.trim_end();
+    let extension = str::from_utf8(&entry[8..11]).ok()?.trim_end();
+    let mut name = format!("_{}", base.get(1..)?);
+    if !extension.is_empty() {
         name.push('.');
-        name.push_str(ext);
+        name.push_str(extension);
     }
     Some(name)
 }
 
-/// DOS date/time pair to `SystemTime`. Source: FAT32 spec §7.
-fn dos_time(date: Option<u16>, time: Option<u16>) -> Option<SystemTime> {
-    let (date, time) = (date?, time?);
-    if date == 0 {
-        return None;
-    }
-    let year = 1980 + u64::from(date >> 9);
-    let month = u64::from((date >> 5) & 0x0F);
-    let day = u64::from(date & 0x1F);
+/// The exFAT entry sets in `dir` that begin with an entry of type `kind`: that
+/// entry, and the secondary ones that say the rest about its file.
+fn exfat_sets(dir: &[u8], kind: u8) -> impl Iterator<Item = (&Entry, &[Entry])> {
+    let (mut left, _) = dir.as_chunks::<32>();
+    iter::from_fn(move || {
+        loop {
+            let (file, after) = left.split_first()?;
+            left = after;
+            if file[0] == kind {
+                let secondary = usize::from(file[1]).min(MAX_NAME_ENTRIES + 1);
+                let (rest, after) = after.split_at(secondary.min(after.len()));
+                left = after;
+                return Some((file, rest));
+            }
+        }
+    })
+}
+
+/// A DOS date and time, taken as UTC because the medium names no zone. A date of
+/// zero means none was recorded.
+fn dos_time(date: u16, time: u16) -> Option<SystemTime> {
+    let (month, day) = (u64::from((date >> 5) & 0x0F), u64::from(date & 0x1F));
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    // Days since the Unix epoch via the civil-from-days algorithm, shifted so
-    // March starts the year (leap day lands last).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe;
-    // 719468 days between 0000-03-01 and 1970-01-01.
-    let unix_days = days.checked_sub(719_468)?;
-    let secs = unix_days.checked_mul(86_400)?
-        + u64::from(time >> 11) * 3600
+    // Days in the proleptic Gregorian calendar, by years that begin in March so
+    // that a leap day comes last.
+    let year = 1980 + u64::from(date >> 9) - u64::from(month <= 2);
+    let (era, year_of_era) = (year / 400, year % 400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era;
+    let seconds = u64::from(time >> 11) * 3600
         + u64::from((time >> 5) & 0x3F) * 60
         + u64::from(time & 0x1F) * 2;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+    // 719,468 days lie between 0000-03-01 and 1970-01-01.
+    let since_epoch = (days - 719_468) * 86_400 + seconds;
+    unix_time(Duration::from_secs(since_epoch))
 }

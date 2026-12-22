@@ -17,7 +17,9 @@ use argos_engine::fixture::volumes::{
     ntfs_usn_record, ntfs_volume, resident_payload_offset, run_list, truncated, usn_journal,
     with_u16_le, with_u32_le, zero_filled,
 };
-use argos_engine::fs::{FsKind, Origin, apfs, btrfs, ext4, fat, ntfs, volumes};
+use argos_engine::fs::ntfs::{self, Ntfs};
+use argos_engine::fs::volumes::{self, Sweep};
+use argos_engine::fs::{DeletedFile, FsKind, Origin, apfs, btrfs, ext4, fat};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -46,19 +48,54 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
     );
 }
 
+/// The partitions the tables of `image` list.
+fn partitions(image: &[u8]) -> Vec<ByteRange> {
+    volumes::partition_tables(&mut Cursor::new(image), image.len() as u64).expect("in-memory read")
+}
+
+/// What a sweep of `image` finds, read as one window.
+fn residue(image: &[u8]) -> Sweep {
+    let mut found = Sweep::default();
+    let whole = volumes::scan_window(image, ByteOffset::new(0), image.len() as u64, &mut found);
+    assert!(whole, "the sweep must reach the end of the image");
+    found.normalize();
+    found
+}
+
+/// The deleted files that orphaned records in `len` bytes from `at` describe,
+/// for a volume that began at `volume`.
+fn orphan_scan(image: &[u8], volume: usize, at: usize, len: u64) -> Vec<DeletedFile> {
+    let volume = ByteOffset::new(volume as u64);
+    let geometry = Ntfs {
+        volume_offset: volume,
+        cluster_bytes: NTFS_CLUSTER as u64,
+        mft_offset: volume,
+        record_size: 1024,
+        volume_bytes: 0,
+    };
+    let range = ByteRange::new(ByteOffset::new(at as u64), len);
+    let census = &mut ntfs::Census::default();
+    geometry
+        .orphan_scan(&mut Cursor::new(image), range, census)
+        .expect("in-memory read")
+}
+
 // partition tables
 
 #[test]
 fn gpt_partitions_are_read_from_the_primary_header() {
-    let image = gpt_image(4 * 1024 * 1024, &[2048..=4095, 4096..=6143]);
-    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
-        .expect("in-memory scan");
+    let mut image = gpt_image(4 * 1024 * 1024, &[2048..=4095, 4096..=6143]);
+    // With no copy to fall back to, only the primary can have answered.
+    let copy = image.len() - SECTOR;
+    image[copy..].fill(0);
 
-    assert!(!tables.used_backup_gpt);
-    assert_eq!(tables.partitions.len(), 2);
+    let sectors = 2048 * SECTOR as u64;
     assert_eq!(
-        tables.partitions[0].range,
-        ByteRange::new(ByteOffset::new(2048 * 512), 2048 * 512)
+        partitions(&image),
+        [
+            ByteRange::new(ByteOffset::new(sectors), sectors),
+            ByteRange::new(ByteOffset::new(2 * sectors), sectors),
+        ]
     );
 }
 
@@ -72,17 +109,11 @@ fn a_wiped_primary_gpt_falls_back_to_the_backup_header() {
     // Destroy LBA 1 — exactly what a quick re-partition does.
     image[SECTOR..2 * SECTOR].fill(0);
 
-    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
-        .expect("in-memory scan");
-
-    assert!(
-        tables.used_backup_gpt,
-        "the backup header must supply the table when the primary is gone"
-    );
-    assert_eq!(tables.partitions.len(), 1);
+    let sectors = 2048 * SECTOR as u64;
     assert_eq!(
-        tables.partitions[0].range.start,
-        ByteOffset::new(2048 * 512)
+        partitions(&image),
+        [ByteRange::new(ByteOffset::new(sectors), sectors)],
+        "the backup header must supply the table when the primary is gone"
     );
 }
 
@@ -99,10 +130,8 @@ fn a_corrupt_gpt_crc_is_rejected_not_trusted() {
     let backup_array = image.len() - SECTOR - 128 * 128;
     image[backup_array..backup_array + 128].fill(0);
 
-    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
-        .expect("in-memory scan");
     assert!(
-        tables.partitions.is_empty(),
+        partitions(&image).is_empty(),
         "an entry array failing its CRC must never be trusted"
     );
 }
@@ -116,25 +145,27 @@ fn a_truncated_gpt_yields_nothing_rather_than_a_partial_table() {
     let image = gpt_image(4 * 1024 * 1024, &[2048..=4095]);
     for keep in [0_usize, 100, SECTOR, SECTOR + 200, 3 * SECTOR] {
         let cut = truncated(&image, keep);
-        let tables = volumes::partition_tables(&mut Cursor::new(&cut), cut.len() as u64)
-            .expect("in-memory scan");
         assert!(
-            tables.partitions.is_empty(),
+            partitions(&cut).is_empty(),
             "a table truncated at {keep} bytes must not be reported"
         );
     }
 }
 
 #[test]
-fn plain_mbr_partitions_carry_a_filesystem_hint() {
+fn plain_mbr_partitions_are_listed() {
     let image = Image::new(1024 * 1024)
         .with(0, &mbr(2048, 1024, 0x83))
         .into_bytes();
-    let tables = volumes::partition_tables(&mut Cursor::new(&image), image.len() as u64)
-        .expect("in-memory scan");
 
-    assert_eq!(tables.partitions.len(), 1);
-    assert_eq!(tables.partitions[0].kind_hint, Some(FsKind::Ext4));
+    let sector = SECTOR as u64;
+    assert_eq!(
+        partitions(&image),
+        [ByteRange::new(
+            ByteOffset::new(2048 * sector),
+            1024 * sector
+        )]
+    );
 }
 
 // NTFS
@@ -145,7 +176,7 @@ fn ntfs_recovers_a_deleted_file_with_name_timestamps_and_extents() {
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the boot sector must validate");
     let found = volume.recover_deleted(&mut src).expect("in-memory read");
@@ -188,17 +219,17 @@ fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
 
     // Both anchors parse as boot sectors — that is the whole problem.
     assert!(
-        ntfs::Ntfs::open(&mut src, copy)
+        Ntfs::open(&mut src, copy)
             .expect("in-memory read")
             .is_some(),
         "the copy must look exactly like a boot sector, or this test is not the case"
     );
 
     // Confirmed against the `$MFT`, both resolve to the same volume.
-    let from_primary = ntfs::locate(&mut src, primary)
+    let from_primary = Ntfs::locate(&mut src, primary)
         .expect("in-memory read")
         .expect("the primary must resolve");
-    let from_copy = ntfs::locate(&mut src, copy)
+    let from_copy = Ntfs::locate(&mut src, copy)
         .expect("in-memory read")
         .expect("the copy must resolve to the volume it belongs to");
 
@@ -250,7 +281,7 @@ fn the_change_journal_dates_a_batch_deletion_and_names_what_it_removed() {
         .into_bytes();
 
     let mut src = Cursor::new(&image);
-    let volume = ntfs::locate(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::locate(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the volume must resolve");
     let events = volume.change_journal(&mut src).expect("in-memory read");
@@ -285,7 +316,7 @@ fn a_volume_without_a_change_journal_reports_no_events_rather_than_failing() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = ntfs::locate(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::locate(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the volume must resolve");
 
@@ -314,13 +345,13 @@ fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
 
     let stray = ByteOffset::new(1024 * 1024);
     assert!(
-        ntfs::Ntfs::open(&mut src, stray)
+        Ntfs::open(&mut src, stray)
             .expect("in-memory read")
             .is_some(),
         "it must still parse, or the test proves nothing"
     );
     assert_eq!(
-        ntfs::locate(&mut src, stray).expect("in-memory read"),
+        Ntfs::locate(&mut src, stray).expect("in-memory read"),
         None,
         "no $MFT behind it means no volume to report"
     );
@@ -342,7 +373,7 @@ fn ntfs_recovers_a_fragmented_file_in_run_order() {
     let image = ntfs_volume(4 * 1024 * 1024, 16 * NTFS_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the boot sector must validate");
     let found = volume.recover_deleted(&mut src).expect("in-memory read");
@@ -365,14 +396,7 @@ fn ntfs_orphan_scan_finds_records_outside_any_mft() {
     let orphan_at = 1_500_000_usize.next_multiple_of(1024);
     image[orphan_at..orphan_at + 1024].copy_from_slice(&record);
 
-    let found = ntfs::orphan_scan(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(orphan_at as u64), 1024 * 16),
-        ByteOffset::new(0),
-        NTFS_CLUSTER as u64,
-        &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    let found = orphan_scan(&image, 0, orphan_at, 1024 * 16);
 
     assert_eq!(found.len(), 1, "the orphaned record must still be readable");
     assert_eq!(found[0].name.as_deref(), Some("orphan.png"));
@@ -417,11 +441,11 @@ fn an_orphaned_record_names_and_dates_its_file_without_any_volume() {
     // The run list in the volume's own units, which is what makes a candidate
     // geometry testable: these clusters at this cluster size are that size.
     assert!(
-        lost.first_lcn().is_some(),
+        lost.first_cluster.is_some(),
         "the run list gave a first cluster"
     );
     assert_eq!(
-        lost.clusters() * NTFS_CLUSTER as u64,
+        lost.clusters * NTFS_CLUSTER as u64,
         40960,
         "the runs account for exactly the stated size at the true cluster size"
     );
@@ -438,14 +462,7 @@ fn a_record_truncated_at_any_boundary_is_never_misread() {
         let cut = truncated(record, keep);
         let mut probe = vec![0_u8; 4096];
         probe[..cut.len()].copy_from_slice(&cut);
-        let found = ntfs::orphan_scan(
-            &mut Cursor::new(&probe),
-            ByteRange::new(ByteOffset::new(0), 1024),
-            ByteOffset::new(0),
-            NTFS_CLUSTER as u64,
-            &mut ntfs::Census::default(),
-        )
-        .expect("in-memory read");
+        let found = orphan_scan(&probe, 0, 0, 1024);
         // Either the record is rejected, or it parses — but a parsed record
         // must never claim an extent that overflows the address space.
         for recovered in found {
@@ -467,14 +484,7 @@ fn an_overflowed_attribute_length_is_rejected() {
     let mut probe = vec![0_u8; 4096];
     probe[..broken.len()].copy_from_slice(&broken);
 
-    let found = ntfs::orphan_scan(
-        &mut Cursor::new(&probe),
-        ByteRange::new(ByteOffset::new(0), 1024),
-        ByteOffset::new(0),
-        NTFS_CLUSTER as u64,
-        &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    let found = orphan_scan(&probe, 0, 0, 1024);
     assert!(
         found.is_empty(),
         "an attribute claiming more than the record must fail the parse"
@@ -508,7 +518,7 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
     let file = FilePlan::new("private-photo.jpg", 512 * 1024, 2048);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
         .expect("read")
         .expect("valid");
 
@@ -894,7 +904,6 @@ fn btrfs_recovers_an_inode_present_in_an_older_backup_root() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
-    assert_eq!(found[0].fs, FsKind::Btrfs);
     assert_eq!(found[0].confidence, Confidence::FsMetadata);
     assert!(
         found[0].timestamps.modified.is_some(),
@@ -1011,10 +1020,7 @@ fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
             .is_none()
     );
     assert!(
-        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[])
-            .expect("in-memory sweep")
-            .volumes
-            .is_empty(),
+        residue(&image).volumes.is_empty(),
         "a corrupt superblock must not be reported as a volume"
     );
 }
@@ -1140,8 +1146,7 @@ fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
     );
     image[..BTRFS_SUPERBLOCK_AT].fill(0);
 
-    let sweep =
-        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+    let sweep = residue(&image);
     let volume = sweep
         .volumes
         .iter()
@@ -1161,8 +1166,7 @@ fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
     let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
     image[..SECTOR].copy_from_slice(&boot);
 
-    let sweep =
-        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+    let sweep = residue(&image);
     let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
     assert!(
         kinds.contains(&FsKind::Btrfs),
@@ -1198,8 +1202,7 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
     let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
     image[..SECTOR].copy_from_slice(&boot);
 
-    let sweep =
-        volumes::sweep(&mut Cursor::new(&image), image.len() as u64, &[]).expect("in-memory sweep");
+    let sweep = residue(&image);
 
     let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
     assert!(
@@ -1232,12 +1235,8 @@ fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
 fn residue_sweep_marks_volumes_listed_in_the_current_table() {
     let file = FilePlan::new("photo.jpg", 256 * FAT_CLUSTER, 1024);
     let volume = fat32_volume(1024 * FAT_CLUSTER, &file);
-    let sweep = volumes::sweep(
-        &mut Cursor::new(&volume),
-        volume.len() as u64,
-        &[ByteRange::new(ByteOffset::new(0), volume.len() as u64)],
-    )
-    .expect("in-memory sweep");
+    let mut sweep = residue(&volume);
+    sweep.mark_current(&[ByteRange::new(ByteOffset::new(0), volume.len() as u64)]);
 
     let fat = sweep
         .volumes
@@ -1248,23 +1247,62 @@ fn residue_sweep_marks_volumes_listed_in_the_current_table() {
 }
 
 #[test]
+fn windows_scanned_in_any_order_give_one_sweep() {
+    // Workers finish their windows in no fixed order, and an artifact's name can
+    // come from the first index buffer that has one for it. Two scans of one
+    // medium must not name it differently.
+    const WINDOW: usize = 32 * 1024;
+    let volume = ntfs_volume(256 * 1024, 16 * NTFS_CLUSTER, &FilePlan::new("a.jpg", 0, 1));
+    let mut image = Image::new(volume.len()).with(0, &volume);
+    for at in (128 * 1024..256 * 1024).step_by(24 * 1024) {
+        image = image.with(at, &ntfs_indx(&[("old-name.jpg", 42)]));
+    }
+    let image = image.into_bytes();
+
+    let step = WINDOW - volumes::WINDOW_OVERLAP_BYTES;
+    let windows: Vec<Sweep> = (0..image.len())
+        .step_by(step)
+        .map(|at| {
+            let window = &image[at..image.len().min(at + WINDOW)];
+            let mut found = Sweep::default();
+            let start = ByteOffset::new(at as u64);
+            assert!(volumes::scan_window(
+                window,
+                start,
+                image.len() as u64,
+                &mut found
+            ));
+            found
+        })
+        .collect();
+    let joined = |windows: Vec<Sweep>| {
+        let mut sweep = Sweep::default();
+        for window in windows {
+            sweep.merge(window);
+        }
+        sweep.normalize();
+        sweep
+    };
+
+    let whole = residue(&image);
+    assert!(
+        whole.ntfs_indexes.len() > 4,
+        "the case needs several buffers"
+    );
+    assert_eq!(joined(windows.clone()), whole);
+    assert_eq!(joined(windows.into_iter().rev().collect()), whole);
+}
+
+#[test]
 fn zero_filled_and_random_regions_yield_no_anchors() {
     let zeros = zero_filled(512 * 1024);
-    assert!(
-        volumes::sweep(&mut Cursor::new(&zeros), zeros.len() as u64, &[])
-            .expect("in-memory sweep")
-            .volumes
-            .is_empty()
-    );
+    assert!(residue(&zeros).volumes.is_empty());
 
     let patterned: Vec<u8> = (0..512_u32 * 1024)
         .map(|i| u8::try_from((i * 37 + 11) % 251).unwrap_or(0))
         .collect();
     assert!(
-        volumes::sweep(&mut Cursor::new(&patterned), patterned.len() as u64, &[])
-            .expect("in-memory sweep")
-            .volumes
-            .is_empty(),
+        residue(&patterned).volumes.is_empty(),
         "patterned filler must not produce phantom volumes"
     );
 }
@@ -1284,14 +1322,7 @@ fn a_resident_data_extent_points_at_the_payload_in_the_record() {
         .with(record_at, &record)
         .into_bytes();
 
-    let found = ntfs::orphan_scan(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(record_at as u64), 1024),
-        ByteOffset::new(0),
-        NTFS_CLUSTER as u64,
-        &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    let found = orphan_scan(&image, 0, record_at, 1024);
 
     assert_eq!(found.len(), 1);
     assert_eq!(
@@ -1322,14 +1353,7 @@ fn orphan_extents_are_resolved_against_the_volume_they_belong_to() {
         .into_bytes();
 
     let record_at = VOLUME_AT + 16 * NTFS_CLUSTER + 1024;
-    let found = ntfs::orphan_scan(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(record_at as u64), 1024),
-        ByteOffset::new(VOLUME_AT as u64),
-        NTFS_CLUSTER as u64,
-        &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    let found = orphan_scan(&image, VOLUME_AT, record_at, 1024);
 
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
@@ -1373,10 +1397,10 @@ fn an_orphaned_record_keeps_every_fragment_of_its_run_list() {
     );
     // The two figures the map used to be collapsed into still agree with it,
     // so nothing that read them reads something else now.
-    assert_eq!(lost.first_lcn(), Some(4));
-    assert_eq!(lost.clusters(), 6);
+    assert_eq!(lost.first_cluster, Some(4));
+    assert_eq!(lost.clusters, 6);
     assert_eq!(
-        lost.clusters() * NTFS_CLUSTER as u64,
+        lost.clusters * NTFS_CLUSTER as u64,
         lost.size,
         "the runs account for exactly the stated size at the true cluster size"
     );
@@ -1445,26 +1469,21 @@ fn the_census_counts_the_records_the_scan_does_not_report() {
 }
 
 #[test]
-fn a_census_of_two_regions_is_the_sum_of_them() {
+fn a_census_adds_the_second_region_to_the_first() {
     let record = ntfs_record(false, Some("one.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
     let image = Image::new(64 * 1024).with(0, &record).into_bytes();
     let region = ByteRange::new(ByteOffset::new(0), 1024);
 
-    let mut apart = ntfs::Census::default();
-    let mut second = ntfs::Census::default();
-    ntfs::orphan_records(&mut Cursor::new(&image), region, &mut apart).expect("in-memory read");
-    ntfs::orphan_records(&mut Cursor::new(&image), region, &mut second).expect("in-memory read");
-    apart.merge(second);
-
-    let mut together = ntfs::Census::default();
-    ntfs::orphan_records(&mut Cursor::new(&image), region, &mut together).expect("in-memory read");
-    ntfs::orphan_records(&mut Cursor::new(&image), region, &mut together).expect("in-memory read");
-
-    assert_eq!(
-        apart, together,
-        "merging two passes must equal accumulating both into one"
-    );
-    assert_eq!(apart.seen, 2);
+    let mut census = ntfs::Census::default();
+    for pass in 1..=2 {
+        ntfs::orphan_records(&mut Cursor::new(&image), region, &mut census)
+            .expect("in-memory read");
+        assert_eq!(
+            (census.seen, census.valid, census.non_resident),
+            (pass, pass, pass)
+        );
+        assert_eq!((census.image_named, census.runs[0]), (pass, pass));
+    }
 }
 
 #[test]
@@ -1474,14 +1493,7 @@ fn the_orphan_scan_ignores_records_still_in_use() {
     let live = ntfs_record(true, Some("live.jpg"), 0, Some(&run_list(&[(4, 1)])), 4096);
     let image = Image::new(64 * 1024).with(0, &live).into_bytes();
 
-    let found = ntfs::orphan_scan(
-        &mut Cursor::new(&image),
-        ByteRange::new(ByteOffset::new(0), 1024),
-        ByteOffset::new(0),
-        NTFS_CLUSTER as u64,
-        &mut ntfs::Census::default(),
-    )
-    .expect("in-memory read");
+    let found = orphan_scan(&image, 0, 0, 1024);
     assert!(found.is_empty(), "an in-use record is not a deleted file");
 }
 
@@ -1490,7 +1502,7 @@ fn every_recovery_records_its_source_filesystem_object() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 4096);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
     let mut src = Cursor::new(&image);
-    let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
         .expect("read")
         .expect("valid");
     let found = volume.recover_deleted(&mut src).expect("read");
@@ -1561,10 +1573,8 @@ fn an_absurd_gpt_entry_size_is_rejected_before_any_allocation() {
     let end = broken.len();
     broken[end - SECTOR..].fill(0);
 
-    let tables = volumes::partition_tables(&mut Cursor::new(&broken), broken.len() as u64)
-        .expect("in-memory scan");
     assert!(
-        tables.partitions.is_empty(),
+        partitions(&broken).is_empty(),
         "an entry size beyond one sector must fail the parse"
     );
 }
@@ -1673,7 +1683,7 @@ fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
     );
 
     let mut src = Cursor::new(&image);
-    let volume = ntfs::Ntfs::open(&mut src, ByteOffset::new(0))
+    let volume = Ntfs::open(&mut src, ByteOffset::new(0))
         .expect("in-memory read")
         .expect("the boot sector must validate");
     let found = volume.recover_deleted(&mut src).expect("in-memory read");

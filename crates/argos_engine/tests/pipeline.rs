@@ -15,12 +15,13 @@
 //! on screen moves while it runs, and a test that only checked the result
 //! would have passed throughout.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps,
 };
@@ -32,7 +33,7 @@ use argos_engine::{
 
 /// Chunk size used throughout: the configured minimum, so a few hundred
 /// kilobytes of fixture still exercises multi-chunk reading and the overlap.
-const CHUNK: usize = argos_engine::config::MIN_CHUNK_BYTES;
+const CHUNK: usize = argos_engine::MIN_CHUNK_BYTES;
 
 fn views(image: &[u8], count: usize) -> Vec<Cursor<Vec<u8>>> {
     (0..count).map(|_| Cursor::new(image.to_vec())).collect()
@@ -111,13 +112,13 @@ fn a_carved_artifact_is_reported_at_the_carving_tier_with_its_extents() {
     let [artifact] = artifacts.as_slice() else {
         panic!("expected exactly one artifact, got {}", artifacts.len());
     };
-    assert_eq!(artifact.format, Format::Jpeg);
-    assert_eq!(artifact.stage, Stage::Carve);
+    assert_eq!(artifact.finding.format, Format::Jpeg);
+    assert_eq!(artifact.finding.stage, Stage::Carve);
     // Carving proves contiguity and nothing more: never a metadata tier.
-    assert_eq!(artifact.confidence, Confidence::ContiguousCarve);
-    assert_eq!(artifact.extents.len(), 1);
-    assert_eq!(artifact.extents[0].start.get(), at as u64);
-    assert_eq!(artifact.extents[0].len, jpeg.len() as u64);
+    assert_eq!(artifact.finding.confidence, Confidence::ContiguousCarve);
+    assert_eq!(artifact.finding.extents.len(), 1);
+    assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
+    assert_eq!(artifact.finding.extents[0].len, jpeg.len() as u64);
     assert_eq!(artifact.bytes, jpeg);
 }
 
@@ -161,17 +162,20 @@ fn the_search_finds_the_same_images_however_many_threads_ran_it() {
     let (many, report_many) = scan_with(&image, config(8));
 
     assert!(
-        report_one.reassembled > 0,
+        report_one.coverage.reassembled > 0,
         "the fixture must reassemble something for this to mean anything"
     );
     assert_eq!(
         one, many,
         "the same medium searched on more threads must yield the same artifacts"
     );
-    assert_eq!(report_one.reassembled, report_many.reassembled);
     assert_eq!(
-        report_one.reassembly_attempted,
-        report_many.reassembly_attempted
+        report_one.coverage.reassembled,
+        report_many.coverage.reassembled
+    );
+    assert_eq!(
+        report_one.coverage.reassembly_attempted,
+        report_many.coverage.reassembly_attempted
     );
 }
 
@@ -198,8 +202,8 @@ fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
     let [artifact] = artifacts.as_slice() else {
         panic!("identical content must collapse to one artifact");
     };
-    assert_eq!(artifact.extents[0].start.get(), 4096);
-    assert_eq!(report.duplicates, 1);
+    assert_eq!(artifact.finding.extents[0].start.get(), 4096);
+    assert_eq!(report.coverage.duplicates, 1);
     assert_eq!(artifact.bytes, jpeg);
 }
 
@@ -214,13 +218,13 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the deleted file must come back with its name");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("holiday.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("holiday.jpg"));
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert!(
-        recovered.source_object.is_some(),
+        recovered.finding.source_object.is_some(),
         "a finding must be traceable back to the filesystem object it came from"
     );
     assert_eq!(recovered.bytes, jpeg);
@@ -243,13 +247,13 @@ fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the deleted file must come back with its name");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("holiday.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("holiday.jpg"));
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert!(
-        recovered.source_object.is_some(),
+        recovered.finding.source_object.is_some(),
         "a finding must be traceable back to the filesystem object it came from"
     );
     assert_eq!(recovered.bytes, jpeg);
@@ -297,7 +301,7 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
     let (artifacts, report) = scan(&image);
 
     assert_eq!(
-        report.partial_prefixes, 0,
+        report.coverage.partial_prefixes, 0,
         "a PNG header is not a recovery: {report:?}"
     );
     assert!(
@@ -350,11 +354,11 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the copy must lead back to the volume and its deleted file");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("childhood.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("childhood.jpg"));
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert_eq!(recovered.bytes, jpeg);
 }
 
@@ -378,9 +382,13 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the fragmented file must be recovered from metadata");
-    assert_eq!(recovered.extents.len(), 2, "both fragments are reported");
+    assert_eq!(
+        recovered.finding.extents.len(),
+        2,
+        "both fragments are reported"
+    );
     assert_eq!(
         recovered.bytes, jpeg,
         "the extents must concatenate to the planted bytes, in file order"
@@ -411,7 +419,7 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     let (_, report) = scan(&image);
 
     assert!(
-        report.unattributed_residue > 0,
+        report.coverage.unattributed_residue > 0,
         "the record sits in a region no volume covers"
     );
     let named = report
@@ -436,7 +444,7 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     // The census is what makes the count above readable: a run that placed
     // nothing here has to say how much there was to place, or a re-formatted
     // disk and an empty one report the same way (A-CONFIDENCE-HONEST).
-    let census = report.orphan_census;
+    let census = report.coverage.residue_census;
     assert!(
         census.seen >= census.valid && census.valid > 0,
         "the records the sweep found were read, not merely counted: {census:?}"
@@ -466,7 +474,7 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     // Control: with the clusters still holding the file, the claim confirms.
     let (_, before) = scan(&intact);
     assert_eq!(
-        before.metadata_unconfirmed, 0,
+        before.coverage.metadata_unconfirmed, 0,
         "a claim the medium confirms is not counted as contradicted"
     );
 
@@ -484,11 +492,11 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     // both confirm, `consolidate` merges the two findings and the duplication
     // is invisible; when neither does, the counter is what makes it visible.
     assert!(
-        after.attributed_residue > 0,
+        after.coverage.attributed_residue > 0,
         "the `$MFT` sits in a region the located volume covers"
     );
     assert_eq!(
-        after.metadata_unconfirmed, 2,
+        after.coverage.metadata_unconfirmed, 2,
         "one claim per path that resolved it, and neither path reported one"
     );
     assert!(
@@ -519,11 +527,11 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     // what the journal gives back is the extent tree, at the journal tier.
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::JournalResidue)
+        .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
         .expect("the pre-format file must be recovered through the residue sweep");
-    assert_eq!(recovered.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
     assert!(
-        recovered.source_object.is_some(),
+        recovered.finding.source_object.is_some(),
         "a journal-recovered finding must name the inode it came from"
     );
     assert_eq!(recovered.bytes, jpeg);
@@ -606,12 +614,12 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
 
     let partials: Vec<_> = artifacts
         .iter()
-        .filter(|artifact| artifact.confidence == Confidence::PartialOrThumbnail)
+        .filter(|artifact| artifact.finding.confidence == Confidence::PartialOrThumbnail)
         .collect();
     let [partial] = partials.as_slice() else {
         panic!("expected exactly the photograph's prefix, got {partials:?}");
     };
-    assert_eq!(partial.extents[0].start.get(), 64 * 1024);
+    assert_eq!(partial.finding.extents[0].start.get(), 64 * 1024);
     // The decoder cannot see where the planted bytes ended, so it may walk a
     // little way into whatever followed before a Huffman code stops matching.
     // Those bytes are on the medium and did decode, so reporting them is
@@ -634,9 +642,9 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
         "and must not run far past it: {} of {planted}",
         partial.bytes.len()
     );
-    assert_eq!(report.partial_prefixes, 1);
+    assert_eq!(report.coverage.partial_prefixes, 1);
     assert_eq!(
-        report.reassembly_skipped_small, 1,
+        report.coverage.reassembly_skipped_small, 1,
         "the cache entry declares 258 pixels and is left to the floor"
     );
 }
@@ -663,19 +671,19 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
     let recovered = sink
         .artifacts()
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::Reassembled)
+        .find(|artifact| artifact.finding.confidence == Confidence::Reassembled)
         .expect("the fragmented photograph must be reassembled");
     assert_eq!(
         recovered.bytes, photo,
         "a reassembly must be the planted bytes, not merely something that decoded"
     );
     assert_eq!(
-        recovered.extents.len(),
+        recovered.finding.extents.len(),
         2,
         "both fragments are reported: {:?}",
-        recovered.extents
+        recovered.finding.extents
     );
-    assert_eq!(report.reassembled, 1);
+    assert_eq!(report.coverage.reassembled, 1);
 }
 
 #[test]
@@ -699,11 +707,11 @@ fn every_fragmentation_point_is_offered_to_reassembly() {
     let (_, report) = scan(&disk.into_bytes());
 
     assert_eq!(
-        report.reassembly_attempted, BROKEN_CANDIDATES as u64,
+        report.coverage.reassembly_attempted, BROKEN_CANDIDATES as u64,
         "every fragmentation point the sweep found must reach the search"
     );
     assert_eq!(
-        report.reassembled, 0,
+        report.coverage.reassembled, 0,
         "no remainder was planted, so reassembling one would be inventing it"
     );
 }
@@ -764,7 +772,10 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
     // The intact copy is still recovered; nothing is reported from the damage.
     let artifacts = sink.artifacts();
     assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].extents[0].start.get(), readable_at as u64);
+    assert_eq!(
+        artifacts[0].finding.extents[0].start.get(),
+        readable_at as u64
+    );
     assert!(
         !report.is_complete(),
         "a damaged scan is not a complete one"
@@ -819,7 +830,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
     let report = session.start(medium, &mut sink, &Discard).expect("scan");
 
     assert_eq!(
-        report.dropped_unreadable, 1,
+        report.coverage.dropped_unreadable, 1,
         "an image that ran into damage must be counted: {report:?}"
     );
 
@@ -833,11 +844,11 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
             sink.artifacts().len()
         );
     };
-    assert_eq!(head.confidence, Confidence::PartialOrThumbnail);
-    assert_eq!(head.extents.len(), 1);
-    assert_eq!(head.extents[0].start.get(), straddling as u64);
+    assert_eq!(head.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(head.finding.extents.len(), 1);
+    assert_eq!(head.finding.extents[0].start.get(), straddling as u64);
     assert_eq!(
-        head.extents[0].end_saturating().get(),
+        head.finding.extents[0].end_saturating().get(),
         SPAN as u64,
         "it must stop exactly where the damage starts"
     );
@@ -847,7 +858,8 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
         "and hold the medium's own bytes, with nothing padded"
     );
     assert!(
-        head.expected_length
+        head.finding
+            .declared_size
             .is_some_and(|whole| whole > head.bytes.len() as u64),
         "the shortfall must be stated rather than the head presented as whole"
     );
@@ -889,7 +901,7 @@ fn cancelling_stops_the_scan_and_keeps_what_was_already_found() {
     assert!(seen_progress.load(Ordering::Relaxed) >= 1);
     // Cancellation takes effect within one chunk of the request.
     assert!(
-        report.bytes_swept < image.len() as u64,
+        report.coverage.bytes_swept < image.len() as u64,
         "cancelling must stop the sweep, not merely mark it"
     );
 }
@@ -1030,7 +1042,7 @@ fn pausing_suspends_the_run_until_it_is_resumed() {
     waiter.join().expect("resumer thread");
 
     assert_eq!(report.state, RunState::Finished);
-    assert_eq!(report.bytes_swept, image.len() as u64);
+    assert_eq!(report.coverage.bytes_swept, image.len() as u64);
 }
 
 #[test]
@@ -1232,7 +1244,7 @@ fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
         "a stage whose item costs several steps counts steps, and says so"
     );
     assert!(
-        total > report.reassembly_attempted,
+        total > report.coverage.reassembly_attempted,
         "the premise: {total} steps stands for fewer headers, so reading it as headers \
          understates what was searched"
     );
@@ -1268,7 +1280,10 @@ fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
 
     let report = session.start(medium, &mut sink, &events).expect("scan");
 
-    assert_eq!(report.duplicates, 1, "the fixture must produce a duplicate");
+    assert_eq!(
+        report.coverage.duplicates, 1,
+        "the fixture must produce a duplicate"
+    );
     assert_eq!(report.artifacts, 1, "and only one copy may be stored");
 
     let last = events
@@ -1361,7 +1376,7 @@ fn restricting_the_range_restricts_what_is_found() {
     let [artifact] = artifacts.as_slice() else {
         panic!("expected only the image inside the range");
     };
-    assert_eq!(artifact.extents[0].start.get(), (CHUNK * 3) as u64);
+    assert_eq!(artifact.finding.extents[0].start.get(), (CHUNK * 3) as u64);
 }
 
 #[test]
@@ -1378,14 +1393,14 @@ fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
 
     let thumb = artifacts
         .iter()
-        .find(|artifact| artifact.parent.is_some())
+        .find(|artifact| artifact.finding.parent.is_some())
         .expect("the embedded thumbnail must be reported");
-    assert_eq!(thumb.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(thumb.finding.confidence, Confidence::PartialOrThumbnail);
     assert_eq!(thumb.bytes, thumbnail);
     assert!(
         artifacts
             .iter()
-            .any(|artifact| artifact.bytes == parent && artifact.parent.is_none()),
+            .any(|artifact| artifact.bytes == parent && artifact.finding.parent.is_none()),
         "the parent image is reported in its own right"
     );
 }
@@ -1430,13 +1445,13 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the metadata is still evidence that a file lived here");
     // Structure broke, so the claim drops to the partial tier rather than
     // presenting a spliced file as filesystem-confirmed.
-    assert_eq!(recovered.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(recovered.finding.confidence, Confidence::PartialOrThumbnail);
     assert!(
-        recovered.expected_length.is_some(),
+        recovered.finding.declared_size.is_some(),
         "an artifact must state the length its metadata claimed"
     );
 }
@@ -1504,16 +1519,20 @@ fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
 
     let reassembled = artifacts
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::Reassembled)
+        .find(|artifact| artifact.finding.confidence == Confidence::Reassembled)
         .unwrap_or_else(|| panic!("the fragmented image must be reassembled, got {artifacts:?}"));
-    assert_eq!(reassembled.stage, Stage::Reassembly);
-    assert_eq!(reassembled.extents.len(), 2, "both fragments are recorded");
+    assert_eq!(reassembled.finding.stage, Stage::Reassembly);
+    assert_eq!(
+        reassembled.finding.extents.len(),
+        2,
+        "both fragments are recorded"
+    );
     assert_eq!(
         reassembled.bytes, image,
         "the extents must hold the planted image, byte for byte"
     );
-    assert_eq!(report.reassembled, 1);
-    assert!(report.reassembly_attempted >= 1);
+    assert_eq!(report.coverage.reassembled, 1);
+    assert!(report.coverage.reassembly_attempted >= 1);
 }
 
 #[test]
@@ -1527,8 +1546,8 @@ fn a_medium_of_noise_costs_reassembly_nothing() {
     let (artifacts, report) = scan_with(&disk, config(2));
 
     assert!(artifacts.is_empty());
-    assert_eq!(report.reassembly_attempted, 0);
-    assert!(!report.ceilings.reassembly_decodes);
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert!(report.coverage.ceilings.is_empty());
 }
 
 #[test]
@@ -1584,7 +1603,7 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     // A photograph without EXIF records nothing rather than something invented.
     let partial = artifacts
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::PartialOrThumbnail)
+        .find(|artifact| artifact.finding.confidence == Confidence::PartialOrThumbnail)
         .expect("the truncated photograph must come back as its decodable part");
     assert!(
         partial.capture.is_empty(),
@@ -1615,10 +1634,10 @@ fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.stage == Stage::Filesystem)
+        .find(|artifact| artifact.finding.stage == Stage::Filesystem)
         .expect("the deleted file must be recovered from its record");
     assert_eq!(
-        recovered.recovered_name.as_deref(),
+        recovered.finding.name.as_deref(),
         Some("childhood-birthday.jpg"),
         "a name surviving only in index slack must reach the artifact"
     );
@@ -1722,7 +1741,7 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
 
     let (kept, report) = scan_with(&disk, config(2));
     assert_eq!(kept.len(), 1, "with no floor the artifact is written");
-    assert_eq!(report.omitted_assets, 0);
+    assert_eq!(report.coverage.omitted_assets, 0);
 
     let floored = ScanConfig::builder()
         .workers(NonZeroUsize::new(2).expect("at least one worker"))
@@ -1736,7 +1755,7 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
         "a frame smaller than the floor stays out of the directory: {written:?}"
     );
     assert_eq!(
-        report.omitted_assets, 1,
+        report.coverage.omitted_assets, 1,
         "and is recorded as omitted rather than dropped, so the manifest still \
          locates its bytes"
     );
@@ -1804,4 +1823,89 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         "the scan read {beyond:.1} times each recovered byte beyond its sweep of the \
          medium; a stage is reading artifacts it already has"
     );
+}
+
+#[test]
+fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
+    // An artifact past what is held in memory is read twice while it is being
+    // written: once for its digest, once to store it. A medium that gives
+    // other bytes the second time cannot be trusted about anything, so the run
+    // ends, and the sink is told before it can keep them under a digest that
+    // is not theirs.
+    let image = images::Jpeg::new()
+        .with_entropy_bytes(MAX_DECODE_BYTES + 1)
+        .build();
+    let at = 64 * 1024;
+    let disk: Arc<[u8]> = images::Disk::filled(image.len() + 2 * at)
+        .with(at, &image)
+        .into_bytes()
+        .into();
+
+    let scan = |changes: bool| {
+        let writing = Writing::default();
+        let view = Changing {
+            inner: Cursor::new(Arc::clone(&disk)),
+            at: changes.then_some((at + image.len() / 2) as u64),
+            writing: Arc::clone(&writing.0),
+            seen: false,
+        };
+        let medium = Medium::new(vec![view], disk.len() as u64).expect("medium");
+        let mut sink = Collector::new();
+        let ended = ScanSession::new(config(1)).start(medium, &mut sink, &writing);
+        (ended, sink)
+    };
+
+    let (steady, sink) = scan(false);
+    assert_eq!(steady.expect("a steady medium").artifacts, 1);
+    assert!(sink.artifacts()[0].bytes == image, "stored whole");
+
+    let (changed, sink) = scan(true);
+    let err = changed.expect_err("nothing read from this medium can be trusted");
+    assert!(err.to_string().contains("different bytes"), "{err}");
+    assert!(sink.artifacts().is_empty(), "and nothing of it was kept");
+}
+
+/// Notes when a scan starts writing what it found.
+#[derive(Debug, Default)]
+struct Writing(Arc<AtomicBool>);
+
+impl ProgressSink for Writing {
+    fn emit(&self, event: ScanEvent) {
+        let report = Stage::Report;
+        if matches!(event, ScanEvent::StageStarted { stage, .. } if stage == report) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// A medium whose byte at `at` is another one from the second time it is read
+/// while artifacts are being written.
+struct Changing {
+    inner: Cursor<Arc<[u8]>>,
+    at: Option<u64>,
+    writing: Arc<AtomicBool>,
+    seen: bool,
+}
+
+impl Read for Changing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let from = self.inner.position();
+        let read = self.inner.read(buf)?;
+        let hit = self
+            .at
+            .and_then(|at| usize::try_from(at.checked_sub(from)?).ok())
+            .filter(|hit| *hit < read && self.writing.load(Ordering::Acquire));
+        if let Some(hit) = hit
+            && std::mem::replace(&mut self.seen, true)
+        {
+            buf[hit] ^= 1;
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for Changing {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }

@@ -247,10 +247,7 @@ fn cyclic_exif_ifd_chain_terminates_without_a_thumbnail() {
     // The walker sees the TIFF bytes after the "Exif\0\0" prefix; a chain
     // whose IFD0 next-pointer cycles back to IFD0 must terminate with no
     // thumbnail, because IFD0 carries no thumbnail tags.
-    assert_eq!(
-        argos_engine::carve::jpeg::exif::thumbnail(&payload[6..]),
-        None
-    );
+    assert_eq!(jpeg::exif::thumbnail(&payload[6..]), None);
 }
 
 // what a recovered image says about itself
@@ -266,7 +263,7 @@ fn a_recovered_image_reports_the_camera_and_the_moment() {
         )
         .build();
 
-    let found = argos_engine::carve::metadata(&jpeg);
+    let found = jpeg::metadata(&jpeg);
 
     assert_eq!(found.make.as_deref(), Some("NIKON CORPORATION"));
     assert_eq!(found.model.as_deref(), Some("NIKON D80"));
@@ -291,7 +288,7 @@ fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
         .build();
     let prefix = argos_engine::fixture::images::truncated(&jpeg, jpeg.len() / 3);
 
-    let found = argos_engine::carve::metadata(&prefix);
+    let found = jpeg::metadata(&prefix);
 
     assert_eq!(found.taken.as_deref(), Some("2011:12:25 09:03:41"));
     assert_eq!(found.model.as_deref(), Some("Canon PowerShot A590"));
@@ -303,7 +300,7 @@ fn truncation_at_every_byte_of_a_described_image_never_panics() {
         .with_capture("Sony", "DSC-W180", "2010:01:01 00:00:00", (100, 200))
         .build();
     for keep in 0..jpeg.len().min(600) {
-        let _ = argos_engine::carve::metadata(&jpeg[..keep]);
+        let _ = jpeg::metadata(&jpeg[..keep]);
     }
 }
 
@@ -316,9 +313,9 @@ fn a_description_whose_offsets_point_outside_it_yields_nothing() {
         argos_engine::fixture::images::exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
     let overflowing = argos_engine::fixture::images::with_u32_be(&payload, 6 + 4, u32::MAX);
 
-    assert!(argos_engine::carve::jpeg::exif::metadata(&overflowing[6..]).is_empty());
+    assert!(jpeg::exif::metadata(&overflowing[6..]).is_empty());
     for at in 0..payload.len() {
-        let _ = argos_engine::carve::jpeg::exif::metadata(&payload[..at]);
+        let _ = jpeg::exif::metadata(&payload[..at]);
     }
 }
 
@@ -334,7 +331,7 @@ fn a_cyclic_ifd_chain_terminates_without_a_description() {
     let at = 6 + 8 + 2 + 24 + 8;
     cyclic[at..at + 4].copy_from_slice(&8_u32.to_le_bytes());
 
-    let found = argos_engine::carve::jpeg::exif::metadata(&cyclic[6..]);
+    let found = jpeg::exif::metadata(&cyclic[6..]);
 
     // It terminates; whatever it read is bounded and no loop occurred.
     assert!(found.taken.is_none(), "a cycle cannot reach the Exif IFD");

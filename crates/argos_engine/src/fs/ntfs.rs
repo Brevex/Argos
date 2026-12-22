@@ -1,1112 +1,978 @@
-//! NTFS deleted-file recovery.
+//! NTFS: deleted files from the `$MFT`, from orphaned records, from directory
+//! index slack and from the change journal.
 //!
-//! On-disk layout implemented (source: the NTFS on-disk structure as
-//! documented by ntfs-3g/libntfs and Microsoft's file-record layout): the
-//! boot sector BPB, `FILE` records with update-sequence fixups, the
-//! `$STANDARD_INFORMATION`/`$FILE_NAME`/`$DATA` attributes, non-resident run
-//! lists (signed cluster deltas), `INDX` index buffers (`$I30` names) and
-//! `USN_RECORD_V2` journal records.
+//! The `$MFT` of a volume that still describes itself yields every record
+//! marked deleted. A record outlives the volume it belonged to, so the surface
+//! of a re-formatted disk yields **orphaned** ones as well. A directory index
+//! keeps the names of entries it removed, and the change journal keeps when
+//! each file was deleted; neither says where any content lay.
 //!
-//! Recovery paths, per the NTFS spec in `argos-recovery-algorithms`:
-//! the live `$MFT` walk yields records flagged deleted; an independent
-//! surface scan finds **orphaned** `FILE` records that survive re-formats;
-//! `$I30` buffers yield name ghosts (no extents); USN records yield names
-//! and timestamps of deletions.
+//! Layout as documented by ntfs-3g/libntfs and by Microsoft's description of
+//! file records, update sequences, run lists, `INDX` buffers and
+//! `USN_RECORD_V2`.
 
+use std::fmt;
 use std::io::{Read, Seek};
+use std::mem;
 use std::time::{Duration, SystemTime};
 
-use super::{
-    DeletedFile, FsError, FsKind, Timestamps, each_once, read_at, u16_le, u32_le, u64_le,
-    utf16le_name,
-};
-use crate::finding::{ByteOffset, ByteRange, Confidence};
+use serde::{Deserialize, Deserializer, Serialize};
 
-/// OEM id at byte 3 of an NTFS boot sector.
+use super::{DeletedFile, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
+use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps, unix_seconds};
+
+/// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
 
-/// `FILE` record signature.
+/// Signature of a file record.
 const FILE_MAGIC: &[u8; 4] = b"FILE";
 
-/// `INDX` buffer signature.
+/// Signature of a directory index buffer.
 const INDX_MAGIC: &[u8; 4] = b"INDX";
 
-/// Attribute type ids. Source: NTFS attribute definitions.
+/// Attribute types, and the mark that ends a record's list of them.
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
-
-/// Bytes of a fixed `$ATTRIBUTE_LIST` entry header, before its name.
-/// Source: NTFS on-disk layout — type, length, name length, name offset,
-/// starting VCN, base file reference, attribute id.
-const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
-
-/// Extension records one file's `$ATTRIBUTE_LIST` may name.
-///
-/// A file needs them when its run list outgrows one MFT record, which happens
-/// to the most heavily fragmented files on a volume — the ones worth
-/// recovering. This bounds what a corrupt list can make the walk read
-/// (`A-BOUNDED-ALLOC`); a real file uses a handful.
-const MAX_EXTENSION_RECORDS: usize = 256;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
-/// MFT record size used when no boot sector is available (orphan scan).
-/// 1024 bytes is the NTFS default on every shipping cluster size.
+/// Reason a journal entry gives for a file's removal. Source: `winioctl.h`.
+const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+
+/// The file whose `$DATA` stream [`JOURNAL_STREAM`] is the change journal.
+const JOURNAL_FILE: &str = "$UsnJrnl";
+const JOURNAL_STREAM: &str = "$J";
+
+/// Bytes of a boot sector, the primary or its copy.
+const SECTOR_BYTES: usize = 512;
+
+/// Bytes of a file record where no boot sector states another size.
 pub(super) const DEFAULT_RECORD_SIZE: u32 = 1024;
 
-/// Caps on medium-derived counts, so crafted metadata cannot balloon a walk:
-/// attributes per record (record is ≤ 4 KiB), runs per run list, name chars.
+/// Bytes of an `$ATTRIBUTE_LIST` entry before its name.
+const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
+
+/// Bytes of a `USN_RECORD_V2` before its name.
+const USN_RECORD_BYTES: usize = 60;
+
+/// Caps on what a crafted record can make a walk do (A-BOUNDED-ALLOC):
+/// attributes in a record, runs in a run list, characters in a name, and
+/// records one file's run list may continue in. A real file needs a handful of
+/// the last, and only when it is among the most fragmented on its volume.
 const MAX_ATTRS: usize = 64;
 const MAX_RUNS: usize = 4096;
 const MAX_NAME_CHARS: usize = 255;
+const MAX_EXTENSION_RECORDS: usize = 256;
 
-/// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix epoch).
-const FILETIME_UNIX_DIFF_SECS: u64 = 11_644_473_600;
+/// Most of a change journal that is read, from its end.
+///
+/// Windows keeps tens of megabytes and trims the front. The newest entries,
+/// which are the ones that date a deletion still worth recovering, come last.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Geometry of an NTFS volume, parsed from its boot sector.
+/// Hundreds of nanoseconds from 1601-01-01, where NTFS counts from, to
+/// 1970-01-01.
+const UNIX_EPOCH_TICKS: i128 = 11_644_473_600 * 10_000_000;
+
+/// An NTFS volume, as its boot sector describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ntfs {
-    /// Absolute byte offset of the volume start.
+    /// Where the volume begins on the medium.
     pub volume_offset: ByteOffset,
     /// Bytes per cluster.
     pub cluster_bytes: u64,
-    /// Absolute byte offset of the `$MFT`.
+    /// Where the `$MFT` begins on the medium.
     pub mft_offset: ByteOffset,
-    /// Bytes per MFT record.
+    /// Bytes per file record.
     pub record_size: u32,
     /// Volume length in bytes.
     pub volume_bytes: u64,
 }
 
 impl Ntfs {
-    /// Parses the boot sector at `volume_offset`; `None` when it is not a
-    /// self-consistent NTFS boot sector.
+    /// Reads the boot sector at `volume_offset`; `None` when it is not one.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults.
+    /// Fails only when the medium cannot be read.
     pub fn open<R: Read + Seek>(
         src: &mut R,
         volume_offset: ByteOffset,
-    ) -> Result<Option<Self>, FsError> {
-        let mut buf = Vec::new();
-        if !read_at(src, volume_offset.get(), 512, &mut buf)? {
+    ) -> Result<Option<Self>, MediumError> {
+        let mut sector = Vec::new();
+        if !read_at(src, volume_offset.get(), SECTOR_BYTES, &mut sector)? {
             return Ok(None);
         }
-        Ok(Self::from_boot_sector(&buf, volume_offset))
+        Ok(Self::from_boot_sector(&sector, volume_offset))
     }
 
-    /// Interprets `sector` as an NTFS boot sector (also the residue-sweep
-    /// anchor validator: consistency, never position, decides).
+    /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
     #[must_use]
     pub fn from_boot_sector(sector: &[u8], volume_offset: ByteOffset) -> Option<Self> {
         if sector.get(3..11)? != OEM_NTFS || u16_le(sector, 510)? != 0xAA55 {
             return None;
         }
-        let bytes_per_sector = u64::from(u16_le(sector, 11)?);
-        if !(256..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
+        let sector_bytes = u64::from(u16_le(sector, 11)?);
+        let cluster_sectors = u64::from(*sector.get(13)?);
+        if !(256..=4096).contains(&sector_bytes)
+            || !sector_bytes.is_power_of_two()
+            || !cluster_sectors.is_power_of_two()
+        {
             return None;
         }
-        let sectors_per_cluster = u64::from(*sector.get(13)?);
-        if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
-            return None;
-        }
-        let cluster_bytes = bytes_per_sector.checked_mul(sectors_per_cluster)?;
-        let total_sectors = u64_le(sector, 40)?;
-        let mft_cluster = u64_le(sector, 48)?;
-        // Clusters-per-record is signed: negative means 2^|v| bytes.
-        let raw = (*sector.get(64)?).cast_signed();
-        let record_size = if raw < 0 {
-            1_u32.checked_shl(u32::from(raw.unsigned_abs()))?
+        let cluster_bytes = sector_bytes.checked_mul(cluster_sectors)?;
+        // A record's size is in clusters, or 2^n bytes when written as -n.
+        let clusters_or_power = (*sector.get(64)?).cast_signed();
+        let record_size = if clusters_or_power < 0 {
+            1_u32.checked_shl(u32::from(clusters_or_power.unsigned_abs()))?
         } else {
-            u32::try_from(u64::from(raw.cast_unsigned()).checked_mul(cluster_bytes)?).ok()?
+            let clusters = u64::from(clusters_or_power.unsigned_abs());
+            u32::try_from(clusters.checked_mul(cluster_bytes)?).ok()?
         };
-        if !(256..=4096 * 16).contains(&record_size) {
+        if !(256..=65_536).contains(&record_size) {
             return None;
         }
-        let volume_bytes = total_sectors.checked_mul(bytes_per_sector)?;
-        let mft_offset = volume_offset.checked_add(mft_cluster.checked_mul(cluster_bytes)?)?;
+        let mft_from_start = u64_le(sector, 48)?.checked_mul(cluster_bytes)?;
         Some(Self {
             volume_offset,
             cluster_bytes,
-            mft_offset,
+            mft_offset: volume_offset.checked_add(mft_from_start)?,
             record_size,
-            volume_bytes,
+            volume_bytes: u64_le(sector, 40)?.checked_mul(sector_bytes)?,
         })
     }
 
-    /// Absolute offset of MFT record `number`.
+    /// The volume the boot sector at `anchor` describes.
     ///
-    /// Records are numbered through the `$MFT`'s own extents, so a fragmented
-    /// `$MFT` puts record *n* wherever its runs place it — not at a fixed
-    /// stride from the start.
-    fn record_offset(&self, mft_extents: &[ByteRange], number: u64) -> Option<u64> {
-        let mut skip = number.checked_mul(u64::from(self.record_size))?;
-        for extent in mft_extents {
+    /// NTFS keeps a copy of its boot sector in the volume's last sector, and
+    /// nothing in the bytes says which of the two was met. Read as the start,
+    /// the copy puts the whole volume a volume's length past where it is, and
+    /// every extent resolved from it points at the wrong bytes. So the reading
+    /// that puts a real file record where it says the `$MFT` begins is the
+    /// volume, and a sector for which neither does parsed by coincidence, which
+    /// a sweep of a terabyte produces in quantity (A-CONFIDENCE-HONEST).
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the medium cannot be read.
+    pub fn locate<R: Read + Seek>(
+        src: &mut R,
+        anchor: ByteOffset,
+    ) -> Result<Option<Self>, MediumError> {
+        let mut sector = Vec::new();
+        if !read_at(src, anchor.get(), SECTOR_BYTES, &mut sector)? {
+            return Ok(None);
+        }
+        let Some(primary) = Self::from_boot_sector(&sector, anchor) else {
+            return Ok(None);
+        };
+        if primary.has_mft(src)? {
+            return Ok(Some(primary));
+        }
+        // As the copy, the volume ends just past this sector.
+        let backup = anchor
+            .checked_add(SECTOR_BYTES as u64)
+            .and_then(|end| end.get().checked_sub(primary.volume_bytes))
+            .and_then(|start| Self::from_boot_sector(&sector, ByteOffset::new(start)));
+        match backup {
+            Some(volume) if volume.has_mft(src)? => Ok(Some(volume)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether a file record that verifies lies where this says the `$MFT`
+    /// begins. The first record of any `$MFT` is the one that describes it.
+    fn has_mft<R: Read + Seek>(&self, src: &mut R) -> Result<bool, MediumError> {
+        let len = self.record_size.max(DEFAULT_RECORD_SIZE) as usize;
+        let mut record = Vec::new();
+        let whole = read_at(src, self.mft_offset.get(), len, &mut record)?;
+        Ok(whole && is_plausible_record(&record))
+    }
+
+    /// Where the `$MFT` lies, as its first record says. Empty when that record
+    /// does not read.
+    fn mft_extents<R: Read + Seek>(&self, src: &mut R) -> Result<Vec<ByteRange>, MediumError> {
+        let at = self.mft_offset.get();
+        let mut buf = Vec::new();
+        if !read_at(src, at, self.record_size as usize, &mut buf)? {
+            return Ok(Vec::new());
+        }
+        let extents = Record::parse(&mut buf, at).and_then(|mft| mft.extents(self));
+        Ok(extents.unwrap_or_default())
+    }
+
+    /// Where record `number` lies, through the extents of the `$MFT`.
+    fn record_offset(&self, mft: &[ByteRange], number: u64) -> Option<u64> {
+        let record_size = u64::from(self.record_size);
+        let mut skip = number.checked_mul(record_size)?;
+        for extent in mft {
             if skip < extent.len {
-                let at = extent.start.get().checked_add(skip)?;
-                return (at.checked_add(u64::from(self.record_size))?
-                    <= extent.end_saturating().get())
-                .then_some(at);
+                let at = extent.start.checked_add(skip)?;
+                let fits = at.checked_add(record_size)? <= extent.end_saturating();
+                return fits.then_some(at.get());
             }
             skip -= extent.len;
         }
         None
     }
 
-    /// Walks the `$MFT` and returns every record flagged deleted, with name,
-    /// timestamps and content extents.
+    /// Every file the `$MFT` marks deleted.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults; corrupt records are skipped.
+    /// Fails only when the medium cannot be read; a corrupt record is skipped.
     pub fn recover_deleted<R: Read + Seek>(
         &self,
         src: &mut R,
-    ) -> Result<Vec<DeletedFile>, FsError> {
-        let record_len = self.record_size as usize;
-        let mut buf = Vec::new();
-
-        // Record 0 is $MFT itself; its $DATA runs bound the record walk.
-        if !read_at(src, self.mft_offset.get(), record_len, &mut buf)? {
-            return Ok(Vec::new());
-        }
-        let Some(mft_record) = Record::parse(&buf.clone(), self.mft_offset.get()) else {
-            return Ok(Vec::new());
-        };
-        let mft_extents = mft_record
-            .data_extents(self)
-            .unwrap_or_else(|| vec![ByteRange::new(self.mft_offset, 0)]);
-
-        let mut found = Vec::new();
-        let mut extension = Vec::new();
-        let table = each_once(mft_extents.clone());
+    ) -> Result<Vec<DeletedFile>, MediumError> {
+        let mft = self.mft_extents(src)?;
+        let table = each_once(mft.clone());
         // A record extends one file, so no more of them are read as extensions
         // than the table holds, however many files claim the same ones.
         let mut extensions_left =
             table.iter().map(|extent| extent.len).sum::<u64>() / u64::from(self.record_size);
-        for extent in &table {
-            let mut at = extent.start.get();
-            let end = at.saturating_add(extent.len);
-            while at.saturating_add(record_len as u64) <= end {
-                if !read_at(src, at, record_len, &mut buf)? {
+
+        let mut records = Records::over(table, self.record_size);
+        let mut extension = Vec::new();
+        let mut found = Vec::new();
+        while let Some(at) = records.advance(src)? {
+            let Some(mut record) = Record::parse(&mut records.buf, at) else {
+                continue;
+            };
+            if !record.deleted {
+                continue;
+            }
+            // Without the rest of its run list, a file comes back cut short,
+            // and the files that have one are the most fragmented.
+            for number in mem::take(&mut record.extensions) {
+                let Some(offset) = self.record_offset(&mft, number) else {
+                    continue;
+                };
+                if extensions_left == 0 {
                     break;
                 }
-                if let Some(mut record) = Record::parse(&buf, at)
-                    && record.deleted
-                {
-                    // A file whose run list outgrew one record keeps the rest
-                    // in extension records. Following them is what makes the
-                    // most fragmented files come back whole rather than
-                    // truncated at whatever fitted.
-                    for number in std::mem::take(&mut record.extensions) {
-                        let Some(offset) = self.record_offset(&mft_extents, number) else {
-                            continue;
-                        };
-                        if extensions_left == 0 {
-                            break;
-                        }
-                        extensions_left -= 1;
-                        if read_at(src, offset, record_len, &mut extension)? {
-                            record.absorb_extension(&extension, offset);
-                        }
-                    }
-                    found.push(record.into_deleted_file(self));
+                extensions_left -= 1;
+                if read_at(src, offset, self.record_size as usize, &mut extension)? {
+                    record.absorb(&mut extension, offset);
                 }
-                at += record_len as u64;
             }
+            found.push(record.into_deleted_file(self));
         }
         Ok(found)
     }
-}
 
-/// Name of the file whose change journal Windows keeps.
-///
-/// It lives in `$Extend`, and its journal is the alternate data stream
-/// [`JOURNAL_STREAM`] rather than the file's own content — which is why a
-/// reader looking only at unnamed `$DATA` finds nothing in it.
-const JOURNAL_FILE: &str = "$UsnJrnl";
-
-/// Name of the `$DATA` stream holding the change journal's records.
-///
-/// Written `$UsnJrnl:$J`; the name stored in the attribute is the part after
-/// the colon. **Unverified against real NTFS media** — every fixture here
-/// writes what this constant says, so the tests prove the reader and the
-/// fixture agree and nothing more, exactly as the ioctl request codes in
-/// `docs/DEVICE-SMOKE-CHECKLIST.md` do.
-const JOURNAL_STREAM: &str = "$J";
-
-/// Most of a change journal one volume will read.
-///
-/// `$J` is sparse and grows without bound — Windows sizes it in tens of
-/// megabytes and trims the front — so a reader that took it whole would size
-/// an allocation from a medium (A-BOUNDED-ALLOC). The newest records are at
-/// the end, and the end is what dates a deletion, so this reads the tail.
-const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
-
-/// A deletion the change journal recorded, tied to the volume it happened on.
-#[derive(Clone, PartialEq, Eq)]
-pub struct JournalDeletion {
-    /// What the journal says about the event.
-    pub event: UsnDeletion,
-    /// Absolute offset of the MFT record the event names, for the geometry it
-    /// was read with. This is what ties an event to a recovery.
-    pub source_object: u64,
-}
-
-impl std::fmt::Debug for JournalDeletion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JournalDeletion")
-            .field("event", &self.event)
-            .field("source_object", &self.source_object)
-            .finish()
-    }
-}
-
-/// Resolves a boot-sector anchor to the volume it actually describes.
-///
-/// NTFS keeps a copy of its boot sector in the volume's **last** sector, and a
-/// residue sweep tests every sector, so it meets both. They are byte-identical,
-/// and [`Ntfs::from_boot_sector`] reads whichever it is handed as the volume's
-/// start — which for the copy puts the whole geometry, the `$MFT` above all,
-/// almost a volume's length past where it really is. Every extent resolved
-/// from that anchor then points at the wrong bytes, and every orphaned record
-/// the sweep found inside the real volume falls outside the range it reports.
-///
-/// So the anchor is confirmed rather than trusted, by the one thing that
-/// settles it: whichever reading puts a real `FILE` record where it says the
-/// `$MFT` is, is the volume. Neither reading placing one means the sector
-/// parsed by coincidence — which a sweep of a terabyte produces in quantity —
-/// and nothing is reported for it (`A-CONFIDENCE-HONEST`).
-///
-/// # Errors
-///
-/// Fails only on I/O faults.
-pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Result<Option<Ntfs>, FsError> {
-    let mut sector = Vec::new();
-    if !read_at(src, anchor.get(), SECTOR_BYTES, &mut sector)? {
-        return Ok(None);
-    }
-    let Some(primary) = Ntfs::from_boot_sector(&sector, anchor) else {
-        return Ok(None);
-    };
-    if has_mft(src, primary)? {
-        return Ok(Some(primary));
-    }
-
-    // Read instead as the copy in the last sector: the volume then begins a
-    // volume's length back, ending just past this sector.
-    let Some(start) = anchor
-        .get()
-        .checked_add(SECTOR_BYTES as u64)
-        .and_then(|past| past.checked_sub(primary.volume_bytes))
-    else {
-        return Ok(None);
-    };
-    let Some(backup) = Ntfs::from_boot_sector(&sector, ByteOffset::new(start)) else {
-        return Ok(None);
-    };
-    if has_mft(src, backup)? {
-        return Ok(Some(backup));
-    }
-    Ok(None)
-}
-
-/// Bytes of a boot sector, primary or copy.
-const SECTOR_BYTES: usize = 512;
-
-/// Whether `geometry` puts a verifiable `FILE` record where it says the `$MFT`
-/// begins.
-///
-/// Record 0 of any `$MFT` is `$MFT` itself, so a volume that is there has one
-/// here. Unreadable is not confirmation: a geometry that cannot be checked is
-/// one that must not be acted on.
-fn has_mft<R: Read + Seek>(src: &mut R, geometry: Ntfs) -> Result<bool, FsError> {
-    let want = usize::try_from(geometry.record_size.max(DEFAULT_RECORD_SIZE)).unwrap_or(usize::MAX);
-    let mut buf = Vec::new();
-    if !read_at(src, geometry.mft_offset.get(), want, &mut buf)? {
-        return Ok(false);
-    }
-    Ok(is_plausible_record(&buf))
-}
-
-/// Extents of the named `$DATA` stream `stream` in a raw `FILE` record.
-///
-/// The record's own parser takes the *unnamed* `$DATA`, which is a file's
-/// content; an alternate stream is a separate attribute of the same kind,
-/// distinguished only by carrying a name. `None` when the record does not
-/// parse or has no such stream.
-fn named_stream_extents(raw: &[u8], stream: &str, geom: &Ntfs) -> Option<Vec<ByteRange>> {
-    if raw.get(..4)? != FILE_MAGIC {
-        return None;
-    }
-    let mut record = raw.to_vec();
-    apply_fixups(&mut record)?;
-
-    let attrs_at = usize::from(u16_le(&record, 20)?);
-    let used = usize::try_from(u32_le(&record, 24)?).ok()?;
-    if used > record.len() || attrs_at >= used {
-        return None;
-    }
-
-    let mut at = attrs_at;
-    for _ in 0..MAX_ATTRS {
-        let kind = u32_le(&record, at)?;
-        if kind == ATTR_END {
-            break;
-        }
-        let len = usize::try_from(u32_le(&record, at + 4)?).ok()?;
-        if len < 16 || at.checked_add(len)? > used {
-            return None;
-        }
-        let attr = &record[at..at + len];
-        if kind == ATTR_DATA {
-            // Attribute name: length in characters at offset 9, offset to it
-            // at 10. Both are medium-derived, so both are bounds-checked.
-            let name_chars = usize::from(*attr.get(9)?);
-            let name_at = usize::from(u16_le(attr, 10)?);
-            if name_chars > 0
-                && let Some(raw_name) = attr.get(name_at..name_at.checked_add(name_chars * 2)?)
-                && utf16le_name(raw_name, MAX_NAME_CHARS).as_deref() == Some(stream)
-                && *attr.get(8)? != 0
-            {
-                // Non-resident: a journal of any size is never resident.
-                let real_size = u64_le(attr, 48)?;
-                let runs_at = usize::from(u16_le(attr, 32)?);
-                let runs = decode_runs(attr.get(runs_at..)?)?;
-                return Runs { runs, real_size }.extents(geom);
-            }
-        }
-        at = at.checked_add(len)?;
-    }
-    None
-}
-
-/// A non-resident stream's run list and the bytes it really holds.
-struct Runs {
-    runs: Vec<Run>,
-    real_size: u64,
-}
-
-impl Runs {
-    /// Absolute extents, sparse runs contributing none.
-    fn extents(&self, geom: &Ntfs) -> Option<Vec<ByteRange>> {
-        let mut extents = Vec::with_capacity(self.runs.len());
-        let mut remaining = self.real_size;
-        for &run in &self.runs {
-            let bytes = run.clusters.checked_mul(geom.cluster_bytes)?.min(remaining);
-            if let Some(lcn) = run.lcn {
-                let start = geom
-                    .volume_offset
-                    .checked_add(lcn.checked_mul(geom.cluster_bytes)?)?;
-                extents.push(ByteRange::new(start, bytes));
-            }
-            remaining = remaining.saturating_sub(bytes);
-        }
-        Some(extents)
-    }
-}
-
-impl Ntfs {
-    /// Reads this volume's `$UsnJrnl:$J` change journal, when it survived.
+    /// The deleted files that the orphaned records in `range` describe, resolved
+    /// against this volume, which must be the one they belonged to.
     ///
-    /// The journal is what dates a deletion. Nothing else on an NTFS volume
-    /// records *when* a file was removed — a `FILE` record keeps the times the
-    /// file was created and last written, not the moment it stopped existing —
-    /// so a batch of files deleted in one action is recognisable here and
-    /// nowhere else: hundreds of entries sharing a timestamp.
-    ///
-    /// It names files and dates events. It never produces an extent, and
-    /// nothing here can promote a recovery: an event is evidence that a file
-    /// was deleted, not evidence that its bytes are still there
-    /// (`A-CONFIDENCE-HONEST`).
-    ///
-    /// Returns an empty list when the volume has no journal, when it was
-    /// trimmed to nothing, or when the `$MFT` no longer describes it.
+    /// `census` accumulates what the pass saw, reported or not.
     ///
     /// # Errors
     ///
-    /// Fails only on I/O faults; a record that does not parse is skipped.
+    /// Fails only when the medium cannot be read; a corrupt record is skipped.
+    pub fn orphan_scan<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        range: ByteRange,
+        census: &mut Census,
+    ) -> Result<Vec<DeletedFile>, MediumError> {
+        orphans(src, range, census, |record| record.into_deleted_file(self))
+    }
+
+    /// The deletions this volume's change journal recorded; none when it has no
+    /// journal.
+    ///
+    /// Nothing else on an NTFS volume says *when* a file was deleted: a file
+    /// record keeps when the file was made and last written. An event names a
+    /// file and dates its removal, and is no evidence that its bytes survived
+    /// (A-CONFIDENCE-HONEST).
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the medium cannot be read; a corrupt entry is skipped.
     pub fn change_journal<R: Read + Seek>(
         &self,
         src: &mut R,
-    ) -> Result<Vec<JournalDeletion>, FsError> {
-        let record_len = self.record_size as usize;
-        let mut buf = Vec::new();
-        if !read_at(src, self.mft_offset.get(), record_len, &mut buf)? {
-            return Ok(Vec::new());
-        }
-        let Some(mft) = Record::parse(&buf.clone(), self.mft_offset.get()) else {
+    ) -> Result<Vec<JournalDeletion>, MediumError> {
+        let mft = self.mft_extents(src)?;
+        let Some(journal) = self.find_journal(src, mft)? else {
             return Ok(Vec::new());
         };
-        let mft_extents = mft
-            .data_extents(self)
-            .unwrap_or_else(|| vec![ByteRange::new(self.mft_offset, 0)]);
-
-        let Some(journal) = self.find_journal(src, &mft_extents, &mut buf)? else {
-            return Ok(Vec::new());
-        };
-        let raw = Self::read_journal_tail(src, &journal)?;
-
-        Ok(usn_deletions(&raw)
-            .into_iter()
-            .filter_map(|event| {
-                // An event names a record number; a recovery is identified by
-                // where its record sat. They meet through this volume's own
-                // geometry, and an event whose record number does not resolve
-                // names nothing rather than naming by coincidence.
-                let at = event
-                    .mft_record
-                    .checked_mul(u64::from(self.record_size))
-                    .and_then(|offset| self.mft_offset.checked_add(offset))?;
-                Some(JournalDeletion {
-                    event,
-                    source_object: at.get(),
-                })
+        let events = usn_deletions(&read_journal_tail(src, &journal)?);
+        // An event numbers a record, and a recovery is identified by where its
+        // record lay. An event whose number resolves nowhere names nothing.
+        let placed = events.into_iter().filter_map(|event| {
+            let from_mft = event.mft_record.checked_mul(u64::from(self.record_size))?;
+            let source_object = self.mft_offset.checked_add(from_mft)?.get();
+            Some(JournalDeletion {
+                event,
+                source_object,
             })
-            .collect())
+        });
+        Ok(placed.collect())
     }
 
-    /// Extents of `$UsnJrnl:$J`, found by walking the `$MFT` for the file.
+    /// Where the change journal lies, from the record of the file that holds it.
     fn find_journal<R: Read + Seek>(
         &self,
         src: &mut R,
-        mft_extents: &[ByteRange],
-        buf: &mut Vec<u8>,
-    ) -> Result<Option<Vec<ByteRange>>, FsError> {
-        let record_len = self.record_size as usize;
-        for extent in each_once(mft_extents.to_vec()) {
-            let mut at = extent.start.get();
-            let end = at.saturating_add(extent.len);
-            while at.saturating_add(record_len as u64) <= end {
-                if !read_at(src, at, record_len, buf)? {
-                    break;
-                }
-                if Record::parse(buf, at)
-                    .is_some_and(|record| record.name.as_deref() == Some(JOURNAL_FILE))
-                    && let Some(extents) = named_stream_extents(buf, JOURNAL_STREAM, self)
-                    && !extents.is_empty()
-                {
-                    return Ok(Some(extents));
-                }
-                at = at.saturating_add(record_len as u64);
+        mft: Vec<ByteRange>,
+    ) -> Result<Option<Vec<ByteRange>>, MediumError> {
+        let mut records = Records::over(each_once(mft), self.record_size);
+        while let Some(at) = records.advance(src)? {
+            let Some(raw) = RawRecord::open(&mut records.buf) else {
+                continue;
+            };
+            let holds_it = Record::read(&raw, at)
+                .is_some_and(|record| record.name.as_deref() == Some(JOURNAL_FILE));
+            if holds_it
+                && let Some(stream) = raw.named_stream(JOURNAL_STREAM)
+                && let Some(extents) = stream.extents(self)
+                && !extents.is_empty()
+            {
+                return Ok(Some(extents));
             }
         }
         Ok(None)
     }
-
-    /// Reads at most [`MAX_JOURNAL_BYTES`] from the end of the journal.
-    ///
-    /// The end is where the newest records are, and a journal Windows has been
-    /// trimming has nothing but zeroes at its front.
-    fn read_journal_tail<R: Read + Seek>(
-        src: &mut R,
-        extents: &[ByteRange],
-    ) -> Result<Vec<u8>, FsError> {
-        let total: u64 = extents
-            .iter()
-            .fold(0, |sum, extent| sum.saturating_add(extent.len));
-        let skip = total.saturating_sub(MAX_JOURNAL_BYTES);
-        let mut raw = Vec::new();
-        let mut passed = 0_u64;
-        let mut chunk = Vec::new();
-        for extent in extents {
-            let end = passed.saturating_add(extent.len);
-            if end <= skip {
-                passed = end;
-                continue;
-            }
-            let from = skip.saturating_sub(passed);
-            let want = extent.len.saturating_sub(from);
-            let want = usize::try_from(want).unwrap_or(usize::MAX);
-            if read_at(
-                src,
-                extent.start.get().saturating_add(from),
-                want,
-                &mut chunk,
-            )? {
-                raw.extend_from_slice(&chunk);
-            }
-            passed = end;
-        }
-        Ok(raw)
-    }
 }
 
-/// Whether `raw` is a `FILE` record whose update-sequence array verifies.
+/// Reads at most [`MAX_JOURNAL_BYTES`] from the end of the journal.
+fn read_journal_tail<R: Read + Seek>(
+    src: &mut R,
+    extents: &[ByteRange],
+) -> Result<Vec<u8>, MediumError> {
+    let total = extents
+        .iter()
+        .fold(0_u64, |sum, extent| sum.saturating_add(extent.len));
+    let mut skip = total.saturating_sub(MAX_JOURNAL_BYTES);
+    let mut tail = Vec::new();
+    let mut piece = Vec::new();
+    for extent in extents {
+        let from = skip.min(extent.len);
+        skip -= from;
+        let len = usize::try_from(extent.len - from).unwrap_or(usize::MAX);
+        let at = extent.start.get().saturating_add(from);
+        if len > 0 && read_at(src, at, len, &mut piece)? {
+            tail.extend_from_slice(&piece);
+        }
+    }
+    Ok(tail)
+}
+
+/// Reads what every orphaned file record in `range` says about its file, with
+/// no volume to resolve it against.
 ///
-/// The residue sweep uses this to recognise orphaned records by internal
-/// consistency rather than by position — a stray `FILE` in file content
-/// fails the fixup check.
+/// A re-format leaves records on the surface long after the boot sector that
+/// gave their volume its geometry is gone. A record's identity does not depend
+/// on that geometry, so what comes back names files and dates them, and locates
+/// nothing.
+///
+/// `census` accumulates what the pass saw, reported or not.
+///
+/// # Errors
+///
+/// Fails only when the medium cannot be read; a corrupt record is skipped.
+pub fn orphan_records<R: Read + Seek>(
+    src: &mut R,
+    range: ByteRange,
+    census: &mut Census,
+) -> Result<Vec<LostFile>, MediumError> {
+    orphans(src, range, census, Record::into_lost_file)
+}
+
+/// Counts every file record in `range` and returns what `keep` makes of the
+/// deleted ones.
+///
+/// A record still marked in use is not a deleted file, whatever became of its
+/// volume, so it is counted and never reported.
+fn orphans<R: Read + Seek, T>(
+    src: &mut R,
+    range: ByteRange,
+    census: &mut Census,
+    keep: impl Fn(Record) -> T,
+) -> Result<Vec<T>, MediumError> {
+    let mut records = Records::over(vec![range], DEFAULT_RECORD_SIZE);
+    let mut found = Vec::new();
+    while let Some(at) = records.advance(src)? {
+        if !records.buf.starts_with(FILE_MAGIC) {
+            continue;
+        }
+        census.seen += 1;
+        if let Some(record) = Record::parse(&mut records.buf, at) {
+            census.observe(&record);
+            if record.deleted {
+                found.push(keep(record));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `raw` begins with a file record whose update sequence verifies.
+///
+/// This is how a record is told from the word `FILE` in some file's content.
+/// The sweep asks it at every signature on the medium, so it copies nothing.
 #[must_use]
 pub fn is_plausible_record(raw: &[u8]) -> bool {
-    let Some(head) = raw.get(..DEFAULT_RECORD_SIZE as usize) else {
-        return false;
-    };
-    if head.get(..4) != Some(FILE_MAGIC) {
-        return false;
-    }
-    fixups_verify(head).is_some()
+    raw.starts_with(FILE_MAGIC)
+        && raw
+            .get(..DEFAULT_RECORD_SIZE as usize)
+            .is_some_and(|record| verify_fixups(record).is_some())
 }
 
-/// File-name extensions the census counts as images.
+/// Whether `raw` begins with a directory index buffer.
+pub(super) fn is_index(raw: &[u8]) -> bool {
+    raw.starts_with(INDX_MAGIC)
+}
+
+/// What a pass over orphaned file records found, counted.
 ///
-/// Wider than what this tool carves, deliberately: the census measures what
-/// the medium still names, not what the pipeline can decode. A record naming a
-/// raw file this build cannot read is still evidence that a photograph was
-/// there.
+/// It says how many records there were to come back from, without which a run
+/// that recovers little cannot be told from a medium that kept little
+/// (A-CONFIDENCE-HONEST). Counts only: nothing here identifies a file
+/// (A-NO-CONTENT-IN-LOGS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Census {
+    /// Record-sized positions carrying the record signature.
+    pub seen: u64,
+    /// Of those, records that verified and parsed.
+    pub valid: u64,
+    /// Valid records still marked in use, which are not reported.
+    pub in_use: u64,
+    /// Deleted records holding their content themselves, which needs no volume
+    /// geometry to reach.
+    pub resident: u64,
+    /// Deleted records whose run list maps at least one run: what a candidate
+    /// geometry can be tested against.
+    pub non_resident: u64,
+    /// Deleted records naming a file with an image extension.
+    pub image_named: u64,
+    /// Runs per run list over [`Census::non_resident`], as 1, 2, 3, 4, 5–8,
+    /// 9–16, 17–64, 65 or more.
+    #[serde(deserialize_with = "read_buckets")]
+    pub runs: [u64; RUN_BUCKETS],
+    /// Distinct creation instants among the records no volume claimed.
+    pub distinct_instants: u64,
+    /// Most of those records created within one minute: a batch of files
+    /// written in one action shows up here.
+    pub largest_minute: u64,
+}
+
+/// Buckets of [`Census::runs`].
+const RUN_BUCKETS: usize = 8;
+
+/// Seconds the creation instants of one batch may span, for
+/// [`Census::largest_minute`]: more than a copy of a folder of photographs takes
+/// to create its records, and less than the pause between two such copies.
+const BATCH_WINDOW_SECS: i64 = 60;
+
+/// File-name extensions counted as images. Wider than what this tool carves,
+/// because the census measures what the medium still names.
 const IMAGE_EXTENSIONS: [&str; 13] = [
     "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "cr2", "nef", "arw", "dng",
 ];
 
-/// Buckets of [`Census::runs`]: 1, 2, 3, 4, 5–8, 9–16, 17–64, 65 or more runs.
-const RUN_BUCKETS: usize = 8;
-
-/// What a pass over orphaned `FILE` records found, counted.
-///
-/// A region of residue answers two different questions, and only one of them
-/// has ever been reported: how many files came back, and how many records were
-/// there to come back from. Without the second, a run that recovers little is
-/// indistinguishable from a medium that kept little, which is the difference
-/// between a defect and a fact about the disk (`A-CONFIDENCE-HONEST`).
-///
-/// Counts only. Nothing here holds a name, a byte of content or an offset that
-/// identifies a file (`A-NO-CONTENT-IN-LOGS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Census {
-    /// Record-sized positions carrying the `FILE` signature.
-    pub seen: u64,
-    /// Of those, records whose fixups verified and whose attributes walked.
-    pub valid: u64,
-    /// Valid records whose in-use flag is still set.
-    ///
-    /// In a filesystem that no longer exists the flag says nothing about
-    /// whether the file survives, but the scan reports only records marked
-    /// free, so this is what that choice costs.
-    pub in_use: u64,
-    /// Deleted records whose `$DATA` was resident — content inside the record,
-    /// reachable with no volume geometry at all.
-    pub resident: u64,
-    /// Deleted records with a decodable run list that maps at least one run.
-    ///
-    /// This is the population a candidate geometry can be tested against, and
-    /// the denominator the recovery count has always been missing.
-    pub non_resident: u64,
-    /// Deleted records naming a file with an image extension.
-    pub image_named: u64,
-    /// Histogram of runs per run list over [`Census::non_resident`], bucketed
-    /// as 1, 2, 3, 4, 5–8, 9–16, 17–64, 65 or more.
-    pub runs: [u64; RUN_BUCKETS],
+/// The buckets of a histogram, from a list that may be shorter: the export of
+/// a session older than the census holds an empty one.
+fn read_buckets<'de, D: Deserializer<'de>>(from: D) -> Result<[u64; RUN_BUCKETS], D::Error> {
+    let mut buckets = [0; RUN_BUCKETS];
+    for (bucket, count) in buckets.iter_mut().zip(Vec::<u64>::deserialize(from)?) {
+        *bucket = count;
+    }
+    Ok(buckets)
 }
 
 impl Census {
-    /// Adds `other`'s counts to these, so passes over separate regions sum.
-    pub fn merge(&mut self, other: Self) {
-        self.seen = self.seen.saturating_add(other.seen);
-        self.valid = self.valid.saturating_add(other.valid);
-        self.in_use = self.in_use.saturating_add(other.in_use);
-        self.resident = self.resident.saturating_add(other.resident);
-        self.non_resident = self.non_resident.saturating_add(other.non_resident);
-        self.image_named = self.image_named.saturating_add(other.image_named);
-        for (mine, theirs) in self.runs.iter_mut().zip(other.runs) {
-            *mine = mine.saturating_add(theirs);
+    /// Counts the creation instants of `lost`, the records no volume claimed.
+    ///
+    /// Both figures are about those records as one set, so they are taken once,
+    /// when every region has been read.
+    pub fn count_instants(&mut self, lost: &[LostFile]) {
+        let mut instants: Vec<i64> = lost
+            .iter()
+            .filter_map(|file| file.timestamps.created)
+            .map(unix_seconds)
+            .collect();
+        instants.sort_unstable();
+        let mut widest = 0;
+        let mut low = 0;
+        for (high, &at) in instants.iter().enumerate() {
+            while at.saturating_sub(instants[low]) >= BATCH_WINDOW_SECS {
+                low += 1;
+            }
+            widest = widest.max(high - low + 1);
         }
+        instants.dedup();
+        self.distinct_instants = instants.len() as u64;
+        self.largest_minute = widest as u64;
     }
 
-    /// Counts one record that parsed, before it is turned into a result.
+    /// Counts one record that parsed.
     fn observe(&mut self, record: &Record) {
-        self.valid = self.valid.saturating_add(1);
+        self.valid += 1;
         if !record.deleted {
-            self.in_use = self.in_use.saturating_add(1);
+            self.in_use += 1;
             return;
         }
-        match &record.data {
-            RecordData::Resident { .. } => self.resident = self.resident.saturating_add(1),
-            RecordData::Runs { runs, .. } if runs.iter().any(|run| run.lcn.is_some()) => {
-                self.non_resident = self.non_resident.saturating_add(1);
-                self.runs[run_bucket(runs.len())] =
-                    self.runs[run_bucket(runs.len())].saturating_add(1);
+        match &record.content {
+            Content::Resident(_) => self.resident += 1,
+            Content::Runs(stream) if stream.runs.iter().any(|run| run.lcn.is_some()) => {
+                self.non_resident += 1;
+                let bucket = match stream.runs.len() {
+                    0..=4 => stream.runs.len() - 1,
+                    5..=8 => 4,
+                    9..=16 => 5,
+                    17..=64 => 6,
+                    _ => 7,
+                };
+                self.runs[bucket] += 1;
             }
-            RecordData::None | RecordData::Runs { .. } => {}
+            Content::None | Content::Runs(_) => {}
         }
-        if record.name.as_deref().is_some_and(has_image_extension) {
-            self.image_named = self.image_named.saturating_add(1);
+        let extension = record
+            .name
+            .as_deref()
+            .and_then(|name| name.rsplit_once('.'));
+        if let Some((_, extension)) = extension
+            && IMAGE_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        {
+            self.image_named += 1;
         }
     }
 }
 
-/// Which bucket of [`Census::runs`] a run list of `runs` entries falls in.
-fn run_bucket(runs: usize) -> usize {
-    match runs {
-        0..=4 => runs.saturating_sub(1),
-        5..=8 => 4,
-        9..=16 => 5,
-        17..=64 => 6,
-        _ => 7,
-    }
-}
-
-/// Whether `name` ends in one of [`IMAGE_EXTENSIONS`], case-insensitively.
-fn has_image_extension(name: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    IMAGE_EXTENSIONS
-        .iter()
-        .any(|known| extension.eq_ignore_ascii_case(known))
-}
-
-/// A deleted file an orphaned `FILE` record still describes, whose content
-/// this run could not place.
+/// A deleted file an orphaned record still describes, whose content could not be
+/// placed because nothing says where its volume began.
 ///
-/// A record carries its own name, times and size; **where** its content lay is
-/// a run list of volume-relative cluster numbers, and those mean nothing
-/// without the volume's geometry. When no volume can be attributed to the
-/// record, this is everything that survives: evidence the file existed, and
-/// never a claim about any bytes (`A-CONFIDENCE-HONEST`).
-///
-/// [`LostFile::runs`] is the run list exactly as the record states it, in the
-/// volume's own units. It is kept whole because it is what makes a candidate
-/// geometry testable: a cluster size is right when the runs resolve to bytes
-/// that are the file the record names, and wrong when they do not. Keeping
-/// only the first cluster would leave one trial per file where the run list
-/// offers one per fragment.
-#[derive(Clone, PartialEq, Eq)]
+/// Evidence that the file existed, and never a claim about any bytes
+/// (A-CONFIDENCE-HONEST). The run list is kept whole because it is what makes a
+/// candidate geometry testable: a cluster size is right when the runs resolve to
+/// the file the record names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LostFile {
-    /// File name, when one survived in the record.
+    /// File name, when one survived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Timestamps the record carries.
-    pub timestamps: Timestamps,
     /// Content length in bytes the record claims.
     pub size: u64,
-    /// Absolute offset the record itself was read from — where the `$MFT` of
-    /// the filesystem that owned this file lay.
+    /// Where the record itself lay on the medium.
     pub record_at: u64,
-    /// The number the record states for itself (`FILE` header, offset 44).
-    ///
-    /// A run of consecutive numbers fixes the stride between records on the
-    /// medium, and with it where record 0 would have been — the other half of
-    /// what a candidate geometry needs.
+    /// Timestamps the record carries.
+    #[serde(flatten)]
+    pub timestamps: Timestamps,
+    /// The number the record states for itself. Consecutive ones give the stride
+    /// between records, and with it where the first record would have been.
+    #[serde(default)]
     pub record_number: u64,
-    /// The content's run list, in file order. Empty when the content was
-    /// resident in the record itself, or when no run list survived.
+    /// First cluster the run list maps, when it maps one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_cluster: Option<u64>,
+    /// Clusters the run list accounts for, sparse runs included.
+    pub clusters: u64,
+    /// The run list, in file order. Empty when the record held the content
+    /// itself or no run list survived.
+    #[serde(default, skip_serializing_if = "<[Run]>::is_empty")]
     pub runs: Box<[Run]>,
 }
 
-impl LostFile {
-    /// First logical cluster the run list maps, when it maps one.
-    #[must_use]
-    pub fn first_lcn(&self) -> Option<u64> {
-        self.runs.iter().find_map(|run| run.lcn)
-    }
-
-    /// Clusters the run list accounts for, sparse runs included.
-    #[must_use]
-    pub fn clusters(&self) -> u64 {
-        self.runs
-            .iter()
-            .fold(0_u64, |sum, run| sum.saturating_add(run.clusters))
-    }
-}
-
-impl std::fmt::Debug for LostFile {
-    /// Renders the run list as its length: a record may state thousands of
-    /// runs, and a panic message is no place for a kibibyte of them.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// Redacts the name, and renders the run list, which can hold thousands of
+/// runs, as its length.
+impl fmt::Debug for LostFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LostFile")
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
-            .field("timestamps", &self.timestamps)
             .field("size", &self.size)
             .field("record_at", &self.record_at)
+            .field("timestamps", &self.timestamps)
             .field("record_number", &self.record_number)
+            .field("first_cluster", &self.first_cluster)
+            .field("clusters", &self.clusters)
             .field("runs", &self.runs.len())
             .finish()
     }
 }
 
-/// Reads every orphaned `FILE` record in `range` for what it says about itself.
-///
-/// The counterpart to [`orphan_scan`] for the case that has no volume: a
-/// re-format leaves `FILE` records on the surface long after the boot sector
-/// that described their geometry is gone, and a record's identity does not
-/// depend on that geometry. What comes back names files and dates them; it
-/// locates nothing.
-///
-/// `census` accumulates what the pass saw, including the records it did not
-/// report: what a region held is a separate question from what came back from
-/// it, and only the first tells a thin result apart from a thin medium.
-///
-/// # Errors
-///
-/// Fails only on I/O faults; anything that does not validate is skipped.
-pub fn orphan_records<R: Read + Seek>(
-    src: &mut R,
-    range: ByteRange,
-    census: &mut Census,
-) -> Result<Vec<LostFile>, FsError> {
-    let record_len = DEFAULT_RECORD_SIZE as usize;
-    let mut found = Vec::new();
-    let mut buf = Vec::new();
-    let mut at = range.start.get();
-    let end = at.saturating_add(range.len);
-    while at.saturating_add(record_len as u64) <= end {
-        if !read_at(src, at, record_len, &mut buf)? {
-            break;
-        }
-        if buf.get(..4) == Some(FILE_MAGIC) {
-            census.seen = census.seen.saturating_add(1);
-            if let Some(record) = Record::parse(&buf, at) {
-                census.observe(&record);
-                if record.deleted {
-                    found.push(record.into_lost_file());
-                }
-            }
-        }
-        at += record_len as u64;
-    }
-    Ok(found)
+/// The record-sized positions of some extents, read one after another.
+struct Records {
+    extents: std::vec::IntoIter<ByteRange>,
+    /// What is left of the extent being read.
+    at: u64,
+    end: u64,
+    record_size: u32,
+    /// The record last read.
+    buf: Vec<u8>,
 }
 
-/// Scans `range` for orphaned `FILE` records.
-///
-/// Orphans are records outside any known `$MFT` — the survivors of a
-/// re-format. Run lists store volume-relative cluster numbers, so
-/// `volume_offset` and `cluster_bytes` must describe the volume the records
-/// belong to (the residue anchor's geometry); passing the wrong volume start
-/// yields extents pointing at the wrong bytes.
-///
-/// `census` accumulates what the pass saw, on the same terms as
-/// [`orphan_records`].
-///
-/// # Errors
-///
-/// Fails only on I/O faults; anything that does not validate is skipped.
-pub fn orphan_scan<R: Read + Seek>(
-    src: &mut R,
-    range: ByteRange,
-    volume_offset: ByteOffset,
-    cluster_bytes: u64,
-    census: &mut Census,
-) -> Result<Vec<DeletedFile>, FsError> {
-    let geom = Ntfs {
-        volume_offset,
-        cluster_bytes,
-        mft_offset: ByteOffset::new(0),
-        record_size: DEFAULT_RECORD_SIZE,
-        volume_bytes: range.end().map_or(u64::MAX, ByteOffset::get),
-    };
-    let record_len = DEFAULT_RECORD_SIZE as usize;
-    let mut found = Vec::new();
-    let mut buf = Vec::new();
-    let mut at = range.start.get();
-    let end = at.saturating_add(range.len);
-    while at.saturating_add(record_len as u64) <= end {
-        if !read_at(src, at, record_len, &mut buf)? {
-            break;
+impl Records {
+    fn over(extents: Vec<ByteRange>, record_size: u32) -> Self {
+        Self {
+            extents: extents.into_iter(),
+            at: 0,
+            end: 0,
+            record_size,
+            buf: Vec::new(),
         }
-        // The spec is explicit: only records with the in-use flag clear are
-        // deleted files. Reporting live records would assert something false
-        // about every file on the volume — so they are counted and not
-        // reported, which is what makes the omission visible.
-        if buf.get(..4) == Some(FILE_MAGIC) {
-            census.seen = census.seen.saturating_add(1);
-            if let Some(record) = Record::parse(&buf, at) {
-                census.observe(&record);
-                if record.deleted {
-                    found.push(record.into_deleted_file(&geom));
-                }
-            }
-        }
-        at += record_len as u64;
     }
-    Ok(found)
+
+    /// Reads the next record into `buf` and returns where it lies; `None` after
+    /// the last. An extent the medium cuts short ends there.
+    fn advance<R: Read + Seek>(&mut self, src: &mut R) -> Result<Option<u64>, MediumError> {
+        loop {
+            let at = self.at;
+            let after = at.saturating_add(u64::from(self.record_size));
+            if after <= self.end && read_at(src, at, self.record_size as usize, &mut self.buf)? {
+                self.at = after;
+                return Ok(Some(at));
+            }
+            let Some(extent) = self.extents.next() else {
+                return Ok(None);
+            };
+            self.at = extent.start.get();
+            self.end = extent.end_saturating().get();
+        }
+    }
 }
 
-/// A parsed `FILE` record after fixup verification.
+/// A file record that verified, holding again the bytes its update sequence had
+/// displaced.
+struct RawRecord<'a> {
+    bytes: &'a [u8],
+    attributes_at: usize,
+    /// Bytes of the record in use; no attribute reaches past them.
+    used: usize,
+}
+
+impl<'a> RawRecord<'a> {
+    fn open(raw: &'a mut [u8]) -> Option<Self> {
+        if !raw.starts_with(FILE_MAGIC) {
+            return None;
+        }
+        apply_fixups(raw)?;
+        let attributes_at = usize::from(u16_le(raw, 20)?);
+        let used = usize::try_from(u32_le(raw, 24)?).ok()?;
+        (used <= raw.len() && attributes_at < used).then_some(Self {
+            bytes: raw,
+            attributes_at,
+            used,
+        })
+    }
+
+    /// The record's attributes, in order. `None` stands for one that contradicts
+    /// the record's own bounds, and voids the record.
+    fn attributes(&self) -> impl Iterator<Item = Option<Attribute<'a>>> {
+        let (bytes, used) = (self.bytes, self.used);
+        let mut at = self.attributes_at;
+        (0..MAX_ATTRS).map_while(move |_| {
+            let kind = u32_le(bytes, at);
+            if kind == Some(ATTR_END) {
+                return None;
+            }
+            let attribute = kind.and_then(|kind| {
+                let len = usize::try_from(u32_le(bytes, at.checked_add(4)?)?).ok()?;
+                let end = at.checked_add(len).filter(|&end| end <= used)?;
+                (len >= 16).then_some(Attribute {
+                    kind,
+                    at,
+                    bytes: bytes.get(at..end)?,
+                })
+            });
+            if let Some(attribute) = &attribute {
+                at += attribute.bytes.len();
+            }
+            Some(attribute)
+        })
+    }
+
+    /// The `$DATA` stream called `name`, when the record holds it in clusters.
+    fn named_stream(&self, name: &str) -> Option<Stream> {
+        for attribute in self.attributes() {
+            let attribute = attribute?;
+            if attribute.kind == ATTR_DATA
+                && !attribute.is_resident()
+                && attribute.name().as_deref() == Some(name)
+            {
+                return attribute.stream();
+            }
+        }
+        None
+    }
+}
+
+/// One attribute of a file record, at least 16 bytes long.
+struct Attribute<'a> {
+    kind: u32,
+    /// Where it begins in its record.
+    at: usize,
+    bytes: &'a [u8],
+}
+
+impl Attribute<'_> {
+    /// Whether the record holds the attribute's value itself.
+    fn is_resident(&self) -> bool {
+        self.bytes.get(8) == Some(&0)
+    }
+
+    /// Whether the attribute has a name, as every stream but the main one does.
+    fn is_named(&self) -> bool {
+        self.bytes.get(9) != Some(&0)
+    }
+
+    fn name(&self) -> Option<String> {
+        let chars = usize::from(*self.bytes.get(9)?);
+        let at = usize::from(u16_le(self.bytes, 10)?);
+        let raw = self.bytes.get(at..at.checked_add(chars.checked_mul(2)?)?)?;
+        utf16le_name(raw, MAX_NAME_CHARS)
+    }
+
+    /// Where a resident value begins in the attribute, and its length.
+    fn value(&self) -> Option<(usize, usize)> {
+        let len = usize::try_from(u32_le(self.bytes, 16)?).ok()?;
+        let at = usize::from(u16_le(self.bytes, 20)?);
+        self.bytes.get(at..at.checked_add(len)?)?;
+        Some((at, len))
+    }
+
+    /// The clusters that hold a value the record does not.
+    fn stream(&self) -> Option<Stream> {
+        let real_size = u64_le(self.bytes, 48)?;
+        let runs_at = usize::from(u16_le(self.bytes, 32)?);
+        let runs = decode_runs(self.bytes.get(runs_at..)?)?;
+        Some(Stream { runs, real_size })
+    }
+}
+
+/// What a file record says about its file.
 struct Record {
     deleted: bool,
-    /// Absolute offset the record was read from.
+    /// Where the record lies on the medium.
     position: u64,
-    /// The number the record states for itself (header offset 44).
+    /// The number the record states for itself.
     number: u64,
     name: Option<String>,
     timestamps: Timestamps,
     size: u64,
-    /// Resident payload as (offset within record, length), or runs.
-    data: RecordData,
-    /// MFT records holding the rest of this file's `$DATA` run list, in file
-    /// order. Empty for a file whose runs fit in one record.
+    content: Content,
+    /// Records that hold the rest of the run list, in file order.
     extensions: Vec<u64>,
 }
 
-enum RecordData {
+/// Where a file's content is.
+enum Content {
+    /// The record does not say.
     None,
-    Resident { at: usize, len: u32, record_at: u64 },
-    Runs { runs: Vec<Run>, real_size: u64 },
+    /// In the record itself.
+    Resident(ByteRange),
+    /// In clusters of the volume.
+    Runs(Stream),
 }
 
-impl Record {
-    /// Parses and fixup-verifies one record read from absolute offset
-    /// `record_at`, which resident `$DATA` extents are resolved against.
-    fn parse(raw: &[u8], record_at: u64) -> Option<Self> {
-        if raw.get(..4)? != FILE_MAGIC {
-            return None;
-        }
-        let mut record = raw.to_vec();
-        apply_fixups(&mut record)?;
-
-        let flags = u16_le(&record, 22)?;
-        let attrs_at = usize::from(u16_le(&record, 20)?);
-        let used = usize::try_from(u32_le(&record, 24)?).ok()?;
-        if used > record.len() || attrs_at >= used {
-            return None;
-        }
-
-        let mut name: Option<String> = None;
-        let mut namespace_rank = u8::MAX;
-        let mut timestamps = Timestamps::default();
-        let mut fn_timestamps = Timestamps::default();
-        let mut size = 0_u64;
-        let mut data = RecordData::None;
-        let mut extensions: Vec<u64> = Vec::new();
-
-        // The record's own number, so an attribute list that points back at it
-        // is recognised. Source: NTFS 3.1 record header, offset 44.
-        let record_number = u64::from(u32_le(&record, 44)?);
-
-        let mut at = attrs_at;
-        for _ in 0..MAX_ATTRS {
-            let kind = u32_le(&record, at)?;
-            if kind == ATTR_END {
-                break;
-            }
-            let len = usize::try_from(u32_le(&record, at + 4)?).ok()?;
-            if len < 16 || at.checked_add(len)? > used {
-                return None;
-            }
-            let attr = &record[at..at + len];
-            let non_resident = *attr.get(8)? != 0;
-
-            match kind {
-                ATTR_STANDARD_INFORMATION if !non_resident => {
-                    let (value_at, _) = resident_value(attr)?;
-                    timestamps = Timestamps {
-                        created: filetime(u64_le(attr, value_at)?),
-                        modified: filetime(u64_le(attr, value_at + 8)?),
-                    };
-                }
-                ATTR_FILE_NAME if !non_resident => {
-                    let (value_at, _) = resident_value(attr)?;
-                    if let Some(parsed) = FileName::parse(attr.get(value_at..)?) {
-                        // Prefer Win32/POSIX names over the DOS 8.3 alias.
-                        let rank = match parsed.namespace {
-                            2 => 2, // DOS
-                            _ => 0,
-                        };
-                        if rank < namespace_rank {
-                            namespace_rank = rank;
-                            name = Some(parsed.name);
-                            fn_timestamps = parsed.timestamps;
-                        }
-                    }
-                }
-                // The unnamed $DATA stream (name length zero at offset 9) is
-                // the file content.
-                ATTR_DATA if *attr.get(9)? == 0 => {
-                    if non_resident {
-                        let real_size = u64_le(attr, 48)?;
-                        let runs_at = usize::from(u16_le(attr, 32)?);
-                        let runs = decode_runs(attr.get(runs_at..)?)?;
-                        size = real_size;
-                        data = RecordData::Runs { runs, real_size };
-                    } else {
-                        let (value_at, value_len) = resident_value(attr)?;
-                        size = u64::from(value_len);
-                        data = RecordData::Resident {
-                            at: at + value_at,
-                            len: value_len,
-                            record_at,
-                        };
-                    }
-                }
-                // A file whose run list outgrew this record keeps the rest in
-                // extension records, and says so here. Without following them
-                // the file's extents stop partway through — silently, and for
-                // exactly the files that are most fragmented.
-                ATTR_ATTRIBUTE_LIST if !non_resident => {
-                    let (value_at, value_len) = resident_value(attr)?;
-                    let list = attr.get(value_at..value_at + usize::try_from(value_len).ok()?)?;
-                    extensions = data_extension_records(list, record_number);
-                }
-                _ => {}
-            }
-            at = at.checked_add(len)?;
-        }
-
-        if timestamps == Timestamps::default() {
-            timestamps = fn_timestamps;
-        }
-        Some(Self {
-            deleted: flags & 0x01 == 0,
-            position: record_at,
-            number: record_number,
-            name,
-            timestamps,
-            size,
-            data,
-            extensions,
-        })
-    }
-
-    /// Appends the runs an extension record holds for this file's `$DATA`.
-    ///
-    /// The entries of an `$ATTRIBUTE_LIST` are in starting-VCN order, so
-    /// following them in order appends the file's runs in file order. Each
-    /// attribute's run list is its own chain of signed deltas, so decoding one
-    /// per record is correct.
-    fn absorb_extension(&mut self, raw: &[u8], record_at: u64) {
-        let Some(extension) = Self::parse(raw, record_at) else {
-            return;
-        };
-        let (RecordData::Runs { runs, .. }, RecordData::Runs { runs: mine, .. }) =
-            (extension.data, &mut self.data)
-        else {
-            return;
-        };
-        mine.extend(runs);
-    }
-
-    /// Content extents of the unnamed `$DATA` stream, absolute on the medium.
-    fn data_extents(&self, geom: &Ntfs) -> Option<Vec<ByteRange>> {
-        match &self.data {
-            RecordData::None => None,
-            RecordData::Resident { at, len, record_at } => Some(vec![ByteRange::new(
-                ByteOffset::new(record_at.checked_add(*at as u64)?),
-                u64::from(*len),
-            )]),
-            RecordData::Runs { runs, real_size } => {
-                let mut extents = Vec::with_capacity(runs.len());
-                let mut remaining = *real_size;
-                for &run in runs {
-                    let bytes = run.clusters.checked_mul(geom.cluster_bytes)?.min(remaining);
-                    match run.lcn {
-                        // A sparse run is a hole: it maps no medium bytes but
-                        // still consumes file offsets, so later extents stay
-                        // attributed to the right part of the file.
-                        None => remaining = remaining.saturating_sub(bytes),
-                        Some(lcn) => {
-                            let start = geom
-                                .volume_offset
-                                .checked_add(lcn.checked_mul(geom.cluster_bytes)?)?;
-                            extents.push(ByteRange::new(start, bytes));
-                            remaining = remaining.saturating_sub(bytes);
-                        }
-                    }
-                }
-                Some(extents)
-            }
-        }
-    }
-
-    /// What the record says about itself, with no geometry to place it by.
-    ///
-    /// The run list comes across whole. It is the one part of a record that
-    /// cannot be re-derived once the record is gone, and collapsing it to a
-    /// first cluster would throw away every fragment after the first.
-    fn into_lost_file(self) -> LostFile {
-        let runs = match self.data {
-            RecordData::Runs { runs, .. } => runs.into_boxed_slice(),
-            RecordData::None | RecordData::Resident { .. } => Box::default(),
-        };
-        LostFile {
-            name: self.name,
-            timestamps: self.timestamps,
-            size: self.size,
-            record_at: self.position,
-            record_number: self.number,
-            runs,
-        }
-    }
-
-    fn into_deleted_file(self, geom: &Ntfs) -> DeletedFile {
-        let extents = self.data_extents(geom).unwrap_or_default();
-        DeletedFile {
-            name: self.name,
-            timestamps: self.timestamps,
-            size: self.size,
-            extents,
-            fs: FsKind::Ntfs,
-            confidence: Confidence::FsMetadata,
-            source_object: Some(self.position),
-        }
-    }
+/// A value held in clusters: its run list, and the bytes it really has.
+struct Stream {
+    runs: Vec<Run>,
+    real_size: u64,
 }
 
-/// MFT record numbers an `$ATTRIBUTE_LIST` names as holding `$DATA`.
-///
-/// Only the unnamed stream, and only records other than the base one: an entry
-/// pointing back at the record being parsed is already accounted for, and
-/// following it would read the same runs twice.
-fn data_extension_records(list: &[u8], base: u64) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut at = 0_usize;
-    while at + ATTRIBUTE_LIST_ENTRY_BYTES <= list.len() && out.len() < MAX_EXTENSION_RECORDS {
-        let (Some(kind), Some(len)) = (u32_le(list, at), u16_le(list, at + 4)) else {
-            break;
-        };
-        let len = usize::from(len);
-        // A zero or unaligned length would not advance the walk.
-        if len < ATTRIBUTE_LIST_ENTRY_BYTES || at.saturating_add(len) > list.len() {
-            break;
-        }
-        let name_len = list.get(at + 6).copied().unwrap_or(0);
-        if kind == ATTR_DATA
-            && name_len == 0
-            && let Some(reference) = u64_le(list, at + 16)
-        {
-            // The low 48 bits are the record number; the top 16 are its
-            // sequence, which says nothing about where the record is.
-            let record = reference & 0x0000_FFFF_FFFF_FFFF;
-            if record != base && !out.contains(&record) {
-                out.push(record);
-            }
-        }
-        at += len;
-    }
-    out
-}
-
-/// One entry of a non-resident run list, in the volume's own cluster units.
-///
-/// This is the map the filesystem itself wrote for a file's content. Turning
-/// it into medium offsets needs the volume's cluster size and start and
-/// nothing else, which is what makes a surviving run list testable against a
-/// candidate geometry long after the boot sector that stated one is gone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One entry of a run list, in the volume's own cluster units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
-    /// First logical cluster of the run; `None` for a sparse run, which maps
-    /// no medium bytes but still covers file offsets.
+    /// First cluster of the run; `None` for a sparse run, which maps no bytes of
+    /// the medium but still covers bytes of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lcn: Option<u64>,
     /// Clusters the run covers.
     pub clusters: u64,
 }
 
-/// A `$FILE_NAME` attribute value.
+impl Stream {
+    /// Where the value lies on the medium, holes left out.
+    fn extents(&self, volume: &Ntfs) -> Option<Vec<ByteRange>> {
+        let mut extents = Vec::with_capacity(self.runs.len());
+        let mut remaining = self.real_size;
+        for run in &self.runs {
+            let len = run
+                .clusters
+                .checked_mul(volume.cluster_bytes)?
+                .min(remaining);
+            remaining -= len;
+            if let Some(lcn) = run.lcn {
+                let from_start = lcn.checked_mul(volume.cluster_bytes)?;
+                let start = volume.volume_offset.checked_add(from_start)?;
+                extents.push(ByteRange::new(start, len));
+            }
+        }
+        Some(extents)
+    }
+}
+
+impl Record {
+    /// Reads the record in `raw`, which lies at `position` on the medium.
+    fn parse(raw: &mut [u8], position: u64) -> Option<Self> {
+        Self::read(&RawRecord::open(raw)?, position)
+    }
+
+    fn read(raw: &RawRecord<'_>, position: u64) -> Option<Self> {
+        let number = u64::from(u32_le(raw.bytes, 44)?);
+        let mut timestamps = Timestamps::default();
+        let mut name: Option<FileName> = None;
+        let (mut size, mut content) = (0, Content::None);
+        let mut extensions = Vec::new();
+
+        for attribute in raw.attributes() {
+            let attribute = attribute?;
+            match (attribute.kind, attribute.is_resident()) {
+                (ATTR_STANDARD_INFORMATION, true) => {
+                    let (at, _) = attribute.value()?;
+                    timestamps = Timestamps {
+                        created: filetime(u64_le(attribute.bytes, at)?),
+                        modified: filetime(u64_le(attribute.bytes, at.checked_add(8)?)?),
+                    };
+                }
+                (ATTR_FILE_NAME, true) => {
+                    let (at, _) = attribute.value()?;
+                    // The DOS alias names a file only when nothing better does.
+                    if let Some(read) = FileName::parse(attribute.bytes.get(at..)?)
+                        && name
+                            .as_ref()
+                            .is_none_or(|held| held.is_alias && !read.is_alias)
+                    {
+                        name = Some(read);
+                    }
+                }
+                (ATTR_ATTRIBUTE_LIST, true) => {
+                    let (at, len) = attribute.value()?;
+                    let list = attribute.bytes.get(at..at.checked_add(len)?)?;
+                    extensions = extension_records(list, number);
+                }
+                // The stream with no name is the file's content.
+                (ATTR_DATA, true) if !attribute.is_named() => {
+                    let (at, len) = attribute.value()?;
+                    size = len as u64;
+                    let in_record = attribute.at.checked_add(at)? as u64;
+                    let start = ByteOffset::new(position).checked_add(in_record)?;
+                    content = Content::Resident(ByteRange::new(start, size));
+                }
+                (ATTR_DATA, false) if !attribute.is_named() => {
+                    let stream = attribute.stream()?;
+                    size = stream.real_size;
+                    content = Content::Runs(stream);
+                }
+                _ => {}
+            }
+        }
+
+        if timestamps.is_empty()
+            && let Some(name) = &name
+        {
+            timestamps = name.timestamps;
+        }
+        Some(Self {
+            deleted: u16_le(raw.bytes, 22)? & 0x01 == 0,
+            position,
+            number,
+            name: name.map(|name| name.name),
+            timestamps,
+            size,
+            content,
+            extensions,
+        })
+    }
+
+    /// Appends the part of the run list that the extension record in `raw`
+    /// holds. Each part is a chain of deltas of its own.
+    fn absorb(&mut self, raw: &mut [u8], position: u64) {
+        if let Some(extension) = Self::parse(raw, position)
+            && let (Content::Runs(mine), Content::Runs(more)) =
+                (&mut self.content, extension.content)
+        {
+            mine.runs.extend(more.runs);
+        }
+    }
+
+    /// Where the content lies on the medium, when the record says.
+    fn extents(&self, volume: &Ntfs) -> Option<Vec<ByteRange>> {
+        match &self.content {
+            Content::None => None,
+            Content::Resident(range) => Some(vec![*range]),
+            Content::Runs(stream) => stream.extents(volume),
+        }
+    }
+
+    fn into_deleted_file(self, volume: &Ntfs) -> DeletedFile {
+        DeletedFile {
+            extents: self.extents(volume).unwrap_or_default(),
+            name: self.name,
+            timestamps: self.timestamps,
+            size: self.size,
+            confidence: Confidence::FsMetadata,
+            source_object: Some(self.position),
+        }
+    }
+
+    fn into_lost_file(self) -> LostFile {
+        let runs = match self.content {
+            Content::Runs(stream) => stream.runs.into_boxed_slice(),
+            Content::None | Content::Resident(_) => Box::default(),
+        };
+        LostFile {
+            name: self.name,
+            size: self.size,
+            record_at: self.position,
+            timestamps: self.timestamps,
+            record_number: self.number,
+            first_cluster: runs.iter().find_map(|run| run.lcn),
+            clusters: runs
+                .iter()
+                .fold(0, |sum: u64, run| sum.saturating_add(run.clusters)),
+            runs,
+        }
+    }
+}
+
+/// The records besides `base` that an `$ATTRIBUTE_LIST` says hold parts of the
+/// file's content, in the order of the file.
+fn extension_records(list: &[u8], base: u64) -> Vec<u64> {
+    let mut records = Vec::new();
+    let mut rest = list;
+    while records.len() < MAX_EXTENSION_RECORDS
+        && let Some(len) = u16_le(rest, 4).map(usize::from)
+        && len >= ATTRIBUTE_LIST_ENTRY_BYTES
+        && let Some((entry, after)) = rest.split_at_checked(len)
+        && let (Some(kind), Some(reference)) = (u32_le(entry, 0), u64_le(entry, 16))
+    {
+        let record = record_number(reference);
+        let is_content = kind == ATTR_DATA && entry[6] == 0;
+        if is_content && record != base && !records.contains(&record) {
+            records.push(record);
+        }
+        rest = after;
+    }
+    records
+}
+
+/// The record number in a file reference, without the count of times that
+/// record was reused, which fills its top 16 bits.
+const fn record_number(reference: u64) -> u64 {
+    reference & 0x0000_FFFF_FFFF_FFFF
+}
+
+/// The value of a `$FILE_NAME` attribute, which directory indexes copy.
 struct FileName {
     name: String,
-    namespace: u8,
+    /// Whether this is the DOS 8.3 name of a file that has a longer one.
+    is_alias: bool,
     timestamps: Timestamps,
 }
 
 impl FileName {
     fn parse(value: &[u8]) -> Option<Self> {
-        let name_len = usize::from(*value.get(64)?);
-        let namespace = *value.get(65)?;
-        let raw = value.get(66..66_usize.checked_add(name_len.checked_mul(2)?)?)?;
+        let bytes = usize::from(*value.get(64)?).checked_mul(2)?;
+        let raw = value.get(66..)?.get(..bytes)?;
         Some(Self {
             name: utf16le_name(raw, MAX_NAME_CHARS)?,
-            namespace,
+            is_alias: *value.get(65)? == 2,
             timestamps: Timestamps {
                 created: filetime(u64_le(value, 8)?),
                 modified: filetime(u64_le(value, 16)?),
@@ -1115,144 +981,97 @@ impl FileName {
     }
 }
 
-/// Verifies and removes the update-sequence fixups in place.
-fn apply_fixups(record: &mut [u8]) -> Option<()> {
-    let (usa_at, usa_count, _) = fixup_header(record)?;
-    fixups_verify(record)?;
-    for index in 1..usa_count {
-        let saved = u16_le(record, usa_at.checked_add(index.checked_mul(2)?)?)?;
-        let sector_end = index.checked_mul(512)?;
-        let tail = sector_end.checked_sub(2)?;
-        record
-            .get_mut(tail..sector_end)?
-            .copy_from_slice(&saved.to_le_bytes());
-    }
-    Some(())
-}
-
-/// The update-sequence array's position, entry count and sequence number.
-fn fixup_header(record: &[u8]) -> Option<(usize, usize, u16)> {
-    let usa_at = usize::from(u16_le(record, 4)?);
-    let usa_count = usize::from(u16_le(record, 6)?);
-    if usa_count < 2 {
-        return None;
-    }
-    Some((usa_at, usa_count, u16_le(record, usa_at)?))
-}
-
-/// Checks a record's update-sequence array without writing to it.
+/// Checks the update sequence of a record: every sector of it must end in the
+/// same two bytes, which the writer put in place of the real ones.
 ///
-/// The residue sweep tests this at every `FILE` signature on the medium, so it
-/// must not copy a kibibyte of record just to decide whether the record is
-/// plausible (`M-MEM-REUSE`). Applying the fixups — which does need a mutable
-/// copy — is a separate step, for records that already passed.
-fn fixups_verify(record: &[u8]) -> Option<()> {
-    let (usa_at, usa_count, usn) = fixup_header(record)?;
-    for index in 1..usa_count {
-        // Bounds-check the slot the apply step will read and the one it will
-        // write, so that step cannot fail after having written part of it.
-        u16_le(record, usa_at.checked_add(index.checked_mul(2)?)?)?;
-        let sector_end = index.checked_mul(512)?;
-        let tail = sector_end.checked_sub(2)?;
-        if u16_le(record, tail)? != usn {
-            return None;
-        }
-        record.get(tail..sector_end)?;
+/// Returns where the array that keeps the real ones begins, and the number of
+/// sectors. Both come from 16-bit fields, so no position computed from them
+/// overflows.
+fn verify_fixups(record: &[u8]) -> Option<(usize, usize)> {
+    let array_at = usize::from(u16_le(record, 4)?);
+    let sectors = usize::from(u16_le(record, 6)?).checked_sub(1)?;
+    let sequence = u16_le(record, array_at)?;
+    let verifies = sectors > 0
+        && (1..=sectors).all(|sector| {
+            u16_le(record, sector * SECTOR_BYTES - 2) == Some(sequence)
+                && u16_le(record, array_at + 2 * sector).is_some()
+        });
+    verifies.then_some((array_at, sectors))
+}
+
+/// Verifies a record's update sequence and puts the real bytes back.
+fn apply_fixups(record: &mut [u8]) -> Option<()> {
+    let (array_at, sectors) = verify_fixups(record)?;
+    for sector in 1..=sectors {
+        let real: [u8; 2] = array(record, array_at + 2 * sector)?;
+        let end = sector * SECTOR_BYTES;
+        record.get_mut(end - 2..end)?.copy_from_slice(&real);
     }
     Some(())
 }
 
-/// Extracts a resident attribute's (value offset, value length).
-fn resident_value(attr: &[u8]) -> Option<(usize, u32)> {
-    let len = u32_le(attr, 16)?;
-    let at = usize::from(u16_le(attr, 20)?);
-    attr.get(at..at.checked_add(usize::try_from(len).ok()?)?)?;
-    Some((at, len))
-}
-
-/// Decodes a non-resident run list: per run, a header nibble pair sizing the
-/// cluster count and the signed LCN delta. Sparse runs (offset size 0) are
-/// skipped — they map no medium bytes.
+/// Decodes a run list: for each run, a byte giving the sizes of what follows,
+/// the cluster count, and the signed distance from the previous run's start.
 fn decode_runs(raw: &[u8]) -> Option<Vec<Run>> {
     let mut runs = Vec::new();
     let mut lcn = 0_i64;
-    let mut at = 0_usize;
+    let mut rest = raw;
     for _ in 0..MAX_RUNS {
-        let header = *raw.get(at)?;
-        if header == 0 {
+        let (&sizes, after) = rest.split_first()?;
+        if sizes == 0 {
             return Some(runs);
         }
-        let len_size = usize::from(header & 0x0F);
-        let off_size = usize::from(header >> 4);
-        if len_size == 0 || len_size > 8 || off_size > 8 {
+        let (count_bytes, delta_bytes) = (usize::from(sizes & 0x0F), usize::from(sizes >> 4));
+        if !(1..=8).contains(&count_bytes) || delta_bytes > 8 {
             return None;
         }
-        at = at.checked_add(1)?;
-        let clusters = read_uint_le(raw.get(at..at.checked_add(len_size)?)?);
-        at += len_size;
-        if off_size == 0 {
-            // Sparse run: covers file offsets, maps no medium bytes.
-            runs.push(Run {
-                lcn: None,
-                clusters,
-            });
-            continue;
-        }
-        let delta = read_int_le(raw.get(at..at.checked_add(off_size)?)?);
-        at += off_size;
-        lcn = lcn.checked_add(delta)?;
-        if lcn < 0 {
-            return None;
-        }
-        #[expect(clippy::cast_sign_loss, reason = "lcn was just checked non-negative")]
+        let (count, after) = after.split_at_checked(count_bytes)?;
+        let (delta, after) = after.split_at_checked(delta_bytes)?;
+        rest = after;
+        // A run with no distance is a hole in the file.
+        let start = if delta.is_empty() {
+            None
+        } else {
+            lcn = lcn.checked_add(int_le(delta))?;
+            Some(u64::try_from(lcn).ok()?)
+        };
         runs.push(Run {
-            lcn: Some(lcn as u64),
-            clusters,
+            lcn: start,
+            clusters: uint_le(count),
         });
     }
     None
 }
 
-fn read_uint_le(raw: &[u8]) -> u64 {
-    let mut value = 0_u64;
-    for (index, &byte) in raw.iter().enumerate() {
-        value |= u64::from(byte) << (8 * index);
-    }
-    value
+/// The integer in one to eight little-endian bytes.
+fn uint_le(raw: &[u8]) -> u64 {
+    raw.iter()
+        .rev()
+        .fold(0, |value, &byte| (value << 8) | u64::from(byte))
 }
 
-fn read_int_le(raw: &[u8]) -> i64 {
-    let mut value = read_uint_le(raw);
-    let bits = raw.len() * 8;
-    if bits < 64 && value & (1 << (bits - 1)) != 0 {
-        // Sign-extend.
-        value |= u64::MAX << bits;
-    }
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "the sign extension above makes this the intended two's-complement value"
-    )]
-    {
-        value as i64
-    }
+/// The same, where the top bit of the last byte is the sign.
+fn int_le(raw: &[u8]) -> i64 {
+    let unused = 64 - 8 * raw.len().clamp(1, 8);
+    (uint_le(raw) << unused).cast_signed() >> unused
 }
 
-/// A name recovered from a `$I30` index buffer.
+/// A name a directory index still holds.
 ///
-/// The directory remembered a file the MFT may no longer describe; the entry
-/// carries no extents, only identity.
+/// It identifies a file the `$MFT` may no longer describe, and says nothing of
+/// where its content lay.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NameGhost {
-    /// File name from the index entry.
+    /// File name.
     pub name: String,
-    /// MFT record number the entry pointed at.
+    /// Number of the file's record.
     pub mft_record: u64,
-    /// Timestamps stored in the entry's `$FILE_NAME` copy.
+    /// Timestamps the index keeps beside the name.
     pub timestamps: Timestamps,
 }
 
-impl std::fmt::Debug for NameGhost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for NameGhost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NameGhost")
             .field("name", &"<redacted>")
             .field("mft_record", &self.mft_record)
@@ -1261,75 +1080,57 @@ impl std::fmt::Debug for NameGhost {
     }
 }
 
-/// Parses every `$FILE_NAME`-bearing entry out of an `INDX` buffer,
-/// including slack entries past the official end — deleted names live there.
+/// Every name in a directory index buffer, those of removed entries included.
+///
+/// A removed entry stays in the slack past the end the buffer states, so the
+/// walk goes on to the end of the buffer itself.
 #[must_use]
 pub fn indx_names(raw: &[u8]) -> Vec<NameGhost> {
-    let mut out = Vec::new();
-    let Some(magic) = raw.get(..4) else {
-        return out;
-    };
-    if magic != INDX_MAGIC {
-        return out;
+    /// Where the index header lies, from which entries are counted.
+    const HEADER_AT: usize = 0x18;
+
+    let mut names = Vec::new();
+    if !is_index(raw) {
+        return names;
     }
     let mut buf = raw.to_vec();
     if apply_fixups(&mut buf).is_none() {
-        return out;
+        return names;
     }
-    // Index header at 0x18; entries start relative to it.
-    let Some(entries_rel) = u32_le(&buf, 0x18) else {
-        return out;
-    };
-    let Some(mut at) = usize::try_from(entries_rel)
-        .ok()
-        .and_then(|rel| rel.checked_add(0x18))
-    else {
-        return out;
-    };
-    // Walk entries to the end of the buffer (not the official size): slack
-    // beyond `total_size` is exactly where deleted entries survive.
-    for _ in 0..MAX_RUNS {
-        let Some(entry_len) = u16_le(&buf, at.saturating_add(8)) else {
-            break;
-        };
-        let entry_len = usize::from(entry_len);
-        if entry_len < 16 {
-            break;
-        }
-        let (Some(file_ref), Some(entry)) =
-            (u64_le(&buf, at), buf.get(at..at.saturating_add(entry_len)))
-        else {
-            break;
-        };
-        if let Some(parsed) = entry.get(16..).and_then(FileName::parse) {
-            out.push(NameGhost {
-                name: parsed.name,
-                // Low 48 bits are the record number; high 16 the sequence.
-                mft_record: file_ref & 0x0000_FFFF_FFFF_FFFF,
-                timestamps: parsed.timestamps,
+    let mut rest = u32_le(&buf, HEADER_AT)
+        .and_then(|from| HEADER_AT.checked_add(usize::try_from(from).ok()?))
+        .and_then(|at| buf.get(at..))
+        .unwrap_or_default();
+    while let Some(len) = u16_le(rest, 8).map(usize::from)
+        && len >= 16
+        && let Some((entry, after)) = rest.split_at_checked(len)
+        && let Some(reference) = u64_le(entry, 0)
+    {
+        if let Some(read) = FileName::parse(&entry[16..]) {
+            names.push(NameGhost {
+                name: read.name,
+                mft_record: record_number(reference),
+                timestamps: read.timestamps,
             });
         }
-        at = at.saturating_add(entry_len);
-        if at >= buf.len() {
-            break;
-        }
+        rest = after;
     }
-    out
+    names
 }
 
-/// A deletion event from the `$UsnJrnl:$J` change journal.
+/// A deletion the change journal recorded.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UsnDeletion {
-    /// Name of the file the event concerns.
+    /// Name of the file.
     pub name: String,
-    /// MFT record number of the file.
+    /// Number of the file's record.
     pub mft_record: u64,
-    /// Event timestamp.
+    /// When it was deleted.
     pub timestamp: Option<SystemTime>,
 }
 
-impl std::fmt::Debug for UsnDeletion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for UsnDeletion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UsnDeletion")
             .field("name", &"<redacted>")
             .field("mft_record", &self.mft_record)
@@ -1338,58 +1139,66 @@ impl std::fmt::Debug for UsnDeletion {
     }
 }
 
-/// `USN_REASON_FILE_DELETE`. Source: Windows `winioctl.h`.
-const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+/// A deletion, tied to the volume it happened on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalDeletion {
+    /// What the journal says about it.
+    pub event: UsnDeletion,
+    /// Where the file's record lies on the medium, which is what a recovery
+    /// from that record is identified by.
+    pub source_object: u64,
+}
 
-/// Parses `USN_RECORD_V2` entries out of a `$J` byte run, keeping deletions.
+impl UsnDeletion {
+    /// Reads a `USN_RECORD_V2`; `None` when it records something else.
+    fn parse(record: &[u8]) -> Option<Self> {
+        if u16_le(record, 4)? != 2 || u32_le(record, 40)? & USN_REASON_FILE_DELETE == 0 {
+            return None;
+        }
+        let name_bytes = usize::from(u16_le(record, 56)?);
+        let name_at = usize::from(u16_le(record, 58)?);
+        let raw = record.get(name_at..)?.get(..name_bytes)?;
+        Some(Self {
+            name: utf16le_name(raw, MAX_NAME_CHARS)?,
+            mft_record: record_number(u64_le(record, 8)?),
+            timestamp: filetime(u64_le(record, 32)?),
+        })
+    }
+}
+
+/// The deletions among the change journal entries in `raw`.
 #[must_use]
 pub fn usn_deletions(raw: &[u8]) -> Vec<UsnDeletion> {
-    let mut out = Vec::new();
+    let mut found = Vec::new();
     let mut at = 0_usize;
-    while at.saturating_add(60) <= raw.len() {
-        let Some(record_len) = u32_le(raw, at) else {
-            break;
-        };
-        let record_len = record_len as usize;
-        if record_len < 60 {
-            // $J is sparse; skip zero padding to the next 8-byte boundary.
+    while let Some(rest) = raw.get(at..).filter(|rest| rest.len() >= USN_RECORD_BYTES)
+        && let Some(len) = u32_le(rest, 0).map(|len| len as usize)
+    {
+        if len < USN_RECORD_BYTES {
+            // Entries begin on eight-byte boundaries with zeros between them.
             at = at.saturating_add(8) & !7;
             continue;
         }
-        let Some(record) = raw.get(at..at.saturating_add(record_len)) else {
+        let Some(record) = rest.get(..len) else {
             break;
         };
-        if u16_le(record, 4) == Some(2)
-            && let (Some(file_ref), Some(ticks), Some(reason)) =
-                (u64_le(record, 8), u64_le(record, 32), u32_le(record, 40))
-            && reason & USN_REASON_FILE_DELETE != 0
-            && let (Some(name_len), Some(name_off)) = (u16_le(record, 56), u16_le(record, 58))
-            && let Some(name_raw) = record.get(
-                usize::from(name_off)..usize::from(name_off).saturating_add(usize::from(name_len)),
-            )
-            && let Some(name) = utf16le_name(name_raw, MAX_NAME_CHARS)
-        {
-            out.push(UsnDeletion {
-                name,
-                mft_record: file_ref & 0x0000_FFFF_FFFF_FFFF,
-                timestamp: filetime(ticks),
-            });
-        }
-        at = at.saturating_add(record_len);
+        found.extend(UsnDeletion::parse(record));
+        at += len;
     }
-    out
+    found
 }
 
-/// FILETIME (100 ns ticks since 1601) to `SystemTime`; zero means unset.
+/// A Windows file time: hundreds of nanoseconds since 1601. Zero means none was
+/// recorded.
 fn filetime(ticks: u64) -> Option<SystemTime> {
     if ticks == 0 {
         return None;
     }
-    let unix_ticks = i128::from(ticks) - i128::from(FILETIME_UNIX_DIFF_SECS) * 10_000_000;
-    let nanos = unix_ticks.checked_mul(100)?;
-    if nanos >= 0 {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(u64::try_from(nanos).ok()?))
+    let nanos = (i128::from(ticks) - UNIX_EPOCH_TICKS) * 100;
+    let away = Duration::from_nanos(u64::try_from(nanos.unsigned_abs()).ok()?);
+    if nanos < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(away)
     } else {
-        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_nanos(u64::try_from(-nanos).ok()?))
+        SystemTime::UNIX_EPOCH.checked_add(away)
     }
 }

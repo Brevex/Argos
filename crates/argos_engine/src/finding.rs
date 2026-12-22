@@ -8,18 +8,27 @@
 //! of the engine, which is what lets the readers of filesystems, the carvers and
 //! the triage rules share it without knowing one another.
 //!
+//! What these types serialize to is what a session's manifest holds, so a name
+//! or a field order changed here changes files people already have.
+//!
 //! All arithmetic over a value a medium could have influenced is checked and
 //! returns `Option`, or saturates where that keeps an ordering total.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// A position on a medium, counted in bytes from the start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
 pub struct ByteOffset(u64);
 
 impl ByteOffset {
@@ -52,11 +61,13 @@ impl fmt::Display for ByteOffset {
 }
 
 /// A contiguous run of bytes: `start` inclusive, `len` long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ByteRange {
     /// First byte of the run.
+    #[serde(rename = "offset")]
     pub start: ByteOffset,
     /// Length of the run in bytes.
+    #[serde(rename = "length")]
     pub len: u64,
 }
 
@@ -82,6 +93,18 @@ impl ByteRange {
     pub const fn end_saturating(self) -> ByteOffset {
         ByteOffset::new(self.start.get().saturating_add(self.len))
     }
+
+    /// Whether the two runs share a byte.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < other.end_saturating() && other.start < self.end_saturating()
+    }
+
+    /// Whether `other` lies inside this run.
+    #[must_use]
+    pub fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end_saturating() <= self.end_saturating()
+    }
 }
 
 impl fmt::Display for ByteRange {
@@ -90,12 +113,83 @@ impl fmt::Display for ByteRange {
     }
 }
 
+/// The medium could not be read.
+///
+/// Never what a damaged structure is: one that does not parse fails its own
+/// parse, and the scan goes on past it.
+#[derive(Debug)]
+pub struct MediumError {
+    offset: ByteOffset,
+    source: io::Error,
+    backtrace: Backtrace,
+}
+
+impl MediumError {
+    pub(crate) fn new(offset: ByteOffset, source: io::Error) -> Self {
+        Self {
+            offset,
+            source,
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Where the read that failed began.
+    #[must_use]
+    pub fn offset(&self) -> ByteOffset {
+        self.offset
+    }
+
+    /// Backtrace captured where the failure was detected.
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
+}
+
+impl fmt::Display for MediumError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { offset, source, .. } = self;
+        write!(f, "cannot read the medium at byte {offset}: {source}")?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for MediumError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Reads from byte `at` until `buf` is full or the medium ends, and returns
+/// how much of `buf` it filled.
+pub(crate) fn read_up_to<R: Read + Seek>(
+    src: &mut R,
+    at: u64,
+    buf: &mut [u8],
+) -> Result<usize, MediumError> {
+    let fault = |source| MediumError::new(ByteOffset::new(at), source);
+    src.seek(SeekFrom::Start(at)).map_err(fault)?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match src.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(got) => filled += got,
+            Err(source) if source.kind() == io::ErrorKind::Interrupted => {}
+            Err(source) => return Err(fault(source)),
+        }
+    }
+    Ok(filled)
+}
+
 /// Image format of a recovered artifact.
 ///
 /// Exhaustive on purpose: a new format needs a validator, an extension, a
 /// signature and a report mapping, and every one of those sites should fail to
 /// compile until it is handled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Format {
     /// JFIF/EXIF JPEG (ITU-T T.81).
     Jpeg,
@@ -114,50 +208,19 @@ impl Format {
     }
 }
 
-impl std::str::FromStr for Format {
-    type Err = UnknownFormat;
-
-    /// Parses the name [`Display`](fmt::Display) writes.
-    ///
-    /// This is how a format survives a round trip through a manifest, which is
-    /// what lets a later run pick up where an earlier one left off.
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        match name {
-            "jpeg" => Ok(Self::Jpeg),
-            "png" => Ok(Self::Png),
-            _ => Err(UnknownFormat),
-        }
-    }
-}
-
+/// The name a manifest records it under, as every `Display` of this vocabulary.
 impl fmt::Display for Format {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Jpeg => "jpeg",
-            Self::Png => "png",
-        };
-        f.write_str(name)
+        self.serialize(f)
     }
 }
-
-/// A name that is not one of the formats this tool handles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnknownFormat;
-
-impl fmt::Display for UnknownFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not an image format this tool recovers")
-    }
-}
-
-impl std::error::Error for UnknownFormat {}
 
 /// Pipeline stage that produced a finding.
 ///
 /// The stages run cheapest-and-most-trusted first, so a finding's stage also
 /// says how much work stood behind it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Stage {
     /// Partition tables and the prior-filesystem residue sweep.
     Volumes,
@@ -185,16 +248,7 @@ pub enum Stage {
 
 impl fmt::Display for Stage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Volumes => "volumes",
-            Self::Filesystem => "filesystem",
-            Self::Carve => "carve",
-            Self::Reassembly => "reassembly",
-            Self::Validation => "validation",
-            Self::Report => "report",
-            Self::Manifest => "manifest",
-        };
-        f.write_str(name)
+        self.serialize(f)
     }
 }
 
@@ -204,7 +258,8 @@ impl fmt::Display for Stage {
 /// post-processing; reporting a tier above the evidence would fabricate certainty.
 /// The ladder is deliberately exhaustive — a new tier is a change to the recovery
 /// model, not a routine addition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Confidence {
     /// Medium bytes decoded inside a header this tool supplied.
     ///
@@ -230,15 +285,7 @@ pub enum Confidence {
 
 impl fmt::Display for Confidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Grafted => "grafted",
-            Self::PartialOrThumbnail => "partial-or-thumbnail",
-            Self::Reassembled => "reassembled",
-            Self::ContiguousCarve => "contiguous-carve",
-            Self::JournalResidue => "journal-residue",
-            Self::FsMetadata => "fs-metadata",
-        };
-        f.write_str(name)
+        self.serialize(f)
     }
 }
 
@@ -248,11 +295,25 @@ impl fmt::Display for Confidence {
 /// are never inferred from anything else and never defaulted to "now"
 /// (A-PROVENANCE): for an image-possession question the recorded time is often
 /// the most probative field there is, and a fabricated one is worse than none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct Timestamps {
     /// Creation time, where the filesystem records one.
+    #[serde(
+        rename = "created_unix",
+        with = "unix",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub created: Option<SystemTime>,
     /// Last content modification time.
+    #[serde(
+        rename = "modified_unix",
+        with = "unix",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub modified: Option<SystemTime>,
 }
 
@@ -261,6 +322,49 @@ impl Timestamps {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.created.is_none() && self.modified.is_none()
+    }
+}
+
+/// Whole seconds since the Unix epoch, negative for a time before it.
+#[must_use]
+pub fn unix_seconds(at: SystemTime) -> i64 {
+    match at.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => {
+            i64::try_from(before.duration().as_secs()).map_or(i64::MIN, |seconds| -seconds)
+        }
+    }
+}
+
+/// A recorded time as [`unix_seconds`] states it.
+mod unix {
+    use std::time::{Duration, SystemTime};
+
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[expect(clippy::ref_option, reason = "the signature serde calls")]
+    pub(super) fn serialize<S: Serializer>(
+        at: &Option<SystemTime>,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        at.map(crate::finding::unix_seconds).serialize(out)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        let Some(seconds) = Option::<i64>::deserialize(from)? else {
+            return Ok(None);
+        };
+        let away = Duration::from_secs(seconds.unsigned_abs());
+        let at = if seconds < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(away)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(away)
+        };
+        at.map(Some)
+            .ok_or_else(|| D::Error::custom("a time this system cannot represent"))
     }
 }
 
@@ -282,6 +386,33 @@ impl Digest {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
+    }
+
+    /// The digest `hex` spells, when it spells exactly one.
+    fn from_hex(hex: &str) -> Option<Self> {
+        let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+        if pairs.len() != Self::LEN || !rest.is_empty() {
+            return None;
+        }
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        let mut bytes = [0_u8; Self::LEN];
+        for (byte, &[high, low]) in bytes.iter_mut().zip(pairs) {
+            *byte = u8::try_from(digit(high)? << 4 | digit(low)?).ok()?;
+        }
+        Some(Self(bytes))
+    }
+}
+
+impl Serialize for Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_hex(&String::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("a SHA-256 digest is 64 hexadecimal digits"))
     }
 }
 
@@ -361,7 +492,17 @@ impl fmt::Debug for Capture {
     }
 }
 
-/// A decoded image, RGBA8 row-major, as handed to a [`Classifier`].
+/// One RGBA pixel as it looks over a white background: a logo on a transparent
+/// canvas as a file manager shows it, rather than as black.
+pub(crate) fn over_white(pixel: [u8; 4]) -> [u8; 3] {
+    let [red, green, blue, alpha] = pixel.map(u32::from);
+    [red, green, blue].map(|channel| {
+        let shown = (channel * alpha + 255 * (255 - alpha)) / 255;
+        u8::try_from(shown).unwrap_or(u8::MAX)
+    })
+}
+
+/// A decoded image, RGBA8 row-major.
 ///
 /// `Debug` prints dimensions only: decoded pixels are recovered content and
 /// must never reach a log or a panic message (A-NO-CONTENT-IN-LOGS).
@@ -465,7 +606,7 @@ pub struct Finding {
     ///
     /// The only timestamp on an NTFS volume that is about the *removal* rather
     /// than the file. A run of findings sharing one is a batch deletion.
-    pub deleted: Option<std::time::SystemTime>,
+    pub deleted: Option<SystemTime>,
     /// Name recovered from filesystem metadata, when one survived. It always
     /// belongs to [`Finding::source_object`].
     pub name: Option<Box<str>>,
@@ -477,6 +618,28 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A finding of which nothing is known but its bytes.
+    #[must_use]
+    pub fn new(
+        format: Format,
+        stage: Stage,
+        confidence: Confidence,
+        extents: impl Into<Box<[ByteRange]>>,
+    ) -> Self {
+        Self {
+            format,
+            stage,
+            confidence,
+            extents: extents.into(),
+            declared_size: None,
+            timestamps: Timestamps::default(),
+            deleted: None,
+            name: None,
+            source_object: None,
+            parent: None,
+        }
+    }
+
     /// Total length in bytes: the sum of the extent lengths.
     #[must_use]
     pub fn length(&self) -> u64 {
@@ -523,11 +686,7 @@ impl Finding {
     /// bytes lie in a region the medium could not read.
     #[must_use]
     pub(crate) fn intersects(&self, range: ByteRange) -> bool {
-        let range_end = range.end_saturating().get();
-        self.extents.iter().any(|extent| {
-            let end = extent.end_saturating().get();
-            extent.start.get() < range_end && range.start.get() < end
-        })
+        self.extents.iter().any(|extent| extent.overlaps(range))
     }
 
     /// Lowest and highest byte the finding touches.
@@ -559,57 +718,22 @@ impl fmt::Debug for Finding {
     }
 }
 
-/// Provenance of one recovered artifact, handed to an [`ArtifactSink`].
+/// Whether a picture of `pixels` is at least `floor` on its long side.
 ///
-/// `Debug` redacts [`Artifact::recovered_name`]: a name read off a medium is
-/// identifying content and must never reach a log or a panic message
-/// (A-NO-CONTENT-IN-LOGS). It reaches the user only through a sink that was
-/// asked for it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// One whose size nothing states clears every floor. The floor keeps caches of
+/// small pictures out of a search and out of the output directory, and a
+/// picture of unknown size is not known to be small.
+pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
+    pixels.is_none_or(|(width, height)| width.max(height) >= floor)
+}
+
+/// A finding whose bytes were read back, on its way to an [`ArtifactSink`].
+#[derive(Clone, Copy, Debug)]
 pub struct Artifact<'a> {
-    /// Image format the artifact validated as.
-    pub format: Format,
-    /// Pipeline stage that produced it.
-    pub stage: Stage,
-    /// Evidence tier — the tier of the evidence, never higher
-    /// (A-CONFIDENCE-HONEST).
-    pub confidence: Confidence,
-    /// Source extents, absolute in the medium, in file order. Concatenating
-    /// them yields exactly the bytes the sink receives.
-    pub extents: &'a [ByteRange],
-    /// Total artifact length in bytes: the sum of the extent lengths, and
-    /// exactly the number of bytes the sink will receive.
-    pub length: u64,
-    /// Length the source metadata claimed the file had, when it said.
-    ///
-    /// A value larger than [`Artifact::length`] means part of the file was not
-    /// recovered — a hole in the extent list, or a run the medium could not
-    /// give back. Reporting the pair is what states a truncation plainly
-    /// instead of presenting a short file as whole (A-CONFIDENCE-HONEST).
-    pub expected_length: Option<u64>,
-    /// SHA-256 of the artifact bytes, computed at recovery time.
-    ///
-    /// It describes exactly the byte stream handed to the sink.
+    /// What was recovered, from where, and on what evidence.
+    pub finding: &'a Finding,
+    /// SHA-256 of the artifact's bytes, taken when they were read.
     pub sha256: Digest,
-    /// Timestamps recovered from the source metadata, never invented.
-    pub timestamps: Timestamps,
-    /// When a change journal recorded the file being deleted, when one did.
-    ///
-    /// The only timestamp about the *removal* rather than about the file: a
-    /// `FILE` record keeps when its file was made and last written, not when
-    /// it stopped existing. A run of artifacts sharing this moment is a batch
-    /// deletion — files removed in one action.
-    pub deleted: Option<std::time::SystemTime>,
-    /// Name recovered from filesystem metadata, when one survived.
-    ///
-    /// It belongs to the object named by [`Artifact::source_object`]; the two
-    /// always describe the same filesystem object or are both absent.
-    pub recovered_name: Option<&'a str>,
-    /// Identity of the filesystem object the metadata came from — MFT record
-    /// number, inode number or first cluster.
-    pub source_object: Option<u64>,
-    /// For an embedded thumbnail, the offset of the candidate it was found in.
-    pub parent: Option<ByteOffset>,
     /// Width and height of the picture, as its own frame header declares them.
     ///
     /// The one property that tells a photograph from the derived images a used
@@ -623,33 +747,14 @@ pub struct Artifact<'a> {
     pub capture: &'a Capture,
 }
 
-impl fmt::Debug for Artifact<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Artifact")
-            .field("format", &self.format)
-            .field("stage", &self.stage)
-            .field("confidence", &self.confidence)
-            .field("extents", &self.extents)
-            .field("length", &self.length)
-            .field("expected_length", &self.expected_length)
-            .field("sha256", &self.sha256)
-            .field("timestamps", &self.timestamps)
-            .field("recovered_name", &self.recovered_name.map(|_| "<redacted>"))
-            .field("source_object", &self.source_object)
-            .field("parent", &self.parent)
-            .field("capture", &self.capture)
-            .finish()
-    }
-}
-
 /// Receives validated artifacts and owns the output layout.
 ///
 /// Implementations decide where bytes land and how they are named. The engine
-/// guarantees that `bytes` yields exactly [`Artifact::length`] bytes and that
-/// they hash to [`Artifact::sha256`]: the digest is taken from this very
-/// stream, so a sink that re-hashes what it stored will always agree, and a
-/// scan whose medium changed underneath it fails rather than recording a
-/// digest that describes different bytes.
+/// guarantees that `bytes` yields the finding's length and hashes to
+/// [`Artifact::sha256`]: the digest is taken from this very stream, so a sink
+/// that re-hashes what it stored will always agree, and a scan whose medium
+/// changed underneath it fails rather than recording a digest that describes
+/// different bytes.
 pub trait ArtifactSink {
     /// What this sink fails with.
     type Error: Error + Send + Sync + 'static;
@@ -660,14 +765,10 @@ pub trait ArtifactSink {
     ///
     /// Fails when the artifact cannot be stored, or when reading `bytes`
     /// fails; either aborts the scan's report stage.
-    fn accept<R: Read + ?Sized>(
-        &mut self,
-        artifact: &Artifact<'_>,
-        bytes: &mut R,
-    ) -> Result<(), Self::Error>;
+    fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> Result<(), Self::Error>;
 
-    /// Records an artifact that was recognised but whose bytes were not
-    /// stored, and why.
+    /// Records an artifact below the run's size floor, whose bytes are not
+    /// stored.
     ///
     /// The one way an artifact can exist in the account without existing in
     /// the output directory. The record it produces carries the same extents,
@@ -675,27 +776,24 @@ pub trait ArtifactSink {
     /// manifest still describes everything the medium held and its extents
     /// locate the bytes on the medium exactly.
     ///
-    /// `reason` is copied in as given. Nothing here decides anything: a sink
-    /// records what it is told (A-TRIAGE-NOT-VERDICT).
-    ///
     /// The default records nothing, which is what a sink that stores
     /// everything wants.
     ///
     /// # Errors
     ///
     /// Fails when the record cannot be kept.
-    fn omit(&mut self, artifact: &Artifact<'_>, reason: &str) -> Result<(), Self::Error> {
-        let _ = (artifact, reason);
+    fn omit(&mut self, artifact: &Artifact<'_>) -> Result<(), Self::Error> {
+        let _ = artifact;
         Ok(())
     }
 
     /// Accepts a preview of an artifact already handed to
     /// [`accept`](ArtifactSink::accept), named by its content hash.
     ///
-    /// A preview is derived presentation, not evidence: it lets a viewer show
-    /// what was recovered without opening a full-resolution image, and it is
-    /// reproducible from the artifact at any time. A sink with no use for one
-    /// ignores it, which is what the default does.
+    /// A preview is derived presentation, not evidence: a small JPEG that lets
+    /// a viewer show what was recovered without opening a full-resolution
+    /// image, reproducible from the artifact at any time. A sink with no use
+    /// for one ignores it, which is what the default does.
     ///
     /// Called at most once per artifact, only for artifacts that decoded, and
     /// only when the caller asked for previews. An artifact whose preview
@@ -705,8 +803,8 @@ pub trait ArtifactSink {
     /// # Errors
     ///
     /// Fails when the preview cannot be stored.
-    fn preview(&mut self, sha256: &Digest, image: &PixelImage) -> Result<(), Self::Error> {
-        let _ = (sha256, image);
+    fn preview(&mut self, sha256: Digest, jpeg: &[u8]) -> Result<(), Self::Error> {
+        let _ = (sha256, jpeg);
         Ok(())
     }
 }
@@ -894,8 +992,6 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
     }
 
     Some(Finding {
-        format: finding.format,
-        stage: finding.stage,
         // Never above the weakest tier: what this describes is a file that
         // stops, and how it was found does not change that.
         confidence: Confidence::PartialOrThumbnail,
@@ -903,10 +999,6 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
         // What the file was supposed to be, so the shortfall is stated rather
         // than the head presented as whole.
         declared_size: finding.declared_size.or_else(|| Some(finding.length())),
-        timestamps: finding.timestamps,
-        deleted: finding.deleted,
-        name: finding.name.clone(),
-        source_object: finding.source_object,
-        parent: finding.parent,
+        ..finding.clone()
     })
 }

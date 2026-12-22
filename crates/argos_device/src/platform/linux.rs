@@ -1,27 +1,20 @@
-//! The Linux syscall layer: `O_DIRECT` opens, geometry ioctls, sysfs enumeration.
+//! Linux: disks through `O_DIRECT`, and what the kernel says of them in sysfs
+//! and the mount table.
 //!
-//! The only `unsafe` in the workspace lives here, confined to two ioctl wrappers.
-//! Devices are opened `O_RDONLY`; there is no write path to encapsulate.
-//!
-//! Enumeration needs neither privileges nor `unsafe`. `/sys/block` lists every
-//! block device the kernel knows, and each entry carries its size, its
-//! partitions and its queue attributes as plain files; the decisions all live
-//! in [`naming`](crate::naming), [`class`](crate::class) and
-//! [`mount`](crate::mount).
+//! The `unsafe` is two ioctls that ask for a size. Listing the disks takes
+//! neither that nor privileges: `/sys/block` holds one directory for each, with
+//! its size, its partitions and its queue attributes as plain files.
 
 use std::collections::BTreeSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::class::{self, TrimState};
-use crate::device::{DeviceError, aligned_slice};
-use crate::disks::{Overlap, is_own_share};
-use crate::inventory::{DeviceInfo, MountPoint};
-use crate::naming::{self, NodeKind};
-use crate::{DeviceClass, Geometry, Lba, ReadError, SectorSize, mount};
+use crate::disks::{DeviceInfo, MountPoint, Overlap, is_own_share, mounts_of, node_kind};
+use crate::source::Buffer;
+use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
 /// `BLKGETSIZE64` ioctl: writes the total device size in bytes into a `u64`.
 /// Encoding `_IOR(0x12, 114, size_t)`; the encoded size field follows the
@@ -36,171 +29,60 @@ const BLKGETSIZE64: libc::c_ulong = 0x8004_1272;
 /// Plain (non-`_IOR`) historical encoding `0x1268`.
 const BLKSSZGET: libc::c_ulong = 0x1268;
 
-/// A block device opened `O_RDONLY`, with `O_DIRECT` when the kernel allows it.
-pub struct Native {
+/// A block device opened `O_RDONLY`.
+#[derive(Debug)]
+pub(crate) struct Disk {
     file: File,
-    geometry: Geometry,
-    trim: crate::class::TrimState,
-    /// Whether reads bypass the page cache and therefore need aligned buffers.
-    direct: bool,
-    /// Reused bounce buffer providing the alignment `O_DIRECT` requires.
-    bounce: Vec<u8>,
+    pub(crate) geometry: Geometry,
+    pub(crate) class: DeviceClass,
+    pub(crate) trim: TrimState,
+    /// Where reads that bypass the page cache land, since they need memory
+    /// aligned to a sector. `None` when the kernel only reads through the cache.
+    direct: Option<Buffer>,
 }
 
-/// Manual, redacting impl: `bounce` holds raw bytes read off the evidence
-/// medium after any read; its content must never render (A-NO-CONTENT-IN-LOGS).
-impl std::fmt::Debug for Native {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Native")
-            .field("file", &self.file)
-            .field("geometry", &self.geometry)
-            .field("trim", &self.trim)
-            .field("direct", &self.direct)
-            .field("bounce_len", &self.bounce.len())
-            .finish()
-    }
-}
-
-impl Native {
-    pub(crate) fn open(path: &Path) -> Result<Self, DeviceError> {
-        let (file, direct) = open_read_only(path)?;
-        let metadata = file
-            .metadata()
-            .map_err(|source| DeviceError::open(path, source))?;
-        if !metadata.file_type().is_block_device() {
-            return Err(DeviceError::not_block_device(path));
+impl Disk {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let open = |flags| File::options().read(true).custom_flags(flags).open(path);
+        let (file, direct) = match open(libc::O_DIRECT) {
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => (open(0)?, None),
+            opened => (opened?, Some(Buffer::default())),
+        };
+        if !file.metadata()?.file_type().is_block_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "it is not a block device",
+            ));
         }
-
-        let bytes =
-            device_size_bytes(&file).map_err(|source| DeviceError::geometry(path, source))?;
-        let sector_bytes =
-            logical_sector_bytes(&file).map_err(|source| DeviceError::geometry(path, source))?;
-        let sector_size = u32::try_from(sector_bytes)
+        let reported = logical_sector_bytes(&file)?;
+        let sector_size = u32::try_from(reported)
             .ok()
-            .and_then(|bytes| SectorSize::from_u32(bytes).ok())
-            .ok_or_else(|| {
-                DeviceError::geometry(
-                    path,
-                    io::Error::other(format!(
-                        "kernel reported an unusable logical sector size: {sector_bytes}"
-                    )),
-                )
-            })?;
-
-        let geometry = Geometry::new(
-            sector_size,
-            bytes / sector_size.as_u64(),
-            device_class(path),
-        );
+            .and_then(SectorSize::new)
+            .ok_or_else(|| io::Error::other(format!("its sectors are of {reported} bytes")))?;
+        let geometry = Geometry::new(sector_size, device_size_bytes(&file)?);
+        let sysfs = sysfs_entry(Path::new("/dev"), Path::new("/sys"), path);
+        let (class, trim) = sysfs.map_or((DeviceClass::Unknown, TrimState::Unknown), |entry| {
+            class_and_trim(&entry)
+        });
         Ok(Self {
             file,
             geometry,
-            trim: trim_state(path),
+            class,
+            trim,
             direct,
-            bounce: Vec::new(),
         })
     }
 
-    pub(crate) fn geometry(&self) -> Geometry {
-        self.geometry
-    }
-
-    pub(crate) fn trim(&self) -> crate::class::TrimState {
-        self.trim
-    }
-
-    pub(crate) fn read_at(&mut self, lba: Lba, buf: &mut [u8]) -> Result<(), ReadError> {
-        let sector_bytes = self.geometry.sector_size.get() as usize;
-        assert!(
-            !buf.is_empty() && buf.len().is_multiple_of(sector_bytes),
-            "read buffer of {} bytes is not a non-zero multiple of the sector size {}",
-            buf.len(),
-            self.geometry.sector_size
-        );
-        let sectors = (buf.len() / sector_bytes) as u64;
-
-        if !self.geometry.contains(lba, sectors) {
-            return Err(ReadError::out_of_range(
-                lba,
-                sectors,
-                self.geometry.sector_count,
-            ));
-        }
-        let offset = lba
-            .to_byte_offset(self.geometry.sector_size)
-            .unwrap_or_else(|| {
-                panic!(
-                    "byte offset of sector {lba} at {} overflowed although the range was checked \
-                     against the geometry",
-                    self.geometry.sector_size
-                )
-            });
-
-        let result = if self.direct {
-            // O_DIRECT requires the user buffer to be aligned to the logical
-            // sector size; the caller's buffer makes no such promise, so read
-            // into an internally aligned bounce buffer and copy out.
-            let aligned = aligned_slice(&mut self.bounce, buf.len(), sector_bytes);
-            self.file
-                .read_exact_at(aligned, offset)
-                .map(|()| buf.copy_from_slice(aligned))
-        } else {
-            self.file.read_exact_at(buf, offset)
+    pub(crate) fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let Some(buffer) = &mut self.direct else {
+            return self.file.read_exact_at(buf, offset);
         };
-
-        result.map_err(|source| {
-            if source.raw_os_error() == Some(libc::EIO) {
-                ReadError::bad_sector(lba, sectors)
-            } else {
-                ReadError::io(lba, sectors, source)
-            }
-        })
+        let sector_bytes = self.geometry.sector_size().get() as usize;
+        let aligned = buffer.aligned(buf.len(), sector_bytes);
+        self.file.read_exact_at(aligned, offset)?;
+        buf.copy_from_slice(aligned);
+        Ok(())
     }
-}
-
-/// Opens `path` read-only, preferring `O_DIRECT`; falls back to a cached open
-/// where the filesystem rejects direct I/O (`EINVAL`).
-fn open_read_only(path: &Path) -> Result<(File, bool), DeviceError> {
-    let direct = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path);
-    match direct {
-        Ok(file) => Ok((file, true)),
-        Err(source) if source.raw_os_error() == Some(libc::EINVAL) => File::options()
-            .read(true)
-            .open(path)
-            .map(|file| (file, false))
-            .map_err(|fallback| DeviceError::open(path, fallback)),
-        Err(source) => Err(DeviceError::open(path, source)),
-    }
-}
-
-/// Device class from the sysfs rotational flag; `Unknown` when sysfs is silent.
-fn device_class(path: &Path) -> DeviceClass {
-    crate::class::from_rotational(sysfs_queue_attribute(path, "rotational").as_deref())
-}
-
-/// Reads one `queue/` attribute of the block device named by `path`.
-///
-/// `None` when the path has no sysfs name, or sysfs does not carry the
-/// attribute — which is the normal answer for a device-mapper node and for a
-/// partition of a disk whose attributes live one level up.
-fn sysfs_queue_attribute(path: &Path, attribute: &str) -> Option<String> {
-    let name = path.file_name().and_then(|name| name.to_str())?;
-    std::fs::read_to_string(format!("/sys/class/block/{name}/queue/{attribute}")).ok()
-}
-
-/// Whether the kernel reports the device supporting discard (TRIM/UNMAP).
-///
-/// sysfs states this as the maximum discard length in bytes: zero means the
-/// queue does not support it. A device whose attribute is missing says
-/// nothing, which is not the same as saying no.
-fn trim_state(path: &Path) -> crate::class::TrimState {
-    let granted = sysfs_queue_attribute(path, "discard_max_bytes")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|bytes| bytes > 0);
-    crate::class::TrimState::from_flag(granted)
 }
 
 /// Total size of the block device behind `file`, in bytes.
@@ -241,98 +123,95 @@ fn logical_sector_bytes(file: &File) -> io::Result<libc::c_int> {
     }
 }
 
-/// Bytes per sector in the units `/sys/block/*/size` counts.
+/// What the kernel says about the disk `entry` is, or is a partition of.
 ///
-/// The kernel reports that file in 512-byte units regardless of the device's
-/// real logical sector size — a long-standing quirk of the interface, not a
-/// property of the medium (`M-DOCUMENTED-MAGIC`). The true sector size comes
-/// from an ioctl at open time.
-const SYSFS_SIZE_UNIT: u64 = 512;
+/// `discard_max_bytes` is zero when the disk takes no TRIM. A file that is not
+/// there says nothing, which is not the same as saying no.
+fn class_and_trim(entry: &Path) -> (DeviceClass, TrimState) {
+    let queue = disk_of(entry).join("queue");
+    let number = |name: &str| attribute(&queue.join(name))?.parse::<u64>().ok();
+    let rotational = number("rotational").and_then(|flag| match flag {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    });
+    let discards = number("discard_max_bytes").map(|bytes| bytes > 0);
+    (
+        DeviceClass::from_rotational(rotational),
+        TrimState::from_flag(discards),
+    )
+}
 
-pub fn list() -> Vec<DeviceInfo> {
-    let mounts = read_mounts();
-    let Ok(entries) = std::fs::read_dir("/sys/block") else {
-        return Vec::new();
-    };
+/// The entry of the disk that `entry` is, or is a partition of.
+///
+/// A partition has its entry inside the one of its disk.
+fn disk_of(entry: &Path) -> &Path {
+    if entry.join("partition").exists() {
+        entry.parent().unwrap_or(entry)
+    } else {
+        entry
+    }
+}
 
+/// What the sysfs file at `path` says, if there is one that says anything.
+fn attribute(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The sysfs directory of the block device at `node`, if it is one.
+///
+/// Links are followed, so a name under `/dev/mapper` or `/dev/disk` leads to
+/// the entry of the device behind it.
+fn sysfs_entry(dev: &Path, sys: &Path, node: &Path) -> Option<PathBuf> {
+    let node = fs::canonicalize(node).ok()?;
+    let name = node.strip_prefix(dev).ok()?.to_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    // sysfs writes the slash of `cciss/c0d0` as an exclamation mark.
+    fs::canonicalize(sys.join("class/block").join(name.replace('/', "!"))).ok()
+}
+
+pub(crate) fn list() -> Vec<DeviceInfo> {
+    let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
+    let mounts = mount_points(&table);
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let sysfs = entry.path();
-        let path = PathBuf::from(format!("/dev/{name}"));
-        // Only nodes whose convention this build understands; a name with no
-        // convention is skipped rather than presented as a disk.
-        let Some(kind) = naming::linux_node_kind(&path.to_string_lossy()) else {
+    for disk in listing(Path::new("/sys/block")) {
+        let Some(info) = describe(&disk, &mounts) else {
             continue;
         };
-        found.push(describe(&path, kind, &sysfs, &mounts));
-
-        // Partitions are subdirectories of their disk, carrying a `partition`
-        // file and their own `size`.
-        let Ok(children) = std::fs::read_dir(&sysfs) else {
-            continue;
-        };
-        for child in children.flatten() {
-            let child_name = child.file_name();
-            let Some(child_name) = child_name.to_str() else {
-                continue;
-            };
-            if !child.path().join("partition").exists() {
-                continue;
-            }
-            let child_path = PathBuf::from(format!("/dev/{child_name}"));
-            found.push(describe(
-                &child_path,
-                NodeKind::Partition,
-                &child.path(),
-                &mounts,
-            ));
-        }
+        found.push(info);
+        let partitions = listing(&disk).into_iter();
+        found.extend(
+            partitions
+                .filter(|entry| entry.join("partition").exists())
+                .filter_map(|entry| describe(&entry, &mounts)),
+        );
     }
     found
 }
 
-/// Everything sysfs will say about one node without opening it.
-fn describe(path: &Path, kind: NodeKind, sysfs: &Path, mounts: &[MountPoint]) -> DeviceInfo {
-    // A partition's queue attributes live on its parent disk.
-    let queue = if kind == NodeKind::Partition {
-        sysfs.parent().map(Path::to_path_buf)
-    } else {
-        Some(sysfs.to_path_buf())
-    };
-    let attribute = |name: &str| {
-        queue
-            .as_ref()
-            .and_then(|base| std::fs::read_to_string(base.join("queue").join(name)).ok())
-    };
+/// Everything sysfs says about one node without opening it.
+///
+/// `None` for a name with no convention, which is not presented as a disk.
+fn describe(entry: &Path, mounts: &[MountPoint]) -> Option<DeviceInfo> {
+    /// What `size` counts in, whatever the sectors of the disk are.
+    const SIZE_UNIT: u64 = 512;
 
-    DeviceInfo {
-        path: path.to_path_buf(),
-        kind,
-        capacity_bytes: std::fs::read_to_string(sysfs.join("size"))
-            .ok()
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .and_then(|sectors| sectors.checked_mul(SYSFS_SIZE_UNIT)),
-        class: class::from_rotational(attribute("rotational").as_deref()),
-        trim: TrimState::from_flag(
-            attribute("discard_max_bytes")
-                .and_then(|text| text.trim().parse::<u64>().ok())
-                .map(|bytes| bytes > 0),
-        ),
-        mounts: mount::mounts_of(path, mounts, naming::linux_whole_disk),
-        model: std::fs::read_to_string(sysfs.join("device").join("model"))
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty()),
-    }
-}
-
-/// The mounts that name a path, or nothing when the table cannot be read.
-fn read_mounts() -> Vec<MountPoint> {
-    std::fs::read_to_string(MOUNT_TABLE)
-        .map(|table| mount_points(&table))
-        .unwrap_or_default()
+    let path = Path::new("/dev").join(entry.file_name()?);
+    let (class, trim) = class_and_trim(entry);
+    Some(DeviceInfo {
+        kind: node_kind(&path)?,
+        capacity_bytes: attribute(&entry.join("size"))
+            .and_then(|size| size.parse::<u64>().ok()?.checked_mul(SIZE_UNIT)),
+        class,
+        trim,
+        mounts: mounts_of(&path, mounts),
+        model: attribute(&entry.join("device/model")),
+        path,
+    })
 }
 
 /// The kernel's list of what is mounted where.
@@ -468,7 +347,7 @@ const OFF_DISK: [&str; 17] = [
 const MAX_PLACES: usize = 256;
 
 pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
-    let table = std::fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
+    let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
     Kernel {
         dev: Path::new("/dev"),
         sys: Path::new("/sys"),
@@ -489,7 +368,7 @@ fn mount_of(path: &Path) -> Option<u32> {
         .custom_flags(libc::O_PATH)
         .open(path)
         .ok()?;
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", place.as_raw_fd())).ok()?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", place.as_raw_fd())).ok()?;
     let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
     id.trim().parse().ok()
 }
@@ -578,12 +457,7 @@ impl Kernel<'_> {
 
     /// One block device: the disk it is a part of, or what that is made of.
     fn device(&self, entry: &Path, into_files: bool, left: &mut Vec<Place>, found: &mut Found) {
-        // The entry of a partition is inside the entry of its disk.
-        let disk = if entry.join("partition").exists() {
-            entry.parent().unwrap_or(entry)
-        } else {
-            entry
-        };
+        let disk = disk_of(entry);
         let members = listing(&disk.join("slaves"));
         if !members.is_empty() {
             left.extend(members.into_iter().map(Place::Device));
@@ -594,7 +468,7 @@ impl Kernel<'_> {
         if !into_files {
             return;
         }
-        if let Ok(file) = std::fs::read_to_string(disk.join("loop/backing_file")) {
+        if let Ok(file) = fs::read_to_string(disk.join("loop/backing_file")) {
             left.push(Place::Path(PathBuf::from(file.trim_end_matches('\n'))));
         } else if disk
             .parent()
@@ -615,7 +489,7 @@ impl Kernel<'_> {
             return;
         }
         // Most are on one device, and carry its number.
-        if let Ok(entry) = std::fs::canonicalize(self.sys.join("dev/block").join(mount.number)) {
+        if let Ok(entry) = fs::canonicalize(self.sys.join("dev/block").join(mount.number)) {
             left.push(Place::Device(entry));
             return;
         }
@@ -675,26 +549,18 @@ impl Kernel<'_> {
             .map(|members| listing(&members))
     }
 
-    /// The sysfs directory of the block device at `node`, if it is one.
     fn entry(&self, node: &Path) -> Option<PathBuf> {
-        let node = std::fs::canonicalize(node).ok()?;
-        let name = node.strip_prefix(self.dev).ok()?.to_str()?;
-        if name.is_empty() {
-            return None;
-        }
-        // sysfs writes the slash of `cciss/c0d0` as an exclamation mark.
-        let entry = self.sys.join("class/block").join(name.replace('/', "!"));
-        std::fs::canonicalize(entry).ok()
+        sysfs_entry(self.dev, self.sys, node)
     }
 }
 
 /// What `directory` holds, with links followed. Nothing if it cannot be read.
 fn listing(directory: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(directory)
+    fs::read_dir(directory)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| std::fs::canonicalize(entry.path()).ok())
+        .filter_map(|entry| fs::canonicalize(entry.path()).ok())
         .collect()
 }
 
@@ -705,29 +571,37 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use crate::{DeviceClass, Geometry, SectorSize};
-
-    use super::{Kernel, Native, mount_of, mount_points, mounts};
-    use crate::disks::Overlap;
-    use crate::mount::mounts_of;
-    use crate::naming;
+    use super::{Kernel, class_and_trim, mount_of, mount_points, mounts};
+    use crate::disks::{Overlap, mounts_of};
+    use crate::{DeviceClass, TrimState};
 
     #[test]
-    #[cfg_attr(miri, ignore = "opens a real file handle")]
-    fn debug_never_renders_bounce_buffer_content() {
-        let native = Native {
-            file: std::fs::File::open("/dev/null").expect("open /dev/null read-only"),
-            geometry: Geometry::new(SectorSize::new(512), 8, DeviceClass::Unknown),
-            trim: crate::class::TrimState::Unknown,
-            direct: true,
-            bounce: vec![0xAB; 64],
-        };
-        let rendered = format!("{native:?}");
-        assert!(
-            !rendered.contains("171") && !rendered.to_lowercase().contains("0xab"),
-            "Debug output leaked bounce bytes: {rendered}"
-        );
-        assert!(rendered.contains("bounce_len"));
+    #[cfg_attr(miri, ignore = "plants a tree of files")]
+    fn a_partition_is_as_its_disk_is_and_silence_is_not_an_answer() {
+        let machine = Machine::new();
+        machine.disk("sda").partition("sda", "sda1");
+        let queue = machine.directory("sys/devices/pci/sda/queue");
+        let unknown = (DeviceClass::Unknown, TrimState::Unknown);
+        assert_eq!(class_and_trim(&machine.entry("sda1")), unknown);
+
+        for (rotational, discard, expected) in [
+            ("1\n", "0\n", (DeviceClass::Hdd, TrimState::Disabled)),
+            (
+                "0\n",
+                "2147450880\n",
+                (DeviceClass::Ssd, TrimState::Enabled),
+            ),
+            (" 0 \n", "", (DeviceClass::Ssd, TrimState::Unknown)),
+            ("maybe", "maybe", unknown),
+            ("", "", unknown),
+        ] {
+            fs::write(queue.join("rotational"), rotational).expect("write the flag");
+            fs::write(queue.join("discard_max_bytes"), discard).expect("write the limit");
+            for name in ["sda", "sda1"] {
+                let found = class_and_trim(&machine.entry(name));
+                assert_eq!(found, expected, "{name}: {rotational:?} {discard:?}");
+            }
+        }
     }
 
     /// A mount table of the shape a running Linux system publishes.
@@ -787,24 +661,24 @@ mod tests {
 
         // The whole disk: both of its partitions count, even though neither
         // mount names the disk itself.
-        let sda = mounts_of(Path::new("/dev/sda"), &mounts, naming::linux_whole_disk);
+        let sda = mounts_of(Path::new("/dev/sda"), &mounts);
         assert_eq!(sda.len(), 2, "sda1 and sda2 both sit on /dev/sda");
 
         // An NVMe namespace uses a different partition convention, and the
         // join must follow it too.
-        let nvme = mounts_of(Path::new("/dev/nvme0n1"), &mounts, naming::linux_whole_disk);
+        let nvme = mounts_of(Path::new("/dev/nvme0n1"), &mounts);
         assert_eq!(nvme.len(), 1);
 
         // A disk with nothing mounted on it comes back empty rather than
         // inheriting some other disk's mounts.
-        let idle = mounts_of(Path::new("/dev/sdz"), &mounts, naming::linux_whole_disk);
+        let idle = mounts_of(Path::new("/dev/sdz"), &mounts);
         assert!(idle.is_empty());
     }
 
     #[test]
     fn a_partition_matches_only_its_own_mount() {
         let mounts = mount_points(TABLE);
-        let sda1 = mounts_of(Path::new("/dev/sda1"), &mounts, naming::linux_whole_disk);
+        let sda1 = mounts_of(Path::new("/dev/sda1"), &mounts);
         assert_eq!(sda1.len(), 1);
         assert_eq!(sda1[0].target, PathBuf::from("/boot"));
     }

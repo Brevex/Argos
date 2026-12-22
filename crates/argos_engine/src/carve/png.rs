@@ -13,8 +13,8 @@ use std::io::{Read, Seek};
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use super::{Bytes, CarveError, Scratch, Verdict};
-use crate::finding::ByteOffset;
+use super::{Bytes, PNG_SIGNATURE, Scratch, Verdict};
+use crate::finding::{ByteOffset, MediumError};
 
 /// Largest chunk data length the spec allows (2^31 − 1). Source: ISO 15948
 /// §5.3: "length … must not exceed 2^31 − 1 bytes".
@@ -32,7 +32,7 @@ const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Bytes of chunk data processed per step; matches the cursor refill size so
 /// each step is one buffered read.
-const PIECE_BYTES: u32 = 64 * 1024;
+const PIECE_BYTES: usize = 64 * 1024;
 
 /// Validates the PNG candidate starting at `start`.
 ///
@@ -48,7 +48,7 @@ pub fn validate<R: Read + Seek>(
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
-) -> Result<Verdict, CarveError> {
+) -> Result<Verdict, MediumError> {
     let Scratch {
         stream,
         seg,
@@ -61,38 +61,12 @@ pub fn validate<R: Read + Seek>(
         thumbnail: None,
     };
 
-    // Signature.
-    seg.clear();
-    let ok = bytes
-        .read_into(seg, super::PNG_SIGNATURE.len())
-        .map_err(|source| CarveError::io(start, source))?;
-    if !ok || seg[..] != super::PNG_SIGNATURE {
+    if bytes.array()? != Some(PNG_SIGNATURE) {
         return Ok(corrupt(start.get()));
     }
-
-    // IHDR must be first.
-    let Some(header) = read_chunk_header(&mut bytes)? else {
+    let Some(ihdr) = read_ihdr(&mut bytes)? else {
         return Ok(corrupt(bytes.pos()));
     };
-    if &header.kind != b"IHDR" || header.length != 13 {
-        return Ok(corrupt(bytes.pos()));
-    }
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&header.kind);
-    seg.clear();
-    let ok = bytes
-        .read_into(seg, 13)
-        .map_err(|source| CarveError::io(ByteOffset::new(bytes.pos()), source))?;
-    if !ok {
-        return Ok(corrupt(bytes.pos()));
-    }
-    crc.update(seg);
-    let Some(ihdr) = Ihdr::parse(seg) else {
-        return Ok(corrupt(bytes.pos()));
-    };
-    if !check_crc(&mut bytes, crc)? {
-        return Ok(corrupt(bytes.pos()));
-    }
 
     // Decompressed cap: twice the non-interlaced raw size covers the Adam7
     // per-pass filter-byte overhead with margin.
@@ -114,16 +88,13 @@ fn walk_chunks<R: Read + Seek>(
     inflate_out: &mut Vec<u8>,
     inflate_cap: u64,
     start: ByteOffset,
-) -> Result<Verdict, CarveError> {
+) -> Result<Verdict, MediumError> {
     let corrupt = |at: u64| Verdict::Corrupt {
         at: ByteOffset::new(at),
         thumbnail: None,
     };
     let mut inflater = InflateState::new_boxed(DataFormat::Zlib);
-    let piece = usize::try_from(PIECE_BYTES).unwrap_or_else(|_| {
-        panic!("PIECE_BYTES ({PIECE_BYTES}) must fit usize on supported targets")
-    });
-    inflate_out.resize(piece, 0);
+    inflate_out.resize(PIECE_BYTES, 0);
     let mut total_out = 0_u64;
     let mut stream_ended = false;
     let mut idat_seen = false;
@@ -149,18 +120,12 @@ fn walk_chunks<R: Read + Seek>(
         let mut crc = crc32fast::Hasher::new();
         crc.update(&chunk.kind);
         let data_start = bytes.pos();
-        let mut remaining = chunk.length;
+        let mut remaining = chunk.length as usize;
         while remaining > 0 {
             let take = remaining.min(PIECE_BYTES);
             seg.clear();
             let at = bytes.pos();
-            let take_len = usize::try_from(take).unwrap_or_else(|_| {
-                panic!("piece of {take} bytes must fit usize: it is capped at PIECE_BYTES")
-            });
-            let ok = bytes
-                .read_into(seg, take_len)
-                .map_err(|source| CarveError::io(ByteOffset::new(at), source))?;
-            if !ok {
+            if !bytes.read_into(seg, take)? {
                 return Ok(corrupt(bytes.pos()));
             }
             crc.update(seg);
@@ -204,22 +169,14 @@ struct ChunkHeader {
 
 fn read_chunk_header<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
-) -> Result<Option<ChunkHeader>, CarveError> {
-    let Some(length) = read_u32(bytes)? else {
+) -> Result<Option<ChunkHeader>, MediumError> {
+    let (Some(length), Some(kind)) = (bytes.array()?, bytes.array()?) else {
         return Ok(None);
     };
-    let mut kind = [0_u8; 4];
-    for slot in &mut kind {
-        let at = bytes.pos();
-        match bytes
-            .next()
-            .map_err(|source| CarveError::io(ByteOffset::new(at), source))?
-        {
-            Some(byte) => *slot = byte,
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(ChunkHeader { length, kind }))
+    Ok(Some(ChunkHeader {
+        length: u32::from_be_bytes(length),
+        kind,
+    }))
 }
 
 /// Feeds one piece of `IDAT` data through the inflater, discarding output.
@@ -280,68 +237,47 @@ pub(super) fn header_dimensions<R: Read + Seek>(
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
-) -> Result<Option<(u32, u32)>, CarveError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
-
-    seg.clear();
-    let ok = bytes
-        .read_into(seg, super::PNG_SIGNATURE.len())
-        .map_err(|source| CarveError::io(start, source))?;
-    if !ok || seg[..] != super::PNG_SIGNATURE {
+) -> Result<Option<(u32, u32)>, MediumError> {
+    let mut bytes = Bytes::new(src, start.get(), limit, &mut scratch.stream);
+    if bytes.array()? != Some(PNG_SIGNATURE) {
         return Ok(None);
     }
+    let ihdr = read_ihdr(&mut bytes)?;
+    Ok(ihdr.map(|ihdr| (ihdr.width, ihdr.height)))
+}
 
-    let Some(header) = read_chunk_header(&mut bytes)? else {
+/// Reads the `IHDR` chunk, which must follow the signature.
+///
+/// `None` when it is anything else, declares an image the specification does
+/// not allow, or does not match its CRC; the cursor stands past what was read.
+fn read_ihdr<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<Ihdr>, MediumError> {
+    match read_chunk_header(bytes)? {
+        Some(ChunkHeader { length, kind }) if &kind == b"IHDR" && length == IHDR_BYTES => {}
+        _ => return Ok(None),
+    }
+    let Some(payload) = bytes.array()? else {
         return Ok(None);
     };
-    if &header.kind != b"IHDR" || header.length != 13 {
+    let Some(ihdr) = Ihdr::parse(payload) else {
         return Ok(None);
-    }
+    };
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&header.kind);
-    seg.clear();
-    let ok = bytes
-        .read_into(seg, 13)
-        .map_err(|source| CarveError::io(ByteOffset::new(bytes.pos()), source))?;
-    if !ok {
-        return Ok(None);
-    }
-    crc.update(seg);
-    let Some(ihdr) = Ihdr::parse(seg) else {
-        return Ok(None);
-    };
-    if !check_crc(&mut bytes, crc)? {
-        return Ok(None);
-    }
-    Ok(Some((ihdr.width, ihdr.height)))
+    crc.update(b"IHDR");
+    crc.update(&payload);
+    Ok(check_crc(bytes, crc)?.then_some(ihdr))
 }
 
 /// Reads the stored chunk CRC and compares it to the computed one.
 fn check_crc<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     crc: crc32fast::Hasher,
-) -> Result<bool, CarveError> {
-    let Some(stored) = read_u32(bytes)? else {
-        return Ok(false);
-    };
-    Ok(stored == crc.finalize())
+) -> Result<bool, MediumError> {
+    let stored = bytes.array()?.map(u32::from_be_bytes);
+    Ok(stored == Some(crc.finalize()))
 }
 
-fn read_u32<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u32>, CarveError> {
-    let mut raw = [0_u8; 4];
-    for slot in &mut raw {
-        let at = bytes.pos();
-        match bytes
-            .next()
-            .map_err(|source| CarveError::io(ByteOffset::new(at), source))?
-        {
-            Some(byte) => *slot = byte,
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(u32::from_be_bytes(raw)))
-}
+/// Length of the `IHDR` payload. Source: ISO 15948 §11.2.2.
+const IHDR_BYTES: u32 = 13;
 
 /// The `IHDR` fields the validator checks. Source: ISO 15948 §11.2.2.
 struct Ihdr {
@@ -352,14 +288,24 @@ struct Ihdr {
 }
 
 impl Ihdr {
-    fn parse(payload: &[u8]) -> Option<Self> {
-        let width = u32::from_be_bytes(payload.get(0..4)?.try_into().ok()?);
-        let height = u32::from_be_bytes(payload.get(4..8)?.try_into().ok()?);
-        let bit_depth = *payload.get(8)?;
-        let color_type = *payload.get(9)?;
-        let compression = *payload.get(10)?;
-        let filter = *payload.get(11)?;
-        let interlace = *payload.get(12)?;
+    fn parse(payload: [u8; IHDR_BYTES as usize]) -> Option<Self> {
+        let [
+            w0,
+            w1,
+            w2,
+            w3,
+            h0,
+            h1,
+            h2,
+            h3,
+            bit_depth,
+            color_type,
+            compression,
+            filter,
+            interlace,
+        ] = payload;
+        let width = u32::from_be_bytes([w0, w1, w2, w3]);
+        let height = u32::from_be_bytes([h0, h1, h2, h3]);
 
         if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
             return None;

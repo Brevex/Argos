@@ -1,8 +1,8 @@
 //! Driving one scan, without deciding how any of it is shown.
 //!
 //! Two clients drive scans: the console, whose interface is stdout, and
-//! `--serve`, where stdout *is* the JSON-RPC protocol and a stray byte on it
-//! corrupts the stream. So nothing here prints. What a scan has to say about
+//! `argos serve`, where stdout *is* the JSON-RPC protocol and a stray byte on
+//! it corrupts the stream. So nothing here prints. What a scan has to say about
 //! itself arrives through [`Notice`] and the
 //! [`ProgressSink`](argos_engine::ProgressSink); what it produced is
 //! the returned [`Finished`].
@@ -33,11 +33,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use argos_engine::carve::graft::Reference;
-use argos_engine::finding::{ByteOffset, Digest, Stage};
-use argos_engine::store::{Handback, Owner, Store, Summary, unix_seconds};
+use argos_engine::carve::reassemble::Broken;
+use argos_engine::finding::{ByteOffset, Stage};
+use argos_engine::fs::Origin;
+use argos_engine::store::{Handback, Owner, Store};
 use argos_engine::{
-    Counter, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession, Stages, Unit,
-    manifest,
+    Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession, Stages, Unit,
 };
 
 use crate::medium;
@@ -81,7 +82,7 @@ pub struct Options {
     /// When present the sweep, the filesystem pass and the validation pass are
     /// all skipped: those are what a scan of a large medium spends its hours
     /// on, and they establish these same points every time.
-    pub resume_from: Option<Vec<argos_engine::carve::reassemble::Broken>>,
+    pub resume_from: Option<Vec<Broken>>,
 }
 
 /// What a scan said about itself, other than progress.
@@ -127,18 +128,14 @@ pub struct Finished {
 /// output directory cannot be prepared, or when the manifest cannot be
 /// written. A scan that *ran* and failed partway still writes its manifest and
 /// reports the failure through [`Finished::report`] being absent.
-pub fn run<P, N>(
+pub fn run(
     source: &Path,
     out: &Path,
     options: &Options,
-    progress: &P,
-    notice: &N,
+    progress: &dyn ProgressSink,
+    notice: &dyn Notice,
     on_session: impl FnOnce(&ScanSession),
-) -> anyhow::Result<Finished>
-where
-    P: ProgressSink + ?Sized,
-    N: Notice + ?Sized,
-{
+) -> anyhow::Result<Finished> {
     medium::refuse_writing_onto_source(source, out)?;
 
     let mut config = ScanConfig::builder()
@@ -155,7 +152,8 @@ where
             Some(budget) => Some(budget),
             None => Some(argos_engine::DEFAULT_REASSEMBLY_BUDGET),
         })
-        .previews(options.previews);
+        .previews(options.previews)
+        .triage(options.triage);
     if let Some(jobs) = options.jobs {
         config = config.workers(jobs);
     }
@@ -168,9 +166,8 @@ where
     }
     let config = config.build().context("invalid scan settings")?;
 
-    let opened = medium::open(source, config.workers().get())
-        .with_context(|| format!("cannot open {} read-only", source.display()))?;
-    let description = opened.describe();
+    let opened = medium::open(source, config.workers().get())?;
+    let description = opened.description;
     let medium = Medium::new(opened.views, opened.len).context("cannot read the source")?;
 
     let owner = owner();
@@ -204,29 +201,15 @@ where
         notice.warning(warning);
     }
 
-    // A model that fails verification disables triage; it never fails the
-    // scan, and the reason reaches both the client and the manifest.
-    let mut triage = options.triage.then(argos_engine::triage::Triage::new);
-    let triage_disabled = (!options.triage).then(|| "not requested".to_owned());
-
     let session = ScanSession::new(config);
     on_session(&session);
-    let outcome = match (&options.resume_from, triage.as_mut()) {
-        (Some(broken), _) => session.reassemble(medium, broken, &mut store, progress),
-        (None, Some(classifier)) => {
-            session.start_with_classifier(medium, &mut store, progress, classifier)
-        }
-        (None, None) => session.start(medium, &mut store, progress),
+    let outcome = match &options.resume_from {
+        Some(broken) => session.reassemble(medium, broken, &mut store, progress),
+        None => session.start(medium, &mut store, progress),
     };
 
     let report = outcome.as_ref().ok();
-    let manifest = write_manifest(
-        store,
-        report,
-        &description,
-        triage_disabled.as_deref(),
-        progress,
-    )?;
+    let manifest = write_manifest(store, report, &description, progress)?;
     match report {
         Some(report) => log.summary(report),
         None => log.line("scan failed before it could report"),
@@ -252,12 +235,12 @@ where
 /// A failure here does not fail the scan. Everything the scan recovered is
 /// already written, and losing it to a fault in an extra pass would be the
 /// worse outcome.
-fn graft_after<N: Notice + ?Sized>(
+fn graft_after(
     source: &Path,
     out: &Path,
     reference: &Path,
     range: Option<(u64, Option<u64>)>,
-    notice: &N,
+    notice: &dyn Notice,
 ) {
     let span = range.map_or(0..u64::MAX, |(start, end)| start..end.unwrap_or(u64::MAX));
     let outcome = reference_from(reference)
@@ -270,93 +253,31 @@ fn graft_after<N: Notice + ?Sized>(
     }
 }
 
-/// Steps [`write_manifest`] reports: the three annotation joins, then the
-/// write. Their costs are nothing alike, which is why they are steps.
-const MANIFEST_STEPS: u64 = 4;
-
-/// Annotates what was stored and writes the manifest describing it.
+/// Writes the manifest describing what was stored, as a stage of its own.
 ///
-/// Written whatever happened, including for a run that failed partway:
-/// artifacts already on disk without one would be bytes nothing can attribute
-/// to a sector, which is the situation provenance exists to prevent
-/// (`A-PROVENANCE`).
-fn write_manifest<P: ProgressSink + ?Sized>(
+/// On a whole-disk recovery this is the last minute of a run that has already
+/// said it finished writing artifacts, and a run that goes quiet there is
+/// indistinguishable from one that has stopped. It is one step because nothing
+/// inside it can be counted.
+fn write_manifest(
     store: Store,
     report: Option<&ScanReport>,
     description: &str,
-    triage_disabled: Option<&str>,
-    progress: &P,
-) -> anyhow::Result<std::path::PathBuf> {
-    let mut store = store;
-    let unreadable: Vec<manifest::ExtentRecord> = report
-        .map(|report| {
-            report
-                .unreadable
-                .iter()
-                .map(|range| manifest::ExtentRecord {
-                    offset: range.start.get(),
-                    length: range.len,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // The four things left to do, announced as a stage of its own. On a
-    // whole-disk recovery this is the last minute of a run that has already
-    // said it finished writing artifacts, and a run that goes quiet there is
-    // indistinguishable from one that has stopped.
-    //
-    // Steps rather than items: the three joins are milliseconds and the write
-    // is most of the time, so a percentage over them would report the stage as
-    // nearly done while nearly all of it is left (`Unit::Steps`).
-    let counter = Counter::start(progress, Stage::Manifest, MANIFEST_STEPS, Unit::Steps);
-    // Triage annotations join the records by content hash. They add labels to
-    // artifacts already written; nothing here can remove one
-    // (A-TRIAGE-NOT-VERDICT).
-    if let Some(report) = report {
-        store.annotate_triage(&annotations(report));
-        counter.step();
-        let runs: Vec<(Digest, u32)> = report
-            .cache_runs
-            .iter()
-            .map(|run| (run.sha256, run.neighbours))
-            .collect();
-        store.annotate_same_size_runs(&runs);
-        counter.step();
-        // The sort key, so a reader of this directory can put the photographs
-        // first without deriving anything itself.
-        let standings: Vec<(Digest, &str)> = report
-            .standings
-            .iter()
-            .map(|(sha256, standing)| (*sha256, standing.name()))
-            .collect();
-        store.annotate_standings(&standings);
-        counter.step();
-    }
-    let triage_record = report.map(|report| triage_record(report, triage_disabled));
-    let coverage = report.map(coverage);
-    let volumes = report.map(volumes).unwrap_or_default();
-    let fragmentation = report.map(fragmentation).unwrap_or_default();
-    let lost = report.map(lost_files).unwrap_or_default();
-    let records = store.records().len() as u64;
+    progress: &dyn ProgressSink,
+) -> anyhow::Result<PathBuf> {
+    let (stage, unit, total) = (Stage::Manifest, Unit::Steps, 1);
+    let findings = store.records().len() as u64;
+    progress.emit(ScanEvent::StageStarted { stage, unit, total });
     let written = store
-        .finish(Summary {
-            tool_version: env!("CARGO_PKG_VERSION"),
-            source: description,
-            state: &report.map_or_else(|| "failed".to_owned(), |report| report.state.to_string()),
-            rejected_candidates: report.map_or(0, |report| report.rejected_candidates),
-            unreadable: &unreadable,
-            triage: triage_record.as_ref(),
-            coverage: coverage.as_ref(),
-            volumes: &volumes,
-            fragmentation: &fragmentation,
-            lost_files: &lost,
-        })
+        .finish(env!("CARGO_PKG_VERSION"), description, report)
         .context("cannot write manifest")?;
-    counter.step();
-    progress.emit(ScanEvent::StageFinished {
-        stage: Stage::Manifest,
-        findings: records,
+    progress.emit(ScanEvent::StageProgress {
+        stage,
+        unit,
+        done: total,
+        total,
     });
+    progress.emit(ScanEvent::StageFinished { stage, findings });
     Ok(written)
 }
 
@@ -402,243 +323,6 @@ pub fn parse_range(text: &str) -> anyhow::Result<(u64, Option<u64>)> {
         anyhow::ensure!(end > start, "the range {text} covers no bytes");
     }
     Ok((start, end))
-}
-
-/// Reads a manifest's fragmentation points back into what the search takes.
-///
-/// A record whose format this tool does not recover, or whose break point does
-/// not lie past its header, is skipped rather than guessed at: the search would
-/// have nothing to start from either way.
-///
-#[must_use]
-pub fn fragmentation_points(
-    manifest: &manifest::Manifest,
-) -> Vec<argos_engine::carve::reassemble::Broken> {
-    manifest
-        .fragmentation
-        .iter()
-        .filter_map(|record| {
-            let format = record.format.parse().ok()?;
-            (record.break_at > record.offset).then_some(argos_engine::carve::reassemble::Broken {
-                header: ByteOffset::new(record.offset),
-                break_at: ByteOffset::new(record.break_at),
-                format,
-                declared: record.declared_width.zip(record.declared_height),
-                decoded: record.decoded,
-                required: record.required,
-                restarts: record.restarts,
-                decoded_end: ByteOffset::new(record.decoded_end.max(record.offset)),
-            })
-        })
-        .collect()
-}
-
-/// Turns the engine's fragmentation points into manifest records.
-///
-/// They are what a later `argos reassemble` starts from, so they are written
-/// whether or not the search that follows them found anything: a point the
-/// budget never reached is exactly the one worth trying again.
-fn fragmentation(report: &argos_engine::ScanReport) -> Vec<manifest::FragmentRecord> {
-    report
-        .fragmentation
-        .iter()
-        .map(|broken| manifest::FragmentRecord {
-            offset: broken.header.get(),
-            break_at: broken.break_at.get(),
-            decoded_end: broken.decoded_end.get(),
-            format: broken.format.to_string(),
-            declared_width: broken.declared.map(|(width, _)| width),
-            declared_height: broken.declared.map(|(_, height)| height),
-            decoded: broken.decoded,
-            required: broken.required,
-            restarts: broken.restarts,
-        })
-        .collect()
-}
-
-/// Turns records of files the run could not place into manifest records.
-///
-/// Kept out of `artifacts` on purpose: nothing here was read from the medium.
-/// A name, a size and two timestamps are what a `FILE` record states about
-/// itself, and they survive the loss of the volume that would locate its
-/// content — so they are the last evidence that a particular file existed
-/// (`A-CONFIDENCE-HONEST`).
-fn lost_files(report: &ScanReport) -> Vec<manifest::LostFileRecord> {
-    report
-        .lost_files
-        .iter()
-        .map(|lost| manifest::LostFileRecord {
-            name: lost.name.clone(),
-            size: lost.size,
-            record_at: lost.record_at,
-            created_unix: lost.timestamps.created.map(unix_seconds),
-            modified_unix: lost.timestamps.modified.map(unix_seconds),
-            record_number: lost.record_number,
-            first_cluster: lost.first_lcn(),
-            clusters: lost.clusters(),
-            runs: lost
-                .runs
-                .iter()
-                .map(|run| manifest::RunRecord {
-                    lcn: run.lcn,
-                    clusters: run.clusters,
-                })
-                .collect(),
-        })
-        .collect()
-}
-
-/// Seconds in the window a batch of records is grouped into.
-///
-/// Files written — or removed — in one action share a moment; a minute is wide
-/// enough to hold the action and narrow enough that ordinary use does not fill
-/// it (`docs/OPEN-WORK.md` §1.4 records batches of a hundred frames).
-const BATCH_WINDOW_SECS: i64 = 60;
-
-/// Turns the census the passes over orphaned records kept into a manifest
-/// record, adding the two figures only the collected records can give.
-///
-/// The instants come from the records the run could not place, which is the
-/// population the question is about: whether a heap of files stopped existing
-/// in one action. It is a count of records per window and never a timestamp of
-/// any one file.
-fn residue_census(report: &ScanReport) -> manifest::ResidueCensusRecord {
-    let census = report.orphan_census;
-    let mut instants: Vec<i64> = report
-        .lost_files
-        .iter()
-        .filter_map(|lost| lost.timestamps.created)
-        .map(unix_seconds)
-        .collect();
-    instants.sort_unstable();
-
-    let distinct = instants
-        .windows(2)
-        .filter(|pair| pair[0] != pair[1])
-        .count()
-        + usize::from(!instants.is_empty());
-    // The widest run of instants inside one window, by sliding the window's
-    // start over the sorted instants.
-    let mut largest = 0_usize;
-    let mut low = 0_usize;
-    for high in 0..instants.len() {
-        while instants[high].saturating_sub(instants[low]) >= BATCH_WINDOW_SECS {
-            low += 1;
-        }
-        largest = largest.max(high - low + 1);
-    }
-
-    manifest::ResidueCensusRecord {
-        seen: census.seen,
-        valid: census.valid,
-        in_use: census.in_use,
-        resident: census.resident,
-        non_resident: census.non_resident,
-        image_named: census.image_named,
-        runs: census.runs.to_vec(),
-        distinct_instants: distinct as u64,
-        largest_minute: largest as u64,
-    }
-}
-
-/// Turns the engine's own account of the run into a manifest record.
-///
-/// These are the figures that separate "the medium held nothing more" from
-/// "the run did not look there": what was recognised and deliberately not
-/// written, what the search skipped, what damage cost, and which ceilings were
-/// reached. The console prints them and the scan log keeps them, but neither
-/// survives into a session directory a later run — or a person — has to read
-/// (A-CONFIDENCE-HONEST).
-fn coverage(report: &ScanReport) -> manifest::CoverageRecord {
-    manifest::CoverageRecord {
-        bytes_swept: report.bytes_swept,
-        duplicates: report.duplicates,
-        unrecoverable: report.unrecoverable,
-        dropped_unreadable: report.dropped_unreadable,
-        omitted_assets: report.omitted_assets,
-        partial_prefixes: report.partial_prefixes,
-        reassembly_attempted: report.reassembly_attempted,
-        reassembled: report.reassembled,
-        reassembly_skipped_small: report.reassembly_skipped_small,
-        journal_deletions: report.journal_deletions,
-        unattributed_residue: report.unattributed_residue,
-        attributed_residue: report.attributed_residue,
-        metadata_unconfirmed: report.metadata_unconfirmed,
-        residue_census: residue_census(report),
-        reassembly_cost: reassembly_cost(report),
-        ceilings: report.ceilings.reached().map(str::to_owned).collect(),
-    }
-}
-
-/// What the reassembly searches spent, as the manifest records it.
-///
-/// The stage is where a scan of a large medium spends most of its hours. Its
-/// hypothesis count says how many continuations were tried; these say what
-/// trying them cost, which is a different question and the one a run that took
-/// two days leaves no answer to today.
-fn reassembly_cost(report: &ScanReport) -> manifest::ReassemblyCostRecord {
-    let cost = report.reassembly_cost;
-    manifest::ReassemblyCostRecord {
-        hypotheses: u64::from(cost.hypotheses),
-        probe_bytes: cost.probe_bytes,
-        path_decodes: u64::from(cost.path_decodes),
-        path_bytes: cost.path_bytes,
-        exact_decodes: u64::from(cost.exact_decodes),
-        exact_bytes: cost.exact_bytes,
-        pixel_decodes: u64::from(cost.pixel_decodes),
-        pixels: cost.pixels,
-    }
-}
-
-/// Turns the volumes the sweep located into manifest records.
-///
-/// Residual volumes are the point: a medium re-formatted more than once
-/// carries the anchors of what came before, and which of them were found is
-/// what decides whether the metadata of the filesystem that held a deleted
-/// file could be read at all.
-fn volumes(report: &ScanReport) -> Vec<manifest::VolumeRecord> {
-    report
-        .volumes
-        .iter()
-        .map(|volume| manifest::VolumeRecord {
-            kind: volume.kind.to_string(),
-            origin: volume.origin.to_string(),
-            offset: volume.range.start.get(),
-            length: volume.range.len,
-            allocation_bytes: volume.allocation_bytes,
-        })
-        .collect()
-}
-
-/// Turns the engine's triage outcomes into manifest annotations.
-fn annotations(report: &ScanReport) -> Vec<manifest::TriageAnnotation> {
-    report
-        .triage
-        .iter()
-        .map(|outcome| manifest::TriageAnnotation {
-            sha256: outcome.sha256,
-            perceptual_hash: outcome.perceptual_hash.map(|hash| format!("{hash:016x}")),
-            near_duplicate_of: outcome.near_duplicate_of,
-            label: outcome.score.map(|score| score.label.to_string()),
-            decided_by: outcome.score.map(|score| score.decided_by.to_string()),
-        })
-        .collect()
-}
-
-/// States how triage ran, including when it did not.
-fn triage_record(report: &ScanReport, disabled: Option<&str>) -> manifest::TriageRecord {
-    manifest::TriageRecord {
-        status: if report.triage_model.is_some() {
-            "scored".to_owned()
-        } else {
-            "disabled".to_owned()
-        },
-        disabled_reason: disabled.map(str::to_owned),
-        model_version: report.triage_model.map(|model| model.version.to_owned()),
-        scored: report.triage_scored,
-        unscored: report.triage_unscored,
-        degraded: report.triage_degraded,
-    }
 }
 
 /// Shortest interval between two progress lines for one stage.
@@ -692,21 +376,25 @@ impl ScanLog {
     }
 
     /// Records the final counts, including every ceiling the run hit.
-    pub fn summary(&self, report: &argos_engine::ScanReport) {
+    pub fn summary(&self, report: &ScanReport) {
+        let coverage = &report.coverage;
         self.line(&format!("state          {}", report.state));
-        self.line(&format!("swept          {} bytes", report.bytes_swept));
+        self.line(&format!("swept          {} bytes", coverage.bytes_swept));
         self.line(&format!(
             "findings       {} artifacts, {} rejected, {} duplicates, {} unrecoverable",
-            report.artifacts, report.rejected_candidates, report.duplicates, report.unrecoverable
+            report.artifacts,
+            report.rejected_candidates,
+            coverage.duplicates,
+            coverage.unrecoverable
         ));
         self.line(&format!(
             "reassembly     {} recovered of {} attempted",
-            report.reassembled, report.reassembly_attempted
+            coverage.reassembled, coverage.reassembly_attempted
         ));
         // What those attempts cost, which the count above cannot say. A run
         // that spent two days in this stage should not leave a log that only
         // records how many candidates it looked at.
-        let cost = report.reassembly_cost;
+        let cost = coverage.reassembly_cost;
         self.line(&format!(
             "search cost    {} hypotheses over {} MiB, {} path decodes over {} MiB, \
              {} exact over {} MiB, {} frames of {} Mpixels",
@@ -735,12 +423,12 @@ impl ScanLog {
         self.line(&format!(
             "unreadable     {} regions, {} findings dropped for overlapping one",
             report.unreadable.len(),
-            report.dropped_unreadable
+            coverage.dropped_unreadable
         ));
         self.line(&format!(
             "not written    {} under the size floor, {} partial prefixes reported, {} \
              fragmented candidates skipped as too small",
-            report.omitted_assets, report.partial_prefixes, report.reassembly_skipped_small
+            coverage.omitted_assets, coverage.partial_prefixes, coverage.reassembly_skipped_small
         ));
         // The two figures that say whether the metadata of an earlier
         // filesystem could be read at all. A residual anchor is the trace of a
@@ -750,7 +438,7 @@ impl ScanLog {
         let residual = report
             .volumes
             .iter()
-            .filter(|volume| volume.origin == argos_engine::fs::Origin::Residual)
+            .filter(|volume| volume.origin == Origin::Residual)
             .count();
         self.line(&format!(
             "volumes        {} located, {residual} left by earlier formats",
@@ -759,11 +447,11 @@ impl ScanLog {
         self.line(&format!(
             "residue        {} orphaned metadata regions could not be tied to a volume, \
              {} were",
-            report.unattributed_residue, report.attributed_residue
+            coverage.unattributed_residue, coverage.attributed_residue
         ));
         // The denominator: what those regions held, so the recovery count above
         // can be read against something (A-CONFIDENCE-HONEST).
-        let census = report.orphan_census;
+        let census = coverage.residue_census;
         self.line(&format!(
             "records        {} read, {} intact, {} in use, {} resident, {} with a run list, \
              {} named an image",
@@ -781,9 +469,9 @@ impl ScanLog {
         self.line(&format!(
             "unconfirmed    {} metadata claims pointed at bytes that are not the file \
              they name",
-            report.metadata_unconfirmed
+            coverage.metadata_unconfirmed
         ));
-        for name in report.ceilings.reached() {
+        for name in &coverage.ceilings {
             self.line(&format!(
                 "ceiling        {name} reached; the run looked at less than it set out to"
             ));
@@ -803,28 +491,27 @@ impl std::fmt::Debug for ScanLog {
 /// The log has to see the same events the screen sees, and the screen must not
 /// wait for the disk, so this forwards first-class and writes at a distance:
 /// stage boundaries always, progress at most every few seconds.
-#[derive(Debug)]
-pub struct Tee<'a, P: ?Sized> {
+pub struct Tee<'a> {
     /// Where the events were going.
-    pub inner: &'a P,
+    pub inner: &'a dyn ProgressSink,
     /// Where they are also recorded.
     pub log: &'a ScanLog,
 }
 
-impl<P: ProgressSink + ?Sized> ProgressSink for Tee<'_, P> {
+impl ProgressSink for Tee<'_> {
     fn emit(&self, event: ScanEvent) {
         self.record(event);
         self.inner.emit(event);
     }
 }
 
-impl<P: ?Sized> Tee<'_, P> {
+impl Tee<'_> {
     /// Decides whether `event` is worth a line, and writes it if so.
     fn record(&self, event: ScanEvent) {
         match event {
             ScanEvent::StageStarted { stage, unit, total } => {
                 *lock(&self.log.last) = None;
-                self.log.line(&format!("{stage:<10} began, {total} {unit}"));
+                self.log.line(&format!("{stage} began, {total} {unit}"));
             }
             ScanEvent::StageProgress {
                 stage,
@@ -839,19 +526,18 @@ impl<P: ?Sized> Tee<'_, P> {
                 }
                 *last = Some(now);
                 drop(last);
-                self.log
-                    .line(&format!("{stage:<10}  {done}/{total} {unit}"));
+                self.log.line(&format!("{stage}  {done}/{total} {unit}"));
             }
             ScanEvent::StageFinished { stage, findings } => {
                 *lock(&self.log.last) = None;
                 self.log
-                    .line(&format!("{stage:<10} ended, {findings} findings"));
+                    .line(&format!("{stage} ended, {findings} findings"));
             }
             ScanEvent::StateChanged { state } => self.log.line(&format!("state {state}")),
-            // Everything else is per-artifact or per-region and belongs to the
-            // counts in the summary, not to a line each: a failing disk would
-            // otherwise write a log longer than the recovery.
-            _ => {}
+            // Per region and per artifact, which belongs to the counts in the
+            // summary and not to a line each: a failing disk would otherwise
+            // write a log longer than the recovery.
+            ScanEvent::RegionUnreadable { .. } | ScanEvent::ArtifactStored { .. } => {}
         }
     }
 }
@@ -901,12 +587,12 @@ pub fn reference_from(path: &Path) -> anyhow::Result<Reference> {
 }
 
 /// Sweeps `range` of `src`, writing every graft that decoded into `out`.
-pub fn graft<N: Notice + ?Sized>(
+pub fn graft(
     src: &Path,
     out: &Path,
     reference: &Reference,
     range: std::ops::Range<u64>,
-    notice: &N,
+    notice: &dyn Notice,
 ) -> anyhow::Result<(usize, usize)> {
     crate::medium::refuse_writing_onto_source(src, out)?;
     std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;

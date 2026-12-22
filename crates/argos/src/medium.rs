@@ -1,205 +1,95 @@
-//! Opening what the user named: a raw image file or a block device.
+//! Opening what the user named, and keeping what is written off it.
 //!
-//! Both are opened read-only and presented to the engine as the same thing —
-//! a set of independent `Read + Seek` views — so the recovery code never
-//! learns which one it is scanning.
+//! A disk and an image file are opened read-only and handed to the engine as
+//! the same thing, a set of independent views, so the recovery never learns
+//! which one it is reading.
 //!
-//! The same file answers where a run may *write*. The dangerous case is
-//! `argos scan /dev/sda --out /mnt/sda2/recovered`: the output lands on the
-//! disk being read and overwrites the unallocated space still to be carved
-//! (A-READ-ONLY).
-//!
-//! The same file also copies the medium into a raw image before anything else
-//! reads it. A scan reads the whole surface, and a scan that is run again
-//! reads it again; on a medium that is failing, every pass is a pass the
-//! medium may not survive, and the sectors lost are lost for good. Acquiring
-//! once and working from the image afterwards turns an experiment that costs
-//! the evidence into one that costs a file read. Two guards stand between
-//! that and the evidence: the source is opened read-only through the same HAL
-//! a scan uses, and the destination is refused unless it is an ordinary file
-//! on some other disk — a destination that is itself a device node would be
-//! written over, which is the one thing this program must never do
-//! (`A-READ-ONLY`).
+//! The dangerous case is `argos scan /dev/sda --out /mnt/sda2/recovered`: the
+//! output lands on the disk being read and overwrites the deleted data still
+//! to be found. Every command that writes asks [`refuse_writing_onto_source`]
+//! first (`A-READ-ONLY`).
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::BufWriter;
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use argos_device::acquire::{self, Progress, Report};
-use argos_device::disks::{self, Overlap};
-use argos_device::{BlockReader, Device, ImageSource};
-
-/// One read-only view of the source, whichever kind it turned out to be.
-#[derive(Debug)]
-pub enum View {
-    /// A raw image file, read directly.
-    Image(File),
-    /// A block device, byte-addressed through its sector geometry.
-    Device(Box<BlockReader<Device>>),
-}
-
-impl Read for View {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Image(file) => file.read(buf),
-            Self::Device(device) => device.read(buf),
-        }
-    }
-}
-
-impl Seek for View {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::Image(file) => file.seek(pos),
-            Self::Device(device) => device.seek(pos),
-        }
-    }
-}
+use argos_device::disks::{self, NodeKind, Overlap};
+use argos_device::{DeviceClass, Source};
 
 /// An opened source, ready to hand to the engine.
 pub struct Opened {
     /// Independent views, one per worker.
-    pub views: Vec<View>,
+    pub views: Vec<Source>,
     /// Addressable length in bytes.
     pub len: u64,
-    /// Whether a medium of this class is still expected to hold deleted
-    /// content, or whether `TRIM` has probably already erased it.
+    /// Whether the medium is still expected to hold deleted content, or `TRIM`
+    /// has probably erased it already.
     pub expects_content: bool,
-    /// What the operating system says about this medium that the user should
-    /// know before trusting the result.
-    pub warnings: Vec<String>,
-    path: PathBuf,
-    kind: &'static str,
-    /// Bytes of a trailing partial sector an image file cannot address.
-    trailing: u64,
-}
-
-impl Opened {
     /// One line naming the source, for the manifest and the console.
-    #[must_use]
-    pub fn describe(&self) -> String {
-        let mut text = format!(
-            "{} ({}, {} bytes)",
-            self.path.display(),
-            self.kind,
-            self.len
-        );
-        if self.trailing > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(text, ", {} trailing bytes not addressable", self.trailing);
-        }
-        text
-    }
+    pub description: String,
+    /// What the user should know about this medium before trusting the result.
+    pub warnings: Vec<String>,
 }
 
-/// Opens `path` read-only as `views` independent views.
-///
-/// A block device goes through the device HAL; anything else must be a regular
-/// file holding a raw image.
+/// Opens `path` read-only as `views` independent views, at least one.
 ///
 /// # Errors
 ///
-/// Fails when the path cannot be opened read-only, when its geometry cannot be
-/// queried, or when it is neither a regular file nor a block device.
+/// Fails when the path is neither a disk nor an image file, or when it cannot
+/// be opened read-only.
 pub fn open(path: &Path, views: usize) -> anyhow::Result<Opened> {
-    if is_device(path) {
-        return open_device(path, views);
-    }
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "{} is neither a regular file nor a block device",
-        path.display()
+    let first = Source::open(path)?;
+    let len = first.geometry().capacity_bytes();
+    let is_image = first.class() == DeviceClass::ImageFile;
+    let mut description = format!(
+        "{} ({}, {len} bytes)",
+        path.display(),
+        if is_image {
+            "image file"
+        } else {
+            "block device"
+        },
     );
+    if first.trailing_bytes() > 0 {
+        let tail = format!(
+            ", {} trailing bytes not addressable",
+            first.trailing_bytes()
+        );
+        description.push_str(&tail);
+    }
+    let expects_content = first.expects_deleted_content();
 
-    // The image adapter reports the geometry — including any trailing partial
-    // sector — while the scan itself reads the file directly.
-    let image = ImageSource::open(path)
-        .with_context(|| format!("cannot open {} read-only", path.display()))?;
-    let trailing = image.trailing_bytes();
-    let len = metadata.len().saturating_sub(trailing);
-
-    let mut opened = Vec::with_capacity(views);
-    for _ in 0..views.max(1) {
-        opened.push(View::Image(
-            File::options()
-                .read(true)
-                .open(path)
-                .with_context(|| format!("cannot open {} read-only", path.display()))?,
-        ));
+    let mut opened = vec![first];
+    while opened.len() < views {
+        opened.push(Source::open(path)?);
     }
     Ok(Opened {
         views: opened,
         len,
-        expects_content: argos_device::class::expects_deleted_content(
-            image.geometry().class,
-            argos_device::TrimState::Unknown,
-        ),
-        warnings: Vec::new(),
-        path: path.to_path_buf(),
-        kind: "image file",
-        trailing,
+        expects_content,
+        description,
+        warnings: if is_image {
+            Vec::new()
+        } else {
+            warnings_for(path)
+        },
     })
 }
 
-/// Opens a raw medium through the device HAL.
-fn open_device(path: &Path, views: usize) -> anyhow::Result<Opened> {
-    {
-        let mut opened = Vec::with_capacity(views);
-        let mut geometry = None;
-        let mut trim = argos_device::TrimState::Unknown;
-        for _ in 0..views.max(1) {
-            let device = Device::open(path)
-                .with_context(|| format!("cannot open device {} read-only", path.display()))?;
-            trim = device.trim();
-            let reader = BlockReader::new(device);
-            geometry = Some(reader.geometry());
-            opened.push(View::Device(Box::new(reader)));
-        }
-        let geometry = geometry.context("a scan needs at least one view")?;
-        let len = geometry
-            .capacity_bytes()
-            .context("the device reports a geometry that overflows its address space")?;
-        Ok(Opened {
-            views: opened,
-            len,
-            expects_content: argos_device::class::expects_deleted_content(geometry.class, trim),
-            warnings: warnings_for(path),
-            path: path.to_path_buf(),
-            kind: "block device",
-            trailing: 0,
-        })
-    }
-}
-
-/// What the operating system says about this medium that a user should know
-/// before trusting the result.
-///
-/// Two conditions, and both are about the medium changing while it is read.
-/// Argos never writes to a source (A-READ-ONLY), but a mounted filesystem is
-/// being written to by the OS underneath it — journal commits, atime updates,
-/// background trim — so a manifest can end up describing a medium that no
-/// longer exists. Scanning one partition of a disk is the other: it cannot see
-/// the partition table, the gaps, or the residue a re-format left, so the
-/// recovery is bounded in a way the user did not ask for.
+/// What the user should know about the disk at `path` before trusting the
+/// result: that it can change while it is read, or that it is not all there.
 fn warnings_for(path: &Path) -> Vec<String> {
-    let text = path.to_string_lossy().into_owned();
     let mut warnings = Vec::new();
-
-    if is_shadow_copy(path) {
+    if disks::is_shadow_copy(path) {
         warnings.push(
             "this is a shadow copy: Windows keeps it on the volume it was taken from and drops it \
              when that volume needs the room, so write the recovery to another disk"
                 .to_owned(),
         );
     }
-
-    let kind = argos_device::naming::linux_node_kind(&text)
-        .or_else(|| argos_device::naming::macos_node_kind(&text))
-        .or_else(|| argos_device::naming::windows_node_kind(&text));
-    if kind == Some(argos_device::naming::NodeKind::Partition) {
+    if disks::node_kind(path) == Some(NodeKind::Partition) {
         warnings.push(
             "this path is one partition, not the whole disk: the partition table, the space \
              between partitions and any residue of earlier filesystems lie outside it and will \
@@ -207,102 +97,52 @@ fn warnings_for(path: &Path) -> Vec<String> {
                 .to_owned(),
         );
     }
-
-    // Compared in canonical form: a scan of `/dev/rdisk0` is a scan of the
-    // medium enumeration lists as `/dev/disk0`, and matching the strings as
-    // written would warn about nothing on exactly the raw node the macOS HAL
-    // tells callers to prefer.
-    let wanted = argos_device::naming::canonical(&text);
-    if let Some(device) = argos_device::inventory::list()
-        .into_iter()
-        .find(|device| argos_device::naming::canonical(&device.path.to_string_lossy()) == wanted)
-        && device.is_mounted()
-    {
-        let where_at: Vec<String> = device
-            .mounts
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
-        if device.has_writable_mount() {
-            warnings.push(format!(
-                "this medium is mounted writable ({}); the operating system may change it while \
-                 the scan reads, so recovered bytes and the manifest can describe different \
-                 moments. Unmount it if the evidence matters",
-                where_at.join(", ")
-            ));
+    if let Some(disk) = disks::find(path).filter(|disk| !disk.mounts.is_empty()) {
+        let mounts: Vec<String> = disk.mounts.iter().map(ToString::to_string).collect();
+        let mounts = mounts.join(", ");
+        warnings.push(if disk.has_writable_mount() {
+            format!(
+                "this medium is mounted writable ({mounts}); the operating system may change it \
+                 while the scan reads, so recovered bytes and the manifest can describe different \
+                 moments. Unmount it if the evidence matters"
+            )
         } else {
-            warnings.push(format!(
-                "this medium is mounted read-only ({})",
-                where_at.join(", ")
-            ));
-        }
+            format!("this medium is mounted read-only ({mounts})")
+        });
     }
     warnings
 }
 
-#[cfg(unix)]
-fn is_device_node(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-    // macOS raw disk nodes are character devices, not block devices; Linux
-    // disks are block devices. Either is a medium rather than an image.
-    let kind = metadata.file_type();
-    kind.is_block_device() || kind.is_char_device()
-}
-
-#[cfg(not(unix))]
-fn is_device_node(_metadata: &std::fs::Metadata) -> bool {
-    // Windows device-namespace paths never reach here: `std::fs::metadata`
-    // cannot stat them, so `open` routes them by name before it looks at the
-    // filesystem. See `looks_like_device`.
-    false
-}
-
-/// Whether `path` names a raw device by convention rather than by filesystem
-/// type.
-///
-/// Windows device-namespace paths — `\\.\PhysicalDrive0` and the shadow-copy
-/// namespace — are not files and cannot be stat'd, so they have to be
-/// recognised by name before anything tries. On Unix this adds nothing the
-/// file type does not already say, but keeping one predicate for all three
-/// platforms keeps the routing in one place.
-fn looks_like_device(path: &Path) -> bool {
-    argos_device::naming::windows_node_kind(&path.to_string_lossy()).is_some()
-        || is_shadow_copy(path)
-}
-
-/// Whether `path` is a medium to be read through the device layer.
-fn is_device(path: &Path) -> bool {
-    // A device-namespace path is a device by name; nothing can stat it.
-    looks_like_device(path) || std::fs::metadata(path).is_ok_and(|found| is_device_node(&found))
-}
-
 /// Refuses an output location that could write onto the source.
 ///
-/// The output may not contain the source. When the source is a device, it may
-/// not be on the same disk either, nor on one the system cannot name: that one
+/// The output may not contain the source. When the source is a disk, it may
+/// not be on the same one either, nor on one the system cannot name: that one
 /// might be the disk being read.
 ///
 /// # Errors
 ///
 /// Fails when the output is refused, or when a path cannot be resolved.
 pub fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
+    let is_device = disks::is_device(source);
     let resolved_out = disks::resolve(out)
         .with_context(|| format!("cannot resolve output path {}", out.display()))?;
-    // A name in the device namespace is not a place in the file tree, so no
-    // directory can contain it and nothing can resolve it.
-    if !looks_like_device(source) {
-        let resolved_source = std::fs::canonicalize(source)
-            .with_context(|| format!("cannot resolve source path {}", source.display()))?;
-        if resolved_source.starts_with(&resolved_out) {
-            bail!(
-                "refusing to write output under {}: it would contain the source {}",
-                out.display(),
-                source.display()
-            );
+    match std::fs::canonicalize(source) {
+        Ok(resolved) if resolved.starts_with(&resolved_out) => bail!(
+            "refusing to write output under {}: it would contain the source {}",
+            out.display(),
+            source.display()
+        ),
+        Ok(_) => {}
+        // Windows names its disks outside the file tree, where nothing can
+        // resolve them and no directory can contain them.
+        Err(_) if is_device => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot resolve source path {}", source.display()));
         }
     }
-    // An image file is just a file, and the check above covers it.
-    if !is_device(source) {
+    // An image is just a file, and the check above covers it.
+    if !is_device {
         return Ok(());
     }
     match disks::overlap(source, out) {
@@ -318,7 +158,7 @@ pub fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<(
         // Windows does not say which volume a shadow copy was taken from, and
         // it keeps the copy intact through writes to that volume. The scan
         // warns about the room those take instead.
-        Overlap::Unknown if is_shadow_copy(source) => Ok(()),
+        Overlap::Unknown if disks::is_shadow_copy(source) => Ok(()),
         Overlap::Unknown => bail!(
             "refusing to write output to {}: the system does not say which disk it is on, and \
              writing to the one {} is on would destroy the deleted data being recovered. Choose a \
@@ -329,18 +169,14 @@ pub fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<(
     }
 }
 
-/// Whether `path` names a Windows shadow copy.
-fn is_shadow_copy(path: &Path) -> bool {
-    argos_device::inventory::shadow_copy_index(&path.to_string_lossy()).is_some()
-}
-
-/// Acquires `source` into a new raw image at `to`, and says what it recovered.
+/// Copies `source` into a new raw image at `to`, and says what it recovered.
 ///
-/// `progress` hears about every pass: one over a terabyte takes hours, and
-/// somebody is waiting for it. `cancelled` is consulted once per chunk of the sweep and once per sector of
-/// the refinement, so a stop takes effect within one read rather than at the
-/// end of the medium. What was copied before the stop stays copied: the image
-/// is a prefix of the medium, and the report says how much was never reached.
+/// `progress` hears how each pass advances, and `cancelled` is asked before
+/// every read. What was copied before a stop stays copied, and the report says
+/// how much was never reached.
+///
+/// An image can be copied as well. One made from a failing disk by another
+/// tool can have holes of its own, and a second pass maps them the same way.
 ///
 /// # Errors
 ///
@@ -354,11 +190,21 @@ pub fn acquire_image(
     cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<Report> {
     refuse_writing_onto_source(source, to)?;
-    refuse_device_destination(to)?;
+    // That compares disks, so it does not stop `--to` naming another one, which
+    // would be destroyed just as completely.
+    if std::fs::metadata(to).is_ok_and(|found| !found.is_file()) {
+        bail!(
+            "refusing to acquire into {}: an image is written to an ordinary file, and writing \
+             to a device would overwrite it",
+            to.display()
+        );
+    }
 
-    // Created exclusively: an acquisition that silently overwrote an earlier
-    // image would destroy the only copy of a medium that may no longer be
-    // readable.
+    // Before the image is created, or a source that does not open would leave
+    // an empty one in the way of the next try.
+    let mut source = Source::open(source)?;
+    // Never over an earlier image, which may be the only copy of a medium that
+    // no longer reads.
     let file = File::options()
         .write(true)
         .create_new(true)
@@ -369,69 +215,13 @@ pub fn acquire_image(
                 to.display()
             )
         })?;
-    let mut dest = BufWriter::new(file);
-
-    match open_source(source)? {
-        Source::Device(mut device) => acquire::run(
-            &mut device,
-            &mut dest,
-            acquire::Options::new(),
-            &mut progress,
-            cancelled,
-        ),
-        Source::Image(mut image) => acquire::run(
-            &mut image,
-            &mut dest,
-            acquire::Options::new(),
-            &mut progress,
-            cancelled,
-        ),
-    }
+    acquire::run(
+        &mut source,
+        &mut BufWriter::new(file),
+        &mut progress,
+        cancelled,
+    )
     .with_context(|| format!("cannot write the image {}", to.display()))
-}
-
-/// A source opened for acquisition, whichever kind it turned out to be.
-enum Source {
-    Device(Device),
-    Image(ImageSource),
-}
-
-/// Opens `source` read-only as something with a sector geometry.
-///
-/// Acquiring an image file is not a mistake: a copy made from a failing medium
-/// by another tool can itself have holes, and a second pass over it costs
-/// nothing and maps them the same way.
-fn open_source(source: &Path) -> anyhow::Result<Source> {
-    if is_device(source) {
-        return Device::open(source)
-            .map(Source::Device)
-            .with_context(|| format!("cannot open device {} read-only", source.display()));
-    }
-    ImageSource::open(source)
-        .map(Source::Image)
-        .with_context(|| format!("cannot open {} read-only", source.display()))
-}
-
-/// Refuses a destination that is a device node.
-///
-/// `refuse_writing_onto_source` compares device identity, so it already stops
-/// an image being written onto the disk being read. It does not stop
-/// `--to /dev/sdb`, which would destroy a different disk just as completely.
-/// An acquisition writes a file, so anything that is not a file is refused.
-fn refuse_device_destination(to: &Path) -> anyhow::Result<()> {
-    let Ok(metadata) = std::fs::metadata(to) else {
-        // It does not exist yet, which is what `create_new` requires anyway.
-        // A device node always exists, so this branch cannot be one.
-        return Ok(());
-    };
-    if !metadata.is_file() {
-        bail!(
-            "refusing to acquire into {}: an image is written to an ordinary file, and writing \
-             to a device would overwrite it",
-            to.display()
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

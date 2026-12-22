@@ -1,66 +1,73 @@
-use std::io::Cursor;
-use std::time::Instant;
+//! The output directory a session leaves, and the manifest that describes it.
+
+use std::io::{self, Cursor, Read};
+use std::path::Path;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
-    Artifact, ArtifactSink, ByteOffset, ByteRange, Confidence, Digest, Format, Stage,
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
+    Stage, Timestamps,
 };
-use argos_engine::manifest::{self, ExtentRecord};
-use argos_engine::store::{Store, Summary};
+use argos_engine::fs::{FsKind, Origin, Volume};
+use argos_engine::manifest::{Ceiling, Coverage, Manifest};
+use argos_engine::store::Store;
+use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
+use argos_engine::{RunState, ScanReport};
+use sha2::Digest as _;
 
-/// SHA-256 of the ASCII bytes `abc` — the FIPS 180-2 known-answer vector.
-const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-
-/// SHA-256 of the bytes `[1, 2, 3, 4]`.
-const SHA256_1234: &str = "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a";
-
-fn digest(hex: &str) -> Digest {
-    let mut bytes = [0_u8; Digest::LEN];
-    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
-        let text = std::str::from_utf8(pair).expect("ascii hex");
-        *byte = u8::from_str_radix(text, 16).expect("hex byte");
-    }
-    Digest::new(bytes)
+fn digest(bytes: &[u8]) -> Digest {
+    Digest::new(sha2::Sha256::digest(bytes).into())
 }
 
-/// Nothing recorded about the camera: these tests are about the store, and a
-/// borrowed default keeps every one of them from naming a field it ignores.
-static NO_CAPTURE: std::sync::LazyLock<argos_engine::finding::Capture> =
-    std::sync::LazyLock::new(argos_engine::finding::Capture::default);
-
-fn artifact(extents: &[ByteRange], length: u64, sha256: Digest) -> Artifact<'_> {
-    Artifact {
-        format: Format::Jpeg,
-        stage: Stage::Carve,
-        confidence: Confidence::ContiguousCarve,
+/// A carved JPEG claiming the bytes of `extents`.
+fn finding(extents: &[(u64, u64)]) -> Finding {
+    let extents: Vec<ByteRange> = extents
+        .iter()
+        .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
+        .collect();
+    Finding::new(
+        Format::Jpeg,
+        Stage::Carve,
+        Confidence::ContiguousCarve,
         extents,
-        length,
-        expected_length: None,
+    )
+}
+
+/// `finding` as a scan hands it over, once its bytes are hashed to `sha256`.
+fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
+    static NO_CAPTURE: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(Capture::default);
+    Artifact {
+        finding,
         sha256,
-        timestamps: argos_engine::finding::Timestamps::default(),
-        deleted: None,
-        recovered_name: None,
-        source_object: None,
-        parent: None,
         pixels: None,
         capture: &NO_CAPTURE,
     }
 }
 
+fn store_in(dir: &Path) -> Store {
+    Store::create(dir, None).expect("create store")
+}
+
 #[test]
 fn saved_artifact_is_written_hashed_and_recorded() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut store = Store::create(dir.path().join("out"), None).expect("create store");
-    let extents = [ByteRange::new(ByteOffset::new(1234), 3)];
-
-    let record = store
-        .save(
-            &artifact(&extents, 3, digest(SHA256_ABC)),
+    let mut store = store_in(&dir.path().join("out"));
+    let found = finding(&[(1234, 3)]);
+    store
+        .accept(
+            &artifact(&found, digest(b"abc")),
             &mut Cursor::new(b"abc".to_vec()),
         )
-        .expect("save artifact")
-        .clone();
+        .expect("save artifact");
 
-    assert_eq!(record.sha256, SHA256_ABC);
+    let [record] = store.records() else {
+        panic!("one record, got {:?}", store.records());
+    };
+    // The FIPS 180-2 known-answer vector, so the digest is SHA-256's own.
+    assert_eq!(
+        record.sha256.to_string(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     assert_eq!(record.length, 3);
     assert_eq!(record.source_offset, 1234);
     assert_eq!(record.name.as_deref(), Some("000000.jpg"));
@@ -71,63 +78,51 @@ fn saved_artifact_is_written_hashed_and_recorded() {
 #[test]
 fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut store = Store::create(dir.path().join("out"), None).expect("create store");
-    let extents = [
-        ByteRange::new(ByteOffset::new(99), 2),
-        ByteRange::new(ByteOffset::new(512), 2),
-    ];
-    let mut png = artifact(&extents, 4, digest(SHA256_1234));
+    let mut store = store_in(&dir.path().join("out"));
+    let mut png = finding(&[(99, 2), (512, 2)]);
     png.format = Format::Png;
     png.parent = Some(ByteOffset::new(42));
-    png.recovered_name = Some("holiday.png");
+    png.name = Some("holiday.png".into());
     png.source_object = Some(77);
-    png.expected_length = Some(6);
-    png.timestamps = argos_engine::finding::Timestamps {
-        created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)),
+    png.declared_size = Some(6);
+    png.timestamps = Timestamps {
+        created: Some(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
         modified: None,
     };
     store
-        .save(&png, &mut Cursor::new(vec![1, 2, 3, 4]))
+        .accept(
+            &artifact(&png, digest(&[1, 2, 3, 4])),
+            &mut Cursor::new(vec![1, 2, 3, 4]),
+        )
         .expect("save artifact");
 
-    let unreadable = [ExtentRecord {
-        offset: 4096,
-        length: 512,
-    }];
-    // The run's own account of its reach, which is what separates a medium
-    // that held nothing more from a run that stopped short of looking.
-    let coverage = manifest::CoverageRecord {
-        bytes_swept: 1 << 20,
-        dropped_unreadable: 2,
-        omitted_assets: 11,
-        unattributed_residue: 5,
-        ceilings: vec!["reassembly decode budget".to_owned()],
-        ..manifest::CoverageRecord::default()
+    let report = ScanReport {
+        rejected_candidates: 7,
+        unreadable: vec![ByteRange::new(ByteOffset::new(4096), 512)],
+        // The run's own account of its reach, which is what separates a medium
+        // that held nothing more from a run that stopped short of looking.
+        coverage: Coverage {
+            bytes_swept: 1 << 20,
+            dropped_unreadable: 2,
+            omitted_assets: 11,
+            unattributed_residue: 5,
+            ceilings: [Ceiling::ReassemblyBudget].into(),
+            ..Coverage::default()
+        },
+        volumes: vec![Volume {
+            kind: FsKind::Ntfs,
+            origin: Origin::Residual,
+            range: ByteRange::new(ByteOffset::new(1_048_576), 1 << 30),
+            allocation_bytes: 4096,
+        }],
+        state: RunState::Finished,
+        ..ScanReport::default()
     };
-    let volumes = [manifest::VolumeRecord {
-        kind: "ntfs".to_owned(),
-        origin: "residual".to_owned(),
-        offset: 1_048_576,
-        length: 1 << 30,
-        allocation_bytes: 4096,
-    }];
-    let manifest_path = store
-        .finish(Summary {
-            tool_version: "9.9.9",
-            source: "fixture.img",
-            state: "finished",
-            rejected_candidates: 7,
-            unreadable: &unreadable,
-            triage: None,
-            coverage: Some(&coverage),
-            volumes: &volumes,
-            fragmentation: &[],
-            lost_files: &[],
-        })
+    let path = store
+        .finish("9.9.9", "fixture.img", Some(&report))
         .expect("manifest");
     let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(manifest_path).expect("manifest file"))
-            .expect("valid json");
+        serde_json::from_slice(&std::fs::read(path).expect("manifest file")).expect("valid json");
 
     assert_eq!(json["tool_version"], "9.9.9");
     assert_eq!(json["source"], "fixture.img");
@@ -163,39 +158,55 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
 }
 
 #[test]
-fn a_short_save_is_refused_not_misrecorded() {
+fn a_failed_scan_still_describes_what_it_had_stored() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut store = Store::create(dir.path().join("out"), None).expect("create store");
-    let extents = [ByteRange::new(ByteOffset::new(0), 3)];
-
-    let err = store
-        .save(
-            &artifact(&extents, 3, digest(SHA256_ABC)),
-            // Two bytes where three were validated.
-            &mut Cursor::new(b"ab".to_vec()),
+    let mut store = store_in(dir.path());
+    let found = finding(&[(0, 3)]);
+    store
+        .accept(
+            &artifact(&found, digest(b"abc")),
+            &mut Cursor::new(b"abc".to_vec()),
         )
-        .expect_err("a truncated artifact must never be recorded as recovered");
-    assert!(err.to_string().contains("expected 3 bytes"));
+        .expect("save artifact");
+    store
+        .finish("9.9.9", "fixture.img", None)
+        .expect("manifest");
+
+    let manifest = Manifest::read(dir.path()).expect("read back");
+    assert_eq!(manifest.scan_state, "failed");
+    assert_eq!(manifest.artifacts.len(), 1);
+    assert!(manifest.coverage.is_none() && manifest.triage.is_none());
 }
 
 #[test]
-fn bytes_that_do_not_reproduce_the_recovery_digest_are_refused() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let mut store = Store::create(dir.path().join("out"), None).expect("create store");
-    let extents = [ByteRange::new(ByteOffset::new(0), 3)];
+fn an_artifact_that_cannot_be_read_whole_leaves_no_file_and_no_record() {
+    /// Two bytes, then a medium that refuses.
+    struct Fails(bool);
+    impl Read for Fails {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(io::Error::other("refused"));
+            }
+            buf[..2].copy_from_slice(b"ab");
+            Ok(2)
+        }
+    }
 
-    // Right length, wrong bytes: the medium changed under us, or the extents
-    // were resolved against the wrong offset. Either way it is not evidence.
-    let err = store
-        .accept(
-            &artifact(&extents, 3, digest(SHA256_ABC)),
-            &mut Cursor::new(b"abd".to_vec()),
-        )
-        .expect_err("an artifact whose hash moved must never be recorded");
-    assert!(err.to_string().contains("hash changed"));
-    assert!(store.records().is_empty());
-    // The refused bytes are not left behind for someone to mistake for output.
-    assert!(!dir.path().join("out/000000.jpg").exists());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_in(dir.path());
+    let found = finding(&[(0, 3)]);
+    // Two bytes where three were validated, and then a read that fails.
+    let short: &mut dyn Read = &mut Cursor::new(b"ab".to_vec());
+    for (bytes, reason) in [(short, "expected 3 bytes"), (&mut Fails(false), "refused")] {
+        let err = store
+            .accept(&artifact(&found, digest(b"abc")), bytes)
+            .expect_err("a truncated artifact must never be recorded as recovered");
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(store.records().is_empty());
+        // The refused bytes are not left behind for someone to mistake for
+        // output.
+        assert!(!dir.path().join("000000.jpg").exists());
+    }
 }
 
 #[cfg(unix)]
@@ -222,26 +233,15 @@ fn recovered_files_are_given_to_the_account_that_asked() {
         "a temporary directory belongs to this account already"
     );
 
-    let extents = [ByteRange::new(ByteOffset::new(0), 3)];
+    let found = finding(&[(0, 3)]);
     store
         .accept(
-            &artifact(&extents, 3, digest(SHA256_ABC)),
+            &artifact(&found, digest(b"abc")),
             &mut Cursor::new(b"abc".to_vec()),
         )
         .expect("save the artifact");
     let manifest = store
-        .finish(Summary {
-            tool_version: "test",
-            source: "fixture",
-            state: "completed",
-            rejected_candidates: 0,
-            unreadable: &[],
-            triage: None,
-            coverage: None,
-            volumes: &[],
-            fragmentation: &[],
-            lost_files: &[],
-        })
+        .finish("test", "fixture", Some(&ScanReport::default()))
         .expect("write the manifest");
 
     for path in [out.join("000000.jpg"), manifest] {
@@ -255,75 +255,68 @@ fn recovered_files_are_given_to_the_account_that_asked() {
     }
 }
 
-// The manifest join, at the size a whole-disk recovery reaches.
-
-/// Distinct digests, from a counter rather than from real content: these tests
-/// are about how a join scales, and hashing a quarter of a million payloads to
-/// find out would measure the hasher.
+/// Distinct digests, from a counter rather than from real content: the test
+/// below is about how a join scales, and hashing a quarter of a million
+/// payloads to find out would measure the hasher.
 fn nth_digest(index: u32) -> Digest {
     let mut bytes = [0_u8; Digest::LEN];
     bytes[..4].copy_from_slice(&index.to_be_bytes());
     Digest::new(bytes)
 }
 
-/// A store holding `count` records, with no file written for any of them.
-///
-/// `omit` records an artifact exactly as `save` does except for the bytes, so
-/// this builds the collection the annotation passes have to search without
-/// spending the measurement on the filesystem.
-fn store_of(dir: &std::path::Path, count: u32) -> Store {
-    let mut store = Store::create(dir, None).expect("create store");
-    let extents = [ByteRange::new(ByteOffset::new(0), 3)];
-    for index in 0..count {
-        store
-            .omit(
-                &artifact(&extents, 3, nth_digest(index)),
-                "below-size-floor",
-            )
-            .expect("record an omitted artifact");
-    }
-    store
-}
-
 #[test]
 fn annotating_scales_with_the_artifacts_rather_than_their_square() {
-    // Every annotation pass joins by content hash. A scan of a 1 TB disk
-    // writes hundreds of thousands of artifacts and annotates each of them
-    // three times, so a join that walks the records is the difference between
-    // a manifest written in a moment and one written in hours.
+    // Annotations are joined to records by content hash. A scan of a 1 TB disk
+    // writes hundreds of thousands of artifacts and annotates each of them, so
+    // a join that walks the records is the difference between a manifest
+    // written in a moment and one written in hours.
     let time = |count: u32| {
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut store = store_of(dir.path(), count);
-        // The order that costs a linear scan the most: annotation `k` belongs
-        // to record `k`, so a walk from the front never stops early.
-        let triage: Vec<manifest::TriageAnnotation> = (0..count)
-            .map(|index| manifest::TriageAnnotation {
-                sha256: nth_digest(index),
-                perceptual_hash: None,
-                near_duplicate_of: None,
-                label: Some("photograph".to_owned()),
-                decided_by: None,
-            })
-            .collect();
-        let runs: Vec<(Digest, u32)> = (0..count).map(|index| (nth_digest(index), 8)).collect();
-        let standings: Vec<(Digest, &str)> = (0..count)
-            .map(|index| (nth_digest(index), "dated"))
-            .collect();
+        let mut store = store_in(dir.path());
+        let found = finding(&[(0, 3)]);
+        for index in 0..count {
+            // Recorded exactly as a stored artifact is, except for the file:
+            // the measurement is not about the filesystem.
+            store
+                .omit(&artifact(&found, nth_digest(index)))
+                .expect("record an omitted artifact");
+        }
+        let report = ScanReport {
+            // The order that costs a linear scan the most: annotation `k`
+            // belongs to record `k`, so a walk from the front never stops
+            // early.
+            annotations: (0..count)
+                .map(|index| Annotation {
+                    sha256: nth_digest(index),
+                    standing: Standing::Dated,
+                    same_size_neighbours: Some(8),
+                    score: Some(TriageScore {
+                        label: TriageLabel::Photograph,
+                        decided_by: Decision::SensorTexture,
+                    }),
+                    perceptual_hash: None,
+                    near_duplicate_of: None,
+                })
+                .collect(),
+            ..ScanReport::default()
+        };
 
         let at = Instant::now();
-        store.annotate_triage(&triage);
-        store.annotate_same_size_runs(&runs);
-        store.annotate_standings(&standings);
+        store
+            .finish("test", "fixture", Some(&report))
+            .expect("write the manifest");
         let took = at.elapsed();
 
         // A join that found nothing would be the fastest of all. Every record
         // must actually carry what it was told.
-        let records = store.records();
+        let records = Manifest::read(dir.path()).expect("read back").artifacts;
         assert_eq!(records.len(), count as usize);
         assert!(
-            records.iter().all(|record| record.triage_label.is_some()
-                && record.same_size_neighbours == Some(8)
-                && record.standing.as_deref() == Some("dated")),
+            records.iter().all(
+                |record| record.triage_label == Some(TriageLabel::Photograph)
+                    && record.same_size_neighbours == Some(8)
+                    && record.standing == Some(Standing::Dated)
+            ),
             "an annotation did not reach the record it names"
         );
         took.as_secs_f64()

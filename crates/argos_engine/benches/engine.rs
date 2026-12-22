@@ -13,7 +13,7 @@ use std::io::Cursor;
 use argos_engine::carve::{self, Detector, Scratch, blocks, entropy, reassemble};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{self, Disk, Slice, photo_jpeg, sample};
-use argos_engine::triage::{self, Triage};
+use argos_engine::triage;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 /// Surface a whole-medium pass is measured over.
@@ -145,7 +145,7 @@ fn triage_of_one(c: &mut Criterion) {
         b.iter(|| triage::features(std::hint::black_box(&image)));
     });
     group.bench_function("label", |b| {
-        b.iter(|| Triage::decide(std::hint::black_box(&image)));
+        b.iter(|| triage::decide(std::hint::black_box(&image)));
     });
     group.bench_function("perceptual hash", |b| {
         b.iter(|| triage::perceptual_hash(std::hint::black_box(&image)));

@@ -1,390 +1,210 @@
 //! Where the volumes are: partition tables, and what earlier formats left.
 //!
-//! [`partition_tables`] reads the classic MBR (bootstrap, four 16-byte entries,
-//! `55 AA`) and the UEFI GPT (header at LBA 1, entry array, backup header at
-//! the last LBA). GPT headers are validated by signature and CRC32 before any
-//! field is trusted, and when the primary is damaged the backup is used, which
-//! is what recovers a wiped LBA 1.
+//! [`partition_tables`] lists what the medium says it holds now. A quick format
+//! overwrites a small region and nothing else, so the anchors of the filesystem
+//! before it survive elsewhere. [`scan_window`] looks for them at every sector
+//! and judges each by **internal consistency**, never by position. Candidates
+//! that overlap are all kept; later stages decide by what each one yields.
 //!
-//! A quick re-format overwrites a small metadata region and nothing else, so
-//! the anchors of the *previous* filesystem survive elsewhere on the medium.
-//! [`scan_window`] tests every sector boundary for NTFS boot sectors, `FILE`
-//! records and `INDX` buffers, ext superblocks, FAT and exFAT boot sectors,
-//! APFS container superblocks and btrfs superblocks, and validates each hit by
-//! **internal consistency**, never by position. Overlapping candidates are all
-//! kept; later stages decide by yield.
+//! Partition tables from the UEFI specification, chapter 5, which describes the
+//! older MBR as well.
 
 use std::io::{Read, Seek};
 
-use super::apfs::Apfs;
 use super::ext4::{Ext4, SUPERBLOCK_OFFSET};
 use super::fat::Fat;
 use super::ntfs::{self, Ntfs};
-use super::{Anchor, FsError, FsKind, Origin, Volume, btrfs, read_at, u16_le, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange};
+use super::{FsKind, Origin, Volume, apfs, btrfs, read_at, u32_le, u64_le};
+use crate::finding::{ByteOffset, ByteRange, MediumError};
 
-/// MBR boot signature at offset 510. Source: classic PC/AT layout.
-const MBR_BOOT_SIG: u16 = 0xAA55;
+/// The unit partition tables count in, and the finest step a volume can begin
+/// at.
+const SECTOR: usize = 512;
 
-/// Offset of the four MBR partition entries. Source: PC/AT MBR layout.
-const MBR_ENTRIES_AT: usize = 446;
+/// Most entries a GPT may state, and the largest each may be. The specification
+/// has 128 entries of 128 bytes and lets both grow (A-BOUNDED-ALLOC).
+const MAX_GPT_ENTRIES: usize = 1024;
+const MAX_GPT_ENTRY_BYTES: usize = 512;
 
-/// MBR partition type meaning "protective GPT". Source: UEFI spec §5.2.3.
-const MBR_TYPE_PROTECTIVE_GPT: u8 = 0xEE;
-
-/// GPT header signature. Source: UEFI spec §5.3.2.
-const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
-
-/// Sector size GPT structures are addressed in for this parser. GPT is
-/// LBA-addressed; 512 is the addressing unit of every raw image this tool
-/// ingests (4Kn devices arrive via the device HAL with real geometry later).
-const SECTOR: u64 = 512;
-
-/// Cap on GPT partition entries walked. The spec minimum reserve is 128
-/// entries; a corrupt count above 1024 is rejected rather than walked.
-const MAX_GPT_ENTRIES: u32 = 1024;
-
-/// Cap on the size of one GPT partition entry. The spec fixes 128 bytes and
-/// allows growth in future revisions; anything above one sector is a corrupt
-/// field, and without this bound `entry_count * entry_size` is medium-sized
-/// (A-BOUNDED-ALLOC).
-const MAX_GPT_ENTRY_BYTES: u32 = 512;
-
-/// A partition slot from MBR or GPT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Partition {
-    /// Byte range of the partition on the medium.
-    pub range: ByteRange,
-    /// Filesystem family hinted by the entry type, when recognizable.
-    pub kind_hint: Option<FsKind>,
-}
-
-/// Outcome of reading the partition tables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tables {
-    /// Partitions from the table that validated (GPT preferred over MBR).
-    pub partitions: Vec<Partition>,
-    /// Whether the *backup* GPT supplied the data because the primary failed
-    /// validation — itself evidence of damage worth reporting.
-    pub used_backup_gpt: bool,
-}
-
-/// Reads MBR and GPT (primary, then backup) from `src` of `len` bytes.
+/// The partitions a medium of `len` bytes lists: those of its GPT when its MBR
+/// says there is one, else the four an MBR has room for.
+///
+/// When the GPT header after the MBR fails its checks, the copy in the last
+/// sector is read instead.
 ///
 /// # Errors
 ///
-/// Fails only on I/O faults; corrupt or absent tables yield an empty result.
-pub fn partition_tables<R: Read + Seek>(src: &mut R, len: u64) -> Result<Tables, FsError> {
-    let mut buf = Vec::new();
-
-    // MBR at LBA 0.
-    if !read_at(src, 0, 512, &mut buf)? {
-        return Ok(Tables::default());
-    }
-    let Some(mbr) = parse_mbr(&buf) else {
-        return Ok(Tables::default());
-    };
-
-    let gpt_protective = mbr
-        .iter()
-        .any(|entry| entry.type_byte == MBR_TYPE_PROTECTIVE_GPT);
-
-    if gpt_protective {
-        // Primary GPT header at LBA 1.
-        if read_at(src, SECTOR, 512, &mut buf)?
-            && let Some(partitions) = parse_gpt(src, &buf.clone(), len)?
-        {
-            return Ok(Tables {
-                partitions,
-                used_backup_gpt: false,
-            });
-        }
-        // Backup GPT header at the last LBA.
-        let backup_at = len.saturating_sub(SECTOR);
-        if read_at(src, backup_at, 512, &mut buf)?
-            && let Some(partitions) = parse_gpt(src, &buf.clone(), len)?
-        {
-            return Ok(Tables {
-                partitions,
-                used_backup_gpt: true,
-            });
-        }
-        return Ok(Tables::default());
-    }
-
-    // Plain MBR partitions.
-    let partitions = mbr
-        .iter()
-        .filter(|entry| entry.type_byte != 0 && entry.sectors > 0)
-        .filter_map(|entry| {
-            let start = entry.start_lba.checked_mul(SECTOR)?;
-            let bytes = entry.sectors.checked_mul(SECTOR)?;
-            Some(Partition {
-                range: ByteRange::new(ByteOffset::new(start), bytes),
-                kind_hint: mbr_kind_hint(entry.type_byte),
-            })
-        })
-        .collect();
-    Ok(Tables {
-        partitions,
-        used_backup_gpt: false,
-    })
-}
-
-struct MbrEntry {
-    type_byte: u8,
-    start_lba: u64,
-    sectors: u64,
-}
-
-fn parse_mbr(sector: &[u8]) -> Option<Vec<MbrEntry>> {
-    if u16_le(sector, 510)? != MBR_BOOT_SIG {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(4);
-    for slot in 0..4 {
-        let base = MBR_ENTRIES_AT + slot * 16;
-        entries.push(MbrEntry {
-            type_byte: *sector.get(base + 4)?,
-            start_lba: u64::from(u32_le(sector, base + 8)?),
-            sectors: u64::from(u32_le(sector, base + 12)?),
-        });
-    }
-    Some(entries)
-}
-
-/// Filesystem hint from an MBR type byte; only types Argos recovers.
-fn mbr_kind_hint(type_byte: u8) -> Option<FsKind> {
-    match type_byte {
-        // FAT32 (CHS and LBA variants).
-        0x0B | 0x0C => Some(FsKind::Fat32),
-        // NTFS/exFAT share 0x07; the volume anchor disambiguates later.
-        0x07 => Some(FsKind::Ntfs),
-        // Linux native.
-        0x83 => Some(FsKind::Ext4),
-        _ => None,
-    }
-}
-
-/// Validates a GPT header and reads its entry array; `None` when anything
-/// fails validation (the caller then tries the backup header).
-fn parse_gpt<R: Read + Seek>(
+/// Fails only when the medium cannot be read; a corrupt or absent table lists
+/// nothing.
+pub fn partition_tables<R: Read + Seek>(
     src: &mut R,
-    header: &[u8],
     len: u64,
-) -> Result<Option<Vec<Partition>>, FsError> {
-    if header.get(..8).is_none_or(|sig| sig != GPT_SIGNATURE) {
-        return Ok(None);
-    }
-    let Some(fields) = GptHeader::parse(header) else {
-        return Ok(None);
-    };
-    if !fields.header_crc_ok(header) {
-        return Ok(None);
-    }
+) -> Result<Vec<ByteRange>, MediumError> {
+    /// Type of the one entry that covers a disk with a GPT.
+    const PROTECTIVE: u8 = 0xEE;
 
-    let Some(array_bytes) = fields
-        .entry_count
-        .checked_mul(fields.entry_size)
-        .map(u64::from)
-    else {
-        return Ok(None);
-    };
-    let Some(array_at) = fields.entries_lba.checked_mul(SECTOR) else {
-        return Ok(None);
-    };
-    if array_at.saturating_add(array_bytes) > len {
-        return Ok(None);
+    let mut mbr = Vec::new();
+    if !read_at(src, 0, SECTOR, &mut mbr)? || !mbr.ends_with(&[0x55, 0xAA]) {
+        return Ok(Vec::new());
     }
-    let Ok(array_len) = usize::try_from(array_bytes) else {
-        return Ok(None);
-    };
-
-    let mut array = Vec::new();
-    if !read_at(src, array_at, array_len, &mut array)? {
-        return Ok(None);
-    }
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&array);
-    if crc.finalize() != fields.array_crc {
-        return Ok(None);
-    }
-
-    let entry_size = fields.entry_size as usize;
-    let mut partitions = Vec::new();
-    for entry in array.chunks_exact(entry_size) {
-        // A zero type GUID marks an unused slot. Source: UEFI spec §5.3.3.
-        if entry
-            .get(..16)
-            .is_none_or(|guid| guid.iter().all(|&b| b == 0))
-        {
-            continue;
+    let (entries, _) = mbr[446..510].as_chunks::<16>();
+    if entries.iter().any(|entry| entry[4] == PROTECTIVE) {
+        for at in [SECTOR as u64, len.saturating_sub(SECTOR as u64)] {
+            if let Some(partitions) = read_gpt(src, at, len)? {
+                return Ok(partitions);
+            }
         }
-        let (Some(first), Some(last)) = (u64_le(entry, 32), u64_le(entry, 40)) else {
-            continue;
-        };
-        if last < first {
-            continue;
-        }
-        let (Some(start), Some(bytes)) = (
-            first.checked_mul(SECTOR),
-            (last - first)
-                .checked_add(1)
-                .and_then(|s| s.checked_mul(SECTOR)),
-        ) else {
-            continue;
-        };
-        partitions.push(Partition {
-            range: ByteRange::new(ByteOffset::new(start), bytes),
-            kind_hint: None,
-        });
+        return Ok(Vec::new());
     }
-    Ok(Some(partitions))
+    let used = entries.iter().filter(|entry| entry[4] != 0);
+    let partitions = used.filter_map(|entry| {
+        let (first, count) = (u32_le(entry, 8)?, u32_le(entry, 12)?);
+        sectors(first.into(), count.into())
+    });
+    Ok(partitions.collect())
 }
 
-struct GptHeader {
-    entries_lba: u64,
-    entry_count: u32,
-    entry_size: u32,
-    array_crc: u32,
-    header_size: u32,
-    header_crc: u32,
+/// The partitions of the GPT whose header lies at `at`. `None` when a checksum
+/// or a bound of the header, or the checksum of its entries, does not hold.
+fn read_gpt<R: Read + Seek>(
+    src: &mut R,
+    at: u64,
+    len: u64,
+) -> Result<Option<Vec<ByteRange>>, MediumError> {
+    let mut raw = Vec::new();
+    if !read_at(src, at, SECTOR, &mut raw)? {
+        return Ok(None);
+    }
+    let Some(array) = EntryArray::parse(&raw) else {
+        return Ok(None);
+    };
+    let fits = array.start.saturating_add(array.len as u64) <= len;
+    if !fits
+        || !read_at(src, array.start, array.len, &mut raw)?
+        || crc32fast::hash(&raw) != array.crc
+    {
+        return Ok(None);
+    }
+    let entries = raw.chunks_exact(array.entry_bytes);
+    Ok(Some(entries.filter_map(gpt_partition).collect()))
 }
 
-impl GptHeader {
+/// Where a GPT header says its entries lie.
+struct EntryArray {
+    start: u64,
+    len: usize,
+    entry_bytes: usize,
+    crc: u32,
+}
+
+impl EntryArray {
     fn parse(header: &[u8]) -> Option<Self> {
-        let header_size = u32_le(header, 12)?;
-        // The spec fixes the header between 92 bytes and one sector.
-        if !(92..=512).contains(&header_size) {
+        let size = u32_le(header, 12)? as usize;
+        if !header.starts_with(b"EFI PART") || !(92..=SECTOR).contains(&size) {
             return None;
         }
-        let entry_count = u32_le(header, 80)?;
-        let entry_size = u32_le(header, 84)?;
-        // Entry size is 128 per spec; tolerate larger powers of two only.
-        if entry_count > MAX_GPT_ENTRIES
-            || !entry_size.is_power_of_two()
-            || !(128..=MAX_GPT_ENTRY_BYTES).contains(&entry_size)
+        // The header is summed with its own checksum as zero.
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(header.get(..16)?);
+        crc.update(&[0; 4]);
+        crc.update(header.get(20..size)?);
+        if crc.finalize() != u32_le(header, 16)? {
+            return None;
+        }
+        let entries = u32_le(header, 80)? as usize;
+        let entry_bytes = u32_le(header, 84)? as usize;
+        if entries > MAX_GPT_ENTRIES
+            || !(128..=MAX_GPT_ENTRY_BYTES).contains(&entry_bytes)
+            || !entry_bytes.is_power_of_two()
         {
             return None;
         }
         Some(Self {
-            entries_lba: u64_le(header, 72)?,
-            entry_count,
-            entry_size,
-            array_crc: u32_le(header, 88)?,
-            header_size,
-            header_crc: u32_le(header, 16)?,
+            start: u64_le(header, 72)?.checked_mul(SECTOR as u64)?,
+            len: entries * entry_bytes,
+            entry_bytes,
+            crc: u32_le(header, 88)?,
         })
-    }
-
-    /// CRC32 over the header with its own CRC field zeroed (UEFI §5.3.2).
-    fn header_crc_ok(&self, header: &[u8]) -> bool {
-        let Ok(size) = usize::try_from(self.header_size) else {
-            return false;
-        };
-        let Some(bytes) = header.get(..size) else {
-            return false;
-        };
-        let mut zeroed = bytes.to_vec();
-        zeroed[16..20].fill(0);
-        let mut crc = crc32fast::Hasher::new();
-        crc.update(&zeroed);
-        crc.finalize() == self.header_crc
     }
 }
 
-/// Sector granularity of the sweep. Volume anchors are always sector-aligned;
-/// stepping by 512 bytes is what makes a whole-surface sweep affordable.
-const STEP_BYTES: u64 = 512;
+/// The partition in one GPT entry. A type of all zeros marks an unused one.
+fn gpt_partition(entry: &[u8]) -> Option<ByteRange> {
+    if entry.get(..16)? == [0; 16] {
+        return None;
+    }
+    let (first, last) = (u64_le(entry, 32)?, u64_le(entry, 40)?);
+    sectors(first, last.checked_sub(first)?.checked_add(1)?)
+}
 
-/// Bytes read per sweep window. 1 MiB keeps the sweep in large sequential
-/// reads while the window buffer stays small.
-const WINDOW_BYTES: usize = 1024 * 1024;
+/// The bytes of `count` sectors from `first` on, unless there are none or no
+/// offset reaches them.
+fn sectors(first: u64, count: u64) -> Option<ByteRange> {
+    let start = first.checked_mul(SECTOR as u64)?;
+    let len = count.checked_mul(SECTOR as u64)?;
+    (len > 0).then(|| ByteRange::new(ByteOffset::new(start), len))
+}
 
-/// Overlap a caller must carry between consecutive [`scan_window`] buffers.
+/// How much consecutive windows given to [`scan_window`] must share.
 ///
-/// It is the largest structure a validator inspects (an APFS block), so an
-/// anchor straddling a buffer boundary is still whole in the next one. Feeding
-/// disjoint buffers silently loses the anchors on those boundaries.
+/// It is the largest anchor there is, a 4 KiB superblock, so one that straddles
+/// the end of a window is whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
-/// Cap on volume anchors one sweep reports.
-///
-/// A medium can hold a crafted superblock at every sector; without a ceiling
-/// the sweep's own result set would exhaust memory before anything could be
-/// reported (A-BOUNDED-ALLOC). Real media hold a handful of volumes, so a
-/// sweep that reaches this has found a pattern, not a disk.
+/// Bytes of an `INDX` buffer read for its slack: the default size of one, and
+/// the first part, where the entries are, of a larger one.
+const INDEX_BUFFER_BYTES: u64 = 4096;
+
+/// Most volumes, and most regions of each NTFS kind, one sweep reports. A disk
+/// has a handful and a crafted one an anchor in every sector (A-BOUNDED-ALLOC).
 const MAX_VOLUMES: usize = 4096;
+const MAX_REGIONS: usize = 65_536;
 
-/// Cap on orphaned `FILE`-record regions one sweep reports. Adjacent records
-/// coalesce into runs, so this bounds genuinely scattered residue.
-const MAX_RECORD_REGIONS: usize = 65_536;
-
-/// Everything one sweep located.
+/// What a sweep of the surface found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sweep {
-    /// Volumes found, current and residual.
+    /// Volumes, current and residual.
     pub volumes: Vec<Volume>,
-    /// Regions holding orphaned NTFS `FILE` records, in ascending order.
-    /// Hand these to [`ntfs::orphan_scan`] with the geometry of the
-    /// volume they belong to.
+    /// Regions of NTFS file records, for [`Ntfs::orphan_scan`].
     pub ntfs_records: Vec<ByteRange>,
-    /// Regions holding NTFS `INDX` directory index buffers, whose slack names
-    /// files a directory no longer lists.
+    /// NTFS index buffers, whose slack names files a directory no longer lists.
     pub ntfs_indexes: Vec<ByteRange>,
 }
 
 impl Sweep {
-    /// Appends everything `other` found; call [`Sweep::normalize`] afterwards.
-    ///
-    /// This is how the results of windows scanned out of order — by parallel
-    /// workers, say — become one sweep.
+    /// Adds what other windows held. [`Sweep::normalize`] follows the last one.
     pub fn merge(&mut self, other: Self) {
         self.volumes.extend(other.volumes);
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_indexes.extend(other.ntfs_indexes);
     }
 
-    /// Orders both result lists, drops the duplicates that window overlap
-    /// produces, and coalesces adjacent `FILE`-record regions into runs.
+    /// Orders every list, so that windows scanned in any order give one result,
+    /// drops what two windows both saw, and joins the record regions that touch.
     pub fn normalize(&mut self) {
         self.volumes
-            .sort_by_key(|volume| (volume.range.start, volume.range.len));
+            .sort_unstable_by_key(|volume| (volume.range, volume.kind, volume.allocation_bytes));
         self.volumes.dedup();
-
-        self.ntfs_records
-            .sort_by_key(|region| (region.start, region.len));
-        self.ntfs_records.dedup();
-        let merged = self.ntfs_records.drain(..).fold(
-            Vec::<ByteRange>::new(),
-            |mut runs: Vec<ByteRange>, region| {
-                match runs.last_mut() {
-                    // Adjacent or overlapping: extend the run to the furthest end.
-                    Some(last)
-                        if last.end().map(ByteOffset::get) >= Some(region.start.get())
-                            && last.start <= region.start =>
-                    {
-                        let end = last
-                            .end_saturating()
-                            .get()
-                            .max(region.end_saturating().get());
-                        last.len = end.saturating_sub(last.start.get());
-                    }
-                    _ => runs.push(region),
-                }
-                runs
-            },
-        );
-        self.ntfs_records = merged;
+        self.ntfs_indexes.sort_unstable();
+        self.ntfs_indexes.dedup();
+        self.ntfs_records.sort_unstable();
+        self.ntfs_records.dedup_by(|next, last| {
+            let touch = next.start <= last.end_saturating();
+            if touch {
+                let end = last.end_saturating().max(next.end_saturating());
+                last.len = end.get() - last.start.get();
+            }
+            touch
+        });
     }
 
-    /// Re-labels as [`Origin::Current`] every volume whose start matches one
-    /// of the ranges the current partition table lists.
+    /// Marks as [`Origin::Current`] every volume that begins where one of the
+    /// partitions in `current` does.
     pub fn mark_current(&mut self, current: &[ByteRange]) {
         for volume in &mut self.volumes {
             if current
                 .iter()
-                .any(|range| range.start == volume.range.start)
+                .any(|partition| partition.start == volume.range.start)
             {
                 volume.origin = Origin::Current;
             }
@@ -392,225 +212,86 @@ impl Sweep {
     }
 }
 
-/// Sweeps `src` (of `len` bytes) for filesystem anchors.
+/// Looks for anchors at every sector of `window`, and adds them to `out`.
 ///
-/// Anchors matching a volume already listed in `current` are reported as
-/// [`Origin::Current`]; everything else is [`Origin::Residual`].
+/// `start` is where the window begins on the medium, and `medium_len` is what
+/// bounds the length an anchor may claim. Consecutive windows must share
+/// [`WINDOW_OVERLAP_BYTES`]. Volumes are added as [`Origin::Residual`].
 ///
-/// # Errors
-///
-/// Fails only on I/O faults.
-pub fn sweep<R: Read + Seek>(
-    src: &mut R,
-    len: u64,
-    current: &[ByteRange],
-) -> Result<Sweep, FsError> {
-    let mut window = Vec::new();
-    let mut found = Sweep::default();
-    let mut pos = 0_u64;
-
-    while pos < len {
-        let want = usize::try_from((len - pos).min(WINDOW_BYTES as u64)).unwrap_or(WINDOW_BYTES);
-        if !read_at(src, pos, want, &mut window)? {
-            // A short read at the tail still yields whatever was readable.
-            if window.is_empty() {
-                break;
-            }
-        }
-        if !scan_window(&window, ByteOffset::new(pos), len, &mut found) {
-            break;
-        }
-        if pos + want as u64 >= len {
-            break;
-        }
-        pos += (want - WINDOW_OVERLAP_BYTES) as u64;
-    }
-
-    found.mark_current(current);
-    found.normalize();
-    Ok(found)
-}
-
-/// Tests every sector boundary in `window` for anchors, appending to `out`.
-///
-/// `start` is the absolute position of `window[0]` and `medium_len` bounds
-/// what an anchor may claim. Consecutive windows must overlap by
-/// [`WINDOW_OVERLAP_BYTES`]; the resulting duplicates are removed by
-/// [`Sweep::normalize`], which the caller runs once at the end.
-///
-/// Volumes are appended with [`Origin::Residual`]; [`Sweep::mark_current`]
-/// re-labels the ones the current partition table also lists.
-///
-/// Returns `false` once `MAX_VOLUMES` or `MAX_RECORD_REGIONS` is reached,
-/// meaning the sweep stopped early and its result is incomplete.
+/// Returns `false` once `out` is full, which means the sweep is incomplete.
 pub fn scan_window(window: &[u8], start: ByteOffset, medium_len: u64, out: &mut Sweep) -> bool {
-    let step = usize::try_from(STEP_BYTES).unwrap_or(512);
-    let mut at = 0_usize;
-    while at + 512 <= window.len() {
+    for end in (SECTOR..=window.len()).step_by(SECTOR) {
         if out.volumes.len() >= MAX_VOLUMES
-            || out.ntfs_records.len() >= MAX_RECORD_REGIONS
-            || out.ntfs_indexes.len() >= MAX_RECORD_REGIONS
+            || out.ntfs_records.len() >= MAX_REGIONS
+            || out.ntfs_indexes.len() >= MAX_REGIONS
         {
             return false;
         }
-        let absolute = start.get().saturating_add(at as u64);
-        match anchor_at(&window[at..], absolute, medium_len) {
-            Some(Anchor::Volume(_)) => {
-                if let Some(volume) = volume_at(&window[at..], absolute, medium_len) {
-                    out.volumes.push(volume);
-                }
-            }
-            Some(Anchor::NtfsRecord) => push_record_region(&mut out.ntfs_records, absolute),
-            Some(Anchor::NtfsIndex) => out.ntfs_indexes.push(ByteRange::new(
-                ByteOffset::new(absolute),
-                INDEX_BUFFER_BYTES,
-            )),
-            None => {}
+        let sector = end - SECTOR;
+        let raw = &window[sector..];
+        let at = start.get().saturating_add(sector as u64);
+        if let Some(volume) = volume_at(raw, at, medium_len) {
+            out.volumes.push(volume);
+        } else if ntfs::is_plausible_record(raw) {
+            push_record(&mut out.ntfs_records, at);
+        } else if ntfs::is_index(raw) {
+            let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
+            out.ntfs_indexes.push(buffer);
         }
-        at += step;
     }
     true
 }
 
-/// Bytes of one `INDX` buffer read for its slack.
-///
-/// The default index-allocation unit; a larger one simply yields the first
-/// part of it, which is where the entries are.
-const INDEX_BUFFER_BYTES: u64 = 4096;
-
-/// Extends the last record region when adjacent, so a run of orphaned
-/// records becomes one range instead of thousands.
-fn push_record_region(regions: &mut Vec<ByteRange>, at: u64) {
-    let record = u64::from(ntfs::DEFAULT_RECORD_SIZE);
-    if let Some(last) = regions.last_mut()
-        && last.end().map(ByteOffset::get) == Some(at)
-    {
-        last.len += record;
-    } else {
-        regions.push(ByteRange::new(ByteOffset::new(at), record));
+/// Adds the record at `at`, to the last region when it begins where that ends.
+fn push_record(regions: &mut Vec<ByteRange>, at: u64) {
+    let len = u64::from(ntfs::DEFAULT_RECORD_SIZE);
+    match regions.last_mut() {
+        Some(last) if last.end_saturating().get() == at => last.len += len,
+        _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),
     }
 }
 
-/// Tests one sector-aligned position for any known anchor.
+/// The volume whose boot sector or superblock `raw` begins with, at `at`.
 ///
-/// `window` starts at absolute offset `at`; `medium_len` bounds what an
-/// anchor may claim.
-fn anchor_at(window: &[u8], at: u64, medium_len: u64) -> Option<Anchor> {
-    if let Some(volume) = volume_at(window, at, medium_len) {
-        return Some(Anchor::Volume(volume.kind));
+/// Every reader tests its signature first, because this runs at each sector of
+/// the medium.
+fn volume_at(raw: &[u8], at: u64, medium_len: u64) -> Option<Volume> {
+    // A size is the volume's own claim, and none reaches past the medium.
+    let volume = |kind, start: u64, bytes: u64, allocation_bytes| Volume {
+        kind,
+        origin: Origin::Residual,
+        range: ByteRange::new(
+            ByteOffset::new(start),
+            bytes.min(medium_len.saturating_sub(start)),
+        ),
+        allocation_bytes,
+    };
+    let here = ByteOffset::new(at);
+    if let Some(fs) = Ntfs::from_boot_sector(raw, here) {
+        return Some(volume(FsKind::Ntfs, at, fs.volume_bytes, fs.cluster_bytes));
     }
-    // An orphaned MFT record: the primary NTFS residue after a re-format,
-    // recognised by its signature plus a verifiable fixup array.
-    if window.get(..4) == Some(NTFS_RECORD_MAGIC) && ntfs::is_plausible_record(window) {
-        return Some(Anchor::NtfsRecord);
+    if let Some(fs) = Fat::from_boot_sector(raw, here) {
+        return Some(volume(fs.kind, at, fs.volume_bytes, fs.cluster_bytes));
     }
-    // A directory index buffer. Its slack keeps the names of entries the
-    // directory has removed, which is how a deleted file can still be named
-    // when nothing else about it survived.
-    if window.get(..4) == Some(NTFS_INDEX_MAGIC) {
-        return Some(Anchor::NtfsIndex);
-    }
-    None
-}
-
-/// `FILE` record signature. Source: NTFS file-record layout.
-const NTFS_RECORD_MAGIC: &[u8; 4] = b"FILE";
-
-/// `INDX` buffer signature. Source: NTFS index-buffer layout.
-const NTFS_INDEX_MAGIC: &[u8; 4] = b"INDX";
-
-/// Tests one sector-aligned position for a volume anchor.
-///
-/// `medium_len` caps reported volume lengths so a corrupt size field cannot
-/// claim past the medium.
-#[must_use]
-pub fn volume_at(window: &[u8], at: u64, medium_len: u64) -> Option<Volume> {
-    let remaining = medium_len.saturating_sub(at);
-
-    if let Some(ntfs) = Ntfs::from_boot_sector(window, ByteOffset::new(at)) {
-        return Some(Volume {
-            kind: FsKind::Ntfs,
-            range: ByteRange::new(ByteOffset::new(at), ntfs.volume_bytes.min(remaining)),
-            origin: Origin::Residual,
-            allocation_bytes: ntfs.cluster_bytes,
-        });
-    }
-    if let Some(fat) = Fat::from_boot_sector(window, ByteOffset::new(at)) {
-        return Some(Volume {
-            kind: fat.kind,
-            // The volume's own total-sector count, capped at the medium; a
-            // default of "the rest of the disk" would fabricate its size.
-            range: ByteRange::new(ByteOffset::new(at), fat.volume_bytes.min(remaining)),
-            origin: Origin::Residual,
-            allocation_bytes: fat.cluster_bytes,
-        });
-    }
-    // An ext superblock sits 1024 bytes into its volume, so a hit here means
-    // the volume starts one kibibyte earlier.
-    if let Some(volume_start) = at.checked_sub(SUPERBLOCK_OFFSET)
-        && let Some(ext) = Ext4::from_superblock(window, ByteOffset::new(volume_start))
+    if let Some(start) = at.checked_sub(SUPERBLOCK_OFFSET)
+        && let Some(fs) = Ext4::from_superblock(raw, ByteOffset::new(start))
     {
-        // A block count that overflows its own byte size is corrupt: report
-        // the anchor with no claimed length rather than inventing one.
-        let bytes = ext.block_count.checked_mul(ext.block_bytes).unwrap_or(0);
-        return Some(Volume {
-            kind: FsKind::Ext4,
-            range: ByteRange::new(
-                ByteOffset::new(volume_start),
-                bytes.min(medium_len.saturating_sub(volume_start)),
-            ),
-            origin: Origin::Residual,
-            allocation_bytes: ext.block_bytes,
-        });
+        // A size that overflows is corrupt, and then none is claimed.
+        let bytes = fs.block_count.checked_mul(fs.block_bytes).unwrap_or(0);
+        return Some(volume(FsKind::Ext4, start, bytes, fs.block_bytes));
     }
-    // The magic test comes first: the full container parse stages a block and
-    // verifies a checksum, and this runs at every sector of the medium.
-    if window.len() >= 4096
-        && super::apfs::has_container_magic(window)
-        && let Some(container) = apfs_container_bytes(window)
-    {
-        return Some(Volume {
-            kind: FsKind::Apfs,
-            range: ByteRange::new(ByteOffset::new(at), container.min(remaining)),
-            origin: Origin::Residual,
-            allocation_bytes: apfs_block_bytes(window).unwrap_or(0),
-        });
+    let block = raw.get(..WINDOW_OVERLAP_BYTES)?;
+    if let Some((block_bytes, bytes)) = apfs::container_bytes(block) {
+        return Some(volume(FsKind::Apfs, at, bytes, block_bytes));
     }
-    // A btrfs superblock records which of its four fixed copies it is, so an
-    // anchor fixes the volume's start rather than merely suggesting it: a
-    // mirror 64 MiB in still names the volume it belongs to, even when the
-    // primary was what a later format overwrote. The magic test guards the
-    // checksum for the same reason it guards the APFS parse.
-    if window.len() >= 4096
-        && btrfs::has_superblock_magic(window)
-        && let Some(found) = btrfs::from_superblock(window, ByteOffset::new(at))
-    {
-        let start = found.volume_offset.get();
-        return Some(Volume {
-            kind: FsKind::Btrfs,
-            range: ByteRange::new(
-                found.volume_offset,
-                found.total_bytes.min(medium_len.saturating_sub(start)),
-            ),
-            origin: Origin::Residual,
-            allocation_bytes: found.sector_bytes,
-        });
-    }
-    None
-}
-
-/// Container size in bytes when `window` starts with a checksum-valid `NXSB`.
-///
-/// Validation (magic, Fletcher-64, block-size sanity) lives in the container
-/// parser; the sweep reuses it rather than duplicating the checks.
-fn apfs_block_bytes(window: &[u8]) -> Option<u64> {
-    let mut cursor = std::io::Cursor::new(window);
-    let container = Apfs::open(&mut cursor, ByteOffset::new(0)).ok()??;
-    Some(container.block_bytes)
-}
-
-fn apfs_container_bytes(window: &[u8]) -> Option<u64> {
-    let mut cursor = std::io::Cursor::new(window);
-    let container = Apfs::open(&mut cursor, ByteOffset::new(0)).ok()??;
-    container.total_bytes
+    // A btrfs superblock says which of its copies it is, and so where its volume
+    // begins, even when the first copy was what a later format overwrote.
+    let fs = btrfs::from_superblock(block, here)?;
+    let start = fs.volume_offset.get();
+    Some(volume(
+        FsKind::Btrfs,
+        start,
+        fs.total_bytes,
+        fs.sector_bytes,
+    ))
 }

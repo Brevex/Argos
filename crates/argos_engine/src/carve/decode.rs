@@ -76,7 +76,7 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    /// How much the row at `row` stands out from the picture around it.
+    /// How much the worst of `rows` stands out from the picture around it.
     ///
     /// This is the stitch-row measure the reassembly spec calls for, and it is
     /// what a whole-frame average cannot do. Two photographs from one camera
@@ -87,27 +87,17 @@ impl Decoded {
     ///
     /// The result is the seam's row difference over the median row difference
     /// **of the frame's other block-boundary rows**, so a seamless frame scores
-    /// `1.0` whatever its content and whatever it was quantized with. `None`
-    /// when the row is not in the frame or the frame holds too few block
-    /// boundaries to have a median.
-    ///
-    /// The comparison set is block boundaries rather than every row because a
+    /// `1.0` whatever its content and whatever it was quantized with. The
+    /// comparison is with block boundaries rather than with every row because a
     /// seam always lands on one, and JPEG quantizes each 8x8 block
     /// independently: the step between two blocks is larger than the step
     /// inside one, by a factor that follows the encoder's quality setting and
-    /// was measured to range over 7x across a fixture sweep. Against a median
-    /// over all rows that factor lands in the score, so one threshold means
-    /// different things on a lightly and a heavily compressed frame.
-    /// Every splice is judged against one measurement of the frame, because the
-    /// comparison set is a property of the frame and not of the splice: the
-    /// same block-boundary rows serve every seam in it. Measuring them once per
-    /// seam instead reads the whole luma plane again for each — on a
-    /// twelve-megapixel frame that is several hundred rows of four thousand
-    /// columns, repeated for every join an assembly has.
+    /// was measured to range over 7x across a fixture sweep.
     ///
-    /// `None` when any of `rows` cannot be judged: an assembly is only a file
-    /// when every one of its joins holds, so a seam that cannot be measured is
-    /// a reason to refuse it, never to leave it out of the answer.
+    /// `None` when any of `rows` cannot be judged — it is not in the frame, or
+    /// the frame has too few block boundaries to have a median. An assembly is
+    /// only a file when every one of its joins holds, so a seam that cannot be
+    /// measured is a reason to refuse it, never to leave it out of the answer.
     #[must_use]
     pub(super) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
         let width = self.width as usize;
@@ -150,17 +140,15 @@ impl Decoded {
         Some(worst)
     }
 
-    /// Median absolute luminance difference between row `row` and the one
-    /// above, over the row's columns.
+    /// Absolute luminance difference between row `row` and the one above,
+    /// averaged over the middle half of the row's columns.
     ///
-    /// Median rather than mean because the two things this has to tell apart
-    /// differ in how many columns they touch. An edge in the picture is
-    /// somewhere: it raises the difference in the columns it crosses and
-    /// leaves the rest alone. A splice is everywhere: the coefficients after it
-    /// are decoded against the wrong predecessor, so every column of the row
-    /// moves. A mean cannot separate a large local change from a small global
-    /// one; a median answers the question that matters, which is whether most
-    /// of the row moved.
+    /// The two things this has to tell apart differ in how many columns they
+    /// touch. An edge in the picture is somewhere: it raises the difference in
+    /// the columns it crosses, which land in the top quarter and are left out.
+    /// A splice is everywhere, so it moves the middle too. A plain mean cannot
+    /// separate a large local change from a small global one, and a median
+    /// takes too few values to resolve a frame of low contrast.
     fn row_difference(&self, row: usize) -> Option<f32> {
         let width = self.width as usize;
         let above = self.luma.get((row - 1) * width..row * width)?;
@@ -174,10 +162,6 @@ impl Decoded {
             return None;
         }
         differences.sort_unstable();
-        // Trimmed mean over the middle half: an edge in the picture lands in
-        // the top tail and is trimmed away, while a splice moves every column
-        // and therefore moves the middle too. Continuous where a bare median
-        // is not, so a low-contrast frame still resolves.
         let quarter = differences.len() / 4;
         let middle = differences.get(quarter..differences.len() - quarter)?;
         if middle.is_empty() {
@@ -190,45 +174,6 @@ impl Decoded {
         )]
         let mean = total as f32 / middle.len() as f32;
         Some(mean)
-    }
-
-    /// Mean absolute luminance difference between vertically adjacent pixels,
-    /// scaled to 0.0..=1.0.
-    ///
-    /// This is the pixel-boundary smoothness term the reassembly graph is
-    /// weighted by: a correct assembly is a photograph, where rows resemble
-    /// the row above; a wrong one has a seam where the splice landed, and its
-    /// remaining rows are decoded from mismatched coefficients, which raises
-    /// this sharply. Lower is smoother, so lower is better.
-    #[must_use]
-    pub fn roughness(&self) -> f32 {
-        let width = self.width as usize;
-        if width == 0 || self.height < 2 {
-            return 1.0;
-        }
-        let mut total = 0_u64;
-        let mut counted = 0_u64;
-        for row in 1..self.height as usize {
-            let (Some(above), Some(here)) = (
-                self.luma.get((row - 1) * width..row * width),
-                self.luma.get(row * width..(row + 1) * width),
-            ) else {
-                break;
-            };
-            for (a, b) in above.iter().zip(here) {
-                total += u64::from(a.abs_diff(*b));
-                counted += 1;
-            }
-        }
-        if counted == 0 {
-            return 1.0;
-        }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a mean of byte differences needs no more than f32 precision"
-        )]
-        let mean = total as f32 / counted as f32;
-        (mean / 255.0).clamp(0.0, 1.0)
     }
 }
 
@@ -273,14 +218,11 @@ pub fn decode_rgba(format: Format, bytes: &[u8]) -> Option<PixelImage> {
         Format::Jpeg => jpeg_rgba(bytes)?,
         Format::Png => png_rgba(bytes)?,
     };
-    let pixels = affordable(width, height)?;
-    let expected = usize::try_from(pixels.checked_mul(PixelImage::BYTES_PER_PIXEL as u64)?).ok()?;
     // An output that does not match its own header is a decoder disagreement
     // over hostile input; refuse it rather than construct a lying image.
-    if rgba.len() != expected {
-        return None;
-    }
-    Some(PixelImage::new(width, height, rgba))
+    let pixels = u64::from(width) * u64::from(height);
+    (rgba.len() as u64 == pixels * PixelImage::BYTES_PER_PIXEL as u64)
+        .then(|| PixelImage::new(width, height, rgba))
 }
 
 /// The frame dimensions `bytes` declares, without decoding a pixel of it.
@@ -304,14 +246,15 @@ pub fn dimensions(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// The pixel count of a `width` by `height` frame, when it is one this module
-/// will materialize.
+/// A frame as a decoder states it, when it is one this module will materialize.
 ///
-/// `None` for an empty frame, one whose dimensions overflow, or one past
-/// [`MAX_RGBA_PIXELS`].
-fn affordable(width: u32, height: u32) -> Option<u64> {
+/// `None` for an empty frame or one past [`MAX_RGBA_PIXELS`].
+fn affordable((width, height): (usize, usize)) -> Option<(u32, u32)> {
+    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     let pixels = u64::from(width).checked_mul(u64::from(height))?;
-    (pixels > 0 && pixels <= MAX_RGBA_PIXELS).then_some(pixels)
+    (1..=MAX_RGBA_PIXELS)
+        .contains(&pixels)
+        .then_some((width, height))
 }
 
 /// Decodes a JPEG to interleaved RGBA.
@@ -342,11 +285,7 @@ fn jpeg_decoder(bytes: &[u8]) -> JpegDecoder<std::io::Cursor<&[u8]>> {
 /// it, so the area check happens before the decoder allocates.
 fn jpeg_frame(decoder: &mut JpegDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
-    let (width, height) = decoder.dimensions()?;
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    affordable(width, height)?;
-    Some((width, height))
+    affordable(decoder.dimensions()?)
 }
 
 /// A PNG decoder over `bytes`, bounded the way this module bounds every decode.
@@ -366,11 +305,7 @@ fn png_decoder(bytes: &[u8]) -> zune_png::PngDecoder<std::io::Cursor<&[u8]>> {
 /// declares is checked before `decode_raw` sizes a buffer from it.
 fn png_frame(decoder: &mut zune_png::PngDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
-    let (width, height) = decoder.dimensions()?;
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    affordable(width, height)?;
-    Some((width, height))
+    affordable(decoder.dimensions()?)
 }
 
 /// Decodes a PNG and expands whatever colorspace it stored to RGBA.
@@ -445,7 +380,7 @@ pub fn decode_jpeg_luma(bytes: &[u8]) -> Option<Decoded> {
     }
     // Strict mode is the whole point. Left lenient, the decoder pads a
     // truncated or spliced scan with flat grey and returns success — and flat
-    // grey is *smooth*, so it would sail through the roughness check as well.
+    // grey is *smooth*, so it would sail through the seam check as well.
     // Strict makes a stream that does not match its own frame an error, which
     // is what turns "decoded" into evidence.
     let options = DecoderOptions::default()
