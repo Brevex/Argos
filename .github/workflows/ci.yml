@@ -124,15 +124,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Triage is deterministic statistics, and every threshold in it is a
-      # number on a scale. This runs the harness that derives them, over a
-      # range of the corpus generator disjoint from the one that grades them,
-      # so a change to a rule shows its distributions in the log rather than
-      # being taken on trust (A-EVAL-GATED).
+      # Every threshold of the triage lies between what photographs and assets
+      # measure, over a range of the generated corpus that the test of the
+      # labels never sees. The workspace's own lane asserts it; this one keeps
+      # the figures in the log, where a change to a rule shows what it moved
+      # (A-EVAL-GATED).
       - name: The thresholds' distributions are recorded
         run: >
-          cargo test -p argos_engine --features test-util --test thresholds
-          -- --ignored --nocapture
+          cargo test -p argos_engine --test triage thresholds -- --nocapture
 
   shell:
     # `argos_ui` is excluded from the engine's workspace, so nothing above

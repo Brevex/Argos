@@ -18,9 +18,8 @@
 //!
 //! The photographs are real evidence and not this project's to commit, so the
 //! harness reads them from `ARGOS_REPLAY_CORPUS`: a directory of whole `.jpg`
-//! files a scan already wrote. Without that variable it reports what it needs
-//! and exits, the way `corpus_recall.rs` does — an absent corpus is a corpus
-//! that was not supplied.
+//! files a scan already wrote. Without that variable it says what it needs and
+//! exits.
 //!
 //! # Reading the numbers
 //!

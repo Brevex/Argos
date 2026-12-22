@@ -162,22 +162,16 @@ const TRANSPARENT_ASSET_FRACTION: f32 = 0.02;
 /// Never sufficient on its own — see [`PALETTE_LUMA_ASSET_MAX`].
 const PALETTE_ASSET_MAX: u32 = 256;
 
-/// Distinct-luminance ceiling the palette rule additionally requires.
+/// Luminance levels under which the palette rule may fire.
 ///
-/// The colour count is quantized to five bits per channel, so a *greyscale*
-/// image can never exceed 32 distinct colours however rich it is — which
-/// would make every black-and-white photograph fail the colour test by
-/// construction, and a monochrome photograph is exactly the kind of evidence
-/// that must not be short-circuited away from the model. Distinct 8-bit luma
-/// levels are counted unquantized alongside it, and both have to be small
-/// before the rule fires.
+/// Colours are counted at five bits per channel, so a greyscale image never has
+/// more than 32 however rich it is, and by colours alone every black-and-white
+/// photograph would be an asset. Luminance is counted at all eight bits, and
+/// both counts have to be small.
 ///
-/// Measured over the eval corpus: the least varied photograph of any slice,
-/// greyscale included, uses 71 distinct luma levels; the most varied
-/// synthetic asset uses 47. The threshold sits in that gap, nearer the asset
-/// side, because the two errors do not cost the same: labelling a photograph
-/// an asset pushes it down the ordering an examiner reads, while labelling an
-/// asset a photograph only leaves it in the pile.
+/// No photograph of the validation range has fewer than 59 levels, which leaves
+/// a margin on the side where a mistake costs more. Drawings reach 156, and the
+/// ones above this limit are for the rule of flat runs.
 const PALETTE_LUMA_ASSET_MAX: u32 = 48;
 
 /// Pixels an image needs before the palette rule may fire.
@@ -193,8 +187,8 @@ const PALETTE_RULE_MIN_PIXELS: u64 = 128 * 128;
 ///
 /// Flat fills and drawn edges are made of exact repeats; sensor noise and JPEG
 /// ringing perturb even a photograph's flat sky. Measured over the validation
-/// range (`tests/thresholds.rs`, 1400 samples): the most repetitive photograph
-/// of any slice reaches 0.144, the least repetitive synthetic asset 0.522.
+/// range (`tests/triage.rs`, 200 samples of each kind): the most repetitive
+/// photograph reaches 0.144, the least repetitive synthetic asset 0.522.
 ///
 /// The threshold sits in that gap and deliberately nearer the asset side. It
 /// is the asset label that a run may act on by leaving an artifact unwritten,
@@ -234,12 +228,11 @@ pub const PHOTOGRAPH_MIN_TEXTURE: f32 = 0.60;
 /// repetitive asset (0.522).
 pub const PHOTOGRAPH_MAX_FLAT_RUN: f32 = 0.20;
 
-/// Distinct luminance levels a photograph verdict requires.
+/// Luminance levels a photograph verdict requires.
 ///
-/// A sensor fills most of the eight-bit scale even in a monochrome frame; flat
-/// design uses a handful. Over the validation range the first percentile of
-/// photographs is 66 and the most varied asset measured 47. The threshold sits
-/// between them.
+/// Just under the least varied photograph of the validation range, which has
+/// 59. It turns away what has the texture of a photograph in a handful of
+/// shades, as a dithered drawing does.
 const PHOTOGRAPH_MIN_LUMA: u32 = 56;
 
 /// Sample budget for the single statistics pass.
@@ -414,8 +407,7 @@ fn luma_of(px: &[u8]) -> u8 {
 /// high-frequency content as a photograph, and what separates it is the flat
 /// runs around the dithering — so the flat-run rule has to be asked before the
 /// texture rule is.
-#[must_use]
-pub fn screen(features: &Features, pixel_count: u64) -> TriageScore {
+fn screen(features: &Features, pixel_count: u64) -> TriageScore {
     let label = |label, decided_by| TriageScore { label, decided_by };
 
     if features.transparent_fraction > TRANSPARENT_ASSET_FRACTION {

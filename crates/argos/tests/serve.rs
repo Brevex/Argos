@@ -195,7 +195,6 @@ fn fixture(at: &Path) -> Vec<u8> {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn the_handshake_agrees_on_the_schema_before_anything_else_is_allowed() {
     let mut engine = Engine::spawn();
 
@@ -214,7 +213,6 @@ fn the_handshake_agrees_on_the_schema_before_anything_else_is_allowed() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_client_speaking_another_schema_is_turned_away_at_the_door() {
     let mut engine = Engine::spawn();
     let refused = engine.call("handshake", &serde_json::json!({ "schema": 99 }));
@@ -232,7 +230,6 @@ fn a_client_speaking_another_schema_is_turned_away_at_the_door() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_malformed_line_is_answered_rather_than_killing_the_connection() {
     let mut engine = Engine::spawn();
     engine.handshake();
@@ -248,7 +245,6 @@ fn a_malformed_line_is_answered_rather_than_killing_the_connection() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn an_unknown_method_is_refused_without_touching_a_medium() {
     let mut engine = Engine::spawn();
     engine.handshake();
@@ -258,7 +254,6 @@ fn an_unknown_method_is_refused_without_touching_a_medium() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_over_the_wire_recovers_exactly_what_the_command_line_does() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
@@ -362,7 +357,6 @@ fn a_scan_over_the_wire_recovers_exactly_what_the_command_line_does() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn an_acquisition_over_the_wire_copies_the_medium_and_says_what_it_read() {
     // A disk worth recovering from is a disk worth reading exactly once. The
     // copy has to be bit-identical, and the account of it has to be the
@@ -418,7 +412,6 @@ fn an_acquisition_over_the_wire_copies_the_medium_and_says_what_it_read() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn one_medium_is_read_at_a_time_whichever_kind_of_read_asks() {
     // An acquisition is what someone starts on a disk that may be failing.
     // Letting a scan in beside it would double the wear on that disk.
@@ -458,7 +451,6 @@ fn one_medium_is_read_at_a_time_whichever_kind_of_read_asks() {
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
     // The client waits for a terminal message. Without one, a window keeps
     // showing a run that is over.
@@ -502,7 +494,6 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
@@ -534,7 +525,6 @@ fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_graft_over_the_wire_writes_its_files_and_nothing_but_messages() {
     // Standard output is the protocol. Every line the engine writes is parsed
     // as a message by this client, so a line meant for a terminal fails here.
@@ -570,7 +560,6 @@ fn a_graft_over_the_wire_writes_its_files_and_nothing_but_messages() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_cancelled_acquisition_reports_what_it_never_reached_as_untried_not_as_damage() {
     // The distinction the report exists for: a run its operator stopped says
     // nothing about the medium. If the sectors it never reached were counted as
@@ -612,7 +601,6 @@ fn a_cancelled_acquisition_reports_what_it_never_reached_as_untried_not_as_damag
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn acquiring_onto_a_path_that_already_exists_is_refused_by_the_call() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
@@ -638,7 +626,6 @@ fn acquiring_onto_a_path_that_already_exists_is_refused_by_the_call() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_scan_that_cannot_open_its_source_fails_the_call_rather_than_the_process() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut engine = Engine::spawn();
@@ -661,7 +648,6 @@ fn a_scan_that_cannot_open_its_source_fails_the_call_rather_than_the_process() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn cancelling_over_the_wire_still_leaves_a_manifest_behind() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
@@ -694,7 +680,6 @@ fn cancelling_over_the_wire_still_leaves_a_manifest_behind() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_client_that_disappears_mid_scan_still_leaves_a_manifest() {
     // This is how the shell shuts an engine down: it closes stdin and waits.
     // The engine's dispatch loop ends at end of input and cancels whatever is
@@ -754,7 +739,6 @@ fn many_small_images(at: &Path, count: usize) -> usize {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_client_is_never_asked_to_keep_up_with_the_report_stage() {
     // The failure this guards against: the report stage emits two events per
     // artifact, and artifacts are small. Unpaced, a disk full of icons pushes
@@ -807,7 +791,6 @@ fn a_client_is_never_asked_to_keep_up_with_the_report_stage() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_paused_scan_says_so_and_goes_on_when_told() {
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("many.img");
@@ -841,7 +824,6 @@ fn a_paused_scan_says_so_and_goes_on_when_told() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn the_final_account_never_reports_an_unwritten_artifact_as_recovered() {
     // A run asked to leave synthetic assets unwritten records every one of
     // them, because the manifest is the account of the medium rather than of

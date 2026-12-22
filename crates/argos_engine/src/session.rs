@@ -918,7 +918,6 @@ mod tests {
     const ROUNDS: u32 = 20_000;
 
     #[test]
-    #[cfg_attr(miri, ignore = "thousands of rounds of two real threads")]
     fn a_pause_that_ends_as_a_thread_falls_asleep_still_wakes_it() {
         let (control, round) = (Arc::new(Control::default()), Arc::new(AtomicU32::new(0)));
         let (awake, woken) = mpsc::channel();

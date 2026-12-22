@@ -704,7 +704,7 @@ fn read_manifest(json: &[u8]) {
 
 #[test]
 fn manifests() {
-    let json = include_bytes!("../../argos/tests/characterization/manifest.snapshot.json");
+    let json = include_bytes!("../../argos/tests/manifest.snapshot.json");
     withstands(read_manifest, 97, [json.to_vec().into()]);
     let text = String::from_utf8_lossy(json);
     let numbers = [

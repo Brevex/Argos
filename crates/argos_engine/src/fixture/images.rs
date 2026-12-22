@@ -15,6 +15,7 @@
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 use crate::carve::PNG_SIGNATURE;
+use crate::carve::blocks::{BLOCK_BYTES, classify};
 use crate::finding::{ByteOffset, ByteRange, PixelImage};
 use crate::triage::TriageLabel;
 
@@ -603,6 +604,17 @@ impl Fragmented {
         }
         out
     }
+
+    /// The blocks that could hold image data, as a walk is offered them.
+    #[must_use]
+    pub fn candidates(&self) -> Vec<ByteOffset> {
+        (0..)
+            .step_by(BLOCK_BYTES)
+            .zip(self.disk.chunks(BLOCK_BYTES))
+            .filter(|(_, block)| classify(block).class.can_hold_image_data())
+            .map(|(at, _)| ByteOffset::new(at))
+            .collect()
+    }
 }
 
 /// Splits `image` into fragments starting at `starts` and plants them on a
@@ -679,7 +691,7 @@ pub fn photo_jpeg(width: u16, height: u16, seed: u64) -> Vec<u8> {
 /// quantization, which is what makes the fixture behave like a photograph.
 const DEFAULT_PHOTO_QUALITY: u8 = 85;
 
-/// [`photo_jpeg`] with `RST` markers every `interval` MCU rows.
+/// [`photo_jpeg`] with `RST` markers every `interval` MCUs.
 ///
 /// A camera that writes restart markers leaves re-entry points a decoder can
 /// resynchronize on, which is what makes a fragment of one decodable without
