@@ -220,8 +220,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             Unit::Items,
         );
         let medium_end = self.range.end_saturating().get();
-        // What a file system gave back whole may lie in pieces, and break off
-        // for a decoder that reads on. Nothing of it is left to search for.
+        // What a file system gave back whole may lie in pieces. A decoder that
+        // reads on past the first breaks off, or ends in what is not its file.
         let whole: HashSet<ByteOffset> = self
             .findings
             .iter()
@@ -303,6 +303,11 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
         let is_whole = self.whole.contains(&start);
         let before = self.found.len();
         let thumbnail = match verdict {
+            Verdict::Complete { thumbnail, .. } | Verdict::Corrupt { thumbnail, .. }
+                if is_whole =>
+            {
+                thumbnail
+            }
             Verdict::Complete { length, thumbnail } => {
                 self.found.push(Finding::new(
                     format,
@@ -312,7 +317,6 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
                 ));
                 thumbnail
             }
-            Verdict::Corrupt { thumbnail, .. } if is_whole => thumbnail,
             Verdict::Corrupt { thumbnail, .. } => {
                 let broken = reassemble::locate_break(
                     self.view,

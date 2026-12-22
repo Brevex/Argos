@@ -661,3 +661,6 @@ and finds nothing more. A rate is the evidence for how far the search may go.
   of another is part of that one, and goes when the other's tier is at least as high; an embedded
   thumbnail stays. What lies between two extents of a file is not part of it: that is where another
   file was.
+- No two images begin at one byte. Where a file system gave one back whole, carving reports no other
+  from the same start: what lies behind the first piece of a fragmented file is another file, and may
+  decode to an end by chance.

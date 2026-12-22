@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
+use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
@@ -371,6 +372,45 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
     // Its header breaks off for the decoder, and nothing is left to search for.
     assert_eq!(report.fragmentation, []);
     assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert_eq!(report.rejected_candidates, 0);
+}
+
+/// No two pictures begin at one byte. Where a file system says how one goes on,
+/// what lies behind its first piece is no second one, even if it decodes to an
+/// end.
+#[test]
+fn a_picture_its_file_system_gave_back_is_not_carved_again_from_its_first_piece() {
+    let photo = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0003);
+    let cluster = volumes::NTFS_CLUSTER;
+    let is_an_image = |bytes: &[u8]| {
+        let (start, end) = (ByteOffset::new(0), bytes.len() as u64);
+        let mut medium = Cursor::new(bytes);
+        let verdict = carve::validate(Format::Jpeg, &mut medium, start, end, &mut Scratch::new());
+        matches!(verdict, Ok(Verdict::Complete { length, .. }) if length == end)
+    };
+    let another = (cluster + 1..photo.len())
+        .map(|at| {
+            let mut another = photo.clone();
+            another[at] ^= 1;
+            another
+        })
+        .find(|another| is_an_image(another))
+        .expect("a bit that changes the picture and not where it ends");
+    let file = volumes::FilePlan::fragmented(
+        "split.jpg",
+        &[
+            (32 * cluster, cluster),
+            (64 * cluster, photo.len() - cluster),
+        ],
+    )
+    .with_content(photo.clone());
+    let mut image = volumes::ntfs_volume(CHUNK * 8, &file);
+    image[33 * cluster..][..photo.len() - cluster].copy_from_slice(&another[cluster..]);
+
+    let (artifacts, report) = scan(&image);
+
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    assert_eq!(artifacts[0].bytes, photo);
     assert_eq!(report.rejected_candidates, 0);
 }
 
