@@ -942,7 +942,8 @@ fn ext4_node_header(entries: usize, depth: u16) -> Vec<u8> {
 
 /// A directory block of these `entries`, each an inode and its name, and the
 /// checksum that ends it.
-fn ext4_directory(entries: &[(usize, &str)]) -> Vec<u8> {
+#[must_use]
+pub fn ext4_directory(entries: &[(usize, &str)]) -> Vec<u8> {
     const TAIL_BYTES: usize = 12;
     let mut block = Vec::with_capacity(EXT4_BLOCK);
     for (index, (inode, name)) in entries.iter().enumerate() {

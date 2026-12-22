@@ -1,8 +1,8 @@
 //! ext4: deleted files, from the journal.
 //!
-//! Deleting a file on ext4 clears the extent tree in its inode, so the inode
-//! itself says nothing any more. The journal keeps older copies of the blocks
-//! of the inode tables, and in those the trees are whole.
+//! Deleting a file on ext4 clears the extent tree in its inode and its name in
+//! the directory, so neither says anything any more. The journal keeps older
+//! copies of the blocks both are in, and those do.
 //!
 //! ext2 has no journal, and what ext3 lists in block maps instead of extents is
 //! not read, so nothing of either comes back this way.
@@ -13,6 +13,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
+use std::ops::{Bound, Range};
 use std::time::{Duration, SystemTime};
 
 use super::{
@@ -297,9 +298,12 @@ impl Ext4 {
         let mut known = BTreeSet::new();
         let mut deletions = BTreeMap::new();
         let mut found = Vec::new();
+        let mut owners = Owners::new();
+        let mut elsewhere = Vec::new();
         let mut block = Vec::new();
         for state in journal.states(|block| self.block_at(block)) {
             let Some(first) = self.first_inode(&tables, state.block) else {
+                elsewhere.push(state);
                 continue;
             };
             if !read_at(src, state.at.get(), block_len, &mut block) {
@@ -324,8 +328,19 @@ impl Ext4 {
                 if let Some(mut deleted) = self.file_of(src, number, raw, &mut budget, as_it_was) {
                     deleted.timestamps.deleted = deletions.get(&file).copied().flatten();
                     known.insert(file);
+                    let had = journal.reach(state);
+                    owners.insert((number, had.end), (had.start, found.len()));
                     found.push(deleted);
                 }
+            }
+        }
+
+        // An inode does not say what its file is called. The directories do, in
+        // blocks the journal has copies of, and the newest has the last name.
+        elsewhere.retain(|state| state.transaction != TODAY);
+        for copy in elsewhere {
+            if read_at(src, copy.at.get(), block_len, &mut block) {
+                name_files(&mut found, &owners, &block, copy.transaction);
             }
         }
         found
@@ -457,6 +472,46 @@ impl Ext4 {
     }
 }
 
+/// Which of the files found had an inode number, and when: by the number and the
+/// first transaction it was over in, the first it can be said of and the place
+/// of the file among those found.
+type Owners = BTreeMap<(u64, u32), (u32, usize)>;
+
+/// Names the files in `found` that `block` has an entry for, if it is a block of
+/// a directory. `transaction` left it like that.
+fn name_files(found: &mut [DeletedFile], owners: &Owners, block: &[u8], transaction: u32) {
+    for (number, name) in directory_entries(block).unwrap_or_default() {
+        let after = (
+            Bound::Excluded((number, transaction)),
+            Bound::Included((number, TODAY)),
+        );
+        if let Some((_, &(since, index))) = owners.range(after).next()
+            && since <= transaction
+            && let Some(file) = found.get_mut(index).filter(|file| file.name.is_none())
+        {
+            file.name = str::from_utf8(name).ok().map(str::to_owned);
+        }
+    }
+}
+
+/// The entries of a directory block, each the number of an inode and its name.
+/// They cover the block, one right behind the other, which no other block in a
+/// journal does.
+fn directory_entries(block: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    let mut entries = Vec::new();
+    let mut rest = block;
+    while !rest.is_empty() {
+        let entry_len = usize::from(u16_le(rest, 4)?);
+        let name_end = 8 + usize::from(*rest.get(6)?);
+        if entry_len % 4 != 0 || entry_len < name_end {
+            return None;
+        }
+        entries.push((u32_le(rest, 0)?.into(), rest.get(8..name_end)?));
+        rest = rest.get(entry_len..)?;
+    }
+    Some(entries)
+}
+
 /// What an inode was given out with. Its number is given out again, and the two
 /// together tell a file from every other its volume ever had.
 fn generation(raw: &[u8]) -> u32 {
@@ -497,6 +552,9 @@ fn last_change(raw: &[u8]) -> Option<SystemTime> {
 struct Journal {
     /// By block, then by transaction.
     copies: Vec<Copied>,
+    /// The first and the last of the transactions that followed each other, with
+    /// none in between that the log has lost.
+    runs: Vec<(u32, u32)>,
     /// The first transaction whose changes the volume itself may not have yet.
     /// `None` when it has them all, as after an orderly unmount.
     first_not_in_place: Option<u32>,
@@ -536,6 +594,7 @@ impl Journal {
         };
 
         let mut copies = Vec::new();
+        let mut headers = Vec::new();
         // What the last descriptor lists. The copies count once the block after
         // them is of the same transaction or the next. Where a transaction was
         // cut short, what follows is older.
@@ -551,6 +610,7 @@ impl Journal {
             }
             let kind = u32_be(&block, 4)?;
             let transaction = u32_be(&block, 8)?;
+            headers.push((index, transaction));
             if let Some(copy) = listed.last()
                 && transaction.wrapping_sub(copy.transaction) <= 1
             {
@@ -571,16 +631,36 @@ impl Journal {
         copies.sort_unstable_by_key(|copy| (copy.block, copy.transaction));
         Some(Self {
             copies,
+            runs: unbroken_runs(&headers),
             first_not_in_place,
         })
     }
 
+    /// The copies up to that of `block` once `transaction` was complete, and
+    /// those after it.
+    fn around(&self, block: u64, transaction: u32) -> (&[Copied], &[Copied]) {
+        let older = |copy: &Copied| (copy.block, copy.transaction) <= (block, transaction);
+        self.copies.split_at(self.copies.partition_point(older))
+    }
+
     /// `block` as it was once `transaction` was complete, if the journal has it.
     fn copy(&self, block: u64, transaction: u32) -> Option<&Copied> {
-        let older = |copy: &Copied| (copy.block, copy.transaction) <= (block, transaction);
-        self.copies[..self.copies.partition_point(older)]
-            .last()
-            .filter(|copy| copy.block == block)
+        let (older, _) = self.around(block, transaction);
+        older.last().filter(|copy| copy.block == block)
+    }
+
+    /// The transactions in which `state` is what the block was or was to become,
+    /// up to the one that changed it next. They end where the log has lost some,
+    /// on either side.
+    fn reach(&self, state: Copied) -> Range<u32> {
+        let (_, newer) = self.around(state.block, state.transaction);
+        let next = newer.first().filter(|copy| copy.block == state.block);
+        let run = self.runs.partition_point(|run| run.1 < state.transaction);
+        let (first, last) = *self.runs.get(run).or(self.runs.last()).unwrap_or(&(0, 0));
+        first
+            ..next
+                .map_or(TODAY, |copy| copy.transaction)
+                .min(last.saturating_add(1))
     }
 
     /// Every block the journal has a copy of, as it is today and then as the
@@ -607,6 +687,35 @@ impl Journal {
         states.sort_by_key(|state| (Reverse(state.transaction), state.at));
         states
     }
+}
+
+/// The transactions of a log, as [`Journal::runs`] has them. `headers` are the
+/// blocks of the journal's own, each its place in the log and its transaction.
+///
+/// A transaction is written right behind the one before. A mount leaves out one
+/// or two numbers, and older versions of Linux then go on at the first block of
+/// the log, over some from the middle of those the log holds.
+fn unbroken_runs(headers: &[(usize, u32)]) -> Vec<(u32, u32)> {
+    let adjacent = headers.windows(2).filter(|two| two[0].0 + 1 == two[1].0);
+    let followed: BTreeSet<(u32, u32)> = adjacent.map(|two| (two[0].1, two[1].1)).collect();
+    let at_start = headers.first().filter(|header| header.0 == 0);
+
+    let transactions: BTreeSet<u32> = headers.iter().map(|header| header.1).collect();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for transaction in transactions {
+        let goes_on = runs
+            .last_mut()
+            .filter(|(_, last)| match transaction - *last {
+                1 => true,
+                2 | 3 if at_start.is_some_and(|start| start.1 == transaction) => true,
+                _ => followed.contains(&(*last, transaction)),
+            });
+        match goes_on {
+            Some((_, last)) => *last = transaction,
+            None => runs.push((transaction, transaction)),
+        }
+    }
+    runs
 }
 
 /// The blocks of the volume whose copies follow a descriptor, in their order.

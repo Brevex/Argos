@@ -14,10 +14,11 @@ use argos_engine::fixture::volumes::{
     EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR,
     apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
     btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
-    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_superblock, ext4_volume,
-    ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector, ntfs_indx,
-    ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume, resident_payload_offset,
-    run_list, truncated, usn_journal, with_u16_le, with_u32_le, zero_filled,
+    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_directory, ext4_superblock,
+    ext4_volume, ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector,
+    ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
+    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
+    zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::Btrfs;
@@ -740,6 +741,133 @@ fn an_ext4_file_says_when_it_was_made_written_and_deleted() {
     // deletion holds the number of another inode.
     let unfinished = with_u32_le(&image, EXT4_FILE_AT + 20, 9);
     assert_eq!(times(&unfinished).deleted, expected.deleted);
+}
+
+/// Where the journal of an ext4 fixture has the root directory, as the
+/// transaction that wrote the file and the one that deleted it left it.
+const EXT4_DIRECTORY_AT: [usize; 2] = [
+    (EXT4_JOURNAL + 3) * EXT4_BLOCK,
+    (EXT4_JOURNAL + 7) * EXT4_BLOCK,
+];
+
+/// `image` with a directory in the block at `at` that calls the deleted file
+/// `name`.
+fn with_ext4_name(image: &[u8], at: usize, name: &str) -> Vec<u8> {
+    let mut image = image.to_vec();
+    let directory = ext4_directory(&[(2, "."), (2, ".."), (EXT4_FILE, name)]);
+    image[at..at + EXT4_BLOCK].copy_from_slice(&directory);
+    image
+}
+
+/// The name of the only file deleted from the ext4 volume `image`.
+fn name_from_ext4(image: &[u8]) -> Option<String> {
+    let mut found = from_ext4(image);
+    assert_eq!(found.len(), 1);
+    found.remove(0).name
+}
+
+/// An ext4 volume with a deleted file that one transaction of the journal wrote
+/// and another named, the first of them when `named_first`. The second has this
+/// `number`.
+fn ext4_written_and_named(named_first: bool, number: u32) -> Vec<u8> {
+    let (image, _) = ext4_with_a_deleted_file();
+    let [first, second] = EXT4_DIRECTORY_AT;
+    let ((written, inode_at), named) = if named_first {
+        ((second, EXT4_FILE_DELETED_AT), first)
+    } else {
+        ((first, EXT4_FILE_WRITTEN_AT), second)
+    };
+
+    let mut image = with_ext4_name(&image, named, "férias.jpg");
+    image[written..written + EXT4_BLOCK].fill(0xEE);
+    image.copy_within(EXT4_FILE_WRITTEN_AT..EXT4_FILE_WRITTEN_AT + 256, inode_at);
+    // The first tag was for the inode, and now is for a block of no interest.
+    let first_tag = named - 2 * EXT4_BLOCK + 12;
+    image = with_u32_le(&image, first_tag, 200_u32.swap_bytes());
+    for header in [second - 2 * EXT4_BLOCK, second + EXT4_BLOCK] {
+        image = with_u32_le(&image, header + 8, number.swap_bytes());
+    }
+    image
+}
+
+#[test]
+fn an_ext4_file_has_the_last_name_a_directory_gave_it() {
+    let (image, file) = ext4_with_a_deleted_file();
+    assert_eq!(name_from_ext4(&image), Some(file.name));
+
+    // The second transaction renamed the file, which is gone since.
+    let renamed = Some("férias.jpg".to_owned());
+    let mut image = with_ext4_name(&image, EXT4_DIRECTORY_AT[1], "férias.jpg");
+    image.copy_within(
+        EXT4_FILE_WRITTEN_AT..EXT4_FILE_WRITTEN_AT + 256,
+        EXT4_FILE_DELETED_AT,
+    );
+    assert_eq!(name_from_ext4(&image), renamed);
+
+    // The inode and the directory changed at different times.
+    for named_first in [true, false] {
+        let image = ext4_written_and_named(named_first, 2);
+        assert_eq!(name_from_ext4(&image), renamed);
+    }
+}
+
+#[test]
+fn an_ext4_name_is_not_given_to_another_file() {
+    // The second transaction gave the number to a file that still exists.
+    let (image, file) = ext4_with_a_deleted_file();
+    let mut image = with_ext4_name(&image, EXT4_DIRECTORY_AT[1], "newer.jpg");
+    for at in [EXT4_FILE_DELETED_AT, EXT4_FILE_AT] {
+        image.copy_within(EXT4_FILE_WRITTEN_AT..EXT4_FILE_WRITTEN_AT + 256, at);
+        image = with_u32_le(&image, at + 100, 7);
+    }
+    assert_eq!(name_from_ext4(&image), Some(file.name));
+    image[EXT4_DIRECTORY_AT[0]..][..EXT4_BLOCK].fill(0xEE);
+    assert_eq!(name_from_ext4(&image), None);
+}
+
+#[test]
+fn an_ext4_name_is_carried_as_far_as_the_log_has_lost_nothing() {
+    // Between the first transaction, with the number 1, and the second, the
+    // number of the inode may have changed hands.
+    let log = (EXT4_JOURNAL + 1) * EXT4_BLOCK;
+    for (number, place, carried) in [
+        // A mount leaves out two numbers, and goes on behind or at the start.
+        (4, 4, true),
+        (4, 0, true),
+        // Here the log had others in between.
+        (4, 5, false),
+        (5, 0, false),
+    ] {
+        for named_first in [true, false] {
+            let mut image = ext4_written_and_named(named_first, number);
+            match place {
+                0 => image[log..log + 8 * EXT4_BLOCK].rotate_left(4 * EXT4_BLOCK),
+                5 => image[log + 4 * EXT4_BLOCK..][..5 * EXT4_BLOCK].rotate_right(EXT4_BLOCK),
+                _ => {}
+            }
+            let name = name_from_ext4(&image);
+            assert_eq!(name.is_some(), carried, "number {number} at block {place}");
+        }
+    }
+}
+
+#[test]
+fn a_block_that_is_no_directory_names_no_file() {
+    // The entries of a directory cover its block, one right behind the other.
+    // The third is that of the file, behind two of 12 bytes.
+    let (image, _) = ext4_with_a_deleted_file();
+    let length_at = EXT4_DIRECTORY_AT[0] + 24 + 4;
+    let image = with_ext4_name(&image, EXT4_DIRECTORY_AT[0], "a.jpg");
+    assert!(name_from_ext4(&image).is_some());
+    for wrong in [0, 7, 12, 987, 992, 1004, 0xFFFF] {
+        let image = with_u16_le(&image, length_at, wrong);
+        assert_eq!(name_from_ext4(&image), None, "an entry of {wrong} bytes");
+    }
+
+    // The name of the second is longer than the entry.
+    let mut image = image;
+    image[length_at - 12 + 2] = 5;
+    assert_eq!(name_from_ext4(&image), None);
 }
 
 #[test]

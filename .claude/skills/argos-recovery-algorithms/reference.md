@@ -135,7 +135,15 @@ the surface has already put it in the manifest.
   its newest copy no younger than that, or in place when the journal has none. Each node is accepted
   only with the extent magic and a depth exactly one below its parent's, and the walk is bounded by
   `MAX_EXTENT_DEPTH` and `MAX_TREE_ENTRIES`, so a crafted tree cannot descend for ever.
-- An inode holds no name, so a file that comes from the journal has none.
+- **Names.** An inode holds none, and what removes an entry from a directory wipes it. The blocks of
+  directories are in the journal as well: the entries of one cover its block, one right behind the
+  other. An entry names the file whose inode had that number at that moment, and the newest that does
+  has the last name. The moment is told by the transactions: a file has its number up to the first
+  copy of its part of the table that says otherwise. A name is not carried over transactions the log
+  has lost, because the number may have changed hands there. None is lost between a transaction and
+  the one right behind it. A mount leaves out one or two numbers and, with older versions of Linux,
+  goes on at the first block of the log, so none is lost there either when the numbers say no more
+  than that.
 - **Tier**: `JournalResidue` for journal-mined extents; `FsMetadata` only for extents from
   currently valid metadata (e.g. snapshot-like cases).
 

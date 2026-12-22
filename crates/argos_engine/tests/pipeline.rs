@@ -478,8 +478,6 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
 
     let (artifacts, report) = scan(&image);
 
-    // An ext4 inode has no name, so what the journal gives back is where the
-    // content lies.
     let recovered = artifacts
         .iter()
         .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
@@ -489,6 +487,7 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
         recovered.finding.source_object.is_some(),
         "a journal-recovered finding must name the inode it came from"
     );
+    assert_eq!(recovered.finding.name.as_deref(), Some("older.jpg"));
     assert_eq!(recovered.bytes, jpeg);
     assert!(
         report
