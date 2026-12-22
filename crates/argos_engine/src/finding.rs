@@ -293,13 +293,22 @@ pub struct Timestamps {
         skip_serializing_if = "Option::is_none"
     )]
     pub modified: Option<SystemTime>,
+    /// When the file was deleted, which the change journal of NTFS and the
+    /// freed inodes of ext4 record.
+    #[serde(
+        rename = "deleted_unix",
+        with = "unix",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deleted: Option<SystemTime>,
 }
 
 impl Timestamps {
     /// Whether no timestamp survived.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.created.is_none() && self.modified.is_none()
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -561,9 +570,6 @@ pub struct Finding {
     pub declared_size: Option<u64>,
     /// Timestamps recovered from the source metadata, never invented.
     pub timestamps: Timestamps,
-    /// When the change journal says the file was deleted, the one time on an
-    /// NTFS volume about the removal and not the file.
-    pub deleted: Option<SystemTime>,
     /// Name from filesystem metadata, when one survived: that of
     /// [`Finding::source_object`].
     pub name: Option<Box<str>>,
@@ -590,7 +596,6 @@ impl Finding {
             extents: extents.into(),
             declared_size: None,
             timestamps: Timestamps::default(),
-            deleted: None,
             name: None,
             source_object: None,
             parent: None,
@@ -663,7 +668,6 @@ impl fmt::Debug for Finding {
             .field("extents", &self.extents)
             .field("declared_size", &self.declared_size)
             .field("timestamps", &self.timestamps)
-            .field("deleted", &self.deleted)
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
             .field("source_object", &self.source_object)
             .field("parent", &self.parent)
@@ -923,7 +927,6 @@ mod tests {
             extents: extents.clone(),
             declared_size: Some(16),
             timestamps: Timestamps::default(),
-            deleted: None,
             name: Some("IMG_4471.JPG".into()),
             source_object: Some(100),
             parent: None,
@@ -957,7 +960,6 @@ mod tests {
             extents: Box::from([ByteRange::new(ByteOffset::new(start), len)]),
             declared_size: None,
             timestamps: Timestamps::default(),
-            deleted: None,
             name: None,
             source_object: None,
             parent: None,

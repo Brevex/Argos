@@ -350,6 +350,7 @@ impl Snapshot {
                             timestamps: Timestamps {
                                 created: unix_time(Duration::from_nanos(create)),
                                 modified: unix_time(Duration::from_nanos(modify)),
+                                deleted: None,
                             },
                         });
                     }

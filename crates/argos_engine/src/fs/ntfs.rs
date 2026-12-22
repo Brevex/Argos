@@ -785,6 +785,7 @@ impl Record {
                     timestamps = Timestamps {
                         created: filetime(u64_le(attribute.bytes, at)?),
                         modified: filetime(u64_le(attribute.bytes, at.checked_add(8)?)?),
+                        deleted: None,
                     };
                 }
                 (ATTR_FILE_NAME, true) => {
@@ -939,6 +940,7 @@ impl FileName {
             timestamps: Timestamps {
                 created: filetime(u64_le(value, 8)?),
                 modified: filetime(u64_le(value, 16)?),
+                deleted: None,
             },
         })
     }

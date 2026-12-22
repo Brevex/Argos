@@ -117,6 +117,10 @@ the surface has already put it in the manifest.
 - **What is reported.** The copies of inode-table blocks are gone through from the newest
   transaction, and a file is reported once, as it was the last time it had content. Its inode number
   follows from the group and the place of the block in that group's table.
+- **Times.** Creation is `i_crtime`, which only inodes of more than 128 bytes have, and never
+  `i_ctime`, which any change sets. Two bits of the field beside each time carry it past 2038. A
+  freed inode dates the deletion: `i_dtime`, or `i_ctime` while `i_dtime` still links the inodes whose
+  space is to be freed.
 - Extent trees are read at **any depth**: ext4 keeps them inline until a file has more than the inode
   holds and then pushes them into blocks of their own, so a deep tree marks a heavily fragmented file,
   the very file this stage exists for. Such a block is read as it was at the moment of the inode: from

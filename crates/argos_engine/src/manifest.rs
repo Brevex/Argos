@@ -313,9 +313,8 @@ pub struct ArtifactRecord {
     /// epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_unix: Option<i64>,
-    /// When a change journal says the file was deleted, in seconds since the
-    /// Unix epoch. The only time about the removal: files that share one were
-    /// removed together.
+    /// Deletion from filesystem metadata, in seconds since the Unix epoch. Files
+    /// that share one were removed together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_unix: Option<i64>,
     /// File name recovered from filesystem metadata, when one survived.
@@ -406,7 +405,7 @@ impl ArtifactRecord {
             extents: finding.extents.clone(),
             created_unix: finding.timestamps.created.map(unix_seconds),
             modified_unix: finding.timestamps.modified.map(unix_seconds),
-            deleted_unix: finding.deleted.map(unix_seconds),
+            deleted_unix: finding.timestamps.deleted.map(unix_seconds),
             recovered_name: finding.name.as_deref().map(str::to_owned),
             source_object: finding.source_object,
             parent_offset: finding.parent.map(ByteOffset::get),

@@ -5,8 +5,9 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::time::{Duration, UNIX_EPOCH};
 
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
     EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_JOURNAL,
@@ -697,6 +698,33 @@ fn an_ext4_file_comes_back_as_it_was_last() {
     };
     let start = ByteOffset::new(file.offset() as u64);
     assert_eq!(recovered.extents, [ByteRange::new(start, shorter.into())]);
+}
+
+#[test]
+fn an_ext4_file_says_when_it_was_made_written_and_deleted() {
+    let at = |seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    let times = |image: &[u8]| from_ext4(image)[0].timestamps;
+    let (image, _) = ext4_with_a_deleted_file();
+    let expected = Timestamps {
+        created: at(1_600_000_000),
+        modified: at(1_650_000_000),
+        deleted: at(1_700_000_000),
+    };
+    assert_eq!(times(&image), expected);
+
+    // Two bits of the next field carry a time past 2038.
+    let late = with_u32_le(&image, EXT4_FILE_WRITTEN_AT + 144, 1 << 31);
+    let late = with_u32_le(&late, EXT4_FILE_WRITTEN_AT + 148, 1);
+    assert_eq!(times(&late).created, at(1 << 31));
+
+    // The inodes of an older file system have no time of creation.
+    let older = with_u16_le(&image, EXT4_FILE_WRITTEN_AT + 128, 0);
+    assert_eq!(times(&older).created, None);
+
+    // Until the space of the file is free, the field for the time of its
+    // deletion holds the number of another inode.
+    let unfinished = with_u32_le(&image, EXT4_FILE_AT + 20, 9);
+    assert_eq!(times(&unfinished).deleted, expected.deleted);
 }
 
 #[test]

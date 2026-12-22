@@ -88,6 +88,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     png.timestamps = Timestamps {
         created: Some(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
         modified: None,
+        deleted: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
     };
     store
         .accept(
@@ -151,6 +152,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["artifacts"][0]["expected_length"], 6);
     assert_eq!(json["artifacts"][0]["missing_bytes"], 2);
     assert_eq!(json["artifacts"][0]["created_unix"], 1_600_000_000);
+    assert_eq!(json["artifacts"][0]["deleted_unix"], 1_700_000_000);
     // Every extent is recorded, so the claim can be replayed against the medium.
     assert_eq!(json["artifacts"][0]["extents"][0]["offset"], 99);
     assert_eq!(json["artifacts"][0]["extents"][1]["offset"], 512);

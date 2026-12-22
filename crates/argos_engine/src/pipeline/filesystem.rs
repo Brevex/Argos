@@ -180,9 +180,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     if finding.name.is_none() {
                         finding.name = Some(event.event.name.clone().into_boxed_str());
                     }
-                    if finding.deleted.is_none() {
-                        finding.deleted = event.event.timestamp;
-                    }
+                    let deleted = &mut finding.timestamps.deleted;
+                    *deleted = deleted.or(event.event.timestamp);
                 }
             }
         }

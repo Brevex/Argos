@@ -322,6 +322,7 @@ impl Fat {
             timestamps: Timestamps {
                 created: dos_time(u16_le(entry, 16)?, u16_le(entry, 14)?),
                 modified: dos_time(u16_le(entry, 24)?, u16_le(entry, 22)?),
+                deleted: None,
             },
             size,
             extents: self.contiguous(cluster, size),
@@ -349,6 +350,7 @@ impl Fat {
             timestamps: Timestamps {
                 created: dos_time(u16_le(file, 10)?, u16_le(file, 8)?),
                 modified: dos_time(u16_le(file, 14)?, u16_le(file, 12)?),
+                deleted: None,
             },
             size,
             extents: self.contiguous(cluster, size),

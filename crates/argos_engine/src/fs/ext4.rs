@@ -11,9 +11,9 @@
 //! describes the journal (jbd2) as well.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::{DeletedFile, Pieces, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
@@ -318,47 +318,40 @@ impl Ext4 {
         let tables = self.inode_tables(src);
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let inode_len = usize::from(self.inode_bytes);
-        let mut block = Vec::new();
 
-        // The files that need no telling: first those that exist, and later
+        // The files there is nothing more to learn of: those that exist, and
         // those already found.
         let mut known = BTreeSet::new();
-        for copies in journal.copies.chunk_by(|one, next| one.block == next.block) {
-            let Some(first) = self.first_inode(&tables, copies[0].block) else {
-                continue;
-            };
-            let today = journal
-                .not_in_place(copies[0].block)
-                .or_else(|| self.block_at(copies[0].block));
-            if today.is_some_and(|at| read_at(src, at.get(), block_len, &mut block)) {
-                let inodes = (first..).zip(block.chunks_exact(inode_len));
-                known.extend(inodes.filter(|(_, raw)| links(raw) > 0).map(identity));
-            }
-        }
-
-        let mut history: Vec<&Copied> = journal.copies.iter().collect();
-        history.sort_unstable_by_key(|copy| (Reverse(copy.transaction), copy.at));
+        let mut deletions = BTreeMap::new();
         let mut found = Vec::new();
-        for copy in history {
-            let Some(first) = self.first_inode(&tables, copy.block) else {
+        let mut block = Vec::new();
+        for state in journal.states(|block| self.block_at(block)) {
+            let Some(first) = self.first_inode(&tables, state.block) else {
                 continue;
             };
-            if !read_at(src, copy.at.get(), block_len, &mut block) {
+            if !read_at(src, state.at.get(), block_len, &mut block) {
                 continue;
             }
-            for inode in (first..).zip(block.chunks_exact(inode_len)) {
-                if known.contains(&identity(inode)) {
+            for (number, raw) in (first..).zip(block.chunks_exact(inode_len)) {
+                let file = (number, generation(raw));
+                if links(raw) == 0 {
+                    deletions.entry(file).or_insert_with(|| last_change(raw));
+                } else if state.transaction == TODAY {
+                    known.insert(file);
+                }
+                if known.contains(&file) {
                     continue;
                 }
                 // The blocks of an extent tree are in the journal too, and
                 // where they lay another file may have its own by now.
                 let as_it_was = |block| {
-                    let then = journal.copy(block, copy.transaction);
+                    let then = journal.copy(block, state.transaction);
                     then.map(|copy| copy.at).or_else(|| self.block_at(block))
                 };
-                if let Some(file) = self.file_of(src, inode, &mut budget, as_it_was) {
-                    known.insert(identity(inode));
-                    found.push(file);
+                if let Some(mut deleted) = self.file_of(src, number, raw, &mut budget, as_it_was) {
+                    deleted.timestamps.deleted = deletions.get(&file).copied().flatten();
+                    known.insert(file);
+                    found.push(deleted);
                 }
             }
         }
@@ -408,7 +401,8 @@ impl Ext4 {
     fn file_of<R: Read + Seek>(
         &self,
         src: &mut R,
-        (number, raw): (u64, &[u8]),
+        number: u64,
+        raw: &[u8],
         budget: &mut usize,
         place: impl Fn(u64) -> Option<ByteOffset>,
     ) -> Option<DeletedFile> {
@@ -422,8 +416,9 @@ impl Ext4 {
         Some(DeletedFile {
             name: None,
             timestamps: Timestamps {
-                created: unix_time(Duration::from_secs(u32_le(raw, 12)?.into())),
-                modified: unix_time(Duration::from_secs(u32_le(raw, 16)?.into())),
+                created: time(raw, 144, 148),
+                modified: time(raw, 16, 136),
+                deleted: None,
             },
             size: inode_size(raw)?,
             extents,
@@ -476,15 +471,35 @@ impl Ext4 {
     }
 }
 
-/// What tells a file from every other its volume ever had: the number of its
-/// inode, and the generation the inode was given out with.
-fn identity((number, raw): (u64, &[u8])) -> (u64, u32) {
-    (number, u32_le(raw, 100).unwrap_or(0))
+/// What an inode was given out with. Its number is given out again, and the two
+/// together tell a file from every other its volume ever had.
+fn generation(raw: &[u8]) -> u32 {
+    u32_le(raw, 100).unwrap_or(0)
 }
 
-/// How many names an inode has. A deleted one has none.
+/// How many names an inode has. That of a deleted file has none.
 fn links(raw: &[u8]) -> u16 {
     u16_le(raw, 26).unwrap_or(0)
+}
+
+/// The time in the field at `at` of an inode. Two bits of the one at `more`
+/// carry it past 2038.
+fn time(raw: &[u8], at: usize, more: usize) -> Option<SystemTime> {
+    // Past byte 128, an inode uses as many bytes as it says there.
+    let used = 128 + usize::from(u16_le(raw, 128).unwrap_or(0));
+    let field = |at| u32_le(raw, at).filter(|_| at < 128 || at + 4 <= used);
+    let seconds = i64::from(field(at)?.cast_signed());
+    let since_epoch = seconds + (i64::from(field(more).unwrap_or(0) & 3) << 32);
+    unix_time(Duration::from_secs(u64::try_from(since_epoch).ok()?))
+}
+
+/// When the inode of a deleted file last changed, which is when that happened.
+///
+/// There is a field for it. Until the space of the file is free, it holds the
+/// number of the next inode that waits for the same, and not a time.
+fn last_change(raw: &[u8]) -> Option<SystemTime> {
+    let seconds = u32_le(raw, 12).max(u32_le(raw, 20))?;
+    unix_time(Duration::from_secs(seconds.into()))
 }
 
 /// The copies of blocks in a journal (jbd2).
@@ -502,13 +517,18 @@ struct Journal {
 }
 
 /// A block as a transaction left it.
+#[derive(Clone, Copy)]
 struct Copied {
     /// Which block of the volume it is.
     block: u64,
+    /// The transaction, or [`TODAY`].
     transaction: u32,
     /// Where the copy lies.
     at: ByteOffset,
 }
+
+/// Stands for the last transaction there was, whichever that is.
+const TODAY: u32 = u32::MAX;
 
 impl Journal {
     /// Reads the journal in `blocks`, the first of which is its superblock.
@@ -579,10 +599,29 @@ impl Journal {
             .filter(|copy| copy.block == block)
     }
 
-    /// Where `block` lies as it is today, when that is not in its own place.
-    fn not_in_place(&self, block: u64) -> Option<ByteOffset> {
-        let newest = self.copy(block, u32::MAX)?;
-        (newest.transaction >= self.first_not_in_place?).then_some(newest.at)
+    /// Every block the journal has a copy of, as it is today and then as the
+    /// copies have it, the newest first.
+    ///
+    /// `place` says where a block belongs. What is there is today's state,
+    /// except for what a replay would write.
+    fn states(&self, place: impl Fn(u64) -> Option<ByteOffset>) -> Vec<Copied> {
+        let of_one_block = self.copies.chunk_by(|one, next| one.block == next.block);
+        let mut states: Vec<Copied> = of_one_block
+            .filter_map(|copies| {
+                let mut today = *copies.last()?;
+                if self
+                    .first_not_in_place
+                    .is_none_or(|first| today.transaction < first)
+                {
+                    today.at = place(today.block)?;
+                }
+                today.transaction = TODAY;
+                Some(today)
+            })
+            .collect();
+        states.extend(&self.copies);
+        states.sort_by_key(|state| (Reverse(state.transaction), state.at));
+        states
     }
 }
 

@@ -567,6 +567,7 @@ impl Records {
             record.timestamps = Timestamps {
                 created: unix_time(Duration::from_secs(created)),
                 modified: unix_time(Duration::from_secs(modified)),
+                deleted: None,
             };
         }
     }
