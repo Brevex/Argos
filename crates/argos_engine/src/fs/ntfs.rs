@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{DeletedFile, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
+use super::{DeletedFile, Pieces, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
 use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
@@ -330,7 +330,8 @@ impl Ntfs {
                 && let Some(extents) = stream.extents(self)
                 && !extents.is_empty()
             {
-                return Ok(Some(extents));
+                // Its front is a hole, because Windows trims the oldest events.
+                return Ok(Some(extents.into_iter().map(|(_, piece)| piece).collect()));
             }
         }
         Ok(None)
@@ -787,21 +788,22 @@ pub struct Run {
 }
 
 impl Stream {
-    /// Where the value lies on the medium, holes left out.
-    fn extents(&self, volume: &Ntfs) -> Option<Vec<ByteRange>> {
+    /// Where the value lies on the medium, holes left out, each piece with
+    /// where it begins in the value.
+    fn extents(&self, volume: &Ntfs) -> Option<Vec<(u64, ByteRange)>> {
         let mut extents = Vec::with_capacity(self.runs.len());
-        let mut remaining = self.real_size;
+        let mut at = 0_u64;
         for run in &self.runs {
             let len = run
                 .clusters
                 .checked_mul(volume.cluster_bytes)?
-                .min(remaining);
-            remaining -= len;
+                .min(self.real_size - at);
             if let Some(lcn) = run.lcn {
                 let from_start = lcn.checked_mul(volume.cluster_bytes)?;
                 let start = volume.volume_offset.checked_add(from_start)?;
-                extents.push(ByteRange::new(start, len));
+                extents.push((at, ByteRange::new(start, len)));
             }
+            at += len;
         }
         Some(extents)
     }
@@ -896,7 +898,13 @@ impl Record {
         match &self.content {
             Content::None => None,
             Content::Resident(range) => Some(vec![*range]),
-            Content::Runs(stream) => stream.extents(volume),
+            Content::Runs(stream) => {
+                let mut content = Pieces::of(stream.real_size);
+                for (at, piece) in stream.extents(volume)? {
+                    content.push(at, piece);
+                }
+                Some(content.extents)
+            }
         }
     }
 

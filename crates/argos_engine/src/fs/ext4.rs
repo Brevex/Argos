@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::time::Duration;
 
-use super::{DeletedFile, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
+use super::{DeletedFile, Pieces, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
 use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
@@ -462,11 +462,10 @@ impl Ext4 {
     /// An inode has room for four extents. A more fragmented file keeps them in
     /// blocks of their own, as a tree.
     ///
-    /// The tree is read as far as it holds together, because what follows a
-    /// node that cannot be read would land at the wrong place in the file. A
-    /// crafted one ends too: each level is one below the last, a block is one
-    /// node of one tree, no file is larger than its volume, and `budget` is
-    /// shared by all trees of the volume (`A-UNTRUSTED-ONDISK`).
+    /// The tree is read as far as it holds together. A crafted one ends too:
+    /// each level is one below the last, a block is one node of one tree, no
+    /// file is larger than its volume, and `budget` is shared by all trees of
+    /// the volume (`A-UNTRUSTED-ONDISK`).
     fn extents<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -474,9 +473,9 @@ impl Ext4 {
         budget: &mut usize,
     ) -> Result<Vec<ByteRange>, MediumError> {
         let volume_bytes = self.block_count.saturating_mul(self.block_bytes);
+        let size = inode_size(inode).unwrap_or(0).min(volume_bytes);
         let mut tree = ExtentTree {
-            extents: Vec::new(),
-            missing: inode_size(inode).unwrap_or(0).min(volume_bytes),
+            content: Pieces::of(size),
             pending: Vec::new(),
             nodes: BTreeSet::new(),
         };
@@ -489,7 +488,7 @@ impl Ext4 {
         let mut node = Vec::new();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         while let Some((block, depth)) = tree.pending.pop()
-            && tree.missing > 0
+            && !tree.content.is_whole()
             && *budget > 0
             && let Some(at) = self.block_at(block)
             && read_at(src, at.get(), block_len, &mut node)?
@@ -497,16 +496,14 @@ impl Ext4 {
         {
             *budget = budget.saturating_sub(entries + 1);
         }
-        Ok(tree.extents)
+        Ok(tree.content.extents)
     }
 }
 
 /// An extent tree part-way through being read.
 struct ExtentTree {
     /// The file so far.
-    extents: Vec<ByteRange>,
-    /// Bytes of the file no extent has covered yet.
-    missing: u64,
+    content: Pieces,
     /// Blocks of the nodes still to read and the depth each must state, the
     /// next one last.
     pending: Vec<(u64, u16)>,
@@ -537,18 +534,17 @@ impl ExtentTree {
                 }
                 continue;
             }
-            // An extent: its length, then its first block, high half first.
+            // An extent: the block of the file it begins at, its length, then
+            // its first block on the volume, high half first.
             let blocks = u16_le(entry, 4)?;
-            let block = u64::from(u32_le(entry, 8)?) | (u64::from(u16_le(entry, 6)?) << 32);
-            if blocks == 0 || blocks > MAX_EXTENT_BLOCKS || self.missing == 0 {
+            if blocks > MAX_EXTENT_BLOCKS {
                 continue;
             }
-            let bytes = u64::from(blocks)
-                .checked_mul(fs.block_bytes)?
-                .min(self.missing);
-            self.extents
-                .push(ByteRange::new(fs.block_at(block)?, bytes));
-            self.missing -= bytes;
+            let at = u64::from(u32_le(entry, 0)?).checked_mul(fs.block_bytes)?;
+            let block = u64::from(u32_le(entry, 8)?) | (u64::from(u16_le(entry, 6)?) << 32);
+            let bytes = u64::from(blocks).checked_mul(fs.block_bytes)?;
+            self.content
+                .push(at, ByteRange::new(fs.block_at(block)?, bytes));
         }
         self.pending[listed..].reverse();
         Some(entries.len())

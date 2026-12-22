@@ -926,9 +926,11 @@ pub fn ext4_inode_with_extents(
     inode[42..44].copy_from_slice(&u16::try_from(extents.len()).unwrap_or(0).to_le_bytes());
     inode[44..46].copy_from_slice(&4_u16.to_le_bytes()); // max entries
     inode[46..48].copy_from_slice(&0_u16.to_le_bytes()); // depth
+    let mut file_block = 0_u32;
     for (index, &(block, count)) in extents.iter().enumerate() {
         let at = 40 + 12 + index * 12;
-        inode[at..at + 4].copy_from_slice(&u32::try_from(index).unwrap_or(0).to_le_bytes());
+        inode[at..at + 4].copy_from_slice(&file_block.to_le_bytes());
+        file_block += u32::from(count);
         inode[at + 4..at + 6].copy_from_slice(&count.to_le_bytes());
         inode[at + 6..at + 8]
             .copy_from_slice(&u16::try_from(block >> 32).unwrap_or(0).to_le_bytes());
@@ -1587,8 +1589,11 @@ fn btrfs_image(len: usize, file: &FilePlan, data_profile: u64, compression: u8) 
         file.parts
             .iter()
             .map(|&(offset, bytes)| {
-                let part = (at, DATA_LOGICAL + offset as u64, bytes as u64);
-                at += bytes as u64;
+                // Whole sectors are allotted, also to a file that ends inside
+                // the last one.
+                let allotted = bytes.next_multiple_of(BTRFS_SECTOR) as u64;
+                let part = (at, DATA_LOGICAL + offset as u64, allotted);
+                at += allotted;
                 part
             })
             .collect()

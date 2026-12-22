@@ -190,6 +190,46 @@ fn unix_time(since_epoch: Duration) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
+/// The content of a file, put together from its pieces.
+///
+/// It ends where the file does: a filesystem allots whole blocks, and the rest
+/// of the last one was never part of the file. It also ends before the first
+/// gap, because what follows one would move to where it never was in the file
+/// (`A-CONFIDENCE-HONEST`).
+#[derive(Debug)]
+struct Pieces {
+    /// Where the medium holds them, in the order of the file.
+    extents: Vec<ByteRange>,
+    /// Bytes of the file so far, which is where the next piece begins.
+    len: u64,
+    /// Bytes the file has.
+    size: u64,
+}
+
+impl Pieces {
+    const fn of(size: u64) -> Self {
+        Self {
+            extents: Vec::new(),
+            len: 0,
+            size,
+        }
+    }
+
+    /// Adds `piece`, whose content begins `at` bytes into the file, when it is
+    /// the next one.
+    fn push(&mut self, at: u64, piece: ByteRange) {
+        let len = piece.len.min(self.size - self.len);
+        if at == self.len && len > 0 {
+            self.extents.push(ByteRange::new(piece.start, len));
+            self.len += len;
+        }
+    }
+
+    const fn is_whole(&self) -> bool {
+        self.len == self.size
+    }
+}
+
 /// `extents` without the ones that overlap an earlier one.
 ///
 /// A filesystem allots each block of its own tables to one place in them. One
@@ -211,4 +251,25 @@ fn each_once(mut extents: Vec<ByteRange>) -> Vec<ByteRange> {
         apart
     });
     extents
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pieces;
+    use crate::finding::{ByteOffset, ByteRange};
+
+    #[test]
+    fn a_file_ends_before_its_first_gap_and_at_its_size() {
+        let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
+
+        let mut content = Pieces::of(100);
+        content.push(0, held(5000, 40));
+        content.push(60, held(6000, 40));
+        assert_eq!(content.extents, [held(5000, 40)], "20 bytes are missing");
+
+        content.push(40, held(7000, 4096));
+        content.push(100, held(8000, 4096));
+        assert_eq!(content.extents, [held(5000, 40), held(7000, 60)]);
+        assert!(content.is_whole());
+    }
 }

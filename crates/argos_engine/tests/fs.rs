@@ -898,6 +898,24 @@ fn btrfs_recovers_a_fragmented_file_in_extent_order() {
 }
 
 #[test]
+fn a_btrfs_file_ends_where_its_size_says_and_not_with_its_last_sector() {
+    let first = (BTRFS_DATA_AT + 4 * BTRFS_SECTOR, BTRFS_SECTOR);
+    let last = (BTRFS_DATA_AT, BTRFS_SECTOR + 1234);
+    let file = FilePlan::fragmented("shot.jpg", &[first, last]);
+    let image = btrfs_volume(BTRFS_VOLUME, &file);
+
+    let mut src = Cursor::new(&image);
+    let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0))
+        .expect("in-memory read")
+        .expect("the superblock must validate");
+    let live = fs.live(&mut src).expect("in-memory read");
+    let found = fs.recover_deleted(&mut src, &live).expect("in-memory read");
+
+    assert_eq!(found.len(), 1);
+    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+}
+
+#[test]
 fn btrfs_resolves_extents_through_the_chunk_tree() {
     let file = FilePlan::new("mapped.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let image = btrfs_volume(BTRFS_VOLUME, &file);
@@ -1305,6 +1323,26 @@ fn orphan_extents_are_resolved_against_the_volume_they_belong_to() {
 
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+}
+
+#[test]
+fn an_ntfs_file_ends_before_a_hole_in_it() {
+    // One cluster at 4, two that are nowhere, and one at 9: what the last holds
+    // belongs three clusters into the file, not one.
+    let runs = [0x11, 1, 4, 0x01, 2, 0x11, 1, 5, 0];
+    let size = 4 * NTFS_CLUSTER as u64;
+    let record = ntfs_record(false, Some("holed.jpg"), 0, Some(&runs), size);
+    let image = Image::new(64 * 1024).with(4096, &record).into_bytes();
+
+    let found = orphan_scan(&image, 0, 4096, 1024);
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].size, size, "the size says that more is missing");
+    let first = ByteOffset::new(4 * NTFS_CLUSTER as u64);
+    assert_eq!(
+        found[0].extents,
+        [ByteRange::new(first, NTFS_CLUSTER as u64)]
+    );
 }
 
 #[test]

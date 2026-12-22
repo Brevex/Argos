@@ -50,6 +50,18 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   fed to the NTFS orphan scan together with the geometry of the volume they belong to — run lists
   are volume-relative, so the wrong volume start yields extents pointing at the wrong bytes.
 
+## Spec: the content of a deleted file
+
+Metadata names the pieces of a file, and every reader puts them together by the same two rules:
+
+- **The file ends at the size its metadata states.** A filesystem allots whole blocks, clusters or
+  sectors, and what follows the file in the last one was never part of it. Included, it gives the
+  recovered file another digest than the original has.
+- **It also ends before the first gap**: a hole, space allotted and never written, or a piece that is
+  not on the medium as it is in the file, because it is compressed, encrypted or on another device.
+  What follows a gap would move to where it never was in the file. What comes before it is reported,
+  and the size says how much is missing.
+
 ## Spec: NTFS deleted-file recovery
 
 - Walk the live `$MFT`: records with the `FILE` signature and the in-use flag clear are deleted
@@ -168,13 +180,12 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   its length `num_bytes`; an inline extent's bytes are in the item itself, from byte 21, and are
   reported as a range inside the leaf, as NTFS reports a resident `$DATA`.
 - Implemented subset: `csum_type` 0 (`crc32c`) only, and uncompressed extents only. A volume sealed
-  with `xxhash64`, `sha256` or `blake2b` fails its superblock parse; a file with any extent whose
-  `compression` field is non-zero is not reported at all, because the bytes on disk are not the
-  file's bytes and reporting them would be reporting compressed noise as a photograph. In practice
-  this costs little for what Argos looks for: btrfs declines to compress already-compressed data, so
-  JPEG and PNG land uncompressed even under `compress=zstd`. The extent tree, the free-space cache,
-  seed devices and multi-device pools are not read. Removing any of these limitations updates this
-  paragraph in the same change.
+  with `xxhash64`, `sha256` or `blake2b` fails its superblock parse; an extent whose `compression`
+  field is non-zero is a gap in its file, because the bytes on disk are not the file's bytes. In
+  practice this costs little for what Argos looks for: btrfs declines to compress already-compressed
+  data, so JPEG and PNG land uncompressed even under `compress=zstd`. The extent tree, the free-space
+  cache, seed devices and multi-device pools are not read. Removing any of these limitations updates
+  this paragraph in the same change.
 - All tree walks are bounded in depth and node count per `A-UNTRUSTED-ONDISK`: `MAX_TREE_DEPTH`
   follows the format's own `BTRFS_MAX_LEVEL` of 8, and `MAX_NODES`, `MAX_QUEUED`, `MAX_RECORDS`,
   `MAX_CHUNKS` and `MAX_EXTENTS_PER_FILE` bound what a crafted tree can demand independently of any

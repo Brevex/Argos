@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::Duration;
 
-use super::{DeletedFile, read_at, u16_le, u32_le, u64_le, unix_time};
+use super::{DeletedFile, Pieces, read_at, u16_le, u32_le, u64_le, unix_time};
 use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError, Timestamps};
 
 /// Superblock magic: `_BHRfS_M`.
@@ -59,10 +59,10 @@ const FS_TREE: u64 = 5;
 const FIRST_SUBVOLUME: u64 = 256;
 const LAST_SUBVOLUME: u64 = u64::MAX - 255;
 
-/// Kinds of file extent.
+/// The kinds of file extent that hold content. The third is space allotted and
+/// not written yet.
 const EXTENT_INLINE: u8 = 0;
 const EXTENT_REGULAR: u8 = 1;
-const EXTENT_PREALLOC: u8 = 2;
 
 /// Chunk profiles that spread one stripe over several devices: RAID 0, 10, 5
 /// and 6. Part of each is on a device this scan does not see, so such a chunk is
@@ -355,14 +355,15 @@ impl Btrfs {
         Ok(Some(volume))
     }
 
-    /// Where the medium holds a logical address, if the map covers it.
-    fn physical(&self, logical: u64) -> Option<u64> {
+    /// Where the medium holds the `len` bytes at a logical address, if one chunk
+    /// covers them all.
+    fn physical(&self, logical: u64, len: u64) -> Option<u64> {
         let after = self
             .chunks
             .partition_point(|chunk| chunk.logical <= logical);
         let chunk = self.chunks.get(after.checked_sub(1)?)?;
         let delta = logical - chunk.logical;
-        if delta >= chunk.length {
+        if len > chunk.length.saturating_sub(delta) {
             return None;
         }
         let in_volume = chunk.physical.checked_add(delta)?;
@@ -401,7 +402,7 @@ impl Btrfs {
                 continue;
             }
             *budget -= 1;
-            let Some(at) = self.physical(logical) else {
+            let Some(at) = self.physical(logical, self.node_bytes) else {
                 continue;
             };
             if !read_at(src, at, len, &mut block)? || !self.is_node(&block, logical) {
@@ -506,7 +507,7 @@ impl Btrfs {
                 && let (Some(logical), Some(tree)) = (u64_le(&block, 48), u64_le(&block, 88))
                 && holds_files(tree)
                 && is_leaf(&block)
-                && self.physical(logical) == Some(at)
+                && self.physical(logical, self.node_bytes) == Some(at)
                 && self.is_node(&block, logical)
             {
                 stale.absorb_leaf(self, tree, at, &block);
@@ -537,11 +538,9 @@ struct FileRecord {
     size: u64,
     timestamps: Timestamps,
     is_regular: bool,
-    /// Its extents, by where each begins in the file.
+    /// Its extents, by where each begins in the file. One whose content is not
+    /// on the medium as it is in the file is missing here.
     parts: BTreeMap<u64, ByteRange>,
-    /// Whether one of its extents could not be placed. The others would then be
-    /// spliced into something the file never was (`A-CONFIDENCE-HONEST`).
-    is_broken: bool,
 }
 
 /// What some leaves say about files, by tree and inode number.
@@ -569,18 +568,12 @@ impl Records {
                 }
                 KEY_EXTENT_DATA if self.inodes.len() < MAX_RECORDS => {
                     let record = self.inodes.entry(key).or_default();
-                    let has_room =
-                        record.parts.len() < MAX_EXTENTS_PER_FILE && self.extents < MAX_EXTENTS;
-                    if !record.is_broken
-                        && has_room
+                    if record.parts.len() < MAX_EXTENTS_PER_FILE
+                        && self.extents < MAX_EXTENTS
                         && let Some(part) = locate(fs, at, &item)
                     {
                         let earlier = record.parts.insert(item.key_offset, part);
                         self.extents += usize::from(earlier.is_none());
-                    } else {
-                        self.extents -= record.parts.len();
-                        record.parts.clear();
-                        record.is_broken = true;
                     }
                 }
                 _ => {}
@@ -608,15 +601,19 @@ impl Records {
     /// Appends every file here that `live` does not hold.
     fn emit_missing(mut self, live: &Live, confidence: Confidence, found: &mut Vec<DeletedFile>) {
         for (key, record) in self.inodes {
-            if live.0.contains(&key) || !record.is_regular || record.is_broken {
+            if live.0.contains(&key) || !record.is_regular {
                 continue;
             }
-            if record.size > 0 && !record.parts.is_empty() {
+            let mut content = Pieces::of(record.size);
+            for (at, part) in record.parts {
+                content.push(at, part);
+            }
+            if !content.extents.is_empty() {
                 found.push(DeletedFile {
                     name: self.names.remove(&key),
                     timestamps: record.timestamps,
                     size: record.size,
-                    extents: record.parts.into_values().collect(),
+                    extents: content.extents,
                     confidence,
                     source_object: Some(key.1),
                 });
@@ -645,14 +642,14 @@ fn locate(fs: &Btrfs, leaf_at: u64, item: &Item<'_>) -> Option<ByteRange> {
             let len = u64_le(extent, 8)?.min(held);
             Some(ByteRange::new(ByteOffset::new(start), len))
         }
-        EXTENT_REGULAR | EXTENT_PREALLOC => {
+        EXTENT_REGULAR => {
             let (address, offset) = (u64_le(extent, 21)?, u64_le(extent, 37)?);
             let len = u64_le(extent, 45)?;
             // An address of zero is a hole.
             if address == 0 || len == 0 {
                 return None;
             }
-            let start = fs.physical(address.checked_add(offset)?)?;
+            let start = fs.physical(address.checked_add(offset)?, len)?;
             Some(ByteRange::new(ByteOffset::new(start), len))
         }
         _ => None,
