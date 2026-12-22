@@ -149,6 +149,9 @@ impl fmt::Debug for DeletedFile {
     }
 }
 
+/// The finest step a structure can begin at, and the least that a medium reads.
+const SECTOR: usize = 512;
+
 /// Largest single structure any parser here reads in one call.
 ///
 /// Every structure Argos interprets is far smaller, the biggest being an ext4
@@ -169,6 +172,43 @@ fn read_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u
     }
     buf.resize(len, 0);
     read_up_to(src, offset, buf).is_ok_and(|filled| filled == len)
+}
+
+/// Reads `len` bytes in pieces and hands each to `take`, with how far in it
+/// begins, until `take` returns `false`.
+///
+/// `copies` are the offsets where the medium holds them, once or several times.
+/// What reads in none of them is left out, to the sector.
+fn read_pieces<R: Read + Seek>(
+    src: &mut R,
+    copies: &[u64],
+    len: u64,
+    mut take: impl FnMut(u64, &[u8]) -> bool,
+) {
+    /// Large enough for a long table to be read as one.
+    const PIECE_BYTES: usize = 64 * 1024;
+
+    let mut read = |at: u64, len: usize, buf: &mut Vec<u8>| {
+        let mut places = copies.iter().filter_map(|start| start.checked_add(at));
+        places.any(|from| read_at(src, from, len, buf))
+    };
+    let mut buf = Vec::new();
+    for at in (0..len).step_by(PIECE_BYTES) {
+        let left = usize::try_from(len - at).unwrap_or(usize::MAX);
+        let piece = left.min(PIECE_BYTES);
+        if read(at, piece, &mut buf) {
+            if !take(at, &buf) {
+                return;
+            }
+            continue;
+        }
+        for sector in (0..piece).step_by(SECTOR) {
+            let at = at + sector as u64;
+            if read(at, SECTOR.min(piece - sector), &mut buf) && !take(at, &buf) {
+                return;
+            }
+        }
+    }
 }
 
 /// The `N` bytes of `buf` at `at`, when it holds that many.

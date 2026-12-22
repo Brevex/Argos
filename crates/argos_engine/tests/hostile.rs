@@ -33,7 +33,7 @@ use argos_engine::carve::graft::Reference;
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format};
-use argos_engine::fixture::volumes::{self, FilePlan};
+use argos_engine::fixture::volumes::{self, FatVolume, FilePlan};
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
@@ -242,40 +242,59 @@ fn ext4_volumes() {
 fn read_fat(medium: &[u8]) {
     let src = &mut Metered::new(medium);
     if let Some(volume) = fat::Fat::locate(src, START) {
-        check_files(&volume.recover_deleted(src), medium);
-        check_files(&volume.deleted_in_directory(medium), medium);
+        // Every place it asks about is said to hold an image, of the length
+        // the bytes there give, so that it goes on from each.
+        let images: Vec<ByteOffset> = (0..medium.len() as u64)
+            .step_by(4096)
+            .map(ByteOffset::new)
+            .collect();
+        let files = volume.recover_deleted(src, &images, &mut |_, extents| {
+            extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
+        });
+        check_files(&files, medium);
     }
+}
+
+/// A FAT32 or exFAT volume of `len` bytes with one deleted file of `content`,
+/// in two pieces and in a folder.
+fn fat_volume(mut volume: FatVolume, content: &[u8]) -> Vec<u8> {
+    let folder = volume.folder(FatVolume::ROOT, "DCIM", 1);
+    let gap = volume.write(folder, "gap.txt", &[0]);
+    volume.write(folder, "between.txt", &[0]);
+    volume.delete(&gap);
+    let file = volume.write(folder, "seed photo.jpg", content);
+    volume.delete(&file);
+    volume.into_bytes()
 }
 
 /// A FAT32 volume whose root directory is two clusters that each name the
 /// other as the next, full of deleted files and of folders that start there.
 fn fat_looping_directory() -> Vec<u8> {
     const CLUSTER: usize = volumes::FAT_CLUSTER;
-    let (table, data) = (32 * 512, 96 * 512);
-    let mut volume = volumes::fat32_volume(128 * 1024, &blank(&[(data + 8 * CLUSTER, 512)]));
-    let deleted = volume[data + 32..data + 64].to_vec();
+    let mut volume = FatVolume::fat32(128 * 1024, CLUSTER);
+    let root = volume.offset_of(FatVolume::ROOT);
+    let file = volume.write(FatVolume::ROOT, "SEED.JPG", &[0; 512]);
+    volume.delete(&file);
+    let mut volume = volume.into_bytes();
+    let deleted = volume[root..root + 32].to_vec();
     for slot in 0..2 * CLUSTER / 32 {
         let mut entry = deleted.clone();
         if slot % 2 == 1 {
             entry[..12].copy_from_slice(b"FOLDER     \x10");
             entry[26] = 2 + u8::from(slot % 4 == 1);
         }
-        put(&mut volume, data + slot * 32, &entry);
+        put(&mut volume, root + slot * 32, &entry);
     }
-    put(&mut volume, table + 8, &[3, 0, 0, 0, 2, 0, 0, 0]);
+    let links = volumes::FAT32_TABLE_AT + 2 * 4;
+    put(&mut volume, links, &[3, 0, 0, 0, 2, 0, 0, 0]);
     volume
 }
 
 #[test]
 fn fat_and_exfat_volumes() {
-    let file = blank(&[(80 * 1024, 4096)]);
-    let nested = volumes::fat32_volume_with_subdirectory(96 * 1024, "DCIM", &file);
-    let inputs = [
-        volumes::fat32_volume(96 * 1024, &file),
-        nested,
-        volumes::exfat_volume(96 * 1024, &file),
-    ];
-    withstands(read_fat, 1, inputs.map(Input::from));
+    let families = [FatVolume::fat32, FatVolume::exfat];
+    let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
+    withstands(read_fat, 1, inputs);
     withstands(read_fat, 0, [fat_looping_directory().into()]);
 }
 
@@ -358,8 +377,8 @@ fn residue_of_earlier_formats() {
     let file = blank(&[(80 * 1024, 4096)]);
     let inputs = [
         volumes::ext4_volume(128 * 1024, &file),
-        volumes::fat32_volume(128 * 1024, &file),
-        volumes::exfat_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat32(128 * 1024, 4096), &[0; 4096]),
+        fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
         ntfs_volume(),
         apfs_container(),
         btrfs_volume(),
@@ -661,12 +680,12 @@ fn whole_scans() {
     let at = 80 * 1024;
     let file = FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone());
     let btrfs_at = volumes::BTRFS_DATA_AT;
-    let far = FilePlan::new("seed.jpg", btrfs_at, photo.len()).with_content(photo);
+    let far = FilePlan::new("seed.jpg", btrfs_at, photo.len()).with_content(photo.clone());
     let inputs = [
         volumes::ntfs_volume(128 * 1024, 4096, &file),
         volumes::ext4_volume(128 * 1024, &file),
-        volumes::fat32_volume(128 * 1024, &file),
-        volumes::exfat_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
+        fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
         volumes::apfs_container(128 * 1024, &file),
         volumes::btrfs_volume(btrfs_at + 64 * 1024, &far),
     ];

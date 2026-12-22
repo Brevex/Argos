@@ -14,12 +14,8 @@ use std::io::{Read, Seek};
 use super::ext4::Ext4;
 use super::fat::Fat;
 use super::ntfs::{self, Ntfs};
-use super::{FsKind, apfs, btrfs, read_at, u32_le, u64_le};
+use super::{FsKind, SECTOR, apfs, btrfs, read_at, u32_le, u64_le};
 use crate::finding::{ByteOffset, ByteRange};
-
-/// The unit partition tables count in, and the finest step a volume can begin
-/// at.
-const SECTOR: usize = 512;
 
 /// Most entries a GPT may state, and the largest each may be. The specification
 /// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).

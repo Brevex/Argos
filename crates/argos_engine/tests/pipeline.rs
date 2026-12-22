@@ -367,6 +367,41 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
 }
 
 #[test]
+fn photographs_deleted_from_a_card_come_back_whole_and_named() {
+    let photos = [5, 6].map(|seed| images::photo_jpeg(320, 240, seed));
+    let root = volumes::FatVolume::ROOT;
+    let mut card = volumes::FatVolume::fat32(40 * 1024 * 1024, 512);
+    // More clusters than half a number can tell apart, which is all that
+    // Windows leaves of it.
+    card.write(root, "long.mov", &vec![0; 35 * 1024 * 1024]);
+    let older = card.write(root, "older.txt", &[0; 3000]);
+    let first = card.write(root, "first.jpg", &photos[0]);
+    card.delete(&older);
+    let second = card.write(root, "second.jpg", &photos[1]);
+    assert_eq!(second.plan.parts.len(), 2, "it lies around the first");
+    card.delete(&first);
+    card.delete(&second);
+    let mut image = card.into_bytes();
+    for file in [&older, &first, &second] {
+        let entry = *file.entries.last().expect("an entry");
+        image[entry + 20..entry + 22].fill(0);
+    }
+
+    let (artifacts, report) = scan(&image);
+
+    for (name, photo) in ["first.jpg", "second.jpg"].iter().zip(&photos) {
+        let named = |found: &&Collected| found.finding.name.as_deref() == Some(*name);
+        let found = artifacts.iter().find(named).expect(name);
+        assert_eq!(&found.bytes, photo, "{name}");
+    }
+    assert_eq!(artifacts.len(), 2);
+    // Their directory said enough, so nothing was left to search for, and the
+    // older file is one whose content is gone.
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert_eq!(report.coverage.metadata_unconfirmed, 1);
+}
+
+#[test]
 fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     // A format left the record and no boot sector. The clusters cannot be
     // placed, but the record still says which file it was, how large and when.
@@ -922,6 +957,76 @@ impl ProgressSink for CancelOnStage {
             self.session.cancel();
         }
     }
+}
+
+/// A medium that cancels the run when its byte at `at` is read for a deleted
+/// file.
+struct CancelOnRead {
+    inner: Cursor<Vec<u8>>,
+    at: u64,
+    session: ScanSession,
+    stage: Arc<AtomicBool>,
+}
+
+impl Read for CancelOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let from = self.inner.position();
+        let holds = (from..from + buf.len() as u64).contains(&self.at);
+        if holds && self.stage.load(Ordering::Acquire) {
+            self.session.cancel();
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for CancelOnRead {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// A progress sink that says when deleted files begin to be recovered.
+struct TellOfFiles(Arc<AtomicBool>);
+
+impl ProgressSink for TellOfFiles {
+    fn emit(&self, event: ScanEvent) {
+        if let ScanEvent::StageStarted { stage, .. } = event {
+            self.0.store(stage == Stage::Filesystem, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
+    let root = volumes::FatVolume::ROOT;
+    let mut card = volumes::FatVolume::exfat(1024 * 1024, 4096);
+    let files = [(160, 1), (320, 2), (640, 3)].map(|(width, seed)| {
+        let photo = images::photo_jpeg(width, 240, seed);
+        card.write(root, &format!("photo {seed}.jpg"), &photo)
+    });
+    for file in &files {
+        card.delete(file);
+    }
+
+    let session = ScanSession::new(config(1));
+    let stage = Arc::new(AtomicBool::new(false));
+    let view = CancelOnRead {
+        inner: Cursor::new(card.into_bytes()),
+        at: files[1].plan.offset() as u64,
+        session: session.clone(),
+        stage: Arc::clone(&stage),
+    };
+    let medium = Medium::new(vec![view], 1024 * 1024).expect("medium");
+    let mut sink = Collector::new();
+    let report = session.start(medium, &mut sink, &TellOfFiles(stage));
+
+    // The smallest is looked at first, and the largest not at all.
+    let report = report.expect("scan");
+    assert_eq!(report.state, RunState::Cancelled);
+    let artifacts = sink.artifacts().iter();
+    let names: Vec<_> = artifacts.map(|file| file.finding.name.as_deref()).collect();
+    assert_eq!(names, [Some("photo 1.jpg"), Some("photo 2.jpg")]);
+    assert_eq!(report.coverage.metadata_unconfirmed, 0);
 }
 
 #[test]

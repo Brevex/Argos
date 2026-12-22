@@ -4,13 +4,14 @@
 //! dates it and says which extents held it. So this runs before anything that
 //! has to derive those facts from the bytes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
+use super::sweep::Swept;
 use super::{Counter, Run, read_exact_at};
 use crate::carve::reassemble::Assembled;
 use crate::carve::{self, Scratch, Verdict};
-use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Stage, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps};
 use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
@@ -23,8 +24,8 @@ use crate::session::{ScanEvent, Unit};
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Recovers deleted files from every volume the sweep located, and from the
     /// NTFS records a format left without a volume.
-    pub(super) fn recover_filesystems(&mut self, residue: &Sweep) {
-        let found = self.recover_deleted(residue);
+    pub(super) fn recover_filesystems(&mut self, swept: &Swept) {
+        let found = self.recover_deleted(swept);
         self.report
             .coverage
             .residue_census
@@ -36,36 +37,42 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         self.findings.extend(found);
     }
 
-    fn recover_deleted(&mut self, sweep: &Sweep) -> Vec<Finding> {
+    fn recover_deleted(&mut self, swept: &Swept) -> Vec<Finding> {
+        let sweep = &swept.residue;
+        let starts: Vec<ByteOffset> = swept.candidates.iter().map(|image| image.offset).collect();
+        let (control, progress) = (self.control, self.progress);
+        let goes_on = || control.wait_while_paused(progress);
+
         let view = &mut self.views[0];
         let volumes = confirm_volumes(view, &sweep.anchors, self.medium_len);
         self.report.volumes = volumes.iter().map(|(volume, _)| *volume).collect();
 
-        let mut scratch = Scratch::new();
         let mut found = Vec::new();
         let coverage = &mut self.report.coverage;
 
         // Counted in volumes, the only number known before they are read.
         let counter = Counter::start(
-            self.control,
-            self.progress,
+            control,
+            progress,
             Stage::Filesystem,
             volumes.len() as u64,
             Unit::Items,
         );
         for (volume, reader) in &volumes {
-            if !self.control.wait_while_paused(self.progress) {
+            if !goes_on() {
                 return found;
             }
-            let files = reader.recover_deleted(view, volume.range);
-            coverage.metadata_unconfirmed += confirm(view, files, &mut scratch, &mut found);
+            let mut images = Images::new(&goes_on);
+            let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.len;
+            let files = reader.recover_deleted(view, volume.range, &starts, &mut whole);
+            coverage.metadata_unconfirmed += confirm(view, files, images, &mut found);
             counter.step();
         }
 
         // Orphaned `FILE` records count clusters from the start of their
         // volume, so they are resolved against the volume they belong to.
         for &region in &sweep.ntfs_records {
-            if !self.control.wait_while_paused(self.progress) {
+            if !goes_on() {
                 return found;
             }
             let census = &mut coverage.residue_census;
@@ -79,7 +86,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             };
             coverage.attributed_residue += 1;
             let files = volume.orphan_scan(view, region, census);
-            coverage.metadata_unconfirmed += confirm(view, files, &mut scratch, &mut found);
+            let images = Images::new(&goes_on);
+            coverage.metadata_unconfirmed += confirm(view, files, images, &mut found);
         }
 
         self.name_from_index_slack(sweep, &volumes, &mut found);
@@ -217,11 +225,20 @@ impl Reader {
 
     /// What the metadata of the volume, which covers `range`, still says about
     /// deleted files.
-    fn recover_deleted<V: Read + Seek>(&self, view: &mut V, range: ByteRange) -> Vec<DeletedFile> {
+    ///
+    /// Only FAT asks for more. It does not say where a file went on, so its
+    /// reader needs to know where images begin and which extents are `whole`.
+    fn recover_deleted<V: Read + Seek>(
+        &self,
+        view: &mut V,
+        range: ByteRange,
+        starts: &[ByteOffset],
+        whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
+    ) -> Vec<DeletedFile> {
         match self {
             Self::Ntfs(fs) => fs.recover_deleted(view),
             Self::Ext4(fs) => fs.recover_deleted(view),
-            Self::Fat(fs) => fs.recover_deleted(view),
+            Self::Fat(fs) => fs.recover_deleted(view, starts, whole),
             Self::Apfs(fs) => fs.recover_deleted(view),
             // Two ways, and on a used volume the second finds more: the backup
             // roots go back four generations, while a stale leaf stays on the
@@ -294,39 +311,93 @@ fn confirm_volumes<V: Read + Seek>(
 fn confirm<V: Read + Seek>(
     view: &mut V,
     files: Vec<DeletedFile>,
-    scratch: &mut Scratch,
+    mut images: Images<'_>,
     found: &mut Vec<Finding>,
 ) -> u64 {
-    let (before, claims) = (found.len(), files.len());
-    found.extend(files.into_iter().filter_map(|file| {
-        let mut prefix = [0_u8; carve::MAX_SIGNATURE_BYTES];
-        let first = file.extents.first()?.start.get();
-        read_exact_at(view, first, &mut prefix).ok()?;
-        let format = carve::identify(&prefix)?;
-
+    let mut unconfirmed = 0;
+    for file in files {
+        let Some(image) = images.at(view, &file.extents) else {
+            // Nobody looked for it when the run was cancelled before.
+            unconfirmed += u64::from((images.goes_on)());
+            continue;
+        };
         let mut finding = Finding {
             declared_size: Some(file.size),
             timestamps: file.timestamps,
             name: file.name.map(String::into_boxed_str),
             source_object: file.source_object,
-            ..Finding::new(format, Stage::Filesystem, file.confidence, file.extents)
+            ..Finding::new(
+                image.format,
+                Stage::Filesystem,
+                file.confidence,
+                file.extents,
+            )
         };
         // Whole when the size the metadata gives was recovered and the bytes
         // are an image. Some cameras append to their files, so what follows the
         // image is no fault.
-        let recovered = finding.length();
-        let whole = file.size <= recovered && {
-            let mut bytes = Assembled::new(view, &finding.extents);
-            let start = ByteOffset::new(0);
-            matches!(
-                carve::validate(format, &mut bytes, start, recovered, scratch),
-                Ok(Verdict::Complete { .. })
-            )
-        };
-        if !whole {
+        if image.len.is_none() || file.size > finding.length() {
             finding.confidence = Confidence::PartialOrThumbnail;
         }
-        Some(finding)
-    }));
-    (claims - (found.len() - before)) as u64
+        found.push(finding);
+    }
+    unconfirmed
+}
+
+/// What the extents of the files of one volume hold.
+///
+/// It keeps the answers, so that a file its reader asked about is not decoded
+/// again to be confirmed.
+struct Images<'a> {
+    /// Waits while the run is paused, and says whether it goes on.
+    goes_on: &'a dyn Fn() -> bool,
+    known: HashMap<Vec<ByteRange>, Option<Image>>,
+    scratch: Scratch,
+}
+
+/// The image that some extents begin with.
+#[derive(Clone, Copy)]
+struct Image {
+    format: Format,
+    /// Its length, when all of it is there.
+    len: Option<u64>,
+}
+
+impl<'a> Images<'a> {
+    fn new(goes_on: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            goes_on,
+            known: HashMap::new(),
+            scratch: Scratch::new(),
+        }
+    }
+
+    /// The image that `extents` begin with, if they do with one. A run that was
+    /// cancelled looks no further than what it knows.
+    fn at<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
+        if let Some(&image) = self.known.get(extents) {
+            return image;
+        }
+        if !(self.goes_on)() {
+            return None;
+        }
+        let image = self.look(view, extents);
+        self.known.insert(extents.to_vec(), image);
+        image
+    }
+
+    fn look<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
+        let mut prefix = [0_u8; carve::MAX_SIGNATURE_BYTES];
+        read_exact_at(view, extents.first()?.start.get(), &mut prefix).ok()?;
+        let format = carve::identify(&prefix)?;
+
+        let mut bytes = Assembled::new(view, extents);
+        let (start, limit) = (ByteOffset::new(0), bytes.len());
+        let verdict = carve::validate(format, &mut bytes, start, limit, &mut self.scratch);
+        let len = match verdict {
+            Ok(Verdict::Complete { length, .. }) => Some(length),
+            _ => None,
+        };
+        Some(Image { format, len })
+    }
 }

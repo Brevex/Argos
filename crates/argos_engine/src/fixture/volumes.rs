@@ -1020,209 +1020,501 @@ fn put_be(block: &mut [u8], at: usize, value: u32) {
 
 // FAT32 / exFAT
 
-/// Bytes per cluster in FAT fixtures.
+/// Bytes per cluster in most FAT fixtures.
 pub const FAT_CLUSTER: usize = 4096;
 
-/// A FAT32 volume of `len` bytes with `file` deleted in the root directory.
-#[must_use]
-pub fn fat32_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    const RESERVED_SECTORS: usize = 32;
-    const FAT_SECTORS: usize = 64;
-    let data_start = (RESERVED_SECTORS + FAT_SECTORS) * SECTOR;
-    assert!(
-        data_start + 2 * FAT_CLUSTER <= len,
-        "fat32 fixture needs more than {len} bytes"
-    );
-    let boot = fat32_boot_sector(len);
-    let cluster = ((file.offset() - data_start) / FAT_CLUSTER + 2) as u32;
-    let root = fat_dir_deleted(&file.name, cluster, file.content.len() as u32);
+/// Where the allocation table of a [`FatVolume`] begins, by family.
+pub const FAT32_TABLE_AT: usize = 32 * SECTOR;
+pub const EXFAT_TABLE_AT: usize = 24 * SECTOR;
 
-    file.place(Image::new(len).with(0, &boot).with(data_start, &root))
-        .into_bytes()
+/// A FAT32 or exFAT volume that a test writes to and deletes from.
+///
+/// Both happen as Linux does it. What is written takes the first clusters that
+/// are free. What is deleted leaves its entries behind, marked, and in exFAT
+/// its chain in the table as well.
+#[derive(Clone, Debug)]
+pub struct FatVolume {
+    is_exfat: bool,
+    image: Vec<u8>,
+    cluster_bytes: usize,
+    /// Where cluster 2 begins.
+    data_at: usize,
+    /// The allocation table, and whether each cluster is in use.
+    table: Vec<u32>,
+    used: Vec<bool>,
+    /// The clusters of every folder and how many entries it has, the root first.
+    folders: Vec<(Vec<u32>, usize)>,
 }
 
-/// A FAT32 volume whose deleted file was in a folder of the root, as a person's
-/// files are.
-#[must_use]
-pub fn fat32_volume_with_subdirectory(len: usize, folder: &str, file: &FilePlan) -> Vec<u8> {
-    const RESERVED_SECTORS: usize = 32;
-    const FAT_SECTORS: usize = 64;
-    let data_start = (RESERVED_SECTORS + FAT_SECTORS) * SECTOR;
-    assert!(
-        data_start + 4 * FAT_CLUSTER <= len,
-        "fat32 fixture needs more than {len} bytes"
-    );
-    let boot = fat32_boot_sector(len);
-    // The root is in cluster 2, and the folder in the next.
-    let child_cluster = 3_u32;
-    let child_at = data_start + (child_cluster as usize - 2) * FAT_CLUSTER;
-    let root = fat_dir_subdirectory(folder, child_cluster);
-    let cluster = ((file.offset() - data_start) / FAT_CLUSTER + 2) as u32;
-    let child = fat_dir_deleted(&file.name, cluster, file.content.len() as u32);
-
-    // The root's chain ends at cluster 2; the subdirectory's at cluster 3.
-    let fat_at = RESERVED_SECTORS * SECTOR;
-    let mut fat = vec![0_u8; 4 * 8];
-    fat[8..12].copy_from_slice(&0x0FFF_FFFF_u32.to_le_bytes());
-    fat[12..16].copy_from_slice(&0x0FFF_FFFF_u32.to_le_bytes());
-
-    file.place(
-        Image::new(len)
-            .with(0, &boot)
-            .with(fat_at, &fat)
-            .with(data_start, &root)
-            .with(child_at, &child),
-    )
-    .into_bytes()
+/// A file in a [`FatVolume`].
+#[derive(Clone, Debug)]
+pub struct FatFile {
+    /// Its name and content, and where that came to lie.
+    pub plan: FilePlan,
+    /// Where each of its directory entries lies in the image. The last is the
+    /// one of FAT32 that is no part of the long name, and the first the one
+    /// that heads a set of exFAT.
+    pub entries: Vec<usize>,
+    clusters: Vec<u32>,
 }
 
-/// A root-directory region naming one live subdirectory.
-#[must_use]
-fn fat_dir_subdirectory(name: &str, cluster: u32) -> Vec<u8> {
-    let mut dir = vec![0_u8; FAT_CLUSTER];
-    let short = name.to_ascii_uppercase();
-    for (index, byte) in short.bytes().take(8).enumerate() {
-        dir[index] = byte;
+impl FatVolume {
+    /// The folder every volume has.
+    pub const ROOT: usize = 0;
+
+    /// An empty FAT32 volume of `len` bytes.
+    #[must_use]
+    pub fn fat32(len: usize, cluster_bytes: usize) -> Self {
+        Self::empty(false, len, cluster_bytes)
     }
-    for slot in &mut dir[short.len().min(8)..11] {
-        *slot = b' ';
+
+    /// An empty exFAT volume of `len` bytes.
+    #[must_use]
+    pub fn exfat(len: usize, cluster_bytes: usize) -> Self {
+        Self::empty(true, len, cluster_bytes)
     }
-    dir[11] = 0x10; // directory
-    dir[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
-    dir[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
-    dir
-}
 
-/// A FAT32 boot sector for a volume of `len` bytes.
-#[must_use]
-fn fat32_boot_sector(len: usize) -> Vec<u8> {
-    let mut sector = vec![0_u8; SECTOR];
-    sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
-    sector[3..11].copy_from_slice(b"MSDOS5.0");
-    sector[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
-    sector[13] = (FAT_CLUSTER / SECTOR) as u8;
-    sector[14..16].copy_from_slice(&32_u16.to_le_bytes()); // reserved sectors
-    sector[16] = 1; // one FAT
-    sector[17..19].copy_from_slice(&0_u16.to_le_bytes()); // FAT32 marker
-    sector[32..36].copy_from_slice(&u32::try_from(len / SECTOR).unwrap_or(0).to_le_bytes());
-    sector[36..40].copy_from_slice(&64_u32.to_le_bytes()); // sectors per FAT
-    sector[44..48].copy_from_slice(&2_u32.to_le_bytes()); // root cluster
-    sector[510..512].copy_from_slice(&0xAA55_u16.to_le_bytes());
-    sector
-}
-
-/// A root-directory region with one deleted entry (long name + 8.3 alias).
-#[must_use]
-fn fat_dir_deleted(name: &str, cluster: u32, size: u32) -> Vec<u8> {
-    let mut dir = vec![0_u8; FAT_CLUSTER];
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let fragments = units.len().div_ceil(13).max(1);
-
-    // Long-name entries come first, highest sequence first.
-    for fragment in (0..fragments).rev() {
-        let at = (fragments - 1 - fragment) * 32;
-        let sequence = u8::try_from(fragment + 1).unwrap_or(1);
-        dir[at] = if fragment + 1 == fragments {
-            sequence | 0x40 // last logical fragment
+    fn empty(is_exfat: bool, len: usize, cluster_bytes: usize) -> Self {
+        // Entries for more clusters than there will be.
+        let table = ((len / cluster_bytes + 2) * 4).next_multiple_of(SECTOR);
+        let data_at = if is_exfat {
+            EXFAT_TABLE_AT + table
         } else {
-            sequence
+            FAT32_TABLE_AT + 2 * table
         };
-        dir[at + 11] = 0x0F; // long-name attribute
-        let mut slots = [0xFFFF_u16; 13];
-        for (index, slot) in slots.iter_mut().enumerate() {
-            match units.get(fragment * 13 + index) {
-                Some(&unit) => *slot = unit,
-                None if fragment * 13 + index == units.len() => *slot = 0,
-                None => {}
-            }
+        let clusters = (len - data_at) / cluster_bytes;
+        let mut volume = Self {
+            is_exfat,
+            image: vec![0; len],
+            cluster_bytes,
+            data_at,
+            table: vec![0; clusters + 2],
+            used: vec![false; clusters + 2],
+            folders: Vec::new(),
+        };
+        let end = volume.end_of_chain();
+        volume.table[..2].copy_from_slice(&[end - 7, end]);
+        volume.used[..2].fill(true);
+        // exFAT has a bitmap of the clusters in use, which comes first here.
+        let bitmap = clusters.div_ceil(8);
+        let held = volume.allocate(if is_exfat {
+            bitmap.div_ceil(cluster_bytes)
+        } else {
+            0
+        });
+        volume.join(&held);
+        let root = volume.allocate(1);
+        volume.join(&root);
+        volume.folders.push((root, 0));
+        if let Some(first) = held.first() {
+            let mut entry = [0_u8; 32];
+            entry[0] = 0x81;
+            entry[20..24].copy_from_slice(&first.to_le_bytes());
+            entry[24..32].copy_from_slice(&(bitmap as u64).to_le_bytes());
+            volume.append(Self::ROOT, &[entry]);
         }
-        for (index, unit) in slots.iter().enumerate() {
-            let bytes = unit.to_le_bytes();
-            let target = match index {
-                0..=4 => at + 1 + index * 2,
-                5..=10 => at + 14 + (index - 5) * 2,
-                _ => at + 28 + (index - 11) * 2,
+        volume
+    }
+
+    fn end_of_chain(&self) -> u32 {
+        if self.is_exfat {
+            0xFFFF_FFFF
+        } else {
+            0x0FFF_FFFF
+        }
+    }
+
+    /// Where `cluster` begins in the image.
+    fn at(&self, cluster: u32) -> usize {
+        self.data_at + (cluster as usize - 2) * self.cluster_bytes
+    }
+
+    fn allocate(&mut self, count: usize) -> Vec<u32> {
+        let free = (0..self.used.len()).filter(|&cluster| !self.used[cluster]);
+        let taken: Vec<u32> = free.take(count).map(|cluster| cluster as u32).collect();
+        assert_eq!(taken.len(), count, "the fixture volume is full");
+        for &cluster in &taken {
+            self.used[cluster as usize] = true;
+        }
+        taken
+    }
+
+    /// Makes one chain of `clusters` in the allocation table.
+    fn join(&mut self, clusters: &[u32]) {
+        for (index, &cluster) in clusters.iter().enumerate() {
+            let next = clusters.get(index + 1).copied();
+            self.table[cluster as usize] = next.unwrap_or(self.end_of_chain());
+        }
+    }
+
+    /// Writes `entries` behind those `folder` has, and says where each lies.
+    fn append(&mut self, folder: usize, entries: &[[u8; 32]]) -> Vec<usize> {
+        let room = self.cluster_bytes / 32;
+        let mut places = Vec::new();
+        for entry in entries {
+            let (clusters, count) = &self.folders[folder];
+            let at = self.at(clusters[count / room]) + count % room * 32;
+            self.image[at..at + 32].copy_from_slice(entry);
+            self.folders[folder].1 += 1;
+            places.push(at);
+        }
+        places
+    }
+
+    /// Lists `clusters` in `folder` as a file, or as a folder.
+    fn list(&mut self, folder: usize, name: &str, size: usize, clusters: &[u32]) -> Vec<usize> {
+        let first = clusters.first().copied().unwrap_or(0);
+        let attributes = if size == 0 { 0x10 } else { 0x20 };
+        let entries = if self.is_exfat {
+            let in_one_piece = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
+            // exFAT gives a folder the length of its clusters.
+            let size = if size == 0 {
+                clusters.len() * self.cluster_bytes
+            } else {
+                size
             };
-            dir[target..target + 2].copy_from_slice(&bytes);
+            exfat_entries(name, attributes, first, size, in_one_piece)
+        } else {
+            fat32_entries(name, attributes, first, size)
+        };
+        self.append(folder, &entries)
+    }
+
+    /// Takes the clusters of something new, joined as the family does it: exFAT
+    /// writes no chain for what is in one piece.
+    fn take(&mut self, count: usize) -> Vec<u32> {
+        let clusters = self.allocate(count);
+        let in_one_piece = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
+        if !(self.is_exfat && in_one_piece) {
+            self.join(&clusters);
+        }
+        clusters
+    }
+
+    /// Makes a folder with room for the entries of `clusters` clusters.
+    pub fn folder(&mut self, within: usize, name: &str, clusters: usize) -> usize {
+        let clusters = self.take(clusters);
+        self.list(within, name, 0, &clusters);
+        self.folders.push((clusters.clone(), 0));
+        let folder = self.folders.len() - 1;
+        if !self.is_exfat {
+            let above = if within == Self::ROOT {
+                0
+            } else {
+                self.folders[within].0[0]
+            };
+            let link = |name: &[u8; 11], first| {
+                let mut entry = fat32_entry(name, 0x10, first, 0);
+                entry[13] = 0;
+                entry
+            };
+            let links = [
+                link(b".          ", clusters[0]),
+                link(b"..         ", above),
+            ];
+            self.append(folder, &links);
+        }
+        folder
+    }
+
+    /// Writes a file of `content` in `folder`.
+    pub fn write(&mut self, folder: usize, name: &str, content: &[u8]) -> FatFile {
+        assert!(
+            !content.is_empty(),
+            "a file without content has no clusters"
+        );
+        let clusters = self.take(content.len().div_ceil(self.cluster_bytes));
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for (&cluster, piece) in clusters.iter().zip(content.chunks(self.cluster_bytes)) {
+            let at = self.at(cluster);
+            self.image[at..at + piece.len()].copy_from_slice(piece);
+            match parts.last_mut() {
+                Some((start, len)) if *start + *len == at => *len += piece.len(),
+                _ => parts.push((at, piece.len())),
+            }
+        }
+        let entries = self.list(folder, name, content.len(), &clusters);
+        let plan = FilePlan {
+            name: name.to_owned(),
+            content: content.to_vec(),
+            parts,
+        };
+        FatFile {
+            plan,
+            entries,
+            clusters,
         }
     }
 
-    // The 8.3 entry, marked deleted.
-    let at = fragments * 32;
-    dir[at] = 0xE5;
-    dir[at + 1..at + 11].copy_from_slice(b"HOTO   JPG");
-    dir[at + 11] = 0x20; // archive
-    dir[at + 14..at + 16].copy_from_slice(&0x6000_u16.to_le_bytes()); // create time
-    dir[at + 16..at + 18].copy_from_slice(&0x5621_u16.to_le_bytes()); // create date
-    dir[at + 20..at + 22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
-    dir[at + 22..at + 24].copy_from_slice(&0x6100_u16.to_le_bytes()); // write time
-    dir[at + 24..at + 26].copy_from_slice(&0x5622_u16.to_le_bytes()); // write date
-    dir[at + 26..at + 28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
-    dir[at + 28..at + 32].copy_from_slice(&size.to_le_bytes());
-    dir
-}
+    /// Lists `file` anew under `name` in `folder`. Its old entries stay behind
+    /// as those of a deleted file do.
+    pub fn rename(&mut self, file: &FatFile, folder: usize, name: &str) -> FatFile {
+        self.unlist(file);
+        let entries = self.list(folder, name, file.plan.content.len(), &file.clusters);
+        let mut renamed = FatFile {
+            entries,
+            ..file.clone()
+        };
+        name.clone_into(&mut renamed.plan.name);
+        renamed
+    }
 
-/// An exFAT volume of `len` bytes with `file` deleted in the root directory.
-#[must_use]
-pub fn exfat_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    const HEAP_SECTOR: usize = 64;
-    let data_start = HEAP_SECTOR * SECTOR;
-    assert!(
-        data_start + 2 * FAT_CLUSTER <= len,
-        "exfat fixture needs more than {len} bytes"
-    );
-    let boot = exfat_boot_sector(len, HEAP_SECTOR as u32);
-    let cluster = ((file.offset() - data_start) / FAT_CLUSTER + 2) as u32;
-    let root = exfat_dir_deleted(&file.name, cluster, file.content.len() as u64);
-
-    file.place(Image::new(len).with(0, &boot).with(data_start, &root))
-        .into_bytes()
-}
-
-/// An exFAT boot sector whose cluster heap starts at `heap_sector`.
-#[must_use]
-pub fn exfat_boot_sector(len: usize, heap_sector: u32) -> Vec<u8> {
-    let mut sector = vec![0_u8; SECTOR];
-    sector[3..11].copy_from_slice(b"EXFAT   ");
-    sector[72..80].copy_from_slice(&(len as u64 / SECTOR as u64).to_le_bytes());
-    sector[88..92].copy_from_slice(&heap_sector.to_le_bytes());
-    sector[96..100].copy_from_slice(&2_u32.to_le_bytes()); // root cluster
-    sector[108] = 9; // 512-byte sectors
-    sector[109] = 3; // 8 sectors per cluster
-    sector[510..512].copy_from_slice(&0xAA55_u16.to_le_bytes());
-    sector
-}
-
-/// An exFAT root directory with one deleted entry set.
-#[must_use]
-fn exfat_dir_deleted(name: &str, cluster: u32, size: u64) -> Vec<u8> {
-    let mut dir = vec![0_u8; FAT_CLUSTER];
-    let units: Vec<u16> = name.encode_utf16().collect();
-    let name_entries = units.len().div_ceil(15).max(1);
-
-    // File entry with the in-use bit cleared.
-    dir[0] = 0x85 & !0x80;
-    dir[1] = u8::try_from(1 + name_entries).unwrap_or(1);
-    dir[8..12].copy_from_slice(&0x5621_6000_u32.to_le_bytes()); // create timestamp
-    dir[12..16].copy_from_slice(&0x5622_6100_u32.to_le_bytes()); // modify timestamp
-
-    // Stream extension: NoFatChain set, so extents are exact.
-    dir[32] = 0xC0 & !0x80;
-    dir[33] = 0x02;
-    dir[32 + 3] = u8::try_from(units.len()).unwrap_or(0);
-    dir[32 + 20..32 + 24].copy_from_slice(&cluster.to_le_bytes());
-    dir[32 + 24..32 + 32].copy_from_slice(&size.to_le_bytes());
-
-    for entry in 0..name_entries {
-        let at = 64 + entry * 32;
-        dir[at] = 0xC1 & !0x80;
-        for index in 0..15 {
-            if let Some(&unit) = units.get(entry * 15 + index) {
-                dir[at + 2 + index * 2..at + 4 + index * 2].copy_from_slice(&unit.to_le_bytes());
+    /// Deletes `file`.
+    pub fn delete(&mut self, file: &FatFile) {
+        self.unlist(file);
+        for &cluster in &file.clusters {
+            self.used[cluster as usize] = false;
+            if !self.is_exfat {
+                self.table[cluster as usize] = 0;
             }
         }
     }
-    dir
+
+    /// Marks the entries of `file` and leaves its clusters as they are, which is
+    /// as far as a deletion gets when the power fails.
+    pub fn unlist(&mut self, file: &FatFile) {
+        for &at in &file.entries {
+            self.image[at] = if self.is_exfat {
+                self.image[at] & 0x7F
+            } else {
+                0xE5
+            };
+        }
+    }
+
+    /// Gives cluster `index` of `file`, which was deleted, to something else that
+    /// still exists.
+    pub fn overwrite(&mut self, file: &FatFile, index: usize) {
+        let cluster = file.clusters[index];
+        self.used[cluster as usize] = true;
+        self.join(&[cluster]);
+        let at = self.at(cluster);
+        self.image[at..at + self.cluster_bytes].fill(0xAA);
+    }
+
+    /// Where the entries of `folder` begin in the image.
+    #[must_use]
+    pub fn offset_of(&self, folder: usize) -> usize {
+        self.at(self.folders[folder].0[0])
+    }
+
+    /// The volume with its boot sector and its tables, both of which it has
+    /// twice, except that exFAT has one allocation table.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let boot = self.boot_sector();
+        let copy_at = if self.is_exfat {
+            12 * SECTOR
+        } else {
+            6 * SECTOR
+        };
+        let table: Vec<u8> = self
+            .table
+            .iter()
+            .flat_map(|next| next.to_le_bytes())
+            .collect();
+        let mut places = vec![(0, boot.clone()), (copy_at, boot)];
+        if self.is_exfat {
+            let mut bitmap = vec![0_u8; self.used.len().div_ceil(8)];
+            for (index, _) in self.used[2..].iter().enumerate().filter(|(_, used)| **used) {
+                bitmap[index / 8] |= 1 << (index % 8);
+            }
+            places.extend([(EXFAT_TABLE_AT, table), (self.data_at, bitmap)]);
+        } else {
+            let second = FAT32_TABLE_AT + (self.data_at - FAT32_TABLE_AT) / 2;
+            places.extend([(FAT32_TABLE_AT, table.clone()), (second, table)]);
+        }
+        for (at, bytes) in places {
+            self.image[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        self.image
+    }
+
+    fn boot_sector(&self) -> Vec<u8> {
+        let mut sector = vec![0_u8; SECTOR];
+        let mut put = |at: usize, bytes: &[u8]| {
+            sector[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        let word = |value: usize| (value as u32).to_le_bytes();
+        let sectors = self.image.len() / SECTOR;
+        let per_cluster = self.cluster_bytes / SECTOR;
+        let root = self.folders[Self::ROOT].0[0].to_le_bytes();
+        put(510, &[0x55, 0xAA]);
+        if self.is_exfat {
+            put(0, b"\xEB\x76\x90EXFAT   ");
+            put(72, &(sectors as u64).to_le_bytes());
+            put(80, &word(EXFAT_TABLE_AT / SECTOR));
+            put(84, &word((self.data_at - EXFAT_TABLE_AT) / SECTOR));
+            put(88, &word(self.data_at / SECTOR));
+            put(92, &word(self.table.len() - 2));
+            put(96, &root);
+            // The logarithms of a sector's bytes and of a cluster's sectors, and
+            // how many allocation tables there are.
+            put(108, &[9, per_cluster.ilog2() as u8, 1]);
+        } else {
+            put(0, b"\xEB\x58\x90mkfs.fat");
+            put(11, &(SECTOR as u16).to_le_bytes());
+            put(13, &[per_cluster as u8]);
+            put(14, &((FAT32_TABLE_AT / SECTOR) as u16).to_le_bytes());
+            put(16, &[2]);
+            put(21, &[0xF8]);
+            put(32, &word(sectors));
+            put(36, &word((self.data_at - FAT32_TABLE_AT) / 2 / SECTOR));
+            put(44, &root);
+            put(48, &[1, 0, 6, 0]);
+        }
+        sector
+    }
+}
+
+/// When every file of a [`FatVolume`] was made and last written, as DOS writes
+/// a date and a time: 2023-01-01 12:00:00 and 2023-01-02 12:08:00.
+pub const FAT_CREATED: [u16; 2] = [0x5621, 0x6000];
+pub const FAT_WRITTEN: [u16; 2] = [0x5622, 0x6100];
+
+/// One FAT32 entry, for the short name `name`.
+fn fat32_entry(name: &[u8; 11], attributes: u8, first: u32, size: usize) -> [u8; 32] {
+    let mut entry = [0_u8; 32];
+    entry[..11].copy_from_slice(name);
+    entry[11] = attributes;
+    let half = |at: u32| ((first >> at) as u16).to_le_bytes();
+    for (at, bytes) in [
+        (14, FAT_CREATED[1].to_le_bytes()),
+        (16, FAT_CREATED[0].to_le_bytes()),
+        (20, half(16)),
+        (22, FAT_WRITTEN[1].to_le_bytes()),
+        (24, FAT_WRITTEN[0].to_le_bytes()),
+        (26, half(0)),
+    ] {
+        entry[at..at + 2].copy_from_slice(&bytes);
+    }
+    entry[28..].copy_from_slice(&(size as u32).to_le_bytes());
+    entry
+}
+
+/// The entries of a FAT32 file: the parts of its long name, the last one first,
+/// and the entry with its short name. Without the parts when the short name
+/// says it all.
+fn fat32_entries(name: &str, attributes: u8, first: u32, size: usize) -> Vec<[u8; 32]> {
+    let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let plain = |part: &str| -> Vec<u8> {
+        let upper = part.trim_start_matches(['.', ' ']).to_uppercase();
+        upper
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c as u8
+                } else {
+                    b'_'
+                }
+            })
+            .collect()
+    };
+    let (mut stem, ending) = (plain(base), plain(extension));
+    let is_short = name.to_uppercase() == name
+        && name.is_ascii()
+        && stem.len() <= 8
+        && ending.len() <= 3
+        && base.len() == stem.len();
+    if !is_short {
+        stem.truncate(6);
+        stem.extend(b"~1");
+    }
+    let mut short = [b' '; 11];
+    short[..stem.len()].copy_from_slice(&stem);
+    let ending = &ending[..ending.len().min(3)];
+    short[8..8 + ending.len()].copy_from_slice(ending);
+
+    let mut units: Vec<u16> = name.encode_utf16().collect();
+    let parts = if is_short {
+        0
+    } else {
+        units.len().div_ceil(13)
+    };
+    if units.len() < parts * 13 {
+        units.push(0);
+        units.resize(parts * 13, 0xFFFF);
+    }
+    let checksum = short
+        .iter()
+        .fold(0_u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte));
+    let mut entries: Vec<[u8; 32]> = units[..parts * 13]
+        .chunks(13)
+        .enumerate()
+        .map(|(index, part)| {
+            let mut entry = [0_u8; 32];
+            let last = if index + 1 == parts { 0x40 } else { 0 };
+            entry[0] = (index + 1) as u8 | last;
+            entry[11] = 0x0F;
+            entry[13] = checksum;
+            let places = (1..11)
+                .step_by(2)
+                .chain((14..26).step_by(2))
+                .chain([28, 30]);
+            for (at, unit) in places.zip(part) {
+                entry[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            entry
+        })
+        .rev()
+        .collect();
+    entries.push(fat32_entry(&short, attributes, first, size));
+    entries
+}
+
+/// The set of entries of an exFAT file: the one that heads it, the one that
+/// says where the content is, and the parts of the name.
+fn exfat_entries(
+    name: &str,
+    attributes: u8,
+    first: u32,
+    size: usize,
+    in_one_piece: bool,
+) -> Vec<[u8; 32]> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let parts = units.chunks(15).map(|part| {
+        let mut entry = [0_u8; 32];
+        entry[0] = 0xC1;
+        for (at, unit) in (2..32).step_by(2).zip(part) {
+            entry[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        entry
+    });
+
+    let mut head = [0_u8; 32];
+    head[0] = 0x85;
+    head[1] = 1 + units.len().div_ceil(15) as u8;
+    head[4] = attributes;
+    for (at, [date, time]) in [(8, FAT_CREATED), (12, FAT_WRITTEN), (16, FAT_WRITTEN)] {
+        head[at..at + 2].copy_from_slice(&time.to_le_bytes());
+        head[at + 2..at + 4].copy_from_slice(&date.to_le_bytes());
+    }
+    // The three times are in UTC, and say so.
+    head[22..25].fill(0x80);
+
+    let mut stream = [0_u8; 32];
+    stream[0] = 0xC0;
+    stream[1] = if in_one_piece { 0x03 } else { 0x01 };
+    stream[3] = units.len() as u8;
+    stream[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+    stream[20..24].copy_from_slice(&first.to_le_bytes());
+    stream[24..32].copy_from_slice(&(size as u64).to_le_bytes());
+
+    let mut set: Vec<[u8; 32]> = [head, stream].into_iter().chain(parts).collect();
+    let checksum = exfat_checksum(&set);
+    set[0][2..4].copy_from_slice(&checksum.to_le_bytes());
+    set
+}
+
+/// The checksum an exFAT set must state at bytes 2 and 3, which it leaves out.
+#[must_use]
+pub fn exfat_checksum(set: &[[u8; 32]]) -> u16 {
+    let bytes = set.as_flattened().iter().enumerate();
+    bytes
+        .filter(|(at, _)| !(2..4).contains(at))
+        .fold(0_u16, |sum, (_, byte)| {
+            sum.rotate_right(1).wrapping_add(u16::from(*byte))
+        })
 }
 
 // APFS

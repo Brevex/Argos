@@ -9,13 +9,13 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::volumes::{
-    APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
-    EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_GROUP, EXT4_JOURNAL,
-    EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR,
-    apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
-    btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
-    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_directory, ext4_superblock,
-    ext4_volume, ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector,
+    APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXFAT_TABLE_AT,
+    EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_GROUP,
+    EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume,
+    FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree,
+    btrfs_node_logical, btrfs_node_offset, btrfs_reseal, btrfs_superblock, btrfs_volume,
+    btrfs_volume_compressed, btrfs_volume_striped_data, exfat_checksum, ext4_directory,
+    ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, ntfs_boot_sector,
     ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
     resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
     zero_filled,
@@ -36,19 +36,24 @@ fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
         .collect()
 }
 
+/// What `extents` hold, in their order.
+fn held(image: &[u8], extents: &[ByteRange]) -> Vec<u8> {
+    let bytes = extents.iter().flat_map(|extent| {
+        let start = usize::try_from(extent.start.get()).expect("test offsets fit usize");
+        let len = usize::try_from(extent.len).expect("test lengths fit usize");
+        &image[start..start + len]
+    });
+    bytes.copied().collect()
+}
+
 /// Asserts that the claimed extents hold, in the order of the file, the bytes
 /// that were planted. Offsets alone would also match a recovery that points at
 /// the wrong bytes.
 fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[ByteRange]) {
     assert_eq!(extents, expect_extents(file), "claimed extents");
-    let mut recovered = Vec::with_capacity(file.content.len());
-    for extent in extents {
-        let start = usize::try_from(extent.start.get()).expect("test offsets fit usize");
-        let len = usize::try_from(extent.len).expect("test lengths fit usize");
-        recovered.extend_from_slice(&image[start..start + len]);
-    }
     assert_eq!(
-        recovered, file.content,
+        held(image, extents),
+        file.content,
         "the claimed extents must hold the planted bytes"
     );
 }
@@ -63,12 +68,6 @@ fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
 fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
     let mut src = Cursor::new(image);
     let fs = Ext4::locate(&mut src, EXT4_ANCHOR).expect("an ext4 volume");
-    fs.recover_deleted(&mut src)
-}
-
-fn from_fat(image: &[u8]) -> Vec<DeletedFile> {
-    let mut src = Cursor::new(image);
-    let fs = Fat::locate(&mut src, ByteOffset::new(0)).expect("a FAT volume");
     fs.recover_deleted(&mut src)
 }
 
@@ -173,21 +172,39 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let live = btrfs.live(&mut src);
     let from_btrfs = btrfs.recover_deleted(&mut src, &live);
 
-    let image = fat32_volume(BTRFS_VOLUME, &file);
-    let allocation_table = 32 * SECTOR;
-    let mut src = Damaged::at(&image, allocation_table);
-    let fat = Fat::locate(&mut src, start).expect("FAT32");
-    let from_fat = fat.recover_deleted(&mut src);
-
     for (system, found) in [
         ("NTFS", from_ntfs),
         ("ext4", from_ext4),
         ("btrfs", from_btrfs),
-        ("FAT32", from_fat),
     ] {
         assert_eq!(found.len(), 1, "{system}");
         assert_eq!(found[0].extents, expect_extents(&file), "{system}");
     }
+
+    // FAT32 has two tables, so what one of them held is not even missing.
+    let mut volume = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let first = volume.write(FatVolume::ROOT, "first.txt", &content(FAT_CLUSTER, 1));
+    volume.write(FatVolume::ROOT, "between.txt", &content(FAT_CLUSTER, 2));
+    volume.delete(&first);
+    let photo = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 3));
+    volume.delete(&photo);
+    let image = volume.into_bytes();
+    let mut src = Damaged::at(&image, FAT32_TABLE_AT);
+    let found = from_fat(&mut src, &image, 0, &[Picture::of(&photo)]);
+    assert_placed(&found, &[(&photo, Confidence::Reassembled)]);
+
+    // A folder misses the files of that sector, and no others.
+    let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
+    for _ in 0..6 {
+        volume.write(FatVolume::ROOT, "still here.txt", &[1]);
+    }
+    let last = volume.write(FatVolume::ROOT, "last.jpg", &content(9000, 1));
+    volume.delete(&last);
+    let folder = volume.offset_of(FatVolume::ROOT);
+    assert!(last.entries[0] >= folder + SECTOR);
+    let image = volume.into_bytes();
+    let found = from_fat(&mut Damaged::at(&image, folder), &image, 0, &[]);
+    assert_placed(&found, &[(&last, Confidence::FsMetadata)]);
 }
 
 // partition tables
@@ -1068,65 +1085,476 @@ fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
 
 // FAT32 / exFAT
 
-#[test]
-fn fat32_recovers_a_deleted_entry_with_its_long_name() {
-    let file = FilePlan::new("vacation-photo.jpg", 256 * FAT_CLUSTER, 5000);
-    let image = fat32_volume(1024 * FAT_CLUSTER, &file);
+/// An empty volume of each family.
+fn fat_volumes(clusters: usize) -> [(FsKind, FatVolume); 2] {
+    let len = clusters * FAT_CLUSTER;
+    [
+        (FsKind::Fat32, FatVolume::fat32(len, FAT_CLUSTER)),
+        (FsKind::ExFat, FatVolume::exfat(len, FAT_CLUSTER)),
+    ]
+}
 
-    let mut src = Cursor::new(&image);
-    let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    assert_eq!(volume.kind, FsKind::Fat32);
-    let found = volume.recover_deleted(&mut src);
+/// Content of `len` bytes that differs from that of any other `mark`.
+fn content(len: usize, mark: u8) -> Vec<u8> {
+    let plan = FilePlan::new("", 0, len);
+    let bytes = plan.content.iter().map(|byte| byte.wrapping_add(mark));
+    bytes.collect()
+}
 
-    assert_eq!(found.len(), 1);
-    let recovered = &found[0];
-    assert_eq!(recovered.name.as_deref(), Some("vacation-photo.jpg"));
-    assert_eq!(recovered.size, file.content.len() as u64);
-    assert!(recovered.timestamps.modified.is_some());
-    assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
-    assert_eq!(
-        recovered.confidence,
-        Confidence::Reassembled,
-        "the FAT chain is gone, so contiguity is an assumption, not metadata"
-    );
+/// What stands for an image in these volumes: where it begins, and its bytes.
+struct Picture<'a> {
+    at: usize,
+    bytes: &'a [u8],
+}
+
+impl<'a> Picture<'a> {
+    fn of(file: &'a FatFile) -> Self {
+        Self {
+            at: file.plan.offset(),
+            bytes: &file.plan.content,
+        }
+    }
+}
+
+/// What the reader finds deleted in the FAT volume whose boot sector, or the
+/// copy of it, lies at `anchor` in `image`. Of the files there, it can tell the
+/// `pictures` by their bytes.
+fn from_fat<R: Read + Seek>(
+    src: &mut R,
+    image: &[u8],
+    anchor: usize,
+    pictures: &[Picture<'_>],
+) -> Vec<DeletedFile> {
+    let anchor = ByteOffset::new(anchor as u64);
+    let volume = Fat::locate(src, anchor).expect("a FAT volume");
+    let begin = pictures.iter().map(|picture| picture.at as u64);
+    let images: Vec<ByteOffset> = begin.map(ByteOffset::new).collect();
+    volume.recover_deleted(src, &images, &mut |_, extents| {
+        let held = held(image, extents);
+        let mut bytes = pictures.iter().map(|picture| picture.bytes);
+        let whole = bytes.find(|bytes| held.starts_with(bytes))?;
+        Some(whole.len() as u64)
+    })
+}
+
+/// What it finds in the volume at the start of `image`.
+fn fat_files(image: &[u8], pictures: &[&FatFile]) -> Vec<DeletedFile> {
+    let pictures: Vec<Picture<'_>> = pictures.iter().map(|file| Picture::of(file)).collect();
+    from_fat(&mut Cursor::new(image), image, 0, &pictures)
+}
+
+/// Asserts that of the files `found`, exactly the `expected` ones come with
+/// content, each with its own and at this tier.
+fn assert_placed(found: &[DeletedFile], expected: &[(&FatFile, Confidence)]) {
+    let placed = found.iter().filter(|file| !file.extents.is_empty());
+    let mut placed: Vec<_> = placed
+        .map(|file| (file.name.as_deref(), file.extents.clone(), file.confidence))
+        .collect();
+    let mut planted: Vec<_> = expected
+        .iter()
+        .map(|(file, tier)| {
+            let name = Some(file.plan.name.as_str());
+            (name, expect_extents(&file.plan), *tier)
+        })
+        .collect();
+    placed.sort();
+    planted.sort();
+    assert_eq!(placed, planted);
 }
 
 #[test]
-fn exfat_recovers_a_deleted_entry_set_with_exact_extents() {
-    let file = FilePlan::new("clip.png", 256 * FAT_CLUSTER, 7000);
-    let image = exfat_volume(1024 * FAT_CLUSTER, &file);
+fn a_deleted_fat_file_has_its_name_its_times_and_its_place() {
+    let names = [
+        "vacation-photo.jpg",
+        "Ação à beira-mar, número 7.jpeg",
+        "IMG_0042.JPG",
+    ];
+    for (kind, mut volume) in fat_volumes(256) {
+        let camera = volume.folder(FatVolume::ROOT, "DCIM", 1);
+        let trip = volume.folder(camera, "holidays in Olinda", 1);
+        let mut files = Vec::new();
+        for folder in [FatVolume::ROOT, camera, trip] {
+            for name in names {
+                files.push(volume.write(folder, name, &content(5000, 0)));
+                volume.write(folder, "still here.jpg", &content(100, 0));
+            }
+        }
+        for file in &files {
+            volume.delete(file);
+        }
 
-    let mut src = Cursor::new(&image);
-    let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    assert_eq!(volume.kind, FsKind::ExFat);
-    let found = volume.recover_deleted(&mut src);
+        let found = fat_files(&volume.into_bytes(), &[]);
 
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name.as_deref(), Some("clip.png"));
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-    assert_eq!(
-        found[0].confidence,
-        Confidence::FsMetadata,
-        "a NoFatChain stream stores exact extents"
-    );
+        assert_eq!(found.len(), files.len(), "{kind:?}");
+        for file in &files {
+            let is_it = |found: &&DeletedFile| found.extents == expect_extents(&file.plan);
+            let found = found.iter().find(is_it).expect("its content");
+            // The mark of a deleted entry replaces the first character of a
+            // name that FAT32 holds nowhere else.
+            let name = match (kind, file.plan.name.as_str()) {
+                (FsKind::Fat32, "IMG_0042.JPG") => "_MG_0042.JPG",
+                (_, name) => name,
+            };
+            assert_eq!(found.name.as_deref(), Some(name), "{kind:?}");
+            assert_eq!(found.size, 5000);
+            let days = |days: u64| Duration::from_secs(days * 86_400);
+            let noon = UNIX_EPOCH + days(19_358) + Duration::from_secs(12 * 3600);
+            assert_eq!(found.timestamps.created, Some(noon));
+            let modified = noon + days(1) + Duration::from_secs(8 * 60);
+            assert_eq!(found.timestamps.modified, Some(modified));
+            // exFAT states that the file was in one piece. FAT32 does not.
+            let tier = match kind {
+                FsKind::Fat32 => Confidence::ContiguousCarve,
+                _ => Confidence::FsMetadata,
+            };
+            assert_eq!(found.confidence, tier);
+        }
+    }
 }
 
 #[test]
-fn a_zero_filled_or_truncated_fat_directory_yields_nothing() {
-    let file = FilePlan::new("clip.png", 256 * FAT_CLUSTER, 1024);
-    let image = fat32_volume(1024 * FAT_CLUSTER, &file);
-    let volume = Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
-        .expect("the boot sector must validate");
+fn a_fat32_name_is_that_of_the_file() {
+    let mut volume = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let short = volume.write(FatVolume::ROOT, "IMG_0042.JPG", &content(100, 1));
+    let long = volume.write(FatVolume::ROOT, "vacation.jpg", &content(100, 2));
+    volume.delete(&short);
+    volume.delete(&long);
+    let image = volume.into_bytes();
+    let names = |image: &[u8]| -> Vec<Option<String>> {
+        let found = fat_files(image, &[]);
+        found.into_iter().map(|file| file.name).collect()
+    };
 
-    assert!(
-        volume
-            .deleted_in_directory(&zero_filled(FAT_CLUSTER))
-            .is_empty()
-    );
-    for keep in [0_usize, 1, 31, 33, 100] {
-        // A partial entry must never be reported as a recovered file.
-        let cut = truncated(&zero_filled(FAT_CLUSTER), keep);
-        assert!(volume.deleted_in_directory(&cut).is_empty());
+    // Two bits of a short name say which of its halves was in small letters.
+    let (short, long) = (short.entries[0], *long.entries.last().expect("an entry"));
+    for (case, expected) in [
+        (0x08, "_mg_0042.JPG"),
+        (0x10, "_MG_0042.jpg"),
+        (0x18, "_mg_0042.jpg"),
+    ] {
+        let mut image = image.clone();
+        image[short + 12] = case;
+        let expected = Some(expected.to_owned());
+        assert_eq!(names(&image), [expected, Some("vacation.jpg".to_owned())]);
+    }
+
+    // The entry behind the parts of a long name was used again.
+    let mut image = image;
+    image.copy_within(short..short + 32, long);
+    let expected = Some("_MG_0042.JPG".to_owned());
+    assert_eq!(names(&image), [expected.clone(), expected]);
+}
+
+#[test]
+fn fat_times_have_their_hundredths_and_exfat_ones_their_zone() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(100, 1));
+        volume.delete(&file);
+        let mut image = volume.into_bytes();
+        let times = |image: &[u8]| fat_files(image, &[])[0].timestamps;
+        let (plain, entry) = (times(&image), &file.entries);
+        let [created, modified] = [plain.created, plain.modified].map(|time| time.expect("a time"));
+        let after = |millis| created + Duration::from_millis(millis);
+
+        if kind == FsKind::Fat32 {
+            image[entry[entry.len() - 1] + 13] = 150;
+            assert_eq!(times(&image).created, Some(after(1500)));
+            continue;
+        }
+        // The two hundredths, and by how many quarters of an hour the clock of
+        // each was ahead: 12 behind, and 22 ahead.
+        image[entry[0] + 20..entry[0] + 24].copy_from_slice(&[150, 0, 0xF4, 0x96]);
+        reseal_exfat(&mut image, entry);
+        let zoned = times(&image);
+        assert_eq!(zoned.created, Some(after(3 * 3_600_000 + 1500)));
+        let ahead = Duration::from_secs(5 * 3600 + 1800);
+        assert_eq!(zoned.modified, Some(modified - ahead));
+    }
+}
+
+/// Writes the checksum of the exFAT set whose entries lie at `entries`. It is
+/// the one they had before the file was deleted.
+fn reseal_exfat(image: &mut [u8], entries: &[usize]) {
+    let mut set = Vec::new();
+    for &at in entries {
+        let mut entry: [u8; 32] = image[at..at + 32].try_into().expect("32 bytes");
+        entry[0] |= 0x80;
+        set.push(entry);
+    }
+    image[entries[0] + 2..entries[0] + 4].copy_from_slice(&exfat_checksum(&set).to_le_bytes());
+}
+
+#[test]
+fn a_fragmented_fat_file_lies_around_the_files_that_were_there_first() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let older = volume.write(FatVolume::ROOT, "older.txt", &content(2 * FAT_CLUSTER, 1));
+        volume.write(FatVolume::ROOT, "between.txt", &content(FAT_CLUSTER, 2));
+        volume.delete(&older);
+        let photo = volume.write(
+            FatVolume::ROOT,
+            "photo.jpg",
+            &content(4 * FAT_CLUSTER - 9, 3),
+        );
+        assert_eq!(photo.plan.parts.len(), 2, "the photograph is in two pieces");
+        volume.delete(&photo);
+
+        let found = fat_files(&volume.into_bytes(), &[&photo]);
+
+        // exFAT left the chain in its table. In FAT32 the pieces follow from
+        // where the other file lies. What was there before is gone.
+        let tier = match kind {
+            FsKind::Fat32 => Confidence::Reassembled,
+            _ => Confidence::FsMetadata,
+        };
+        assert_placed(&found, &[(&photo, tier)]);
+    }
+}
+
+#[test]
+fn a_fragmented_fat32_file_lies_around_files_deleted_after_it() {
+    let mut volume = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let clusters = |count: usize, mark: u8| content(count * FAT_CLUSTER, mark);
+    let gaps: Vec<FatFile> = (0..2)
+        .map(|mark| volume.write(FatVolume::ROOT, "gap.txt", &clusters(1, mark)))
+        .collect();
+    // One file in one piece, one around it, and one around both. The largest is
+    // the first that can be told, so each takes another look at the volume.
+    let inner = volume.write(FatVolume::ROOT, "inner.jpg", &clusters(4, 3));
+    volume.delete(&gaps[1]);
+    let middle = volume.write(FatVolume::ROOT, "middle.jpg", &clusters(3, 4));
+    volume.delete(&gaps[0]);
+    let outer = volume.write(FatVolume::ROOT, "outer.jpg", &clusters(2, 5));
+    let photos = [&outer, &middle, &inner];
+    assert_eq!(photos.map(|photo| photo.plan.parts.len()), [2, 2, 1]);
+    for photo in photos {
+        volume.delete(photo);
+    }
+
+    let found = fat_files(&volume.into_bytes(), &photos);
+
+    let expected = [
+        (&outer, Confidence::Reassembled),
+        (&middle, Confidence::Reassembled),
+        (&inner, Confidence::ContiguousCarve),
+    ];
+    assert_placed(&found, &expected);
+}
+
+#[test]
+fn a_fat_file_that_goes_on_after_its_image_is_still_told() {
+    // Many cameras append a preview, so the image is shorter than the file.
+    let mut volume = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let gap = volume.write(FatVolume::ROOT, "gap.txt", &content(FAT_CLUSTER, 1));
+    let older = volume.write(FatVolume::ROOT, "older.mov", &content(9 * FAT_CLUSTER, 2));
+    volume.delete(&older);
+    let camera = volume.write(FatVolume::ROOT, "camera.jpg", &content(5 * FAT_CLUSTER, 3));
+    volume.delete(&gap);
+    let around = volume.write(FatVolume::ROOT, "around.jpg", &content(3 * FAT_CLUSTER, 4));
+    for file in [&camera, &around] {
+        volume.delete(file);
+    }
+    let image = volume.into_bytes();
+
+    let shown = Picture {
+        bytes: &camera.plan.content[..9000],
+        ..Picture::of(&camera)
+    };
+    let pictures = [shown, Picture::of(&around)];
+    let found = from_fat(&mut Cursor::new(&image), &image, 0, &pictures);
+
+    // The older file began in the same cluster, and was longer still.
+    let expected = [
+        (&camera, Confidence::ContiguousCarve),
+        (&around, Confidence::Reassembled),
+    ];
+    assert_placed(&found, &expected);
+}
+
+#[test]
+fn an_exfat_file_ends_where_another_took_its_place() {
+    let mut volume = FatVolume::exfat(4 * 1024 * 1024, SECTOR);
+    volume.write(FatVolume::ROOT, "large.mov", &vec![1; 5000 * SECTOR]);
+    let mut photo = volume.write(FatVolume::ROOT, "photo.jpg", &content(5 * SECTOR, 1));
+    volume.delete(&photo);
+    volume.overwrite(&photo, 3);
+    let mut without_start = volume.clone();
+    without_start.overwrite(&photo, 0);
+
+    let found = |volume: FatVolume| {
+        // The bitmap that says what is in use takes the two clusters before the
+        // root. The second knows about these, so it goes where nothing else is.
+        let second = volume.offset_of(FatVolume::ROOT) - SECTOR;
+        let mut image = volume.into_bytes();
+        let elsewhere = image.len() - 2 * SECTOR;
+        image.copy_within(second..second + SECTOR, elsewhere);
+        image[second..second + SECTOR].fill(0);
+        let cluster = 3 + (elsewhere - second) / SECTOR;
+        let next = u32::try_from(cluster).expect("a cluster number");
+        for (cluster, next) in [(2, next), (cluster, u32::MAX)] {
+            let link = EXFAT_TABLE_AT + cluster * 4;
+            image[link..link + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        fat_files(&image, &[&photo])
+    };
+    let (cut, gone) = (found(volume), found(without_start));
+
+    assert_placed(&gone, &[]);
+    assert_eq!(gone.len(), 1, "it is still known to have existed");
+    photo.plan.parts[0].1 = 3 * SECTOR;
+    assert_placed(&cut, &[(&photo, Confidence::FsMetadata)]);
+}
+
+#[test]
+fn an_exfat_file_ends_where_writing_did() {
+    let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let mut file = volume.write(FatVolume::ROOT, "photo.jpg", &content(5 * FAT_CLUSTER, 1));
+    volume.delete(&file);
+    let mut image = volume.into_bytes();
+    let written = file.entries[1] + 8;
+    image[written..written + 8].copy_from_slice(&9000_u64.to_le_bytes());
+    reseal_exfat(&mut image, &file.entries);
+
+    let found = fat_files(&image, &[]);
+
+    file.plan.parts[0].1 = 9000;
+    assert_placed(&found, &[(&file, Confidence::FsMetadata)]);
+    assert_eq!(found[0].size, 5 * FAT_CLUSTER as u64);
+}
+
+#[test]
+fn a_fat_file_whose_deletion_was_cut_short_still_has_its_chain() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let gap = volume.write(FatVolume::ROOT, "gap.txt", &content(FAT_CLUSTER, 1));
+        volume.write(FatVolume::ROOT, "between.txt", &content(FAT_CLUSTER, 2));
+        volume.delete(&gap);
+        let photo = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 3));
+        assert_eq!(photo.plan.parts.len(), 2, "{kind:?}");
+        // The entry is marked first. The power fails before anything is freed.
+        volume.unlist(&photo);
+
+        let found = fat_files(&volume.into_bytes(), &[&photo]);
+
+        assert_placed(&found, &[(&photo, Confidence::FsMetadata)]);
+    }
+}
+
+#[test]
+fn a_fat_file_that_was_moved_is_not_deleted() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let folder = volume.folder(FatVolume::ROOT, "photos", 1);
+        let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 1));
+        volume.rename(&file, folder, "renamed photo.jpg");
+        assert_eq!(fat_files(&volume.into_bytes(), &[&file]), [], "{kind:?}");
+    }
+}
+
+#[test]
+fn a_fat_volume_is_found_by_either_copy_of_its_boot_sector() {
+    for ((kind, mut volume), copy) in fat_volumes(64).into_iter().zip([6 * SECTOR, 12 * SECTOR]) {
+        let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 1));
+        volume.delete(&file);
+        // It begins at sector 63, which is no multiple of anything.
+        let at = 63 * SECTOR;
+        let image = [vec![0; at], volume.into_bytes()].concat();
+        let mut wiped = image.clone();
+        wiped[at..at + SECTOR].fill(0);
+
+        for (image, anchor) in [(&image, at), (&image, at + copy), (&wiped, at + copy)] {
+            let mut src = Cursor::new(image);
+            let anchor = ByteOffset::new(anchor as u64);
+            let volume = Fat::locate(&mut src, anchor).expect("a FAT volume");
+            assert_eq!(volume.kind, kind);
+            assert_eq!(volume.volume().range.start.get(), at as u64);
+            let found = volume.recover_deleted(&mut src, &[], &mut |_, _| None);
+            let place = ByteOffset::new((at + file.plan.offset()) as u64);
+            assert_eq!(found[0].extents, [ByteRange::new(place, 9000)]);
+        }
+    }
+}
+
+#[test]
+fn half_a_fat32_cluster_number_is_completed_by_an_image() {
+    // Windows clears the upper half when it deletes a file. More than 65,536
+    // clusters lie before these.
+    let mut volume = FatVolume::fat32(40 * 1024 * 1024, SECTOR);
+    volume.write(FatVolume::ROOT, "large.mov", &vec![1; 70_000 * SECTOR]);
+    let names = ["first.jpg", "second.jpg", "notes.txt"];
+    let files = [(1, 5000), (2, 7000), (3, 600)].map(|(mark, len)| content(len, mark));
+    let files = [0, 1, 2].map(|at| volume.write(FatVolume::ROOT, names[at], &files[at]));
+    for file in &files {
+        volume.delete(file);
+    }
+    let [first, second, notes] = &files;
+    let whole = volume.into_bytes();
+    let mut cleared = whole.clone();
+    for file in &files {
+        let entry = *file.entries.last().expect("an entry");
+        cleared[entry + 20..entry + 22].fill(0);
+    }
+
+    let tier = Confidence::ContiguousCarve;
+    let found = fat_files(&whole, &[first, second]);
+    assert_placed(&found, &[(first, tier), (second, tier), (notes, tier)]);
+    // Nothing shows where the notes were, and half a number is no place.
+    let found = fat_files(&cleared, &[first, second]);
+    assert_placed(&found, &[(first, tier), (second, tier)]);
+    assert_eq!(found.len(), 3, "the notes are still known to have existed");
+}
+
+#[test]
+fn a_fat_folder_is_read_to_its_end() {
+    // Three clusters of entries. exFAT writes no chain for a folder in one
+    // piece, and says so in its entry.
+    for (kind, mut volume) in fat_volumes(256) {
+        let folder = volume.folder(FatVolume::ROOT, "photos", 3);
+        for _ in 0..90 {
+            volume.write(folder, "one that is still there.jpg", &[1]);
+        }
+        let last = volume.write(folder, "last.jpg", &content(100, 1));
+        assert!(last.entries[0] - volume.offset_of(folder) > 2 * FAT_CLUSTER);
+        volume.delete(&last);
+        let mut image = volume.into_bytes();
+        if kind == FsKind::Fat32 {
+            // The top four bits of a table entry mean nothing.
+            for link in image[FAT32_TABLE_AT..][..256 * 4].as_chunks_mut::<4>().0 {
+                link[3] |= 0xF0;
+            }
+        }
+        let found = fat_files(&image, &[]);
+        assert_eq!(found.len(), 1, "{kind:?}");
+        assert_eq!(found[0].name.as_deref(), Some("last.jpg"), "{kind:?}");
+    }
+
+    // A cluster may be larger than anything that is read at once.
+    let cluster = 16 * 1024 * 1024;
+    let mut volume = FatVolume::exfat(5 * cluster, cluster);
+    let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 1));
+    volume.delete(&file);
+    let found = fat_files(&volume.into_bytes(), &[&file]);
+    assert_placed(&found, &[(&file, Confidence::FsMetadata)]);
+}
+
+#[test]
+fn an_exfat_set_that_does_not_add_up_is_no_file() {
+    let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let files = [1, 2].map(|mark| {
+        let name = format!("photo {mark}.jpg");
+        volume.write(FatVolume::ROOT, &name, &content(9000, mark))
+    });
+    for file in &files {
+        volume.delete(file);
+    }
+    let image = volume.into_bytes();
+    assert_eq!(fat_files(&image, &[]).len(), 2);
+
+    // A wrong size, and a count that takes in the entries of the next file.
+    let head = files[0].entries[0];
+    for (at, value) in [(files[0].entries[1] + 24, 77), (head + 1, 5)] {
+        let mut image = image.clone();
+        image[at] = value;
+        let found = fat_files(&image, &[]);
+        assert_placed(&found, &[(&files[1], Confidence::FsMetadata)]);
+        assert_eq!(found.len(), 1);
     }
 }
 
@@ -1715,39 +2143,38 @@ fn every_recovery_records_its_source_filesystem_object() {
 #[test]
 fn an_absurd_exfat_cluster_size_is_rejected_before_any_allocation() {
     // One changed byte in the size of a cluster asks for 512 TiB.
-    let boot = exfat_boot_sector(4 * 1024 * 1024, 64);
-    let mut absurd = boot.clone();
-    absurd[109] = 40;
-
-    assert!(
-        Fat::from_boot_sector(&absurd, ByteOffset::new(0)).is_none(),
-        "a cluster size beyond the format's maximum must fail the parse"
-    );
+    let mut boot = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER).into_bytes();
+    boot.truncate(SECTOR);
+    let read = |boot: &[u8]| Fat::from_boot_sector(boot, ByteOffset::new(0));
+    assert!(read(&boot).is_some());
+    boot[109] = 40;
+    assert!(read(&boot).is_none());
 }
 
 #[test]
-fn an_exfat_size_field_cannot_claim_more_than_the_volume() {
-    let file = FilePlan::new("clip.png", 256 * FAT_CLUSTER, 4096);
-    let image = exfat_volume(1024 * FAT_CLUSTER, &file);
-    let volume = Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
-        .expect("the boot sector must validate");
+fn a_fat_size_cannot_claim_more_than_the_volume() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 1));
+        volume.delete(&file);
+        let mut image = volume.into_bytes();
+        if kind == FsKind::Fat32 {
+            let entry = *file.entries.last().expect("an entry");
+            image[entry + 28..entry + 32].fill(0xFF);
+        } else {
+            let stream = file.entries[1];
+            image[stream + 8..stream + 16].fill(0xFF);
+            image[stream + 24..stream + 32].fill(0xFF);
+            reseal_exfat(&mut image, &file.entries);
+        }
 
-    // Overwrite the stream extension's size with the u64 maximum.
-    let dir_at = 64 * SECTOR;
-    let mut dir = image[dir_at..dir_at + FAT_CLUSTER].to_vec();
-    dir[32 + 24..32 + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+        let found = fat_files(&image, &[]);
 
-    let found = volume.deleted_in_directory(&dir);
-    assert_eq!(found.len(), 1);
-    for extent in &found[0].extents {
-        assert!(
-            extent.end().is_some(),
-            "an extent must never be unbounded: {extent:?}"
-        );
-        assert!(
-            extent.end().expect("bounded").get() <= image.len() as u64,
-            "an extent must never claim past the volume"
-        );
+        assert_eq!(found.len(), 1, "{kind:?}");
+        assert!(!found[0].extents.is_empty(), "{kind:?}");
+        let end = ByteOffset::new(image.len() as u64);
+        for extent in &found[0].extents {
+            assert!(extent.end().is_some_and(|at| at <= end), "{extent:?}");
+        }
     }
 }
 
@@ -1777,45 +2204,23 @@ fn an_absurd_gpt_entry_size_is_rejected_before_any_allocation() {
 }
 
 #[test]
-fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
-    // The root of a person's volume holds folders, and the photographs are in
-    // those.
-    let file = FilePlan::new("childhood-birthday.jpg", 256 * FAT_CLUSTER, 5000);
-    let image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
-        1024 * FAT_CLUSTER,
-        "photos",
-        &file,
-    );
-
-    let found = from_fat(&image);
-
-    let recovered = found
-        .iter()
-        .find(|entry| entry.name.as_deref() == Some("childhood-birthday.jpg"))
-        .expect("a deleted file one folder below the root must still be found");
-    assert_eq!(recovered.size, file.content.len() as u64);
-    assert_recovers_the_planted_bytes(&image, &file, &recovered.extents);
-}
-
-#[test]
 fn a_fat_directory_chain_that_loops_terminates() {
-    // A cluster that points back at itself ends the walk
-    // (`A-UNTRUSTED-ONDISK`).
-    let file = FilePlan::new("looped.jpg", 256 * FAT_CLUSTER, 4000);
-    let mut image = argos_engine::fixture::volumes::fat32_volume_with_subdirectory(
-        1024 * FAT_CLUSTER,
-        "photos",
-        &file,
-    );
-    // Point the root's allocation-table entry back at the root.
-    let fat_at = 32 * 512;
-    image[fat_at + 8..fat_at + 12].copy_from_slice(&2_u32.to_le_bytes());
+    // The directory is full, so nothing in it marks its end, and its cluster
+    // points back at itself (`A-UNTRUSTED-ONDISK`).
+    let mut volume = FatVolume::fat32(256 * FAT_CLUSTER, FAT_CLUSTER);
+    let file = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 1));
+    for _ in file.entries.len()..FAT_CLUSTER / 32 {
+        volume.write(FatVolume::ROOT, "KEPT.TXT", &[1]);
+    }
+    volume.delete(&file);
+    let mut image = volume.into_bytes();
+    let root = FAT32_TABLE_AT + 2 * 4;
+    image[root..root + 4].copy_from_slice(&2_u32.to_le_bytes());
 
-    let found = from_fat(&image);
-    assert!(
-        found.iter().any(|entry| entry.name.is_some()),
-        "the walk terminates and still reports what it legitimately read"
-    );
+    let found = fat_files(&image, &[]);
+
+    assert_placed(&found, &[(&file, Confidence::ContiguousCarve)]);
+    assert_eq!(found.len(), 1, "the directory is read once");
 }
 
 #[test]

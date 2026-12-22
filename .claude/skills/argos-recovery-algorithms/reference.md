@@ -150,25 +150,49 @@ the surface has already put it in the manifest.
 
 ## Spec: FAT32/exFAT deleted-file recovery
 
-- **The walk leaves the root.** A person's files sit in folders, and folders nest, so recovery
-  follows the root's cluster chain and descends into every live subdirectory it names, breadth
-  first — bounded by `MAX_DIRECTORIES`, `MAX_DIRECTORY_DEPTH` and `MAX_DIRECTORY_BYTES`, and by a
-  visited set so a chain that loops terminates.
-  Only *live* subdirectories are descended into: a deleted directory has lost its chain, so
-  following it would read whatever now occupies those clusters and report the names found there as
-  if they were its.
-- FAT32: directory entries starting `0xE5` are deleted; first cluster (high+low words) and size
-  survive, the FAT chain does not. exFAT: entry sets with the in-use bit clear; `NoFatChain`
-  entries retain exact extents.
-- Assume contiguity from the start cluster for `ceil(size / cluster_size)` clusters — valid for
-  most camera/SD writes. Hand the resulting byte range to the stage D validator; if it fails
-  validation, demote to stage E with the start cluster as the known first fragment. Every
-  reconstructed range is capped at the volume: an on-disk size never claims bytes the volume does
-  not contain.
-- **Tier**: an exFAT `NoFatChain` stream stores its extents exactly, so it is `FsMetadata` on the
-  strength of the metadata alone. Everything else — every FAT32 entry, and exFAT streams that use
-  the chain — rests on the contiguity *assumption*, so it is the reassembly tier until a stage D
-  validator confirms the range end to end.
+- **Finding the volume.** Both families keep a copy of the boot sector: FAT32 where the sector says,
+  usually 6 sectors behind it, and exFAT 12. Nothing in either says which of the two it is. It is the
+  copy when the same sector lies that far before it, or when an allocation table begins where the
+  volume would then have one.
+- **What is read.** The allocation table once, from whichever of its copies reads, and in exFAT the
+  bitmap of the clusters in use. Then every folder that exists, from the root on and breadth first, up
+  to its first empty entry. A cluster is read once, so a chain that loops ends.
+- **FAT32 entries.** A deleted one begins with `0xE5`, and so may each part of its long name, which
+  takes their order away. They lie right before the entry, the first part nearest, and all repeat a
+  checksum of the short name. The checksum also gives back the character that the mark replaced: a
+  long name that does not begin with it belongs to another file. Where there is no long name, `_`
+  stands for that character. The entry states no time zone, so its times are taken as UTC.
+- **exFAT entries.** Those of one file are a set, deleted when their in-use bits are clear. The set
+  has a checksum, made while the bits were set. One that does not add up is no file, and the entries
+  it claims are looked at by themselves. Times carry their distance to UTC.
+- **Which files are gone.** An entry whose first cluster is that of an existing file or folder was
+  left by a move, or its place was given away. It is not reported.
+- **Where the content lies**, from the first cluster on:
+  - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
+    table. FAT32 clears the chain.
+  - What is on record holds up to the first cluster that was given to another file. When the first
+    cluster itself is in use, the deletion was cut short if all of them are, and otherwise the entry
+    says nothing.
+  - Past the record, a file goes on in the next clusters that no other file has, because that is how
+    the drivers allocate.
+- **Files deleted after it** were in the way as well, and only their content tells where they lay. So
+  files are settled in rounds, each around those settled before. A file is settled when an image lies
+  where it was laid out, on the strength of the strictest proof that still finds one: an image of the
+  very length the entry states; one in a cluster that completes half a cluster number, as below; and
+  an image shorter than the file, because many cameras append previews. Of several entries for one
+  place the smallest that fits is taken, and the others are older.
+- **Half a cluster number.** Windows clears the upper half of the number when it deletes from FAT32.
+  An image that begins in a free cluster with the same lower half, and has the very length, completes
+  it. When images begin past cluster 65,535 and no deleted entry states such a cluster, the halves
+  were cleared: then an entry nothing completes gets no place, and an image shorter than its file
+  proves nothing.
+- What was not settled is reported as laid out, except where a settled file lies. The validator
+  judges it like any other claim.
+- **Tier**: `FsMetadata` when the volume records all of the content. `ContiguousCarve` when it was
+  laid out and is in one piece, `Reassembled` when it is in several.
+- **Bounds**: `MAX_FOLDERS`, `MAX_FOLDER_BYTES`, `MAX_HELD`, `MAX_PIECES` and `MAX_ROUNDS`. No extent
+  reaches past the volume or the medium, whatever size is stated.
+- Sources: Microsoft's *FAT32 File System Specification* 1.03 and *exFAT file system specification*.
 
 ## Spec: APFS deleted-file recovery
 
