@@ -1,6 +1,6 @@
 //! The reassembly search timed at the size the field runs it.
 //!
-//! `benches/carve.rs` measures the search over a 320x240 frame in a 256 KiB
+//! `benches/engine.rs` measures the search over a 320x240 frame in a 256 KiB
 //! disk. The queue a real medium produces is neither: its cost is concentrated
 //! in 4128x3096 frames sitting in regions packed with other photographs, and
 //! `docs/defects/07` measured two orders of magnitude between those and the
@@ -36,17 +36,17 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use argos_carve::reassemble::{self, Broken, Cost, Limits};
-use argos_carve::{Format, Scratch};
-use argos_core::ByteOffset;
+use argos_core::{ByteOffset, Format};
+use argos_engine::carve::reassemble::{self, Broken, Cost, Limits};
+use argos_engine::carve::{Scratch, blocks};
 
 /// Fragment grid the search steps on, and the medium's allocation unit.
-const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
+const BLOCK: usize = blocks::BLOCK_BYTES;
 
 /// [`BLOCK`] as the search's own offsets count it.
-const BLOCK_BYTES: u64 = argos_carve::classify::BLOCK_BYTES as u64;
+const BLOCK_BYTES: u64 = blocks::BLOCK_BYTES as u64;
 
-/// Bytes one region holds, as `argos_engine::pipeline::region::REGION_BYTES` sets it.
+/// Bytes one region holds, as `pipeline::region::REGION_BYTES` sets it.
 const REGION_BYTES: usize = 256 * 1024 * 1024;
 
 /// Hypotheses one stratum is timed over.
@@ -211,7 +211,7 @@ fn breakdown(timings: &[Timing]) {
 
 /// Throughput as workers are added, over one shared region.
 ///
-/// `argos_engine::pipeline::reassembly::in_parallel` gives every worker its own view of
+/// `pipeline::reassembly::in_parallel` gives every worker its own view of
 /// the held bytes and its own buffers, so nothing is locked and the ideal is
 /// linear. What it does not give them is their own memory bandwidth: each
 /// hypothesis copies trial bytes out of a 256 MiB region, and twelve of those
@@ -397,7 +397,7 @@ fn blocks_of(region: &[u8]) -> Vec<reassemble::Candidate> {
         .iter()
         .enumerate()
         .filter_map(|(index, chunk)| {
-            let profile = argos_carve::classify::classify(chunk);
+            let profile = blocks::classify(chunk);
             profile
                 .class
                 .can_hold_image_data()

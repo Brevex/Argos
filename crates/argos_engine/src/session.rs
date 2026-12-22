@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use argos_core::ports::{AcceptAll, ArtifactSink, Classifier, ProgressSink, RunState, ScanEvent};
 
 use crate::ScanError;
+use crate::carve::reassemble::Broken;
 use crate::config::{ConfigError, ScanConfig};
 use crate::finding::ScanReport;
 use crate::pipeline;
@@ -200,7 +201,7 @@ impl ScanSession {
     pub fn reassemble<V, S, P>(
         &self,
         medium: Medium<V>,
-        broken: &[crate::Broken],
+        broken: &[Broken],
         sink: &mut S,
         progress: &P,
     ) -> Result<ScanReport, ScanError>

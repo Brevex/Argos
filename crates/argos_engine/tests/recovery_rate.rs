@@ -23,15 +23,16 @@
 
 use std::fmt::Write as _;
 
-use argos_carve::fixture::{
+use argos_core::ByteOffset;
+use argos_core::Format;
+use argos_engine::carve::Scratch;
+use argos_engine::carve::reassemble::{self, Candidate, Cost, Limits};
+use argos_engine::fixture::images::{
     Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
 };
-use argos_carve::reassemble::{self, Candidate, Cost, Limits};
-use argos_carve::{Format, Scratch};
-use argos_core::ByteOffset;
 
 /// Fragment grid the fixtures and the search share.
-const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
+const BLOCK: usize = argos_engine::carve::blocks::BLOCK_BYTES;
 
 /// Distinct seeded images per pattern. Enough that a rate means something
 /// without making the suite slow.
@@ -133,7 +134,7 @@ impl Case {
             .enumerate()
             .map(|(index, block)| Candidate {
                 start: ByteOffset::new((index * BLOCK) as u64),
-                profile: argos_carve::classify::classify(block),
+                profile: argos_engine::carve::blocks::classify(block),
             })
             .filter(|candidate| candidate.profile.class.can_hold_image_data())
             .collect()

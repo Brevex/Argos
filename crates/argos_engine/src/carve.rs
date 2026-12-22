@@ -24,23 +24,16 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, Confidence};
+use argos_core::{ByteOffset, Confidence, Format};
 use memchr::memmem::Finder;
 
-pub mod classify;
+pub mod blocks;
 pub mod decode;
+pub mod entropy;
+pub mod graft;
 pub mod jpeg;
-pub mod mcu;
 pub mod png;
 pub mod reassemble;
-pub mod reference;
-
-#[cfg(feature = "test-util")]
-pub mod fixture;
-
-/// The format vocabulary is shared workspace-wide; carving is where a format
-/// is *decided*, not where it is defined.
-pub use argos_core::Format;
 
 /// Upper bound on a single carved image, in bytes.
 ///
@@ -62,7 +55,7 @@ const SCAN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 const JPEG_SOI: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 /// PNG file signature. Source: RFC 2083 / ISO 15948 §5.2.
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Overlap carried between scan windows so a signature straddling a window
 /// boundary is still found: longest signature length minus one.
@@ -323,9 +316,9 @@ pub struct Thumbnail {
 /// allocate per candidate.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    pub(crate) stream: Vec<u8>,
-    pub(crate) seg: Vec<u8>,
-    pub(crate) inflate_out: Vec<u8>,
+    stream: Vec<u8>,
+    seg: Vec<u8>,
+    inflate_out: Vec<u8>,
 }
 
 impl Scratch {
@@ -345,7 +338,7 @@ pub struct CarveError {
 }
 
 impl CarveError {
-    pub(crate) fn io(offset: ByteOffset, source: io::Error) -> Self {
+    fn io(offset: ByteOffset, source: io::Error) -> Self {
         Self {
             offset,
             source,
@@ -549,7 +542,7 @@ const REFILL_BYTES: usize = 64 * 1024;
 const FIRST_REFILL_BYTES: usize = 1024;
 
 /// Forward-only bounded cursor; positions are absolute source offsets.
-pub(crate) struct Bytes<'a, R> {
+struct Bytes<'a, R> {
     src: &'a mut R,
     /// Absolute offset of `buf[0]`.
     buf_start: u64,
@@ -567,7 +560,7 @@ pub(crate) struct Bytes<'a, R> {
 
 impl<'a, R: Read + Seek> Bytes<'a, R> {
     /// A cursor over `src` from `start` (absolute) up to `end` (exclusive).
-    pub(crate) fn new(src: &'a mut R, start: u64, end: u64, buf: &'a mut Vec<u8>) -> Self {
+    fn new(src: &'a mut R, start: u64, end: u64, buf: &'a mut Vec<u8>) -> Self {
         buf.clear();
         Self {
             src,
@@ -581,13 +574,13 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     }
 
     /// Absolute offset of the next unread byte.
-    pub(crate) fn pos(&self) -> u64 {
+    fn pos(&self) -> u64 {
         self.buf_start + self.idx as u64
     }
 
     /// Next byte, or `None` at the end limit or source EOF.
     #[inline]
-    pub(crate) fn next(&mut self) -> io::Result<Option<u8>> {
+    fn next(&mut self) -> io::Result<Option<u8>> {
         if self.idx == self.buf_len && !self.refill()? {
             return Ok(None);
         }
@@ -605,7 +598,7 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     /// returns is one physical byte per logical byte, which is what lets
     /// [`Bytes::rewind`] give it back.
     #[inline]
-    pub(crate) fn take_clean(&mut self, n: usize) -> Option<u64> {
+    fn take_clean(&mut self, n: usize) -> Option<u64> {
         debug_assert!(n <= 8, "a window wider than a u64 cannot be packed: {n}");
         let end = self.idx.checked_add(n)?;
         if end > self.buf_len {
@@ -628,13 +621,13 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     /// Only ever called with a count taken from the same buffer and not yet
     /// crossed by a refill, so the bytes are still there to give back.
     #[inline]
-    pub(crate) fn rewind(&mut self, n: usize) {
+    fn rewind(&mut self, n: usize) {
         self.idx = self.idx.saturating_sub(n);
     }
 
     /// Appends exactly `n` bytes to `out`; `false` when the limit or EOF cuts
     /// the read short (partial bytes are not appended).
-    pub(crate) fn read_into(&mut self, out: &mut Vec<u8>, n: usize) -> io::Result<bool> {
+    fn read_into(&mut self, out: &mut Vec<u8>, n: usize) -> io::Result<bool> {
         let mark = out.len();
         out.reserve(n);
         let mut remaining = n;
@@ -652,7 +645,7 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     }
 
     /// Skips `n` bytes; `false` when the limit is hit first.
-    pub(crate) fn skip(&mut self, n: u64) -> bool {
+    fn skip(&mut self, n: u64) -> bool {
         let buffered = (self.buf_len - self.idx) as u64;
         if n <= buffered {
             self.idx += usize::try_from(n).unwrap_or_else(|_| {

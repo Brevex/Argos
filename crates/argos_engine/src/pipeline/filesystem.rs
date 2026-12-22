@@ -415,9 +415,9 @@ fn finding_from<V: Read + Seek>(
     scratch: &mut Scratch,
 ) -> Option<Finding> {
     let first = file.extents.first()?;
-    let mut prefix = [0_u8; argos_carve::MAX_SIGNATURE_BYTES];
+    let mut prefix = [0_u8; crate::carve::MAX_SIGNATURE_BYTES];
     read_exact_at(view, first.start.get(), &mut prefix).ok()?;
-    let format = argos_carve::identify(&prefix)?;
+    let format = crate::carve::identify(&prefix)?;
 
     let extents = file.extents.into_boxed_slice();
     let recovered = extents
@@ -464,7 +464,7 @@ fn structure_of<V: Read + Seek>(
     scratch: &mut Scratch,
 ) -> Option<u64> {
     let mut assembled = Assembled::new(view, extents);
-    match argos_carve::validate(format, &mut assembled, ByteOffset::new(0), length, scratch) {
+    match crate::carve::validate(format, &mut assembled, ByteOffset::new(0), length, scratch) {
         Ok(Verdict::Complete { length, .. }) => Some(length),
         Ok(Verdict::Corrupt { .. }) | Err(_) => None,
     }

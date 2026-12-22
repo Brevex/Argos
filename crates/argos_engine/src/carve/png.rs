@@ -14,8 +14,8 @@ use argos_core::ByteOffset;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use crate::Bytes;
-use crate::{CarveError, Scratch, Verdict};
+use super::Bytes;
+use super::{CarveError, Scratch, Verdict};
 
 /// Largest chunk data length the spec allows (2^31 − 1). Source: ISO 15948
 /// §5.3: "length … must not exceed 2^31 − 1 bytes".
@@ -38,7 +38,7 @@ const PIECE_BYTES: u32 = 64 * 1024;
 /// Validates the PNG candidate starting at `start`.
 ///
 /// Consumes at most `limit - start` bytes of `src`; the caller caps `limit`
-/// at the medium end and [`crate::MAX_IMAGE_BYTES`].
+/// at the medium end and [`super::MAX_IMAGE_BYTES`].
 ///
 /// # Errors
 ///
@@ -65,9 +65,9 @@ pub fn validate<R: Read + Seek>(
     // Signature.
     seg.clear();
     let ok = bytes
-        .read_into(seg, crate::PNG_SIGNATURE.len())
+        .read_into(seg, super::PNG_SIGNATURE.len())
         .map_err(|source| CarveError::io(start, source))?;
-    if !ok || seg[..] != crate::PNG_SIGNATURE {
+    if !ok || seg[..] != super::PNG_SIGNATURE {
         return Ok(corrupt(start.get()));
     }
 
@@ -276,7 +276,7 @@ fn feed_inflater(
 /// # Errors
 ///
 /// Fails only when reading or seeking `src` fails.
-pub(crate) fn header_dimensions<R: Read + Seek>(
+pub(super) fn header_dimensions<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
     limit: u64,
@@ -287,9 +287,9 @@ pub(crate) fn header_dimensions<R: Read + Seek>(
 
     seg.clear();
     let ok = bytes
-        .read_into(seg, crate::PNG_SIGNATURE.len())
+        .read_into(seg, super::PNG_SIGNATURE.len())
         .map_err(|source| CarveError::io(start, source))?;
-    if !ok || seg[..] != crate::PNG_SIGNATURE {
+    if !ok || seg[..] != super::PNG_SIGNATURE {
         return Ok(None);
     }
 

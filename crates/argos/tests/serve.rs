@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use argos_carve::fixture::{Disk, icon_png, photo_jpeg, photo_jpeg_with_restarts, png};
+use argos_engine::fixture::images::{Disk, icon_png, photo_jpeg, photo_jpeg_with_restarts, png};
 
 /// A client of one `argos --serve` process.
 struct Engine {

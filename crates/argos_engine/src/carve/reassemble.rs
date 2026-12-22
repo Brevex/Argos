@@ -26,11 +26,11 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, ByteRange};
+use argos_core::{ByteOffset, ByteRange, Format};
 
-use crate::classify::{self, BlockProfile};
-use crate::decode;
-use crate::{CarveError, Format, Scratch, Verdict};
+use super::blocks::{self, BlockProfile};
+use super::decode;
+use super::{CarveError, Scratch, Verdict};
 
 /// Granularity of a fragment boundary.
 ///
@@ -38,7 +38,7 @@ use crate::{CarveError, Format, Scratch, Verdict};
 /// multiples of the cluster size. 4 KiB is the smallest cluster any filesystem
 /// Argos handles uses, which makes it the safe search step: a coarser one
 /// would step over real boundaries.
-pub const BLOCK_BYTES: u64 = classify::BLOCK_BYTES as u64;
+pub const BLOCK_BYTES: u64 = blocks::BLOCK_BYTES as u64;
 
 /// Largest gap [`bifragment`] will search between two fragments.
 ///
@@ -70,7 +70,7 @@ pub const MAX_HYPOTHESES: u32 = 262_144;
 /// because no single run was long enough, and took the nearest runs it had.
 /// Beyond this the candidates are other files' blocks, and testing them costs
 /// the budget the near ones need.
-pub(crate) const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
+const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
 
 /// How far the stitch row may stand out before an assembly is refused.
 ///
@@ -86,7 +86,7 @@ pub(crate) const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
 /// subsampled frames — no seamless boundary reached 1.3. Two is above every one
 /// of them with room for photographs more varied than a fixture, and the
 /// measured recovery rates hold with nothing fabricated at it.
-pub(crate) const MAX_SEAM_RATIO: f32 = 2.0;
+pub(super) const MAX_SEAM_RATIO: f32 = 2.0;
 
 /// Candidate first-fragment ends tried per header.
 ///
@@ -94,7 +94,7 @@ pub(crate) const MAX_SEAM_RATIO: f32 = 2.0;
 /// ends; the true boundary is the block boundary at or below it. Trying the
 /// nearest few covers the case where the next fragment's bytes happened to
 /// keep parsing for a while past the real splice.
-pub(crate) const MAX_PREFIX_CANDIDATES: usize = 8;
+const MAX_PREFIX_CANDIDATES: usize = 8;
 
 /// How hard a reassembly is allowed to try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,7 +342,7 @@ impl Reassembly {
 /// — so its idea of where the file stopped can sit tens of kilobytes past the
 /// real splice, and every search that starts from it starts in the wrong
 /// place. The entropy decoder stops on the byte where the data stopped being
-/// this image ([`crate::mcu`]).
+/// this image ([`super::mcu`]).
 ///
 /// `None` when the candidate is whole, when nothing decoded at all, or when
 /// the frame uses a coding this oracle cannot check — in each case there is no
@@ -358,12 +358,12 @@ pub fn locate_break<R: Read + Seek>(
     medium_len: u64,
     scratch: &mut Scratch,
 ) -> Result<Option<Broken>, CarveError> {
-    let limit = medium_len.min(header.get().saturating_add(crate::MAX_IMAGE_BYTES));
+    let limit = medium_len.min(header.get().saturating_add(super::MAX_IMAGE_BYTES));
     let (break_at, declared, decoded, required, decoded_end, restarts) = match format {
         Format::Jpeg => {
-            let outcome = crate::mcu::scan(src, header, limit, scratch)?;
+            let outcome = super::entropy::scan(src, header, limit, scratch)?;
             if outcome.is_complete()
-                || outcome.stop == crate::mcu::ScanStop::Unsupported
+                || outcome.stop == super::entropy::ScanStop::Unsupported
                 || outcome.mcus_decoded == 0
             {
                 return Ok(None);
@@ -388,8 +388,8 @@ pub fn locate_break<R: Read + Seek>(
             // candidate declares itself to be is what lets a search skip the
             // icons and cache entries that outnumber photographs on a used
             // disk. Without it every PNG candidate clears every size floor.
-            let declared = crate::png::header_dimensions(src, header, limit, scratch)?;
-            match crate::validate(format, src, header, limit, scratch)? {
+            let declared = super::png::header_dimensions(src, header, limit, scratch)?;
+            match super::validate(format, src, header, limit, scratch)? {
                 Verdict::Complete { .. } => return Ok(None),
                 // A PNG has no equivalent: its re-entry points are chunk
                 // boundaries, which the CRC32 already settles.
@@ -603,7 +603,7 @@ fn runs_in_order(extents: &[ByteRange]) -> bool {
 enum Oracle {
     /// The entropy decoder stopped inside the path, ready to carry on.
     Jpeg {
-        resume: Box<crate::mcu::Resume>,
+        resume: Box<super::entropy::Resume>,
         /// The path from the resume point to its end, in medium extents. A
         /// resumed decode replays these before reaching the continuation; it
         /// is at most one MCU's worth, since a resume point is an MCU
@@ -643,7 +643,7 @@ impl Oracle {
         cost.path_bytes = cost.path_bytes.saturating_add(length);
         let resume = {
             let mut stream = Assembled::new(src, path);
-            crate::mcu::resume_at(&mut stream, ByteOffset::new(0), length, scratch)?
+            super::entropy::resume_at(&mut stream, ByteOffset::new(0), length, scratch)?
         };
         let Some(resume) = resume else {
             return Ok(None);
@@ -693,7 +693,7 @@ impl Oracle {
         let splice = total_len(replay);
         let (outcome, _) = {
             let mut stream = Assembled::new(src, trial);
-            crate::mcu::scan_resumed(resume, &mut stream, total_len(trial), &[splice], scratch)?
+            super::entropy::scan_resumed(resume, &mut stream, total_len(trial), &[splice], scratch)?
         };
         // What this probe read, not where it landed in the path: the replay is
         // decoded again every time and is part of what the probe costs.
@@ -707,7 +707,7 @@ impl Oracle {
             seams: outcome.seams,
             mcus_across: outcome.mcus_across,
             mcu_rows: outcome.mcu_rows,
-            unsupported: outcome.stop == crate::mcu::ScanStop::Unsupported,
+            unsupported: outcome.stop == super::entropy::ScanStop::Unsupported,
         })
     }
 
@@ -752,7 +752,7 @@ impl Oracle {
         cost.path_bytes = cost.path_bytes.saturating_add(length);
         let (_, reached) = {
             let mut stream = Assembled::new(src, &trial);
-            crate::mcu::scan_resumed(resume, &mut stream, length, &[], scratch)?
+            super::entropy::scan_resumed(resume, &mut stream, length, &[], scratch)?
         };
 
         // Where the joined path's decode may be picked up next time. A
@@ -889,10 +889,10 @@ fn tail_extents(path: &[ByteRange], from: u64) -> Vec<ByteRange> {
 
 /// How far a trial fragment starting at `start` is allowed to run.
 ///
-/// Capped by [`crate::MAX_IMAGE_BYTES`], so a trial can never ask the decoder
+/// Capped by [`super::MAX_IMAGE_BYTES`], so a trial can never ask the decoder
 /// to walk the whole medium.
 fn tail_len(start: u64, medium_len: u64) -> u64 {
-    medium_len.saturating_sub(start).min(crate::MAX_IMAGE_BYTES)
+    medium_len.saturating_sub(start).min(super::MAX_IMAGE_BYTES)
 }
 
 /// Block boundaries where the first fragment could end, nearest the break
@@ -1205,7 +1205,7 @@ struct Walking<'a> {
 /// deadline reaches fewer candidates than it would have. That is the trade
 /// this value makes, and it is made in favour of the candidates it does reach
 /// (`M-DOCUMENTED-MAGIC`).
-pub(crate) const MAX_BRANCH: usize = 5;
+const MAX_BRANCH: usize = 5;
 
 /// Fragments a path may hold and still have its steps reconsidered.
 ///
@@ -1451,7 +1451,7 @@ struct Probed {
     /// of verified structure for PNG. Comparable only within one format, and
     /// deliberately **not** a stream position — a position is inflated by the
     /// segment skips that unknown bytes provoke, so ranking candidates by one
-    /// ranks them by where they sat on the disk (see [`crate::mcu`]).
+    /// ranks them by where they sat on the disk (see [`super::mcu`]).
     progress: u64,
     /// First byte past what the decoder consumed, in assembled coordinates.
     /// This is what a committed fragment is trimmed to.
@@ -1460,7 +1460,7 @@ struct Probed {
     complete: Option<u64>,
     /// MCU the decoder was on when it crossed the first fragment boundary.
     /// MCU reached at each fragment boundary, and how many are meaningful.
-    seam_mcus: [u32; crate::mcu::MAX_SEAMS],
+    seam_mcus: [u32; super::entropy::MAX_SEAMS],
     seams: usize,
     /// MCUs per row and rows per MCU, for turning that into a pixel row.
     mcus_across: u32,
@@ -1500,7 +1500,7 @@ fn probe<R: Read + Seek>(
         progress: 0,
         consumed: 0,
         complete: None,
-        seam_mcus: [0; crate::mcu::MAX_SEAMS],
+        seam_mcus: [0; super::entropy::MAX_SEAMS],
         seams: 0,
         mcus_across: 0,
         mcu_rows: 0,
@@ -1517,7 +1517,7 @@ fn probe<R: Read + Seek>(
             // pixel row that says whether the pieces either side belong
             // together; checking only the first would let an assembly whose
             // later joins are wrong pass on the strength of its first one.
-            let mut seams = [0_u64; crate::mcu::MAX_SEAMS];
+            let mut seams = [0_u64; super::entropy::MAX_SEAMS];
             let mut at = 0_u64;
             let mut count = 0_usize;
             for extent in extents.iter().take(extents.len().saturating_sub(1)) {
@@ -1528,7 +1528,7 @@ fn probe<R: Read + Seek>(
                 seams[count] = at;
                 count += 1;
             }
-            let outcome = crate::mcu::scan_watching(
+            let outcome = super::entropy::scan_watching(
                 &mut stream,
                 ByteOffset::new(0),
                 length,
@@ -1541,7 +1541,7 @@ fn probe<R: Read + Seek>(
             probed.seams = outcome.seams;
             probed.mcus_across = outcome.mcus_across;
             probed.mcu_rows = outcome.mcu_rows;
-            probed.unsupported = outcome.stop == crate::mcu::ScanStop::Unsupported;
+            probed.unsupported = outcome.stop == super::entropy::ScanStop::Unsupported;
             if outcome.is_complete() {
                 probed.complete = Some(outcome.end.get());
             }
@@ -1550,7 +1550,7 @@ fn probe<R: Read + Seek>(
             // Every PNG chunk carries a CRC32, so the structural walk already
             // is an exact oracle: a chance assembly cannot forge one, and the
             // position it reaches is bounded by verified structure.
-            match crate::validate(format, &mut stream, ByteOffset::new(0), length, scratch)? {
+            match super::validate(format, &mut stream, ByteOffset::new(0), length, scratch)? {
                 Verdict::Complete { length, .. } => {
                     probed.progress = length;
                     probed.consumed = length;
@@ -1765,7 +1765,7 @@ impl<'a, R: Read + Seek> Assembled<'a, R> {
 /// Total length of an extent list, saturating rather than wrapping on a length
 /// that could only come from a corrupt medium.
 #[must_use]
-pub(crate) fn total_len(extents: &[ByteRange]) -> u64 {
+fn total_len(extents: &[ByteRange]) -> u64 {
     extents
         .iter()
         .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
@@ -1866,10 +1866,10 @@ mod tests {
     /// the joined path is a real two-fragment assembly rather than an
     /// arbitrary pair of extents.
     fn prepared(seed: u64) -> (Vec<u8>, Vec<ByteRange>, ByteRange) {
-        let block = classify::BLOCK_BYTES;
-        let image = crate::fixture::photo_jpeg(640, 480, seed);
+        let block = blocks::BLOCK_BYTES;
+        let image = crate::fixture::images::photo_jpeg(640, 480, seed);
         let planted =
-            crate::fixture::fragmented(96 * block, &image, &[4 * block, 24 * block], block);
+            crate::fixture::images::fragmented(96 * block, &image, &[4 * block, 24 * block], block);
         let prefix = vec![planted.extents[0]];
         (planted.disk, prefix, planted.extents[1])
     }
@@ -1884,7 +1884,7 @@ mod tests {
     /// and the answer they give to the same continuations.
     #[test]
     fn carrying_the_decoder_matches_decoding_the_joined_path() {
-        let block = classify::BLOCK_BYTES as u64;
+        let block = blocks::BLOCK_BYTES as u64;
         for sample in 0..8_u64 {
             let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
             let (disk, prefix, second) = prepared(seed);

@@ -51,7 +51,7 @@ pub struct TriageOutcome {
 /// Artifacts a scoring batch may hold at once.
 ///
 /// Batching buys no throughput here, and the number says so. Measured
-/// (`cargo bench -p argos_engine --bench classify`): 2.61 ms per image
+/// (`cargo bench -p argos_engine --bench engine`): 2.61 ms per image
 /// alone, 2.68 ms each in fours, 2.98 ms each in eights. The classifier runs
 /// a plain loop over a fixed-size input, so there is no per-call setup to
 /// amortize — only a working set that grows until it stops fitting cache
@@ -202,7 +202,7 @@ impl Annotating {
         if !self.wanted() {
             return;
         }
-        let Some(image) = argos_carve::decode::decode_rgba(format, bytes) else {
+        let Some(image) = crate::carve::decode::decode_rgba(format, bytes) else {
             self.undecoded(sha256);
             return;
         };

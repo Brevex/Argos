@@ -29,12 +29,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use argos_carve::reassemble::{self, Assembled, Broken, Candidate, Limits, Reassembly};
-use argos_carve::reference::Reference;
-use argos_carve::{Detector, Scratch, Verdict, classify, decode, jpeg, mcu, png};
 use argos_core::ports::Discard;
 use argos_core::{ByteOffset, ByteRange, Format};
+use argos_engine::carve::graft::Reference;
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Candidate, Limits, Reassembly};
+use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::fixture::Collector;
+use argos_engine::fixture::images;
 use argos_engine::fixture::volumes::{self, FilePlan};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::{Medium, ScanConfig, ScanSession};
@@ -381,15 +382,15 @@ fn read_jpeg(bytes: &[u8]) {
     let verdict = jpeg::validate(src, START, end, scratch).expect("read");
     check_verdict(&verdict, end);
 
-    let scan = mcu::scan(src, START, end, scratch).expect("read");
+    let scan = entropy::scan(src, START, end, scratch).expect("read");
     assert!(scan.mcus_decoded <= scan.mcus_required, "{scan:?}");
     assert!(
         scan.settled <= scan.end && scan.end.get() <= end,
         "{scan:?}"
     );
-    assert_eq!(scan.is_complete(), scan.stop == mcu::ScanStop::Complete);
+    assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
 
-    let _ = argos_carve::metadata(bytes);
+    let _ = carve::metadata(bytes);
     if let Ok(reference) = Reference::read(bytes) {
         assert!(reference.graft(bytes).len() >= reference.prefix().len());
     }
@@ -407,14 +408,16 @@ fn check_verdict(verdict: &Verdict, end: u64) {
 }
 
 fn camera_jpeg() -> Vec<u8> {
-    argos_carve::fixture::Jpeg::new()
+    images::Jpeg::new()
         .with_capture("Make", "Model", "2016:07:04 11:22:33", (4128, 3096))
         .build()
 }
 
 #[test]
 fn jpeg_streams() {
-    use argos_carve::fixture::{Jpeg, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts};
+    use argos_engine::fixture::images::{
+        Jpeg, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
+    };
     let thumbnail = Jpeg::new().with_entropy_bytes(128).build();
     let inputs = [
         Jpeg::new().with_restart_interval(4).build(),
@@ -436,7 +439,7 @@ fn read_exif(tiff: &[u8]) {
 
 #[test]
 fn exif_blocks() {
-    use argos_carve::fixture::{exif_capture, exif_payload};
+    use argos_engine::fixture::images::{exif_capture, exif_payload};
     // What the reader takes begins after the `Exif\0\0` prefix.
     let inputs = [
         exif_payload(&[7; 32], false),
@@ -463,11 +466,11 @@ fn png_input(depth: u8) -> Input {
     let mut row = vec![0];
     row.extend((0..width * 3 * u32::from(depth) / 8).map(|at| (at * 37).to_le_bytes()[0]));
     let raw = row.repeat(height as usize);
-    let mut bytes = argos_carve::fixture::png_from_raw(width, height, &raw);
+    let mut bytes = images::png_from_raw(width, height, &raw);
     bytes[24] = depth;
-    argos_carve::fixture::png_reseal(&mut bytes);
+    images::png_reseal(&mut bytes);
     let seal: Seal = (0..bytes.len(), |bytes, _| {
-        argos_carve::fixture::png_reseal(bytes);
+        images::png_reseal(bytes);
     });
     Input {
         bytes,
@@ -477,7 +480,7 @@ fn png_input(depth: u8) -> Input {
 
 #[test]
 fn png_streams() {
-    let unsealed = argos_carve::fixture::png(24, 16);
+    let unsealed = images::png(24, 16);
     withstands(read_png, 1, [png_input(8), png_input(16), unsealed.into()]);
 }
 
@@ -487,7 +490,7 @@ fn png_streams() {
 /// rightly hold 640 MiB, which would hide what another reader should not hold.
 fn read_pixels(bytes: &[u8]) {
     const LARGE: u64 = 4 * 1024 * 1024;
-    let format = argos_carve::identify(bytes).unwrap_or(Format::Jpeg);
+    let format = carve::identify(bytes).unwrap_or(Format::Jpeg);
     let declared = decode::dimensions(format, bytes);
     let (width, height) = declared.unwrap_or_default();
     let pixels = u64::from(width) * u64::from(height);
@@ -504,7 +507,7 @@ fn read_pixels(bytes: &[u8]) {
 
 #[test]
 fn pixels_of_damaged_images() {
-    use argos_carve::fixture::{photo_jpeg, photo_jpeg_rgb};
+    use argos_engine::fixture::images::{photo_jpeg, photo_jpeg_rgb};
     let inputs = [
         photo_jpeg(16, 16, 0x51ED_2A11).into(),
         photo_jpeg_rgb(16, 16, 0x0F1E_2D3C).into(),
@@ -523,7 +526,7 @@ fn a_sixteen_bit_png_decodes() {
 }
 
 fn read_block(block: &[u8]) {
-    let profile = classify::classify(block);
+    let profile = blocks::classify(block);
     assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
     assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
     let points = reassemble::restart_points(block, START);
@@ -532,7 +535,7 @@ fn read_block(block: &[u8]) {
 
 #[test]
 fn blocks_of_anything() {
-    use argos_carve::fixture::{Disk, noisy_png, photo_jpeg};
+    use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
     let inputs = [
         photo_jpeg(64, 48, 0x51ED_2A11),
         noisy_png(32, 32, 0xF00D_BEEF),
@@ -555,7 +558,7 @@ fn read_fragments(medium: &[u8]) {
     Detector::new().hits_in(medium, START, 8, &mut hits);
     let mut broken = Vec::new();
     for hit in hits {
-        let verdict = argos_carve::validate(hit.format, src, hit.offset, len, scratch);
+        let verdict = carve::validate(hit.format, src, hit.offset, len, scratch);
         check_verdict(&verdict.expect("read"), len);
         let found = reassemble::locate_break(src, hit.offset, hit.format, len, scratch);
         broken.extend(found.expect("read"));
@@ -577,13 +580,13 @@ fn read_fragments(medium: &[u8]) {
         });
     }
     let candidates: Vec<Candidate> = medium
-        .as_chunks::<{ classify::BLOCK_BYTES }>()
+        .as_chunks::<{ blocks::BLOCK_BYTES }>()
         .0
         .iter()
         .enumerate()
         .map(|(index, block)| Candidate {
-            start: ByteOffset::new((index * classify::BLOCK_BYTES) as u64),
-            profile: classify::classify(block),
+            start: ByteOffset::new((index * blocks::BLOCK_BYTES) as u64),
+            profile: blocks::classify(block),
         })
         .collect();
     for header in broken {
@@ -620,7 +623,7 @@ fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
     }
     let mut src = Cursor::new(medium);
     let mut joined = Assembled::new(&mut src, &found.extents);
-    let verdict = argos_carve::validate(
+    let verdict = carve::validate(
         format,
         &mut joined,
         START,
@@ -635,13 +638,13 @@ fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
 
 #[test]
 fn fragmented_images() {
-    use argos_carve::fixture::{Disk, fragmented, photo_jpeg};
-    const BLOCK: usize = classify::BLOCK_BYTES;
+    use argos_engine::fixture::images::{Disk, fragmented, photo_jpeg};
+    const BLOCK: usize = blocks::BLOCK_BYTES;
     let photo = photo_jpeg(320, 240, 0x2468_ACE0);
     let split = fragmented(12 * BLOCK, &photo, &[BLOCK, 6 * BLOCK], BLOCK);
     let whole = Disk::filled(8 * BLOCK)
         .with(1_000, &camera_jpeg())
-        .with(3 * BLOCK, &argos_carve::fixture::png(8, 8));
+        .with(3 * BLOCK, &images::png(8, 8));
     let inputs = [split.disk, whole.into_bytes()];
     withstands(read_fragments, 1_999, inputs.map(Input::from));
 }
@@ -674,7 +677,7 @@ fn read_everything(medium: &[u8]) {
 
 #[test]
 fn whole_scans() {
-    let photo = argos_carve::fixture::photo_jpeg(64, 48, 0x51ED_2A11);
+    let photo = images::photo_jpeg(64, 48, 0x51ED_2A11);
     let at = 80 * 1024;
     let file = FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone());
     let btrfs_at = volumes::BTRFS_DATA_AT;

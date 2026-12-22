@@ -5,10 +5,10 @@
 //! tests cover the case that corpus exists to approximate: a file from the same
 //! batch is in hand, so the parameters are known exactly.
 
-use argos_carve::fixture::{photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts};
-use argos_carve::reassemble::restart_points;
-use argos_carve::reference::{Fault, Reference};
 use argos_core::ByteOffset;
+use argos_engine::carve::graft::{Fault, Reference};
+use argos_engine::carve::reassemble::restart_points;
+use argos_engine::fixture::images::{photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use: often enough that a fragment of a small
 /// photograph contains several re-entry points.
@@ -43,7 +43,7 @@ fn a_reference_decodes_a_siblings_entropy_data() {
     let entropy = &second[Reference::read(&second).expect("sibling").prefix().len()..];
     let grafted = reference.graft(&entropy[..entropy.len() - 2]);
 
-    let pixels = argos_carve::decode::decode_jpeg_luma(&grafted)
+    let pixels = argos_engine::carve::decode::decode_jpeg_luma(&grafted)
         .expect("a graft of a sibling's data must decode");
     assert_eq!(
         (pixels.width, pixels.height),
@@ -74,7 +74,7 @@ fn an_orphaned_fragment_entered_at_a_restart_marker_decodes_to_a_picture() {
 
     let entry = usize::try_from(points[0].get()).expect("an offset inside an in-memory fixture");
     let grafted = reference.graft(&orphan[entry..]);
-    let pixels = argos_carve::decode::decode_jpeg_luma(&grafted)
+    let pixels = argos_engine::carve::decode::decode_jpeg_luma(&grafted)
         .expect("an orphan entered at a restart marker must decode");
 
     assert_eq!((pixels.width, pixels.height), (320, 240));

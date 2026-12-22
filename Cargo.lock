@@ -93,7 +93,6 @@ name = "argos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argos_carve",
  "argos_core",
  "argos_device",
  "argos_engine",
@@ -105,21 +104,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
-]
-
-[[package]]
-name = "argos_carve"
-version = "0.1.0"
-dependencies = [
- "argos_carve",
- "argos_core",
- "crc32fast",
- "criterion",
- "jpeg-encoder",
- "memchr",
- "miniz_oxide",
- "zune-jpeg",
- "zune-png",
 ]
 
 [[package]]
@@ -144,15 +128,19 @@ dependencies = [
 name = "argos_engine"
 version = "0.1.0"
 dependencies = [
- "argos_carve",
  "argos_core",
  "argos_engine",
  "argos_report",
  "crc32fast",
  "criterion",
  "crossbeam-channel",
+ "jpeg-encoder",
+ "memchr",
+ "miniz_oxide",
  "sha2",
  "tempfile",
+ "zune-jpeg",
+ "zune-png",
 ]
 
 [[package]]

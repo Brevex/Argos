@@ -11,15 +11,15 @@
 mod decodes {
     use std::io::Cursor;
 
-    use argos_carve::Scratch;
-    use argos_carve::fixture::{Disk, Jpeg, photo_jpeg, truncated};
-    use argos_carve::mcu::{self, ScanStop};
     use argos_core::ByteOffset;
+    use argos_engine::carve::Scratch;
+    use argos_engine::carve::entropy::{self, ScanStop};
+    use argos_engine::fixture::images::{Disk, Jpeg, photo_jpeg, truncated};
 
-    fn scan_of(bytes: &[u8]) -> mcu::ScanOutcome {
+    fn scan_of(bytes: &[u8]) -> entropy::ScanOutcome {
         let mut src = Cursor::new(bytes);
         let mut scratch = Scratch::new();
-        mcu::scan(
+        entropy::scan(
             &mut src,
             ByteOffset::new(0),
             bytes.len() as u64,
@@ -45,7 +45,7 @@ mod decodes {
 
     #[test]
     fn a_colour_photograph_with_subsampling_decodes_completely() {
-        let image = argos_carve::fixture::photo_jpeg_rgb(160, 128, 0x0F1E_2D3C_4B5A_6978);
+        let image = argos_engine::fixture::images::photo_jpeg_rgb(160, 128, 0x0F1E_2D3C_4B5A_6978);
 
         let outcome = scan_of(&image);
 
@@ -139,7 +139,7 @@ mod decodes {
 
         // The synthetic builder emits cyclic RSTn; scrambling one must be caught.
         let with_restarts = Jpeg::new().with_restart_interval(4).build();
-        let broken = argos_carve::fixture::with_flipped_byte(
+        let broken = argos_engine::fixture::images::with_flipped_byte(
             &with_restarts,
             with_restarts
                 .windows(2)
@@ -160,7 +160,7 @@ mod decodes {
             .windows(2)
             .position(|pair| pair == [0xFF, 0xC0])
             .expect("the fixture has a baseline frame header");
-        let progressive = argos_carve::fixture::with_flipped_byte(&image, sof + 1);
+        let progressive = argos_engine::fixture::images::with_flipped_byte(&image, sof + 1);
         // Flipping produces some other marker; force it to SOF2 explicitly.
         let mut progressive = progressive;
         progressive[sof + 1] = 0xC2;
@@ -218,7 +218,7 @@ mod decodes {
 ///
 /// # Re-recording
 ///
-/// `UPDATE_GOLDEN=1 cargo test -p argos_carve --test mcu`
+/// `UPDATE_GOLDEN=1 cargo test -p argos_engine --test mcu`
 ///
 /// Only ever with a deliberate, reviewed change to what the decoder reports.
 /// Re-recording to make a red suite green is discarding the only evidence that
@@ -228,13 +228,13 @@ mod equivalence {
     use std::io::Cursor;
     use std::path::Path;
 
-    use argos_carve::Scratch;
-    use argos_carve::fixture::{
+    use argos_core::ByteOffset;
+    use argos_engine::carve::Scratch;
+    use argos_engine::carve::entropy::{self, ScanOutcome};
+    use argos_engine::fixture::images::{
         Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
         with_flipped_byte,
     };
-    use argos_carve::mcu::{self, ScanOutcome};
-    use argos_core::ByteOffset;
 
     /// One corpus entry: a name that says what it poses, and the bytes.
     struct Case {
@@ -349,7 +349,7 @@ mod equivalence {
             let start = ByteOffset::new(0);
 
             // Plain scan.
-            let plain = mcu::scan(&mut Cursor::new(&case.bytes), start, limit, &mut scratch)
+            let plain = entropy::scan(&mut Cursor::new(&case.bytes), start, limit, &mut scratch)
                 .expect("an in-memory read cannot fail");
             let _ = writeln!(out, "{}\tscan\t{}", case.name, render(&plain));
 
@@ -359,7 +359,7 @@ mod equivalence {
                 .map(|d| limit / d)
                 .filter(|at| *at > 0)
                 .collect();
-            let watched = mcu::scan_watching(
+            let watched = entropy::scan_watching(
                 &mut Cursor::new(&case.bytes),
                 start,
                 limit,
@@ -374,7 +374,7 @@ mod equivalence {
             for divisor in [4_u64, 2] {
                 let until = limit / divisor;
                 let resumed =
-                    mcu::resume_at(&mut Cursor::new(&case.bytes), start, until, &mut scratch)
+                    entropy::resume_at(&mut Cursor::new(&case.bytes), start, until, &mut scratch)
                         .expect("an in-memory read cannot fail");
                 match resumed {
                     None => {
@@ -390,7 +390,7 @@ mod equivalence {
                             resume.mcus_required(),
                             resume.dimensions(),
                         );
-                        let (continued, _) = mcu::scan_resumed(
+                        let (continued, _) = entropy::scan_resumed(
                             &resume,
                             &mut Cursor::new(&case.bytes),
                             limit,

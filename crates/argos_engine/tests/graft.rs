@@ -7,15 +7,15 @@
 
 use std::io::Cursor;
 
-use argos_carve::fixture::{Disk, photo_jpeg, photo_jpeg_with_restarts};
 use argos_core::Confidence;
-use argos_engine::graft::{self, JpegReference};
+use argos_engine::carve::graft::{self, Reference};
+use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use.
 const INTERVAL: u16 = 2;
 
 /// A photograph with its header and first half removed, planted in noise.
-fn orphan_disk(photo: &[u8], reference: &JpegReference, at: usize, len: usize) -> Vec<u8> {
+fn orphan_disk(photo: &[u8], reference: &Reference, at: usize, len: usize) -> Vec<u8> {
     let scan_start = reference.prefix().len();
     let orphan = &photo[scan_start + (photo.len() - scan_start) / 2..photo.len() - 2];
     Disk::noisy(len, 0x0A0F_0000_0000_0001)
@@ -28,7 +28,7 @@ fn a_headerless_fragment_is_recovered_as_pixels_at_the_floor_tier() {
     // The capability: bytes from the middle of a photograph, with no header
     // anywhere on the medium, decoded by lending them a sibling's.
     let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, INTERVAL);
-    let reference = JpegReference::read(&photo).expect("a fixture photo is a usable reference");
+    let reference = Reference::read(&photo).expect("a fixture photo is a usable reference");
     let disk = orphan_disk(&photo, &reference, 1 << 20, 4 << 20);
 
     let mut found = Vec::new();
@@ -65,7 +65,7 @@ fn a_medium_with_no_entropy_data_yields_nothing() {
     // accept out of bytes that were never a picture.
     let disk = Disk::noisy(2 << 20, 0x0A0F_0000_0000_0003).into_bytes();
     let photo = photo_jpeg_with_restarts(128, 96, 0x0A0F_0000_0000_0004, INTERVAL);
-    let reference = JpegReference::read(&photo).expect("reference");
+    let reference = Reference::read(&photo).expect("reference");
 
     let mut found = Vec::new();
     graft::sweep(
@@ -86,7 +86,7 @@ fn a_fragment_with_no_restart_marker_is_not_entered() {
     // The bound on the technique. Without a restart marker there is no offset
     // at which the decoder's predictors are known, and none can be invented.
     let photo = photo_jpeg(1024, 768, 0x0A0F_0000_0000_0005);
-    let reference = JpegReference::read(&photo).expect("reference");
+    let reference = Reference::read(&photo).expect("reference");
     let disk = orphan_disk(&photo, &reference, 1 << 20, 4 << 20);
 
     let mut found = Vec::new();

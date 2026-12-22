@@ -6,7 +6,7 @@
 //! measured here on generated images.
 
 use argos_core::ports::PixelImage;
-use argos_engine::fixture::pictures::{Slice, sample};
+use argos_engine::fixture::images::{Slice, sample};
 use argos_engine::triage::{NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 
 /// The hash of an image the suite expects to be hashable.

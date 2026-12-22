@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use argos_core::ports::{Digest, ProgressSink, ScanEvent, Unit};
 use argos_core::{ByteOffset, Stage};
-use argos_engine::graft::JpegReference as Reference;
+use argos_engine::carve::graft::Reference;
 use argos_engine::{Counter, Medium, ScanConfig, ScanReport, ScanSession, Stages};
 use argos_report::Owner;
 
@@ -79,7 +79,7 @@ pub struct Options {
     /// When present the sweep, the filesystem pass and the validation pass are
     /// all skipped: those are what a scan of a large medium spends its hours
     /// on, and they establish these same points every time.
-    pub resume_from: Option<Vec<argos_engine::Broken>>,
+    pub resume_from: Option<Vec<argos_engine::carve::reassemble::Broken>>,
 }
 
 /// What a scan said about itself, other than progress.
@@ -409,13 +409,15 @@ pub fn parse_range(text: &str) -> anyhow::Result<(u64, Option<u64>)> {
 /// have nothing to start from either way.
 ///
 #[must_use]
-pub fn fragmentation_points(manifest: &argos_report::Manifest) -> Vec<argos_engine::Broken> {
+pub fn fragmentation_points(
+    manifest: &argos_report::Manifest,
+) -> Vec<argos_engine::carve::reassemble::Broken> {
     manifest
         .fragmentation
         .iter()
         .filter_map(|record| {
             let format = record.format.parse().ok()?;
-            (record.break_at > record.offset).then_some(argos_engine::Broken {
+            (record.break_at > record.offset).then_some(argos_engine::carve::reassemble::Broken {
                 header: ByteOffset::new(record.offset),
                 break_at: ByteOffset::new(record.break_at),
                 format,
@@ -919,19 +921,20 @@ pub fn graft<N: Notice + ?Sized>(
 
     let mut written = 0_usize;
     let mut failed = Ok(());
-    let entered = argos_engine::graft::sweep(&mut view, range.start..end, reference, |grafted| {
-        if failed.is_err() {
-            return;
-        }
-        let name = format!("grafted-{:016x}.jpg", grafted.at.get());
-        match std::fs::write(out.join(&name), &grafted.bytes) {
-            Ok(()) => {
-                written += 1;
-                notice.grafted(&name, grafted.dimensions, grafted.at);
+    let entered =
+        argos_engine::carve::graft::sweep(&mut view, range.start..end, reference, |grafted| {
+            if failed.is_err() {
+                return;
             }
-            Err(error) => failed = Err(anyhow::anyhow!("cannot write {name}: {error}")),
-        }
-    });
+            let name = format!("grafted-{:016x}.jpg", grafted.at.get());
+            match std::fs::write(out.join(&name), &grafted.bytes) {
+                Ok(()) => {
+                    written += 1;
+                    notice.grafted(&name, grafted.dimensions, grafted.at);
+                }
+                Err(error) => failed = Err(anyhow::anyhow!("cannot write {name}: {error}")),
+            }
+        });
     failed?;
     Ok((entered, written))
 }

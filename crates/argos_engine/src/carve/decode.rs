@@ -35,7 +35,7 @@ pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 /// cannot demand an enormous plane.
 ///
 /// 512 megapixels is roughly twenty times the largest consumer sensor.
-pub(crate) const MAX_PIXELS: usize = 512 * 1024 * 1024;
+const MAX_PIXELS: usize = 512 * 1024 * 1024;
 
 /// Most pixels one byte of a whole JPEG can stand for.
 ///
@@ -109,7 +109,7 @@ impl Decoded {
     /// when every one of its joins holds, so a seam that cannot be measured is
     /// a reason to refuse it, never to leave it out of the answer.
     #[must_use]
-    pub(crate) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
+    pub(super) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
         let width = self.width as usize;
         let height = self.height as usize;
         if width == 0 || height < MIN_ROWS_FOR_SEAM || rows.is_empty() {
@@ -485,9 +485,11 @@ mod tests {
             let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
             let mut frames = Vec::new();
             for quality in [50_u8, 70, 85, 95] {
-                frames.push(crate::fixture::photo_jpeg_quality(640, 480, seed, quality));
+                frames.push(crate::fixture::images::photo_jpeg_quality(
+                    640, 480, seed, quality,
+                ));
             }
-            frames.push(crate::fixture::photo_jpeg_rgb(512, 384, seed));
+            frames.push(crate::fixture::images::photo_jpeg_rgb(512, 384, seed));
             for bytes in frames {
                 let Some(frame) = decode_jpeg_luma(&bytes) else {
                     continue;
@@ -523,11 +525,11 @@ mod tests {
         scores.sort_by(f32::total_cmp);
         let worst = scores[scores.len() - 1];
         assert!(
-            worst < crate::reassemble::MAX_SEAM_RATIO,
+            worst < crate::carve::reassemble::MAX_SEAM_RATIO,
             "a seamless frame reached {worst}, at or above the {} a splice is \
              refused at: the measure cannot tell the picture's own edges from a \
              join, so correct assemblies are being refused",
-            crate::reassemble::MAX_SEAM_RATIO
+            crate::carve::reassemble::MAX_SEAM_RATIO
         );
         let median = scores[scores.len() / 2];
         assert!(

@@ -51,14 +51,14 @@ pub struct Measured {
 ///
 /// Both answers come from the header: the frame declares its own size, and the
 /// metadata walk stops at the start of the scan. Decoding the pixels would
-/// establish the same dimensions — [`argos_carve::decode::decode_rgba`] sizes
+/// establish the same dimensions — [`crate::carve::decode::decode_rgba`] sizes
 /// its expectation from these very numbers and refuses an image that does not
 /// match them — at the cost of materializing a plane of up to 256 MiB that
 /// nothing here would read.
 fn measure(format: Format, bytes: &[u8]) -> Measured {
     Measured {
-        pixels: argos_carve::decode::dimensions(format, bytes),
-        capture: argos_carve::metadata(bytes),
+        pixels: crate::carve::decode::dimensions(format, bytes),
+        capture: crate::carve::metadata(bytes),
     }
 }
 
@@ -208,7 +208,7 @@ impl<S: ArtifactSink> Writing<'_, S> {
         // (`A-BOUNDED-ALLOC`).
         let buffered = usize::try_from(expected)
             .ok()
-            .filter(|length| *length <= argos_carve::decode::MAX_DECODE_BYTES);
+            .filter(|length| *length <= crate::carve::decode::MAX_DECODE_BYTES);
 
         let (sha256, measured) = if let Some(length) = buffered {
             let Some(sha256) = read_extents(view, &finding.extents, length, &mut self.whole) else {

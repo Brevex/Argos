@@ -33,10 +33,10 @@ use std::fmt;
 
 use argos_core::ByteOffset;
 
+pub mod carve;
 pub mod config;
 pub mod finding;
 pub mod fs;
-pub mod graft;
 
 mod annotate;
 mod pipeline;
@@ -47,10 +47,6 @@ pub mod triage;
 pub mod fixture;
 
 pub use annotate::TriageOutcome;
-/// The fragmentation and filesystem vocabulary a [`ScanReport`] speaks,
-/// re-exported so callers need no direct dependency on the crates that define
-/// it (`M-FOREIGN-REEXPORTS`).
-pub use argos_carve::reassemble::{Broken, Cost};
 pub use config::{
     DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, ScanConfig, ScanConfigBuilder, Stages,
 };

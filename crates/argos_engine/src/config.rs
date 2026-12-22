@@ -15,10 +15,10 @@ use crate::fs::volumes::WINDOW_OVERLAP_BYTES;
 /// Bytes carried between consecutive chunks so a structure straddling the
 /// boundary is still found whole: the larger of what the two detectors need.
 pub(crate) const CHUNK_OVERLAP_BYTES: usize =
-    if WINDOW_OVERLAP_BYTES > argos_carve::SIGNATURE_OVERLAP_BYTES {
+    if WINDOW_OVERLAP_BYTES > crate::carve::SIGNATURE_OVERLAP_BYTES {
         WINDOW_OVERLAP_BYTES
     } else {
-        argos_carve::SIGNATURE_OVERLAP_BYTES
+        crate::carve::SIGNATURE_OVERLAP_BYTES
     };
 
 /// Bytes read per chunk by default.

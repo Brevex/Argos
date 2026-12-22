@@ -35,8 +35,8 @@ use std::io::{Read, Seek};
 
 use argos_core::ByteOffset;
 
-use crate::Bytes;
-use crate::{CarveError, Scratch};
+use super::Bytes;
+use super::{CarveError, Scratch};
 
 /// Components a frame may declare.
 ///
@@ -188,9 +188,9 @@ impl ScanOutcome {
 /// Fragment boundaries one scan may be asked to watch.
 ///
 /// An assembly of `n` fragments has `n - 1` splices, and the reassembly search
-/// caps a path at [`MAX_FRAGMENTS`](crate::reassemble::MAX_FRAGMENTS)
+/// caps a path at [`MAX_FRAGMENTS`](super::reassemble::MAX_FRAGMENTS)
 /// fragments, so this is that cap less one.
-pub const MAX_SEAMS: usize = crate::reassemble::MAX_FRAGMENTS - 1;
+pub const MAX_SEAMS: usize = super::reassemble::MAX_FRAGMENTS - 1;
 
 /// Decodes the entropy-coded scan of the JPEG candidate at `start`.
 ///

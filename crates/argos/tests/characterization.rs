@@ -22,11 +22,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use argos_carve::fixture::{Disk, Jpeg, icon_png, photo_jpeg, png, truncated};
+use argos_engine::fixture::images::{Disk, Jpeg, icon_png, photo_jpeg, png, truncated};
 
 /// Fragment grid the medium and the search share, so a planted split lands
 /// where the search looks for one.
-const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
+const BLOCK: usize = argos_engine::carve::blocks::BLOCK_BYTES;
 
 /// Size of the planted medium. Large enough to hold every case on its own
 /// block-aligned neighbourhood, small enough to scan in seconds.

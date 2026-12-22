@@ -17,14 +17,15 @@
 /// These fixtures are hundreds of megabytes, generated per byte read rather
 /// than held ([`SparseDisk`]), so the distances are the ones a disk produces.
 mod recovery {
-    use argos_carve::classify::classify;
-    use argos_carve::fixture::{Planted, SparseDisk, photo_jpeg, planted};
-    use argos_carve::reassemble::{self, Broken, Candidate, Limits};
-    use argos_carve::{Format, Scratch};
     use argos_core::ByteOffset;
+    use argos_core::Format;
+    use argos_engine::carve::Scratch;
+    use argos_engine::carve::blocks::classify;
+    use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::fixture::images::{Planted, SparseDisk, photo_jpeg, planted};
 
     /// Fragment grid the fixtures and the search share.
-    const BLOCK: u64 = argos_carve::classify::BLOCK_BYTES as u64;
+    const BLOCK: u64 = argos_engine::carve::blocks::BLOCK_BYTES as u64;
 
     const MIB: u64 = 1024 * 1024;
 
@@ -53,7 +54,7 @@ mod recovery {
     ///
     /// Decoy candidates carry it so they are offered to the walk exactly as the
     /// filler blocks of a real medium would be.
-    fn filler_profile(disk: &SparseDisk, at: u64) -> argos_carve::classify::BlockProfile {
+    fn filler_profile(disk: &SparseDisk, at: u64) -> argos_engine::carve::blocks::BlockProfile {
         let block = argos_core::ByteRange::new(ByteOffset::new(at), BLOCK);
         classify(&disk.read_extents(&[block]))
     }
@@ -253,14 +254,15 @@ mod recovery {
 mod walk_cost {
     use std::time::Instant;
 
-    use argos_carve::classify::classify;
-    use argos_carve::fixture::{Fragmented, fragmented, photo_jpeg};
-    use argos_carve::reassemble::{self, Broken, Candidate, Limits};
-    use argos_carve::{Format, Scratch};
+    use argos_core::Format;
     use argos_core::{ByteOffset, ByteRange};
+    use argos_engine::carve::Scratch;
+    use argos_engine::carve::blocks::classify;
+    use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::fixture::images::{Fragmented, fragmented, photo_jpeg};
 
     /// Block size the fixtures fragment on: the reassembly search grid.
-    const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
+    const BLOCK: usize = argos_engine::carve::blocks::BLOCK_BYTES;
 
     /// Blocks the planted medium holds.
     ///

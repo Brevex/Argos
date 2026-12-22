@@ -98,7 +98,7 @@ struct Validated {
     findings: Vec<Finding>,
     /// Where the stream stopped being this file, when it broke. This is what
     /// reassembly starts from, so it comes from the entropy decoder rather
-    /// than the marker grammar (see `argos_carve::reassemble::locate_break`).
+    /// than the marker grammar (see `crate::carve::reassemble::locate_break`).
     broken: Option<Broken>,
     /// Whether the candidate produced no finding at all.
     rejected: bool,
@@ -119,10 +119,10 @@ fn validate_one<V: Read + Seek>(
         candidate
             .offset
             .get()
-            .saturating_add(argos_carve::MAX_IMAGE_BYTES),
+            .saturating_add(crate::carve::MAX_IMAGE_BYTES),
     );
     let Ok(verdict) =
-        argos_carve::validate(candidate.format, view, candidate.offset, limit, scratch)
+        crate::carve::validate(candidate.format, view, candidate.offset, limit, scratch)
     else {
         // A candidate we cannot read is a candidate we cannot report.
         return Validated {
@@ -138,7 +138,7 @@ fn validate_one<V: Read + Seek>(
 
     // A candidate that did not carve whole is where reassembly begins.
     let broken = if complete.is_none() {
-        argos_carve::reassemble::locate_break(
+        crate::carve::reassemble::locate_break(
             view,
             candidate.offset,
             candidate.format,
@@ -167,7 +167,7 @@ fn validate_one<V: Read + Seek>(
         });
     }
     if let Some(thumb) = thumbnail
-        && let Ok(Some(length)) = argos_carve::validate_thumbnail(view, thumb, medium_end, scratch)
+        && let Ok(Some(length)) = crate::carve::validate_thumbnail(view, thumb, medium_end, scratch)
     {
         found.push(Finding {
             format: Format::Jpeg,

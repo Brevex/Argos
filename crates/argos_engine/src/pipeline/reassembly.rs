@@ -18,7 +18,7 @@
 
 use std::ops::Range;
 
-use argos_carve::classify;
+use crate::carve::blocks;
 
 use super::*;
 
@@ -275,7 +275,7 @@ where
 /// whole medium. It is narrowed to this region once, here: a hypothesis cannot
 /// reach past what was held, so a claim that lies outside can never match one,
 /// and a search handed all of them would rule out the whole surface once per
-/// candidate (`crates/argos_carve/tests/reassemble_at_scale.rs`).
+/// candidate (`tests/reassemble_at_scale.rs`).
 fn search_region<P: ProgressSink + ?Sized>(
     region: &Region,
     headers: &[Broken],
@@ -711,12 +711,12 @@ impl Region {
             filled += take;
         }
 
-        let block = classify::BLOCK_BYTES;
+        let block = blocks::BLOCK_BYTES;
         let blocks = bytes
             .chunks_exact(block)
             .enumerate()
             .filter_map(|(index, chunk)| {
-                let profile = classify::classify(chunk);
+                let profile = blocks::classify(chunk);
                 profile
                     .class
                     .can_hold_image_data()
@@ -811,7 +811,7 @@ impl Seek for RegionView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argos_carve::reassemble::MAX_GAP_BYTES;
+    use crate::carve::reassemble::MAX_GAP_BYTES;
 
     fn broken(header: u64, declared: (u32, u32), decoded: u32, required: u32) -> Broken {
         Broken {

@@ -8,6 +8,7 @@ use argos_core::ports::{Digest, ModelIdentity, RunState};
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
 
 use crate::annotate::TriageOutcome;
+use crate::carve::reassemble::{Broken, Cost};
 use crate::fs::{Volume, ntfs};
 use crate::triage::Standing;
 
@@ -211,7 +212,7 @@ pub struct ScanReport {
     /// again: locating these is what the sweep and the validation stage cost,
     /// and on a terabyte that is hours, while searching from them is minutes.
     /// A later run reads them back and starts at stage E.
-    pub fragmentation: Vec<crate::Broken>,
+    pub fragmentation: Vec<Broken>,
     /// Images recovered by reassembling fragments.
     pub reassembled: u64,
     /// Broken candidates reassembly was offered.
@@ -224,7 +225,7 @@ pub struct ScanReport {
     /// preparing a path, re-decoding a complete assembly and rendering a frame
     /// each cost the whole image. Without this a finished run reports how long
     /// it took and nothing about what it was doing.
-    pub reassembly_cost: crate::Cost,
+    pub reassembly_cost: Cost,
     /// Images reported as the part of themselves that decodes, because their
     /// remainder is not on the medium to be found.
     pub partial_prefixes: u64,

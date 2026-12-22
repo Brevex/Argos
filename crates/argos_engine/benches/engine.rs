@@ -1,19 +1,19 @@
-//! Benchmarks for the carving hot paths.
+//! Benchmarks for what a scan spends its time on.
 //!
-//! Two very different costs live here and they are measured separately on
+//! Three very different costs live here and they are measured separately on
 //! purpose. Detection and classification run over **every byte of the medium**,
 //! so they are judged in bytes per second. Validation and entropy decoding run
 //! per candidate, and entropy decoding runs thousands of times per fragmented
-//! candidate during reassembly, so they are judged per image.
+//! candidate during reassembly, so they are judged per image. Triage runs once
+//! per recovered artifact, and what matters there is that it stays small beside
+//! the other two (`M-HOTPATH`).
 
 use std::io::Cursor;
 
-use argos_carve::classify;
-use argos_carve::fixture::{self, Disk, photo_jpeg};
-use argos_carve::mcu;
-use argos_carve::reassemble;
-use argos_carve::{Detector, Format, Scratch};
-use argos_core::ByteOffset;
+use argos_core::{ByteOffset, Format};
+use argos_engine::carve::{self, Detector, Scratch, blocks, entropy, reassemble};
+use argos_engine::fixture::images::{self, Disk, Slice, photo_jpeg, sample};
+use argos_engine::triage::{self, Triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 /// Surface a whole-medium pass is measured over.
@@ -36,8 +36,8 @@ fn surface_passes(c: &mut Criterion) {
 
     group.bench_function("block classification", |b| {
         b.iter(|| {
-            for block in surface.chunks(classify::BLOCK_BYTES) {
-                std::hint::black_box(classify::classify(block));
+            for block in surface.chunks(blocks::BLOCK_BYTES) {
+                std::hint::black_box(blocks::classify(block));
             }
         });
     });
@@ -54,7 +54,7 @@ fn per_image(c: &mut Criterion) {
         let mut scratch = Scratch::new();
         b.iter(|| {
             let mut src = Cursor::new(&image);
-            std::hint::black_box(argos_carve::validate(
+            std::hint::black_box(carve::validate(
                 Format::Jpeg,
                 &mut src,
                 ByteOffset::new(0),
@@ -70,7 +70,7 @@ fn per_image(c: &mut Criterion) {
         let mut scratch = Scratch::new();
         b.iter(|| {
             let mut src = Cursor::new(&image);
-            std::hint::black_box(mcu::scan(
+            std::hint::black_box(entropy::scan(
                 &mut src,
                 ByteOffset::new(0),
                 image.len() as u64,
@@ -88,9 +88,9 @@ fn per_image(c: &mut Criterion) {
 /// succeeds and the case that exhausts its budget are measured: a scan meets
 /// far more of the second than the first.
 fn reassembly_search(c: &mut Criterion) {
-    let block = classify::BLOCK_BYTES;
+    let block = blocks::BLOCK_BYTES;
     let image = photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
-    let found = fixture::fragmented(64 * block, &image, &[4 * block, 20 * block], block);
+    let found = images::fragmented(64 * block, &image, &[4 * block, 20 * block], block);
     // The same image with nothing to find: the second fragment is absent, so
     // the search runs to its budget and gives up.
     let missing = Disk::noisy(64 * block, 0x1357_9BDF_2468_ACE0)
@@ -135,5 +135,29 @@ fn reassembly_search(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, surface_passes, per_image, reassembly_search);
+/// What triage costs per artifact: its statistics, the whole label, and the
+/// hash near-duplicates are grouped by.
+fn triage_of_one(c: &mut Criterion) {
+    let image = sample(Slice::Photograph, 12_345).image;
+    let mut group = c.benchmark_group("triage");
+    group.throughput(Throughput::Elements(image.pixel_count()));
+    group.bench_function("features", |b| {
+        b.iter(|| triage::features(std::hint::black_box(&image)));
+    });
+    group.bench_function("label", |b| {
+        b.iter(|| Triage::decide(std::hint::black_box(&image)));
+    });
+    group.bench_function("perceptual hash", |b| {
+        b.iter(|| triage::perceptual_hash(std::hint::black_box(&image)));
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    surface_passes,
+    per_image,
+    reassembly_search,
+    triage_of_one
+);
 criterion_main!(benches);

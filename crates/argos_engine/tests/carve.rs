@@ -4,12 +4,12 @@
 
 use std::io::Cursor;
 
-use argos_carve::fixture::{
+use argos_core::{ByteOffset, Confidence, Format};
+use argos_engine::carve::{Carver, Finding, Scratch, Verdict, jpeg};
+use argos_engine::fixture::images::{
     Disk, Jpeg, exif_payload, png, truncated, with_flipped_byte, with_u16_be, with_u32_be,
     zero_filled,
 };
-use argos_carve::{Carver, Finding, Format, Scratch, Verdict, jpeg};
-use argos_core::{ByteOffset, Confidence};
 
 /// Recovers the byte range a finding claims, from the source itself.
 fn extract(disk: &[u8], finding: &Finding) -> Vec<u8> {
@@ -162,7 +162,7 @@ fn truncation_at_every_segment_boundary_is_corrupt_never_a_panic() {
         for keep in 0..bytes.len() {
             let cut = truncated(bytes, keep);
             let verdict = if is_png {
-                argos_carve::png::validate(
+                argos_engine::carve::png::validate(
                     &mut Cursor::new(&cut),
                     ByteOffset::new(0),
                     cut.len() as u64,
@@ -221,7 +221,7 @@ fn overflowed_length_fields_are_corrupt_never_a_hang_or_panic() {
 
     // PNG: IHDR chunk length field (bytes 8..12) claiming the spec maximum.
     let png_overflow = with_u32_be(&png(8, 8), 8, 0x7FFF_FFFF);
-    let verdict = argos_carve::png::validate(
+    let verdict = argos_engine::carve::png::validate(
         &mut Cursor::new(&png_overflow),
         ByteOffset::new(0),
         png_overflow.len() as u64,
@@ -247,14 +247,17 @@ fn cyclic_exif_ifd_chain_terminates_without_a_thumbnail() {
     // The walker sees the TIFF bytes after the "Exif\0\0" prefix; a chain
     // whose IFD0 next-pointer cycles back to IFD0 must terminate with no
     // thumbnail, because IFD0 carries no thumbnail tags.
-    assert_eq!(argos_carve::jpeg::exif::thumbnail(&payload[6..]), None);
+    assert_eq!(
+        argos_engine::carve::jpeg::exif::thumbnail(&payload[6..]),
+        None
+    );
 }
 
 // what a recovered image says about itself
 
 #[test]
 fn a_recovered_image_reports_the_camera_and_the_moment() {
-    let jpeg = argos_carve::fixture::Jpeg::new()
+    let jpeg = argos_engine::fixture::images::Jpeg::new()
         .with_capture(
             "NIKON CORPORATION",
             "NIKON D80",
@@ -263,7 +266,7 @@ fn a_recovered_image_reports_the_camera_and_the_moment() {
         )
         .build();
 
-    let found = argos_carve::metadata(&jpeg);
+    let found = argos_engine::carve::metadata(&jpeg);
 
     assert_eq!(found.make.as_deref(), Some("NIKON CORPORATION"));
     assert_eq!(found.model.as_deref(), Some("NIKON D80"));
@@ -277,7 +280,7 @@ fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
     // the description sits ahead of the picture data, so it survives a frame
     // whose scan was overwritten — and a partial recovery is exactly the case
     // where a person most needs to know which photograph it was.
-    let jpeg = argos_carve::fixture::Jpeg::new()
+    let jpeg = argos_engine::fixture::images::Jpeg::new()
         .with_capture(
             "Canon",
             "Canon PowerShot A590",
@@ -286,9 +289,9 @@ fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
         )
         .with_entropy_bytes(8192)
         .build();
-    let prefix = argos_carve::fixture::truncated(&jpeg, jpeg.len() / 3);
+    let prefix = argos_engine::fixture::images::truncated(&jpeg, jpeg.len() / 3);
 
-    let found = argos_carve::metadata(&prefix);
+    let found = argos_engine::carve::metadata(&prefix);
 
     assert_eq!(found.taken.as_deref(), Some("2011:12:25 09:03:41"));
     assert_eq!(found.model.as_deref(), Some("Canon PowerShot A590"));
@@ -296,11 +299,11 @@ fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
 
 #[test]
 fn truncation_at_every_byte_of_a_described_image_never_panics() {
-    let jpeg = argos_carve::fixture::Jpeg::new()
+    let jpeg = argos_engine::fixture::images::Jpeg::new()
         .with_capture("Sony", "DSC-W180", "2010:01:01 00:00:00", (100, 200))
         .build();
     for keep in 0..jpeg.len().min(600) {
-        let _ = argos_carve::metadata(&jpeg[..keep]);
+        let _ = argos_engine::carve::metadata(&jpeg[..keep]);
     }
 }
 
@@ -310,12 +313,12 @@ fn a_description_whose_offsets_point_outside_it_yields_nothing() {
     // past the payload must read as absent, never as whatever happens to sit
     // there (A-UNTRUSTED-ONDISK).
     let payload =
-        argos_carve::fixture::exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
-    let overflowing = argos_carve::fixture::with_u32_be(&payload, 6 + 4, u32::MAX);
+        argos_engine::fixture::images::exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
+    let overflowing = argos_engine::fixture::images::with_u32_be(&payload, 6 + 4, u32::MAX);
 
-    assert!(argos_carve::jpeg::exif::metadata(&overflowing[6..]).is_empty());
+    assert!(argos_engine::carve::jpeg::exif::metadata(&overflowing[6..]).is_empty());
     for at in 0..payload.len() {
-        let _ = argos_carve::jpeg::exif::metadata(&payload[..at]);
+        let _ = argos_engine::carve::jpeg::exif::metadata(&payload[..at]);
     }
 }
 
@@ -324,14 +327,14 @@ fn a_cyclic_ifd_chain_terminates_without_a_description() {
     // IFD0 pointing at itself through the Exif-IFD tag: the walk is bounded by
     // a count, so it stops whatever the pointers say.
     let payload =
-        argos_carve::fixture::exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
+        argos_engine::fixture::images::exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
     let mut cyclic = payload.clone();
     // The Exif-IFD pointer is the third IFD0 entry's value: 6 (Exif header)
     // + 8 (TIFF header) + 2 (count) + 2 * 12 (entries) + 8 (into the entry).
     let at = 6 + 8 + 2 + 24 + 8;
     cyclic[at..at + 4].copy_from_slice(&8_u32.to_le_bytes());
 
-    let found = argos_carve::jpeg::exif::metadata(&cyclic[6..]);
+    let found = argos_engine::carve::jpeg::exif::metadata(&cyclic[6..]);
 
     // It terminates; whatever it read is bounded and no loop occurred.
     assert!(found.taken.is_none(), "a cycle cannot reach the Exif IFD");

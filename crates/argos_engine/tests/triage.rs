@@ -88,9 +88,9 @@ impl Classifier for AlwaysBroken {
 
 /// A disk holding decodable photographs, so triage has real pixels to score.
 fn disk_with_photographs(count: usize) -> Vec<u8> {
-    let mut disk = argos_carve::fixture::Disk::noisy(CHUNK * 4, 0x7A1D_0001);
+    let mut disk = argos_engine::fixture::images::Disk::noisy(CHUNK * 4, 0x7A1D_0001);
     for index in 0..count {
-        let photo = argos_carve::fixture::photo_jpeg(160, 120, 0xBEEF + index as u64);
+        let photo = argos_engine::fixture::images::photo_jpeg(160, 120, 0xBEEF + index as u64);
         disk = disk.with(CHUNK / 2 + index * CHUNK, &photo);
     }
     disk.into_bytes()
@@ -207,11 +207,11 @@ fn identical_images_collapse_into_one_decision_and_share_its_score() {
     // The same photograph planted twice at different offsets. Content-hash
     // dedup drops the second copy before triage, so plant a re-encoded
     // near-duplicate instead: same picture, different bytes.
-    let photo = argos_carve::fixture::photo_jpeg(160, 120, 0xD00D);
-    let similar = argos_carve::fixture::photo_jpeg_quality(160, 120, 0xD00D, 70);
+    let photo = argos_engine::fixture::images::photo_jpeg(160, 120, 0xD00D);
+    let similar = argos_engine::fixture::images::photo_jpeg_quality(160, 120, 0xD00D, 70);
     assert_ne!(photo, similar, "the two encodings must differ in bytes");
 
-    let disk = argos_carve::fixture::Disk::noisy(CHUNK * 3, 0x7A1D_0002)
+    let disk = argos_engine::fixture::images::Disk::noisy(CHUNK * 3, 0x7A1D_0002)
         .with(CHUNK / 2, &photo)
         .with(CHUNK + CHUNK / 2, &similar)
         .into_bytes();

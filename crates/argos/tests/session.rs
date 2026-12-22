@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use argos_carve::fixture::{Disk, photo_jpeg, png};
+use argos_engine::fixture::images::{Disk, photo_jpeg, png};
 
 /// A fixture disk holding one photograph and one PNG, and its session
 /// directory after a scan with the given extra flags.
@@ -98,7 +98,7 @@ fn an_artifact_that_carves_but_does_not_decode_is_reported_without_a_preview() {
     // thumbnail. A missing preview must never read as a missing artifact.
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
-    let carvable = argos_carve::fixture::Jpeg::new().build();
+    let carvable = argos_engine::fixture::images::Jpeg::new().build();
     std::fs::write(
         &image,
         Disk::filled(512 * 1024)

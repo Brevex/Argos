@@ -240,11 +240,11 @@ fn recall_against_published_corpora() {
 /// directions separates them from a working one.
 #[test]
 fn the_harness_reports_a_recovery_as_found_and_an_absent_file_as_missed() {
-    let present = argos_carve::fixture::photo_jpeg(320, 240, 0xC0F5_0000_0000_0001);
-    let absent = argos_carve::fixture::photo_jpeg(288, 216, 0xC0F5_0000_0000_0002);
+    let present = argos_engine::fixture::images::photo_jpeg(320, 240, 0xC0F5_0000_0000_0001);
+    let absent = argos_engine::fixture::images::photo_jpeg(288, 216, 0xC0F5_0000_0000_0002);
 
     let chunk = argos_engine::config::MIN_CHUNK_BYTES;
-    let disk = argos_carve::fixture::Disk::filled(chunk * 4)
+    let disk = argos_engine::fixture::images::Disk::filled(chunk * 4)
         .with(chunk, &present)
         .into_bytes();
 

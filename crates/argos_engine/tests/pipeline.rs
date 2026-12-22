@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use argos_core::ports::{Discard, ProgressSink, RunState, ScanEvent, Unit};
 use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
-use argos_engine::fixture::{Collected, Collector, Events, volumes};
+use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::{Finding, Medium, ScanConfig, ScanReport, ScanSession, Stages};
 
 /// Chunk size used throughout: the configured minimum, so a few hundred
@@ -62,16 +62,16 @@ fn scan(image: &[u8]) -> (Vec<Collected>, ScanReport) {
 /// A disk with `count` distinct JPEGs and one PNG, spread far enough apart to
 /// straddle several chunk boundaries.
 fn disk_with_images(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 4);
+    let mut disk = images::Disk::filled(CHUNK * 4);
     let mut planted = Vec::new();
     for index in 0..count {
-        let image = argos_carve::fixture::Jpeg::new()
+        let image = images::Jpeg::new()
             .with_entropy_bytes(64 + index * 7)
             .build();
         disk = disk.with(CHUNK / 2 + index * CHUNK, &image);
         planted.push(image);
     }
-    let png = argos_carve::fixture::png(9, 4);
+    let png = images::png(9, 4);
     disk = disk.with(CHUNK * 3 + 1024, &png);
     planted.push(png);
     (disk.into_bytes(), planted)
@@ -97,8 +97,8 @@ fn every_planted_image_comes_back_byte_identical() {
 
 #[test]
 fn a_carved_artifact_is_reported_at_the_carving_tier_with_its_extents() {
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 2);
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let mut disk = images::Disk::filled(CHUNK * 2);
+    let jpeg = images::Jpeg::new().build();
     let at = CHUNK + 4096;
     disk = disk.with(at, &jpeg);
 
@@ -139,10 +139,10 @@ fn the_search_finds_the_same_images_however_many_threads_ran_it() {
     // finish first must not decide that: the region's outcome is settled in
     // header order, so a run on twelve cores reports exactly what a run on one
     // reports. The images above are whole, and cover none of this.
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let mut disk = argos_carve::fixture::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let mut disk = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
     for nth in 0..4_usize {
-        let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
+        let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
         let at = (8 + nth * 20) * block;
         disk = disk.with(at, &photo[..block]);
         // Two of the four have a remainder to find; the others spend the whole
@@ -183,8 +183,8 @@ fn two_runs_over_the_same_medium_produce_the_same_manifest() {
 
 #[test]
 fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
+    let jpeg = images::Jpeg::new().build();
+    let image = images::Disk::filled(CHUNK * 3)
         .with(4096, &jpeg)
         .with(CHUNK * 2, &jpeg)
         .into_bytes();
@@ -201,7 +201,7 @@ fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
 
 #[test]
 fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     let file =
         volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
     let image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
@@ -230,7 +230,7 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
 
 #[test]
 fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     let file = volumes::FilePlan::new("holiday.jpg", volumes::BTRFS_DATA_AT, jpeg.len())
         .with_content(jpeg.clone());
     let image = volumes::btrfs_volume(CHUNK * 12, &file);
@@ -280,13 +280,13 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
             raw.push((seed >> 24) as u8);
         }
     }
-    let png = argos_carve::fixture::png_from_raw(width, height, &raw);
+    let png = images::png_from_raw(width, height, &raw);
     assert!(
         png.len() > 2048,
         "the fixture must be big enough that half of it is a meaningful prefix"
     );
     let at = 8192;
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
+    let image = images::Disk::filled(CHUNK * 3)
         .with(at, &png[..png.len() / 2])
         .into_bytes();
 
@@ -327,7 +327,7 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
     // bytes, and the deleted file the metadata still describes is reported by
     // nobody. Confirming the anchor against the `$MFT` is what turns the copy
     // back into the volume it belongs to.
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     let file =
         volumes::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
     let volume = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
@@ -356,9 +356,7 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
 
 #[test]
 fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(8192)
-        .build();
+    let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
     // Runs are cluster-granular and deliberately out of physical order: a
     // recovery that concatenated by address would fail the byte comparison.
     let cluster = volumes::NTFS_CLUSTER;
@@ -392,9 +390,7 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     // cannot be placed — a run list counts clusters of a volume nobody can
     // find — but the record still says which file it was, how large, and when.
     // Losing that is losing the only evidence the file ever existed.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(4096)
-        .build();
+    let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
     let mut image = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
@@ -458,9 +454,7 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     // The double confirmation drops the claim, which is right — but a drop
     // that leaves no trace makes "the bytes were overwritten" and "this run
     // never looked" the same silence.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(4096)
-        .build();
+    let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mft_at = 32 * 1024;
     let intact = volumes::ntfs_volume(CHUNK * 6, mft_at, &file);
@@ -507,9 +501,7 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     // An ext4 volume re-formatted as NTFS: the new boot sector lands at
     // offset 0, while the ext4 superblock a kibibyte in, its journal and the
     // file content all survive elsewhere on the surface.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(2048)
-        .build();
+    let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
     let block = volumes::EXT4_BLOCK;
     let file =
         volumes::FilePlan::new("older.jpg", 64 * block, jpeg.len()).with_content(jpeg.clone());
@@ -558,9 +550,9 @@ fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
 
 #[test]
 fn a_corrupt_candidate_is_counted_never_reported() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let truncated = argos_carve::fixture::truncated(&jpeg, jpeg.len() / 2);
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 2)
+    let jpeg = images::Jpeg::new().build();
+    let truncated = images::truncated(&jpeg, jpeg.len() / 2);
+    let image = images::Disk::filled(CHUNK * 2)
         .with(4096, &truncated)
         .into_bytes();
 
@@ -590,16 +582,13 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
     // produce nothing: the search floor is what keeps a used disk's caches out
     // of the output, and it has to hold for partials as it does for whole
     // files (docs/defects/02-thumbnail-provenance.md).
-    let photo = argos_carve::fixture::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
-    let cache = argos_carve::fixture::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
-    let disk = argos_carve::fixture::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
-        .with(
-            64 * 1024,
-            &argos_carve::fixture::truncated(&photo, photo.len() * 6 / 10),
-        )
+    let photo = images::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
+    let cache = images::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
+    let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
+        .with(64 * 1024, &images::truncated(&photo, photo.len() * 6 / 10))
         .with(
             2 * 1024 * 1024,
-            &argos_carve::fixture::truncated(&cache, cache.len() * 6 / 10),
+            &images::truncated(&cache, cache.len() * 6 / 10),
         )
         .into_bytes();
 
@@ -655,11 +644,10 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
     // continuation is near it and whose candidate blocks are nowhere near the
     // start of the medium. The medium is generated per byte read rather than
     // held, so the distances are a disk's.
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES as u64;
+    let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
     let header = 200 * MIB;
-    let layout =
-        argos_carve::fixture::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
+    let layout = images::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
 
     let workers = 4;
     let session = ScanSession::new(config(workers));
@@ -697,12 +685,10 @@ fn every_fragmentation_point_is_offered_to_reassembly() {
     // and reports a fragmentation point; a distinct one each, so a search
     // cannot complete one candidate out of another's bytes.
     let stride = 16384;
-    let mut disk =
-        argos_carve::fixture::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
+    let mut disk = images::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
     for index in 0..BROKEN_CANDIDATES {
-        let photo =
-            argos_carve::fixture::photo_jpeg(160, 120, 0x51ED_0000_0000_0001 + index as u64);
-        let truncated = argos_carve::fixture::truncated(&photo, photo.len() / 2);
+        let photo = images::photo_jpeg(160, 120, 0x51ED_0000_0000_0001 + index as u64);
+        let truncated = images::truncated(&photo, photo.len() / 2);
         disk = disk.with(stride * (index + 1), &truncated);
     }
 
@@ -744,10 +730,10 @@ impl std::io::Seek for Damaged {
 
 #[test]
 fn an_unreadable_region_is_reported_and_never_recovered_from() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     let readable_at = 4096;
     let damaged_at = CHUNK + 8192;
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
+    let image = images::Disk::filled(CHUNK * 3)
         .with(readable_at, &jpeg)
         .with(damaged_at, &jpeg)
         .into_bytes();
@@ -790,7 +776,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
     // evidence. Doing it silently is not, because the run then reads as a
     // medium that held nothing rather than as one where damage cost a photo.
     const SPAN: usize = 64 * 1024;
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     // Straddling the span boundary: the header lands in the span that reads,
     // so the sweep still finds it, and the tail lands in the span that does
     // not, so the finding overlaps the damage.
@@ -804,7 +790,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
         "the fixture must not put the image itself inside the bad sector"
     );
 
-    let image = argos_carve::fixture::Disk::filled(SPAN * 4)
+    let image = images::Disk::filled(SPAN * 4)
         .with(straddling, &jpeg)
         .into_bytes();
     let config = ScanConfig::builder()
@@ -927,9 +913,9 @@ fn cancelling_stops_the_stage_that_writes_artifacts() {
     // back and handing it to the sink takes as long as there are findings.
     // Cancellation is read between two artifacts, so what was written is whole
     // and the manifest still describes it.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 6);
+    let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
-        let jpeg = argos_carve::fixture::Jpeg::new()
+        let jpeg = images::Jpeg::new()
             .with_entropy_bytes(512 + index * 3)
             .build();
         disk = disk.with(4096 + index * 8192, &jpeg);
@@ -985,9 +971,9 @@ fn cancelling_the_search_still_writes_what_the_search_found() {
     // stages established is what the run has to show for itself — on a large
     // medium, hours of reading — and a stop aimed at the search must not take
     // it along. Stopping the writing as well is a second request.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 6);
+    let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
-        let jpeg = argos_carve::fixture::Jpeg::new()
+        let jpeg = images::Jpeg::new()
             .with_entropy_bytes(512 + index * 3)
             .build();
         disk = disk.with(4096 + index * 8192, &jpeg);
@@ -1148,10 +1134,10 @@ fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
 fn reassembly_under(
     budget: Option<std::time::Duration>,
 ) -> ((Unit, u64), Vec<ScanEvent>, ScanReport) {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES as u64;
+    let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
     let header = 2 * MIB;
-    let layout = argos_carve::fixture::planted(8 * MIB, &photo, &[header, header + MIB], block);
+    let layout = images::planted(8 * MIB, &photo, &[header, header + MIB], block);
 
     let workers = 2;
     let config = ScanConfig::builder()
@@ -1265,10 +1251,8 @@ fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
     // the bar would stop short of the end on a run that did everything it
     // could, which reads on screen as a failure. What was *stored* is a
     // separate figure and stays separate.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 4);
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(96)
-        .build();
+    let mut disk = images::Disk::filled(CHUNK * 4);
+    let jpeg = images::Jpeg::new().with_entropy_bytes(96).build();
     disk = disk.with(CHUNK / 2, &jpeg);
     disk = disk.with(CHUNK * 2, &jpeg);
     let image = disk.into_bytes();
@@ -1350,8 +1334,8 @@ fn stored_events_count_recoveries_and_never_candidates() {
 
 #[test]
 fn restricting_the_range_restricts_what_is_found() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 4)
+    let jpeg = images::Jpeg::new().build();
+    let image = images::Disk::filled(CHUNK * 4)
         .with(4096, &jpeg)
         .with(CHUNK * 3, &jpeg)
         .into_bytes();
@@ -1378,11 +1362,11 @@ fn restricting_the_range_restricts_what_is_found() {
 
 #[test]
 fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
-    let thumbnail = argos_carve::fixture::Jpeg::new().build();
-    let parent = argos_carve::fixture::Jpeg::new()
+    let thumbnail = images::Jpeg::new().build();
+    let parent = images::Jpeg::new()
         .with_exif_thumbnail(thumbnail.clone())
         .build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 2)
+    let image = images::Disk::filled(CHUNK * 2)
         .with(4096, &parent)
         .into_bytes();
 
@@ -1426,9 +1410,7 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
     // produces. The metadata is still evidence a file lived here, but the
     // result must not be reported as a whole file at the strongest tier
     // there is (A-CONFIDENCE-HONEST).
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(8192)
-        .build();
+    let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
     let cluster = volumes::NTFS_CLUSTER;
     let kept = jpeg.len() - cluster;
     let mut file = volumes::FilePlan::fragmented(
@@ -1500,10 +1482,9 @@ fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
     // them, which is what stage E exists for. It must come out of the scan as
     // an artifact — at the reassembled tier, with both extents recorded so the
     // claim can be replayed against the medium.
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let image = argos_carve::fixture::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
-    let layout =
-        argos_carve::fixture::fragmented(96 * block, &image, &[4 * block, 20 * block], block);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let image = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
+    let layout = images::fragmented(96 * block, &image, &[4 * block, 20 * block], block);
 
     let (artifacts, report) = scan_with(&layout.disk, config(2));
 
@@ -1527,7 +1508,7 @@ fn a_medium_of_noise_costs_reassembly_nothing() {
     // decodes a single MCU, so none becomes a fragmentation point and the
     // stage does no searching at all — which is what keeps it affordable
     // enough to run by default.
-    let disk = argos_carve::fixture::Disk::noisy(CHUNK * 4, 0x2468_ACE0_1357_9BDF).into_bytes();
+    let disk = images::Disk::noisy(CHUNK * 4, 0x2468_ACE0_1357_9BDF).into_bytes();
 
     let (artifacts, report) = scan_with(&disk, config(2));
 
@@ -1545,7 +1526,7 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     // The second is truncated, so it comes back only as the part that decodes
     // — and it must still say when it was taken, because that is exactly the
     // recovery a person cannot identify any other way.
-    let whole = argos_carve::fixture::Jpeg::new()
+    let whole = images::Jpeg::new()
         .with_capture(
             "NIKON CORPORATION",
             "NIKON D80",
@@ -1554,8 +1535,8 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
         )
         .with_entropy_bytes(4096)
         .build();
-    let partial_source = argos_carve::fixture::photo_jpeg(1600, 1200, 0x0CA5_0000_0000_0003);
-    let older = argos_carve::fixture::Jpeg::new()
+    let partial_source = images::photo_jpeg(1600, 1200, 0x0CA5_0000_0000_0003);
+    let older = images::Jpeg::new()
         .with_capture(
             "Canon",
             "Canon PowerShot A590",
@@ -1565,7 +1546,7 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
         .with_entropy_bytes(4096)
         .build();
 
-    let disk = argos_carve::fixture::Disk::noisy(3 * 1024 * 1024, 0x0DA7_E000_0000_0001)
+    let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0DA7_E000_0000_0001)
         .with(64 * 1024, &whole)
         .with(512 * 1024, &partial_source[..partial_source.len() * 6 / 10])
         .with(2 * 1024 * 1024, &older)
@@ -1605,7 +1586,7 @@ fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
     // record. The index entry carries the MFT record number, which is what
     // ties the name to a recovery — it creates no extent, and a recovery that
     // still has its own name keeps it.
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let jpeg = images::Jpeg::new().build();
     // The record is planted nameless; only the index knows what it was called.
     let file = volumes::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
     let mut image = volumes::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
@@ -1721,10 +1702,8 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
     // such a file states is a fact about the file, and the floor is entitled to
     // act on it: an 8-pixel frame is an 8-pixel frame whether or not its
     // entropy data still decodes.
-    let small = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(3072)
-        .build();
-    let disk = argos_carve::fixture::Disk::filled(CHUNK * 4)
+    let small = images::Jpeg::new().with_entropy_bytes(3072).build();
+    let disk = images::Disk::filled(CHUNK * 4)
         .with(64 * 1024, &small)
         .into_bytes();
 
@@ -1757,10 +1736,10 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
     // each extra pass is a seek back to the artifact's first byte and a second
     // sweep of the head across it. Counting the bytes handed back is the only
     // way this property can be tested at all.
-    let mut disk = argos_carve::fixture::Disk::filled(4 * 1024 * 1024);
+    let mut disk = images::Disk::filled(4 * 1024 * 1024);
     for n in 0..8_usize {
         // Distinct, or deduplication by content hash collapses them into one.
-        let photo = argos_carve::fixture::photo_jpeg(640, 480, 0x51 + n as u64);
+        let photo = images::photo_jpeg(640, 480, 0x51 + n as u64);
         disk = disk.with(256 * 1024 * (n + 1), &photo);
     }
     let image = disk.into_bytes();

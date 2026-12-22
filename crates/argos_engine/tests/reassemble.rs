@@ -4,14 +4,15 @@
 //! "recovered" means the extents Argos claims hold exactly the bytes that were
 //! planted — not merely that something decoded.
 
-use argos_carve::classify::{BlockClass, classify};
-use argos_carve::fixture::{Disk, Fragmented, Jpeg, fragmented, photo_jpeg};
-use argos_carve::reassemble::{self, Broken, Candidate, Limits};
-use argos_carve::{Format, Scratch};
+use argos_core::Format;
 use argos_core::{ByteOffset, ByteRange};
+use argos_engine::carve::Scratch;
+use argos_engine::carve::blocks::{BlockClass, classify};
+use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+use argos_engine::fixture::images::{Disk, Fragmented, Jpeg, fragmented, photo_jpeg};
 
 /// Block size the fixtures fragment on: the reassembly search grid.
-const BLOCK: usize = argos_carve::classify::BLOCK_BYTES;
+const BLOCK: usize = argos_engine::carve::blocks::BLOCK_BYTES;
 
 /// Reads an extent out of a fixture disk.
 fn extent_bytes(disk: &[u8], extent: argos_core::ByteRange) -> &[u8] {
@@ -23,7 +24,7 @@ fn extent_bytes(disk: &[u8], extent: argos_core::ByteRange) -> &[u8] {
 /// A real photograph big enough to span several blocks, so fragmenting it is
 /// meaningful and so a full decode can judge the result.
 fn jpeg_image() -> Vec<u8> {
-    argos_carve::fixture::photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0)
+    argos_engine::fixture::images::photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0)
 }
 
 /// Finds where the decoder gives up on a fragmented candidate.
@@ -52,8 +53,8 @@ fn a_fragmented_png_declares_its_size_so_a_search_can_skip_the_small_ones() {
     //
     // The `IHDR` states the size before any data, so it costs thirty-three
     // bytes to know.
-    let icon = argos_carve::fixture::icon_png(48, 0x51CE);
-    let photo = argos_carve::fixture::png(1600, 40);
+    let icon = argos_engine::fixture::images::icon_png(48, 0x51CE);
+    let photo = argos_engine::fixture::images::png(1600, 40);
 
     // Planted cut short: the header verified, the rest of the file did not
     // survive. That is what a fragmentation point looks like from the walk.
@@ -235,7 +236,7 @@ fn reassembly_never_claims_an_image_that_is_not_there() {
     // The search must exhaust and report nothing rather than assemble bytes
     // that happen to decode.
     let image = jpeg_image();
-    let truncated = argos_carve::fixture::truncated(&image, 2 * BLOCK);
+    let truncated = argos_engine::fixture::images::truncated(&image, 2 * BLOCK);
     let disk = Disk::filled(64 * BLOCK)
         .with(4 * BLOCK, &truncated)
         .into_bytes();
@@ -309,8 +310,8 @@ fn a_jpeg_entropy_stream_classifies_as_one_and_filler_does_not() {
 fn a_png_idat_stream_classifies_as_deflate() {
     // Photographic data does not compress, so a real IDAT payload is the
     // high-entropy deflate stream a classifier meets on a medium.
-    let image = argos_carve::fixture::noisy_png(128, 128, 0xF00D_BEEF);
-    let idat = argos_carve::fixture::idat_payload_offset(&image);
+    let image = argos_engine::fixture::images::noisy_png(128, 128, 0xF00D_BEEF);
+    let idat = argos_engine::fixture::images::idat_payload_offset(&image);
     let profile = classify(&image[idat..idat + BLOCK.min(image.len() - idat)]);
 
     assert_eq!(profile.class, BlockClass::Deflate);
@@ -541,7 +542,7 @@ fn a_broken_candidate_reports_whether_its_frame_declares_restart_markers() {
     for (name, image, expected) in [
         (
             "with restarts",
-            argos_carve::fixture::photo_jpeg_with_restarts(
+            argos_engine::fixture::images::photo_jpeg_with_restarts(
                 320,
                 240,
                 0x5EED_0000_0000_0007,

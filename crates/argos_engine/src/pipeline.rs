@@ -25,14 +25,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
-use argos_carve::reassemble::{self, Assembled, Broken};
+use crate::carve::reassemble::{self, Assembled, Broken};
 
 mod carving;
 mod filesystem;
 mod output;
 mod reassembly;
 
-use argos_carve::{Candidate, Detector, Scratch, Verdict};
+use crate::carve::{Candidate, Detector, Scratch, Verdict};
 use argos_core::ports::{
     Artifact, ArtifactSink, Classifier, Digest, ProgressSink, ScanEvent, Unit,
 };

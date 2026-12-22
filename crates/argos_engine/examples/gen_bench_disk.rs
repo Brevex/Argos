@@ -1,7 +1,7 @@
 //! Builds a multi-gibibyte fixture disk for throughput measurement.
 //!
 //! ```text
-//! cargo run --release -p argos_carve --features test-util \
+//! cargo run --release -p argos_engine --features test-util \
 //!     --example gen_bench_disk -- /tmp/disk.img 2
 //! ```
 //!
@@ -11,7 +11,7 @@
 //! validation stage. Images are planted at regular intervals so a scan of the
 //! result must cover the whole surface to find them all.
 //!
-//! Run by hand, before a throughput measurement: `benches/carve.rs` measures
+//! Run by hand, before a throughput measurement: `benches/engine.rs` measures
 //! detection and classification on an in-memory fixture, and this builds the
 //! multi-gibibyte disk those rates are checked against on real storage. It
 //! guarantees nothing on its own and no lane runs it; `cargo clippy
@@ -46,10 +46,10 @@ fn main() -> std::io::Result<()> {
     let gib: usize = gib.parse().unwrap_or(2);
     let total = gib * 1024 * 1024 * 1024;
 
-    let jpeg = argos_carve::fixture::Jpeg::new()
+    let jpeg = argos_engine::fixture::images::Jpeg::new()
         .with_entropy_bytes(JPEG_ENTROPY_BYTES)
         .build();
-    let png = argos_carve::fixture::png(PNG_EDGE, PNG_EDGE);
+    let png = argos_engine::fixture::images::png(PNG_EDGE, PNG_EDGE);
 
     let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, std::fs::File::create(&path)?);
     let mut state = SEED;

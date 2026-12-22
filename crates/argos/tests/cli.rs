@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use argos_carve::fixture::{Disk, Jpeg, png};
+use argos_engine::fixture::images::{Disk, Jpeg, png};
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
@@ -307,7 +307,7 @@ fn scan_refuses_an_output_directory_containing_the_source() {
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn the_manifest_carries_triage_labels_and_what_decided_them() {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE01);
+    let photo = argos_engine::fixture::images::photo_jpeg(320, 240, 0xC0FF_EE01);
     let disk = Disk::noisy(1024 * 1024, 0x5EED_0001)
         .with(10_000, &photo)
         .into_bytes();
@@ -380,7 +380,7 @@ fn the_manifest_carries_triage_labels_and_what_decided_them() {
 #[test]
 #[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn disabling_triage_removes_the_labels_and_nothing_else() {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE02);
+    let photo = argos_engine::fixture::images::photo_jpeg(320, 240, 0xC0FF_EE02);
     let disk = Disk::noisy(1024 * 1024, 0x5EED_0002)
         .with(10_000, &photo)
         .into_bytes();
@@ -516,12 +516,12 @@ fn the_recovery_is_identical_on_every_platform() {
     // by an examiner comparing two reports.
     const RECORDED: &str = "5adacb28911f9ceddbd717439fad208cd1e4f4e9c398ddb01562b53e034e55b4";
 
-    let mut disk = argos_carve::fixture::Disk::noisy(512 * 1024, 0x9E7A_0001);
+    let mut disk = argos_engine::fixture::images::Disk::noisy(512 * 1024, 0x9E7A_0001);
     disk = disk.with(4096, &Jpeg::new().build());
     disk = disk.with(120_000, &png(24, 18));
     disk = disk.with(
         300_000,
-        &argos_carve::fixture::photo_jpeg(96, 72, 0x9E7A_0002),
+        &argos_engine::fixture::images::photo_jpeg(96, 72, 0x9E7A_0002),
     );
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -572,8 +572,8 @@ fn an_image_below_the_size_floor_is_recorded_and_not_written() {
     // What a used disk is mostly made of: small derived images. The floor is
     // the only thing about them that is not a matter of opinion, so it is what
     // decides — and the decision costs no evidence, because the record stays.
-    let small = argos_carve::fixture::photo_jpeg(96, 72, 0x5EED_0003);
-    let large = argos_carve::fixture::photo_jpeg(640, 480, 0x5EED_0004);
+    let small = argos_engine::fixture::images::photo_jpeg(96, 72, 0x5EED_0003);
+    let large = argos_engine::fixture::images::photo_jpeg(640, 480, 0x5EED_0004);
     let disk = Disk::noisy(4 * 1024 * 1024, 0x5EED_0002)
         .with(20_000, &small)
         .with(600_000, &large)
@@ -772,10 +772,14 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     // The first run is given a floor no photograph on this disk clears, so its
     // search skips the fragmented image entirely. The second run lowers the
     // floor and finds it — from the manifest, with the sweep never repeated.
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0x5E55_1000_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let layout =
-        argos_carve::fixture::fragmented(512 * block, &photo, &[8 * block, 40 * block], block);
+    let photo = argos_engine::fixture::images::photo_jpeg(320, 240, 0x5E55_1000_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let layout = argos_engine::fixture::images::fragmented(
+        512 * block,
+        &photo,
+        &[8 * block, 40 * block],
+        block,
+    );
 
     let dir = tempfile::tempdir().expect("temp dir");
     let image = dir.path().join("fixture.img");
