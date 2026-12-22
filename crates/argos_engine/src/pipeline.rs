@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::ScanError;
 use crate::carve::reassemble::Broken;
-use crate::finding::{ArtifactSink, ByteRange, Finding, Stage};
+use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
 mod filesystem;
@@ -42,6 +42,13 @@ struct Run<'a, V> {
     range: ByteRange,
     report: ScanReport,
     findings: Vec<Finding>,
+}
+
+impl<V> Run<'_, V> {
+    /// What the sweep could not read.
+    fn damage(&self) -> Spans {
+        self.report.unreadable.iter().copied().collect()
+    }
 }
 
 /// Runs every configured stage over `medium`.

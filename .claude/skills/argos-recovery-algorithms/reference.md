@@ -533,6 +533,8 @@ magnitude — the difference between a hypothesis costing microseconds and costi
   ending between the two would offer the decoder a prefix it cannot read.
 - Consecutive regions therefore overlap by at most that reach, so the medium is read twice over at
   most.
+- Damage the sweep recorded is read around. It costs the search what it holds and nothing beside it,
+  and a failing disk is not asked for the same sectors again.
 - Hypotheses are bounded to the held region at both ends. An offset outside it reads as
   end-of-input, so a hypothesis that reaches past what was held fails rather than being answered
   with anything else.
@@ -714,3 +716,10 @@ and finds nothing more. A rate is the evidence for how far the search may go.
 - Where a file system gave an image back whole, carving reports no other from the same start: what
   lies behind the first piece of a fragmented file is another file, and may decode to an end by
   chance.
+- **A finding ends before the first byte of it, in the order of the file, that the medium refused.**
+  What lies in front of that is the beginning of the picture. Its tier is `PartialOrThumbnail`, and
+  it states how long the whole is when that is known. Damage is recorded in spans of
+  `RETRY_SPAN_BYTES`, and nothing of a span is reported.
+- A candidate that cannot be read to its end is validated again up to the damage. It may be whole,
+  because a decoder reads ahead of itself. When it breaks off at the damage, the part of it that
+  decodes is reported and no rest is searched for, since what comes next lies in the damage.

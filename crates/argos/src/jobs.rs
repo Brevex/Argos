@@ -725,7 +725,7 @@ impl ScanLog {
             report.fragmentation.len()
         ));
         self.line(format_args!(
-            "unreadable     {} regions, {} findings dropped for overlapping one",
+            "unreadable     {} regions, {} findings run into one",
             report.unreadable.len(),
             coverage.dropped_unreadable
         ));

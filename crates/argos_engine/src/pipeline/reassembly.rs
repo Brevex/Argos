@@ -68,16 +68,18 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             });
             self.findings.extend(found);
         }
+        let mut broken = self.report.fragmentation.clone();
+        broken.retain(|broken| !whole_again.contains(&broken.header));
+        self.keep_beginnings(&broken);
+    }
+
+    /// Reports what decodes of images whose rest is not to be had.
+    pub(super) fn keep_beginnings(&mut self, broken: &[Broken]) {
+        let floor = self.config.min_long_side;
+        let shown = broken.iter().filter(|broken| broken.clears(floor));
         let before = self.findings.len();
-        self.findings.extend(
-            self.report
-                .fragmentation
-                .iter()
-                .filter(|broken| !whole_again.contains(&broken.header))
-                .filter(|broken| broken.clears(self.config.min_long_side))
-                .filter_map(partial_prefix),
-        );
-        self.report.coverage.partial_prefixes = (self.findings.len() - before) as u64;
+        self.findings.extend(shown.filter_map(partial_prefix));
+        self.report.coverage.partial_prefixes += (self.findings.len() - before) as u64;
     }
 
     /// Recovers images the medium holds in pieces, region by region.
@@ -87,6 +89,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// it ran out.
     fn search(&mut self) -> Vec<Finding> {
         let medium_len = self.range.end_saturating().get();
+        let damage = self.damage();
         let (broken, plans) = plan_search(
             &self.report.fragmentation,
             self.config.min_long_side,
@@ -144,7 +147,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 if search.must_stop() {
                     break;
                 }
-                let region = Region::load(&mut self.views[0], plan.range, buffer);
+                let region = Region::load(&mut self.views[0], plan.range, &damage, buffer);
                 counter.step();
                 search.region(&region, &broken[plan.headers]);
                 buffer = region.bytes;
@@ -498,19 +501,32 @@ struct Region {
 }
 
 impl Region {
-    /// Reads `range`, reusing `bytes`.
+    /// Reads `range` around the `damage` the sweep recorded, reusing `bytes`.
     ///
-    /// What the medium refuses stays zero and gives no candidate blocks. The
-    /// sweep has recorded it as unreadable.
-    fn load<V: Read + Seek>(view: &mut V, range: ByteRange, mut bytes: Vec<u8>) -> Self {
+    /// What was not read, or could not be, stays zero and gives no candidate
+    /// blocks.
+    fn load<V: Read + Seek>(
+        view: &mut V,
+        range: ByteRange,
+        damage: &Spans,
+        mut bytes: Vec<u8>,
+    ) -> Self {
         let start = range.start.get();
         bytes.clear();
         bytes.resize(usize::try_from(range.len).unwrap_or(usize::MAX), 0);
-        for (index, piece) in bytes.chunks_mut(READ_BYTES).enumerate() {
-            let at = start.saturating_add((index * READ_BYTES) as u64);
+        let bounded =
+            |len: u64, most: usize| usize::try_from(len).map_or(most, |len| len.min(most));
+        let (mut at, mut rest) = (start, bytes.as_mut_slice());
+        while !rest.is_empty() {
+            let reads = bounded(damage.first_in(at) - at, READ_BYTES.min(rest.len()));
+            let (piece, behind) = rest.split_at_mut(reads);
             if read_exact_at(view, at, piece).is_err() {
                 piece.fill(0);
             }
+            at = at.saturating_add(reads as u64);
+            let damaged = bounded(damage.first_out(at) - at, behind.len());
+            rest = &mut behind[damaged..];
+            at = at.saturating_add(damaged as u64);
         }
         Self { start, bytes }
     }

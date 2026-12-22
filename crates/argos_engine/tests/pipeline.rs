@@ -3,12 +3,13 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Stage};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
 use argos_engine::{
@@ -36,9 +37,17 @@ fn config(workers: usize) -> ScanConfig {
 
 /// Runs a full scan and returns what the sink collected alongside the report.
 fn scan_with(image: &[u8], config: ScanConfig) -> (Vec<Collected>, ScanReport) {
-    let workers = config.workers().get();
+    scan_through(views(image, config.workers().get()), image.len(), config)
+}
+
+/// The same through views of another kind, over a medium of `len` bytes.
+fn scan_through<V: Read + Seek + Send>(
+    views: Vec<V>,
+    len: usize,
+    config: ScanConfig,
+) -> (Vec<Collected>, ScanReport) {
     let session = ScanSession::new(config);
-    let medium = Medium::new(views(image, workers), image.len() as u64).expect("medium");
+    let medium = Medium::new(views, len as u64).expect("medium");
     let mut sink = Collector::new();
     let report = session.start(medium, &mut sink, &Discard).expect("scan");
     (sink.artifacts().to_vec(), report)
@@ -958,27 +967,91 @@ fn every_fragmentation_point_is_offered_to_reassembly() {
     );
 }
 
-/// A view that fails every read of a range, as a medium with a bad sector does.
-struct Damaged {
-    inner: Cursor<Vec<u8>>,
-    bad: std::ops::Range<u64>,
+/// Notes whether a scan is in a stage.
+struct During {
+    stage: Stage,
+    now: Arc<AtomicBool>,
 }
 
-impl std::io::Read for Damaged {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let at = self.inner.position();
-        let end = at.saturating_add(buf.len() as u64);
-        if at < self.bad.end && self.bad.start < end {
-            return Err(std::io::Error::other("medium reports bad sector"));
+impl During {
+    fn new(stage: Stage) -> Self {
+        let now = Arc::default();
+        Self { stage, now }
+    }
+}
+
+impl ProgressSink for During {
+    fn emit(&self, event: ScanEvent) {
+        if let ScanEvent::StageStarted { stage, .. } = event {
+            self.now.store(stage == self.stage, Ordering::Release);
         }
-        std::io::Read::read(&mut self.inner, buf)
     }
 }
 
-impl std::io::Seek for Damaged {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        std::io::Seek::seek(&mut self.inner, pos)
+/// A view that fails every read of a range, as a medium with a bad sector does,
+/// while `fails` is set.
+struct Damaged<V> {
+    inner: V,
+    bad: Range<u64>,
+    fails: Arc<AtomicBool>,
+}
+
+impl<V> Damaged<V> {
+    fn always(inner: V, bad: Range<usize>) -> Self {
+        Self::when(Arc::new(AtomicBool::new(true)), inner, bad)
     }
+
+    fn when(fails: Arc<AtomicBool>, inner: V, bad: Range<usize>) -> Self {
+        let bad = bad.start as u64..bad.end as u64;
+        Self { inner, bad, fails }
+    }
+}
+
+impl<V: Read + Seek> Read for Damaged<V> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let at = self.inner.stream_position()?;
+        let end = at.saturating_add(buf.len() as u64);
+        let is_hit = at < self.bad.end && self.bad.start < end;
+        if is_hit && self.fails.load(Ordering::Acquire) {
+            return Err(io::Error::other("medium reports bad sector"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<V: Seek> Seek for Damaged<V> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Scans a medium that does not read at `bad`. It is swept as one chunk, so all
+/// of the `CHUNK` bytes around that, from a multiple of it on, count as damage.
+fn scan_damaged(image: &[u8], bad: Range<usize>) -> (Vec<Collected>, ScanReport) {
+    let config = ScanConfig::builder()
+        .workers(NonZeroUsize::new(2).expect("at least one worker"))
+        .chunk_bytes(image.len())
+        .min_long_side(0)
+        .build()
+        .expect("valid configuration");
+    let views = views(image, 2).into_iter();
+    let views = views
+        .map(|view| Damaged::always(view, bad.clone()))
+        .collect();
+    let (artifacts, report) = scan_through(views, image.len(), config);
+
+    let damaged = bad.start / CHUNK * CHUNK;
+    let damaged = ByteRange::new(ByteOffset::new(damaged as u64), CHUNK as u64);
+    assert_eq!(report.unreadable, [damaged]);
+    assert!(
+        !report.is_complete(),
+        "a damaged scan is not a complete one"
+    );
+    for artifact in &artifacts {
+        let extents = &artifact.finding.extents;
+        assert!(!extents.iter().any(|extent| extent.overlaps(damaged)));
+    }
+    (artifacts, report)
 }
 
 #[test]
@@ -990,112 +1063,160 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
         .with(readable_at, &jpeg)
         .with(damaged_at, &jpeg)
         .into_bytes();
-    let bad = damaged_at as u64..(damaged_at + jpeg.len()) as u64;
 
-    let session = ScanSession::new(config(2));
-    let medium = Medium::new(
-        (0..2)
-            .map(|_| Damaged {
-                inner: Cursor::new(image.clone()),
-                bad: bad.clone(),
-            })
-            .collect(),
-        image.len() as u64,
-    )
-    .expect("medium");
-    let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &Discard).expect("scan");
+    let (artifacts, _) = scan_damaged(&image, damaged_at..damaged_at + jpeg.len());
 
-    assert!(
-        !report.unreadable.is_empty(),
-        "damage must be reported, not silently skipped"
-    );
     // The intact copy is still recovered; nothing is reported from the damage.
-    let artifacts = sink.artifacts();
     assert_eq!(artifacts.len(), 1);
     assert_eq!(
         artifacts[0].finding.extents[0].start.get(),
         readable_at as u64
     );
-    assert!(
-        !report.is_complete(),
-        "a damaged scan is not a complete one"
-    );
 }
 
+/// Damage is recorded in whole spans, so a bad sector also costs the images
+/// around it. The contents of the span are unknown, and the report says so.
 #[test]
 fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
-    // Damage is recorded in whole spans, so a bad sector also costs the images
-    // around it. To drop them is right, because the contents of the span are
-    // unknown, and the report has to say so.
-    const SPAN: usize = 64 * 1024;
     let jpeg = images::Jpeg::new().build();
     // The header is in the span that reads, and the rest in the one that does
     // not.
-    let straddling = SPAN - jpeg.len() / 2;
+    let straddling = CHUNK - jpeg.len() / 2;
     // Past the image, so that validation never reads it. What costs the finding
-    // is the recorded range and not a failed read, which is counted elsewhere.
-    let bad = (SPAN + 55 * 1024) as u64..(SPAN + 55 * 1024 + 512) as u64;
-    assert!(
-        ((straddling + jpeg.len()) as u64) < bad.start,
-        "the fixture must not put the image itself inside the bad sector"
-    );
-
-    let image = images::Disk::filled(SPAN * 4)
+    // is the recorded range and not a failed read.
+    let bad = CHUNK + 55 * 1024;
+    let image = images::Disk::filled(CHUNK * 4)
         .with(straddling, &jpeg)
         .into_bytes();
-    let config = ScanConfig::builder()
-        .workers(NonZeroUsize::new(1).expect("at least one worker"))
-        // Four spans to a chunk, so that the one before the damage still gives
-        // its signature.
-        .chunk_bytes(SPAN * 4)
-        .min_long_side(0)
-        .build()
-        .expect("valid configuration");
 
-    let session = ScanSession::new(config);
-    let medium = Medium::new(
-        vec![Damaged {
-            inner: Cursor::new(image.clone()),
-            bad,
-        }],
-        image.len() as u64,
-    )
-    .expect("medium");
-    let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &Discard).expect("scan");
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
 
-    assert_eq!(
-        report.coverage.dropped_unreadable, 1,
-        "an image that ran into damage must be counted: {report:?}"
-    );
-
-    // The rest is bytes the medium never gave. The beginning read well, and is
-    // the start of the picture.
-    let [head] = sink.artifacts() else {
-        panic!(
-            "the part before the damage must come back, got {}",
-            sink.artifacts().len()
-        );
+    assert_eq!(report.coverage.dropped_unreadable, 1);
+    // The beginning read well, and is the start of the picture.
+    let [head] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
     };
     assert_eq!(head.finding.confidence, Confidence::PartialOrThumbnail);
-    assert_eq!(head.finding.extents.len(), 1);
-    assert_eq!(head.finding.extents[0].start.get(), straddling as u64);
+    assert_eq!(head.finding.start().get(), straddling as u64);
+    assert_eq!(head.bytes, image[straddling..CHUNK], "nothing is padded");
+    assert_eq!(head.finding.declared_size, Some(jpeg.len() as u64));
+}
+
+#[test]
+fn a_picture_comes_back_up_to_the_bad_sector_in_it() {
+    let photo = images::photo_jpeg(1280, 960, 0x5EED_0BAD_5EC7_0001);
+    let (at, bad) = (4096, CHUNK + 1000);
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0002)
+        .with(at, &photo)
+        .into_bytes();
+    assert!(at + photo.len() > 2 * CHUNK, "the photograph is too short");
+
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
+
+    let [head] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(head.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(head.finding.start().get(), at as u64);
+    assert_eq!(head.bytes, photo[..head.bytes.len()]);
+    // To the last unit of the picture in front of the damage.
+    let lost = CHUNK - (at + head.bytes.len());
+    assert!(lost < 256, "{lost} bytes that read are not in it");
+    let coverage = &report.coverage;
     assert_eq!(
-        head.finding.extents[0].end_saturating().get(),
-        SPAN as u64,
-        "it must stop exactly where the damage starts"
+        (coverage.partial_prefixes, coverage.dropped_unreadable),
+        (1, 1)
     );
-    assert_eq!(
-        head.bytes,
-        image[straddling..SPAN],
-        "and hold the medium's own bytes, with nothing padded"
-    );
+    // What comes next of it lies in the damage. There is nothing to search for.
+    assert!(report.fragmentation.is_empty());
+}
+
+/// The decoder reads ahead of itself, but the picture ends where it ends.
+#[test]
+fn a_picture_right_in_front_of_a_bad_sector_comes_back_whole() {
+    let photo = images::photo_jpeg(640, 480, 0x5EED_0BAD_5EC7_0003);
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0004)
+        .with(2 * CHUNK - photo.len(), &photo)
+        .into_bytes();
+
+    let (artifacts, report) = scan_damaged(&image, 2 * CHUNK..2 * CHUNK + 512);
+
+    let [whole] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(whole.finding.confidence, Confidence::ContiguousCarve);
+    assert_eq!(whole.bytes, photo);
+    assert_eq!(report.coverage.dropped_unreadable, 0);
+}
+
+#[test]
+fn a_picture_is_put_together_from_pieces_on_either_side_of_a_bad_sector() {
+    let block = carve::blocks::BLOCK_BYTES;
+    let photo = images::photo_jpeg(640, 480, 0x5EED_0BAD_5EC7_0005);
+    let (first, second) = photo.split_at(5 * block);
+    let at = CHUNK - 2 * block - first.len();
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0006)
+        .with(at, first)
+        .with(2 * CHUNK, second)
+        .into_bytes();
+
+    let (artifacts, _) = scan_damaged(&image, CHUNK..CHUNK + 512);
+
+    let [whole] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert_eq!(whole.bytes, photo);
+}
+
+#[test]
+fn a_thumbnail_in_front_of_a_bad_sector_comes_back() {
+    let thumbnail = images::photo_jpeg(320, 240, 0x5EED_0BAD_5EC7_0007);
+    let photo = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let within = photo.windows(thumbnail.len());
+    let within = within.clone().position(|bytes| bytes == thumbnail);
+    let at = CHUNK - thumbnail.len() - within.expect("the photograph carries it");
+    let image = images::Disk::noisy(CHUNK * 3, 0x5EED_0BAD_5EC7_0008)
+        .with(at, &photo)
+        .into_bytes();
+
+    let (artifacts, _) = scan_damaged(&image, CHUNK..CHUNK + 512);
+
+    let [artifact] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(artifact.finding.parent, Some(ByteOffset::new(at as u64)));
+    assert_eq!(artifact.bytes, thumbnail);
+}
+
+/// A failing disk loses sectors while it is read.
+#[test]
+fn a_sector_that_stops_reading_after_the_sweep_costs_little_more_than_it_held() {
+    let photo = images::photo_jpeg(1280, 960, 0x5EED_0BAD_5EC7_0009);
+    let (at, bad, known) = (4096, CHUNK + 1000, 7 * CHUNK);
+    let image = images::Disk::noisy(CHUNK * 8, 0x5EED_0BAD_5EC7_000A)
+        .with(at, &photo)
+        .into_bytes();
+
+    let validation = During::new(Stage::Validation);
+    let view = Damaged::always(Cursor::new(image.clone()), known..known + 512);
+    let view = Damaged::when(Arc::clone(&validation.now), view, bad..bad + 512);
+    let medium = Medium::new(vec![view], image.len() as u64).expect("medium");
+    let mut sink = Collector::new();
+    let session = ScanSession::new(config(1));
+    let report = session.start(medium, &mut sink, &validation).expect("scan");
+
+    let recorded: Spans = report.unreadable.iter().copied().collect();
+    assert!(recorded.has(known as u64) && !recorded.has(bad as u64));
+    let [head] = sink.artifacts() else {
+        panic!("{} artifacts and not one", sink.artifacts().len());
+    };
+    assert_eq!(head.bytes, photo[..head.bytes.len()]);
+    // One read ahead, and what of a unit was in front of it.
+    let lost = bad - (at + head.bytes.len());
     assert!(
-        head.finding
-            .declared_size
-            .is_some_and(|whole| whole > head.bytes.len() as u64),
-        "the shortfall must be stated rather than the head presented as whole"
+        lost < 64 * 1024 + 256,
+        "{lost} bytes that read are not in it"
     );
 }
 
@@ -1182,17 +1303,6 @@ impl Seek for CancelOnRead {
     }
 }
 
-/// A progress sink that says when deleted files begin to be recovered.
-struct TellOfFiles(Arc<AtomicBool>);
-
-impl ProgressSink for TellOfFiles {
-    fn emit(&self, event: ScanEvent) {
-        if let ScanEvent::StageStarted { stage, .. } = event {
-            self.0.store(stage == Stage::Filesystem, Ordering::Release);
-        }
-    }
-}
-
 #[test]
 fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
     let root = volumes::FatVolume::ROOT;
@@ -1206,16 +1316,16 @@ fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
     }
 
     let session = ScanSession::new(config(1));
-    let stage = Arc::new(AtomicBool::new(false));
+    let reading = During::new(Stage::Filesystem);
     let view = CancelOnRead {
         inner: Cursor::new(card.into_bytes()),
         at: files[1].plan.offset() as u64,
         session: session.clone(),
-        stage: Arc::clone(&stage),
+        stage: Arc::clone(&reading.now),
     };
     let medium = Medium::new(vec![view], 1024 * 1024).expect("medium");
     let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &TellOfFiles(stage));
+    let report = session.start(medium, &mut sink, &reading);
 
     // The smallest is looked at first, and the largest not at all.
     let report = report.expect("scan");
@@ -2232,11 +2342,11 @@ fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
         .into();
 
     let scan = |changes: bool| {
-        let writing = Writing::default();
+        let writing = During::new(Stage::Report);
         let view = Changing {
             inner: Cursor::new(Arc::clone(&disk)),
             at: changes.then_some((at + image.len() / 2) as u64),
-            writing: Arc::clone(&writing.0),
+            writing: Arc::clone(&writing.now),
             seen: false,
         };
         let medium = Medium::new(vec![view], disk.len() as u64).expect("medium");
@@ -2253,19 +2363,6 @@ fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
     let err = changed.expect_err("nothing read from this medium can be trusted");
     assert!(err.to_string().contains("different bytes"), "{err}");
     assert!(sink.artifacts().is_empty(), "and nothing of it was kept");
-}
-
-/// Notes when a scan starts writing what it found.
-#[derive(Debug, Default)]
-struct Writing(Arc<AtomicBool>);
-
-impl ProgressSink for Writing {
-    fn emit(&self, event: ScanEvent) {
-        let report = Stage::Report;
-        if matches!(event, ScanEvent::StageStarted { stage, .. } if stage == report) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
 }
 
 /// A medium whose byte at `at` is another from the second time it is read while

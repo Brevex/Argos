@@ -349,8 +349,7 @@ fn shortfalls(report: &ScanReport) {
         (
             "lost",
             coverage.dropped_unreadable,
-            "findings overlapped a damaged region and were dropped; the signature that started \
-             each was real",
+            "findings run into a damaged region, and at most what lies before it was recovered",
         ),
         (
             "omitted",
@@ -619,7 +618,7 @@ fn coverage(coverage: &Coverage) {
         ),
         (
             coverage.dropped_unreadable,
-            "findings overlapped a damaged region and were dropped",
+            "findings run into a damaged region, and at most what lies before it was recovered",
         ),
         (
             coverage.unrecoverable,

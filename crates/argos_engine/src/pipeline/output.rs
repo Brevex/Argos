@@ -44,7 +44,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// must not depend on how many workers the machine has.
     pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
         let mut findings = mem::take(&mut self.findings);
-        self.report.coverage.dropped_unreadable =
+        self.report.coverage.dropped_unreadable +=
             finding::consolidate(&mut findings, &self.report.unreadable);
 
         // Cancelling means to stop searching and write what was found, which on

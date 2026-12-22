@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender};
 use super::{Counter, Run, read_exact_at, share_out};
 use crate::carve::reassemble::Broken;
 use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
-use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
@@ -188,8 +188,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// Fills `buf` from `at`, and records what the medium refused to give.
     ///
     /// A failed span is filled with zeros. No artifact ever holds them, because
-    /// a finding that touches a recorded range is dropped before it is
-    /// reported.
+    /// a finding ends before the first recorded range it meets.
     fn fill_chunk(&mut self, at: u64, buf: &mut [u8]) {
         let view = &mut self.views[0];
         if read_exact_at(view, at, buf).is_ok() {
@@ -228,10 +227,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             .filter(|finding| finding.confidence != Confidence::PartialOrThumbnail)
             .map(Finding::start)
             .collect();
+        let damage = self.damage();
         let workers = self
             .views
             .iter_mut()
-            .map(|view| Validator::new(view, &whole))
+            .map(|view| Validator::new(view, &whole, &damage))
             .collect();
         let workers = share_out(
             candidates,
@@ -243,10 +243,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             },
         );
 
-        let (mut found, mut broken) = (Vec::new(), Vec::new());
+        let (mut found, mut broken, mut cut) = (Vec::new(), Vec::new(), Vec::new());
         for worker in workers {
             found.extend(worker.found);
             broken.extend(worker.broken);
+            cut.extend(worker.cut);
             self.report.rejected_candidates += worker.rejected;
         }
         // The stage after this must not depend on which worker finished first.
@@ -257,6 +258,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             findings: found.len() as u64,
         });
         self.findings.extend(found);
+        self.report.coverage.dropped_unreadable += cut.len() as u64;
+        self.keep_beginnings(&cut);
     }
 }
 
@@ -266,23 +269,30 @@ struct Validator<'a, V> {
     view: &'a mut V,
     /// Where the images begin that are recovered already.
     whole: &'a HashSet<ByteOffset>,
+    /// What the sweep could not read.
+    damage: &'a Spans,
     scratch: Scratch,
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
     /// The images that broke off, for reassembly to look for the rest.
     broken: Vec<Broken>,
+    /// The images that end at bytes that do not read. What comes next of them
+    /// lies there, so nobody looks for it.
+    cut: Vec<Broken>,
     /// Candidates that produced no finding at all.
     rejected: u64,
 }
 
 impl<'a, V: Read + Seek> Validator<'a, V> {
-    fn new(view: &'a mut V, whole: &'a HashSet<ByteOffset>) -> Self {
+    fn new(view: &'a mut V, whole: &'a HashSet<ByteOffset>, damage: &'a Spans) -> Self {
         Self {
             view,
             whole,
+            damage,
             scratch: Scratch::new(),
             found: Vec::new(),
             broken: Vec::new(),
+            cut: Vec::new(),
             rejected: 0,
         }
     }
@@ -294,21 +304,27 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
             offset: start,
             format,
         } = candidate;
-        let limit = medium_end.min(start.get().saturating_add(carve::MAX_IMAGE_BYTES));
+        let mut limit = medium_end.min(start.get().saturating_add(carve::MAX_IMAGE_BYTES));
         let is_recovered = self.whole.contains(&start);
         let before = self.found.len();
         if !is_recovered {
-            match carve::validate(format, self.view, start, limit, &mut self.scratch) {
-                Ok(Verdict::Whole(length)) => self.found.push(Finding::new(
+            let (verdict, readable) = self.judge(format, start, limit);
+            match verdict {
+                Verdict::Whole(length) => self.found.push(Finding::new(
                     format,
                     Stage::Carve,
                     Confidence::ContiguousCarve,
                     [ByteRange::new(start, length)],
                 )),
-                Ok(Verdict::Broken(broken)) => self.broken.push(broken),
-                // A candidate we cannot read is a candidate we cannot report.
-                Ok(Verdict::Nothing) | Err(_) => {}
+                Verdict::Broken(broken)
+                    if readable < limit && broken.break_at.get() == readable =>
+                {
+                    self.cut.push(broken);
+                }
+                Verdict::Broken(broken) => self.broken.push(broken),
+                Verdict::Nothing => {}
             }
+            limit = readable;
         }
         if format == Format::Jpeg
             && let Ok(Some(thumbnail)) = jpeg::thumbnail(self.view, start, limit, &mut self.scratch)
@@ -325,6 +341,25 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
         }
         if self.found.len() == before && !is_recovered {
             self.rejected += 1;
+        }
+    }
+
+    /// What begins at `start`, looked at up to `limit` or up to the damage in
+    /// front of that, and which of the two it was.
+    ///
+    /// A decoder reads ahead, so a read can fail for an image that ends before
+    /// the damage. The sweep knows where that begins. A sector that has stopped
+    /// reading since lies behind where the failed read began.
+    fn judge(&mut self, format: Format, start: ByteOffset, mut limit: u64) -> (Verdict, u64) {
+        loop {
+            match carve::validate(format, self.view, start, limit, &mut self.scratch) {
+                Ok(verdict) => return (verdict, limit),
+                Err(error) => {
+                    let known = self.damage.first_in(start.get());
+                    let began = error.offset().get();
+                    limit = if known < limit { known } else { began };
+                }
+            }
         }
     }
 }
