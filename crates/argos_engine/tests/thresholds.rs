@@ -13,9 +13,9 @@
 //! by a person changing a constant. Run it with
 //! `cargo test -p argos_engine --features test-util --test thresholds -- --ignored --nocapture`.
 
-use argos_core::ports::TriageLabel;
 use argos_engine::fixture::images::{Slice, sample};
 use argos_engine::triage;
+use argos_engine::triage::TriageLabel;
 
 /// Samples per slice. Enough for a stable first percentile.
 const PER_SLICE: usize = 200;
@@ -143,8 +143,9 @@ fn feature_values_of_two_synthetic_pngs() {
         ("png(64,64)", argos_engine::fixture::images::png(64, 64)),
         ("png(200,150)", argos_engine::fixture::images::png(200, 150)),
     ] {
-        let image = argos_engine::carve::decode::decode_rgba(argos_core::Format::Png, &bytes)
-            .expect("decode");
+        let image =
+            argos_engine::carve::decode::decode_rgba(argos_engine::finding::Format::Png, &bytes)
+                .expect("decode");
         let features = triage::features(&image);
         let screened = triage::screen(&features, image.pixel_count());
         eprintln!(

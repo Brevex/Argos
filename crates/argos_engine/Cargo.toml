@@ -11,7 +11,6 @@ license.workspace = true
 test-util = []
 
 [dependencies]
-argos_core.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
 jpeg-encoder.workspace = true

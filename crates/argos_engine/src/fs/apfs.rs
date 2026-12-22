@@ -17,10 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
-
-use super::{DeletedFile, FsError, FsKind, Timestamps};
-use super::{read_at, u16_le, u32_le, u64_le};
+use super::{DeletedFile, FsError, FsKind, Timestamps, read_at, u16_le, u32_le, u64_le};
+use crate::finding::{ByteOffset, ByteRange, Confidence};
 
 /// Container superblock magic (`NXSB`). Source: APFS reference, `nx_magic`.
 const NX_MAGIC: u32 = 0x4253_584E;

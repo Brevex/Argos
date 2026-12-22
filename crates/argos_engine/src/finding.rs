@@ -1,16 +1,440 @@
-//! What the pipeline produces before it becomes an artifact.
+//! What a recovered image is, where it sits on the medium, and how it is told.
+//!
+//! The vocabulary every other module of the engine speaks: positions in bytes,
+//! formats, evidence tiers, digests, and the two records built from them. A
+//! [`Finding`] is a claim about bytes on the medium, made by whichever stage
+//! located it. An [`Artifact`] is that claim once the bytes were read back and
+//! hashed, on its way to an [`ArtifactSink`]. This module imports nothing else
+//! of the engine, which is what lets the readers of filesystems, the carvers and
+//! the triage rules share it without knowing one another.
+//!
+//! All arithmetic over a value a medium could have influenced is checked and
+//! returns `Option`, or saturates where that keeps an ordering total.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::fmt;
+use std::io::Read;
+use std::time::SystemTime;
 
-use argos_core::ports::{Digest, ModelIdentity, RunState};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
+/// A position on a medium, counted in bytes from the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ByteOffset(u64);
 
-use crate::annotate::TriageOutcome;
-use crate::carve::reassemble::{Broken, Cost};
-use crate::fs::{Volume, ntfs};
-use crate::triage::Standing;
+impl ByteOffset {
+    /// Offset of byte `bytes`.
+    #[must_use]
+    pub const fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    /// The byte position.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Offset `bytes` past `self`, or `None` on overflow.
+    #[must_use]
+    pub const fn checked_add(self, bytes: u64) -> Option<Self> {
+        match self.0.checked_add(bytes) {
+            Some(sum) => Some(Self(sum)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for ByteOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A contiguous run of bytes: `start` inclusive, `len` long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ByteRange {
+    /// First byte of the run.
+    pub start: ByteOffset,
+    /// Length of the run in bytes.
+    pub len: u64,
+}
+
+impl ByteRange {
+    /// The run of `len` bytes starting at `start`.
+    #[must_use]
+    pub const fn new(start: ByteOffset, len: u64) -> Self {
+        Self { start, len }
+    }
+
+    /// First byte past the end of the run, or `None` on overflow.
+    #[must_use]
+    pub const fn end(self) -> Option<ByteOffset> {
+        self.start.checked_add(self.len)
+    }
+
+    /// First byte past the end of the run, saturating at [`u64::MAX`].
+    ///
+    /// A range whose end overflows can only come from a corrupt on-disk
+    /// length. Saturating keeps ordering and overlap tests total without
+    /// silently shrinking the range, which would understate the damage.
+    #[must_use]
+    pub const fn end_saturating(self) -> ByteOffset {
+        ByteOffset::new(self.start.get().saturating_add(self.len))
+    }
+}
+
+impl fmt::Display for ByteRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bytes {}..+{}", self.start, self.len)
+    }
+}
+
+/// Image format of a recovered artifact.
+///
+/// Exhaustive on purpose: a new format needs a validator, an extension, a
+/// signature and a report mapping, and every one of those sites should fail to
+/// compile until it is handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Format {
+    /// JFIF/EXIF JPEG (ITU-T T.81).
+    Jpeg,
+    /// PNG (ISO 15948).
+    Png,
+}
+
+impl Format {
+    /// Conventional file extension for the format.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+        }
+    }
+}
+
+impl std::str::FromStr for Format {
+    type Err = UnknownFormat;
+
+    /// Parses the name [`Display`](fmt::Display) writes.
+    ///
+    /// This is how a format survives a round trip through a manifest, which is
+    /// what lets a later run pick up where an earlier one left off.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "jpeg" => Ok(Self::Jpeg),
+            "png" => Ok(Self::Png),
+            _ => Err(UnknownFormat),
+        }
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+        };
+        f.write_str(name)
+    }
+}
+
+/// A name that is not one of the formats this tool handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownFormat;
+
+impl fmt::Display for UnknownFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not an image format this tool recovers")
+    }
+}
+
+impl std::error::Error for UnknownFormat {}
+
+/// Pipeline stage that produced a finding.
+///
+/// The stages run cheapest-and-most-trusted first, so a finding's stage also
+/// says how much work stood behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Stage {
+    /// Partition tables and the prior-filesystem residue sweep.
+    Volumes,
+    /// Filesystem metadata recovery over located volumes.
+    Filesystem,
+    /// Full-surface signature carving.
+    Carve,
+    /// Reassembly of images the medium stored in pieces.
+    Reassembly,
+    /// Structural validation, hashing and scoring of candidates.
+    Validation,
+    /// Writing artifacts, and describing each one once it is written:
+    /// its preview, its perceptual hash and its triage label all come from the
+    /// bytes this stage is already holding.
+    Report,
+    /// Joining what the later stages learned onto the records already written,
+    /// and writing the manifest that describes them.
+    ///
+    /// Last, and never a finding's stage: nothing is recovered here. It is a
+    /// stage because on a whole-disk recovery it is minutes of work between
+    /// the final artifact and the run ending, and a stage that says nothing
+    /// for minutes cannot be told from one that has stopped.
+    Manifest,
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Volumes => "volumes",
+            Self::Filesystem => "filesystem",
+            Self::Carve => "carve",
+            Self::Reassembly => "reassembly",
+            Self::Validation => "validation",
+            Self::Report => "report",
+            Self::Manifest => "manifest",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Evidence tier of a recovered artifact, ordered weakest to strongest.
+///
+/// The tier is fixed by how the artifact was obtained and is never raised by
+/// post-processing; reporting a tier above the evidence would fabricate certainty.
+/// The ladder is deliberately exhaustive — a new tier is a change to the recovery
+/// model, not a routine addition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Confidence {
+    /// Medium bytes decoded inside a header this tool supplied.
+    ///
+    /// An entropy-coded fragment with no header of its own, entered at a
+    /// restart marker and grafted onto the header of a surviving file from the
+    /// same batch. The pixels came off the medium; the container did not, and
+    /// the frame size is another file's. It is the floor of the ladder because
+    /// it is the one tier whose artifact is **not a file the medium ever
+    /// held** — an examiner looking at one is looking at real pixels in an
+    /// arrangement this tool built.
+    Grafted,
+    /// A fragment or embedded thumbnail; the parent image was not recovered.
+    PartialOrThumbnail,
+    /// Reassembled from non-contiguous fragments by carving.
+    Reassembled,
+    /// Carved as one contiguous, fully validated run.
+    ContiguousCarve,
+    /// Extents recovered from stale filesystem journal copies.
+    JournalResidue,
+    /// Extents taken from live or residual filesystem metadata.
+    FsMetadata,
+}
+
+impl fmt::Display for Confidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Grafted => "grafted",
+            Self::PartialOrThumbnail => "partial-or-thumbnail",
+            Self::Reassembled => "reassembled",
+            Self::ContiguousCarve => "contiguous-carve",
+            Self::JournalResidue => "journal-residue",
+            Self::FsMetadata => "fs-metadata",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Timestamps recovered from filesystem metadata.
+///
+/// An absent field was not stored by the filesystem or did not survive. They
+/// are never inferred from anything else and never defaulted to "now"
+/// (A-PROVENANCE): for an image-possession question the recorded time is often
+/// the most probative field there is, and a fabricated one is worse than none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamps {
+    /// Creation time, where the filesystem records one.
+    pub created: Option<SystemTime>,
+    /// Last content modification time.
+    pub modified: Option<SystemTime>,
+}
+
+impl Timestamps {
+    /// Whether no timestamp survived.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.created.is_none() && self.modified.is_none()
+    }
+}
+
+/// A SHA-256 digest, displayed as lowercase hex.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Digest([u8; Self::LEN]);
+
+impl Digest {
+    /// Length of a SHA-256 digest in bytes.
+    pub const LEN: usize = 32;
+
+    /// The digest with the given bytes.
+    #[must_use]
+    pub const fn new(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw digest bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Digest({self})")
+    }
+}
+
+/// What a recovered picture records about itself and the camera that made it.
+///
+/// Every field is optional because every one is absent from some real file, and
+/// nothing read from a medium is trusted to be there.
+///
+/// This is how a person finds their own photographs among a used disk's
+/// hundreds of thousands of recovered images: a byte count and an offset
+/// separate nothing, while a camera model and a date separate one afternoon
+/// from ten years of everything else. It survives a frame that does not —
+/// the metadata sits ahead of the picture data, so a photograph whose picture
+/// is half overwritten still says when it was taken.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// Camera manufacturer.
+    pub make: Option<String>,
+    /// Camera model.
+    pub model: Option<String>,
+    /// When the picture was taken, as stored: `YYYY:MM:DD HH:MM:SS`. Kept
+    /// verbatim rather than parsed — it carries no zone, so turning it into an
+    /// instant would be inventing one.
+    pub taken: Option<String>,
+    /// When the file was last changed, in the same form.
+    pub modified: Option<String>,
+    /// Pixel dimensions the metadata records, which the picture's own header
+    /// may contradict and which survive when that header does not.
+    pub pixels: Option<(u32, u32)>,
+}
+
+impl Capture {
+    /// Whether anything at all was recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// `Debug` reports which fields were recorded, never what they say.
+///
+/// A camera model and the moment a picture was taken are read off the medium
+/// and describe a person, so they belong in a manifest the user asked for and
+/// nowhere else — not in a log, a panic message or a test failure
+/// (A-NO-CONTENT-IN-LOGS).
+impl fmt::Debug for Capture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let held = |value: &Option<String>| {
+            if value.is_some() {
+                "<recorded>"
+            } else {
+                "<absent>"
+            }
+        };
+        f.debug_struct("Capture")
+            .field("make", &held(&self.make))
+            .field("model", &held(&self.model))
+            .field("taken", &held(&self.taken))
+            .field("modified", &held(&self.modified))
+            .field("pixels", &self.pixels)
+            .finish()
+    }
+}
+
+/// A decoded image, RGBA8 row-major, as handed to a [`Classifier`].
+///
+/// `Debug` prints dimensions only: decoded pixels are recovered content and
+/// must never reach a log or a panic message (A-NO-CONTENT-IN-LOGS).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PixelImage {
+    width: u32,
+    height: u32,
+    pixels: Box<[u8]>,
+}
+
+impl PixelImage {
+    /// Bytes per pixel: red, green, blue, alpha.
+    pub const BYTES_PER_PIXEL: usize = 4;
+
+    /// An image of `width` by `height` pixels over `pixels`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `pixels` is not exactly `width * height * 4` bytes — the
+    /// buffer and the dimensions come from the same decoder, so a mismatch is
+    /// a bug in the adapter that produced them, not a property of the medium.
+    #[must_use]
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(Self::BYTES_PER_PIXEL));
+        assert_eq!(
+            Some(pixels.len()),
+            expected,
+            "pixel buffer of {} bytes does not match {width}x{height} RGBA",
+            pixels.len(),
+        );
+        Self {
+            width,
+            height,
+            pixels: pixels.into_boxed_slice(),
+        }
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Number of pixels.
+    #[must_use]
+    pub fn pixel_count(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// The RGBA8 pixel data, row-major, four bytes per pixel.
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+impl fmt::Debug for PixelImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PixelImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("pixels", &"<redacted>")
+            .finish()
+    }
+}
 
 /// One recoverable image located by some stage.
 ///
@@ -135,195 +559,155 @@ impl fmt::Debug for Finding {
     }
 }
 
-/// The bounds a run reached, each meaning it looked at less than it set out to.
+/// Provenance of one recovered artifact, handed to an [`ArtifactSink`].
 ///
-/// Every one of these is a deliberate limit on how long a stage may take, and
-/// every one of them is reported rather than applied quietly: a scan that
-/// stopped early and said nothing would be telling its reader the medium held
-/// no more, which is a different claim entirely (A-CONFIDENCE-HONEST).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ceilings {
-    /// Reassembly ran out of its decode budget, so candidates were left
-    /// untried.
-    pub reassembly_decodes: bool,
-    /// The block search stopped at its byte ceiling before it had looked at
-    /// every region around a fragmentation point. About how much was *read*,
-    /// where the decode budget is about how much was tried.
-    pub reassembly_search: bool,
-    /// A detector hit its cap and stopped collecting, so the sweep covered the
-    /// surface but did not report everything it saw. A medium that does this
-    /// is patterned, deliberately or otherwise.
-    pub detection: bool,
+/// `Debug` redacts [`Artifact::recovered_name`]: a name read off a medium is
+/// identifying content and must never reach a log or a panic message
+/// (A-NO-CONTENT-IN-LOGS). It reaches the user only through a sink that was
+/// asked for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Artifact<'a> {
+    /// Image format the artifact validated as.
+    pub format: Format,
+    /// Pipeline stage that produced it.
+    pub stage: Stage,
+    /// Evidence tier — the tier of the evidence, never higher
+    /// (A-CONFIDENCE-HONEST).
+    pub confidence: Confidence,
+    /// Source extents, absolute in the medium, in file order. Concatenating
+    /// them yields exactly the bytes the sink receives.
+    pub extents: &'a [ByteRange],
+    /// Total artifact length in bytes: the sum of the extent lengths, and
+    /// exactly the number of bytes the sink will receive.
+    pub length: u64,
+    /// Length the source metadata claimed the file had, when it said.
+    ///
+    /// A value larger than [`Artifact::length`] means part of the file was not
+    /// recovered — a hole in the extent list, or a run the medium could not
+    /// give back. Reporting the pair is what states a truncation plainly
+    /// instead of presenting a short file as whole (A-CONFIDENCE-HONEST).
+    pub expected_length: Option<u64>,
+    /// SHA-256 of the artifact bytes, computed at recovery time.
+    ///
+    /// It describes exactly the byte stream handed to the sink.
+    pub sha256: Digest,
+    /// Timestamps recovered from the source metadata, never invented.
+    pub timestamps: Timestamps,
+    /// When a change journal recorded the file being deleted, when one did.
+    ///
+    /// The only timestamp about the *removal* rather than about the file: a
+    /// `FILE` record keeps when its file was made and last written, not when
+    /// it stopped existing. A run of artifacts sharing this moment is a batch
+    /// deletion — files removed in one action.
+    pub deleted: Option<std::time::SystemTime>,
+    /// Name recovered from filesystem metadata, when one survived.
+    ///
+    /// It belongs to the object named by [`Artifact::source_object`]; the two
+    /// always describe the same filesystem object or are both absent.
+    pub recovered_name: Option<&'a str>,
+    /// Identity of the filesystem object the metadata came from — MFT record
+    /// number, inode number or first cluster.
+    pub source_object: Option<u64>,
+    /// For an embedded thumbnail, the offset of the candidate it was found in.
+    pub parent: Option<ByteOffset>,
+    /// Width and height of the picture, as its own frame header declares them.
+    ///
+    /// The one property that tells a photograph from the derived images a used
+    /// disk is full of — cache entries, icons, avatars — and the one a reader
+    /// of the manifest cannot work out from a byte count. Absent when no frame
+    /// header was found or the frame it declares is outside the bounds this
+    /// tool works within, which is a statement about the header and not about
+    /// the bytes.
+    pub pixels: Option<(u32, u32)>,
+    /// What the picture records about itself and the camera that made it.
+    pub capture: &'a Capture,
 }
 
-impl Ceilings {
-    /// Each ceiling reached, named for a reader.
-    pub fn reached(self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.reassembly_decodes, "reassembly decode budget"),
-            (self.reassembly_search, "reassembly search ceiling"),
-            (self.detection, "detection cap"),
-        ]
-        .into_iter()
-        .filter_map(|(hit, name)| hit.then_some(name))
+impl fmt::Debug for Artifact<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Artifact")
+            .field("format", &self.format)
+            .field("stage", &self.stage)
+            .field("confidence", &self.confidence)
+            .field("extents", &self.extents)
+            .field("length", &self.length)
+            .field("expected_length", &self.expected_length)
+            .field("sha256", &self.sha256)
+            .field("timestamps", &self.timestamps)
+            .field("recovered_name", &self.recovered_name.map(|_| "<redacted>"))
+            .field("source_object", &self.source_object)
+            .field("parent", &self.parent)
+            .field("capture", &self.capture)
+            .finish()
     }
 }
 
-/// What a completed — or cancelled — scan found.
+/// Receives validated artifacts and owns the output layout.
 ///
-/// Everything here is countable evidence about the run itself; recovered
-/// content leaves through the [`ArtifactSink`](argos_core::ports::ArtifactSink).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScanReport {
-    /// How the run ended.
-    pub state: RunState,
-    /// Artifacts handed to the sink.
-    pub artifacts: u64,
-    /// Signature hits that failed structural validation.
-    pub rejected_candidates: u64,
-    /// Artifacts dropped because an identical content hash was already
-    /// reported.
-    pub duplicates: u64,
-    /// Findings whose claimed bytes could not be read back from the medium,
-    /// so they were dropped rather than reported from whatever was there.
-    pub unrecoverable: u64,
-    /// Findings dropped because their bytes overlap a range the medium refused.
-    ///
-    /// Distinct from [`ScanReport::unrecoverable`], which is about a read that
-    /// failed at report time; this is about bytes the sweep already knew it
-    /// never got. Counted because the signature that started each of them was
-    /// real: damage that costs recoveries must not read as a medium that held
-    /// nothing (A-CONFIDENCE-HONEST).
-    pub dropped_unreadable: u64,
-    /// Artifacts recognised, recorded and deliberately not written, because
-    /// the run was asked to leave synthetic assets out of the directory. They
-    /// are in the manifest with their extents: the account stays complete.
-    pub omitted_assets: u64,
-    /// Bytes of the medium the sweep covered.
-    pub bytes_swept: u64,
-    /// Ranges the medium refused to read. Their content is unknown; nothing
-    /// was fabricated for them and no artifact overlaps one.
-    pub unreadable: Vec<ByteRange>,
-    /// Volumes located, current and residual.
-    pub volumes: Vec<Volume>,
-    /// Every fragmentation point carving localized, in medium order.
-    ///
-    /// Recorded so the search can be run again without sweeping the medium
-    /// again: locating these is what the sweep and the validation stage cost,
-    /// and on a terabyte that is hours, while searching from them is minutes.
-    /// A later run reads them back and starts at stage E.
-    pub fragmentation: Vec<Broken>,
-    /// Images recovered by reassembling fragments.
-    pub reassembled: u64,
-    /// Broken candidates reassembly was offered.
-    pub reassembly_attempted: u64,
-    /// What the searches spent, by the kind of work they spent it on.
-    ///
-    /// The stage is where a scan of a large medium spends most of its hours,
-    /// and the hypothesis count alone cannot say what those hours went on: a
-    /// hypothesis is a resumed probe over one continuation's bytes, while
-    /// preparing a path, re-decoding a complete assembly and rendering a frame
-    /// each cost the whole image. Without this a finished run reports how long
-    /// it took and nothing about what it was doing.
-    pub reassembly_cost: Cost,
-    /// Images reported as the part of themselves that decodes, because their
-    /// remainder is not on the medium to be found.
-    pub partial_prefixes: u64,
-    /// Broken candidates the search left alone because the frame declares a
-    /// picture below the size floor.
-    ///
-    /// They are not lost: what carving established about each is still
-    /// reported, and a run with a lower floor searches them. Counting them
-    /// separately is what keeps "the search found nothing here" distinct from
-    /// "the search did not look here" (`A-CONFIDENCE-HONEST`).
-    pub reassembly_skipped_small: u64,
-    /// Which of the run's ceilings were reached, if any.
-    pub ceilings: Ceilings,
-    /// Deletion events the change journals recorded.
-    ///
-    /// Names and moments, never extents: an event says a file was removed,
-    /// which is not evidence its bytes survived (A-CONFIDENCE-HONEST).
-    pub journal_deletions: u64,
-    /// Residual `FILE`-record regions that could not be attributed to an NTFS
-    /// volume, so their extents could not be resolved. They are counted, not
-    /// guessed at.
-    pub unattributed_residue: u64,
-    /// Residual `FILE`-record regions a confirmed NTFS volume did cover, whose
-    /// run lists were therefore resolved against a real geometry.
-    ///
-    /// The denominator [`ScanReport::unattributed_residue`] never had: without
-    /// it, a run that resolved every region it found and a run that found
-    /// almost none report the same way.
-    pub attributed_residue: u64,
-    /// What the passes over orphaned `FILE` records counted, attributed
-    /// regions and unattributed alike.
-    pub orphan_census: ntfs::Census,
-    /// Filesystem-metadata claims dropped because the first extent carried no
-    /// recognisable signature.
-    ///
-    /// The metadata said a file was here; the bytes here are not that file.
-    /// Counting them is what separates "the clusters were reused" from "the
-    /// geometry these were resolved against is wrong" — two conclusions the
-    /// same silence used to serve (`A-CONFIDENCE-HONEST`).
-    pub metadata_unconfirmed: u64,
-    /// Files an orphaned `FILE` record still names, whose content this run
-    /// could not place.
-    ///
-    /// **Not recoveries, and never counted as artifacts**: no bytes were read
-    /// for them and no extent is claimed. What they are is evidence. A record
-    /// keeps a file's name, size and times long after the boot sector that
-    /// would locate its content is gone, and those three survive without any
-    /// geometry at all — so a run that discards them reports a medium as
-    /// emptier than the medium says it is (`A-CONFIDENCE-HONEST`).
-    ///
-    /// Each carries its run list whole, in the volume's own units, which is
-    /// what makes a candidate geometry testable afterwards: the right cluster
-    /// size is the one whose runs resolve to the file the record names.
-    pub lost_files: Vec<ntfs::LostFile>,
-    /// One triage annotation per persisted artifact, in emit order. Empty when
-    /// triage did not run. Annotations only: nothing here can remove an
-    /// artifact (A-TRIAGE-NOT-VERDICT).
-    pub triage: Vec<TriageOutcome>,
-    /// Identity of the model that scored this scan, when one did
-    /// (A-MODEL-PINNED).
-    pub triage_model: Option<ModelIdentity>,
-    /// Artifacts that received a score.
-    pub triage_scored: u64,
-    /// Artifacts triage saw but could not score — too large to decode within
-    /// bounds, undecodable, or left over after a classifier failure.
-    pub triage_unscored: u64,
-    /// Whether the classifier failed mid-run, leaving artifacts unscored that
-    /// a healthy one would have scored.
-    pub triage_degraded: bool,
-    /// Where each written artifact stands in a list, keyed by content hash.
-    ///
-    /// A sort key, not a verdict: a recovery of a used disk writes hundreds of
-    /// thousands of artifacts and a few hundred photographs, and this is what
-    /// lets a reader put the photographs first. Every written artifact has one
-    /// and nothing is removed by it (A-TRIAGE-NOT-VERDICT).
-    pub standings: Vec<(argos_core::ports::Digest, Standing)>,
-    /// Artifacts found among same-sized neighbours, with how many there were.
-    ///
-    /// The signature of a thumbnail cache, which a used medium holds far more
-    /// of than photographs. It is a count of neighbours and nothing more: no
-    /// artifact is removed, reclassified or ranked by it
-    /// (A-CONFIDENCE-HONEST).
-    pub cache_runs: Vec<CacheRun>,
-    /// Preview images rendered. Zero when previews were not requested.
-    pub previews_written: u64,
-    /// Artifacts whose preview could not be written. Each one is a thumbnail
-    /// that is missing from the output directory and nothing more: the
-    /// artifact itself was stored, hashed and recorded before this was tried.
-    pub previews_failed: u64,
-}
+/// Implementations decide where bytes land and how they are named. The engine
+/// guarantees that `bytes` yields exactly [`Artifact::length`] bytes and that
+/// they hash to [`Artifact::sha256`]: the digest is taken from this very
+/// stream, so a sink that re-hashes what it stored will always agree, and a
+/// scan whose medium changed underneath it fails rather than recording a
+/// digest that describes different bytes.
+pub trait ArtifactSink {
+    /// What this sink fails with.
+    type Error: Error + Send + Sync + 'static;
 
-impl ScanReport {
-    /// Whether the run covered everything it was asked to cover.
-    #[must_use]
-    pub fn is_complete(&self) -> bool {
-        self.state == RunState::Finished
-            && self.unreadable.is_empty()
-            && self.ceilings.reached().next().is_none()
+    /// Accepts one artifact, reading its bytes from `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the artifact cannot be stored, or when reading `bytes`
+    /// fails; either aborts the scan's report stage.
+    fn accept<R: Read + ?Sized>(
+        &mut self,
+        artifact: &Artifact<'_>,
+        bytes: &mut R,
+    ) -> Result<(), Self::Error>;
+
+    /// Records an artifact that was recognised but whose bytes were not
+    /// stored, and why.
+    ///
+    /// The one way an artifact can exist in the account without existing in
+    /// the output directory. The record it produces carries the same extents,
+    /// digest, format, confidence and dimensions as a stored one, so the
+    /// manifest still describes everything the medium held and its extents
+    /// locate the bytes on the medium exactly.
+    ///
+    /// `reason` is copied in as given. Nothing here decides anything: a sink
+    /// records what it is told (A-TRIAGE-NOT-VERDICT).
+    ///
+    /// The default records nothing, which is what a sink that stores
+    /// everything wants.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be kept.
+    fn omit(&mut self, artifact: &Artifact<'_>, reason: &str) -> Result<(), Self::Error> {
+        let _ = (artifact, reason);
+        Ok(())
+    }
+
+    /// Accepts a preview of an artifact already handed to
+    /// [`accept`](ArtifactSink::accept), named by its content hash.
+    ///
+    /// A preview is derived presentation, not evidence: it lets a viewer show
+    /// what was recovered without opening a full-resolution image, and it is
+    /// reproducible from the artifact at any time. A sink with no use for one
+    /// ignores it, which is what the default does.
+    ///
+    /// Called at most once per artifact, only for artifacts that decoded, and
+    /// only when the caller asked for previews. An artifact whose preview
+    /// fails stays recovered and recorded — losing a thumbnail must never cost
+    /// evidence, so the caller counts the failure instead of propagating it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the preview cannot be stored.
+    fn preview(&mut self, sha256: &Digest, image: &PixelImage) -> Result<(), Self::Error> {
+        let _ = (sha256, image);
+        Ok(())
     }
 }
 
@@ -514,7 +898,7 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
         stage: finding.stage,
         // Never above the weakest tier: what this describes is a file that
         // stops, and how it was found does not change that.
-        confidence: argos_core::Confidence::PartialOrThumbnail,
+        confidence: Confidence::PartialOrThumbnail,
         extents: extents.into_boxed_slice(),
         // What the file was supposed to be, so the shortfall is stated rather
         // than the head presented as whole.
@@ -525,167 +909,4 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
         source_object: finding.source_object,
         parent: finding.parent,
     })
-}
-
-/// Artifacts that must share dimensions in a row before the run is a cache.
-///
-/// Two pictures of one size are a coincidence and three are a set; a cache
-/// holds hundreds. The threshold sits low enough to catch a small one and high
-/// enough that a burst of photographs from one camera — which vary in
-/// orientation, and whose sizes therefore alternate — never reaches it.
-const MIN_RUN: usize = 8;
-
-/// How far apart two entries of one cache may sit and still be one run.
-///
-/// Entries of a cache file are consecutive; the slack is for the records
-/// between them and for entries a scan could not recover.
-const MAX_GAP_BYTES: u64 = 4 * 1024 * 1024;
-
-/// One artifact, as this pass needs to see it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Entry {
-    /// Where the artifact starts on the medium.
-    pub offset: u64,
-    /// Its decoded dimensions, when it decoded.
-    pub pixels: Option<(u32, u32)>,
-}
-
-/// One artifact found among same-sized neighbours, and how many there were.
-///
-/// A desktop or a phone keeps previews of every picture it has shown, in one
-/// file, written once. That file survives long after the photographs it
-/// describes are overwritten, so a recovery of a used disk turns up far more
-/// cache entries than photographs — and each one looks, on its own, exactly
-/// like a small photograph, because that is what it is a copy of.
-///
-/// What gives a cache away is not any one entry but the run: a cache writes
-/// one size, so its entries share dimensions to the pixel and sit next to each
-/// other. Measured on a 1 TB disk of ten years' use, 51 of 60 artifacts within
-/// four megabytes of one offset were exactly 256x192.
-///
-/// Naming it is what stops the report from presenting a preview of a lost
-/// photograph as the photograph (`A-CONFIDENCE-HONEST`). Nothing here removes
-/// or reclassifies anything: it counts neighbours and says how many.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheRun {
-    /// Content hash of the artifact, which is how a manifest is told.
-    pub sha256: Digest,
-    /// How many artifacts of identical dimensions the run held, this one
-    /// included. A large number is a thumbnail cache; there is no size at
-    /// which it becomes a verdict about any single picture.
-    pub neighbours: u32,
-}
-
-/// How many same-sized neighbours each entry was found among, by position.
-///
-/// One answer per entry, in the order they were given: the size of the run the
-/// entry belongs to, or zero for an entry that belongs to none. Answering by
-/// position rather than by digest is what lets a caller pair the counts back
-/// with the artifacts it passed in without searching for each one.
-///
-/// `entries` are expected in medium order, which is the order the report stage
-/// produces them in.
-pub(crate) fn runs(entries: &[Entry]) -> Vec<u32> {
-    let mut found = vec![0_u32; entries.len()];
-    let mut start = 0;
-    while start < entries.len() {
-        let Some(pixels) = entries[start].pixels else {
-            start += 1;
-            continue;
-        };
-        let mut end = start + 1;
-        while end < entries.len()
-            && entries[end].pixels == Some(pixels)
-            && entries[end].offset.saturating_sub(entries[end - 1].offset) <= MAX_GAP_BYTES
-        {
-            end += 1;
-        }
-        let length = end - start;
-        if length >= MIN_RUN {
-            let size = u32::try_from(length).unwrap_or(u32::MAX);
-            found[start..end].fill(size);
-        }
-        start = end;
-    }
-    found
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Entry, MIN_RUN, runs};
-
-    fn entry(offset: u64, pixels: Option<(u32, u32)>) -> Entry {
-        Entry { offset, pixels }
-    }
-
-    #[test]
-    fn a_run_of_identical_sizes_is_named_with_its_length() {
-        // The shape measured on a real disk: a stretch of one size, packed.
-        let entries: Vec<_> = (0..40)
-            .map(|index| entry(1_000_000 + index * 8_000, Some((256, 192))))
-            .collect();
-        assert_eq!(
-            runs(&entries),
-            vec![40; 40],
-            "every entry of the run is named"
-        );
-    }
-
-    #[test]
-    fn a_handful_of_one_size_is_not_a_cache() {
-        let entries: Vec<_> = (0..MIN_RUN as u64 - 1)
-            .map(|index| entry(index * 5_000, Some((640, 480))))
-            .collect();
-        assert!(
-            runs(&entries).iter().all(|&neighbours| neighbours == 0),
-            "a few photographs of one size are a coincidence, not a cache"
-        );
-    }
-
-    #[test]
-    fn photographs_between_two_caches_are_left_alone() {
-        let mut entries: Vec<_> = (0..12)
-            .map(|index| entry(index * 4_000, Some((258, 258))))
-            .collect();
-        entries.push(entry(60_000, Some((4128, 3096))));
-        entries.extend((0..10).map(|index| entry(80_000 + index * 4_000, Some((258, 258)))));
-
-        let found = runs(&entries);
-        assert_eq!(
-            found[12], 0,
-            "the camera frame between two caches is not part of either"
-        );
-        assert!(found[..12].iter().all(|&run| run == 12));
-        assert!(found[13..].iter().all(|&run| run == 10));
-    }
-
-    #[test]
-    fn a_distant_neighbour_starts_a_new_run() {
-        let mut entries: Vec<_> = (0..10)
-            .map(|index| entry(index * 1_000, Some((96, 96))))
-            .collect();
-        // Far enough away to be another file entirely.
-        entries
-            .extend((0..3).map(|index| entry(500 * 1024 * 1024 + index * 1_000, Some((96, 96)))));
-        let found = runs(&entries);
-        assert!(found[..10].iter().all(|&run| run == 10));
-        assert_eq!(
-            &found[10..],
-            [0, 0, 0],
-            "the three on their own are not a run: {found:?}"
-        );
-    }
-
-    #[test]
-    fn an_artifact_that_did_not_decode_belongs_to_no_run() {
-        let mut entries: Vec<_> = (0..10)
-            .map(|index| entry(index * 1_000, Some((64, 64))))
-            .collect();
-        entries.insert(5, entry(4_500, None));
-        assert_eq!(
-            runs(&entries)[5],
-            0,
-            "a size nobody measured cannot match a size"
-        );
-    }
 }

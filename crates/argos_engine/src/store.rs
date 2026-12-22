@@ -18,9 +18,9 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use argos_core::ports::{Artifact, ArtifactSink, Digest, PixelImage};
 use sha2::{Digest as _, Sha256};
 
+use crate::finding::{Artifact, ArtifactSink, ByteOffset, Digest, PixelImage};
 use crate::manifest::{
     ArtifactRecord, CoverageRecord, ExtentRecord, FragmentRecord, LostFileRecord, MANIFEST_FILE,
     Manifest, TriageAnnotation, TriageRecord, VolumeRecord,
@@ -259,7 +259,7 @@ impl Store {
                 deleted_unix: artifact.deleted.map(unix_seconds),
                 recovered_name: artifact.recovered_name.map(str::to_owned),
                 source_object: artifact.source_object,
-                parent_offset: artifact.parent.map(argos_core::ByteOffset::get),
+                parent_offset: artifact.parent.map(ByteOffset::get),
                 sha256,
                 standing: None,
                 same_size_neighbours: None,
@@ -345,7 +345,7 @@ impl Store {
                 deleted_unix: artifact.deleted.map(unix_seconds),
                 recovered_name: artifact.recovered_name.map(str::to_owned),
                 source_object: artifact.source_object,
-                parent_offset: artifact.parent.map(argos_core::ByteOffset::get),
+                parent_offset: artifact.parent.map(ByteOffset::get),
                 sha256: artifact.sha256.to_string(),
                 written: false,
                 triage_label: None,
@@ -415,11 +415,7 @@ impl Store {
     /// The artifact itself is already stored and recorded by then, so a caller
     /// that counts the failure and continues loses a thumbnail rather than
     /// evidence.
-    fn save_preview(
-        &mut self,
-        sha256: &argos_core::ports::Digest,
-        image: &PixelImage,
-    ) -> Result<(), ReportError> {
+    fn save_preview(&mut self, sha256: &Digest, image: &PixelImage) -> Result<(), ReportError> {
         let Some(index) = self.index_of(*sha256) else {
             return Ok(());
         };
@@ -505,11 +501,7 @@ impl ArtifactSink for Store {
         Ok(())
     }
 
-    fn preview(
-        &mut self,
-        sha256: &argos_core::ports::Digest,
-        image: &PixelImage,
-    ) -> Result<(), Self::Error> {
+    fn preview(&mut self, sha256: &Digest, image: &PixelImage) -> Result<(), Self::Error> {
         Self::save_preview(self, sha256, image)
     }
 }
@@ -837,11 +829,10 @@ fn over_white(channel: u32, alpha: u32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use argos_core::ports::PixelImage;
+    use crate::finding::PixelImage;
 
     #[cfg(unix)]
-    use super::Owner;
-    use super::{Handback, MAX_EDGE, encode, fit};
+    use super::{Handback, MAX_EDGE, Owner, encode, fit};
 
     #[test]
     fn no_owner_means_nothing_to_do() {

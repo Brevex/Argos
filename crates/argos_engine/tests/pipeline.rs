@@ -21,10 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use argos_core::ports::{Discard, ProgressSink, RunState, ScanEvent, Unit};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
+use argos_engine::finding::{
+    ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps,
+};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
-use argos_engine::{Finding, Medium, ScanConfig, ScanReport, ScanSession, Stages};
+use argos_engine::{
+    Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
+    Stages, Unit,
+};
 
 /// Chunk size used throughout: the configured minimum, so a few hundred
 /// kilobytes of fixture still exercises multi-chunk reading and the overlap.
@@ -1343,7 +1347,7 @@ fn restricting_the_range_restricts_what_is_found() {
         .workers(NonZeroUsize::new(2).expect("two workers"))
         .chunk_bytes(CHUNK)
         .min_long_side(0)
-        .range(argos_core::ByteOffset::new(CHUNK as u64)..)
+        .range(argos_engine::finding::ByteOffset::new(CHUNK as u64)..)
         .stages(Stages {
             filesystem: false,
             carving: true,
@@ -1438,10 +1442,20 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
 }
 
 #[test]
-fn a_name_is_never_reported_against_a_different_filesystem_object() {
-    use argos_core::{ByteOffset, ByteRange};
-    use argos_engine::Finding;
+fn confidence_orders_metadata_above_all_carving() {
+    let tiers = [
+        Confidence::PartialOrThumbnail,
+        Confidence::Reassembled,
+        Confidence::ContiguousCarve,
+        Confidence::JournalResidue,
+        Confidence::FsMetadata,
+    ];
+    assert!(tiers.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(tiers.iter().max(), Some(&Confidence::FsMetadata));
+}
 
+#[test]
+fn a_name_is_never_reported_against_a_different_filesystem_object() {
     // Two findings over identical extents: one named, one not, from different
     // objects. Merging them must not attach the name to the other's object.
     let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
@@ -1451,7 +1465,7 @@ fn a_name_is_never_reported_against_a_different_filesystem_object() {
         confidence: Confidence::FsMetadata,
         extents: extents.clone(),
         declared_size: Some(16),
-        timestamps: argos_core::Timestamps::default(),
+        timestamps: argos_engine::finding::Timestamps::default(),
         deleted: None,
         name: Some("IMG_4471.JPG".into()),
         source_object: Some(100),

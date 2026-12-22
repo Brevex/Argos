@@ -17,11 +17,11 @@
 //! here: its per-chunk CRC32 already makes a chance assembly impossible, and
 //! the structural validator verifies every one.
 
-use argos_core::Format;
-use argos_core::ports::PixelImage;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::finding::{Format, PixelImage};
 
 /// Largest image this module will decode.
 ///

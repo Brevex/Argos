@@ -5,7 +5,7 @@
 //! a thumbnail cache of hundreds of entries at one size to the pixel, and a
 //! few hundred camera frames among them.
 
-use argos_core::ports::Capture;
+use argos_engine::finding::Capture;
 use argos_engine::triage::{Evidence, Standing, standing};
 
 fn camera(taken: &str) -> Capture {

@@ -24,9 +24,9 @@
 
 use std::fmt::Write as _;
 
-use argos_core::ports::{Classifier, Decision, PixelImage, TriageLabel};
+use argos_engine::finding::PixelImage;
 use argos_engine::fixture::images::{Slice, sample};
-use argos_engine::triage::{self, Triage, features, screen};
+use argos_engine::triage::{self, Classifier, Decision, Triage, TriageLabel, features, screen};
 
 /// The label one image gets.
 fn verdict(image: &PixelImage) -> TriageLabel {

@@ -10,7 +10,7 @@
 //! be a second implementation of something the engine already decided
 //! (`A-SHELL-NO-DOMAIN`).
 
-use argos_core::ports::ScanEvent;
+use argos_engine::ScanEvent;
 use argos_engine::manifest::Manifest;
 use argos_ipc::dto;
 

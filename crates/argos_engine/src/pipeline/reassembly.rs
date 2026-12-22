@@ -19,6 +19,7 @@
 use std::ops::Range;
 
 use crate::carve::blocks;
+use crate::finding::Timestamps;
 
 use super::*;
 
@@ -563,7 +564,7 @@ pub(super) fn partial_prefixes(
                 confidence: Confidence::PartialOrThumbnail,
                 extents: Box::from([ByteRange::new(candidate.header, length)]),
                 declared_size: None,
-                timestamps: argos_core::Timestamps::default(),
+                timestamps: Timestamps::default(),
                 deleted: None,
                 name: None,
                 source_object: None,
@@ -586,7 +587,7 @@ fn finding_from_reassembly(broken: Broken, reassembly: &reassemble::Reassembly) 
         confidence: Confidence::Reassembled,
         extents: reassembly.extents.clone().into_boxed_slice(),
         declared_size: None,
-        timestamps: argos_core::Timestamps::default(),
+        timestamps: Timestamps::default(),
         deleted: None,
         name: None,
         source_object: None,

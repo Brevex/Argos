@@ -19,11 +19,10 @@
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, Confidence};
-
 use super::blocks::{self, BlockClass};
 use super::entropy;
 use super::reassemble::restart_points;
+use crate::finding::{ByteOffset, Confidence};
 
 /// Start of image.
 const MARKER_SOI: u8 = 0xD8;

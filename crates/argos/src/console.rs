@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use argos_core::ByteOffset;
-use argos_core::ports::{ProgressSink, RunState, ScanEvent, Unit};
+use argos_engine::finding::ByteOffset;
 use argos_engine::manifest::Manifest;
-use argos_engine::{ScanReport, ScanSession};
+use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, ScanSession, Unit};
 
 use crate::scan::Notice;
 
@@ -231,7 +230,7 @@ pub fn summarize(report: &ScanReport) {
             .triage
             .iter()
             .filter_map(|outcome| outcome.score)
-            .filter(|score| score.label == argos_core::ports::TriageLabel::Photograph)
+            .filter(|score| score.label == argos_engine::triage::TriageLabel::Photograph)
             .count();
         let near_duplicates = report
             .triage

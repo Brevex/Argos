@@ -4,14 +4,13 @@
 //! and in what order the evidence is trusted; it owns nothing about where the
 //! bytes come from, where the results go, or how progress is displayed. Those
 //! arrive as ports: an `impl Read + Seek` view of the medium, an
-//! [`ArtifactSink`](argos_core::ports::ArtifactSink) and a
-//! [`ProgressSink`](argos_core::ports::ProgressSink).
+//! [`ArtifactSink`](crate::finding::ArtifactSink) and a
+//! [`ProgressSink`].
 //!
 //! ```no_run
 //! # use std::io::Cursor;
 //! # fn demo(views: Vec<Cursor<Vec<u8>>>, len: u64) -> Result<(), Box<dyn std::error::Error>> {
-//! use argos_core::ports::Discard;
-//! use argos_engine::{Medium, ScanConfig, ScanSession};
+//! use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 //!
 //! let session = ScanSession::new(ScanConfig::default());
 //! let medium = Medium::new(views, len)?;
@@ -31,7 +30,7 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::error::Error;
 use std::fmt;
 
-use argos_core::ByteOffset;
+use crate::finding::{ByteOffset, Finding};
 
 pub mod carve;
 pub mod config;
@@ -39,11 +38,11 @@ pub mod finding;
 pub mod fs;
 pub mod manifest;
 pub mod store;
+pub mod triage;
 
 mod annotate;
 mod pipeline;
 mod session;
-pub mod triage;
 
 #[cfg(feature = "test-util")]
 pub mod fixture;
@@ -52,9 +51,10 @@ pub use annotate::TriageOutcome;
 pub use config::{
     DEFAULT_MIN_LONG_SIDE, DEFAULT_REASSEMBLY_BUDGET, ScanConfig, ScanConfigBuilder, Stages,
 };
-pub use finding::{CacheRun, Ceilings, Finding, ScanReport};
 pub use pipeline::Counter;
-pub use session::{Medium, ScanSession};
+pub use session::{
+    Ceilings, Discard, Medium, ProgressSink, RunState, ScanEvent, ScanReport, ScanSession, Unit,
+};
 
 /// Merges findings the way a scan does, for tests that need to drive the
 /// merge rules directly rather than through a whole medium.

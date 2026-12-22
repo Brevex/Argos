@@ -3,9 +3,7 @@
 
 use std::io::Cursor;
 
-use argos_core::fixture::MemDisk;
-use argos_core::{Lba, SectorRange, SectorSize};
-use argos_device::acquire;
+use argos_device::{Lba, MemDisk, SectorRange, SectorSize, acquire};
 
 const SECTOR: SectorSize = SectorSize::new(512);
 const SECTOR_BYTES: usize = 512;

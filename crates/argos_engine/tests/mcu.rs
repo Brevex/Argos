@@ -11,9 +11,9 @@
 mod decodes {
     use std::io::Cursor;
 
-    use argos_core::ByteOffset;
     use argos_engine::carve::Scratch;
     use argos_engine::carve::entropy::{self, ScanStop};
+    use argos_engine::finding::ByteOffset;
     use argos_engine::fixture::images::{Disk, Jpeg, photo_jpeg, truncated};
 
     fn scan_of(bytes: &[u8]) -> entropy::ScanOutcome {
@@ -228,9 +228,9 @@ mod equivalence {
     use std::io::Cursor;
     use std::path::Path;
 
-    use argos_core::ByteOffset;
     use argos_engine::carve::Scratch;
     use argos_engine::carve::entropy::{self, ScanOutcome};
+    use argos_engine::finding::ByteOffset;
     use argos_engine::fixture::images::{
         Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
         with_flipped_byte,

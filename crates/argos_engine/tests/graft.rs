@@ -7,8 +7,8 @@
 
 use std::io::Cursor;
 
-use argos_core::Confidence;
 use argos_engine::carve::graft::{self, Reference};
+use argos_engine::finding::Confidence;
 use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use.

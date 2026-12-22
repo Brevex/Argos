@@ -7,12 +7,14 @@ pub mod images;
 pub mod volumes;
 
 use std::io::{Read, Seek};
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use argos_core::ports::{Artifact, ArtifactSink, Digest, ProgressSink, ScanEvent};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
+use crate::finding::{
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Format, Stage,
+    Timestamps,
+};
+use crate::session::{ProgressSink, ScanEvent};
 
 /// One artifact as a [`Collector`] received it: provenance plus the bytes.
 #[derive(Clone, PartialEq, Eq)]
@@ -38,7 +40,7 @@ pub struct Collected {
     /// Parent candidate, for embedded thumbnails.
     pub parent: Option<ByteOffset>,
     /// What the picture records about itself and its camera.
-    pub capture: argos_core::ports::Capture,
+    pub capture: Capture,
     /// The bytes the sink was handed.
     pub bytes: Vec<u8>,
 }

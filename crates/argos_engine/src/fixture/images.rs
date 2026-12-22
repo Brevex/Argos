@@ -12,10 +12,11 @@
 //!   that grades the rules is fixed by its seeds, disjoint from the ones their
 //!   thresholds were derived over (A-EVAL-GATED).
 
-use argos_core::ports::{PixelImage, TriageLabel};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 use crate::carve::PNG_SIGNATURE;
+use crate::finding::{ByteOffset, ByteRange, PixelImage};
+use crate::triage::TriageLabel;
 
 /// A synthetic baseline JPEG, configurable enough to exercise every branch of
 /// the validator: restart markers, EXIF thumbnails, progressive-style extra
@@ -578,7 +579,7 @@ pub struct Fragmented {
     pub image: Vec<u8>,
     /// Where each fragment landed, in file order — the answer a reassembly
     /// has to arrive at.
-    pub extents: Vec<argos_core::ByteRange>,
+    pub extents: Vec<ByteRange>,
     /// The composed disk.
     pub disk: Vec<u8>,
 }
@@ -618,8 +619,6 @@ impl Fragmented {
 /// Panics if the fragments do not fit, overlap, or if `starts` is empty.
 #[must_use]
 pub fn fragmented(len: usize, image: &[u8], starts: &[usize], block: usize) -> Fragmented {
-    use argos_core::{ByteOffset, ByteRange};
-
     assert!(!starts.is_empty(), "a fragmented layout needs a start");
     assert!(block > 0, "the block size must be positive");
     for &start in starts {
@@ -969,7 +968,7 @@ impl SparseDisk {
     ///
     /// Panics if an extent runs past the end of the medium — a fixture bug.
     #[must_use]
-    pub fn read_extents(&self, extents: &[argos_core::ByteRange]) -> Vec<u8> {
+    pub fn read_extents(&self, extents: &[ByteRange]) -> Vec<u8> {
         let mut out = Vec::new();
         for extent in extents {
             let len = usize::try_from(extent.len).expect("fixture extent lengths fit usize");
@@ -1071,7 +1070,7 @@ pub struct Planted {
     pub image: Vec<u8>,
     /// Where each fragment landed, in file order — the answer a reassembly has
     /// to arrive at.
-    pub extents: Vec<argos_core::ByteRange>,
+    pub extents: Vec<ByteRange>,
     /// The composed medium.
     pub disk: SparseDisk,
 }
@@ -1102,8 +1101,6 @@ impl Planted {
 /// Panics if the fragments do not fit, overlap, or if `starts` is empty.
 #[must_use]
 pub fn planted(len: u64, image: &[u8], starts: &[u64], block: u64) -> Planted {
-    use argos_core::{ByteOffset, ByteRange};
-
     assert!(!starts.is_empty(), "a planted layout needs a start");
     assert!(block > 0, "the block size must be positive");
     for &start in starts {

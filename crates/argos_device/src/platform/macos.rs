@@ -24,15 +24,11 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use argos_core::ports::{Geometry, ReadError};
-use argos_core::{Lba, SectorSize};
-
 use crate::class::{self, TrimState};
 use crate::device::DeviceError;
 use crate::disks::{NodeInfo, Overlap, is_own_share};
 use crate::inventory::{DeviceInfo, MountPoint};
-use crate::mount;
-use crate::naming;
+use crate::{DeviceClass, Geometry, Lba, ReadError, SectorSize, mount, naming};
 
 /// `DKIOCGETBLOCKSIZE`: writes the logical block size into a `u32`.
 ///
@@ -161,8 +157,7 @@ impl Native {
                      against the geometry",
                     self.geometry.sector_size
                 )
-            })
-            .get();
+            });
 
         // The raw node reads unbuffered but, unlike `O_DIRECT`, asks nothing
         // of the buffer's alignment — only that offset and length are whole
@@ -234,7 +229,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
             // Both need the device open, which needs privileges enumeration
             // must not demand.
             capacity_bytes: None,
-            class: argos_core::ports::DeviceClass::Unknown,
+            class: DeviceClass::Unknown,
             trim: TrimState::Unknown,
             model: None,
         });

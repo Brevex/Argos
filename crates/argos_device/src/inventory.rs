@@ -45,8 +45,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use argos_core::ports::DeviceClass;
-
+use crate::DeviceClass;
 use crate::class::TrimState;
 use crate::naming::NodeKind;
 
@@ -222,7 +221,7 @@ fn platform_shadow_copies() -> Vec<ShadowCopy> {
 mod tests {
     use std::path::PathBuf;
 
-    use argos_core::ports::DeviceClass;
+    use crate::DeviceClass;
 
     use super::{DeviceInfo, MountPoint, list, shadow_copies, shadow_copy_index, shadow_copy_path};
     use crate::class::TrimState;

@@ -25,7 +25,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 pub mod apfs;
 pub mod btrfs;
@@ -33,9 +33,6 @@ pub mod ext4;
 pub mod fat;
 pub mod ntfs;
 pub mod volumes;
-
-/// Recovered-metadata timestamps are shared domain vocabulary.
-pub use argos_core::Timestamps;
 
 /// Filesystem family a volume or finding belongs to.
 ///

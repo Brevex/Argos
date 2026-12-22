@@ -1,8 +1,9 @@
 use std::io::Cursor;
 use std::time::Instant;
 
-use argos_core::ports::{Artifact, ArtifactSink, Digest};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage};
+use argos_engine::finding::{
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Confidence, Digest, Format, Stage,
+};
 use argos_engine::manifest::{self, ExtentRecord};
 use argos_engine::store::{Store, Summary};
 
@@ -23,8 +24,8 @@ fn digest(hex: &str) -> Digest {
 
 /// Nothing recorded about the camera: these tests are about the store, and a
 /// borrowed default keeps every one of them from naming a field it ignores.
-static NO_CAPTURE: std::sync::LazyLock<argos_core::ports::Capture> =
-    std::sync::LazyLock::new(argos_core::ports::Capture::default);
+static NO_CAPTURE: std::sync::LazyLock<argos_engine::finding::Capture> =
+    std::sync::LazyLock::new(argos_engine::finding::Capture::default);
 
 fn artifact(extents: &[ByteRange], length: u64, sha256: Digest) -> Artifact<'_> {
     Artifact {
@@ -35,7 +36,7 @@ fn artifact(extents: &[ByteRange], length: u64, sha256: Digest) -> Artifact<'_> 
         length,
         expected_length: None,
         sha256,
-        timestamps: argos_core::Timestamps::default(),
+        timestamps: argos_engine::finding::Timestamps::default(),
         deleted: None,
         recovered_name: None,
         source_object: None,
@@ -81,7 +82,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     png.recovered_name = Some("holiday.png");
     png.source_object = Some(77);
     png.expected_length = Some(6);
-    png.timestamps = argos_core::Timestamps {
+    png.timestamps = argos_engine::finding::Timestamps {
         created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)),
         modified: None,
     };

@@ -15,8 +15,8 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use argos_core::Stage;
-use argos_core::ports::{ScanEvent, Unit};
+use argos_engine::finding::Stage;
+use argos_engine::{ScanEvent, Unit};
 
 /// Environment variable that turns the trace on.
 const ARGOS_TRACE: &str = "ARGOS_TRACE";

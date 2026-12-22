@@ -11,7 +11,7 @@
 //! decisions are tested everywhere rather than only on the OS that produced
 //! them.
 
-use argos_core::ports::DeviceClass;
+use crate::DeviceClass;
 
 /// Class of a medium from Linux's sysfs `queue/rotational` flag.
 ///
@@ -77,11 +77,10 @@ pub fn expects_deleted_content(class: DeviceClass, trim: TrimState) -> bool {
         // TRIM is the default nearly everywhere and silence is not evidence
         // it is off.
         DeviceClass::Ssd => trim == TrimState::Disabled,
-        // No class, or a class this build has never heard of — `DeviceClass`
-        // is `#[non_exhaustive]`. Discard support is then the only evidence
-        // there is, and a medium that accepts discard is one whose controller
-        // can erase behind a delete.
-        DeviceClass::Unknown | _ => trim != TrimState::Enabled,
+        // No class. Discard support is then the only evidence there is, and a
+        // medium that accepts discard is one whose controller can erase behind
+        // a delete.
+        DeviceClass::Unknown => trim != TrimState::Enabled,
     }
 }
 
@@ -122,7 +121,7 @@ impl std::fmt::Display for TrimState {
 
 #[cfg(test)]
 mod tests {
-    use argos_core::ports::DeviceClass;
+    use crate::DeviceClass;
 
     use super::{
         TrimState, expects_deleted_content, from_rotational, from_seek_penalty, from_solid_state,

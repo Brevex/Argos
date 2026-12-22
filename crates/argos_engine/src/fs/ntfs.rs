@@ -16,10 +16,11 @@
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
-
-use super::{DeletedFile, FsError, FsKind, Timestamps};
-use super::{each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
+use super::{
+    DeletedFile, FsError, FsKind, Timestamps, each_once, read_at, u16_le, u32_le, u64_le,
+    utf16le_name,
+};
+use crate::finding::{ByteOffset, ByteRange, Confidence};
 
 /// OEM id at byte 3 of an NTFS boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";

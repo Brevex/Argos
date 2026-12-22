@@ -11,12 +11,10 @@ use std::convert::Infallible;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 
-use argos_core::ports::Discard;
-use argos_core::ports::{
-    Classifier, Decision, ModelIdentity, PixelImage, TriageLabel, TriageScore,
-};
+use argos_engine::finding::PixelImage;
 use argos_engine::fixture::{Collected, Collector};
-use argos_engine::{Medium, ScanConfig, ScanReport, ScanSession};
+use argos_engine::triage::{Classifier, Decision, ModelIdentity, TriageLabel, TriageScore};
+use argos_engine::{Discard, Medium, ScanConfig, ScanReport, ScanSession};
 
 const CHUNK: usize = argos_engine::config::MIN_CHUNK_BYTES;
 

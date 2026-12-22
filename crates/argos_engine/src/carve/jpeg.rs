@@ -12,10 +12,8 @@
 
 use std::io::{Read, Seek};
 
-use argos_core::ByteOffset;
-
-use super::Bytes;
-use super::{CarveError, Scratch, Thumbnail, Verdict};
+use super::{Bytes, CarveError, Scratch, Thumbnail, Verdict};
+use crate::finding::ByteOffset;
 
 /// Marker codes from ITU-T T.81, Table B.1. Only the codes the state machine
 /// branches on are named; `SOF` variants are matched as a range.
@@ -273,7 +271,7 @@ pub mod exif {
     //! before use; the walk visits at most two IFDs, so a crafted chain cannot
     //! loop.
 
-    use argos_core::ports::Capture;
+    use crate::finding::Capture;
 
     /// TIFF byte-order marks. Source: TIFF 6.0 §2.
     const BYTE_ORDER_LE: [u8; 2] = *b"II";

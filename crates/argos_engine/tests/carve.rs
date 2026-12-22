@@ -4,8 +4,8 @@
 
 use std::io::Cursor;
 
-use argos_core::{ByteOffset, Confidence, Format};
 use argos_engine::carve::{Carver, Finding, Scratch, Verdict, jpeg};
+use argos_engine::finding::{ByteOffset, Confidence, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_payload, png, truncated, with_flipped_byte, with_u16_be, with_u32_be,
     zero_filled,

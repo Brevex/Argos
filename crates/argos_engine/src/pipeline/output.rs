@@ -12,6 +12,7 @@
 //! difference is three passes of the head per artifact against one.
 
 use super::*;
+use crate::finding::Capture;
 use crate::triage::Evidence;
 
 /// Largest artifact the read buffer keeps its capacity for between findings.
@@ -44,7 +45,7 @@ pub struct Measured {
     /// bytes are worthless.
     pub pixels: Option<(u32, u32)>,
     /// What the picture records about itself and its camera.
-    pub capture: argos_core::ports::Capture,
+    pub capture: Capture,
 }
 
 /// Measures the picture `bytes` holds.

@@ -16,14 +16,12 @@
 
 use std::io::{Read, Seek};
 
-use argos_core::{ByteOffset, ByteRange};
-
 use super::apfs::Apfs;
-use super::btrfs;
 use super::ext4::{Ext4, SUPERBLOCK_OFFSET};
 use super::fat::Fat;
 use super::ntfs::{self, Ntfs};
-use super::{Anchor, FsError, FsKind, Origin, Volume, read_at, u16_le, u32_le, u64_le};
+use super::{Anchor, FsError, FsKind, Origin, Volume, btrfs, read_at, u16_le, u32_le, u64_le};
+use crate::finding::{ByteOffset, ByteRange};
 
 /// MBR boot signature at offset 510. Source: classic PC/AT layout.
 const MBR_BOOT_SIG: u16 = 0xAA55;

@@ -5,7 +5,7 @@
 //! separates re-encodings would decide the same image twice. Both are
 //! measured here on generated images.
 
-use argos_core::ports::PixelImage;
+use argos_engine::finding::PixelImage;
 use argos_engine::fixture::images::{Slice, sample};
 use argos_engine::triage::{NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
 

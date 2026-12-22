@@ -25,32 +25,28 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
+use sha2::{Digest as _, Sha256};
+
+use crate::ScanError;
 use crate::carve::reassemble::{self, Assembled, Broken};
+use crate::carve::{Candidate, Detector, Scratch, Verdict};
+use crate::config::{CHUNK_OVERLAP_BYTES, ScanConfig};
+use crate::finding::{
+    self, Artifact, ArtifactSink, ByteOffset, ByteRange, Confidence, Digest, Finding, Format, Stage,
+};
+use crate::fs::{DeletedFile, FsKind, Volume, volumes};
+use crate::session::{Control, Medium, ProgressSink, ScanEvent, ScanReport, Unit};
+use crate::triage::{self, Classifier};
 
 mod carving;
 mod filesystem;
 mod output;
 mod reassembly;
 
-use crate::carve::{Candidate, Detector, Scratch, Verdict};
-use argos_core::ports::{
-    Artifact, ArtifactSink, Classifier, Digest, ProgressSink, ScanEvent, Unit,
-};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage};
-
 use carving::carve;
 use filesystem::recover_filesystems;
 use output::emit;
 use reassembly::{Reassembling, partial_prefixes, reassemble_broken};
-use sha2::{Digest as _, Sha256};
-
-use crate::ScanError;
-use crate::config::{CHUNK_OVERLAP_BYTES, ScanConfig};
-use crate::finding;
-use crate::finding::{Finding, ScanReport};
-use crate::fs::{DeletedFile, FsKind, Volume, volumes};
-use crate::session::{Control, Medium};
-use crate::triage;
 
 /// Bytes re-read individually when a whole chunk fails to read, so damage is
 /// reported at this granularity instead of a whole chunk's worth.
@@ -501,12 +497,12 @@ where
 fn same_size_neighbours(emitted: &[crate::annotate::Emitted]) -> Vec<u32> {
     let entries: Vec<_> = emitted
         .iter()
-        .map(|item| crate::finding::Entry {
+        .map(|item| triage::Entry {
             offset: item.offset,
             pixels: item.pixels,
         })
         .collect();
-    crate::finding::runs(&entries)
+    triage::runs(&entries)
 }
 
 /// The artifacts that sat among same-sized neighbours, named for the manifest.
@@ -514,15 +510,12 @@ fn same_size_neighbours(emitted: &[crate::annotate::Emitted]) -> Vec<u32> {
 /// Only those: an artifact belonging to no run has nothing to say here, and
 /// saying zero about it would put a fact in the manifest that the medium never
 /// stated.
-fn cache_runs(
-    emitted: &[crate::annotate::Emitted],
-    neighbours: &[u32],
-) -> Vec<crate::finding::CacheRun> {
+fn cache_runs(emitted: &[crate::annotate::Emitted], neighbours: &[u32]) -> Vec<triage::CacheRun> {
     emitted
         .iter()
         .zip(neighbours)
         .filter_map(|(item, &neighbours)| {
-            (neighbours > 0).then_some(crate::finding::CacheRun {
+            (neighbours > 0).then_some(triage::CacheRun {
                 sha256: item.sha256,
                 neighbours,
             })

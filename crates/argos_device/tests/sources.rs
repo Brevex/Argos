@@ -8,10 +8,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write as _};
 
-use argos_core::fixture::MemDisk;
-use argos_core::ports::DeviceClass;
-use argos_core::{Lba, SectorSize};
-use argos_device::{BlockReader, Device, ImageSource};
+use argos_device::{BlockReader, Device, DeviceClass, ImageSource, Lba, MemDisk, SectorSize};
 
 const SECTOR: SectorSize = SectorSize::new(512);
 

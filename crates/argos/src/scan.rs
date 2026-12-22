@@ -4,7 +4,7 @@
 //! `--serve`, where stdout *is* the JSON-RPC protocol and a stray byte on it
 //! corrupts the stream. So nothing here prints. What a scan has to say about
 //! itself arrives through [`Notice`] and the
-//! [`ProgressSink`](argos_core::ports::ProgressSink); what it produced is
+//! [`ProgressSink`](argos_engine::ProgressSink); what it produced is
 //! the returned [`Finished`].
 //!
 //! Keeping one driver rather than two is what makes `A-CLI-FIRST` checkable:
@@ -32,12 +32,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use argos_core::ports::{Digest, ProgressSink, ScanEvent, Unit};
-use argos_core::{ByteOffset, Stage};
 use argos_engine::carve::graft::Reference;
-use argos_engine::manifest;
+use argos_engine::finding::{ByteOffset, Digest, Stage};
 use argos_engine::store::{Handback, Owner, Store, Summary, unix_seconds};
-use argos_engine::{Counter, Medium, ScanConfig, ScanReport, ScanSession, Stages};
+use argos_engine::{
+    Counter, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession, Stages, Unit,
+    manifest,
+};
 
 use crate::medium;
 

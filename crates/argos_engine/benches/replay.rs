@@ -36,9 +36,9 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use argos_core::{ByteOffset, Format};
 use argos_engine::carve::reassemble::{self, Broken, Cost, Limits};
 use argos_engine::carve::{Scratch, blocks};
+use argos_engine::finding::{ByteOffset, Format};
 
 /// Fragment grid the search steps on, and the medium's allocation unit.
 const BLOCK: usize = blocks::BLOCK_BYTES;

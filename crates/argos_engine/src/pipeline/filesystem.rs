@@ -5,6 +5,7 @@
 //! anything that has to re-derive those facts from the bytes.
 
 use super::*;
+use crate::finding::Timestamps;
 use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
@@ -330,7 +331,7 @@ fn name_from_index_slack<V: Read + Seek>(
                 let finding = &mut found[index];
                 if finding.name.is_none() && finding.source_object == Some(at.get()) {
                     finding.name = Some(ghost.name.clone().into_boxed_str());
-                    if finding.timestamps == argos_core::Timestamps::default() {
+                    if finding.timestamps == Timestamps::default() {
                         finding.timestamps = ghost.timestamps;
                     }
                 }

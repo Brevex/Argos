@@ -23,10 +23,9 @@
 
 use std::fmt::Write as _;
 
-use argos_core::ByteOffset;
-use argos_core::Format;
 use argos_engine::carve::Scratch;
 use argos_engine::carve::reassemble::{self, Candidate, Cost, Limits};
+use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
 };

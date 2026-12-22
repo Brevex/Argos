@@ -27,13 +27,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use argos_core::ports::ScanEvent;
+use argos_engine::ScanEvent;
 use argos_ipc::dto;
 use argos_ipc::wire::Notification;
 
-use super::Wire;
 use super::trace::Trace;
-use super::translate;
+use super::{Wire, translate};
 
 /// Shortest interval between two cumulative notifications.
 ///
@@ -258,8 +257,8 @@ impl Pacer {
 
 #[cfg(test)]
 mod tests {
-    use argos_core::ports::Unit;
-    use argos_core::{ByteOffset, ByteRange, Stage};
+    use argos_engine::Unit;
+    use argos_engine::finding::{ByteOffset, ByteRange, Stage};
 
     use super::{Outgoing, Pending};
 

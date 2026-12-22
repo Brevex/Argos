@@ -33,10 +33,8 @@
 
 use std::io::{Read, Seek};
 
-use argos_core::ByteOffset;
-
-use super::Bytes;
-use super::{CarveError, Scratch};
+use super::{Bytes, CarveError, Scratch};
+use crate::finding::ByteOffset;
 
 /// Components a frame may declare.
 ///

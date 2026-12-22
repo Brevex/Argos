@@ -4,18 +4,17 @@
 //! "recovered" means the extents Argos claims hold exactly the bytes that were
 //! planted — not merely that something decoded.
 
-use argos_core::Format;
-use argos_core::{ByteOffset, ByteRange};
 use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::{BlockClass, classify};
 use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+use argos_engine::finding::{ByteOffset, ByteRange, Format};
 use argos_engine::fixture::images::{Disk, Fragmented, Jpeg, fragmented, photo_jpeg};
 
 /// Block size the fixtures fragment on: the reassembly search grid.
 const BLOCK: usize = argos_engine::carve::blocks::BLOCK_BYTES;
 
 /// Reads an extent out of a fixture disk.
-fn extent_bytes(disk: &[u8], extent: argos_core::ByteRange) -> &[u8] {
+fn extent_bytes(disk: &[u8], extent: argos_engine::finding::ByteRange) -> &[u8] {
     let start = usize::try_from(extent.start.get()).expect("fixture offsets fit usize");
     let len = usize::try_from(extent.len).expect("fixture lengths fit usize");
     &disk[start..start + len]

@@ -23,10 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
-
-use super::{DeletedFile, FsError, FsKind, Timestamps};
-use super::{read_at, u16_le, u32_le, u64_le};
+use super::{DeletedFile, FsError, FsKind, Timestamps, read_at, u16_le, u32_le, u64_le};
+use crate::finding::{ByteOffset, ByteRange, Confidence};
 
 /// Superblock magic (`_BHRfS_M`), at offset 64. Source: btrfs on-disk format.
 const SUPERBLOCK_MAGIC: u64 = 0x4D5F_5366_5248_425F;

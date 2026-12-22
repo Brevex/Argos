@@ -6,7 +6,7 @@
 
 use std::io::Cursor;
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXT4_BLOCK,
     FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR, apfs_container, apfs_cyclic_tree,

@@ -10,12 +10,11 @@
 
 use std::io::{Read, Seek};
 
-use argos_core::ByteOffset;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use super::Bytes;
-use super::{CarveError, Scratch, Verdict};
+use super::{Bytes, CarveError, Scratch, Verdict};
+use crate::finding::ByteOffset;
 
 /// Largest chunk data length the spec allows (2^31 − 1). Source: ISO 15948
 /// §5.3: "length … must not exceed 2^31 − 1 bytes".

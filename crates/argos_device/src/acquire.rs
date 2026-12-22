@@ -11,8 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Seek, SeekFrom, Write};
 
-use argos_core::ports::BlockSource;
-use argos_core::{Lba, SectorRange, SectorSize};
+use crate::{BlockSource, Lba, SectorRange, SectorSize};
 
 /// Sectors per read during the sweep pass. 128 sectors is 64 KiB at 512-byte
 /// sectors: large enough to stream a healthy HDD near platter speed, small enough
@@ -425,7 +424,7 @@ where
                              the sweep already wrote it"
                         )
                     });
-                    dest.seek(SeekFrom::Start(offset.get()))?;
+                    dest.seek(SeekFrom::Start(offset))?;
                     dest.write_all(sector_buf)?;
                 }
                 Err(_) => push_merged(&mut unreadable, sector),

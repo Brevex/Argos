@@ -5,6 +5,7 @@
 //! becomes a contiguous-carve finding.
 
 use super::*;
+use crate::finding::Timestamps;
 
 /// Drives every signature hit through its format's state machine.
 ///
@@ -159,7 +160,7 @@ fn validate_one<V: Read + Seek>(
             confidence: Confidence::ContiguousCarve,
             extents: Box::from([ByteRange::new(candidate.offset, length)]),
             declared_size: None,
-            timestamps: argos_core::Timestamps::default(),
+            timestamps: Timestamps::default(),
             deleted: None,
             name: None,
             source_object: None,
@@ -175,7 +176,7 @@ fn validate_one<V: Read + Seek>(
             confidence: Confidence::PartialOrThumbnail,
             extents: Box::from([ByteRange::new(thumb.offset, length)]),
             declared_size: None,
-            timestamps: argos_core::Timestamps::default(),
+            timestamps: Timestamps::default(),
             deleted: None,
             name: None,
             source_object: None,

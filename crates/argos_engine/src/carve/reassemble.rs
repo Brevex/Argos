@@ -22,15 +22,13 @@
 //! than on the medium having stored them side by side. The exact extent list
 //! is recorded so the result is reproducible (A-PROVENANCE).
 //!
-//! [`Confidence::Reassembled`]: argos_core::Confidence
+//! [`Confidence::Reassembled`]: crate::finding::Confidence
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, ByteRange, Format};
-
 use super::blocks::{self, BlockProfile};
-use super::decode;
-use super::{CarveError, Scratch, Verdict};
+use super::{CarveError, Scratch, Verdict, decode};
+use crate::finding::{ByteOffset, ByteRange, Format};
 
 /// Granularity of a fragment boundary.
 ///

@@ -17,11 +17,10 @@
 /// These fixtures are hundreds of megabytes, generated per byte read rather
 /// than held ([`SparseDisk`]), so the distances are the ones a disk produces.
 mod recovery {
-    use argos_core::ByteOffset;
-    use argos_core::Format;
     use argos_engine::carve::Scratch;
     use argos_engine::carve::blocks::classify;
     use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::finding::{ByteOffset, Format};
     use argos_engine::fixture::images::{Planted, SparseDisk, photo_jpeg, planted};
 
     /// Fragment grid the fixtures and the search share.
@@ -55,7 +54,7 @@ mod recovery {
     /// Decoy candidates carry it so they are offered to the walk exactly as the
     /// filler blocks of a real medium would be.
     fn filler_profile(disk: &SparseDisk, at: u64) -> argos_engine::carve::blocks::BlockProfile {
-        let block = argos_core::ByteRange::new(ByteOffset::new(at), BLOCK);
+        let block = argos_engine::finding::ByteRange::new(ByteOffset::new(at), BLOCK);
         classify(&disk.read_extents(&[block]))
     }
 
@@ -254,11 +253,10 @@ mod recovery {
 mod walk_cost {
     use std::time::Instant;
 
-    use argos_core::Format;
-    use argos_core::{ByteOffset, ByteRange};
     use argos_engine::carve::Scratch;
     use argos_engine::carve::blocks::classify;
     use argos_engine::carve::reassemble::{self, Broken, Candidate, Limits};
+    use argos_engine::finding::{ByteOffset, ByteRange, Format};
     use argos_engine::fixture::images::{Fragmented, fragmented, photo_jpeg};
 
     /// Block size the fixtures fragment on: the reassembly search grid.

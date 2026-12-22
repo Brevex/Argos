@@ -28,11 +28,140 @@
 //! is off by default, and still records every artifact it omits.
 
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt;
 
-use argos_core::ports::{
-    Capture, Classifier, Decision, ModelIdentity, PixelImage, TriageLabel, TriageScore,
-};
+use crate::finding::{Capture, Digest, PixelImage};
+
+/// What triage concluded an image most likely is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TriageLabel {
+    /// A user photograph — what a recovery of personal images is looking for.
+    Photograph,
+    /// A synthetic asset: icon, sprite, UI chrome, web-cache graphic.
+    SyntheticAsset,
+    /// Neither signal was strong enough to say. Presented, never hidden.
+    Ambiguous,
+}
+
+impl fmt::Display for TriageLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Photograph => "photograph",
+            Self::SyntheticAsset => "synthetic-asset",
+            Self::Ambiguous => "ambiguous",
+        };
+        f.write_str(name)
+    }
+}
+
+/// What settled a label.
+///
+/// Named rather than scored. A deterministic rule either fired or it did not,
+/// and attaching a probability to that would be a number with nothing behind
+/// it — the classifier does not estimate a likelihood, so it must not report
+/// one. What an examiner can act on is *which* property decided, because that
+/// is checkable against the image in front of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Decision {
+    /// Meaningful transparency. Photographs are opaque; alpha is authoring.
+    Transparency,
+    /// Too few distinct colours and luminance levels for a sensor's output.
+    Palette,
+    /// Long runs of byte-identical neighbours: flat fills and drawn edges.
+    FlatFill,
+    /// A high-frequency floor over the whole frame, which is what a sensor and
+    /// a quantizer leave behind and drawn art does not.
+    SensorTexture,
+    /// No rule fired either way.
+    Inconclusive,
+}
+
+impl fmt::Display for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Transparency => "transparency",
+            Self::Palette => "palette",
+            Self::FlatFill => "flat-fill",
+            Self::SensorTexture => "sensor-texture",
+            Self::Inconclusive => "inconclusive",
+        };
+        f.write_str(name)
+    }
+}
+
+/// A classifier's opinion of one image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriageScore {
+    /// What the image most likely is.
+    pub label: TriageLabel,
+    /// The property that settled it.
+    pub decided_by: Decision,
+}
+
+/// Identity of the decision procedure behind a classifier, for the manifest.
+///
+/// A scan records exactly what labelled it, so a result can be reproduced with
+/// the same rules and nothing else (A-MODEL-PINNED). With no model file there
+/// is no file hash to pin; what is pinned instead is the version of the rules,
+/// which lives in the source tree the binary was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelIdentity {
+    /// Human-readable version of the decision procedure.
+    pub version: &'static str,
+}
+
+/// Scores decoded images: photograph vs synthetic asset.
+///
+/// The engine consults a classifier only after artifacts are persisted and
+/// hashed; everything a classifier returns is an annotation on an existing
+/// record. `None` means "no opinion" and leaves the artifact unscored — it is
+/// never a reason to drop one (A-TRIAGE-NOT-VERDICT).
+pub trait Classifier {
+    /// What scoring fails with.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Identity of the decision procedure behind this classifier, when there
+    /// is one.
+    fn model(&self) -> Option<ModelIdentity>;
+
+    /// Scores a batch of images, one answer per image in order.
+    ///
+    /// The batch is the unit because the engine scores a whole scan's
+    /// artifacts at once, after every one of them is stored and hashed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the classifier itself breaks, not on a property of any
+    /// image. Per-image "no opinion" is `Ok(None)`.
+    fn score_batch(
+        &mut self,
+        images: &[PixelImage],
+    ) -> Result<Vec<Option<TriageScore>>, Self::Error>;
+}
+
+/// The null classifier: no opinion, every artifact left as it is.
+///
+/// It is what names the classifier type of a scan that has none, so a run with
+/// triage disabled goes through the same path as one with it and reports
+/// everything, unscored (A-TRIAGE-NOT-VERDICT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcceptAll;
+
+impl Classifier for AcceptAll {
+    type Error = Infallible;
+
+    fn model(&self) -> Option<ModelIdentity> {
+        None
+    }
+
+    fn score_batch(
+        &mut self,
+        images: &[PixelImage],
+    ) -> Result<Vec<Option<TriageScore>>, Self::Error> {
+        Ok(vec![None; images.len()])
+    }
+}
 
 /// Version of the decision procedure, recorded in every manifest it labels.
 ///
@@ -655,4 +784,167 @@ pub fn standing(evidence: &Evidence) -> Standing {
         return Standing::PhotographSized;
     }
     Standing::Unremarkable
+}
+
+/// Artifacts that must share dimensions in a row before the run is a cache.
+///
+/// Two pictures of one size are a coincidence and three are a set; a cache
+/// holds hundreds. The threshold sits low enough to catch a small one and high
+/// enough that a burst of photographs from one camera — which vary in
+/// orientation, and whose sizes therefore alternate — never reaches it.
+const MIN_RUN: usize = 8;
+
+/// How far apart two entries of one cache may sit and still be one run.
+///
+/// Entries of a cache file are consecutive; the slack is for the records
+/// between them and for entries a scan could not recover.
+const MAX_GAP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// One artifact, as this pass needs to see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Where the artifact starts on the medium.
+    pub offset: u64,
+    /// Its decoded dimensions, when it decoded.
+    pub pixels: Option<(u32, u32)>,
+}
+
+/// One artifact found among same-sized neighbours, and how many there were.
+///
+/// A desktop or a phone keeps previews of every picture it has shown, in one
+/// file, written once. That file survives long after the photographs it
+/// describes are overwritten, so a recovery of a used disk turns up far more
+/// cache entries than photographs — and each one looks, on its own, exactly
+/// like a small photograph, because that is what it is a copy of.
+///
+/// What gives a cache away is not any one entry but the run: a cache writes
+/// one size, so its entries share dimensions to the pixel and sit next to each
+/// other. Measured on a 1 TB disk of ten years' use, 51 of 60 artifacts within
+/// four megabytes of one offset were exactly 256x192.
+///
+/// Naming it is what stops the report from presenting a preview of a lost
+/// photograph as the photograph (`A-CONFIDENCE-HONEST`). Nothing here removes
+/// or reclassifies anything: it counts neighbours and says how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheRun {
+    /// Content hash of the artifact, which is how a manifest is told.
+    pub sha256: Digest,
+    /// How many artifacts of identical dimensions the run held, this one
+    /// included. A large number is a thumbnail cache; there is no size at
+    /// which it becomes a verdict about any single picture.
+    pub neighbours: u32,
+}
+
+/// How many same-sized neighbours each entry was found among, by position.
+///
+/// One answer per entry, in the order they were given: the size of the run the
+/// entry belongs to, or zero for an entry that belongs to none. Answering by
+/// position rather than by digest is what lets a caller pair the counts back
+/// with the artifacts it passed in without searching for each one.
+///
+/// `entries` are expected in medium order, which is the order the report stage
+/// produces them in.
+pub(crate) fn runs(entries: &[Entry]) -> Vec<u32> {
+    let mut found = vec![0_u32; entries.len()];
+    let mut start = 0;
+    while start < entries.len() {
+        let Some(pixels) = entries[start].pixels else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < entries.len()
+            && entries[end].pixels == Some(pixels)
+            && entries[end].offset.saturating_sub(entries[end - 1].offset) <= MAX_GAP_BYTES
+        {
+            end += 1;
+        }
+        let length = end - start;
+        if length >= MIN_RUN {
+            let size = u32::try_from(length).unwrap_or(u32::MAX);
+            found[start..end].fill(size);
+        }
+        start = end;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, MIN_RUN, runs};
+
+    fn entry(offset: u64, pixels: Option<(u32, u32)>) -> Entry {
+        Entry { offset, pixels }
+    }
+
+    #[test]
+    fn a_run_of_identical_sizes_is_named_with_its_length() {
+        // The shape measured on a real disk: a stretch of one size, packed.
+        let entries: Vec<_> = (0..40)
+            .map(|index| entry(1_000_000 + index * 8_000, Some((256, 192))))
+            .collect();
+        assert_eq!(
+            runs(&entries),
+            vec![40; 40],
+            "every entry of the run is named"
+        );
+    }
+
+    #[test]
+    fn a_handful_of_one_size_is_not_a_cache() {
+        let entries: Vec<_> = (0..MIN_RUN as u64 - 1)
+            .map(|index| entry(index * 5_000, Some((640, 480))))
+            .collect();
+        assert!(
+            runs(&entries).iter().all(|&neighbours| neighbours == 0),
+            "a few photographs of one size are a coincidence, not a cache"
+        );
+    }
+
+    #[test]
+    fn photographs_between_two_caches_are_left_alone() {
+        let mut entries: Vec<_> = (0..12)
+            .map(|index| entry(index * 4_000, Some((258, 258))))
+            .collect();
+        entries.push(entry(60_000, Some((4128, 3096))));
+        entries.extend((0..10).map(|index| entry(80_000 + index * 4_000, Some((258, 258)))));
+
+        let found = runs(&entries);
+        assert_eq!(
+            found[12], 0,
+            "the camera frame between two caches is not part of either"
+        );
+        assert!(found[..12].iter().all(|&run| run == 12));
+        assert!(found[13..].iter().all(|&run| run == 10));
+    }
+
+    #[test]
+    fn a_distant_neighbour_starts_a_new_run() {
+        let mut entries: Vec<_> = (0..10)
+            .map(|index| entry(index * 1_000, Some((96, 96))))
+            .collect();
+        // Far enough away to be another file entirely.
+        entries
+            .extend((0..3).map(|index| entry(500 * 1024 * 1024 + index * 1_000, Some((96, 96)))));
+        let found = runs(&entries);
+        assert!(found[..10].iter().all(|&run| run == 10));
+        assert_eq!(
+            &found[10..],
+            [0, 0, 0],
+            "the three on their own are not a run: {found:?}"
+        );
+    }
+
+    #[test]
+    fn an_artifact_that_did_not_decode_belongs_to_no_run() {
+        let mut entries: Vec<_> = (0..10)
+            .map(|index| entry(index * 1_000, Some((64, 64))))
+            .collect();
+        entries.insert(5, entry(4_500, None));
+        assert_eq!(
+            runs(&entries)[5],
+            0,
+            "a size nobody measured cannot match a size"
+        );
+    }
 }

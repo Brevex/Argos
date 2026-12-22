@@ -24,8 +24,9 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use argos_core::{ByteOffset, Confidence, Format};
 use memchr::memmem::Finder;
+
+use crate::finding::{ByteOffset, Capture, Confidence, Format};
 
 pub mod blocks;
 pub mod decode;
@@ -197,8 +198,8 @@ pub fn validate_thumbnail<R: Read + Seek>(
 /// medium: every recovery goes through it the same way, whether it was carved
 /// whole, reassembled, or reported as the part of itself that decoded.
 #[must_use]
-pub fn metadata(bytes: &[u8]) -> argos_core::ports::Capture {
-    let empty = argos_core::ports::Capture::default;
+pub fn metadata(bytes: &[u8]) -> Capture {
+    let empty = Capture::default;
     let Some(rest) = bytes.strip_prefix(&[0xFF, jpeg::MARKER_SOI]) else {
         return empty();
     };

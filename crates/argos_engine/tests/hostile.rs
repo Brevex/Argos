@@ -29,17 +29,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use argos_core::ports::Discard;
-use argos_core::{ByteOffset, ByteRange, Format};
 use argos_engine::carve::graft::Reference;
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Candidate, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
-use argos_engine::fixture::Collector;
-use argos_engine::fixture::images;
+use argos_engine::finding::{ByteOffset, ByteRange, Format};
 use argos_engine::fixture::volumes::{self, FilePlan};
+use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
-use argos_engine::{Medium, ScanConfig, ScanSession};
+use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 const START: ByteOffset = ByteOffset::new(0);
 

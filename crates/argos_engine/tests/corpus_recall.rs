@@ -49,9 +49,9 @@ use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use argos_core::ports::{Digest, Discard};
+use argos_engine::finding::Digest;
 use argos_engine::fixture::Collector;
-use argos_engine::{Medium, ScanConfig, ScanSession};
+use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 /// Environment variable naming the directory of image/answer pairs.
 const CORPUS_DIR: &str = "ARGOS_CORPUS_DIR";

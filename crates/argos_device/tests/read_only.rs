@@ -1,6 +1,6 @@
 //! No write path to a source medium exists, checked rather than reviewed.
 //!
-//! [`BlockSource`](argos_core::ports::BlockSource) has no write, discard or
+//! [`BlockSource`](argos_device::BlockSource) has no write, discard or
 //! passthrough method, so a *caller* cannot modify a medium and the compiler is
 //! what says so. That leaves the one thing the port's shape cannot reach: this
 //! crate's own syscall layer, which is where a handle is actually opened. The

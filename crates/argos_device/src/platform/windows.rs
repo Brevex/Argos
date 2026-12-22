@@ -30,8 +30,6 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use argos_core::ports::{Geometry, ReadError};
-use argos_core::{Lba, SectorSize};
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeFileBackedVirtual, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ,
@@ -53,6 +51,7 @@ use crate::device::{DeviceError, aligned_slice};
 use crate::disks::{Overlap, is_own_share, windows_mount_point};
 use crate::inventory::{DeviceInfo, MountPoint};
 use crate::naming::{self, NodeKind};
+use crate::{DeviceClass, Geometry, Lba, ReadError, SectorSize};
 
 /// A physical drive opened `GENERIC_READ`, unbuffered.
 ///
@@ -161,8 +160,7 @@ impl Native {
                      against the geometry",
                     self.geometry.sector_size
                 )
-            })
-            .get();
+            });
 
         // Unbuffered reads need an aligned buffer; the caller's makes no such
         // promise, so read into an aligned bounce buffer and copy out.
@@ -429,7 +427,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
             // Both need a `GENERIC_READ` handle, which needs Administrator.
             // Enumeration must work without it.
             capacity_bytes: None,
-            class: argos_core::ports::DeviceClass::Unknown,
+            class: DeviceClass::Unknown,
             trim: TrimState::Unknown,
             model: None,
         });

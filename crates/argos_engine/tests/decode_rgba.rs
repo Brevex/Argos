@@ -6,8 +6,8 @@
 //! claim is a lie: a header can ask for more memory than the machine has, and
 //! a refused allocation aborts the process rather than failing one artifact.
 
-use argos_core::Format;
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
+use argos_engine::finding::Format;
 use argos_engine::fixture::images::{photo_jpeg, png};
 
 /// A PNG whose `IHDR` declares `width` by `height`, with a CRC that checks

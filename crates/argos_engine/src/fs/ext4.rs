@@ -15,10 +15,8 @@ use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
-use argos_core::{ByteOffset, ByteRange, Confidence};
-
-use super::{DeletedFile, FsError, FsKind, Timestamps};
-use super::{each_once, read_at, u16_le, u32_be, u32_le};
+use super::{DeletedFile, FsError, FsKind, Timestamps, each_once, read_at, u16_le, u32_be, u32_le};
+use crate::finding::{ByteOffset, ByteRange, Confidence};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
 const SUPERBLOCK_MAGIC: u16 = 0xEF53;

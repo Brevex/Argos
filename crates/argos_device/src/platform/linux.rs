@@ -16,15 +16,12 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use argos_core::ports::{DeviceClass, Geometry, ReadError};
-use argos_core::{Lba, SectorSize};
-
 use crate::class::{self, TrimState};
 use crate::device::{DeviceError, aligned_slice};
 use crate::disks::{Overlap, is_own_share};
 use crate::inventory::{DeviceInfo, MountPoint};
-use crate::mount;
 use crate::naming::{self, NodeKind};
+use crate::{DeviceClass, Geometry, Lba, ReadError, SectorSize, mount};
 
 /// `BLKGETSIZE64` ioctl: writes the total device size in bytes into a `u64`.
 /// Encoding `_IOR(0x12, 114, size_t)`; the encoded size field follows the
@@ -137,8 +134,7 @@ impl Native {
                      against the geometry",
                     self.geometry.sector_size
                 )
-            })
-            .get();
+            });
 
         let result = if self.direct {
             // O_DIRECT requires the user buffer to be aligned to the logical
@@ -709,8 +705,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use argos_core::SectorSize;
-    use argos_core::ports::{DeviceClass, Geometry};
+    use crate::{DeviceClass, Geometry, SectorSize};
 
     use super::{Kernel, Native, mount_of, mount_points, mounts};
     use crate::disks::Overlap;

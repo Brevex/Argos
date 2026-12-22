@@ -26,11 +26,12 @@
 
 use std::collections::HashMap;
 
-use argos_core::Format;
-use argos_core::ports::{ArtifactSink, Classifier, Digest, ModelIdentity, PixelImage, TriageScore};
-
-use crate::finding::ScanReport;
-use crate::triage::{Evidence, NEAR_DUPLICATE_DISTANCE, hamming, perceptual_hash};
+use crate::finding::{ArtifactSink, Digest, Format, PixelImage};
+use crate::session::ScanReport;
+use crate::triage::{
+    Classifier, Evidence, ModelIdentity, NEAR_DUPLICATE_DISTANCE, TriageScore, hamming,
+    perceptual_hash,
+};
 
 /// One artifact's triage annotation, keyed by the artifact's content hash.
 #[derive(Clone, Copy, Debug, PartialEq)]

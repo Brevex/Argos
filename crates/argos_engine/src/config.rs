@@ -2,14 +2,12 @@
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::error::Error;
-use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
-use std::thread;
 use std::time::Duration;
+use std::{fmt, thread};
 
-use argos_core::{ByteOffset, ByteRange};
-
+use crate::finding::{ByteOffset, ByteRange};
 use crate::fs::volumes::WINDOW_OVERLAP_BYTES;
 
 /// Bytes carried between consecutive chunks so a structure straddling the

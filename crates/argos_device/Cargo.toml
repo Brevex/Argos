@@ -7,11 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Mocked device core and shared fixtures; production builds cannot reach them.
-test-util = ["argos_core/test-util"]
-
-[dependencies]
-argos_core.workspace = true
+# Mocked device core and the in-memory medium; production builds cannot reach them.
+test-util = []
 
 # The platform HALs. Each OS pulls in only what its own syscalls need; nothing
 # platform-specific reaches the rest of the workspace (`M-OOBE`).

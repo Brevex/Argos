@@ -5,9 +5,9 @@
 //! tests cover the case that corpus exists to approximate: a file from the same
 //! batch is in hand, so the parameters are known exactly.
 
-use argos_core::ByteOffset;
 use argos_engine::carve::graft::{Fault, Reference};
 use argos_engine::carve::reassemble::restart_points;
+use argos_engine::finding::ByteOffset;
 use argos_engine::fixture::images::{photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts};
 
 /// Restart interval the fixtures use: often enough that a fragment of a small

@@ -93,7 +93,6 @@ name = "argos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argos_core",
  "argos_device",
  "argos_engine",
  "argos_ipc",
@@ -106,17 +105,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "argos_core"
-version = "0.1.0"
-dependencies = [
- "argos_core",
-]
-
-[[package]]
 name = "argos_device"
 version = "0.1.0"
 dependencies = [
- "argos_core",
  "argos_device",
  "libc",
  "tempfile",
@@ -127,7 +118,6 @@ dependencies = [
 name = "argos_engine"
 version = "0.1.0"
 dependencies = [
- "argos_core",
  "argos_engine",
  "crc32fast",
  "criterion",

@@ -10,8 +10,8 @@
 
 use std::io::Cursor;
 
-use argos_core::{ByteOffset, Format};
 use argos_engine::carve::{self, Detector, Scratch, blocks, entropy, reassemble};
+use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{self, Disk, Slice, photo_jpeg, sample};
 use argos_engine::triage::{self, Triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};

@@ -7,13 +7,12 @@
 //! The manifest is deliberate report output and may carry a recovered file
 //! name; log and error messages never do (A-NO-CONTENT-IN-LOGS).
 
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
-use argos_core::ports::Digest;
 use serde::{Deserialize, Serialize};
 
+use crate::finding::Digest;
 use crate::store::ReportError;
 
 /// Name of the manifest file inside the output directory.
