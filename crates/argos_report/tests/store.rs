@@ -335,15 +335,15 @@ fn annotating_scales_with_the_artifacts_rather_than_their_square() {
             .into_iter()
             .fold(f64::INFINITY, f64::min)
     };
-    let small = fastest(4_000).max(f64::MIN_POSITIVE);
-    let large = fastest(16_000);
+    let small = fastest(1_000).max(f64::MIN_POSITIVE);
+    let large = fastest(32_000);
 
-    // Four times the artifacts. Linear predicts 4x, quadratic predicts 16x; a
-    // ceiling of 8 separates them with room for measurement noise.
+    // Thirty-two times the artifacts. Linear predicts 32x and quadratic 1024x,
+    // so a ceiling between them leaves a busy machine five times the time.
     let growth = large / small;
     assert!(
-        growth < 8.0,
-        "four times the artifacts cost {growth:.1} times the work, which is the \
+        growth < 180.0,
+        "32 times the artifacts cost {growth:.0} times the work, which is the \
          shape of a join that walks every record it has already written"
     );
 }

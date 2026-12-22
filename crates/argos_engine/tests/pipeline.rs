@@ -1663,9 +1663,8 @@ fn merging_stays_affordable_when_one_weak_finding_spans_thousands() {
 
 #[test]
 fn merging_scales_with_the_findings_rather_than_their_square() {
-    // Doubling the input must roughly double the work. Quadratic growth
-    // quadruples it, which is the difference between a stage that takes a
-    // moment on a real disk and one that takes an hour.
+    // The difference between a stage that takes a moment on a real disk and
+    // one that takes an hour.
     let time = |count: u64| {
         let findings = spanning_carve_over_named_files(count);
         let at = Instant::now();
@@ -1682,15 +1681,15 @@ fn merging_scales_with_the_findings_rather_than_their_square() {
             .into_iter()
             .fold(f64::INFINITY, f64::min)
     };
-    let small = fastest(4_000).max(f64::MIN_POSITIVE);
-    let large = fastest(16_000);
+    let small = fastest(1_000).max(f64::MIN_POSITIVE);
+    let large = fastest(32_000);
 
-    // Four times the input. Linear predicts 4x, quadratic predicts 16x; a
-    // ceiling of 8 separates them with room for measurement noise.
+    // Thirty-two times the input. Linear predicts 32x and quadratic 1024x, so
+    // a ceiling between them leaves a busy machine five times the time.
     let growth = large / small;
     assert!(
-        growth < 8.0,
-        "four times the findings cost {growth:.1} times the work, which is the \
+        growth < 180.0,
+        "32 times the findings cost {growth:.0} times the work, which is the \
          shape of a quadratic search, not a linear one"
     );
 }
