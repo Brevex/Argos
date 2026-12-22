@@ -13,15 +13,20 @@ use argos_engine::fixture::volumes::{
     EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT, EXT4_JOURNAL,
     EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FilePlan, Image, NTFS_CLUSTER, SECTOR,
     apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
-    btrfs_reseal, btrfs_volume, btrfs_volume_compressed, btrfs_volume_striped_data,
-    exfat_boot_sector, exfat_volume, ext4_backup_superblock, ext4_superblock, ext4_volume,
-    ext4_volume_with_journal, fat32_volume, gpt_image, mbr, ntfs_boot_sector, ntfs_indx,
-    ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume, resident_payload_offset,
-    run_list, truncated, usn_journal, with_u16_le, with_u32_le, zero_filled,
+    btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
+    btrfs_volume_striped_data, exfat_boot_sector, exfat_volume, ext4_backup_superblock,
+    ext4_superblock, ext4_volume, ext4_volume_with_journal, fat32_volume, gpt_image, mbr,
+    ntfs_boot_sector, ntfs_indx, ntfs_record, ntfs_record_resident, ntfs_usn_record, ntfs_volume,
+    resident_payload_offset, run_list, truncated, usn_journal, with_u16_le, with_u32_le,
+    zero_filled,
 };
+use argos_engine::fs::apfs::Apfs;
+use argos_engine::fs::btrfs::Btrfs;
+use argos_engine::fs::ext4::Ext4;
+use argos_engine::fs::fat::Fat;
 use argos_engine::fs::ntfs::{self, Ntfs};
-use argos_engine::fs::volumes::{self, Sweep};
-use argos_engine::fs::{DeletedFile, FsKind, Origin, apfs, btrfs, ext4, fat};
+use argos_engine::fs::volumes::{self, Anchor, Sweep};
+use argos_engine::fs::{DeletedFile, FsKind};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -48,6 +53,36 @@ fn assert_recovers_the_planted_bytes(image: &[u8], file: &FilePlan, extents: &[B
     );
 }
 
+/// What each reader finds deleted in the volume at the start of `image`.
+fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
+    let mut src = Cursor::new(image);
+    let fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
+    fs.recover_deleted(&mut src)
+}
+
+fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
+    let mut src = Cursor::new(image);
+    let fs = Ext4::locate(&mut src, EXT4_ANCHOR).expect("an ext4 volume");
+    fs.recover_deleted(&mut src)
+}
+
+fn from_fat(image: &[u8]) -> Vec<DeletedFile> {
+    let mut src = Cursor::new(image);
+    let fs = Fat::locate(&mut src, ByteOffset::new(0)).expect("a FAT volume");
+    fs.recover_deleted(&mut src)
+}
+
+fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
+    let mut src = Cursor::new(image);
+    let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
+    let live = fs.live(&mut src);
+    fs.recover_deleted(&mut src, &live)
+}
+
+/// Where a volume at the start of a medium has its first superblock.
+const EXT4_ANCHOR: ByteOffset = ByteOffset::new(1024);
+const BTRFS_ANCHOR: ByteOffset = ByteOffset::new(BTRFS_SUPERBLOCK_AT as u64);
+
 /// The partitions the tables of `image` list.
 fn partitions(image: &[u8]) -> Vec<ByteRange> {
     volumes::partition_tables(&mut Cursor::new(image), image.len() as u64)
@@ -56,7 +91,7 @@ fn partitions(image: &[u8]) -> Vec<ByteRange> {
 /// What a sweep of `image` finds, read as one window.
 fn residue(image: &[u8]) -> Sweep {
     let mut found = Sweep::default();
-    let whole = volumes::scan_window(image, ByteOffset::new(0), image.len() as u64, &mut found);
+    let whole = volumes::scan_window(image, ByteOffset::new(0), &mut found);
     assert!(whole, "the sweep must reach the end of the image");
     found.normalize();
     found
@@ -124,24 +159,24 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let image = ntfs_volume(BTRFS_VOLUME, 64 * NTFS_CLUSTER, &file);
     let third_record = 64 * NTFS_CLUSTER + 2 * 1024;
     let mut src = Damaged::at(&image, third_record);
-    let ntfs = Ntfs::open(&mut src, start).expect("NTFS");
+    let ntfs = Ntfs::locate(&mut src, start).expect("NTFS");
     let from_ntfs = ntfs.recover_deleted(&mut src);
 
     let image = ext4_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, 11 * EXT4_BLOCK);
-    let ext4 = ext4::Ext4::open(&mut src, start).expect("ext4");
-    let from_ext4 = ext4.recover_from_journal(&mut src);
+    let ext4 = Ext4::locate(&mut src, EXT4_ANCHOR).expect("ext4");
+    let from_ext4 = ext4.recover_deleted(&mut src);
 
     let image = btrfs_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, btrfs_node_offset(2));
-    let btrfs = btrfs::Btrfs::open(&mut src, start).expect("btrfs");
+    let btrfs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("btrfs");
     let live = btrfs.live(&mut src);
     let from_btrfs = btrfs.recover_deleted(&mut src, &live);
 
     let image = fat32_volume(BTRFS_VOLUME, &file);
     let allocation_table = 32 * SECTOR;
     let mut src = Damaged::at(&image, allocation_table);
-    let fat = fat::Fat::open(&mut src, start).expect("FAT32");
+    let fat = Fat::locate(&mut src, start).expect("FAT32");
     let from_fat = fat.recover_deleted(&mut src);
 
     for (system, found) in [
@@ -250,9 +285,7 @@ fn ntfs_recovers_a_deleted_file_with_name_timestamps_and_extents() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 9000);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
 
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src);
+    let found = from_ntfs(&image);
 
     assert_eq!(found.len(), 1);
     let recovered = &found[0];
@@ -286,7 +319,7 @@ fn the_boot_sector_copy_resolves_to_the_volume_rather_than_past_it() {
 
     // Both anchors parse as boot sectors — that is the whole problem.
     assert!(
-        Ntfs::open(&mut src, copy).is_some(),
+        Ntfs::from_boot_sector(&image[planted_at + volume_len - SECTOR..], copy).is_some(),
         "the copy must look exactly like a boot sector, or this test is not the case"
     );
 
@@ -397,7 +430,7 @@ fn a_sector_that_parses_as_a_boot_sector_by_chance_locates_no_volume() {
 
     let stray = ByteOffset::new(1024 * 1024);
     assert!(
-        Ntfs::open(&mut src, stray).is_some(),
+        Ntfs::from_boot_sector(&volume, stray).is_some(),
         "it must still parse, or the test proves nothing"
     );
     assert_eq!(
@@ -421,9 +454,7 @@ fn ntfs_recovers_a_fragmented_file_in_run_order() {
     );
     let image = ntfs_volume(4 * 1024 * 1024, 16 * NTFS_CLUSTER, &file);
 
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src);
+    let found = from_ntfs(&image);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3, "one extent per data run");
@@ -561,11 +592,10 @@ fn usn_journal_yields_deletion_events() {
 fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
     let file = FilePlan::new("private-photo.jpg", 512 * 1024, 2048);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("valid");
+    let planted = FilePlan::new("private-photo.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
 
     let rendered = [
-        format!("{:?}", volume.recover_deleted(&mut src)[0]),
+        format!("{:?}", from_ntfs(&image)[0]),
         format!(
             "{:?}",
             ntfs::indx_names(&ntfs_indx(&[("private-photo.jpg", 1)]))
@@ -574,14 +604,7 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
             "{:?}",
             ntfs::usn_deletions(&usn_journal(&[("private-photo.jpg", 1)]))
         ),
-        {
-            let planted = FilePlan::new("private-photo.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-            let volume = btrfs_volume(BTRFS_VOLUME, &planted);
-            let mut src = Cursor::new(&volume);
-            let fs = btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("valid");
-            let live = fs.live(&mut src);
-            format!("{:?}", fs.recover_deleted(&mut src, &live))
-        },
+        format!("{:?}", from_btrfs(&btrfs_volume(BTRFS_VOLUME, &planted))),
     ];
     for output in rendered {
         assert!(
@@ -592,13 +615,6 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
 }
 
 // ext4
-
-/// The deleted files that the journal of the ext4 volume `image` describes.
-fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
-    let mut src = Cursor::new(image);
-    let fs = ext4::Ext4::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    fs.recover_from_journal(&mut src)
-}
 
 /// An ext4 volume with a deleted file of three blocks.
 fn ext4_with_a_deleted_file() -> (Vec<u8>, FilePlan) {
@@ -782,12 +798,12 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
         .into_bytes();
 
     assert!(
-        ext4::Ext4::from_superblock(&sb, ByteOffset::new(0)).is_some(),
+        Ext4::from_superblock(&sb, EXT4_ANCHOR).is_some(),
         "the superblock is self-consistent, which is exactly why consistency \
          cannot be the whole test"
     );
     assert_eq!(
-        ext4::Ext4::locate(&mut Cursor::new(&stray), ByteOffset::new(0)),
+        Ext4::locate(&mut Cursor::new(&stray), EXT4_ANCHOR),
         None,
         "no root directory is behind this anchor, so it names no filesystem"
     );
@@ -796,7 +812,7 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
     let file = FilePlan::new("kept.jpg", 64 * EXT4_BLOCK, 4096);
     let real = ext4_volume(256 * EXT4_BLOCK, &file);
     assert!(
-        ext4::Ext4::locate(&mut Cursor::new(&real), ByteOffset::new(0)).is_some(),
+        Ext4::locate(&mut Cursor::new(&real), EXT4_ANCHOR).is_some(),
         "a real filesystem is confirmed by the same test that rejects the stray"
     );
 }
@@ -831,27 +847,11 @@ fn a_superblock_whose_counts_disagree_is_not_an_anchor() {
         let mut sb = ext4_superblock(256);
         sb[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
         assert_eq!(
-            ext4::Ext4::from_superblock(&sb, ByteOffset::new(0)),
+            Ext4::from_superblock(&sb, EXT4_ANCHOR),
             None,
             "a superblock with {what} is not a superblock"
         );
     }
-}
-
-#[test]
-fn ext4_falls_back_to_a_backup_superblock() {
-    let file = FilePlan::new("deleted.jpg", 64 * EXT4_BLOCK, EXT4_BLOCK);
-    let mut image = ext4_volume(256 * EXT4_BLOCK, &file);
-    // The copy in group 1, with the first one destroyed.
-    image.resize(8200 * EXT4_BLOCK, 0);
-    let primary = image[EXT4_BLOCK..2 * EXT4_BLOCK].to_vec();
-    let backup_at = 8192 * EXT4_BLOCK + 1024;
-    image[backup_at..backup_at + EXT4_BLOCK].copy_from_slice(&primary);
-    image[EXT4_BLOCK..2 * EXT4_BLOCK].fill(0);
-
-    let fs = ext4::Ext4::open(&mut Cursor::new(&image), ByteOffset::new(0))
-        .expect("a backup superblock must be found");
-    assert_eq!(fs.block_bytes, EXT4_BLOCK as u64);
 }
 
 #[test]
@@ -866,17 +866,16 @@ fn a_backup_superblock_locates_the_volume_it_belongs_to_rather_than_past_it() {
     image[backup_at..backup_at + EXT4_BLOCK].copy_from_slice(&ext4_backup_superblock(&primary, 1));
     image[EXT4_BLOCK..2 * EXT4_BLOCK].fill(0);
 
-    // Where the sweep would place the volume: 1,024 bytes before the
-    // superblock.
-    let anchor = ByteOffset::new((backup_at - 1024) as u64);
-    let located = ext4::Ext4::locate(&mut Cursor::new(&image), anchor)
-        .expect("a backup names the volume it belongs to");
+    let backup = ByteOffset::new(backup_at as u64);
+    let volume = Ext4::locate(&mut Cursor::new(&image), backup)
+        .expect("a backup names the volume it belongs to")
+        .volume();
     assert_eq!(
-        located.volume_offset,
-        ByteOffset::new(0),
+        volume.range,
+        ByteRange::new(ByteOffset::new(0), 256 * EXT4_BLOCK as u64),
         "the backup must resolve to the volume's real start, not to its own"
     );
-    assert_eq!(located.block_bytes, EXT4_BLOCK as u64);
+    assert_eq!(volume.allocation_bytes, EXT4_BLOCK as u64);
 }
 
 #[test]
@@ -895,8 +894,7 @@ fn fat32_recovers_a_deleted_entry_with_its_long_name() {
     let image = fat32_volume(1024 * FAT_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume =
-        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
     assert_eq!(volume.kind, FsKind::Fat32);
     let found = volume.recover_deleted(&mut src);
 
@@ -919,8 +917,7 @@ fn exfat_recovers_a_deleted_entry_set_with_exact_extents() {
     let image = exfat_volume(1024 * FAT_CLUSTER, &file);
 
     let mut src = Cursor::new(&image);
-    let volume =
-        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
+    let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
     assert_eq!(volume.kind, FsKind::ExFat);
     let found = volume.recover_deleted(&mut src);
 
@@ -938,7 +935,7 @@ fn exfat_recovers_a_deleted_entry_set_with_exact_extents() {
 fn a_zero_filled_or_truncated_fat_directory_yields_nothing() {
     let file = FilePlan::new("clip.png", 256 * FAT_CLUSTER, 1024);
     let image = fat32_volume(1024 * FAT_CLUSTER, &file);
-    let volume = fat::Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
+    let volume = Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
         .expect("the boot sector must validate");
 
     assert!(
@@ -961,8 +958,8 @@ fn apfs_recovers_an_inode_present_in_an_older_checkpoint() {
     let image = apfs_container(64 * APFS_BLOCK, &file);
 
     let mut src = Cursor::new(&image);
-    let container = apfs::Apfs::open(&mut src, ByteOffset::new(0))
-        .expect("the container superblock must validate");
+    let container =
+        Apfs::locate(&mut src, ByteOffset::new(0)).expect("the container superblock must validate");
     assert!(
         container.checkpoints.len() >= 2,
         "the descriptor ring must yield an older checkpoint"
@@ -982,7 +979,7 @@ fn apfs_rejects_an_object_whose_checksum_does_not_match() {
     // Corrupt a byte covered by the Fletcher-64 checksum.
     image[64] ^= 0xFF;
 
-    let container = apfs::Apfs::open(&mut Cursor::new(&image), ByteOffset::new(0));
+    let container = Apfs::locate(&mut Cursor::new(&image), ByteOffset::new(0));
     assert!(
         container.is_none(),
         "an object failing its checksum must never be trusted"
@@ -999,8 +996,8 @@ fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
     image[9 * APFS_BLOCK..10 * APFS_BLOCK].copy_from_slice(&cyclic);
 
     let mut src = Cursor::new(&image);
-    let container = apfs::Apfs::open(&mut src, ByteOffset::new(0))
-        .expect("the container superblock must validate");
+    let container =
+        Apfs::locate(&mut src, ByteOffset::new(0)).expect("the container superblock must validate");
     // The bounded walk must return; that this call ends is the assertion.
     let found = container.recover_deleted(&mut src);
     assert!(
@@ -1020,15 +1017,7 @@ fn btrfs_recovers_an_inode_present_in_an_older_backup_root() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, 3 * BTRFS_SECTOR);
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    assert!(
-        fs.backups.len() >= 2,
-        "the superblock must retain an older root set"
-    );
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
@@ -1052,11 +1041,7 @@ fn btrfs_recovers_a_fragmented_file_in_extent_order() {
     );
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].extents.len(), 3);
@@ -1071,11 +1056,7 @@ fn a_btrfs_file_ends_where_its_size_says_and_not_with_its_last_sector() {
     let file = FilePlan::fragmented("shot.jpg", &[first, last]);
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
@@ -1086,11 +1067,7 @@ fn btrfs_resolves_extents_through_the_chunk_tree() {
     let file = FilePlan::new("mapped.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert_eq!(found.len(), 1);
     // The two addresses differ, so a reader that took one for the other would
@@ -1109,8 +1086,7 @@ fn a_stale_tree_block_no_root_reaches_still_names_its_file() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
 
     let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
+    let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
     let live = fs.live(&mut src);
     let found = fs.orphan_scan(
         &mut src,
@@ -1133,11 +1109,7 @@ fn btrfs_rejects_a_block_whose_checksum_does_not_match() {
     // Corrupt a byte the seal covers, and leave the seal alone.
     image[btrfs_node_offset(4) + 64] ^= 0xFF;
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert!(
         found.is_empty(),
@@ -1151,11 +1123,8 @@ fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
     image[BTRFS_SUPERBLOCK_AT + 100] ^= 0xFF;
 
-    assert!(btrfs::Btrfs::open(&mut Cursor::new(&image), ByteOffset::new(0)).is_none());
-    assert!(
-        residue(&image).volumes.is_empty(),
-        "a corrupt superblock must not be reported as a volume"
-    );
+    assert_eq!(Btrfs::locate(&mut Cursor::new(&image), BTRFS_ANCHOR), None);
+    assert_eq!(residue(&image).anchors, []);
 }
 
 #[test]
@@ -1168,12 +1137,8 @@ fn a_cyclic_btrfs_tree_terminates_instead_of_looping() {
     let at = btrfs_node_offset(4);
     image[at..at + BTRFS_NODE].copy_from_slice(&cyclic);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
     // The bounded walk must return; that this call ends is the assertion.
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
     assert!(
         found.is_empty(),
         "a cyclic tree carries no recoverable records"
@@ -1186,7 +1151,7 @@ fn a_truncated_btrfs_superblock_is_never_misread() {
     let image = btrfs_volume(BTRFS_VOLUME, &file);
     for keep in [0, 64, 100, BTRFS_SUPERBLOCK_AT, BTRFS_SUPERBLOCK_AT + 2048] {
         let cut = truncated(&image, keep);
-        let opened = btrfs::Btrfs::open(&mut Cursor::new(&cut), ByteOffset::new(0));
+        let opened = Btrfs::locate(&mut Cursor::new(&cut), BTRFS_ANCHOR);
         assert!(
             opened.is_none(),
             "a superblock cut at {keep} must not yield a volume"
@@ -1203,12 +1168,8 @@ fn an_overflowed_item_count_is_rejected_before_any_allocation() {
     image[at + 96..at + 100].copy_from_slice(&u32::MAX.to_le_bytes());
     btrfs_reseal(&mut image, at);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
     // It ends at what the block can hold.
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
     assert!(
         found.len() <= 1,
         "an absurd item count must not multiply records"
@@ -1220,11 +1181,7 @@ fn a_striped_chunk_yields_no_extents_rather_than_wrong_ones() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let image = btrfs_volume_striped_data(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert!(
         found.is_empty(),
@@ -1237,11 +1194,7 @@ fn a_compressed_extent_is_not_reported_as_the_file() {
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let image = btrfs_volume_compressed(BTRFS_VOLUME, &file);
 
-    let mut src = Cursor::new(&image);
-    let fs =
-        btrfs::Btrfs::open(&mut src, ByteOffset::new(0)).expect("the superblock must validate");
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = from_btrfs(&image);
 
     assert!(
         found.is_empty(),
@@ -1251,60 +1204,29 @@ fn a_compressed_extent_is_not_reported_as_the_file() {
 
 #[test]
 fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
+    // The second superblock is 64 MiB into the volume. A copy says which one it
+    // is, and so where the volume begins.
+    const MIRROR_AT: usize = 64 << 20;
     let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
     let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // The first superblock is destroyed. A copy says which one it is, and so
-    // where the volume begins.
-    let mirror = argos_engine::fixture::volumes::btrfs_superblock(
-        BTRFS_SUPERBLOCK_AT as u64,
+    let mirror = btrfs_superblock(
+        MIRROR_AT as u64,
         image.len() as u64,
         9,
         btrfs_node_logical(1),
         btrfs_node_logical(0),
         &[(6, btrfs_node_logical(3)), (9, btrfs_node_logical(1))],
     );
-    assert_eq!(
-        &image[BTRFS_SUPERBLOCK_AT..BTRFS_SUPERBLOCK_AT + 4096],
-        &*mirror,
-        "the fixture's superblock must be reproducible for this test to mean anything"
-    );
-    image[..BTRFS_SUPERBLOCK_AT].fill(0);
+    image[BTRFS_SUPERBLOCK_AT..][..4096].fill(0);
+    image.resize(MIRROR_AT, 0);
+    image.extend(&*mirror);
 
-    let sweep = residue(&image);
-    let volume = sweep
-        .volumes
-        .iter()
-        .find(|volume| volume.kind == FsKind::Btrfs)
-        .expect("the btrfs volume must be found");
+    let mut src = Cursor::new(&image);
+    let mirror = ByteOffset::new(MIRROR_AT as u64);
+    let fs = Btrfs::locate(&mut src, mirror).expect("a btrfs volume");
+    let volume = fs.volume();
     assert_eq!(volume.range.start, ByteOffset::new(0));
     assert_eq!(volume.allocation_bytes, BTRFS_SECTOR as u64);
-}
-
-#[test]
-fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
-    let file = FilePlan::new("old.jpg", BTRFS_DATA_AT, 2 * BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // Formatted as NTFS: a boot sector at the start, and the superblock 64 KiB
-    // in is still there, as are the trees and the content.
-    let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
-    image[..SECTOR].copy_from_slice(&boot);
-
-    let sweep = residue(&image);
-    let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
-    assert!(
-        kinds.contains(&FsKind::Btrfs),
-        "the pre-format btrfs volume must still be found: {kinds:?}"
-    );
-
-    let residual = sweep
-        .volumes
-        .iter()
-        .find(|volume| volume.kind == FsKind::Btrfs)
-        .expect("btrfs residue");
-    assert_eq!(residual.origin, Origin::Residual);
-    let mut src = Cursor::new(&image);
-    let fs = btrfs::Btrfs::open(&mut src, residual.range.start)
-        .expect("the residual superblock must validate");
     let live = fs.live(&mut src);
     let found = fs.recover_deleted(&mut src, &live);
     assert_eq!(found.len(), 1);
@@ -1314,55 +1236,37 @@ fn residue_sweep_finds_a_btrfs_volume_under_a_later_format() {
 // residue sweep
 
 #[test]
-fn residue_sweep_finds_a_filesystem_two_reformats_ago() {
-    // An ext4 volume formatted as NTFS: a boot sector at offset 0, and the
-    // superblock 1 KiB in is still there, as is the content.
-    let file = FilePlan::new("old.jpg", 64 * EXT4_BLOCK, 2 * EXT4_BLOCK);
-    let mut image = ext4_volume(512 * EXT4_BLOCK, &file);
-    // The re-format writes a fresh NTFS boot sector and its $MFT area only.
-    let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
-    image[..SECTOR].copy_from_slice(&boot);
+fn a_volume_is_still_found_under_a_later_format() {
+    // Formatted as NTFS: a new boot sector at the start. The superblock of the
+    // filesystem before it is further in, and still there, as is what it held.
+    let on_ext4 = FilePlan::new("old.jpg", 64 * EXT4_BLOCK, 2 * EXT4_BLOCK);
+    let on_btrfs = FilePlan::new("old.jpg", BTRFS_DATA_AT, 2 * BTRFS_SECTOR);
+    let ext4 = ext4_volume(512 * EXT4_BLOCK, &on_ext4);
+    let btrfs = btrfs_volume(BTRFS_VOLUME, &on_btrfs);
+    let anchor = |at, kind| Anchor { at, kind };
+    for (mut image, file, before, recover) in [
+        (
+            ext4,
+            on_ext4,
+            anchor(EXT4_ANCHOR, FsKind::Ext4),
+            from_ext4 as fn(&[u8]) -> Vec<DeletedFile>,
+        ),
+        (
+            btrfs,
+            on_btrfs,
+            anchor(BTRFS_ANCHOR, FsKind::Btrfs),
+            from_btrfs,
+        ),
+    ] {
+        let boot = ntfs_boot_sector(image.len(), 64 * NTFS_CLUSTER);
+        image[..SECTOR].copy_from_slice(&boot);
 
-    let sweep = residue(&image);
-
-    let kinds: Vec<FsKind> = sweep.volumes.iter().map(|volume| volume.kind).collect();
-    assert!(
-        kinds.contains(&FsKind::Ntfs),
-        "the current filesystem must be seen: {kinds:?}"
-    );
-    assert!(
-        kinds.contains(&FsKind::Ext4),
-        "the pre-format ext4 volume must still be found: {kinds:?}"
-    );
-
-    // And its deleted file comes back, byte for byte.
-    let residual = sweep
-        .volumes
-        .iter()
-        .find(|volume| volume.kind == FsKind::Ext4)
-        .expect("ext4 residue");
-    assert_eq!(residual.origin, Origin::Residual);
-    let mut src = Cursor::new(&image);
-    let fs = ext4::Ext4::open(&mut src, residual.range.start)
-        .expect("the residual superblock must validate");
-    let found = fs.recover_from_journal(&mut src);
-    assert_eq!(found.len(), 1);
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-}
-
-#[test]
-fn residue_sweep_marks_volumes_listed_in_the_current_table() {
-    let file = FilePlan::new("photo.jpg", 256 * FAT_CLUSTER, 1024);
-    let volume = fat32_volume(1024 * FAT_CLUSTER, &file);
-    let mut sweep = residue(&volume);
-    sweep.mark_current(&[ByteRange::new(ByteOffset::new(0), volume.len() as u64)]);
-
-    let fat = sweep
-        .volumes
-        .iter()
-        .find(|found| found.kind == FsKind::Fat32)
-        .expect("the FAT volume must be found");
-    assert_eq!(fat.origin, Origin::Current);
+        let now = anchor(ByteOffset::new(0), FsKind::Ntfs);
+        assert_eq!(residue(&image).anchors, [now, before]);
+        let found = recover(&image);
+        assert_eq!(found.len(), 1, "{before:?}");
+        assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+    }
 }
 
 #[test]
@@ -1384,12 +1288,7 @@ fn windows_scanned_in_any_order_give_one_sweep() {
             let window = &image[at..image.len().min(at + WINDOW)];
             let mut found = Sweep::default();
             let start = ByteOffset::new(at as u64);
-            assert!(volumes::scan_window(
-                window,
-                start,
-                image.len() as u64,
-                &mut found
-            ));
+            assert!(volumes::scan_window(window, start, &mut found));
             found
         })
         .collect();
@@ -1414,15 +1313,12 @@ fn windows_scanned_in_any_order_give_one_sweep() {
 #[test]
 fn zero_filled_and_random_regions_yield_no_anchors() {
     let zeros = zero_filled(512 * 1024);
-    assert!(residue(&zeros).volumes.is_empty());
+    assert_eq!(residue(&zeros).anchors, []);
 
     let patterned: Vec<u8> = (0..512_u32 * 1024)
         .map(|i| u8::try_from((i * 37 + 11) % 251).unwrap_or(0))
         .collect();
-    assert!(
-        residue(&patterned).volumes.is_empty(),
-        "patterned filler must not produce phantom volumes"
-    );
+    assert_eq!(residue(&patterned).anchors, []);
 }
 
 // regressions: extents must point at the real bytes
@@ -1627,9 +1523,7 @@ fn the_orphan_scan_ignores_records_still_in_use() {
 fn every_recovery_records_its_source_filesystem_object() {
     let file = FilePlan::new("evidence.jpg", 512 * 1024, 4096);
     let image = ntfs_volume(2 * 1024 * 1024, 64 * NTFS_CLUSTER, &file);
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("valid");
-    let found = volume.recover_deleted(&mut src);
+    let found = from_ntfs(&image);
     assert!(
         found[0].source_object.is_some(),
         "a finding must be traceable to the metadata object it came from"
@@ -1646,7 +1540,7 @@ fn an_absurd_exfat_cluster_size_is_rejected_before_any_allocation() {
     absurd[109] = 40;
 
     assert!(
-        fat::Fat::from_boot_sector(&absurd, ByteOffset::new(0)).is_none(),
+        Fat::from_boot_sector(&absurd, ByteOffset::new(0)).is_none(),
         "a cluster size beyond the format's maximum must fail the parse"
     );
 }
@@ -1655,7 +1549,7 @@ fn an_absurd_exfat_cluster_size_is_rejected_before_any_allocation() {
 fn an_exfat_size_field_cannot_claim_more_than_the_volume() {
     let file = FilePlan::new("clip.png", 256 * FAT_CLUSTER, 4096);
     let image = exfat_volume(1024 * FAT_CLUSTER, &file);
-    let volume = fat::Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
+    let volume = Fat::from_boot_sector(&image[..SECTOR], ByteOffset::new(0))
         .expect("the boot sector must validate");
 
     // Overwrite the stream extension's size with the u64 maximum.
@@ -1713,10 +1607,7 @@ fn fat32_recovers_a_deleted_file_from_inside_a_folder() {
         &file,
     );
 
-    let mut src = Cursor::new(&image);
-    let volume =
-        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src);
+    let found = from_fat(&image);
 
     let recovered = found
         .iter()
@@ -1740,11 +1631,7 @@ fn a_fat_directory_chain_that_loops_terminates() {
     let fat_at = 32 * 512;
     image[fat_at + 8..fat_at + 12].copy_from_slice(&2_u32.to_le_bytes());
 
-    let mut src = Cursor::new(&image);
-    let volume =
-        fat::Fat::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-
-    let found = volume.recover_deleted(&mut src);
+    let found = from_fat(&image);
     assert!(
         found.iter().any(|entry| entry.name.is_some()),
         "the walk terminates and still reports what it legitimately read"
@@ -1767,9 +1654,7 @@ fn ntfs_recovers_a_file_whose_runs_outgrew_its_record() {
         &file,
     );
 
-    let mut src = Cursor::new(&image);
-    let volume = Ntfs::open(&mut src, ByteOffset::new(0)).expect("the boot sector must validate");
-    let found = volume.recover_deleted(&mut src);
+    let found = from_ntfs(&image);
 
     let recovered = found
         .iter()

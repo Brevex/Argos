@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::Duration;
 
-use super::{DeletedFile, Pieces, read_at, u16_le, u32_le, u64_le, unix_time};
+use super::{DeletedFile, FsKind, Pieces, Volume, read_at, u16_le, u32_le, u64_le, unix_time};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Superblock magic: `_BHRfS_M`.
@@ -124,26 +124,9 @@ pub fn crc32c(body: &[u8]) -> u32 {
     })
 }
 
-/// A volume that one copy of its superblock describes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Anchored {
-    /// Where the volume begins on the medium, whichever copy this was.
-    pub volume_offset: ByteOffset,
-    /// Bytes in the unit data is allocated in.
-    pub sector_bytes: u64,
-    /// Bytes this device contributes.
-    pub total_bytes: u64,
-}
-
-/// Interprets `raw` as a copy of a superblock found at `anchor`.
-#[must_use]
-pub fn from_superblock(raw: &[u8], anchor: ByteOffset) -> Option<Anchored> {
-    let head = SuperBlock::parse(raw)?;
-    Some(Anchored {
-        volume_offset: ByteOffset::new(anchor.get().checked_sub(head.bytenr)?),
-        sector_bytes: head.sector_bytes,
-        total_bytes: head.device_bytes,
-    })
+/// Whether `block` is a superblock, the first or a copy.
+pub(super) fn is_superblock(block: &[u8]) -> bool {
+    SuperBlock::parse(block).is_some()
 }
 
 /// What a superblock says that a walk needs.
@@ -288,6 +271,10 @@ impl Chunk {
 pub struct Btrfs {
     /// Where the volume begins on the medium.
     pub volume_offset: ByteOffset,
+    /// Bytes this device contributes to it.
+    pub device_bytes: u64,
+    /// Bytes in the unit data is allocated in.
+    pub sector_bytes: u64,
     /// Bytes per tree block.
     pub node_bytes: u64,
     /// Address of the current tree of roots.
@@ -301,30 +288,35 @@ pub struct Btrfs {
 }
 
 impl Btrfs {
-    /// Reads the superblock of the volume at `volume_offset` and maps its
-    /// chunks. The newest copy that verifies is the one read, so a volume whose
+    /// Reads the volume that the superblock at `anchor` belongs to, and maps its
+    /// chunks.
+    ///
+    /// A superblock says which of its copies it is, and so where the volume
+    /// begins. The newest copy that verifies is the one read, so a volume whose
     /// primary was overwritten still opens.
-    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
+    pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
-        let mut newest: Option<SuperBlock> = None;
+        if !read_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
+            return None;
+        }
+        let mut head = SuperBlock::parse(&raw)?;
+        let volume_offset = ByteOffset::new(anchor.get().checked_sub(head.bytenr)?);
         for mirror in MIRROR_OFFSETS {
-            let Some(at) = volume_offset.checked_add(mirror) else {
-                break;
-            };
-            if read_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
-                && let Some(head) = SuperBlock::parse(&raw)
-                && head.bytenr == mirror
-                && newest
-                    .as_ref()
-                    .is_none_or(|held| head.generation > held.generation)
+            if let Some(at) = volume_offset.checked_add(mirror)
+                && read_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
+                && let Some(copy) = SuperBlock::parse(&raw)
+                && copy.bytenr == mirror
+                && copy.fsid == head.fsid
+                && copy.generation > head.generation
             {
-                newest = Some(head);
+                head = copy;
             }
         }
-        let head = newest?;
 
         let mut volume = Self {
             volume_offset,
+            device_bytes: head.device_bytes,
+            sector_bytes: head.sector_bytes,
             node_bytes: head.node_bytes,
             tree_root: head.tree_root,
             backups: head.backups,
@@ -344,6 +336,13 @@ impl Btrfs {
         volume.chunks.append(&mut chunks);
         volume.chunks.sort_by_key(|chunk| chunk.logical);
         Some(volume)
+    }
+
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        let (start, bytes) = (self.volume_offset, self.device_bytes);
+        Volume::residual(FsKind::Btrfs, start, bytes, self.sector_bytes)
     }
 
     /// Where the medium holds the `len` bytes at a logical address, if one chunk

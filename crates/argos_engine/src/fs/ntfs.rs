@@ -18,7 +18,10 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{DeletedFile, Pieces, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name};
+use super::{
+    DeletedFile, FsKind, Pieces, Volume, array, each_once, read_at, u16_le, u32_le, u64_le,
+    utf16le_name,
+};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
@@ -91,15 +94,6 @@ pub struct Ntfs {
 }
 
 impl Ntfs {
-    /// Reads the boot sector at `volume_offset`; `None` when it is not one.
-    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
-        let mut sector = Vec::new();
-        if !read_at(src, volume_offset.get(), SECTOR_BYTES, &mut sector) {
-            return None;
-        }
-        Self::from_boot_sector(&sector, volume_offset)
-    }
-
     /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
     #[must_use]
     pub fn from_boot_sector(sector: &[u8], volume_offset: ByteOffset) -> Option<Self> {
@@ -159,6 +153,13 @@ impl Ntfs {
         let start = end.get().checked_sub(primary.volume_bytes)?;
         let backup = Self::from_boot_sector(&sector, ByteOffset::new(start))?;
         backup.has_mft(src).then_some(backup)
+    }
+
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        let (start, bytes) = (self.volume_offset, self.volume_bytes);
+        Volume::residual(FsKind::Ntfs, start, bytes, self.cluster_bytes)
     }
 
     /// Whether a file record that verifies lies where this says the `$MFT`

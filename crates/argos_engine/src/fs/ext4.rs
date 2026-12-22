@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::{Duration, SystemTime};
 
-use super::{DeletedFile, Pieces, each_once, read_at, u16_le, u32_be, u32_le, unix_time};
+use super::{
+    DeletedFile, FsKind, Pieces, Volume, each_once, read_at, u16_le, u32_be, u32_le, unix_time,
+};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Superblock magic, at offset 56 within the superblock. Source: ext4 layout.
@@ -23,7 +25,7 @@ const SUPERBLOCK_MAGIC: u16 = 0xEF53;
 
 /// Where the first superblock lies in a volume. The bytes before it are for
 /// boot code.
-pub(super) const SUPERBLOCK_OFFSET: u64 = 1024;
+const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Size of the superblock structure in bytes.
 const SUPERBLOCK_BYTES: usize = 1024;
@@ -112,51 +114,18 @@ pub struct Ext4 {
 }
 
 impl Ext4 {
-    /// Reads the superblock at `volume_offset` or, when that is none, the first
-    /// of its copies that is.
-    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
-        let mut buf = Vec::new();
-        let primary = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
-        if read_at(src, primary, SUPERBLOCK_BYTES, &mut buf)
-            && let Some(fs) = Self::from_superblock(&buf, volume_offset)
-        {
-            return Some(fs);
-        }
-
-        // The groups that hold a copy (`sparse_super`), as many as it takes.
-        for group in [1_u64, 3, 5, 7, 9, 25, 27, 49, 81] {
-            // Only the superblock says how large a block is, so each size is
-            // tried.
-            for block_bytes in [1024_u64, 2048, 4096] {
-                let blocks_per_group = block_bytes * 8;
-                let at = volume_offset
-                    .get()
-                    .saturating_add(group.saturating_mul(blocks_per_group) * block_bytes);
-                let sb_at = if block_bytes == 1024 {
-                    at.saturating_add(1024)
-                } else {
-                    at
-                };
-                if read_at(src, sb_at, SUPERBLOCK_BYTES, &mut buf)
-                    && let Some(fs) = Self::from_superblock(&buf, volume_offset)
-                    && fs.block_bytes == block_bytes
-                {
-                    return Some(fs);
-                }
-            }
-        }
-        None
-    }
-
-    /// Reads `raw` as a superblock, wherever it lies.
+    /// The volume that `raw`, as a superblock that lies at `at`, belongs to.
     ///
     /// Its magic number has sixteen bits, and a terabyte holds those
     /// everywhere. So the fields have to agree with each other as `mke2fs`
     /// writes them: the first data block follows from the block size, one block
     /// holds the bitmaps of a group, its inode table fits into it, and the
     /// inodes are those of one group times the groups.
+    ///
+    /// Several groups keep a copy, which says of which group it is, and so
+    /// where the volume begins.
     #[must_use]
-    pub fn from_superblock(raw: &[u8], volume_offset: ByteOffset) -> Option<Self> {
+    pub fn from_superblock(raw: &[u8], at: ByteOffset) -> Option<Self> {
         if u16_le(raw, 56)? != SUPERBLOCK_MAGIC {
             return None;
         }
@@ -204,9 +173,16 @@ impl Ext4 {
             return None;
         }
 
+        // A copy lies where its group begins, the first after the boot code.
+        let from_start = match u16_le(raw, 90)? {
+            0 => SUPERBLOCK_OFFSET,
+            group => (u64::from(group) * u64::from(blocks_per_group) + u64::from(first_data_block))
+                .checked_mul(block_bytes)?,
+        };
+
         let desc_bytes = u16_le(raw, 254).filter(|&size| size >= 32).unwrap_or(32);
         Some(Self {
-            volume_offset,
+            volume_offset: ByteOffset::new(at.get().checked_sub(from_start)?),
             block_bytes,
             inode_bytes,
             inodes_per_group,
@@ -217,40 +193,26 @@ impl Ext4 {
         })
     }
 
-    /// The volume the superblock at an anchor describes, or nothing.
+    /// The volume the superblock at `anchor` belongs to, or nothing.
     ///
-    /// As [`super::ntfs::Ntfs::locate`]: that the fields agree does not mean
-    /// that the volume is there, and what settles it is a root directory where
-    /// it should be. A copy of the superblock is corrected to the volume it
-    /// belongs to, through the group number in it.
-    ///
-    /// Only this superblock is read. With the search of [`Ext4::open`] for
-    /// others, one volume could confirm the anchor of another.
-    pub fn locate<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
-        let mut buf = Vec::new();
-        let at = volume_offset.get().saturating_add(SUPERBLOCK_OFFSET);
-        if !read_at(src, at, SUPERBLOCK_BYTES, &mut buf) {
+    /// That its fields agree does not mean that the volume is there. What
+    /// settles it is a root directory where it should be
+    /// (`A-CONFIDENCE-HONEST`).
+    pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
+        let mut raw = Vec::new();
+        if !read_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
             return None;
         }
-        let primary = Self::from_superblock(&buf, volume_offset)?;
-        if primary.has_root_directory(src) {
-            return Some(primary);
-        }
+        Self::from_superblock(&raw, anchor).filter(|fs| fs.has_root_directory(src))
+    }
 
-        // A copy differs from the first superblock in its group number alone.
-        // Taken for the first, it puts the volume and all its blocks a whole
-        // number of groups too far.
-        let group = u16_le(&buf, 90)
-            .map(u64::from)
-            .filter(|&group| group != 0)?;
-        let first_data_block = u64::from(primary.block_bytes == 1024);
-        let start = group
-            .checked_mul(u64::from(primary.blocks_per_group))?
-            .checked_add(first_data_block)?
-            .checked_mul(primary.block_bytes)
-            .and_then(|delta| at.checked_sub(delta))?;
-        let backup = Self::from_superblock(&buf, ByteOffset::new(start))?;
-        backup.has_root_directory(src).then_some(backup)
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        // A size that overflows is corrupt, and then none is claimed.
+        let bytes = self.block_count.checked_mul(self.block_bytes);
+        let (start, bytes) = (self.volume_offset, bytes.unwrap_or(0));
+        Volume::residual(FsKind::Ext4, start, bytes, self.block_bytes)
     }
 
     /// Whether the inode table of group 0 holds a root directory, which has two
@@ -310,7 +272,7 @@ impl Ext4 {
     ///
     /// Numbers of inodes are given out again, each time with another
     /// generation. The two together are one file.
-    pub fn recover_from_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
         let Some(journal) = self.journal(src, &mut budget) else {
             return Vec::new();

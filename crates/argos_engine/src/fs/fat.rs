@@ -15,7 +15,9 @@ use std::io::{Read, Seek};
 use std::iter;
 use std::time::{Duration, SystemTime};
 
-use super::{DeletedFile, FsKind, read_at, u16_le, u32_le, u64_le, unix_time, utf16le_name};
+use super::{
+    DeletedFile, FsKind, Volume, read_at, u16_le, u32_le, u64_le, unix_time, utf16le_name,
+};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Signature that ends a boot sector of either family.
@@ -129,13 +131,21 @@ impl Layout {
 }
 
 impl Fat {
-    /// Reads the boot sector at `volume_offset`; `None` when it is not one.
-    pub fn open<R: Read + Seek>(src: &mut R, volume_offset: ByteOffset) -> Option<Self> {
+    /// The volume the boot sector at `anchor` describes; `None` when it is not
+    /// one.
+    pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut sector = Vec::new();
-        if !read_at(src, volume_offset.get(), 512, &mut sector) {
+        if !read_at(src, anchor.get(), 512, &mut sector) {
             return None;
         }
-        Self::from_boot_sector(&sector, volume_offset)
+        Self::from_boot_sector(&sector, anchor)
+    }
+
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        let (start, bytes) = (self.volume_offset, self.volume_bytes);
+        Volume::residual(self.kind, start, bytes, self.cluster_bytes)
     }
 
     /// Interprets `sector` as the boot sector of a volume at `volume_offset`.

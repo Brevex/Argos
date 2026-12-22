@@ -16,16 +16,15 @@ use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
 use crate::fs::ntfs::{self, Ntfs};
-use crate::fs::volumes::{self, Sweep};
-use crate::fs::{DeletedFile, FsKind, Volume};
+use crate::fs::volumes::{self, Anchor, Sweep};
+use crate::fs::{DeletedFile, FsKind, Origin, Volume};
 use crate::session::{ScanEvent, Unit};
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Recovers deleted files from every volume the sweep located, and from the
     /// NTFS records a format left without a volume.
-    pub(super) fn recover_filesystems(&mut self, mut residue: Sweep) {
-        let found = self.recover_deleted(&mut residue);
-        self.report.volumes = residue.volumes;
+    pub(super) fn recover_filesystems(&mut self, residue: &Sweep) {
+        let found = self.recover_deleted(residue);
         self.report
             .coverage
             .residue_census
@@ -37,36 +36,28 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         self.findings.extend(found);
     }
 
-    fn recover_deleted(&mut self, sweep: &mut Sweep) -> Vec<Finding> {
+    fn recover_deleted(&mut self, sweep: &Sweep) -> Vec<Finding> {
         let view = &mut self.views[0];
-        // First, because everything below resolves offsets against these
-        // volumes.
-        let geometries = confirm_volumes(view, &mut sweep.volumes, self.medium_len);
-        let current = volumes::partition_tables(view, self.medium_len);
-        sweep.mark_current(&current);
+        let volumes = confirm_volumes(view, &sweep.anchors, self.medium_len);
+        self.report.volumes = volumes.iter().map(|(volume, _)| *volume).collect();
 
         let mut scratch = Scratch::new();
         let mut found = Vec::new();
         let coverage = &mut self.report.coverage;
-        let geometry_of = |volume: &Volume| {
-            geometries
-                .iter()
-                .find(|geometry| geometry.volume_offset == volume.range.start)
-        };
 
-        // Counted in volumes, the only number known before they are opened.
+        // Counted in volumes, the only number known before they are read.
         let counter = Counter::start(
             self.control,
             self.progress,
             Stage::Filesystem,
-            sweep.volumes.len() as u64,
+            volumes.len() as u64,
             Unit::Items,
         );
-        for volume in &sweep.volumes {
+        for (volume, reader) in &volumes {
             if !self.control.wait_while_paused(self.progress) {
                 return found;
             }
-            let files = deleted_files(view, *volume, geometry_of(volume));
+            let files = reader.recover_deleted(view, volume.range);
             coverage.metadata_unconfirmed += confirm(view, files, &mut scratch, &mut found);
             counter.step();
         }
@@ -78,21 +69,21 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 return found;
             }
             let census = &mut coverage.residue_census;
-            let Some(geometry) = ntfs_over(&sweep.volumes, region).and_then(geometry_of) else {
+            let Some(volume) = ntfs_over(&volumes, region) else {
                 coverage.unattributed_residue += 1;
-                // Without a geometry there are no extents, but a record still
+                // Without a volume there are no extents, but a record still
                 // names its file and says its size and its times.
                 let lost = ntfs::orphan_records(view, region, census);
                 self.report.lost_files.extend(lost);
                 continue;
             };
             coverage.attributed_residue += 1;
-            let files = geometry.orphan_scan(view, region, census);
+            let files = volume.orphan_scan(view, region, census);
             coverage.metadata_unconfirmed += confirm(view, files, &mut scratch, &mut found);
         }
 
-        self.name_from_index_slack(sweep, &mut found);
-        self.name_from_change_journal(&geometries, &mut found);
+        self.name_from_index_slack(sweep, &volumes, &mut found);
+        self.name_from_change_journal(&volumes, &mut found);
         found
     }
 
@@ -103,7 +94,12 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// survive when the record lost its own. A finding that has a name keeps
     /// it, because its own record is the better evidence, and nothing here
     /// creates an extent (`A-CONFIDENCE-HONEST`).
-    fn name_from_index_slack(&mut self, sweep: &Sweep, found: &mut [Finding]) {
+    fn name_from_index_slack(
+        &mut self,
+        sweep: &Sweep,
+        volumes: &[(Volume, Reader)],
+        found: &mut [Finding],
+    ) {
         let mut nameless: Vec<&mut Finding> = found
             .iter_mut()
             .filter(|finding| finding.name.is_none() && finding.source_object.is_some())
@@ -119,11 +115,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 return;
             }
             // An entry gives a record number and a finding the place of its
-            // record. Only the geometry of the index's own volume relates the
-            // two.
-            let Some(geometry) = ntfs_over(&sweep.volumes, region)
-                .and_then(|volume| Ntfs::open(view, volume.range.start))
-            else {
+            // record. Only the volume of the index relates the two.
+            let Some(volume) = ntfs_over(volumes, region) else {
                 continue;
             };
             let len = usize::try_from(region.len).unwrap_or(0);
@@ -137,8 +130,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 // is not, this names nothing, and never the wrong file.
                 let Some(at) = ghost
                     .mft_record
-                    .checked_mul(u64::from(geometry.record_size))
-                    .and_then(|offset| geometry.mft_offset.checked_add(offset))
+                    .checked_mul(u64::from(volume.record_size))
+                    .and_then(|offset| volume.mft_offset.checked_add(offset))
                 else {
                     continue;
                 };
@@ -162,15 +155,18 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// An event proves that a file was deleted and not that its bytes survive,
     /// so nothing here creates an extent or raises a tier, and a finding that
     /// has a name keeps it (`A-CONFIDENCE-HONEST`).
-    fn name_from_change_journal(&mut self, geometries: &[Ntfs], found: &mut [Finding]) {
+    fn name_from_change_journal(&mut self, volumes: &[(Volume, Reader)], found: &mut [Finding]) {
         if found.iter().all(|finding| finding.source_object.is_none()) {
             return;
         }
-        for geometry in geometries {
+        for (_, reader) in volumes {
+            let Reader::Ntfs(volume) = reader else {
+                continue;
+            };
             if !self.control.wait_while_paused(self.progress) {
                 return;
             }
-            let events = geometry.change_journal(&mut self.views[0]);
+            let events = volume.change_journal(&mut self.views[0]);
             self.report.coverage.journal_deletions += events.len() as u64;
             for event in events {
                 for finding in found
@@ -188,84 +184,103 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     }
 }
 
-/// The confirmed NTFS volume `region` lies in, if any.
-fn ntfs_over(volumes: &[Volume], region: ByteRange) -> Option<&Volume> {
-    volumes
-        .iter()
-        .find(|volume| volume.kind == FsKind::Ntfs && volume.range.contains(region))
+/// What reads a volume.
+enum Reader {
+    Ntfs(Ntfs),
+    Ext4(Ext4),
+    Fat(Fat),
+    Apfs(Apfs),
+    Btrfs(Btrfs),
 }
 
-/// Checks every volume of the sweep against the structures it implies, corrects
-/// or drops it, and returns the geometry of each NTFS volume.
+impl Reader {
+    /// The volume an anchor belongs to, if there is one.
+    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor) -> Option<Self> {
+        match anchor.kind {
+            FsKind::Ntfs => Ntfs::locate(view, anchor.at).map(Self::Ntfs),
+            FsKind::Ext4 => Ext4::locate(view, anchor.at).map(Self::Ext4),
+            FsKind::Fat32 | FsKind::ExFat => Fat::locate(view, anchor.at).map(Self::Fat),
+            FsKind::Apfs => Apfs::locate(view, anchor.at).map(Self::Apfs),
+            FsKind::Btrfs => Btrfs::locate(view, anchor.at).map(Self::Btrfs),
+        }
+    }
+
+    fn volume(&self) -> Volume {
+        match self {
+            Self::Ntfs(fs) => fs.volume(),
+            Self::Ext4(fs) => fs.volume(),
+            Self::Fat(fs) => fs.volume(),
+            Self::Apfs(fs) => fs.volume(),
+            Self::Btrfs(fs) => fs.volume(),
+        }
+    }
+
+    /// What the metadata of the volume, which covers `range`, still says about
+    /// deleted files.
+    fn recover_deleted<V: Read + Seek>(&self, view: &mut V, range: ByteRange) -> Vec<DeletedFile> {
+        match self {
+            Self::Ntfs(fs) => fs.recover_deleted(view),
+            Self::Ext4(fs) => fs.recover_deleted(view),
+            Self::Fat(fs) => fs.recover_deleted(view),
+            Self::Apfs(fs) => fs.recover_deleted(view),
+            // Two ways, and on a used volume the second finds more: the backup
+            // roots go back four generations, while a stale leaf stays on the
+            // medium long after that. Both are compared with the live trees, so
+            // no file that still exists is reported.
+            Self::Btrfs(fs) => {
+                let live = fs.live(view);
+                let mut files = fs.recover_deleted(view, &live);
+                files.extend(fs.orphan_scan(view, &live, range));
+                files
+            }
+        }
+    }
+}
+
+/// The NTFS volume `region` lies in, if any.
+fn ntfs_over(volumes: &[(Volume, Reader)], region: ByteRange) -> Option<&Ntfs> {
+    volumes.iter().find_map(|(volume, reader)| match reader {
+        Reader::Ntfs(fs) if volume.range.contains(region) => Some(fs),
+        _ => None,
+    })
+}
+
+/// The volumes that the anchors of a sweep belong to, each once and by where it
+/// begins, with what reads them.
 ///
-/// Three things parse as an NTFS boot sector: the one at the start of a volume,
-/// the copy at its end, and 512 bytes that happen to look like one, of which a
-/// terabyte holds many. Nothing in them tells them apart. [`Ntfs::locate`]
-/// does, by reading the `$MFT` each reading implies: a copy is corrected to the
-/// volume it belongs to, and a coincidence is dropped (`A-CONFIDENCE-HONEST`).
-/// [`Ext4::locate`] does the same for a superblock, through the root directory.
-/// Without it, a scan would open and walk every coincidence, which takes hours
-/// on a terabyte.
+/// A volume has several anchors, because most systems keep copies of the first.
+/// Others are 512 bytes that happen to look like one, of which a terabyte holds
+/// many. Nothing in them tells these apart. The readers do, by looking for what
+/// an anchor says there is: without that, a scan would open and walk every
+/// coincidence, which takes hours on a terabyte (`A-CONFIDENCE-HONEST`).
 ///
-/// The geometries are handed on because the boot sector at the start may be
-/// gone, written over by a later format.
+/// A volume that begins where the partition table of the medium has a partition
+/// is a current one. A size is the volume's own claim, and none reaches past
+/// `medium_len`.
 fn confirm_volumes<V: Read + Seek>(
     view: &mut V,
-    volumes: &mut Vec<Volume>,
+    anchors: &[Anchor],
     medium_len: u64,
-) -> Vec<Ntfs> {
-    let mut geometries = Vec::new();
-    // What cannot be read is not confirmed.
-    volumes.retain_mut(|volume| match volume.kind {
-        FsKind::Ntfs => {
-            let Some(geometry) = Ntfs::locate(view, volume.range.start) else {
-                return false;
-            };
-            let remaining = medium_len.saturating_sub(geometry.volume_offset.get());
-            volume.range =
-                ByteRange::new(geometry.volume_offset, geometry.volume_bytes.min(remaining));
-            volume.allocation_bytes = geometry.cluster_bytes;
-            geometries.push(geometry);
-            true
-        }
-        FsKind::Ext4 => Ext4::locate(view, volume.range.start).is_some(),
-        FsKind::Fat32 | FsKind::ExFat | FsKind::Apfs | FsKind::Btrfs => true,
-    });
-    // Stable: a volume found at its own start stays ahead of the same one found
-    // through a copy.
-    volumes.sort_by_key(|volume| volume.range);
+) -> Vec<(Volume, Reader)> {
+    let partitions = volumes::partition_tables(view, medium_len);
+    let readers = anchors
+        .iter()
+        .filter_map(|&anchor| Reader::locate(view, anchor));
+    let mut volumes: Vec<(Volume, Reader)> = readers
+        .map(|reader| {
+            let mut volume = reader.volume();
+            let start = volume.range.start;
+            volume.range.len = volume.range.len.min(medium_len.saturating_sub(start.get()));
+            if partitions.iter().any(|partition| partition.start == start) {
+                volume.origin = Origin::Current;
+            }
+            (volume, reader)
+        })
+        .collect();
+    volumes.sort_by_key(|(volume, _)| volume.range);
     let mut seen = HashSet::new();
-    volumes.retain(|volume| seen.insert(*volume));
-    geometries.sort_by_key(|geometry| geometry.volume_offset);
-    geometries.dedup();
-    geometries
-}
-
-/// What the metadata of one volume still says about deleted files. `ntfs` is
-/// what [`confirm_volumes`] established for an NTFS one.
-fn deleted_files<V: Read + Seek>(
-    view: &mut V,
-    volume: Volume,
-    ntfs: Option<&Ntfs>,
-) -> Vec<DeletedFile> {
-    let at = volume.range.start;
-    let files = match volume.kind {
-        FsKind::Ntfs => ntfs.map(|fs| fs.recover_deleted(view)),
-        FsKind::Ext4 => Ext4::open(view, at).map(|fs| fs.recover_from_journal(view)),
-        FsKind::Fat32 | FsKind::ExFat => Fat::open(view, at).map(|fs| fs.recover_deleted(view)),
-        FsKind::Apfs => Apfs::open(view, at).map(|fs| fs.recover_deleted(view)),
-        // Two ways, and on a used volume the second finds more: the backup
-        // roots go back four generations, while a stale leaf stays on the
-        // medium long after that. Both are compared with the live trees, so no
-        // file that still exists is reported.
-        FsKind::Btrfs => Btrfs::open(view, at).map(|fs| {
-            let live = fs.live(view);
-            let mut files = fs.recover_deleted(view, &live);
-            files.extend(fs.orphan_scan(view, &live, volume.range));
-            files
-        }),
-    };
-    files.unwrap_or_default()
+    volumes.retain(|(volume, _)| seen.insert(*volume));
+    volumes
 }
 
 /// Turns what a file system says about deleted files into findings, and returns

@@ -87,6 +87,18 @@ pub struct Volume {
     pub allocation_bytes: u64,
 }
 
+impl Volume {
+    /// A volume that no partition table is known to list.
+    fn residual(kind: FsKind, start: ByteOffset, bytes: u64, allocation_bytes: u64) -> Self {
+        Self {
+            kind,
+            origin: Origin::Residual,
+            range: ByteRange::new(start, bytes),
+            allocation_bytes,
+        }
+    }
+}
+
 /// A deleted file recovered from filesystem metadata.
 ///
 /// `Debug` redacts the name: names read off a medium are identifying content

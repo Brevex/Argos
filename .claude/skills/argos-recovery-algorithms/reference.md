@@ -41,11 +41,14 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   and backup-superblock positions, APFS `NXSB` container superblock (checksummed), FAT/exFAT boot
   sectors, btrfs superblock (`_BHRfS_M` at offset 64, `crc32c` verified, `bytenr` naming which of
   the four mirror offsets this copy is — so the volume start is read off the anchor rather than
-  assumed from its position). Group hits into hypothesized volumes: an anchor plus self-consistent geometry fields
-  defines a candidate region `[start, start + size)`.
+  assumed from its position). An anchor is not a volume yet. The parser of its filesystem says which
+  volume it belongs to: a copy leads back to where its volume begins, and an anchor with nothing of a
+  volume behind it is a coincidence and is dropped.
 - **Invariants**: anchors are validated by internal consistency (checksums, sanity ranges), never
-  by position; overlapping candidate volumes are all kept — later stages decide by yield.
-- **Output**: candidate volumes tagged `residual`, fed to stage C parsers, plus the regions
+  by position. A volume is listed once, however many anchors it has. Volumes that overlap are all
+  kept: one may be what a later format left of another.
+- **Output**: the volumes, `current` when the partition table has a partition that begins where they
+  do and `residual` otherwise, fed to stage C parsers, plus the regions
   holding orphaned NTFS `FILE` records (recognised by signature *and* a verifying fixup array),
   fed to the NTFS orphan scan together with the geometry of the volume they belong to — run lists
   are volume-relative, so the wrong volume start yields extents pointing at the wrong bytes.
@@ -171,7 +174,7 @@ the surface has already put it in the manifest.
 
 - **Input**: a volume anchor from the residue sweep, and the medium.
 - Read the superblock (4096 bytes, magic `_BHRfS_M` at offset 64) at its four fixed physical
-  offsets — 64 KiB, 64 MiB, 256 GiB, 1 EiB — taking the copy with the highest `generation` that
+  offsets — 64 KiB, 64 MiB, 256 GiB, 1 PiB — taking the copy with the highest `generation` that
   validates. A copy states its own physical offset in `bytenr`, so an anchor found at `at` fixes the
   volume start at `at - bytenr`: a wiped primary is recovered from a mirror without guessing where
   the volume began. Validation is magic, `bytenr` equal to one of the four mirror offsets, and the

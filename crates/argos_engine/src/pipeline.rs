@@ -76,7 +76,7 @@ where
     } else {
         let swept = run.sweep();
         if config.stages.filesystem {
-            run.recover_filesystems(swept.residue);
+            run.recover_filesystems(&swept.residue);
         }
         if config.stages.carving {
             run.validate(&swept.candidates);

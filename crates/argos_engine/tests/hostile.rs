@@ -108,8 +108,7 @@ fn read_ntfs(medium: &[u8]) {
     );
     assert!(census.seen >= census.valid && census.valid >= census.in_use);
 
-    let _ = ntfs::Ntfs::locate(src, START);
-    let Some(volume) = ntfs::Ntfs::open(src, START) else {
+    let Some(volume) = ntfs::Ntfs::locate(src, START) else {
         return;
     };
     let files = volume.recover_deleted(src);
@@ -181,9 +180,8 @@ fn ntfs_volumes_and_records() {
 
 fn read_ext4(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let _ = ext4::Ext4::locate(src, START);
-    if let Some(volume) = ext4::Ext4::open(src, START) {
-        check_files(&volume.recover_from_journal(src), medium);
+    if let Some(volume) = ext4::Ext4::locate(src, ByteOffset::new(1024)) {
+        check_files(&volume.recover_deleted(src), medium);
     }
 }
 
@@ -243,7 +241,7 @@ fn ext4_volumes() {
 
 fn read_fat(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(volume) = fat::Fat::open(src, START) {
+    if let Some(volume) = fat::Fat::locate(src, START) {
         check_files(&volume.recover_deleted(src), medium);
         check_files(&volume.deleted_in_directory(medium), medium);
     }
@@ -283,7 +281,7 @@ fn fat_and_exfat_volumes() {
 
 fn read_apfs(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(container) = apfs::Apfs::open(src, START) {
+    if let Some(container) = apfs::Apfs::locate(src, START) {
         check_files(&container.recover_deleted(src), medium);
     }
 }
@@ -311,8 +309,7 @@ fn apfs_containers() {
 fn read_btrfs(medium: &[u8]) {
     let src = &mut Metered::new(medium);
     let anchor = ByteOffset::new(volumes::BTRFS_SUPERBLOCK_AT as u64);
-    let _ = btrfs::from_superblock(medium, anchor);
-    let Some(volume) = btrfs::Btrfs::open(src, START) else {
+    let Some(volume) = btrfs::Btrfs::locate(src, anchor) else {
         return;
     };
     let live = volume.live(src);
@@ -349,16 +346,11 @@ fn btrfs_volumes() {
 }
 
 fn read_residue(medium: &[u8]) {
-    let len = medium.len() as u64;
     let mut found = fs::volumes::Sweep::default();
-    fs::volumes::scan_window(medium, START, len, &mut found);
+    fs::volumes::scan_window(medium, START, &mut found);
     found.normalize();
-    for volume in &found.volumes {
-        let end = volume.range.end().expect("a volume ends somewhere");
-        assert!(end.get() <= len, "a volume past the medium: {volume:?}");
-    }
     let sectors = medium.len() / 512;
-    assert!(found.volumes.len() <= sectors && found.ntfs_indexes.len() <= sectors);
+    assert!(found.anchors.len() <= sectors && found.ntfs_indexes.len() <= sectors);
 }
 
 #[test]

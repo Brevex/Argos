@@ -3,18 +3,18 @@
 //! [`partition_tables`] lists what the medium says it holds now. A quick format
 //! overwrites a small region and nothing else, so the anchors of the filesystem
 //! before it survive elsewhere. [`scan_window`] looks for them at every sector
-//! and judges each by **internal consistency**, never by position. Candidates
-//! that overlap are all kept; later stages decide by what each one yields.
+//! and judges each by **internal consistency**, never by position. The reader of
+//! its filesystem then says which volume an anchor belongs to, if any.
 //!
 //! Partition tables from the UEFI specification, chapter 5, which describes the
 //! older MBR as well.
 
 use std::io::{Read, Seek};
 
-use super::ext4::{Ext4, SUPERBLOCK_OFFSET};
+use super::ext4::Ext4;
 use super::fat::Fat;
 use super::ntfs::{self, Ntfs};
-use super::{FsKind, Origin, Volume, apfs, btrfs, read_at, u32_le, u64_le};
+use super::{FsKind, apfs, btrfs, read_at, u32_le, u64_le};
 use crate::finding::{ByteOffset, ByteRange};
 
 /// The unit partition tables count in, and the finest step a volume can begin
@@ -138,17 +138,27 @@ pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 /// the first part, where the entries are, of a larger one.
 const INDEX_BUFFER_BYTES: u64 = 4096;
 
-/// Most volumes, and most regions of each NTFS kind, one sweep reports. A disk
+/// Most anchors, and most regions of each NTFS kind, one sweep reports. A disk
 /// has a handful and a crafted one an anchor in every sector
 /// (`A-BOUNDED-ALLOC`).
-const MAX_VOLUMES: usize = 4096;
+const MAX_ANCHORS: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
+
+/// What reads as the boot sector or a superblock of a volume, or as a copy of
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Anchor {
+    /// Where it lies on the medium.
+    pub at: ByteOffset,
+    /// Which filesystem writes it.
+    pub kind: FsKind,
+}
 
 /// What a sweep of the surface found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sweep {
-    /// Volumes, current and residual.
-    pub volumes: Vec<Volume>,
+    /// Anchors of volumes, current and residual.
+    pub anchors: Vec<Anchor>,
     /// Regions of NTFS file records, for [`Ntfs::orphan_scan`].
     pub ntfs_records: Vec<ByteRange>,
     /// NTFS index buffers, whose slack names files a directory no longer lists.
@@ -158,7 +168,7 @@ pub struct Sweep {
 impl Sweep {
     /// Adds what other windows held. [`Sweep::normalize`] follows the last one.
     pub fn merge(&mut self, other: Self) {
-        self.volumes.extend(other.volumes);
+        self.anchors.extend(other.anchors);
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_indexes.extend(other.ntfs_indexes);
     }
@@ -166,9 +176,8 @@ impl Sweep {
     /// Orders every list, so that windows scanned in any order give one result,
     /// drops what two windows both saw, and joins the record regions that touch.
     pub fn normalize(&mut self) {
-        self.volumes
-            .sort_unstable_by_key(|volume| (volume.range, volume.kind, volume.allocation_bytes));
-        self.volumes.dedup();
+        self.anchors.sort_unstable();
+        self.anchors.dedup();
         self.ntfs_indexes.sort_unstable();
         self.ntfs_indexes.dedup();
         self.ntfs_records.sort_unstable();
@@ -181,31 +190,17 @@ impl Sweep {
             touch
         });
     }
-
-    /// Marks as [`Origin::Current`] every volume that begins where one of the
-    /// partitions in `current` does.
-    pub fn mark_current(&mut self, current: &[ByteRange]) {
-        for volume in &mut self.volumes {
-            if current
-                .iter()
-                .any(|partition| partition.start == volume.range.start)
-            {
-                volume.origin = Origin::Current;
-            }
-        }
-    }
 }
 
 /// Looks for anchors at every sector of `window`, and adds them to `out`.
 ///
-/// `start` is where the window begins on the medium, and `medium_len` is what
-/// bounds the length an anchor may claim. Consecutive windows must share
-/// [`WINDOW_OVERLAP_BYTES`]. Volumes are added as [`Origin::Residual`].
+/// `start` is where the window begins on the medium. Consecutive windows must
+/// share [`WINDOW_OVERLAP_BYTES`].
 ///
 /// Returns `false` once `out` is full, which means the sweep is incomplete.
-pub fn scan_window(window: &[u8], start: ByteOffset, medium_len: u64, out: &mut Sweep) -> bool {
+pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
     for end in (SECTOR..=window.len()).step_by(SECTOR) {
-        if out.volumes.len() >= MAX_VOLUMES
+        if out.anchors.len() >= MAX_ANCHORS
             || out.ntfs_records.len() >= MAX_REGIONS
             || out.ntfs_indexes.len() >= MAX_REGIONS
         {
@@ -214,8 +209,8 @@ pub fn scan_window(window: &[u8], start: ByteOffset, medium_len: u64, out: &mut 
         let sector = end - SECTOR;
         let raw = &window[sector..];
         let at = start.get().saturating_add(sector as u64);
-        if let Some(volume) = volume_at(raw, at, medium_len) {
-            out.volumes.push(volume);
+        if let Some(anchor) = anchor_at(raw, ByteOffset::new(at)) {
+            out.anchors.push(anchor);
         } else if ntfs::is_plausible_record(raw) {
             push_record(&mut out.ntfs_records, at);
         } else if ntfs::is_index(raw) {
@@ -235,47 +230,24 @@ fn push_record(regions: &mut Vec<ByteRange>, at: u64) {
     }
 }
 
-/// The volume whose boot sector or superblock `raw` begins with, at `at`.
+/// The anchor that `raw`, which lies at `at`, begins with.
 ///
 /// Every reader tests its signature first, because this runs at each sector of
 /// the medium.
-fn volume_at(raw: &[u8], at: u64, medium_len: u64) -> Option<Volume> {
-    // A size is the volume's own claim, and none reaches past the medium.
-    let volume = |kind, start: u64, bytes: u64, allocation_bytes| Volume {
-        kind,
-        origin: Origin::Residual,
-        range: ByteRange::new(
-            ByteOffset::new(start),
-            bytes.min(medium_len.saturating_sub(start)),
-        ),
-        allocation_bytes,
+fn anchor_at(raw: &[u8], at: ByteOffset) -> Option<Anchor> {
+    let block = || raw.get(..WINDOW_OVERLAP_BYTES);
+    let kind = if Ntfs::from_boot_sector(raw, at).is_some() {
+        FsKind::Ntfs
+    } else if let Some(fs) = Fat::from_boot_sector(raw, at) {
+        fs.kind
+    } else if Ext4::from_superblock(raw, at).is_some() {
+        FsKind::Ext4
+    } else if apfs::is_superblock(block()?) {
+        FsKind::Apfs
+    } else if btrfs::is_superblock(block()?) {
+        FsKind::Btrfs
+    } else {
+        return None;
     };
-    let here = ByteOffset::new(at);
-    if let Some(fs) = Ntfs::from_boot_sector(raw, here) {
-        return Some(volume(FsKind::Ntfs, at, fs.volume_bytes, fs.cluster_bytes));
-    }
-    if let Some(fs) = Fat::from_boot_sector(raw, here) {
-        return Some(volume(fs.kind, at, fs.volume_bytes, fs.cluster_bytes));
-    }
-    if let Some(start) = at.checked_sub(SUPERBLOCK_OFFSET)
-        && let Some(fs) = Ext4::from_superblock(raw, ByteOffset::new(start))
-    {
-        // A size that overflows is corrupt, and then none is claimed.
-        let bytes = fs.block_count.checked_mul(fs.block_bytes).unwrap_or(0);
-        return Some(volume(FsKind::Ext4, start, bytes, fs.block_bytes));
-    }
-    let block = raw.get(..WINDOW_OVERLAP_BYTES)?;
-    if let Some((block_bytes, bytes)) = apfs::container_bytes(block) {
-        return Some(volume(FsKind::Apfs, at, bytes, block_bytes));
-    }
-    // A btrfs superblock says which of its copies it is, and so where its volume
-    // begins, even when the first copy was what a later format overwrote.
-    let fs = btrfs::from_superblock(block, here)?;
-    let start = fs.volume_offset.get();
-    Some(volume(
-        FsKind::Btrfs,
-        start,
-        fs.total_bytes,
-        fs.sector_bytes,
-    ))
+    Some(Anchor { at, kind })
 }

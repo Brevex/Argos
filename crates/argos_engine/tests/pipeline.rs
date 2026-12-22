@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
-use argos_engine::finding::{ByteOffset, Confidence, Format, Stage};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
+use argos_engine::fs::{FsKind, Origin};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
     Stages, Unit,
@@ -491,9 +492,40 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
         report
             .volumes
             .iter()
-            .any(|volume| volume.origin == argos_engine::fs::Origin::Residual),
+            .any(|volume| volume.origin == Origin::Residual),
         "the pre-format volume must be reported as residue"
     );
+}
+
+#[test]
+fn a_volume_is_listed_once_and_says_whether_it_is_current() {
+    // The NTFS volume has a copy of its boot sector at its end, and the
+    // partition table lists it. The ext4 volume is what an earlier one left.
+    let (first, sectors) = (128, 768);
+    let ntfs_at = first as usize * volumes::SECTOR;
+    let ext4_at = 1024 * 1024;
+    let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
+    let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, 32 * 1024, &file);
+    let ext4 = volumes::ext4_volume(256 * 1024, &file);
+    let image = volumes::Image::new(2 * 1024 * 1024)
+        .with(0, &volumes::mbr(first, sectors, 0x07))
+        .with(ntfs_at, &ntfs)
+        .with(ext4_at, &ext4)
+        .into_bytes();
+
+    let (_, report) = scan(&image);
+
+    let listed: Vec<_> = report
+        .volumes
+        .iter()
+        .map(|volume| (volume.kind, volume.origin, volume.range))
+        .collect();
+    let covers = |at: usize, len: usize| ByteRange::new(ByteOffset::new(at as u64), len as u64);
+    let expected = [
+        (FsKind::Ntfs, Origin::Current, covers(ntfs_at, ntfs.len())),
+        (FsKind::Ext4, Origin::Residual, covers(ext4_at, ext4.len())),
+    ];
+    assert_eq!(listed, expected);
 }
 
 #[test]

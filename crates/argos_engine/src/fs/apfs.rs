@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::Duration;
 
-use super::{DeletedFile, read_at, u16_le, u32_le, u64_le, unix_time};
+use super::{DeletedFile, FsKind, Volume, read_at, u16_le, u32_le, u64_le, unix_time};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 
 /// Container superblock magic (`NXSB`). Source: APFS reference, `nx_magic`.
@@ -81,6 +81,8 @@ pub struct Apfs {
     pub container_offset: ByteOffset,
     /// Bytes per block.
     pub block_bytes: u64,
+    /// Container length in bytes.
+    pub container_bytes: u64,
     /// Checkpoints found in the descriptor area, newest last.
     pub checkpoints: Vec<Checkpoint>,
 }
@@ -88,7 +90,7 @@ pub struct Apfs {
 impl Apfs {
     /// Reads the container superblock at `container_offset` and enumerates
     /// the checkpoint ring.
-    pub fn open<R: Read + Seek>(src: &mut R, container_offset: ByteOffset) -> Option<Self> {
+    pub fn locate<R: Read + Seek>(src: &mut R, container_offset: ByteOffset) -> Option<Self> {
         let mut buf = Vec::new();
         // Probe the standard 4 KiB block size for the anchor.
         if !read_at(src, container_offset.get(), 4096, &mut buf) {
@@ -133,8 +135,16 @@ impl Apfs {
         Some(Self {
             container_offset,
             block_bytes,
+            container_bytes: head.container_bytes,
             checkpoints,
         })
+    }
+
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        let (start, bytes) = (self.container_offset, self.container_bytes);
+        Volume::residual(FsKind::Apfs, start, bytes, self.block_bytes)
     }
 
     /// Compares the newest checkpoint against older ones and returns inodes
@@ -269,7 +279,7 @@ impl Apfs {
 /// Container superblock fields the walker needs.
 struct NxSuperblock {
     block_bytes: u64,
-    block_count: u64,
+    container_bytes: u64,
     xid: u64,
     omap_oid: u64,
     volume_oid: u64,
@@ -277,12 +287,9 @@ struct NxSuperblock {
     desc_blocks: u32,
 }
 
-/// The size of a block and of the whole container, in bytes, when `block` is a
-/// container superblock.
-pub(super) fn container_bytes(block: &[u8]) -> Option<(u64, u64)> {
-    let head = NxSuperblock::parse(block)?;
-    let total = head.block_count.checked_mul(head.block_bytes)?;
-    Some((head.block_bytes, total))
+/// Whether `block` is a container superblock.
+pub(super) fn is_superblock(block: &[u8]) -> bool {
+    NxSuperblock::parse(block).is_some()
 }
 
 impl NxSuperblock {
@@ -299,7 +306,7 @@ impl NxSuperblock {
         }
         Some(Self {
             block_bytes,
-            block_count: u64_le(raw, 40)?,
+            container_bytes: u64_le(raw, 40)?.checked_mul(block_bytes)?,
             xid: u64_le(raw, 16)?,
             omap_oid: u64_le(raw, 160)?,
             volume_oid: u64_le(raw, 184)?,

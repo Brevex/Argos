@@ -75,7 +75,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<Chunk>(depth);
 
         let mut swept = thread::scope(|scope| {
-            let (stages, control, medium_len) = (self.config.stages, self.control, self.medium_len);
+            let (stages, control) = (self.config.stages, self.control);
             let mut workers = Vec::with_capacity(self.config.workers.get());
             for _ in 0..self.config.workers.get() {
                 let (chunks, recycle) = (chunk_rx.clone(), free_tx.clone());
@@ -95,9 +95,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                             );
                         }
                         if stages.filesystem {
-                            let residue = &mut found.residue;
                             found.truncated |=
-                                !volumes::scan_window(&buf, start, medium_len, residue);
+                                !volumes::scan_window(&buf, start, &mut found.residue);
                         }
                         // A closed pool means that the reader is gone.
                         if recycle.send(buf).is_err() {
