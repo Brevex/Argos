@@ -51,6 +51,10 @@ fn across_a_gap(layout: &Fragmented, limits: Limits) -> Attempt {
 /// Follows the image of `layout` from fragment to fragment, over every
 /// block that could hold image data and that nobody has `claimed`.
 fn walk(layout: &Fragmented, claimed: &[ByteRange]) -> Attempt {
+    walk_within(layout, claimed, Limits::default())
+}
+
+fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: Limits) -> Attempt {
     let broken = break_of(&layout.disk, layout.extents[0].start);
     reassemble::parallel_unique_path(
         &mut layout.source(),
@@ -58,7 +62,7 @@ fn walk(layout: &Fragmented, claimed: &[ByteRange]) -> Attempt {
         &layout.candidates(),
         claimed,
         layout.disk.len() as u64,
-        Limits::default(),
+        limits,
         &mut Scratch::new(),
     )
     .expect(MEMORY)
@@ -258,16 +262,25 @@ fn the_hypothesis_budget_bounds_the_search() {
 /// counted from the start of the medium.
 #[test]
 fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
-    let image = photograph();
     let (volume, cluster) = (BLOCK, 2 * BLOCK);
-    let second = volume + 6 * cluster;
-    let layout = Fragmented {
-        disk: Disk::noisy(96 * BLOCK, 0x9A11_0000_0000_0001)
-            .with(volume, &image[..cluster])
-            .with(second, &image[cluster..])
-            .into_bytes(),
-        extents: vec![range(volume, cluster), range(second, image.len() - cluster)],
-        image,
+    // A photograph whose fragments hold as many clusters as told and begin at
+    // the clusters told, the last one running to its end.
+    let layout = |clusters: &[(usize, usize)]| {
+        let image = photo_jpeg(640, 480, 0x0432_1005);
+        let mut disk = Disk::noisy(96 * BLOCK, 0x9A11_0000_0000_0001);
+        let (mut extents, mut rest) = (Vec::new(), image.as_slice());
+        for (held, start) in clusters {
+            let (piece, after) = rest.split_at((held * cluster).min(rest.len()));
+            disk = disk.with(volume + start * cluster, piece);
+            extents.push(range(volume + start * cluster, piece.len()));
+            rest = after;
+        }
+        assert!(rest.is_empty(), "every byte of the image is planted");
+        Fragmented {
+            disk: disk.into_bytes(),
+            extents,
+            image,
+        }
     };
     let counted_from = |origin: usize| Limits {
         block_bytes: cluster as u64,
@@ -275,8 +288,12 @@ fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
         ..Limits::default()
     };
 
-    assert_eq!(across_a_gap(&layout, counted_from(0)).reassembly, None);
-    assert_whole(across_a_gap(&layout, counted_from(volume)), &layout);
+    let two = layout(&[(1, 0), (32, 6)]);
+    assert_eq!(across_a_gap(&two, counted_from(0)).reassembly, None);
+    assert_whole(across_a_gap(&two, counted_from(volume)), &two);
+
+    let three = layout(&[(1, 0), (2, 6), (32, 14)]);
+    assert_whole(walk_within(&three, &[], counted_from(volume)), &three);
 }
 
 #[test]

@@ -79,12 +79,26 @@ pub struct Volume {
     /// Bytes of the medium the volume covers.
     #[serde(flatten)]
     pub range: ByteRange,
-    /// Bytes in the unit this filesystem allocates in: cluster or block.
+    /// Bytes in the unit this filesystem allocates in: cluster or block. Zero
+    /// when the volume does not state a usable one.
     ///
-    /// A file's fragments begin and end on multiples of it, counted from the
-    /// volume's start, so it is the grid a reassembly search should step on.
-    /// Zero when the volume does not state a usable one.
+    /// The fragments of a file begin and end where such a unit does, so a
+    /// search for them need not look elsewhere.
     pub allocation_bytes: u64,
+    /// Bytes from the volume's start to its first unit. Only FAT32 and exFAT
+    /// have any: they count clusters from behind their tables.
+    #[serde(default, skip_serializing_if = "starts_at_once")]
+    pub allocation_offset: u64,
+}
+
+/// Whether the units of a volume are counted from its start, which a manifest
+/// does not mention.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde calls"
+)]
+const fn starts_at_once(allocation_offset: &u64) -> bool {
+    *allocation_offset == 0
 }
 
 impl Volume {
@@ -95,6 +109,7 @@ impl Volume {
             origin: Origin::Residual,
             range: ByteRange::new(start, bytes),
             allocation_bytes,
+            allocation_offset: 0,
         }
     }
 }

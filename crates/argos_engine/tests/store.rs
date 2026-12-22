@@ -115,6 +115,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
             origin: Origin::Residual,
             range: ByteRange::new(ByteOffset::new(1_048_576), 1 << 30),
             allocation_bytes: 4096,
+            allocation_offset: 0,
         }],
         state: RunState::Finished,
         ..ScanReport::default()

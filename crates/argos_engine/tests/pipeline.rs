@@ -1588,6 +1588,28 @@ fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
     assert!(report.coverage.reassembly_attempted >= 1);
 }
 
+/// The first partition of a disk used to begin at sector 63, and the tables of
+/// a FAT32 volume end at any sector. A file begins where a cluster does, so its
+/// header tells where the others lie when no volume was found around it.
+#[test]
+fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0063);
+    let starts = [4 * block, 20 * block, 44 * block];
+    let layout = images::fragmented(96 * block, &image, &starts, block);
+    // A picture at any offset, as inside a document, in front of it.
+    let document = images::truncated(&images::photo_jpeg(320, 240, 7), 5000);
+    let before = images::Disk::noisy(63 * 512, 0x51ED_2A11_0000_0064).with(700, &document);
+    let medium = [before.into_bytes(), layout.disk].concat();
+
+    let (artifacts, _) = scan_with(&medium, config(2));
+
+    let whole = artifacts.iter().find(|artifact| artifact.bytes == image);
+    let whole = whole.expect("the photograph, byte for byte");
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert_eq!(whole.finding.extents.len(), 3);
+}
+
 #[test]
 fn a_medium_of_noise_costs_reassembly_nothing() {
     // False signatures are the common case on a used disk. None of them

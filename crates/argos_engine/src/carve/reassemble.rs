@@ -114,9 +114,8 @@ pub struct Limits {
     /// caller that holds a region in memory sets both to the region, so that
     /// nothing is asked of bytes it does not have.
     pub search_floor: u64,
-    /// Offset the block grid is counted from: the start of the volume. A
-    /// filesystem counts its clusters from there, and a volume need not begin
-    /// on a multiple of its cluster size.
+    /// Offset the block grid is counted from: any one of its points. The
+    /// clusters of a volume need not lie on multiples of their size.
     pub block_origin: u64,
 }
 
@@ -883,13 +882,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let Some(rest) = self.rest_from(start) else {
                 continue;
             };
-            // The fragment is as long as what the decoder consumed, rounded to
-            // the grid. All of what it was offered would leave no place for the
+            // The fragment ends on the grid, at or below where the decoder
+            // stopped. All of what it was offered would leave no place for the
             // next.
             let consumed = probed.consumed.saturating_sub(total_len(&self.path));
-            let len = self
-                .limits
-                .floor(consumed)
+            let end = self.limits.floor(start.saturating_add(consumed));
+            let len = end
+                .saturating_sub(start)
                 .max(self.limits.block_bytes.max(1))
                 .min(rest.len);
             self.path.push(ByteRange::new(rest.start, len));

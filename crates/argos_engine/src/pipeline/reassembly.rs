@@ -9,7 +9,7 @@
 //! order, and the hypotheses read memory.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::Range;
@@ -50,6 +50,9 @@ const TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// Less than this is a few rows at the top and grey below. The candidate is in
 /// the manifest either way.
 const MIN_PARTIAL_PROGRESS: f64 = 0.05;
+
+/// Bytes of a sector, and the smallest allocation unit of any file system.
+const SECTOR: u64 = 512;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Searches for the missing pieces of every image that broke, and reports
@@ -162,8 +165,8 @@ struct Search<'a> {
     counter: &'a Counter<'a>,
     /// Threads that share the headers of a region.
     workers: usize,
-    /// Volumes the sweep located. A fragment begins on one of their allocation
-    /// units. A run that did not sweep has none, and takes the finest grid.
+    /// Volumes the sweep located, whose allocation units the fragments begin on.
+    /// A run that did not sweep has none.
     volumes: &'a [Volume],
     /// Extents of other recoveries, file system metadata included. Two
     /// artifacts over the same bytes would be two reports of one file
@@ -185,14 +188,14 @@ impl Search<'_> {
     /// is still incomplete.
     fn region(&mut self, region: &Region, headers: &[Broken]) {
         let range = region.range();
-        let (block_bytes, block_origin) = allocation_grid(self.volumes, range);
-        let limits = Limits {
+        let searchable = range.end_saturating().get();
+        let volumes = self.volumes;
+        let limits = |grid: Grid| Limits {
             search_floor: range.start.get(),
-            block_bytes,
-            block_origin,
+            block_bytes: grid.unit,
+            block_origin: grid.origin,
             ..Limits::default()
         };
-        let searchable = range.end_saturating().get();
         // Only what lies in this region, because every candidate compares
         // itself with all of it.
         let mut claimed: Vec<ByteRange> = self
@@ -205,6 +208,7 @@ impl Search<'_> {
         // Here no header depends on another, so any thread may take any of
         // them.
         let gaps = self.each(headers, region, |view, scratch, broken| {
+            let limits = limits(allocation_grid(volumes, broken.header));
             reassemble::bifragment(view, *broken, searchable, limits, scratch)
         });
         let mut unresolved = Vec::new();
@@ -226,14 +230,20 @@ impl Search<'_> {
         // after those before it. If not, its walk is run again, so any number
         // of threads gives what one would. That is rare: five recoveries in 399
         // attempts on measured media.
-        let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken, claimed: &[_]| {
+        let mut blocks = BTreeMap::new();
+        for broken in &unresolved {
+            let grid = allocation_grid(volumes, broken.header);
+            blocks.entry(grid).or_insert_with(|| region.blocks(grid));
+        }
+        let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken: Broken, claimed: &[_]| {
+            let grid = allocation_grid(volumes, broken.header);
             reassemble::parallel_unique_path(
                 view,
                 broken,
-                &region.blocks,
+                &blocks[&grid],
                 claimed,
                 searchable,
-                limits,
+                limits(grid),
                 scratch,
             )
         };
@@ -346,40 +356,61 @@ fn partial_prefix(broken: &Broken) -> Option<Finding> {
     ))
 }
 
-/// The grid that the fragments of a region fall on: the size of a unit, and
-/// where the units are counted from.
+/// Where the fragments of an image can begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Grid {
+    /// Bytes from one place to the next.
+    unit: u64,
+    /// The first of them, below `unit`.
+    origin: u64,
+}
+
+/// The grid of the image that begins at `header`: the allocation units of the
+/// volume it lies in.
 ///
-/// A file system allocates clusters counted from its own start, so a fragment
-/// begins on one of them and nowhere else. On 32 KiB clusters that is an eighth
-/// of the hypotheses a 4 KiB grid needs for the same reach.
+/// A fragment begins on one of them and nowhere else. On 32 KiB clusters that
+/// is an eighth of the hypotheses a 4 KiB grid needs for the same reach.
 ///
-/// The smallest cluster of any file system is taken when no volume contains the
-/// region or two disagree. Too fine a grid costs time, and a wrong coarser one
-/// would miss the fragment.
-fn allocation_grid(volumes: &[Volume], region: ByteRange) -> (u64, u64) {
-    let default = (reassemble::BLOCK_BYTES, 0);
-    let mut found: Option<(u64, u64)> = None;
-    for volume in volumes {
-        let (start, end) = (
-            volume.range.start.get(),
-            volume.range.end_saturating().get(),
-        );
-        if volume.allocation_bytes < reassemble::BLOCK_BYTES
-            || !volume
-                .allocation_bytes
-                .is_multiple_of(reassemble::BLOCK_BYTES)
-            || region.start.get() < start
-            || region.end_saturating().get() > end
-        {
-            continue;
-        }
-        let grid = (volume.allocation_bytes, start);
-        match found {
-            Some(earlier) if earlier != grid => return default,
-            _ => found = Some(grid),
-        }
+/// Volumes of several formats can lie over one another. A file begins where a
+/// unit does, so of theirs only the grids that hold the header count, and the
+/// finest of those holds every place of the others. Where no volume is known
+/// the smallest cluster in ordinary use is taken, counted from the header.
+///
+/// An image inside another file begins at any byte and tells nothing. Then it
+/// is the grid of the one volume there, or that of the medium.
+fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> Grid {
+    let at = header.get();
+    let mut grids: Vec<Grid> = volumes
+        .iter()
+        .filter(|volume| volume.range.contains(ByteRange::new(header, 1)))
+        .filter(|volume| volume.allocation_bytes >= SECTOR)
+        .map(|volume| {
+            let unit = volume.allocation_bytes;
+            let first = volume
+                .range
+                .start
+                .get()
+                .saturating_add(volume.allocation_offset);
+            Grid {
+                unit,
+                origin: first % unit,
+            }
+        })
+        .collect();
+    grids.sort_unstable();
+    grids.dedup();
+    let holds_header = |grid: &&Grid| at % grid.unit == grid.origin;
+    match (grids.iter().find(holds_header), grids.as_slice()) {
+        (Some(grid), _) | (None, [grid]) => *grid,
+        _ => Grid {
+            unit: reassemble::BLOCK_BYTES,
+            origin: if at.is_multiple_of(SECTOR) {
+                at % reassemble::BLOCK_BYTES
+            } else {
+                0
+            },
+        },
     }
-    found.unwrap_or(default)
 }
 
 /// Which candidates the search takes, and in what order it takes their regions.
@@ -472,18 +503,15 @@ fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
     plans
 }
 
-/// A stretch of the medium in memory, and which of its blocks could hold image
-/// data.
+/// A stretch of the medium in memory.
 struct Region {
     start: u64,
     /// Handed on to the next region once this one is searched (`M-MEM-REUSE`).
     bytes: Vec<u8>,
-    /// Where each of those blocks starts, in medium order.
-    blocks: Vec<ByteOffset>,
 }
 
 impl Region {
-    /// Reads `range` and classifies it, reusing `bytes`.
+    /// Reads `range`, reusing `bytes`.
     ///
     /// What the medium refuses stays zero and gives no candidate blocks. The
     /// sweep has recorded it as unreadable.
@@ -497,22 +525,22 @@ impl Region {
                 piece.fill(0);
             }
         }
-        let blocks = bytes
-            .as_chunks::<{ blocks::BLOCK_BYTES }>()
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| blocks::classify(*block).class.can_hold_image_data())
-            .map(|(index, _)| {
-                let at = (index * blocks::BLOCK_BYTES) as u64;
-                ByteOffset::new(start.saturating_add(at))
+        Self { start, bytes }
+    }
+
+    /// The places of `grid` where image data could begin, in medium order.
+    fn blocks(&self, grid: Grid) -> Vec<ByteOffset> {
+        let unit = usize::try_from(grid.unit).unwrap_or(usize::MAX);
+        let looked_at = unit.min(blocks::BLOCK_BYTES);
+        let first = (grid.unit + grid.origin - self.start % grid.unit) % grid.unit;
+        (usize::try_from(first).unwrap_or(usize::MAX)..self.bytes.len())
+            .step_by(unit)
+            .filter(|&at| {
+                let block = self.bytes[at..].get(..looked_at);
+                block.is_some_and(|block| blocks::classify(block).class.can_hold_image_data())
             })
-            .collect();
-        Self {
-            start,
-            bytes,
-            blocks,
-        }
+            .map(|at| ByteOffset::new(self.start.saturating_add(at as u64)))
+            .collect()
     }
 
     /// The region as a seekable source in medium coordinates.
@@ -578,9 +606,10 @@ impl Seek for RegionView<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{REGION_BYTES, plan_regions, plan_search};
+    use super::{Grid, REGION_BYTES, allocation_grid, plan_regions, plan_search};
     use crate::carve::reassemble::{Broken, MAX_GAP_BYTES};
-    use crate::finding::{ByteOffset, Format};
+    use crate::finding::{ByteOffset, ByteRange, Format};
+    use crate::fs::{FsKind, Origin, Volume};
 
     fn broken(header: u64, declared: (u32, u32), decoded: u32, required: u32) -> Broken {
         Broken {
@@ -593,6 +622,53 @@ mod tests {
             restarts: 0,
             decoded_end: ByteOffset::new(header + 2048),
         }
+    }
+
+    /// A volume of 64 MiB at sector `first`, with units of `unit` bytes that
+    /// begin `behind` its start.
+    fn volume(first: u64, unit: u64, behind: u64) -> Volume {
+        Volume {
+            kind: FsKind::Fat32,
+            origin: Origin::Residual,
+            range: ByteRange::new(ByteOffset::new(first * 512), 64 << 20),
+            allocation_bytes: unit,
+            allocation_offset: behind,
+        }
+    }
+
+    #[test]
+    fn the_grid_is_that_of_the_volume_the_header_lies_in() {
+        const KIB: u64 = 1024;
+        let (old, new) = (volume(63, 32 * KIB, 0), volume(0, 4 * KIB, 0));
+        let tables = volume(63, 32 * KIB, 7 * 512);
+        let sector = |sector: u64| sector * 512;
+        // The volumes, the header, and the unit and the origin of the grid.
+        let cases: [(&[Volume], u64, u64, u64); 12] = [
+            (&[], 40 * KIB, 4 * KIB, 0),
+            (&[], sector(63), 4 * KIB, 3584),
+            // Inside a document, which tells nothing.
+            (&[], 40 * KIB + 100, 4 * KIB, 0),
+            (&[old], sector(63 + 64), 32 * KIB, sector(63)),
+            (&[old], sector(63 + 64) + 100, 32 * KIB, sector(63)),
+            (&[tables], sector(63 + 7 + 64), 32 * KIB, sector(6)),
+            // In front of the volume and behind it.
+            (&[old], sector(62), 4 * KIB, 3072),
+            (&[old], 65 << 20, 4 * KIB, 0),
+            // One format over another: the one whose file this can be.
+            (&[new, old], sector(63 + 64), 32 * KIB, sector(63)),
+            (&[new, old], 40 * KIB, 4 * KIB, 0),
+            (&[volume(0, 32 * KIB, 0), new], 64 * KIB, 4 * KIB, 0),
+            (&[volume(0, KIB, 0)], 3 * KIB, KIB, 0),
+        ];
+        for (volumes, header, unit, origin) in cases {
+            let grid = allocation_grid(volumes, ByteOffset::new(header));
+            assert_eq!(grid, Grid { unit, origin }, "{header} in {volumes:?}");
+        }
+
+        let unusable = allocation_grid(&[volume(0, 0, 0)], ByteOffset::new(40 * KIB));
+        assert_eq!(unusable.unit, 4 * KIB);
+        let either = allocation_grid(&[new, old], ByteOffset::new(40 * KIB + 100));
+        assert_eq!(either.unit, 4 * KIB, "the finer one when both could be");
     }
 
     /// Both frames are above the floor of 300 pixels. 594 of 625 units are most

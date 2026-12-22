@@ -276,21 +276,23 @@ the surface has already put it in the manifest.
 
 ## Spec: the search grid
 
-A fragment begins where an allocator put it, which is a multiple of the filesystem's allocation
-unit **counted from the volume's start**:
+A fragment begins where an allocator put it: on one of the units its file system allocates in, and
+those need not lie on multiples of their size. A volume can begin at any sector (sector 63, on disks
+partitioned before 2007), and FAT32 and exFAT count clusters from behind their tables.
 
-- The residue sweep already reports each located volume's range; it also reports its allocation
-  unit, which the same boot sector or superblock states. The search steps on that unit, from that
-  origin. A volume that does not begin on a multiple of its own cluster size puts every real
-  boundary off the medium's absolute grid, so an absolute grid coarser than 4 KiB would step over
-  all of them.
-- Stepping on the real unit loses nothing — every fragment boundary is one of its multiples — and
+- Each located volume states its range, its unit, and where the first unit lies. A header is searched
+  on the grid of the volume it lies in, so headers of one region may be searched on different ones.
+- Stepping on the real unit loses nothing, since every fragment boundary is one of its multiples, and
   costs proportionally fewer hypotheses: eight times fewer on a volume of 32 KiB clusters, for the
-  same reach.
-- When no located volume contains the region, or when two do and disagree on the grid, the search
-  falls back to `BLOCK_BYTES` from zero: a finer grid tries more than it needs to, while a wrong
-  coarser one would step over the boundary it was looking for. A resumed run has located no
-  volumes and therefore always uses the fallback.
+  same reach. A unit smaller than `BLOCK_BYTES` is stepped on as well, since a coarser grid would
+  step over most of the boundaries. The candidates of the graph walk are places of the same grid,
+  and a committed fragment ends on it.
+- Volumes of several formats overlap. A file begins where a unit does, so only the grids that hold
+  the header count, and the finest of them holds every place of the others.
+- Where no located volume holds the header, the unit is `BLOCK_BYTES`, counted from the header. A
+  resumed run has located no volumes and always searches this way.
+- A header off every sector boundary is an image inside another file and tells nothing about the
+  grid. It is searched on that of the one volume there, or on `BLOCK_BYTES` from zero.
 
 ## Spec: block classification
 

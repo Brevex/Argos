@@ -145,7 +145,10 @@ impl Fat {
     #[must_use]
     pub fn volume(&self) -> Volume {
         let (start, bytes) = (self.volume_offset, self.volume_bytes);
-        Volume::residual(self.kind, start, bytes, self.cluster_bytes)
+        Volume {
+            allocation_offset: self.data_offset.get() - start.get(),
+            ..Volume::residual(self.kind, start, bytes, self.cluster_bytes)
+        }
     }
 
     /// Interprets `sector` as the boot sector of a volume at `volume_offset`.
