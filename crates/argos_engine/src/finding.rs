@@ -627,35 +627,22 @@ impl Finding {
             .map_or(ByteOffset::new(0), |extent| extent.start)
     }
 
-    /// Whether every extent lies inside `other`'s, as those of a piece of it
-    /// do.
-    #[must_use]
-    pub(crate) fn is_covered_by(&self, other: &Self) -> bool {
-        let Some((low, high)) = other.span() else {
-            return false;
-        };
-        !self.extents.is_empty()
-            && self
-                .extents
-                .iter()
-                .all(|extent| extent.start.get() >= low && extent.end_saturating().get() <= high)
+    /// Whether every byte of it is one of `other`'s. Those that lie between two
+    /// extents of a file belong to another.
+    fn is_part_of(&self, other: &Self) -> bool {
+        let mut runs = other.extents.clone();
+        runs.sort_unstable();
+        self.extents.iter().all(|extent| {
+            let after = runs.partition_point(|run| run.start <= extent.start);
+            let around = runs[..after].last();
+            around.is_some_and(|run| run.contains(*extent))
+        })
     }
 
     /// Whether any extent overlaps `range`.
     #[must_use]
     pub(crate) fn intersects(&self, range: ByteRange) -> bool {
         self.extents.iter().any(|extent| extent.overlaps(range))
-    }
-
-    /// Lowest and highest byte the finding touches.
-    fn span(&self) -> Option<(u64, u64)> {
-        let low = self.extents.iter().map(|extent| extent.start.get()).min()?;
-        let high = self
-            .extents
-            .iter()
-            .map(|extent| extent.end_saturating().get())
-            .max()?;
-        Some((low, high))
     }
 }
 
@@ -818,43 +805,53 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
         true
     });
 
-    let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
-    // Indices into `kept`, furthest end first.
-    //
-    // What contains a finding reaches at least as far, so the search for it
-    // stops at the first that does not. Without this order, one weak carve that
-    // spans thousands of files the filesystem named would have each compared
-    // with all those before it: hours, on a real disk, in a stage that says
-    // nothing.
-    let mut by_reach: BTreeSet<(Reverse<u64>, usize)> = BTreeSet::new();
-    let mut furthest_end = 0_u64;
-    for finding in findings.drain(..) {
-        let end = finding
-            .extents
-            .iter()
-            .map(|extent| extent.end_saturating().get())
-            .max()
-            .unwrap_or(0);
-        // One that reaches past all of them, as most do, has no container.
-        let covered = end <= furthest_end
-            && finding.parent.is_none()
-            && by_reach
-                .iter()
-                .take_while(|(Reverse(reach), _)| *reach >= end)
-                .any(|&(_, index)| {
-                    let container = &kept[index];
-                    container.confidence >= finding.confidence
-                        && container.extents != finding.extents
-                        && finding.is_covered_by(container)
-                });
-        if !covered {
-            furthest_end = furthest_end.max(end);
-            by_reach.insert((Reverse(end), kept.len()));
-            kept.push(finding);
-        }
-    }
-    *findings = kept;
+    drop_parts(findings);
     dropped_unreadable
+}
+
+/// Drops the findings that are part of another at least as strong. `findings`
+/// are in the order of where they begin.
+///
+/// Each is compared only with those that have a run of bytes around its first
+/// one. Without that, one weak carve that spans thousands of files the file
+/// system named would have each compared with all the others: hours, on a real
+/// disk, in a stage that says nothing.
+fn drop_parts(findings: &mut Vec<Finding>) {
+    let mut runs: Vec<(ByteRange, usize)> = Vec::new();
+    for (index, finding) in findings.iter().enumerate() {
+        runs.extend(finding.extents.iter().map(|&extent| (extent, index)));
+    }
+    runs.sort_unstable();
+    let mut runs = runs.into_iter().peekable();
+    // Those that begin no later than the finding at hand, by where they end and
+    // whose they are, the furthest first.
+    let mut begun: BTreeSet<(Reverse<ByteOffset>, usize)> = BTreeSet::new();
+
+    let mut is_part = Vec::with_capacity(findings.len());
+    for (index, finding) in findings.iter().enumerate() {
+        while let Some((run, owner)) = runs.next_if(|(run, _)| run.start <= finding.start()) {
+            begun.insert((Reverse(run.end_saturating()), owner));
+        }
+        let first = finding.extents.first();
+        let end = first.map_or(finding.start(), |extent| extent.end_saturating());
+        let mut around = begun
+            .iter()
+            .take_while(|(Reverse(reach), _)| *reach >= end)
+            .map(|&(_, owner)| owner);
+        is_part.push(
+            finding.parent.is_none()
+                && around.any(|owner| {
+                    let other = &findings[owner];
+                    // Of two with the same bytes, the one that comes first stays.
+                    let rank = |of: &Finding, index| (Reverse(of.length()), index);
+                    rank(other, owner) < rank(finding, index)
+                        && other.confidence >= finding.confidence
+                        && finding.is_part_of(other)
+                }),
+        );
+    }
+    let mut is_part = is_part.into_iter();
+    findings.retain(|_| is_part.next() == Some(false));
 }
 
 /// The part of `finding` before the first damage it meets, or `None` when
@@ -906,9 +903,7 @@ fn head_before_damage(finding: &Finding, unreadable: &[ByteRange]) -> Option<Fin
 mod tests {
     use std::time::Instant;
 
-    use super::{
-        ByteOffset, ByteRange, Confidence, Finding, Format, Stage, Timestamps, consolidate,
-    };
+    use super::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage, consolidate};
 
     /// Merges findings the way a scan does.
     fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
@@ -916,20 +911,22 @@ mod tests {
         findings
     }
 
+    /// A carved picture at this tier, in `extents` of a start and a length.
+    fn finding(confidence: Confidence, extents: &[(u64, u64)]) -> Finding {
+        let extents = extents.iter();
+        let extents: Vec<ByteRange> = extents
+            .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
+            .collect();
+        Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
+    }
+
     #[test]
     fn a_name_is_never_reported_against_a_different_filesystem_object() {
         // One is named, the other is not, and they come from different objects.
-        let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
         let named = Finding {
-            format: Format::Jpeg,
-            stage: Stage::Filesystem,
-            confidence: Confidence::FsMetadata,
-            extents: extents.clone(),
-            declared_size: Some(16),
-            timestamps: Timestamps::default(),
             name: Some("IMG_4471.JPG".into()),
             source_object: Some(100),
-            parent: None,
+            ..finding(Confidence::FsMetadata, &[(4096, 16)])
         };
         let anonymous = Finding {
             name: None,
@@ -950,26 +947,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_what_lies_in_the_pieces_of_a_file_is_part_of_it() {
+        let whole = finding(Confidence::FsMetadata, &[(8192, 4096), (0, 4096)]);
+        for (extents, is_part) in [
+            (vec![(8192, 4096)], true),
+            (vec![(100, 50)], true),
+            (vec![(100, 50), (8192, 10)], true),
+            // Another file had the clusters between, and one may run across.
+            (vec![(4096, 4096)], false),
+            (vec![(4000, 200)], false),
+            (vec![(100, 50), (5000, 10)], false),
+            // The same bytes, put together otherwise.
+            (vec![(0, 4096), (8192, 4096)], true),
+        ] {
+            let other = finding(Confidence::FsMetadata, &extents);
+            let kept = merged(vec![other, whole.clone()]);
+            assert_eq!(kept.len(), if is_part { 1 } else { 2 }, "{extents:?}");
+        }
+        // Weaker evidence covers nothing.
+        let carved = finding(Confidence::ContiguousCarve, &[(0, 12288)]);
+        assert_eq!(merged(vec![carved, whole]).len(), 2);
+    }
+
     /// A carve that runs across `count` files the file system named. It is weaker
     /// evidence than they are, so it covers none of them and all are kept.
     fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
-        let finding = |start: u64, len: u64, confidence: Confidence| Finding {
-            format: Format::Jpeg,
-            stage: Stage::Carve,
-            confidence,
-            extents: Box::from([ByteRange::new(ByteOffset::new(start), len)]),
-            declared_size: None,
-            timestamps: Timestamps::default(),
-            name: None,
-            source_object: None,
-            parent: None,
-        };
-
-        let mut findings = vec![finding(0, count * 4096 + 4096, Confidence::ContiguousCarve)];
-        for index in 0..count {
-            findings.push(finding(index * 4096 + 16, 512, Confidence::FsMetadata));
-        }
-        findings
+        let carve = finding(Confidence::ContiguousCarve, &[(0, count * 4096 + 4096)]);
+        let files =
+            (0..count).map(|index| finding(Confidence::FsMetadata, &[(index * 4096 + 16, 512)]));
+        [carve].into_iter().chain(files).collect()
     }
 
     #[test]

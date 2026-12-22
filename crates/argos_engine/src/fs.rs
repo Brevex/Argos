@@ -281,12 +281,17 @@ impl Pieces {
     }
 
     /// Adds `piece`, whose content begins `at` bytes into the file, when it is
-    /// the next one.
+    /// the next one. What follows the last piece on the medium as well becomes
+    /// one with it, because the same bytes are always the same extents.
     fn push(&mut self, at: u64, piece: ByteRange) {
         let len = piece.len.min(self.size - self.len);
-        if at == self.len && len > 0 {
-            self.extents.push(ByteRange::new(piece.start, len));
-            self.len += len;
+        if at != self.len || len == 0 {
+            return;
+        }
+        self.len += len;
+        match self.extents.last_mut() {
+            Some(last) if last.end() == Some(piece.start) => last.len += len,
+            _ => self.extents.push(ByteRange::new(piece.start, len)),
         }
     }
 
@@ -334,7 +339,8 @@ mod tests {
         let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
 
         let mut content = Pieces::of(100);
-        content.push(0, held(5000, 40));
+        content.push(0, held(5000, 30));
+        content.push(30, held(5030, 10));
         content.push(60, held(6000, 40));
         assert_eq!(content.extents, [held(5000, 40)], "20 bytes are missing");
 

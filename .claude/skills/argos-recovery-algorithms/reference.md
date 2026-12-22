@@ -636,6 +636,9 @@ and finds nothing more. A rate is the evidence for how far the search may go.
   held**. Every other tier reports bytes that lay on the medium in the order reported; a graft
   reports medium bytes inside a header this tool supplied, under a frame size taken from a different
   file. The pixels are evidence and the container is not, and no tier above the floor can say that.
-- Merge: findings from stages C and D/E are deduplicated by (a) overlapping source extents, then
-  (b) content hash. On a duplicate, keep the higher tier and attach the other's metadata (e.g. a
-  carved artifact gains the filename from an `$I30` hit over the same extents).
+- Merge: findings of all stages are compared by the bytes of the medium they hold, then by content
+  hash. Of two over the same extents the higher tier stays, with the metadata only the other had (a
+  carved artifact gains the filename from an `$I30` hit). One of which every byte lies in the extents
+  of another is part of that one, and goes when the other's tier is at least as high; an embedded
+  thumbnail stays. What lies between two extents of a file is not part of it: that is where another
+  file was.

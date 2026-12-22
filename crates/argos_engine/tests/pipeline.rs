@@ -369,36 +369,41 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
 #[test]
 fn photographs_deleted_from_a_card_come_back_whole_and_named() {
     let photos = [5, 6].map(|seed| images::photo_jpeg(320, 240, seed));
-    let root = volumes::FatVolume::ROOT;
-    let mut card = volumes::FatVolume::fat32(40 * 1024 * 1024, 512);
-    // More clusters than half a number can tell apart, which is all that
-    // Windows leaves of it.
-    card.write(root, "long.mov", &vec![0; 35 * 1024 * 1024]);
-    let older = card.write(root, "older.txt", &[0; 3000]);
-    let first = card.write(root, "first.jpg", &photos[0]);
-    card.delete(&older);
-    let second = card.write(root, "second.jpg", &photos[1]);
-    assert_eq!(second.plan.parts.len(), 2, "it lies around the first");
-    card.delete(&first);
-    card.delete(&second);
-    let mut image = card.into_bytes();
-    for file in [&older, &first, &second] {
-        let entry = *file.entries.last().expect("an entry");
-        image[entry + 20..entry + 22].fill(0);
-    }
+    let (len, cluster) = (40 * 1024 * 1024, 512);
+    for (is_fat32, mut card) in [
+        (true, volumes::FatVolume::fat32(len, cluster)),
+        (false, volumes::FatVolume::exfat(len, cluster)),
+    ] {
+        let root = volumes::FatVolume::ROOT;
+        // More than half a cluster number can tell apart, which is all that
+        // Windows leaves in an entry of FAT32.
+        card.write(root, "long.mov", &vec![0; 35 * 1024 * 1024]);
+        let older = card.write(root, "older.txt", &[0; 3000]);
+        let first = card.write(root, "first.jpg", &photos[0]);
+        card.delete(&older);
+        let second = card.write(root, "second.jpg", &photos[1]);
+        assert_eq!(second.plan.parts.len(), 2, "it lies around the first");
+        card.delete(&first);
+        card.delete(&second);
+        let mut image = card.into_bytes();
+        for file in [&older, &first, &second].into_iter().filter(|_| is_fat32) {
+            let entry = *file.entries.last().expect("an entry");
+            image[entry + 20..entry + 22].fill(0);
+        }
 
-    let (artifacts, report) = scan(&image);
+        let (artifacts, report) = scan(&image);
 
-    for (name, photo) in ["first.jpg", "second.jpg"].iter().zip(&photos) {
-        let named = |found: &&Collected| found.finding.name.as_deref() == Some(*name);
-        let found = artifacts.iter().find(named).expect(name);
-        assert_eq!(&found.bytes, photo, "{name}");
+        for (name, photo) in ["first.jpg", "second.jpg"].iter().zip(&photos) {
+            let named = |found: &&Collected| found.finding.name.as_deref() == Some(*name);
+            let found = artifacts.iter().find(named).expect(name);
+            assert_eq!(&found.bytes, photo, "{name}");
+        }
+        assert_eq!(artifacts.len(), 2);
+        // Their directory said enough, so nothing was left to search for, and
+        // the older file is one whose content is gone.
+        assert_eq!(report.coverage.reassembly_attempted, 0);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
     }
-    assert_eq!(artifacts.len(), 2);
-    // Their directory said enough, so nothing was left to search for, and the
-    // older file is one whose content is gone.
-    assert_eq!(report.coverage.reassembly_attempted, 0);
-    assert_eq!(report.coverage.metadata_unconfirmed, 1);
 }
 
 #[test]
