@@ -679,6 +679,160 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
     }
 }
 
+/// What a scan finds of a deleted file that lies in two pieces.
+fn scan_pieces(content: &[u8]) -> Vec<Collected> {
+    let cluster = volumes::NTFS_CLUSTER;
+    let first = 2 * cluster;
+    let parts = [(60 * cluster, first), (40 * cluster, content.len() - first)];
+    let file = volumes::FilePlan::fragmented("photo.jpg", &parts).with_content(content.to_vec());
+    scan(&volumes::ntfs_volume(CHUNK * 8, &file)).0
+}
+
+#[test]
+fn a_deleted_file_ends_before_the_picture_of_one_that_left_no_metadata() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let behind = picture.len().next_multiple_of(cluster) + cluster;
+    for other in [
+        images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0005),
+        images::noisy_png(64, 64, 9),
+    ] {
+        // In the middle of the picture, and behind it.
+        for at in [3 * cluster, behind] {
+            let mut content = picture.clone();
+            content.resize(at, 0x5A);
+            content.extend(&other);
+            content.resize(content.len() + cluster, 0x5A);
+
+            let artifacts = scan_pieces(&content);
+
+            assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+            for artifact in artifacts {
+                let is_named = artifact.finding.name.is_some();
+                let expected = if is_named { &content[..at] } else { &other };
+                assert_eq!(artifact.bytes, expected);
+            }
+        }
+    }
+}
+
+/// Cameras append pictures to their own and list them in the first, whose own
+/// thumbnail can begin on a cluster as well.
+#[test]
+fn the_further_pictures_of_a_file_stay_in_it() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let preview = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0005);
+
+    let mut described = images::Jpeg::new()
+        .with_exif_thumbnail(&images::Jpeg::new().build())
+        .with_entropy_bytes(2 * cluster)
+        .build();
+    let starts = described.windows(3).skip(2);
+    let thumbnail = 2 + starts.take_while(|bytes| **bytes != described[..3]).count();
+    // A comment moves the thumbnail to where a cluster begins.
+    let comment = cluster - thumbnail - 2;
+    let mut segment = vec![0xFF, 0xFE];
+    segment.extend(u16::try_from(comment).expect("short").to_be_bytes());
+    segment.resize(comment + 2, b' ');
+    described.splice(2..2, segment);
+
+    for mut content in [
+        images::with_appended(&picture, &preview, cluster),
+        [&*picture, &preview].concat(),
+        described,
+        // Shorter than a cluster.
+        images::Jpeg::new().build(),
+    ] {
+        content.resize(content.len() + 2 * cluster, 0x5A);
+
+        let artifacts = scan_pieces(&content);
+
+        let mut found = artifacts
+            .iter()
+            .filter(|found| found.finding.parent.is_none());
+        let whole = found.next().expect("the file");
+        assert_eq!(whole.finding.name.as_deref(), Some("photo.jpg"));
+        assert!(whole.bytes == content, "{artifacts:?}");
+        assert!(found.next().is_none(), "{artifacts:?}");
+    }
+}
+
+/// A file system that copies on write keeps once what a file and its changed
+/// copy have in common.
+#[test]
+fn two_files_that_share_their_first_bytes_both_come_back() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let mut rows = images::Disk::noisy(128 * 385, 9).into_bytes();
+    for row in rows.chunks_mut(385) {
+        row[0] = 0; // Not filtered.
+    }
+    let original = images::png_from_raw(128, 128, &rows);
+    *rows.last_mut().expect("a row") ^= 1;
+    let changed = images::png_from_raw(128, 128, &rows);
+    assert_eq!(original[..cluster], changed[..cluster]);
+
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+    let first = volume.write(40, &original[..cluster]);
+    let files = [("original.png", original, 41), ("changed.png", changed, 80)];
+    for (age, (name, content, rest)) in files.iter().enumerate() {
+        let created = volumes::NTFS_CREATED + age as u64;
+        let record = volumes::NtfsRecord::deleted(name).created(created);
+        let rest = volume.write(*rest, &content[cluster..]);
+        volume.add(record.stream("", &[first, rest], content.len() as u64));
+    }
+
+    let (artifacts, _) = scan(&volume.into_bytes());
+
+    assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+    for (name, content, _) in files {
+        let mut named = artifacts.iter();
+        let found = named.find(|found| found.finding.name.as_deref() == Some(name));
+        assert_eq!(found.expect("both have a name").bytes, content);
+    }
+}
+
+/// A place is given to another file only after the one that had it is gone.
+#[test]
+fn of_two_files_with_one_beginning_the_later_has_the_picture() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let mut content = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    content.resize(content.len().next_multiple_of(cluster) + 4 * cluster, 0x5A);
+    let clusters = (content.len() / cluster) as u64;
+    let second = |time: u64, seconds: u64| time + seconds * 10_000_000;
+    for (created, deleted) in [
+        ([0, 1], None),
+        ([0, 0], Some([0, 1])),
+        // One moved here from another disk keeps the time it was made there.
+        ([1, 0], Some([0, 1])),
+    ] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        volume.write(40, &content);
+        let mut journal = Vec::new();
+        for (index, name) in ["before.jpg", "after.jpg"].into_iter().enumerate() {
+            let created = second(volumes::NTFS_CREATED, created[index]);
+            let clusters = clusters - index as u64;
+            let record = volumes::NtfsRecord::deleted(name).created(created);
+            let size = clusters * cluster as u64;
+            let number = volume.add(record.stream("", &[(40, clusters)], size));
+            if let Some(deleted) = deleted {
+                let deleted = second(volumes::NTFS_DELETED, deleted[index]);
+                journal.extend(volumes::usn_deletion(name, number, deleted));
+            }
+        }
+        let run = volume.write(20, &journal);
+        let entries = volumes::NtfsRecord::live("$UsnJrnl");
+        volume.add(entries.stream("$J", &[run], journal.len() as u64));
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("after.jpg"));
+        assert_eq!(artifacts[0].bytes, content[..content.len() - cluster]);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
 #[test]
 fn a_picture_put_together_is_that_of_the_file_it_begins_with() {
     let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0005);

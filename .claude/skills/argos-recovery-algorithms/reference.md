@@ -68,7 +68,14 @@ everywhere:
 - **And before the first byte that another file wrote since.** The place of a deleted file goes to
   the next one that needs room, and its metadata names it all the same. So a reader also says which
   bytes the files that exist have. Of files that were deleted one after another, the place holds
-  what the last one wrote.
+  what the last one wrote: of two that begin at one byte, only the one deleted last has what is
+  there, or the one made last where no deletion is dated.
+- **And before the next image that begins on a cluster.** It is the first of a file whose own
+  metadata is gone. An image counts from behind the one the file begins with, or from where that one
+  breaks off. Cameras append previews and further views to their files, some of them at multiples of
+  4,096 bytes, and list them in an `APP2` segment of the first image (`MPF\0`, then a TIFF structure
+  whose tag `0xB002` has 16 bytes for each image and its place at byte 8, counted from the byte
+  order mark; CIPA DC-007 §5). An image at such a place is the file's own.
 - **An image that ends exactly where the metadata says the file does proves the place.** One of the
   two is in the metadata and the other in the bytes, so those bytes are the file's own, whoever else
   had their place before or was given it since. Any other file ends before them.
@@ -79,7 +86,8 @@ only some of what follows the image keeps its tier, and the size says how much i
 
 Only the volume of a file is asked what is in use. Two limits remain. APFS and btrfs do not say it
 yet. And an image shorter than the file proves nothing, for the same cameras: when the file that
-took the place has left no metadata, its picture goes under the name of the older one.
+took the place from its first cluster on has left no metadata, its picture goes under the name of
+the older one.
 
 A sector of the metadata that does not read costs the structures it held and no other. A disk that
 is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep

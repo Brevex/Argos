@@ -512,6 +512,53 @@ fn ifd_entry(tiff: &mut Vec<u8>, tag: u16, kind: u16, value: u32) {
     tiff.extend_from_slice(&value.to_le_bytes());
 }
 
+/// `picture` with `other` appended as cameras do: from the next multiple of
+/// `align` on, where an index in the file says it is.
+#[must_use]
+pub fn with_appended(picture: &[u8], other: &[u8], align: usize) -> Vec<u8> {
+    const PREFIX: &[u8] = b"MPF\0";
+    /// Bytes of the index: its header, three entries, and one row an image.
+    const INDEX: usize = 8 + 2 + 3 * 12 + 4 + 2 * 16;
+    let number = |value: usize| u32::try_from(value).expect("a small fixture").to_le_bytes();
+    let segment = PREFIX.len() + INDEX + 2;
+    let first = picture.len() + segment + 2;
+    let at = first.next_multiple_of(align);
+    // Places in the file count from the index itself.
+    let index_at = 2 + 4 + PREFIX.len();
+
+    let mut out = picture[..2].to_vec();
+    out.extend_from_slice(&[0xFF, 0xE2]);
+    out.extend_from_slice(&u16::try_from(segment).expect("short").to_be_bytes());
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(b"II\x2A\0\x08\0\0\0\x03\0");
+    for (tag, kind, count, value) in [
+        (0xB000_u16, 7_u16, 4, *b"0100"),
+        (0xB001, 4, 1, number(2)),
+        (0xB002, 7, 2 * 16, number(INDEX - 2 * 16)),
+    ] {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&number(count));
+        out.extend_from_slice(&value);
+    }
+    out.extend_from_slice(&[0; 4]);
+    for (kind, len, at) in [
+        (0x03_0000, first, 0),
+        (0x01_0002, other.len(), at - index_at),
+    ] {
+        out.extend_from_slice(&[number(kind), number(len), number(at), [0; 4]].concat());
+    }
+    out.extend_from_slice(&picture[2..]);
+    assert_eq!(
+        out.len(),
+        first,
+        "the index took another size than it states"
+    );
+    out.resize(at, 0);
+    out.extend_from_slice(other);
+    out
+}
+
 /// A fragmented image on a disk, and the answer to check a recovery against.
 #[derive(Clone, Debug)]
 pub struct Fragmented {

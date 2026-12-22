@@ -32,10 +32,15 @@ pub(super) const DQT: u8 = 0xDB;
 pub(super) const DNL: u8 = 0xDC;
 pub(super) const DRI: u8 = 0xDD;
 const APP1: u8 = 0xE1;
+const APP2: u8 = 0xE2;
 pub(super) const COM: u8 = 0xFE;
 
 /// How an `APP1` payload with EXIF in it begins. Source: EXIF 2.32 §4.7.2.
-const EXIF_HEADER: [u8; 6] = *b"Exif\0\0";
+const EXIF_HEADER: &[u8] = b"Exif\0\0";
+
+/// How an `APP2` payload begins that lists the images of the file. Source: CIPA
+/// DC-007 §5.1.
+const INDEX_HEADER: &[u8] = b"MPF\0";
 
 /// Whether `code` opens a frame: `SOF0` to `SOF15`, except `DHT`, `JPG` and
 /// `DAC`.
@@ -245,7 +250,7 @@ pub fn thumbnail<R: Read + Seek>(
 ) -> Result<Option<ByteRange>, MediumError> {
     let Scratch { stream, seg, .. } = scratch;
     let mut bytes = Bytes::new(src, start.get(), limit, stream);
-    let stated = first_exif(&mut bytes, seg, |tiff, at| {
+    let stated = first_tiff(&mut bytes, seg, (APP1, EXIF_HEADER), |tiff, at| {
         let found = exif::thumbnail(tiff)?;
         let at = at.checked_add(found.start as u64)?;
         let end = at.checked_add(found.len() as u64)?;
@@ -260,6 +265,31 @@ pub fn thumbnail<R: Read + Seek>(
     })
 }
 
+/// Where the images begin that the JPEG at `start` says follow it in its file,
+/// counted from its own first byte.
+///
+/// Cameras append previews and further views, and list them in a segment of the
+/// first image.
+///
+/// # Errors
+///
+/// Fails when `src` cannot be read.
+pub fn appended<R: Read + Seek>(
+    src: &mut R,
+    start: ByteOffset,
+    limit: u64,
+    scratch: &mut Scratch,
+) -> Result<Vec<u64>, MediumError> {
+    let Scratch { stream, seg, .. } = scratch;
+    let mut bytes = Bytes::new(src, start.get(), limit, stream);
+    let listed = first_tiff(&mut bytes, seg, (APP2, INDEX_HEADER), |tiff, at| {
+        let places = exif::appended(tiff)?.into_iter();
+        let from = at - start.get();
+        Some(places.map(|place| from + u64::from(place)).collect())
+    })?;
+    Ok(listed.unwrap_or_default())
+}
+
 /// Reads what a recovered image records about itself and its camera.
 ///
 /// Anything but a JPEG with a whole EXIF segment before its first scan records
@@ -270,18 +300,20 @@ pub fn metadata(image: &[u8]) -> Capture {
     let (mut stream, mut seg) = (Vec::new(), Vec::new());
     let mut src = Cursor::new(image);
     let mut bytes = Bytes::new(&mut src, 0, image.len() as u64, &mut stream);
-    let found = first_exif(&mut bytes, &mut seg, |tiff, _| {
+    let found = first_tiff(&mut bytes, &mut seg, (APP1, EXIF_HEADER), |tiff, _| {
         let found = exif::metadata(tiff);
         (!found.is_empty()).then_some(found)
     });
     found.ok().flatten().unwrap_or_default()
 }
 
-/// What `read` finds in the first EXIF segment of an image that holds it. It is
-/// given the TIFF structure in the segment, and where that begins.
-fn first_exif<R: Read + Seek, T>(
+/// What `read` finds in the first segment of an image that holds it. It is given
+/// the TIFF structure in those of this marker code and header, and where that
+/// begins.
+fn first_tiff<R: Read + Seek, T>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
+    (kind, header): (u8, &[u8]),
     read: impl Fn(&[u8], u64) -> Option<T>,
 ) -> Result<Option<T>, MediumError> {
     if !starts_image(bytes)? {
@@ -291,8 +323,8 @@ fn first_exif<R: Read + Seek, T>(
         if matches!(code, SOS | EOI) || !read_segment(bytes, seg)? {
             break;
         }
-        if code == APP1
-            && let Some(tiff) = seg.strip_prefix(&EXIF_HEADER)
+        if code == kind
+            && let Some(tiff) = seg.strip_prefix(header)
         {
             let found = read(tiff, bytes.pos() - tiff.len() as u64);
             if found.is_some() {
@@ -308,8 +340,9 @@ pub mod exif {
     //!
     //! Reads exactly enough of the TIFF structure inside a JPEG `APP1` payload
     //! to locate the thumbnail of IFD1, and to say what IFD0 and the Exif IFD
-    //! record about the picture. All offsets come from the medium and are
-    //! validated against the payload before use, and a walk visits a fixed
+    //! record about the picture. The index of a file with several images has the
+    //! same structure in an `APP2` payload. All offsets come from the medium and
+    //! are validated against the payload before use, and a walk visits a fixed
     //! number of IFDs, so a crafted chain cannot loop.
 
     use std::ops::Range;
@@ -341,6 +374,13 @@ pub mod exif {
     const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
     const TAG_PIXEL_WIDTH: u16 = 0xA002;
     const TAG_PIXEL_HEIGHT: u16 = 0xA003;
+
+    /// Index IFD tag with one row for each image of the file, the bytes of a
+    /// row, and where in it the image is said to begin. Source: CIPA DC-007
+    /// §5.2.3.
+    const TAG_IMAGES: u16 = 0xB002;
+    const IMAGE_BYTES: usize = 16;
+    const IMAGE_PLACE_AT: usize = 8;
 
     /// TIFF field types this walker reads. Source: TIFF 6.0 §2, Table 2.
     const TYPE_ASCII: u16 = 2;
@@ -390,6 +430,24 @@ pub mod exif {
         let start = offset?;
         let end = start.checked_add(length?)?;
         (start < end && end <= tiff.bytes.len()).then_some(start..end)
+    }
+
+    /// Where the images begin that `tiff`, an `APP2` payload after `MPF\0`,
+    /// lists behind the first, counted from its own first byte. `None` when it
+    /// lists nothing.
+    #[must_use]
+    pub fn appended(tiff: &[u8]) -> Option<Vec<u32>> {
+        let tiff = Tiff::open(tiff)?;
+        let ifd = tiff.offset(IFD0_AT)?;
+        let mut entries = (0..tiff.entries(ifd)?).map_while(|index| entry_at(ifd, index));
+        let entry = entries.find(|&entry| tiff.u16(entry) == Some(TAG_IMAGES))?;
+        let len = tiff.offset(entry + COUNT_AT)?;
+        let rows = tiff.offset(entry + VALUE_AT)?;
+        let rows = tiff.bytes.get(rows..rows.checked_add(len)?)?;
+        let rows = rows.as_chunks::<IMAGE_BYTES>().0.iter();
+        let places = rows.filter_map(|row| tiff.long(&row[IMAGE_PLACE_AT..]));
+        // The first image is the one the index stands in, and its place is zero.
+        Some(places.filter(|place| *place > 0).collect())
     }
 
     /// Reads what `tiff` records about the picture and the camera. Whatever is
@@ -516,7 +574,12 @@ pub mod exif {
         }
 
         fn u32(&self, at: usize) -> Option<u32> {
-            let raw = *self.bytes.get(at..)?.first_chunk()?;
+            self.long(self.bytes.get(at..)?)
+        }
+
+        /// The number `bytes` begins with.
+        fn long(&self, bytes: &[u8]) -> Option<u32> {
+            let raw = *bytes.first_chunk()?;
             Some(if self.little_endian {
                 u32::from_le_bytes(raw)
             } else {

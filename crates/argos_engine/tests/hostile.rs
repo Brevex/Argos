@@ -410,6 +410,8 @@ fn read_jpeg(bytes: &[u8]) {
     if let Some(found) = jpeg::thumbnail(src, START, end, scratch).expect("read") {
         assert!(found.end().is_some_and(|at| at.get() <= end), "{found:?}");
     }
+    let listed = jpeg::appended(src, START, end, scratch).expect("read");
+    assert!(listed.len() <= bytes.len() / 16, "{listed:?}");
 
     let scan = entropy::scan(src, START, end, scratch).expect("read");
     assert!(scan.mcus_decoded <= scan.mcus_required, "{scan:?}");
@@ -459,6 +461,7 @@ fn jpeg_streams() {
     let inputs = [
         Jpeg::new().with_restart_interval(4).build(),
         Jpeg::new().with_exif_thumbnail(&thumbnail).build(),
+        images::with_appended(&thumbnail, &thumbnail, 512),
         camera_jpeg(),
         photo_jpeg(32, 24, 0x51ED_2A11),
         photo_jpeg_rgb(32, 24, 0x0F1E_2D3C),

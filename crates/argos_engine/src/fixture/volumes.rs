@@ -532,6 +532,13 @@ impl NtfsRecord {
         }
     }
 
+    /// Makes `time` the one its file was made at.
+    #[must_use]
+    pub fn created(mut self, time: u64) -> Self {
+        put(&mut self.attributes, 24, &time.to_le_bytes());
+        self
+    }
+
     /// Makes it the record of a folder.
     #[must_use]
     pub fn folder(mut self) -> Self {

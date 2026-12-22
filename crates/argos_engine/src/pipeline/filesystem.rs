@@ -12,8 +12,10 @@ use std::time::SystemTime;
 use super::sweep::Swept;
 use super::{Counter, Run, read_exact_at};
 use crate::carve::reassemble::Assembled;
-use crate::carve::{self, Scratch, Verdict};
-use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+use crate::carve::{self, Scratch, Verdict, jpeg};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, Timestamps,
+};
 use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
@@ -64,7 +66,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             if !goes_on() {
                 break;
             }
-            let mut images = Images::new(&goes_on);
+            let mut images = Images::new(&located.volume, &starts, &goes_on);
             let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.len;
             let journaled = &mut coverage.journal_deletions;
             let files = located.recover_deleted(view, &starts, &mut whole, journaled);
@@ -81,7 +83,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 break;
             }
             let census = &mut coverage.residue_census;
-            let Some((volume, in_use)) = ntfs_over(&volumes, region) else {
+            let Some((ntfs, located)) = ntfs_over(&volumes, region) else {
                 coverage.unattributed_residue += 1;
                 // Without a volume there are no extents, but a record still
                 // names its file and says its size and its times.
@@ -90,12 +92,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 continue;
             };
             let seen = census.seen;
-            let files = volume.orphan_scan(view, region, census);
+            let files = ntfs.orphan_scan(view, region, census);
             // Most regions are the table of the volume, whose records are its
             // own and no residue.
             coverage.attributed_residue += u64::from(census.seen > seen);
-            let images = Images::new(&goes_on);
-            coverage.metadata_unconfirmed += images.confirm(view, files, in_use, &mut claims);
+            let images = Images::new(&located.volume, &starts, &goes_on);
+            coverage.metadata_unconfirmed +=
+                images.confirm(view, files, &located.in_use, &mut claims);
         }
 
         let (mut found, contradicted) = settle(claims);
@@ -256,10 +259,10 @@ impl Located {
     }
 }
 
-/// The NTFS volume `region` lies in, if any, and what its files have today.
-fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Spans)> {
+/// The NTFS volume `region` lies in, if any.
+fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Located)> {
     volumes.iter().find_map(|located| match &located.reader {
-        Reader::Ntfs(fs) if located.volume.range.contains(region) => Some((fs, &located.in_use)),
+        Reader::Ntfs(fs) if located.volume.range.contains(region) => Some((fs, located)),
         _ => None,
     })
 }
@@ -328,6 +331,15 @@ impl Claim {
         }
     }
 
+    /// The greater it is, the later the file had its place. A place goes to the
+    /// next file when the one before is deleted, so what counts is when that
+    /// was. When the file was made only stands in for it: one that was moved
+    /// here from another disk keeps the time it was made there.
+    fn age(&self) -> (Option<SystemTime>, Timestamps, u64) {
+        let times = self.file.timestamps;
+        (times.deleted, times, self.file.size)
+    }
+
     /// Whole when all of the image is there. Some cameras append to their
     /// files, so what follows the image is no fault. Nor is it one that some of
     /// that is gone, which the size says. A file whose bytes are there and whose
@@ -357,15 +369,24 @@ impl Claim {
 ///
 /// Files that were deleted one after another can have had the same place, and it
 /// holds what the last of them wrote. An exact one has its bytes, so any other
-/// ends before those.
+/// ends before those. Of the others that begin at one byte only the last has
+/// what is there.
 fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
     let exact = claims.iter().filter(|claim| claim.is_exact());
     let theirs: Spans = exact.flat_map(|claim| claim.file.extents.clone()).collect();
+    let mut last = HashMap::new();
     for claim in &mut claims {
         claim.end_before(&theirs);
+        if let Some(first) = claim.file.extents.first() {
+            let last = last.entry(first.start).or_default();
+            *last = claim.age().max(*last);
+        }
     }
     let made = claims.len();
-    claims.retain(|claim| !claim.file.extents.is_empty());
+    claims.retain(|claim| {
+        let first = claim.file.extents.first();
+        first.is_some_and(|first| claim.is_exact() || last[&first.start] == claim.age())
+    });
     let contradicted = (made - claims.len()) as u64;
     let found = claims.into_iter().map(Claim::into_finding).collect();
     (found, contradicted)
@@ -376,6 +397,10 @@ fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
 /// It keeps the answers, so that a file its reader asked about is not decoded
 /// again to be confirmed.
 struct Images<'a> {
+    /// Bytes of a cluster, the least a file is given.
+    cluster: u64,
+    /// Where an image begins on the medium, ascending.
+    starts: &'a [ByteOffset],
     /// Waits while the run is paused, and says whether it goes on.
     goes_on: &'a dyn Fn() -> bool,
     known: HashMap<Vec<ByteRange>, Option<Image>>,
@@ -388,11 +413,15 @@ struct Image {
     format: Format,
     /// Its length, when all of it is there.
     len: Option<u64>,
+    /// Where it ends or breaks off.
+    end: u64,
 }
 
 impl<'a> Images<'a> {
-    fn new(goes_on: &'a dyn Fn() -> bool) -> Self {
+    fn new(volume: &Volume, starts: &'a [ByteOffset], goes_on: &'a dyn Fn() -> bool) -> Self {
         Self {
+            cluster: volume.allocation_bytes,
+            starts,
             goes_on,
             known: HashMap::new(),
             scratch: Scratch::new(),
@@ -400,7 +429,7 @@ impl<'a> Images<'a> {
     }
 
     /// Adds each of `files` that begins with an image to `claims`, up to what is
-    /// `in_use` by others, and returns how many do not.
+    /// `in_use` by others or seems to be, and returns how many do not.
     ///
     /// Metadata that survives a format can point anywhere. So the signature must
     /// be there, and the assembled extents must pass the format's state machine,
@@ -422,9 +451,46 @@ impl<'a> Images<'a> {
             };
             let mut claim = Claim { file, image };
             claim.end_before(in_use);
+            if let Some(next) = self.next_file(view, &claim) {
+                claim.end_before(&Spans::from_iter([ByteRange::new(next, 1)]));
+            }
             claims.push(claim);
         }
         unconfirmed
+    }
+
+    /// Where in the extents of `claim` a file begins that left no metadata.
+    ///
+    /// An image that begins on a cluster, behind the one of the claim, is the
+    /// first of another file. Cameras append images to their files as well, but
+    /// list them in the first.
+    fn next_file<V: Read + Seek>(&mut self, view: &mut V, claim: &Claim) -> Option<ByteOffset> {
+        let extents = &claim.file.extents;
+        let mut listed = None;
+        let mut before = 0_u64;
+        for extent in extents {
+            let end = extent.end_saturating();
+            let first = self.starts.partition_point(|start| *start < extent.start);
+            let after = self.starts.partition_point(|start| *start < end);
+            for &start in &self.starts[first..after] {
+                let within = start.get() - extent.start.get();
+                let at = before.saturating_add(within);
+                let is_behind = at > 0 && at.saturating_add(self.cluster) > claim.image.end;
+                if !within.is_multiple_of(self.cluster) || !is_behind {
+                    continue;
+                }
+                let listed = listed.get_or_insert_with(|| {
+                    let mut file = Assembled::new(view, extents);
+                    let (start, limit) = (ByteOffset::new(0), file.len());
+                    jpeg::appended(&mut file, start, limit, &mut self.scratch).unwrap_or_default()
+                });
+                if !listed.contains(&at) {
+                    return Some(start);
+                }
+            }
+            before = before.saturating_add(extent.len);
+        }
+        None
     }
 
     /// The image that `extents` begin with, if they do with one. A run that was
@@ -449,10 +515,11 @@ impl<'a> Images<'a> {
         let mut bytes = Assembled::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
         let verdict = carve::validate(format, &mut bytes, start, limit, &mut self.scratch);
-        let len = match verdict {
-            Ok(Verdict::Whole(length)) => Some(length),
-            _ => None,
+        let (len, end) = match verdict {
+            Ok(Verdict::Whole(length)) => (Some(length), length),
+            Ok(Verdict::Broken(broken)) => (None, broken.break_at.get()),
+            Ok(Verdict::Nothing) | Err(_) => (None, 0),
         };
-        Some(Image { format, len })
+        Some(Image { format, len, end })
     }
 }

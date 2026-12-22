@@ -13,8 +13,8 @@ use argos_engine::carve::{self, Scratch, Verdict, jpeg};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, photo_jpeg, photo_jpeg_in_scans,
-    photo_jpeg_rgb, photo_jpeg_with_restarts, png, png_from_raw, png_reseal, with_u16_be,
-    with_u32_be,
+    photo_jpeg_rgb, photo_jpeg_with_restarts, png, png_from_raw, png_reseal, with_appended,
+    with_u16_be, with_u32_be,
 };
 
 const START: ByteOffset = ByteOffset::new(0);
@@ -332,6 +332,24 @@ fn a_thumbnail_is_found_as_long_as_it_is_whole_itself() {
     assert_eq!(find(&overwritten), Some(found));
     overwritten[at + thumbnail.len() / 2..end].fill(0);
     assert_eq!(find(&overwritten), None);
+}
+
+#[test]
+fn the_images_that_follow_one_are_where_its_index_says() {
+    let listed_by = |bytes: &[u8], start: usize| {
+        let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
+        let start = ByteOffset::new(start as u64);
+        jpeg::appended(&mut src, start, end, &mut Scratch::new())
+            .expect("memory has no bad sectors")
+    };
+    let (photo, preview) = (photo_jpeg(320, 240, 0xA1B2_C3D4), png(8, 8));
+    let file = with_appended(&photo, &preview, 4096);
+    let place = (file.len() - preview.len()) as u64;
+
+    assert_eq!(listed_by(&file, 0), [place]);
+    // It counts from the image, wherever that lies.
+    assert_eq!(listed_by(&[&[0x11; 700][..], &file].concat(), 700), [place]);
+    assert!(listed_by(&photo, 0).is_empty());
 }
 
 #[test]
