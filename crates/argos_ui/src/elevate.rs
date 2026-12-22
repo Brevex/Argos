@@ -160,8 +160,11 @@ pub mod home {
 /// What the platforms that start a privileged copy of this process share.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod copy {
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
+    #[cfg(any(target_os = "macos", test))]
+    use std::process::Command;
 
     use super::{INVOKER_GID, INVOKER_HOME, INVOKER_UID};
 
@@ -206,14 +209,28 @@ mod copy {
             .collect()
     }
 
-    /// The user and the group this process runs as.
+    /// The user and the group this process runs as. `None` when that cannot be
+    /// found out: a guess would hand the recovered files to the wrong account.
     ///
-    /// The kernel gives `/proc/self` to them, which answers without the
-    /// `unsafe` of a system call. `None` where there is no `/proc`: a guess
-    /// would hand the recovered files to the wrong account.
+    /// A system call would need `unsafe`. On Linux the kernel gives
+    /// `/proc/self` to them, which says the same.
     pub fn identity() -> Option<(u32, u32)> {
-        let own = std::fs::metadata("/proc/self").ok()?;
-        Some((own.uid(), own.gid()))
+        #[cfg(target_os = "linux")]
+        return std::fs::metadata("/proc/self")
+            .ok()
+            .map(|own| (own.uid(), own.gid()));
+        #[cfg(target_os = "macos")]
+        ask_id()
+    }
+
+    /// Asks a program that every Unix has.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn ask_id() -> Option<(u32, u32)> {
+        let ask = |what| {
+            let said = Command::new("/usr/bin/id").arg(what).output().ok()?;
+            String::from_utf8(said.stdout).ok()?.trim().parse().ok()
+        };
+        Some((ask("-u")?, ask("-g")?))
     }
 
     /// The program file to start again.
@@ -488,6 +505,14 @@ fn applescript_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{applescript_quote, shell_quote};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_ways_of_asking_who_runs_this_agree() {
+        let known = super::copy::identity();
+        assert!(known.is_some());
+        assert_eq!(super::copy::ask_id(), known);
+    }
 
     #[test]
     fn a_quoted_path_survives_the_shell() {
