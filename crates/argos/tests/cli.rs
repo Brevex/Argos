@@ -397,19 +397,18 @@ fn a_preview_is_written_per_artifact_and_named_by_its_hash() {
     }
 }
 
-/// The structure of a JPEG around bytes that are no picture: recovered and
-/// recorded as it lay there, with nothing to show.
+/// Recovered and recorded as it lay there, with nothing to show.
 #[test]
-fn an_artifact_that_carves_but_does_not_decode_is_reported_without_a_preview() {
-    let hollow = Jpeg::new().build();
-    let case = Case::of(Disk::filled(512 * 1024).with(10_000, &hollow));
+fn an_artifact_that_does_not_decode_is_reported_without_a_preview() {
+    let photograph = Jpeg::new().without_tables().build();
+    let case = Case::of(Disk::filled(512 * 1024).with(10_000, &photograph));
 
     run(case.scan("out").arg("--previews"));
 
     let manifest = manifest_of(&case.at("out"));
     assert_eq!(artifacts(&manifest).len(), 1);
     assert_eq!(artifacts(&manifest)[0].get("preview"), None);
-    assert_eq!(read(case.at("out/000000.jpg")), hollow);
+    assert_eq!(read(case.at("out/000000.jpg")), photograph);
 }
 
 /// A used disk holds mostly small copies of pictures. What is left out is still
@@ -656,15 +655,15 @@ fn everything() -> Disk {
         .build();
     let with_thumbnail = Jpeg::new()
         .with_entropy_bytes(4096)
-        .with_exif_thumbnail(Jpeg::new().with_entropy_bytes(512).build())
+        .with_exif_thumbnail(&Jpeg::new().with_entropy_bytes(512).build())
         .build();
     let in_two = photo_jpeg(640, 480, 0x51);
     let two = piece(&in_two, 2);
     let in_three = photo_jpeg(800, 600, 0x77);
     let three = piece(&in_three, 3);
 
-    Disk::filled(8 << 20)
-        .with(0x01_0000, &Jpeg::new().with_entropy_bytes(3072).build())
+    Disk::noisy(8 << 20, 0x5EED_0005)
+        .with(0x01_0000, &Jpeg::new().without_tables().build())
         .with(0x08_0000, &dated)
         .with(0x10_0000, &with_thumbnail)
         .with(0x18_0000, &png(64, 48))

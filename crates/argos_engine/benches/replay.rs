@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use argos_engine::carve::reassemble::{self, Broken, Cost, Limits};
-use argos_engine::carve::{Scratch, blocks};
+use argos_engine::carve::{self, Scratch, Verdict, blocks};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 
 /// Fragment grid the search steps on, and the medium's allocation unit.
@@ -335,15 +335,12 @@ fn planted(photos: &[Vec<u8>], index: usize, region: &[u8]) -> Option<(Vec<u8>, 
     let medium_len = disk.len() as u64;
     let mut scratch = Scratch::new();
     let mut src = Cursor::new(disk.as_slice());
-    let broken = reassemble::locate_break(
-        &mut src,
-        ByteOffset::new(at as u64),
-        Format::Jpeg,
-        medium_len,
-        &mut scratch,
-    )
-    .expect("the region is memory")?;
-    Some((disk, broken))
+    let header = ByteOffset::new(at as u64);
+    let verdict = carve::validate(Format::Jpeg, &mut src, header, medium_len, &mut scratch);
+    match verdict.expect("the region is memory") {
+        Verdict::Broken(broken) => Some((disk, broken)),
+        Verdict::Whole(_) | Verdict::Nothing => None,
+    }
 }
 
 /// The search bounded to `ceiling`, on the grid the medium allocates in.

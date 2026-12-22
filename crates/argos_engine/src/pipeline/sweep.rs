@@ -16,8 +16,8 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender};
 
 use super::{Counter, Run, read_exact_at, share_out};
-use crate::carve::reassemble::{self, Broken};
-use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict};
+use crate::carve::reassemble::Broken;
+use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Stage};
 use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
@@ -269,8 +269,7 @@ struct Validator<'a, V> {
     scratch: Scratch,
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
-    /// Where each broken stream stopped being its file, for reassembly to start
-    /// from. The entropy decoder says where (see [`reassemble::locate_break`]).
+    /// The images that broke off, for reassembly to look for the rest.
     broken: Vec<Broken>,
     /// Candidates that produced no finding at all.
     rejected: u64,
@@ -288,50 +287,31 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
         }
     }
 
-    /// Validates one candidate. One that breaks may still carry a thumbnail,
-    /// and leaves the point it broke at for reassembly.
+    /// Validates one candidate. One that breaks off is left for reassembly, and
+    /// may still carry a thumbnail.
     fn validate(&mut self, candidate: Candidate, medium_end: u64) {
-        let (format, start) = (candidate.format, candidate.offset);
+        let Candidate {
+            offset: start,
+            format,
+        } = candidate;
         let limit = medium_end.min(start.get().saturating_add(carve::MAX_IMAGE_BYTES));
-        let Ok(verdict) = carve::validate(format, self.view, start, limit, &mut self.scratch)
-        else {
-            // A candidate we cannot read is a candidate we cannot report.
-            self.rejected += 1;
-            return;
-        };
-
-        let is_whole = self.whole.contains(&start);
+        let is_recovered = self.whole.contains(&start);
         let before = self.found.len();
-        let thumbnail = match verdict {
-            Verdict::Complete { thumbnail, .. } | Verdict::Corrupt { thumbnail, .. }
-                if is_whole =>
-            {
-                thumbnail
-            }
-            Verdict::Complete { length, thumbnail } => {
-                self.found.push(Finding::new(
+        if !is_recovered {
+            match carve::validate(format, self.view, start, limit, &mut self.scratch) {
+                Ok(Verdict::Whole(length)) => self.found.push(Finding::new(
                     format,
                     Stage::Carve,
                     Confidence::ContiguousCarve,
                     [ByteRange::new(start, length)],
-                ));
-                thumbnail
+                )),
+                Ok(Verdict::Broken(broken)) => self.broken.push(broken),
+                // A candidate we cannot read is a candidate we cannot report.
+                Ok(Verdict::Nothing) | Err(_) => {}
             }
-            Verdict::Corrupt { thumbnail, .. } => {
-                let broken = reassemble::locate_break(
-                    self.view,
-                    start,
-                    format,
-                    medium_end,
-                    &mut self.scratch,
-                );
-                self.broken.extend(broken.ok().flatten());
-                thumbnail
-            }
-        };
-        if let Some(thumb) = thumbnail
-            && let Ok(Some(length)) =
-                carve::validate_thumbnail(self.view, thumb, medium_end, &mut self.scratch)
+        }
+        if format == Format::Jpeg
+            && let Ok(Some(thumbnail)) = jpeg::thumbnail(self.view, start, limit, &mut self.scratch)
         {
             self.found.push(Finding {
                 parent: Some(start),
@@ -339,11 +319,11 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
                     Format::Jpeg,
                     Stage::Carve,
                     Confidence::PartialOrThumbnail,
-                    [ByteRange::new(thumb.offset, length)],
+                    [thumbnail],
                 )
             });
         }
-        if self.found.len() == before && !is_whole {
+        if self.found.len() == before && !is_recovered {
             self.rejected += 1;
         }
     }

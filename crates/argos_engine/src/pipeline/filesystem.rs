@@ -450,7 +450,7 @@ impl<'a> Images<'a> {
         let (start, limit) = (ByteOffset::new(0), bytes.len());
         let verdict = carve::validate(format, &mut bytes, start, limit, &mut self.scratch);
         let len = match verdict {
-            Ok(Verdict::Complete { length, .. }) => Some(length),
+            Ok(Verdict::Whole(length)) => Some(length),
             _ => None,
         };
         Some(Image { format, len })

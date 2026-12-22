@@ -72,7 +72,7 @@ pub const DEFAULT_MIN_LONG_SIDE: u32 = 300;
 pub struct Stages {
     /// Partition tables, residue sweep and filesystem metadata recovery.
     pub filesystem: bool,
-    /// Full-surface signature carving with structural validation.
+    /// Full-surface signature carving, each image taken to its end.
     pub carving: bool,
     /// Reassembly of images stored in pieces. Needs `carving`, which finds
     /// where they break off.
@@ -779,7 +779,7 @@ pub struct ScanReport {
     pub state: RunState,
     /// Artifacts handed to the sink.
     pub artifacts: u64,
-    /// Signature hits that failed structural validation.
+    /// Signature hits that are no whole image.
     pub rejected_candidates: u64,
     /// Bytes the medium refused to read. No artifact overlaps them.
     pub unreadable: Vec<ByteRange>,

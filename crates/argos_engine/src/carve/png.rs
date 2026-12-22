@@ -4,15 +4,16 @@
 //! and the CRC of every chunk are checked, and so are the size and the colour
 //! type of `IHDR`. The `IDAT` stream is inflated as it goes by and dropped, up
 //! to a limit, so that no crafted stream can fill the memory. The first
-//! violation is a [`Verdict::Corrupt`] with its position.
+//! violation is where the image breaks off.
 
 use std::io::{Read, Seek};
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
+use super::reassemble::Broken;
 use super::{Bytes, PNG_SIGNATURE, Scratch, Verdict};
-use crate::finding::{ByteOffset, MediumError};
+use crate::finding::{ByteOffset, Format, MediumError};
 
 /// Largest chunk the format allows. Source: ISO 15948 §5.3.
 const MAX_CHUNK_BYTES: u32 = 0x7FFF_FFFF;
@@ -30,10 +31,12 @@ const PIECE_BYTES: usize = 64 * 1024;
 
 /// Validates the PNG at `start`, reading at most `limit - start` bytes.
 ///
+/// Without an `IHDR` that is whole there is no image.
+///
 /// # Errors
 ///
-/// Fails when `src` cannot be read. A violation of the format is a
-/// [`Verdict::Corrupt`].
+/// Fails when `src` cannot be read. A violation of the format is no error but a
+/// [`Verdict`].
 pub fn validate<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -47,18 +50,12 @@ pub fn validate<R: Read + Seek>(
     } = scratch;
     let mut bytes = Bytes::new(src, start.get(), limit, stream);
 
-    let corrupt = |at: u64| Verdict::Corrupt {
-        at: ByteOffset::new(at),
-        thumbnail: None,
-    };
-
     if bytes.array()? != Some(PNG_SIGNATURE) {
-        return Ok(corrupt(start.get()));
+        return Ok(Verdict::Nothing);
     }
     let Some(ihdr) = read_ihdr(&mut bytes)? else {
-        return Ok(corrupt(bytes.pos()));
+        return Ok(Verdict::Nothing);
     };
-
     // Twice the size without interlacing covers the filter bytes that Adam7
     // adds.
     let Some(inflate_cap) = ihdr
@@ -66,24 +63,37 @@ pub fn validate<R: Read + Seek>(
         .and_then(|raw| raw.checked_mul(2))
         .map(|cap| cap.min(MAX_DECOMPRESSED_BYTES))
     else {
-        return Ok(corrupt(bytes.pos()));
+        return Ok(Verdict::Nothing);
     };
 
-    walk_chunks(&mut bytes, seg, inflate_out, inflate_cap, start)
+    Ok(
+        match walk_chunks(&mut bytes, seg, inflate_out, inflate_cap)? {
+            Ok(end) => Verdict::Whole(end - start.get()),
+            // It counts bytes and not units of the picture, so nothing is said
+            // about how much of that there is.
+            Err(at) => Verdict::Broken(Broken {
+                header: start,
+                break_at: ByteOffset::new(at),
+                decoded_end: ByteOffset::new(at),
+                format: Format::Png,
+                declared: Some((ihdr.width, ihdr.height)),
+                decoded: 0,
+                required: 0,
+                restarts: 0,
+            }),
+        },
+    )
 }
 
-/// Walks the chunk sequence after `IHDR` up to a validated `IEND`.
+/// Walks the chunk sequence after `IHDR` up to a validated `IEND`, and returns
+/// where that ends. The error is the offset at which the walk broke, the
+/// earliest at which the damage can begin.
 fn walk_chunks<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
     inflate_out: &mut Vec<u8>,
     inflate_cap: u64,
-    start: ByteOffset,
-) -> Result<Verdict, MediumError> {
-    let corrupt = |at: u64| Verdict::Corrupt {
-        at: ByteOffset::new(at),
-        thumbnail: None,
-    };
+) -> Result<Result<u64, u64>, MediumError> {
     let mut inflater = InflateState::new_boxed(DataFormat::Zlib);
     inflate_out.resize(PIECE_BYTES, 0);
     let mut total_out = 0_u64;
@@ -93,15 +103,15 @@ fn walk_chunks<R: Read + Seek>(
 
     loop {
         let Some(chunk) = read_chunk_header(bytes)? else {
-            return Ok(corrupt(bytes.pos()));
+            return Ok(Err(bytes.pos()));
         };
         if chunk.length > MAX_CHUNK_BYTES || !chunk.kind.iter().all(u8::is_ascii_alphabetic) {
-            return Ok(corrupt(bytes.pos()));
+            return Ok(Err(bytes.pos()));
         }
         let is_idat = &chunk.kind == b"IDAT";
         // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
         if is_idat && idat_closed {
-            return Ok(corrupt(bytes.pos()));
+            return Ok(Err(bytes.pos()));
         }
         if !is_idat && idat_seen {
             idat_closed = true;
@@ -117,7 +127,7 @@ fn walk_chunks<R: Read + Seek>(
             seg.clear();
             let at = bytes.pos();
             if !bytes.read_into(seg, take)? {
-                return Ok(corrupt(bytes.pos()));
+                return Ok(Err(bytes.pos()));
             }
             crc.update(seg);
             if is_idat
@@ -130,24 +140,21 @@ fn walk_chunks<R: Read + Seek>(
                     inflate_cap,
                 )
             {
-                return Ok(corrupt(at + consumed as u64));
+                return Ok(Err(at + consumed as u64));
             }
             remaining -= take;
         }
         if !check_crc(bytes, crc)? {
             // A CRC cannot tell where in the chunk the damage is, so it may
             // begin with the data.
-            return Ok(corrupt(data_start));
+            return Ok(Err(data_start));
         }
 
         if &chunk.kind == b"IEND" {
             if chunk.length != 0 || !idat_seen || !stream_ended {
-                return Ok(corrupt(bytes.pos()));
+                return Ok(Err(bytes.pos()));
             }
-            return Ok(Verdict::Complete {
-                length: bytes.pos() - start.get(),
-                thumbnail: None,
-            });
+            return Ok(Ok(bytes.pos()));
         }
     }
 }
@@ -205,30 +212,6 @@ fn feed_inflater(
         input = &input[result.bytes_consumed..];
     }
     Ok(())
-}
-
-/// Pixel dimensions the `IHDR` declares, without validating the rest.
-///
-/// It costs thirty-three bytes, which lets a search spend its budget on frames
-/// the size of photographs: a used disk holds two orders of magnitude more
-/// icons and cache entries. `None` when the signature or the CRC of the `IHDR`
-/// does not match.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub(super) fn header_dimensions<R: Read + Seek>(
-    src: &mut R,
-    start: ByteOffset,
-    limit: u64,
-    scratch: &mut Scratch,
-) -> Result<Option<(u32, u32)>, MediumError> {
-    let mut bytes = Bytes::new(src, start.get(), limit, &mut scratch.stream);
-    if bytes.array()? != Some(PNG_SIGNATURE) {
-        return Ok(None);
-    }
-    let ihdr = read_ihdr(&mut bytes)?;
-    Ok(ihdr.map(|ihdr| (ihdr.width, ihdr.height)))
 }
 
 /// Reads the `IHDR` chunk, which must follow the signature. `None` when it is

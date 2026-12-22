@@ -1,10 +1,10 @@
-//! Decoding of a JPEG's entropy-coded data, MCU by MCU: what tells reassembly
-//! whether bytes are an image.
+//! Decoding of a JPEG's entropy-coded data, MCU by MCU: what tells whether bytes
+//! are an image.
 //!
-//! Walking the segments does not tell it. After an `0xFF`, about a quarter of
-//! the byte values make the walk skip a segment whose length it read from the
-//! unknown bytes themselves, up to 65,533 of them, so random data passes for
-//! valid structure as a matter of course. Decoding the picture data settles it:
+//! Walking the segments does not tell it. Bytes without an `0xFF` pass for
+//! picture data. After one, about a quarter of the byte values make the walk
+//! skip a segment whose length it read from the unknown bytes themselves, up to
+//! 65,533 of them. Decoding the picture data settles it:
 //!
 //! - **Complete** means that every MCU the frame requires decoded, and that
 //!   `EOI` came next. Nothing else counts.
@@ -17,9 +17,9 @@
 //!
 //! Coefficients are decoded and dropped: the question is whether the bits are a
 //! scan, not what it looks like. The frames it knows are the baseline and
-//! extended sequential Huffman ones (`SOF0`, `SOF1`). Any other is
-//! [`ScanStop::Unsupported`] and is not reassembled, because nothing here could
-//! check it.
+//! extended sequential Huffman ones (`SOF0`, `SOF1`) that have all their
+//! components in one scan. Any other is [`ScanStop::Unsupported`] and is not
+//! reassembled, because nothing here could check it.
 
 use std::io::{Read, Seek};
 
@@ -57,8 +57,10 @@ pub enum ScanStop {
     Complete,
     /// The data stopped decoding as this frame's scan.
     Broke,
-    /// The frame uses a coding this decoder does not know, progressive or
-    /// arithmetic. Nothing is claimed about it.
+    /// The frame is one this decoder does not know: progressive or arithmetic,
+    /// with a scan for each component, or with tables that lie elsewhere.
+    /// Nothing is claimed about it. The outcome ends where the data of its first
+    /// scan begins.
     Unsupported,
 }
 
@@ -132,7 +134,7 @@ impl ScanOutcome {
     }
 
     /// An outcome describing a candidate nothing could be established about.
-    fn nothing(end: u64, stop: ScanStop) -> Self {
+    fn nothing(end: u64, restart_interval: u16, stop: ScanStop) -> Self {
         Self {
             mcus_decoded: 0,
             mcus_required: 0,
@@ -146,7 +148,7 @@ impl ScanOutcome {
             end: ByteOffset::new(end),
             settled: ByteOffset::new(end),
             stop,
-            restart_interval: 0,
+            restart_interval,
         }
     }
 }
@@ -207,7 +209,7 @@ pub fn scan_watching<R: Read + Seek>(
     let mut bytes = Bytes::new(src, start.get(), limit, stream);
     let header = match parse_header(&mut bytes, seg)? {
         Ok(header) => header,
-        Err(stop) => return Ok(ScanOutcome::nothing(bytes.pos(), stop)),
+        Err(outcome) => return Ok(outcome),
     };
     let (outcome, _) = decode_scan(&mut bytes, &header, Cursor::default(), watch, start.get())?;
     Ok(outcome)
@@ -297,7 +299,8 @@ pub fn resume_at<R: Read + Seek>(
 }
 
 /// Carries a [`Resume`] on over `src`, which holds the bytes to replay followed
-/// by the continuation to test.
+/// by the continuation to test. That begins at `joined_at`, and where a sector
+/// of the medium does.
 ///
 /// The offsets returned are those of that stream. The MCUs count from the start
 /// of the image, as those of an unresumed scan do.
@@ -312,11 +315,13 @@ pub fn resume_at<R: Read + Seek>(
 pub fn scan_resumed<R: Read + Seek>(
     resume: &Resume,
     src: &mut R,
+    joined_at: u64,
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<(ScanOutcome, Option<Reached>), MediumError> {
     let Scratch { stream, .. } = scratch;
     let mut bytes = Bytes::new(src, 0, limit, stream);
+    bytes.align_sectors(joined_at);
     let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, &[], 0)?;
     let reached = snapshot.map(|snapshot| Reached {
         cursor: snapshot.cursor,
@@ -370,28 +375,26 @@ struct Snapshot {
     at: u64,
 }
 
-/// Walks the marker segments up to and including `SOS`.
+/// Walks the marker segments up to and including `SOS`. The other half of the
+/// answer is what there is to say of an image that ends the matter there.
 fn parse_header<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
-) -> Result<Result<Header, ScanStop>, MediumError> {
+) -> Result<Result<Header, ScanOutcome>, MediumError> {
     let mut tables = Tables::default();
     let mut frame: Option<Frame> = None;
     let mut restart_interval = 0_u16;
+    // Whether the frame is progressive, lossless, hierarchical or arithmetic.
+    let mut is_foreign = false;
+    let mut stop = ScanStop::Broke;
 
-    if !jpeg::starts_image(bytes)? {
-        return Ok(Err(ScanStop::Broke));
-    }
-    while let Some(code) = jpeg::marker(bytes)? {
-        let usable = match code {
+    let mut goes_on = jpeg::starts_image(bytes)?;
+    while goes_on && let Some(code) = jpeg::marker(bytes)? {
+        goes_on = match code {
             jpeg::DHT => jpeg::read_segment(bytes, seg)? && tables.absorb(seg).is_some(),
             jpeg::DRI => {
-                let interval = if jpeg::read_segment(bytes, seg)? {
-                    seg.first_chunk().copied()
-                } else {
-                    None
-                };
-                restart_interval = interval.map_or(0, u16::from_be_bytes);
+                let interval = jpeg::read_interval(bytes)?;
+                restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
             // Baseline and extended sequential, Huffman coded.
@@ -403,18 +406,28 @@ fn parse_header<R: Read + Seek>(
                 };
                 frame.is_some()
             }
-            // Progressive, lossless, hierarchical and arithmetic-coded frames.
-            _ if jpeg::is_frame(code) => return Ok(Err(ScanStop::Unsupported)),
+            _ if jpeg::is_frame(code) => {
+                is_foreign = true;
+                jpeg::skip_segment(bytes)?
+            }
             jpeg::SOS => {
-                let Some(frame) = frame else {
-                    break;
-                };
                 if !jpeg::read_segment(bytes, seg)? {
                     break;
                 }
+                if is_foreign {
+                    stop = ScanStop::Unsupported;
+                    break;
+                }
+                let Some(frame) = frame else {
+                    break;
+                };
                 let Some(scan) = ScanHeader::parse(seg, &frame) else {
                     break;
                 };
+                if scan.count < frame.count || !tables.hold_those_of(&scan) {
+                    stop = ScanStop::Unsupported;
+                    break;
+                }
                 let Some(geometry) = McuGeometry::of(&frame, &scan) else {
                     break;
                 };
@@ -434,11 +447,9 @@ fn parse_header<R: Read + Seek>(
             }
             _ => false,
         };
-        if !usable {
-            break;
-        }
     }
-    Ok(Err(ScanStop::Broke))
+    let end = bytes.pos();
+    Ok(Err(ScanOutcome::nothing(end, restart_interval, stop)))
 }
 
 /// The frame header's geometry and components.
@@ -531,6 +542,10 @@ struct ScanComponent {
 
 impl ScanHeader {
     /// Parses an `SOS` payload. Source: T.81 §B.2.3.
+    ///
+    /// The three bytes behind the components tell the scans of a progressive
+    /// frame apart. Some encoders write anything there, and decoders of the
+    /// frames read here ignore it.
     fn parse(payload: &[u8], frame: &Frame) -> Option<Self> {
         let count = usize::from(*payload.first()?);
         if count == 0 || count > MAX_COMPONENTS || count > frame.count {
@@ -551,12 +566,6 @@ impl ScanHeader {
                 ac_table,
             };
         }
-        // A baseline scan covers the whole spectrum in one pass.
-        let spectral_start = *payload.get(1 + count * 2)?;
-        let spectral_end = *payload.get(2 + count * 2)?;
-        if spectral_start != 0 || usize::from(spectral_end) != BLOCK_COEFFICIENTS - 1 {
-            return None;
-        }
         Some(Self { entries, count })
     }
 }
@@ -569,6 +578,13 @@ struct Tables {
 }
 
 impl Tables {
+    /// Whether every table `scan` uses has been declared. A frame of a video can
+    /// leave them out.
+    fn hold_those_of(&self, scan: &ScanHeader) -> bool {
+        let mut entries = scan.entries.iter().take(scan.count);
+        entries.all(|entry| self.dc[entry.dc_table].is_some() && self.ac[entry.ac_table].is_some())
+    }
+
     /// Absorbs a `DHT` payload, which may hold several tables back to back.
     /// Source: T.81 §B.2.4.2.
     fn absorb(&mut self, payload: &[u8]) -> Option<()> {
@@ -971,6 +987,7 @@ fn decode_scan<R: Read + Seek>(
     let restart_interval = *restart_interval;
     let (width, height) = (header.width, header.height);
 
+    bytes.watch_for_blank();
     let mut reader = BitReader::resuming(bytes, start);
     let mut predictors = start.predictors;
     let mut decoded = start.decoded;
@@ -987,6 +1004,9 @@ fn decode_scan<R: Read + Seek>(
     // The last MCU boundary reached, where a later decode may go on. Inside an
     // MCU the predictors and the bits describe a block that is half read.
     let mut snapshot: Option<Snapshot> = None;
+    // The last one before the first blank sector, once the decoder is past that.
+    let mut before_blank = None;
+    let mut is_past_blank = false;
 
     let stop = loop {
         if decoded >= geometry.total {
@@ -1019,6 +1039,11 @@ fn decode_scan<R: Read + Seek>(
         }
         decoded += 1;
         reader.settle();
+        let at = reader.bytes.pos();
+        if at > reader.bytes.blank && !is_past_blank {
+            is_past_blank = true;
+            before_blank = snapshot;
+        }
         snapshot = Some(Snapshot {
             cursor: Cursor {
                 predictors,
@@ -1028,23 +1053,26 @@ fn decode_scan<R: Read + Seek>(
                 bits: reader.bits,
                 halt: reader.halt,
             },
-            at: reader.bytes.pos(),
+            at,
         });
         // The boundaries ascend, so each is crossed in turn.
-        while crossed < seams && reader.bytes.pos() >= watched[crossed] {
+        while crossed < seams && at >= watched[crossed] {
             seam_mcus[crossed] = decoded;
             crossed += 1;
         }
     };
 
     reader.settle();
-    let at = reader.bytes.pos();
-    let end = match stop {
-        ScanStop::Complete => at,
-        // An erased area reads as fill. Behind a scan that broke off, it is no
-        // more a part of the image than the marker it leads to.
-        ScanStop::Broke | ScanStop::Unsupported => at - reader.fill,
-    };
+    let mut end = reader.bytes.pos();
+    if stop == ScanStop::Broke {
+        // An erased area reads as fill, or as flat blocks. Behind a scan that
+        // broke off, it is no part of the image.
+        end = (end - reader.fill).min(reader.bytes.blank);
+        if is_past_blank {
+            snapshot = before_blank;
+            decoded = snapshot.map_or(start.decoded, |last| last.cursor.decoded);
+        }
+    }
     let outcome = ScanOutcome {
         mcus_decoded: decoded,
         mcus_required: geometry.total,

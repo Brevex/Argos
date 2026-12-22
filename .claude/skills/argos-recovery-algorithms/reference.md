@@ -306,18 +306,29 @@ of the surface has already put it in the manifest.
 
 ## Spec: JPEG validation state machine
 
-- States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOF0|2`) → `SOS` →
-  entropy-coded scan → (`RSTn` | `EOI`). Every segment length is bounds-checked against remaining
-  candidate range before use.
-- In the entropy-coded scan, `0xFF` must be followed by `0x00` (stuffing), `RSTn` in cyclic order
-  when `DRI` set, or a legal marker; anything else marks a **fragmentation point** at the offset
-  of the `0xFF` that introduced the violation, and the candidate is queued for stage E.
-- EXIF `APP1` thumbnails are extracted as separate artifacts, tier `PartialOrThumbnail`. When the
-  same extent also validates as a standalone contiguous image (the thumbnail carved directly out
-  of a broken parent), the finding-merge rule applies: the merged finding keeps
-  `ContiguousCarve` — it genuinely validated end to end — with the parent offset retained as
-  provenance.
-- Progressive JPEG: multiple `SOS` scans are legal; track `EOI` only.
+- States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOFn`) → `SOS` →
+  entropy-coded scan (with `RSTn` in cyclic order when `DRI` set) → `EOI`. Every segment length is
+  bounds-checked against remaining candidate range before use.
+- **An image is whole when every MCU its frame requires decodes and `EOI` follows the last of
+  them.** The markers alone do not tell. Zeros, text and the scan of another photograph hold none
+  that is out of place, so an image in two pieces would pass for a whole one with the gap inside.
+- Some encoders leave stray bytes before `EOI`, and decoders pass over them. Up to
+  `MAX_PADDING_BYTES` belong to the image. When a block of another photograph had taken the place of
+  one of its own, never fewer than 1,300 bytes were left over behind the last MCU.
+- Where the scan stops decoding is the **fragmentation point**, and the candidate is queued for
+  stage E. With no MCU decoded it is no image.
+- **What the entropy decoder does not know is judged by its markers up to `EOI`**: progressive and
+  arithmetic coding, a scan per component, a frame of a video that lacks its tables. In the scan,
+  `0xFF` must be followed by `0x00` (stuffing), `RSTn` in cyclic order when `DRI` set, or a legal
+  marker. Such an image is whole or it is rejected: nothing says where one breaks off, and one with
+  something else in its middle can pass for whole.
+- Fill (`0xFF`) before a marker ends after `MAX_FILL_BYTES`. A few are written to align the marker,
+  and an erased area is full of them for as far as it goes.
+- EXIF `APP1` thumbnails are extracted as separate artifacts, tier `PartialOrThumbnail`, whatever
+  became of the image around them. When the same extent also validates as a standalone contiguous
+  image (the thumbnail carved directly out of a broken parent), the finding-merge rule applies: the
+  merged finding keeps `ContiguousCarve` — it genuinely validated end to end — with the parent
+  offset retained as provenance.
 - **A candidate that cannot be completed is reported as the part of itself that decodes**, when its
   frame clears the size floor and at least `MIN_PARTIAL_PROGRESS` of it decoded. A photograph whose
   remainder was overwritten is not recoverable, but its beginning is on the medium and decodes: a
@@ -336,6 +347,7 @@ of the surface has already put it in the manifest.
 - 8-byte signature → chunk walk: 4-byte length (bounds-checked, ≤ remaining range), type, data,
   CRC32 verified per chunk. `IHDR` first (dimensions sanity-capped), `IDAT` runs inflated
   incrementally (bounded output per step), `IEND` terminates.
+- Without a whole `IHDR` it is no image, and nothing is searched for.
 - First CRC or inflate failure marks the fragmentation point; queue for stage E with the offset
   (an inflate failure localizes it exactly; a CRC mismatch cannot localize damage within its
   chunk, so the chunk data start is reported as the earliest offset corruption may begin).
@@ -384,17 +396,21 @@ decides whether the results are evidence:
   following an `0xFF` make the marker parser read a segment length *out of the unknown bytes*, skip
   up to 65533 bytes and carry on. Random data therefore produces "valid structure" routinely, and
   the position the parser reaches measures where the candidate sat on the disk rather than whether
-  it is a file. For contiguous carving this is harmless — one hypothesis per header — but a search
-  that tests thousands is wrong on every scan.
+  it is a file. A search that tests thousands would be wrong on every scan.
 - A reassembled JPEG is accepted only when its **entropy-coded scan decodes**: every MCU the frame
   header requires, then `EOI`. This is exact, not a threshold. Extents are trimmed to the byte the
   decoder confirms.
 - **Progress is MCUs decoded**, never a stream position. Garbage fails on the first Huffman code
   outside the table, so progress cannot be inflated.
-- **An image breaks off where the marker begins that ends its data.** Fill bytes (`0xFF`) before that
-  marker are no part of it. A memory card can give back `0xFF` for all it has erased, so a piece may
-  have megabytes of them behind it, and counting them would put the break far from the splice. An
-  image that is whole holds the fill before its own markers.
+- **An image that breaks off ends where an area begins that was never written.** A medium gives back
+  zeros or `0xFF` there, for megabytes. The first decode as flat blocks, and the second read as fill
+  before a marker. Counted, they would put the break far from the splice, out of reach of the
+  splices a search tries, and pass for progress. So the image ends before the first sector that
+  holds one value throughout, and before the fill of the marker that ends its data.
+  - The two bytes before such a sector must not both have that value. A row of it that began earlier
+    is picture data: a flat part of one is such a row, and only by chance begins where a sector
+    does.
+  - An image whose scan decodes to its end keeps all of it.
 - The decode is **resumed, not repeated**. Both searches ask one question thousands of times over:
   given the path so far, how far does appending these bytes carry the decoder? Decoding the path
   from `SOI` each time makes the answer cost the path rather than the candidate — linear in a

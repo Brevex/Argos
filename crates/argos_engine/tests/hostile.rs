@@ -406,7 +406,10 @@ fn read_jpeg(bytes: &[u8]) {
     let (src, scratch) = (&mut Metered::new(bytes), &mut Scratch::new());
     let end = bytes.len() as u64;
     let verdict = jpeg::validate(src, START, end, scratch).expect("read");
-    check_verdict(&verdict, end);
+    check_verdict(&verdict, START, end);
+    if let Some(found) = jpeg::thumbnail(src, START, end, scratch).expect("read") {
+        assert!(found.end().is_some_and(|at| at.get() <= end), "{found:?}");
+    }
 
     let scan = entropy::scan(src, START, end, scratch).expect("read");
     assert!(scan.mcus_decoded <= scan.mcus_required, "{scan:?}");
@@ -422,15 +425,23 @@ fn read_jpeg(bytes: &[u8]) {
     }
 }
 
-fn check_verdict(verdict: &Verdict, end: u64) {
-    let (at, thumbnail) = match verdict {
-        Verdict::Complete { length, thumbnail } => (*length, thumbnail),
-        Verdict::Corrupt { at, thumbnail } => (at.get(), thumbnail),
+/// An image lies between where it was looked for and the end of the medium, and
+/// so does the beginning of one.
+fn check_verdict(verdict: &Verdict, start: ByteOffset, end: u64) {
+    let is_right = match verdict {
+        Verdict::Whole(length) => (1..=end - start.get()).contains(length),
+        Verdict::Broken(broken) => {
+            let ends = [
+                start,
+                broken.decoded_end,
+                broken.break_at,
+                ByteOffset::new(end),
+            ];
+            broken.header == start && broken.decoded <= broken.required && ends.is_sorted()
+        }
+        Verdict::Nothing => true,
     };
-    assert!(at <= end, "{verdict:?} in {end} bytes");
-    if let Some(found) = thumbnail {
-        assert!(found.offset.get() + found.length <= end, "{verdict:?}");
-    }
+    assert!(is_right, "{verdict:?} at {start:?} in {end} bytes");
 }
 
 fn camera_jpeg() -> Vec<u8> {
@@ -447,7 +458,7 @@ fn jpeg_streams() {
     let thumbnail = Jpeg::new().with_entropy_bytes(128).build();
     let inputs = [
         Jpeg::new().with_restart_interval(4).build(),
-        Jpeg::new().with_exif_thumbnail(thumbnail).build(),
+        Jpeg::new().with_exif_thumbnail(&thumbnail).build(),
         camera_jpeg(),
         photo_jpeg(32, 24, 0x51ED_2A11),
         photo_jpeg_rgb(32, 24, 0x0F1E_2D3C),
@@ -482,7 +493,7 @@ fn exif_blocks() {
 fn read_png(bytes: &[u8]) {
     let (src, end) = (&mut Metered::new(bytes), bytes.len() as u64);
     let verdict = png::validate(src, START, end, &mut Scratch::new());
-    check_verdict(&verdict.expect("read"), end);
+    check_verdict(&verdict.expect("read"), START, end);
 }
 
 /// A PNG with the checksums of its chunks, at the bit depth `depth`.
@@ -583,9 +594,11 @@ fn read_fragments(medium: &[u8]) {
     let mut broken = Vec::new();
     for hit in hits {
         let verdict = carve::validate(hit.format, src, hit.offset, len, scratch);
-        check_verdict(&verdict.expect("read"), len);
-        let found = reassemble::locate_break(src, hit.offset, hit.format, len, scratch);
-        broken.extend(found.expect("read"));
+        let verdict = verdict.expect("read");
+        check_verdict(&verdict, hit.offset, len);
+        if let Verdict::Broken(found) = verdict {
+            broken.push(found);
+        }
     }
     // A saved session names the images to finish, and a manifest may name any
     // place at all: here, one its first bytes choose.
@@ -644,7 +657,7 @@ fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
         &mut Scratch::new(),
     );
     assert!(
-        matches!(verdict, Ok(Verdict::Complete { length, .. }) if length == found.length),
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == found.length),
         "{found:?} is not a whole {format}"
     );
 }

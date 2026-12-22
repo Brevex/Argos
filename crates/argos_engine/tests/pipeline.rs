@@ -386,7 +386,7 @@ fn a_picture_its_file_system_gave_back_is_not_carved_again_from_its_first_piece(
         let (start, end) = (ByteOffset::new(0), bytes.len() as u64);
         let mut medium = Cursor::new(bytes);
         let verdict = carve::validate(Format::Jpeg, &mut medium, start, end, &mut Scratch::new());
-        matches!(verdict, Ok(Verdict::Complete { length, .. }) if length == end)
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == end)
     };
     let another = (cluster + 1..photo.len())
         .map(|at| {
@@ -786,7 +786,8 @@ fn a_corrupt_candidate_is_counted_and_never_reported() {
     let jpeg = images::Jpeg::new().build();
     let survivor = images::png(16, 16);
     let image = images::Disk::filled(CHUNK * 4)
-        .with(4096, &images::truncated(&jpeg, jpeg.len() / 2))
+        // Its picture is gone.
+        .with(4096, &images::truncated(&jpeg, 256))
         // The length of its first segment, then a byte its header's checksum
         // covers.
         .with(CHUNK, &images::with_flipped_byte(&jpeg, 4))
@@ -1749,9 +1750,7 @@ fn restricting_the_range_restricts_what_is_found() {
 #[test]
 fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
     let thumbnail = images::Jpeg::new().build();
-    let parent = images::Jpeg::new()
-        .with_exif_thumbnail(thumbnail.clone())
-        .build();
+    let parent = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
     let image = images::Disk::filled(CHUNK * 2)
         .with(4096, &parent)
         .into_bytes();
@@ -1774,13 +1773,15 @@ fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
 }
 
 #[test]
-fn an_embedded_thumbnail_outlives_a_parent_that_breaks_after_it() {
+fn an_embedded_thumbnail_outlives_the_picture_it_was_made_of() {
     let thumbnail = images::Jpeg::new().with_entropy_bytes(256).build();
-    let parent = images::Jpeg::new()
-        .with_exif_thumbnail(thumbnail.clone())
-        .build();
+    let parent = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let at = parent
+        .windows(thumbnail.len())
+        .position(|bytes| bytes == thumbnail)
+        .expect("the parent carries it");
     let image = images::Disk::filled(CHUNK * 2)
-        .with(4096, &images::truncated(&parent, parent.len() - 100))
+        .with(4096, &images::truncated(&parent, at + thumbnail.len()))
         .into_bytes();
 
     let (artifacts, report) = scan(&image);
@@ -1861,32 +1862,42 @@ fn confidence_orders_metadata_above_all_carving() {
     assert_eq!(tiers.iter().max(), Some(&Confidence::FsMetadata));
 }
 
+/// What lies between two pieces of a picture is no part of it, whatever a
+/// decoder makes of it. The artifact has to name both extents, so that anybody
+/// can check them against the medium.
 #[test]
-fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
-    // Two pieces with other data in between. The artifact has to name both
-    // extents, so that anybody can check them against the medium.
+fn a_photograph_in_two_pieces_comes_back_without_what_lies_between_them() {
     let block = argos_engine::carve::blocks::BLOCK_BYTES;
-    let image = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
-    let layout = images::fragmented(96 * block, &image, &[4 * block, 20 * block], block);
+    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0001);
+    let half = image.len() / 2 / block * block;
+    let (first, second) = (4 * block, 24 * block);
+    let gap = second - first - half;
+    let other = images::photo_jpeg(1024, 768, 0x51ED_2A11_0000_0002);
+    let text = b"Neither of these lines belongs to a photograph.\n".repeat(gap);
+    for (what, between) in [
+        ("other data", images::Disk::noisy(gap, 5).into_bytes()),
+        ("never written", vec![0x00; gap]),
+        ("erased", vec![0xFF; gap]),
+        ("text", text[..gap].to_vec()),
+        ("another photograph", other[block..][..gap].to_vec()),
+    ] {
+        let disk = images::Disk::noisy(96 * block, 6)
+            .with(first, &image[..half])
+            .with(first + half, &between)
+            .with(second, &image[half..])
+            .into_bytes();
 
-    let (artifacts, report) = scan_with(&layout.disk, config(2));
+        let (artifacts, report) = scan_with(&disk, config(2));
 
-    let reassembled = artifacts
-        .iter()
-        .find(|artifact| artifact.finding.confidence == Confidence::Reassembled)
-        .unwrap_or_else(|| panic!("the fragmented image must be reassembled, got {artifacts:?}"));
-    assert_eq!(reassembled.finding.stage, Stage::Reassembly);
-    assert_eq!(
-        reassembled.finding.extents.len(),
-        2,
-        "both fragments are recorded"
-    );
-    assert_eq!(
-        reassembled.bytes, image,
-        "the extents must hold the planted image, byte for byte"
-    );
-    assert_eq!(report.coverage.reassembled, 1);
-    assert!(report.coverage.reassembly_attempted >= 1);
+        assert_eq!(artifacts.len(), 1, "{what}: {artifacts:?}");
+        assert!(artifacts[0].bytes == image, "{what}: other bytes");
+        let finding = &artifacts[0].finding;
+        assert_eq!(finding.confidence, Confidence::Reassembled, "{what}");
+        assert_eq!(finding.stage, Stage::Reassembly, "{what}");
+        let begins: Vec<_> = finding.extents.iter().map(|it| it.start.get()).collect();
+        assert_eq!(begins, [first as u64, second as u64], "{what}");
+        assert_eq!(report.coverage.reassembled, 1, "{what}");
+    }
 }
 
 /// The first partition of a disk used to begin at sector 63, and the tables of
@@ -2124,9 +2135,8 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
 }
 
 #[test]
-fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_decode() {
-    // A frame can be small whether or not its data still decodes.
-    let small = images::Jpeg::new().with_entropy_bytes(3072).build();
+fn a_picture_that_cannot_be_decoded_is_still_measured_by_its_frame() {
+    let small = images::Jpeg::new().without_tables().build();
     let disk = images::Disk::filled(CHUNK * 4)
         .with(64 * 1024, &small)
         .into_bytes();
@@ -2212,8 +2222,9 @@ fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
     // bytes the second time cannot be trusted, so the run ends, and the sink
     // hears of it before it keeps them.
     let image = images::Jpeg::new()
-        .with_entropy_bytes(MAX_DECODE_BYTES + 1)
+        .with_entropy_bytes(MAX_DECODE_BYTES / 8 * 9)
         .build();
+    assert!(image.len() > MAX_DECODE_BYTES);
     let at = 64 * 1024;
     let disk: Arc<[u8]> = images::Disk::filled(image.len() + 2 * at)
         .with(at, &image)

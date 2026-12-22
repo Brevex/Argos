@@ -13,7 +13,7 @@ use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, BlockClass, classify};
 use argos_engine::carve::decode::{decode_jpeg_luma, decode_rgba};
 use argos_engine::carve::graft::{self, Fault, Grafted, Reference};
 use argos_engine::carve::reassemble::{self, Attempt, Broken, Limits};
-use argos_engine::carve::{self, Scratch};
+use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format};
 use argos_engine::fixture::images::{
     Disk, Fragmented, Jpeg, fragmented, icon_png, idat_payload_offset, noisy_png, photo_jpeg,
@@ -36,9 +36,10 @@ fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
     let (mut src, end) = (Cursor::new(disk), disk.len() as u64);
     let at = usize::try_from(header.get()).expect("inside the disk");
     let format = carve::identify(&disk[at..]).expect("the header of an image");
-    reassemble::locate_break(&mut src, header, format, end, &mut Scratch::new())
-        .expect(MEMORY)
-        .expect("an image in pieces")
+    match carve::validate(format, &mut src, header, end, &mut Scratch::new()) {
+        Ok(Verdict::Broken(broken)) => broken,
+        verdict => panic!("no image in pieces: {verdict:?}"),
+    }
 }
 
 /// Looks for the one fragment that completes the image of `layout`.
@@ -101,14 +102,24 @@ fn an_n_fragment_image_is_reassembled_by_the_graph_walk() {
     assert_whole(walk(&layout, &[]), &layout);
 }
 
-/// A memory card can give back `0xFF` for all it has erased. Behind a piece of
-/// an image that reads as fill before a marker, however much of it there is.
+/// Where nothing was written, or all was erased, a medium gives back one byte.
+/// Zeros read as flat blocks of the picture and `0xFF` as fill before a marker,
+/// for as long as they last.
 #[test]
 fn an_erased_area_behind_a_piece_is_no_part_of_it() {
-    let mut layout = fragmented(64 * BLOCK, &photograph(), &[4 * BLOCK, 40 * BLOCK], BLOCK);
-    layout.disk[5 * BLOCK..40 * BLOCK].fill(0xFF);
-    assert_whole(across_a_gap(&layout, Limits::default()), &layout);
-    assert_whole(walk(&layout, &[]), &layout);
+    for byte in [0x00, 0xFF] {
+        for starts in [&[4, 40][..], &[4, 20, 40]] {
+            let starts: Vec<usize> = starts.iter().map(|block| block * BLOCK).collect();
+            let mut layout = fragmented(64 * BLOCK, &photograph(), &starts, BLOCK);
+            for start in &starts[..starts.len() - 1] {
+                layout.disk[start + BLOCK..start + 16 * BLOCK].fill(byte);
+            }
+            if starts.len() == 2 {
+                assert_whole(across_a_gap(&layout, Limits::default()), &layout);
+            }
+            assert_whole(walk(&layout, &[]), &layout);
+        }
+    }
 }
 
 #[test]

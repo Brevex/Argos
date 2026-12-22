@@ -4,24 +4,45 @@
 //! no input makes these readers panic, hang or outgrow their bounds is in
 //! `hostile.rs`.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
+use argos_engine::carve::reassemble::Broken;
 use argos_engine::carve::{self, Scratch, Verdict, jpeg};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
-    Disk, Jpeg, exif_capture, exif_payload, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
-    png, png_from_raw, png_reseal, with_u16_be, with_u32_be,
+    Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, photo_jpeg, photo_jpeg_in_scans,
+    photo_jpeg_rgb, photo_jpeg_with_restarts, png, png_from_raw, png_reseal, with_u16_be,
+    with_u32_be,
 };
 
 const START: ByteOffset = ByteOffset::new(0);
 
+/// What the validator of `format` says of the image at `start` in `bytes`.
+fn verdict_at(format: Format, bytes: &[u8], start: usize) -> Verdict {
+    let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
+    let start = ByteOffset::new(start as u64);
+    carve::validate(format, &mut src, start, end, &mut Scratch::new())
+        .expect("memory has no bad sectors")
+}
+
 /// What the validator of `format` says of `bytes`.
 fn verdict(format: Format, bytes: &[u8]) -> Verdict {
-    let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
-    carve::validate(format, &mut src, START, end, &mut Scratch::new())
-        .expect("memory has no bad sectors")
+    verdict_at(format, bytes, 0)
+}
+
+/// Where the JPEG `bytes` begin with breaks off.
+fn broken(bytes: &[u8]) -> Broken {
+    broken_at(bytes, 0)
+}
+
+/// Where the JPEG that begins at `start` breaks off.
+fn broken_at(bytes: &[u8], start: usize) -> Broken {
+    match verdict_at(Format::Jpeg, bytes, start) {
+        Verdict::Broken(broken) => broken,
+        verdict => panic!("it does not break off: {verdict:?}"),
+    }
 }
 
 /// How far the entropy decoder gets in `bytes`.
@@ -65,45 +86,252 @@ fn validator_reports_the_exact_length_despite_trailing_garbage() {
         followed.extend_from_slice(&[0x11; 4096]);
         assert_eq!(
             verdict(format, &followed),
-            Verdict::Complete {
-                length: image.len() as u64,
-                thumbnail: None,
-            },
+            Verdict::Whole(image.len() as u64),
             "{format:?}"
         );
     }
 }
 
+/// Behind a cut there is nothing until a part of the picture is there, and from
+/// then on its beginning.
 #[test]
-fn truncation_at_every_byte_is_corrupt() {
+fn an_image_cut_at_any_byte_is_not_whole() {
     for (format, image) in [
         (Format::Jpeg, Jpeg::new().with_entropy_bytes(64).build()),
         (Format::Png, png(8, 8)),
     ] {
+        let mut has_begun = false;
         for keep in 0..image.len() {
-            let verdict = verdict(format, &image[..keep]);
-            assert!(
-                matches!(verdict, Verdict::Corrupt { .. }),
-                "{format:?} cut at byte {keep}: {verdict:?}"
-            );
+            match verdict(format, &image[..keep]) {
+                Verdict::Broken(broken) => {
+                    has_begun = true;
+                    assert!(broken.break_at.get() <= keep as u64, "{keep}: {broken:?}");
+                    assert!(broken.decoded_end <= broken.break_at, "{keep}: {broken:?}");
+                }
+                verdict => assert_eq!(
+                    (verdict, has_begun),
+                    (Verdict::Nothing, false),
+                    "{format:?} cut at byte {keep}"
+                ),
+            }
         }
+        assert!(has_begun, "{format:?}");
     }
 }
 
 #[test]
-fn a_length_that_runs_past_the_image_is_corrupt() {
+fn a_header_whose_length_runs_past_the_image_begins_nothing() {
     for (format, image) in [
         // The length of the APP0 segment.
         (Format::Jpeg, with_u16_be(&Jpeg::new().build(), 4, u16::MAX)),
         // The length of the IHDR chunk, at the most the format allows.
         (Format::Png, with_u32_be(&png(8, 8), 8, 0x7FFF_FFFF)),
     ] {
-        let verdict = verdict(format, &image);
-        assert!(
-            matches!(verdict, Verdict::Corrupt { .. }),
-            "{format:?}: {verdict:?}"
-        );
+        assert_eq!(verdict(format, &image), Verdict::Nothing, "{format:?}");
     }
+}
+
+/// What lies between two pieces of a photograph can decode as a part of it:
+/// zeros are flat blocks, and one camera writes all its pictures in one code.
+#[test]
+fn a_photograph_with_something_else_in_its_middle_is_not_whole() {
+    const BLOCK: usize = 4096;
+    let photo = photo_jpeg(640, 480, 0xA1B2_C3D4_E5F6_0718);
+    let other = photo_jpeg(640, 480, 0x0F1E_2D3C_4B5A_6978);
+    let text = b"What lies between two pieces of a photograph. ".repeat(100);
+    for split in [2 * BLOCK, 5 * BLOCK, 9 * BLOCK] {
+        let parted_by =
+            |between: &[u8]| broken(&[&photo[..split], between, &photo[split..]].concat());
+        let split_at = split as u64;
+        for between in [&text[..BLOCK], &other[split..split + BLOCK]] {
+            let broken = parted_by(between);
+            assert!(broken.break_at.get() >= split_at, "{split}: {broken:?}");
+        }
+        // What was never written, or was erased, is seen for what it is.
+        for byte in [0x00, 0xF6, 0xFF] {
+            let broken = parted_by(&[byte; BLOCK]);
+            assert_eq!(broken.break_at.get(), split_at, "{byte:#x}: {broken:?}");
+            assert!(broken.decoded_end <= broken.break_at, "{broken:?}");
+            assert!(broken.decoded < broken.required, "{broken:?}");
+        }
+    }
+}
+
+/// The picture need not begin where a sector does, but what was never written
+/// does.
+#[test]
+fn a_piece_ends_before_the_first_sector_that_was_never_written() {
+    let photo = photo_jpeg(640, 480, 0xA1B2_C3D4_E5F6_0718);
+    let before = [0x11; 100];
+    for gap in (1024..32 * 1024).step_by(512) {
+        let (first, second) = photo.split_at(gap - before.len());
+        let medium = [&before[..], first, &[0; 512], second].concat();
+        let broken = broken_at(&medium, before.len());
+        assert_eq!(broken.break_at.get(), gap as u64);
+    }
+}
+
+/// A picture without any detail is a long row of zeros itself. On the medium
+/// that can begin where a sector does, as a gap would.
+#[test]
+fn a_flat_picture_is_whole_wherever_it_lies() {
+    let image = flat_jpeg(1024, 1024);
+    for at in 0..512 {
+        let medium = [&[0x11; 512][..at], &image].concat();
+        let whole = Verdict::Whole(image.len() as u64);
+        assert_eq!(verdict_at(Format::Jpeg, &medium, at), whole, "at byte {at}");
+    }
+}
+
+/// Zeros that began before their sector did are the picture's own, and so are
+/// those that fill its header.
+#[test]
+fn the_zeros_of_a_picture_do_not_end_it() {
+    let flat = flat_jpeg(1024, 1024);
+    let row = flat.windows(1024).position(|bytes| bytes == [0; 1024]);
+    let row = row.expect("a row of zeros");
+    // It begins in the middle of a sector.
+    let at = (256 + 512 - row % 512) % 512;
+    let medium = [&[0x11; 512][..at], &flat[..flat.len() - 100]].concat();
+    let broken = broken_at(&medium, at);
+    assert_eq!(broken.break_at.get(), medium.len() as u64);
+
+    let described = Jpeg::new().with_exif_thumbnail(&[0; 2048]).build();
+    for at in 0..512 {
+        let medium = [&[0x11; 512][..at], &described[..described.len() - 100]].concat();
+        let broken = broken_at(&medium, at);
+        assert_eq!(broken.break_at.get(), medium.len() as u64, "at byte {at}");
+    }
+}
+
+/// An erased area reads as fill before a marker, for as long as it goes on.
+#[test]
+fn an_erased_area_is_not_read_to_its_end() {
+    struct Counted(Cursor<Vec<u8>>, usize);
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buf)?;
+            self.1 += read;
+            Ok(read)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    let photo = photo_jpeg(320, 240, 0xA1B2_C3D4_E5F6_0718);
+    let mut medium = photo[..4096].to_vec();
+    medium.resize(8 << 20, 0xFF);
+    let end = medium.len() as u64;
+    let mut src = Counted(Cursor::new(medium), 0);
+
+    let verdict = jpeg::validate(&mut src, START, end, &mut Scratch::new());
+
+    assert!(matches!(verdict, Ok(Verdict::Broken(_))), "{verdict:?}");
+    assert!(src.1 < 64 * 1024, "{} bytes read", src.1);
+}
+
+/// Encoders leave a few bytes between the picture and its end, and decoders pass
+/// over them.
+#[test]
+fn a_picture_may_have_a_few_bytes_in_front_of_its_end() {
+    let image = photo_jpeg_with_restarts(256, 128, 0x2468_ACE0_1357_9BDF, 4);
+    let end = image.len() - 2;
+    for (what, bytes, is_whole) in [
+        ("a zero", &[0][..], true),
+        ("a last restart marker", &[0xFF, 0xD3], true),
+        ("a comment", &[0xFF, 0xFE, 0, 5, b'a', b'b', b'c'], true),
+        ("as many as may be", &[0x5A; 64 - 2], true),
+        ("a sector", &[0x5A; 512], false),
+    ] {
+        let padded = [&image[..end], bytes, &image[end..]].concat();
+        if is_whole {
+            let whole = Verdict::Whole(padded.len() as u64);
+            assert_eq!(verdict(Format::Jpeg, &padded), whole, "{what}");
+        } else {
+            let broken = broken(&padded);
+            assert_eq!(broken.decoded, broken.required, "{what}: {broken:?}");
+        }
+    }
+}
+
+/// Of these only the markers can be checked, up to the end of the image.
+#[test]
+fn a_picture_the_decoder_does_not_know_is_judged_by_its_markers() {
+    let photo = photo_jpeg(64, 64, 0xDEAD_BEEF_CAFE_F00D);
+    let as_frame = |code| {
+        let mut image = photo.clone();
+        image[marker(&photo, 0xC0) + 1] = code;
+        image
+    };
+
+    for (what, image) in [
+        ("progressive", as_frame(0xC2)),
+        ("arithmetic", as_frame(0xC9)),
+        ("without tables", Jpeg::new().without_tables().build()),
+        (
+            "a scan for each colour",
+            photo_jpeg_in_scans(64, 64, 0xDEAD_BEEF_CAFE_F00D),
+        ),
+    ] {
+        assert_eq!(scan(&image).stop, ScanStop::Unsupported, "{what}");
+        let whole = Verdict::Whole(image.len() as u64);
+        assert_eq!(verdict(Format::Jpeg, &image), whole, "{what}");
+
+        let cut = &image[..image.len() - 2];
+        assert_eq!(verdict(Format::Jpeg, cut), Verdict::Nothing, "{what}, cut");
+        let middle = image.len() * 3 / 4;
+        let restart = [&image[..middle], &[0xFF, 0xD0], &image[middle..]].concat();
+        assert_eq!(verdict(Format::Jpeg, &restart), Verdict::Nothing, "{what}");
+    }
+
+    let mut in_order = photo_jpeg_with_restarts(256, 128, 0x2468_ACE0_1357_9BDF, 4);
+    let frame = marker(&in_order, 0xC0);
+    in_order[frame + 1] = 0xC2;
+    let whole = Verdict::Whole(in_order.len() as u64);
+    assert_eq!(verdict(Format::Jpeg, &in_order), whole);
+    let mut one_missing = in_order.clone();
+    let third = marker(&one_missing, 0xD2);
+    one_missing.drain(third..third + 2);
+    assert_eq!(verdict(Format::Jpeg, &one_missing), Verdict::Nothing);
+}
+
+/// The three last bytes of the scan header mean something in progressive frames
+/// alone, and some encoders write anything there.
+#[test]
+fn what_a_scan_header_says_of_a_progressive_frame_is_passed_over() {
+    let mut photo = photo_jpeg(64, 64, 0xDEAD_BEEF_CAFE_F00D);
+    let header = marker(&photo, 0xDA) + 2;
+    photo[header + 5..header + 8].fill(0);
+
+    let whole = Verdict::Whole(photo.len() as u64);
+    assert_eq!(verdict(Format::Jpeg, &photo), whole);
+}
+
+#[test]
+fn a_thumbnail_is_found_as_long_as_it_is_whole_itself() {
+    let thumbnail = Jpeg::new().with_entropy_bytes(256).build();
+    let image = Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let find = |bytes: &[u8]| {
+        let end = bytes.len() as u64;
+        jpeg::thumbnail(&mut Cursor::new(bytes), START, end, &mut Scratch::new())
+            .expect("memory has no bad sectors")
+    };
+
+    let found = find(&image).expect("the image carries one");
+    let at = usize::try_from(found.start.get()).expect("inside the image");
+    assert_eq!(found.len, thumbnail.len() as u64);
+    assert!(image[at..].starts_with(&thumbnail));
+
+    let end = at + thumbnail.len();
+    assert_eq!(find(&image[..end - 1]), None);
+    let mut overwritten = image.clone();
+    overwritten[image.len() - 512..].fill(0);
+    assert_eq!(find(&overwritten), Some(found));
+    overwritten[at + thumbnail.len() / 2..end].fill(0);
+    assert_eq!(find(&overwritten), None);
 }
 
 #[test]
@@ -393,16 +621,6 @@ fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
     assert_eq!(filled.end.get(), bare.end.get() + FILL.len() as u64);
 }
 
-/// "This cannot be checked" and "this is not an image" are different answers.
-#[test]
-fn a_progressive_frame_is_reported_unsupported_not_guessed_at() {
-    let mut image = photo_jpeg(64, 64, 0xDEAD_BEEF_CAFE_F00D);
-    let frame = marker(&image, 0xC0);
-    image[frame + 1] = 0xC2;
-
-    assert_eq!(scan(&image).stop, ScanStop::Unsupported);
-}
-
 /// Everything the entropy decoder reports, held to a recording.
 ///
 /// Reassembly believes this decoder, so a faster one has to give the same
@@ -475,6 +693,11 @@ mod recording {
         ));
         let noise = Disk::noisy(1 << 15, 0x3333_0000_0000_0001).into_bytes();
         cases.push(("header-then-noise".to_owned(), [head, &noise].concat()));
+        let photo = photo_jpeg(640, 480, 0x1111_0000_0000_0001);
+        cases.push((
+            "sectors-of-zeros-inside".to_owned(),
+            [&photo[..16384], &[0; 4096], &photo[16384..]].concat(),
+        ));
         cases.push((
             "pure-noise".to_owned(),
             Disk::noisy(1 << 12, 0x3333_0000_0000_0002).into_bytes(),
@@ -537,10 +760,10 @@ mod recording {
                 ));
 
                 let rest = &image[usize::try_from(from).expect("inside the image")..];
-                let length = rest.len() as u64;
+                let (sector, length) = (from.next_multiple_of(512) - from, rest.len() as u64);
+                let rest = &mut Cursor::new(rest);
                 let (continued, _) =
-                    entropy::scan_resumed(&resume, &mut Cursor::new(rest), length, scratch)
-                        .expect(MEMORY);
+                    entropy::scan_resumed(&resume, rest, sector, length, scratch).expect(MEMORY);
                 assert_eq!(
                     (continued.mcus_decoded, continued.stop),
                     (whole.mcus_decoded, whole.stop),

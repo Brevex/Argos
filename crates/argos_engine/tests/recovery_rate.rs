@@ -9,10 +9,10 @@
 use std::io::{Read, Seek};
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::reassemble::{self, Assembled, Attempt, Broken, Cost, Limits};
-use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
+use argos_engine::carve::{Scratch, Verdict, jpeg};
+use argos_engine::finding::{ByteOffset, ByteRange, Spans};
 use argos_engine::fixture::images::{
     Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
 };
@@ -21,9 +21,10 @@ const MEMORY: &str = "memory has no bad sectors";
 
 /// Where the photograph that begins at `header` stops making sense.
 fn break_of(src: &mut (impl Read + Seek), header: ByteOffset, end: u64) -> Broken {
-    reassemble::locate_break(src, header, Format::Jpeg, end, &mut Scratch::new())
-        .expect(MEMORY)
-        .expect("a photograph in pieces")
+    match jpeg::validate(src, header, end, &mut Scratch::new()) {
+        Ok(Verdict::Broken(broken)) => broken,
+        verdict => panic!("no photograph in pieces: {verdict:?}"),
+    }
 }
 
 fn across_a_gap(src: &mut (impl Read + Seek), broken: Broken, end: u64) -> Attempt {

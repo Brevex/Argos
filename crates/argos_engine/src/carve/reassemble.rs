@@ -306,74 +306,6 @@ impl Cost {
     }
 }
 
-/// Finds where an image that failed to carve stopped being itself.
-///
-/// The decoder of the image data has to say, not the grammar of the segments:
-/// given unknown bytes, the grammar reads a length out of them and skips up to
-/// 65,533 at a time, which can put the answer tens of kilobytes past the real
-/// splice.
-///
-/// `None` when the image is whole, when nothing of it decoded, or when its
-/// coding is one the entropy decoder cannot check.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub fn locate_break<R: Read + Seek>(
-    src: &mut R,
-    header: ByteOffset,
-    format: Format,
-    medium_len: u64,
-    scratch: &mut Scratch,
-) -> Result<Option<Broken>, MediumError> {
-    let limit = medium_len.min(header.get().saturating_add(super::MAX_IMAGE_BYTES));
-    let broken = match format {
-        Format::Jpeg => {
-            let outcome = entropy::scan(src, header, limit, scratch)?;
-            if outcome.is_complete()
-                || outcome.stop == entropy::ScanStop::Unsupported
-                || outcome.mcus_decoded == 0
-            {
-                return Ok(None);
-            }
-            Broken {
-                header,
-                break_at: outcome.end,
-                decoded_end: outcome.settled,
-                format,
-                declared: (outcome.width > 0 && outcome.height > 0)
-                    .then_some((outcome.width, outcome.height)),
-                decoded: outcome.mcus_decoded,
-                required: outcome.mcus_required,
-                restarts: outcome.restart_interval,
-            }
-        }
-        Format::Png => {
-            // What lets the search skip the icons and cache entries that
-            // outnumber photographs on a used disk.
-            let declared = png::header_dimensions(src, header, limit, scratch)?;
-            // The CRC of each chunk stops the walk where the data stops being
-            // the file. It counts bytes and not units of the picture, so
-            // nothing is said about how much of that there is.
-            let Verdict::Corrupt { at, .. } = super::validate(format, src, header, limit, scratch)?
-            else {
-                return Ok(None);
-            };
-            Broken {
-                header,
-                break_at: at,
-                decoded_end: at,
-                format,
-                declared,
-                decoded: 0,
-                required: 0,
-                restarts: 0,
-            }
-        }
-    };
-    Ok((broken.break_at > header).then_some(broken))
-}
-
 /// Searches for a second fragment that completes `broken`.
 ///
 /// The first fragment ends at a block boundary at or below
@@ -615,7 +547,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
         self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
         let mut stream = Assembled::new(self.src, &self.trial);
-        let (_, reached) = entropy::scan_resumed(resume, &mut stream, length, self.scratch)?;
+        let joined_at = total_len(replay);
+        let (_, reached) =
+            entropy::scan_resumed(resume, &mut stream, joined_at, length, self.scratch)?;
         // A fragment without an MCU boundary leaves the decoder where it stood,
         // with that much more to replay.
         let resume = reached.map_or_else(|| (**resume).clone(), |reached| resume.carry(reached));
@@ -631,8 +565,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 self.trial.push(second);
                 let length = total_len(&self.trial);
                 let mut stream = Assembled::new(self.src, &self.trial);
+                let joined_at = total_len(replay);
                 let (outcome, _) =
-                    entropy::scan_resumed(resume, &mut stream, length, self.scratch)?;
+                    entropy::scan_resumed(resume, &mut stream, joined_at, length, self.scratch)?;
                 let read = outcome.end.get();
                 let probed = Probed {
                     progress: u64::from(outcome.mcus_decoded),
@@ -645,8 +580,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 self.trial.extend_from_slice(&self.path);
                 self.trial.push(second);
                 let (reached, complete) = match self.walk_chunks()? {
-                    Verdict::Complete { length, .. } => (length, true),
-                    Verdict::Corrupt { at, .. } => (at.get(), false),
+                    Verdict::Whole(length) => (length, true),
+                    Verdict::Broken(broken) => (broken.break_at.get(), false),
+                    Verdict::Nothing => (0, false),
                 };
                 let probed = Probed {
                     progress: reached,
@@ -694,8 +630,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     fn decode_whole(&mut self) -> Result<Option<(u64, Vec<Seam>)>, MediumError> {
         if self.broken.format == Format::Png {
             return Ok(match self.walk_chunks()? {
-                Verdict::Complete { length, .. } => Some((length, Vec::new())),
-                Verdict::Corrupt { .. } => None,
+                Verdict::Whole(length) => Some((length, Vec::new())),
+                Verdict::Broken(_) | Verdict::Nothing => None,
             });
         }
         let mut joins = Vec::with_capacity(self.trial.len());
@@ -719,13 +655,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     fn walk_chunks(&mut self) -> Result<Verdict, MediumError> {
         let length = total_len(&self.trial);
         let mut stream = Assembled::new(self.src, &self.trial);
-        super::validate(
-            Format::Png,
-            &mut stream,
-            ByteOffset::new(0),
-            length,
-            self.scratch,
-        )
+        png::validate(&mut stream, ByteOffset::new(0), length, self.scratch)
     }
 
     /// How far the worst join of a complete JPEG stands out, or `None` to

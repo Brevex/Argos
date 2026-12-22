@@ -2,12 +2,13 @@
 //!
 //! The whole scan comes first, because it is what a person waits for. Detection
 //! and classification run over every byte of the medium and are timed in bytes
-//! per second. Validation and decoding run per image, and decoding runs
-//! thousands of times for each one in pieces. Triage runs once per artifact.
+//! per second. Validation runs once per candidate. Most of that of a JPEG is the
+//! decoding of its data, which runs thousands of times for each one in pieces.
+//! Triage runs once per artifact.
 
 use std::io::Cursor;
 
-use argos_engine::carve::{self, Detector, Scratch, blocks, entropy, reassemble};
+use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, reassemble};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{self, Disk, Slice, noisy_png, photo_jpeg, sample};
@@ -81,39 +82,32 @@ fn surface_passes(c: &mut Criterion) {
     group.finish();
 }
 
-fn per_image(c: &mut Criterion) {
-    let image = photo_jpeg(640, 480, 0x0F1E_2D3C_4B5A_6978);
-
-    let mut group = c.benchmark_group("image");
-    group.throughput(Throughput::Bytes(image.len() as u64));
-
-    group.bench_function("structural validation", |b| {
-        let mut scratch = Scratch::new();
-        b.iter(|| {
-            let mut src = Cursor::new(&image);
-            std::hint::black_box(carve::validate(
-                Format::Jpeg,
-                &mut src,
-                ByteOffset::new(0),
-                image.len() as u64,
-                &mut scratch,
-            ))
+fn validation(c: &mut Criterion) {
+    let mut group = c.benchmark_group("validation");
+    for (name, format, image) in [
+        (
+            "JPEG",
+            Format::Jpeg,
+            photo_jpeg(640, 480, 0x0F1E_2D3C_4B5A_6978),
+        ),
+        ("PNG", Format::Png, noisy_png(256, 256, 1)),
+    ] {
+        group.throughput(Throughput::Bytes(image.len() as u64));
+        group.bench_function(name, |b| {
+            let mut scratch = Scratch::new();
+            b.iter(|| {
+                let mut src = Cursor::new(&image);
+                let (start, limit) = (ByteOffset::new(0), image.len() as u64);
+                std::hint::black_box(carve::validate(
+                    format,
+                    &mut src,
+                    start,
+                    limit,
+                    &mut scratch,
+                ))
+            });
         });
-    });
-
-    // Runs once per hypothesis of the search.
-    group.bench_function("entropy decode", |b| {
-        let mut scratch = Scratch::new();
-        b.iter(|| {
-            let mut src = Cursor::new(&image);
-            std::hint::black_box(entropy::scan(
-                &mut src,
-                ByteOffset::new(0),
-                image.len() as u64,
-                &mut scratch,
-            ))
-        });
-    });
+    }
     group.finish();
 }
 
@@ -140,15 +134,11 @@ fn reassembly_search(c: &mut Criterion) {
             b.iter(|| {
                 let mut src = Cursor::new(disk.as_slice());
                 let len = disk.len() as u64;
-                let Some(broken) = reassemble::locate_break(
-                    &mut src,
-                    ByteOffset::new(4 * block as u64),
-                    Format::Jpeg,
-                    len,
-                    &mut scratch,
-                )
-                .expect("in-memory read") else {
-                    return;
+                let header = ByteOffset::new(4 * block as u64);
+                let verdict = carve::validate(Format::Jpeg, &mut src, header, len, &mut scratch)
+                    .expect("in-memory read");
+                let Verdict::Broken(broken) = verdict else {
+                    panic!("a photograph in pieces is {verdict:?}");
                 };
                 std::hint::black_box(
                     reassemble::bifragment(
@@ -188,7 +178,7 @@ criterion_group!(
     benches,
     whole_scan,
     surface_passes,
-    per_image,
+    validation,
     reassembly_search,
     triage_of_one
 );

@@ -2,9 +2,8 @@
 //!
 //! [`Detector`] finds the signatures in a buffer, and [`validate`] takes a
 //! candidate through the whole of its format ([`jpeg`], [`png`]). A signature
-//! alone is never a finding. An image that breaks on the way is counted as
-//! rejected, and [`reassemble`] looks for the rest of it. What was written over
-//! is gone.
+//! alone is never a finding. [`reassemble`] looks for the rest of an image that
+//! breaks off on the way. What was written over is gone.
 //!
 //! Nothing here opens a file: the bytes come from whatever can be read and
 //! sought. They are untrusted, and every read ends at a limit fixed before the
@@ -18,6 +17,7 @@ use std::io::{Read, Seek};
 use memchr::memmem::Finder;
 
 use crate::finding::{ByteOffset, Format, MediumError, read_up_to};
+use reassemble::Broken;
 
 pub mod blocks;
 pub mod decode;
@@ -128,35 +128,14 @@ pub fn identify(prefix: &[u8]) -> Option<Format> {
     }
 }
 
-/// Validates an embedded thumbnail as a JPEG of its own and returns its length.
-///
-/// `None` when it does not validate, however whole the EXIF that points at it
-/// is. `end` is the end of the medium.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub fn validate_thumbnail<R: Read + Seek>(
-    src: &mut R,
-    thumbnail: Thumbnail,
-    end: u64,
-    scratch: &mut Scratch,
-) -> Result<Option<u64>, MediumError> {
-    let limit = end.min(thumbnail.offset.get().saturating_add(thumbnail.length));
-    match jpeg::validate(src, thumbnail.offset, limit, scratch)? {
-        Verdict::Complete { length, .. } => Ok(Some(length)),
-        Verdict::Corrupt { .. } => Ok(None),
-    }
-}
-
 /// Validates the candidate at `start` as `format`, reading at most `limit -
 /// start` bytes. Callers cap `limit` at the end of the medium and at
 /// [`MAX_IMAGE_BYTES`].
 ///
 /// # Errors
 ///
-/// Fails when `src` cannot be read. A violation of the format is a
-/// [`Verdict::Corrupt`].
+/// Fails when `src` cannot be read. A violation of the format is no error but a
+/// [`Verdict`].
 pub fn validate<R: Read + Seek>(
     format: Format,
     src: &mut R,
@@ -170,34 +149,15 @@ pub fn validate<R: Read + Seek>(
     }
 }
 
-/// Verdict of a format validator on one candidate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// The candidate validated end-to-end as one contiguous image.
-    Complete {
-        /// Total image length in bytes from the candidate start.
-        length: u64,
-        /// Embedded EXIF thumbnail, when present and in range.
-        thumbnail: Option<Thumbnail>,
-    },
-    /// The structure broke; `at` is the fragmentation point.
-    Corrupt {
-        /// Earliest offset at which the damage can begin. For a PNG chunk that
-        /// does not match its CRC, that is the beginning of its data.
-        at: ByteOffset,
-        /// EXIF thumbnail found before the break. It can be whole when the
-        /// image is not.
-        thumbnail: Option<Thumbnail>,
-    },
-}
-
-/// Location of an embedded EXIF thumbnail in the source.
+/// What the bytes at a candidate are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Thumbnail {
-    /// Absolute byte position of the thumbnail's first byte.
-    pub offset: ByteOffset,
-    /// Thumbnail length in bytes.
-    pub length: u64,
+pub enum Verdict {
+    /// One whole image of this many bytes.
+    Whole(u64),
+    /// The beginning of an image, up to where it breaks off.
+    Broken(Broken),
+    /// No image: nothing behind the signature decodes.
+    Nothing,
 }
 
 /// Memory the validators use again for each candidate.
@@ -225,6 +185,9 @@ const REFILL_BYTES: usize = 64 * 1024;
 /// refill doubles, so a real image reaches the full size within a few.
 const FIRST_REFILL_BYTES: usize = 1024;
 
+/// Bytes of the smallest piece a disk is written in.
+const SECTOR_BYTES: usize = 512;
+
 /// Forward-only bounded cursor; positions are absolute source offsets.
 struct Bytes<'a, R> {
     src: &'a mut R,
@@ -240,6 +203,12 @@ struct Bytes<'a, R> {
     buf: &'a mut Vec<u8>,
     /// Bytes the next refill reads, doubling up to [`REFILL_BYTES`].
     step: usize,
+    /// How far behind a multiple of [`SECTOR_BYTES`] the sectors of the medium
+    /// begin in this source.
+    sector_at: usize,
+    /// Where the first blank sector read begins ([`Bytes::note_blank`]), past
+    /// every offset as long as none is known.
+    blank: u64,
 }
 
 impl<'a, R: Read + Seek> Bytes<'a, R> {
@@ -254,7 +223,15 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
             end,
             buf,
             step: FIRST_REFILL_BYTES,
+            sector_at: 0,
+            blank: u64::MAX,
         }
+    }
+
+    /// States that a sector of the medium begins at `at`, for a source that is
+    /// no medium itself.
+    fn align_sectors(&mut self, at: u64) {
+        self.sector_at = usize::try_from(at % SECTOR_BYTES as u64).unwrap_or(0);
     }
 
     /// Absolute offset of the next unread byte.
@@ -364,14 +341,59 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         if pos >= self.end {
             return Ok(false);
         }
-        let want = usize::try_from((self.end - pos).min(self.step as u64)).unwrap_or(self.step);
+        let left = usize::try_from(self.end - pos).unwrap_or(usize::MAX);
+        // Up to the end of a sector, so that each is seen in one piece.
+        let want = left.min(self.step - self.within_sector(pos));
         self.step = self.step.saturating_mul(2).min(REFILL_BYTES);
+        let before = self.buf.get(..self.buf_len);
+        let before = before.and_then(<[u8]>::last_chunk).copied();
         self.buf.resize(want, 0);
         let filled = read_up_to(self.src, pos, self.buf)?;
         self.buf.truncate(filled);
         self.buf_start = pos;
         self.buf_len = filled;
         self.idx = 0;
+        if self.blank == u64::MAX {
+            self.note_blank(before);
+        }
         Ok(filled > 0)
+    }
+
+    /// Looks for a blank sector anew, in what is unread and what follows.
+    fn watch_for_blank(&mut self) {
+        self.blank = u64::MAX;
+        self.note_blank(None);
+    }
+
+    /// How far into a sector of the medium `pos` lies.
+    fn within_sector(&self, pos: u64) -> usize {
+        let within = usize::try_from(pos % SECTOR_BYTES as u64).unwrap_or(0);
+        (within + SECTOR_BYTES - self.sector_at) % SECTOR_BYTES
+    }
+
+    /// Notes the first blank sector among the unread bytes. `before` are the two
+    /// in front of them.
+    ///
+    /// What was never written, or was erased, reads as one byte repeated, from
+    /// the start of a sector on. Data can hold such a row too, but it hardly
+    /// ever begins there. It may well end on one such byte, and seldom on two.
+    fn note_blank(&mut self, before: Option<[u8; 2]>) {
+        let pos = self.pos();
+        let unread = &self.buf[self.idx..self.buf_len];
+        let begun = (SECTOR_BYTES - self.within_sector(pos)) % SECTOR_BYTES;
+        let Some((begun, sectors)) = unread.split_at_checked(begun) else {
+            return;
+        };
+        let mut before = begun.last_chunk().copied().or(before);
+        let mut at = pos + begun.len() as u64;
+        for sector in sectors.as_chunks::<SECTOR_BYTES>().0 {
+            let first = sector[0];
+            if before != Some([first; 2]) && sector.iter().all(|byte| *byte == first) {
+                self.blank = at;
+                return;
+            }
+            before = sector.last_chunk().copied();
+            at += SECTOR_BYTES as u64;
+        }
     }
 }

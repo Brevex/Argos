@@ -1,19 +1,20 @@
-//! JPEG segments, and the walk that validates them (ITU-T T.81, Annex B).
+//! JPEG segments, and what makes a candidate a whole image (ITU-T T.81).
 //!
-//! [`validate`] goes through a candidate as SOI, segments, SOS, picture data,
-//! EOI. Every length is checked before use, the picture data has to escape its
-//! `0xFF` and count its restart markers, and the first violation is a
-//! [`Verdict::Corrupt`] with its position. A progressive JPEG, with several
-//! scans, is valid.
+//! [`validate`] has the picture data decoded. The markers alone cannot tell an
+//! image from one with something else in its middle: whatever holds no marker
+//! passes for picture data. They have to do for what no decoder here knows,
+//! which is above all the progressive JPEG.
 //!
-//! EXIF segments hold a thumbnail, which can outlive the image around it, and
-//! what the camera wrote, which [`metadata`] reads. The grammar of segments is
-//! written once, here, for every module that walks a header.
+//! EXIF segments hold a [`thumbnail`], which can outlive the image around it,
+//! and what the camera wrote, which [`metadata`] reads. The grammar of segments
+//! is written once, here, for every module that walks a header.
 
 use std::io::{Cursor, Read, Seek};
 
-use super::{Bytes, Scratch, Thumbnail, Verdict};
-use crate::finding::{ByteOffset, Capture, MediumError};
+use super::entropy::{self, ScanStop};
+use super::reassemble::Broken;
+use super::{Bytes, Scratch, Verdict};
+use crate::finding::{ByteOffset, ByteRange, Capture, Format, MediumError};
 
 /// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81, Table
 /// B.1.
@@ -56,17 +57,24 @@ pub(super) fn marker<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<
     marker_code(bytes)
 }
 
+/// Most fill bytes read in front of a marker.
+///
+/// Encoders write a few, to begin the marker on an even address. A sector full
+/// of them is an erased area, which can go on for as long as the medium does.
+const MAX_FILL_BYTES: usize = 256;
+
 /// The code of a marker whose first `0xFF` has been read. More of them may
 /// follow as fill. Source: T.81 §B.1.1.2.
 pub(super) fn marker_code<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
 ) -> Result<Option<u8>, MediumError> {
-    loop {
+    for _ in 0..MAX_FILL_BYTES {
         match bytes.next()? {
             Some(0xFF) => {}
             code => return Ok(code),
         }
     }
+    Ok(None)
 }
 
 /// Reads a segment's length, which counts its own two bytes, and returns what
@@ -95,161 +103,160 @@ pub(super) fn read_segment<R: Read + Seek>(
     }
 }
 
+/// Reads what a `DRI` segment says whose marker has been read: how many MCUs lie
+/// between two restart markers. Source: T.81 §B.2.4.4.
+pub(super) fn read_interval<R: Read + Seek>(
+    bytes: &mut Bytes<'_, R>,
+) -> Result<Option<u16>, MediumError> {
+    match segment_len(bytes)? {
+        Some(2) => Ok(bytes.array()?.map(u16::from_be_bytes)),
+        _ => Ok(None),
+    }
+}
+
+/// Most bytes that may lie between the picture data and the end of the image.
+///
+/// None should. Some encoders leave a few there, and decoders pass over them.
+/// When something else in the middle was decoded in place of the picture, what
+/// is left over of that lies there as well: measured with blocks of other
+/// photographs, never less than 1,300 bytes.
+const MAX_PADDING_BYTES: u64 = 64;
+
 /// Validates the JPEG at `start`, reading at most `limit - start` bytes.
+///
+/// It is whole when every MCU its frame requires decodes and the image ends
+/// behind the last. Of a coding the decoder does not know, the markers have to
+/// be in order up to the end.
 ///
 /// # Errors
 ///
-/// Fails when `src` cannot be read. A violation of the format is a
-/// [`Verdict::Corrupt`].
+/// Fails when `src` cannot be read. A violation of the format is no error but a
+/// [`Verdict`].
 pub fn validate<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Verdict, MediumError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
-    let mut thumbnail = None;
-    Ok(match walk(&mut bytes, limit, seg, &mut thumbnail)? {
-        End::Eoi => Verdict::Complete {
-            length: bytes.pos() - start.get(),
-            thumbnail,
-        },
-        End::Broken(at) => Verdict::Corrupt {
-            at: ByteOffset::new(at),
-            thumbnail,
-        },
+    let scan = entropy::scan(src, start, limit, scratch)?;
+    let restarts = scan.restart_interval;
+    let end = match scan.stop {
+        ScanStop::Complete => Some(scan.end),
+        ScanStop::Unsupported => find_end(src, scan.end, limit, restarts, scratch)?,
+        ScanStop::Broke if scan.mcus_decoded > 0 && scan.mcus_decoded == scan.mcus_required => {
+            let limit = limit.min(scan.settled.get().saturating_add(MAX_PADDING_BYTES));
+            find_end(src, scan.settled, limit, restarts, scratch)?
+        }
+        ScanStop::Broke => None,
+    };
+    Ok(match end {
+        Some(end) => Verdict::Whole(end.get() - start.get()),
+        None if scan.mcus_decoded > 0 => Verdict::Broken(Broken {
+            header: start,
+            break_at: scan.end,
+            decoded_end: scan.settled,
+            format: Format::Jpeg,
+            declared: Some((scan.width, scan.height)),
+            decoded: scan.mcus_decoded,
+            required: scan.mcus_required,
+            restarts,
+        }),
+        None => Verdict::Nothing,
     })
 }
 
-/// How a walk over the markers ended.
-enum End {
-    /// `EOI` reached; the image is complete.
-    Eoi,
-    /// The structure broke at this absolute offset.
-    Broken(u64),
-}
-
-/// Walks a whole image, noting the first thumbnail its `APP1` segments locate.
-fn walk<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+/// Goes from `from`, inside the data of a scan, to the end of the image by its
+/// markers alone, over further scans if there are any. `None` when they are not
+/// those of an image.
+fn find_end<R: Read + Seek>(
+    src: &mut R,
+    from: ByteOffset,
     limit: u64,
-    seg: &mut Vec<u8>,
-    thumbnail: &mut Option<Thumbnail>,
-) -> Result<End, MediumError> {
-    let start = bytes.pos();
-    if !starts_image(bytes)? {
-        return Ok(End::Broken(start));
-    }
-
-    let mut restart_interval = 0_u16;
-    let mut seen_frame = false;
-    // A marker the entropy scan stopped at, which still needs handling.
-    let mut pending = None;
-    loop {
-        let code = if let Some(code) = pending.take() {
-            code
-        } else {
-            if bytes.next()? != Some(0xFF) {
-                return Ok(End::Broken(bytes.pos().saturating_sub(1)));
-            }
-            let Some(code) = marker_code(bytes)? else {
-                return Ok(End::Broken(bytes.pos()));
-            };
-            code
-        };
-
+    mut restart_interval: u16,
+    scratch: &mut Scratch,
+) -> Result<Option<ByteOffset>, MediumError> {
+    let bytes = &mut Bytes::new(src, from.get(), limit, &mut scratch.stream);
+    let mut next = skip_scan(bytes, restart_interval)?;
+    while let Some(code) = next {
         let whole = match code {
-            SOS => {
-                let whole = seen_frame && skip_segment(bytes)?;
-                if whole {
-                    match scan(bytes, restart_interval)? {
-                        ScanEnd::Marker(EOI) => return Ok(End::Eoi),
-                        ScanEnd::Marker(code) => pending = Some(code),
-                        ScanEnd::Broken(at) => return Ok(End::Broken(at)),
-                    }
-                }
-                whole
-            }
+            EOI => return Ok(Some(ByteOffset::new(bytes.pos()))),
             DRI => {
-                let interval = match segment_len(bytes)? {
-                    Some(2) => bytes.array()?,
-                    _ => None,
-                };
-                restart_interval = interval.map_or(0, u16::from_be_bytes);
+                let interval = read_interval(bytes)?;
+                restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
-            APP1 => {
-                let whole = read_segment(bytes, seg)?;
-                if whole && thumbnail.is_none() {
-                    *thumbnail = embedded(seg, bytes.pos() - seg.len() as u64, limit);
-                }
-                whole
-            }
-            _ if is_frame(code) => {
-                seen_frame = true;
-                skip_segment(bytes)?
-            }
             // Tables, comments, application data and the JPEG extensions.
-            DHT | JPG | DAC | DQT | DNL | 0xE0..=0xFD | COM => skip_segment(bytes)?,
-            // No legal sequence of segments: the `0xFF` of this marker is where
-            // it breaks.
-            _ => return Ok(End::Broken(bytes.pos().saturating_sub(2))),
+            SOS | DHT | JPG | DAC | DQT | DNL | 0xE0..=0xFD | COM => skip_segment(bytes)?,
+            _ => is_frame(code) && skip_segment(bytes)?,
         };
-        if !whole {
-            return Ok(End::Broken(bytes.pos()));
-        }
+        next = match (whole, code) {
+            (false, _) => None,
+            (true, SOS) => skip_scan(bytes, restart_interval)?,
+            (true, _) => marker(bytes)?,
+        };
     }
+    Ok(None)
 }
 
-/// How an entropy-coded scan ended.
-enum ScanEnd {
-    /// At a marker that is not part of it.
-    Marker(u8),
-    /// The stream broke at this absolute offset.
-    Broken(u64),
-}
-
-/// Walks the picture data. An `0xFF` in it introduces stuffing, a restart
-/// marker in order, a fill byte, or the marker that ends the scan.
-fn scan<R: Read + Seek>(
+/// Skips picture data and returns the marker that ends it. `None` when the data
+/// is cut short, or holds a restart marker that does not belong there.
+fn skip_scan<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     restart_interval: u16,
-) -> Result<ScanEnd, MediumError> {
-    let mut expected = RST0;
+) -> Result<Option<u8>, MediumError> {
+    // The first says which the next has to be.
+    let mut expected = None;
     loop {
-        let code = match bytes.next()? {
-            Some(0xFF) => marker_code(bytes)?,
+        match bytes.next()? {
+            // It introduces stuffing, a restart marker, a fill byte, or the
+            // marker that ends the scan.
+            Some(0xFF) => {}
             Some(_) => continue,
-            None => None,
-        };
-        match code {
-            None => return Ok(ScanEnd::Broken(bytes.pos())),
+            None => return Ok(None),
+        }
+        match marker_code(bytes)? {
             Some(0x00) => {}
             Some(code @ RST0..=RST7) => {
-                if restart_interval == 0 || code != expected {
-                    // Point at the 0xFF that introduced the illegal marker.
-                    return Ok(ScanEnd::Broken(bytes.pos().saturating_sub(2)));
+                if restart_interval == 0 || expected.is_some_and(|expected| code != expected) {
+                    return Ok(None);
                 }
-                // Restart markers cycle RST0..RST7. Source: T.81 §B.2.1.
-                expected = if code == RST7 { RST0 } else { code + 1 };
+                // They cycle. Source: T.81 §B.2.1.
+                expected = Some(if code == RST7 { RST0 } else { code + 1 });
             }
-            Some(code) => return Ok(ScanEnd::Marker(code)),
+            code => return Ok(code),
         }
     }
 }
 
-/// Where the `APP1` payload that starts at `at` puts an EXIF thumbnail, or
-/// `None` when that reaches past the candidate's limit.
-fn embedded(payload: &[u8], at: u64, limit: u64) -> Option<Thumbnail> {
-    let found = exif::thumbnail(payload.strip_prefix(&EXIF_HEADER)?)?;
-    let offset = at
-        .checked_add(EXIF_HEADER.len() as u64)?
-        .checked_add(found.start as u64)?;
-    let length = found.len() as u64;
-    (offset.checked_add(length)? <= limit).then_some(Thumbnail {
-        offset: ByteOffset::new(offset),
-        length,
+/// Finds the thumbnail in the EXIF of the JPEG at `start`, reading at most
+/// `limit - start` bytes.
+///
+/// It has to be a whole image itself, however whole the EXIF that points at it
+/// is. The JPEG around it need not be.
+///
+/// # Errors
+///
+/// Fails when `src` cannot be read.
+pub fn thumbnail<R: Read + Seek>(
+    src: &mut R,
+    start: ByteOffset,
+    limit: u64,
+    scratch: &mut Scratch,
+) -> Result<Option<ByteRange>, MediumError> {
+    let Scratch { stream, seg, .. } = scratch;
+    let mut bytes = Bytes::new(src, start.get(), limit, stream);
+    let stated = first_exif(&mut bytes, seg, |tiff, at| {
+        let found = exif::thumbnail(tiff)?;
+        let at = at.checked_add(found.start as u64)?;
+        let end = at.checked_add(found.len() as u64)?;
+        (end <= limit).then_some((ByteOffset::new(at), end))
+    })?;
+    let Some((at, end)) = stated else {
+        return Ok(None);
+    };
+    Ok(match validate(src, at, end, scratch)? {
+        Verdict::Whole(length) => Some(ByteRange::new(at, length)),
+        Verdict::Broken(_) | Verdict::Nothing => None,
     })
 }
 
@@ -263,17 +270,22 @@ pub fn metadata(image: &[u8]) -> Capture {
     let (mut stream, mut seg) = (Vec::new(), Vec::new());
     let mut src = Cursor::new(image);
     let mut bytes = Bytes::new(&mut src, 0, image.len() as u64, &mut stream);
-    first_capture(&mut bytes, &mut seg).unwrap_or_default()
+    let found = first_exif(&mut bytes, &mut seg, |tiff, _| {
+        let found = exif::metadata(tiff);
+        (!found.is_empty()).then_some(found)
+    });
+    found.ok().flatten().unwrap_or_default()
 }
 
-/// What the first `APP1` segment that records anything says.
-fn first_capture<R: Read + Seek>(
+/// What `read` finds in the first EXIF segment of an image that holds it. It is
+/// given the TIFF structure in the segment, and where that begins.
+fn first_exif<R: Read + Seek, T>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
-) -> Result<Capture, MediumError> {
-    let mut found = Capture::default();
+    read: impl Fn(&[u8], u64) -> Option<T>,
+) -> Result<Option<T>, MediumError> {
     if !starts_image(bytes)? {
-        return Ok(found);
+        return Ok(None);
     }
     while let Some(code) = marker(bytes)? {
         if matches!(code, SOS | EOI) || !read_segment(bytes, seg)? {
@@ -282,13 +294,13 @@ fn first_capture<R: Read + Seek>(
         if code == APP1
             && let Some(tiff) = seg.strip_prefix(&EXIF_HEADER)
         {
-            found = exif::metadata(tiff);
-            if !found.is_empty() {
-                break;
+            let found = read(tiff, bytes.pos() - tiff.len() as u64);
+            if found.is_some() {
+                return Ok(found);
             }
         }
     }
-    Ok(found)
+    Ok(None)
 }
 
 pub mod exif {

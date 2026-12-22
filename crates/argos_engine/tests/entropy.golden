@@ -84,6 +84,12 @@ header-then-noise	resume/4	replay_from=2547 decoded=258 required=768 (256, 192)
 header-then-noise	continued/4	decoded=258 required=768 across=32 rows=8 256x192 end=3 settled=3 stop=Broke seams=0
 header-then-noise	resume/2	replay_from=2547 decoded=258 required=768 (256, 192)
 header-then-noise	continued/2	decoded=258 required=768 across=32 rows=8 256x192 end=3 settled=3 stop=Broke seams=0
+sectors-of-zeros-inside	scan	decoded=1747 required=4800 across=80 rows=8 640x480 end=16384 settled=16383 stop=Broke seams=0
+sectors-of-zeros-inside	watched	decoded=1747 required=4800 across=80 rows=8 640x480 end=16384 settled=16383 stop=Broke seams=3 1280 1710 2311
+sectors-of-zeros-inside	resume/4	replay_from=12041 decoded=1279 required=4800 (640, 480)
+sectors-of-zeros-inside	continued/4	decoded=1747 required=4800 across=80 rows=8 640x480 end=4343 settled=4342 stop=Broke seams=0
+sectors-of-zeros-inside	resume/2	replay_from=16383 decoded=1747 required=4800 (640, 480)
+sectors-of-zeros-inside	continued/2	decoded=1747 required=4800 across=80 rows=8 640x480 end=1 settled=1 stop=Broke seams=0
 pure-noise	scan	decoded=0 required=0 across=0 rows=0 0x0 end=1 settled=1 stop=Broke seams=0
 pure-noise	watched	decoded=0 required=0 across=0 rows=0 0x0 end=1 settled=1 stop=Broke seams=0
 pure-noise	resume/4	none

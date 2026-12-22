@@ -22,39 +22,51 @@ use crate::carve::blocks::{BLOCK_BYTES, classify};
 use crate::finding::{ByteOffset, ByteRange, PixelImage};
 use crate::triage::TriageLabel;
 
-/// A synthetic baseline JPEG with every kind of segment the validator knows:
-/// restart markers, EXIF thumbnails, comments.
-#[derive(Clone, Debug, Default)]
+/// A small JPEG that decodes: noise in grey, with what a file may carry beside
+/// its picture.
+#[derive(Clone, Debug)]
 pub struct Jpeg {
-    restart_interval: Option<u16>,
-    thumbnail: Option<Vec<u8>>,
-    capture: Option<Vec<u8>>,
+    restart_interval: u16,
+    exif: Vec<Vec<u8>>,
     entropy_bytes: usize,
+    has_tables: bool,
+}
+
+impl Default for Jpeg {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Jpeg {
-    /// A minimal valid JPEG: JFIF header, tables, one scan, EOI.
+    /// The quality the picture is encoded at.
+    const QUALITY: u8 = 85;
+
+    /// About how many bytes 64 pixels of noise take at [`Self::QUALITY`].
+    const BLOCK_BYTES: usize = 45;
+
+    /// A picture of about two kilobytes and nothing else.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            restart_interval: None,
-            thumbnail: None,
-            capture: None,
+            restart_interval: 0,
+            exif: Vec::new(),
             entropy_bytes: 2048,
+            has_tables: true,
         }
     }
 
-    /// Emits a `DRI` segment and cyclic `RST0..RST7` markers in the scan.
+    /// Puts a restart marker behind every `interval` units.
     #[must_use]
     pub fn with_restart_interval(mut self, interval: u16) -> Self {
-        self.restart_interval = Some(interval);
+        self.restart_interval = interval;
         self
     }
 
     /// Embeds `thumbnail` (itself JPEG bytes) in an EXIF `APP1` segment.
     #[must_use]
-    pub fn with_exif_thumbnail(mut self, thumbnail: Vec<u8>) -> Self {
-        self.thumbnail = Some(thumbnail);
+    pub fn with_exif_thumbnail(mut self, thumbnail: &[u8]) -> Self {
+        self.exif.push(exif_app1_payload(thumbnail));
         self
     }
 
@@ -67,92 +79,67 @@ impl Jpeg {
         taken: &str,
         pixels: (u32, u32),
     ) -> Self {
-        self.capture = Some(exif_capture(make, model, taken, pixels));
+        self.exif.push(exif_capture(make, model, taken, pixels));
         self
     }
 
-    /// Sets the entropy-coded payload size in bytes.
+    /// Makes the picture as large as it takes for about `entropy_bytes` of
+    /// data. Two numbers give two pictures, however close they are.
     #[must_use]
     pub fn with_entropy_bytes(mut self, entropy_bytes: usize) -> Self {
         self.entropy_bytes = entropy_bytes;
         self
     }
 
-    /// Builds the JPEG byte stream.
+    /// Leaves out the tables its data is coded with, as the frames of a video
+    /// do, which have them in common. Its markers are in order and its frame
+    /// has a size, but alone it cannot be decoded.
     #[must_use]
-    pub fn build(&self) -> Vec<u8> {
-        let mut out = vec![0xFF, 0xD8]; // SOI
-
-        // APP0 / JFIF 1.1, no thumbnail.
-        segment(&mut out, 0xE0, &{
-            let mut app0 = b"JFIF\0".to_vec();
-            app0.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
-            app0
-        });
-
-        if let Some(thumb) = &self.thumbnail {
-            segment(&mut out, 0xE1, &exif_app1_payload(thumb));
-        }
-        if let Some(capture) = &self.capture {
-            segment(&mut out, 0xE1, capture);
-        }
-
-        // DQT: table 0, 64 unit coefficients.
-        segment(&mut out, 0xDB, &{
-            let mut dqt = vec![0x00];
-            dqt.extend_from_slice(&[1_u8; 64]);
-            dqt
-        });
-
-        // SOF0: 8-bit precision, 8x8, one component.
-        segment(
-            &mut out,
-            0xC0,
-            &[0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00],
-        );
-
-        // DHT: DC table 0 with a single one-bit code.
-        segment(&mut out, 0xC4, &{
-            let mut dht = vec![0x00, 0x01];
-            dht.extend_from_slice(&[0_u8; 15]);
-            dht.push(0x00);
-            dht
-        });
-
-        if let Some(interval) = self.restart_interval {
-            segment(&mut out, 0xDD, &interval.to_be_bytes());
-        }
-
-        // SOS: one component, spectral selection 0..63.
-        segment(&mut out, 0xDA, &[0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
-
-        self.push_entropy(&mut out);
-        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
-        out
+    pub fn without_tables(mut self) -> Self {
+        self.has_tables = false;
+        self
     }
 
-    /// Entropy-coded data as a camera writes it: bytes close to random, stuffed
-    /// `0xFF 0x00` pairs and, when an interval is set, restart markers in their
-    /// cycle.
-    ///
-    /// Plainer bytes would not pass for a scan, and a wrong splice would go
-    /// unnoticed in them.
-    fn push_entropy(&self, out: &mut Vec<u8>) {
-        let mut rst = 0_u8;
-        let mut noise = Noise::new(0x9E37_79B9_7F4A_7C15);
-        for i in 0..self.entropy_bytes {
-            if i > 0 && i % 97 == 0 {
-                out.extend_from_slice(&[0xFF, 0x00]);
-            } else if self.restart_interval.is_some() && i > 0 && i % 331 == 0 {
-                out.extend_from_slice(&[0xFF, 0xD0 + rst]);
-                rst = (rst + 1) % 8;
-            } else {
-                // A literal 0xFF has to be stuffed, and those are written
-                // above.
-                let byte = noise.next_byte();
-                out.push(if byte == 0xFF { 0xFE } else { byte });
-            }
+    /// Builds the JPEG byte stream.
+    #[must_use]
+    pub fn build(self) -> Vec<u8> {
+        let blocks = self.entropy_bytes.div_ceil(Self::BLOCK_BYTES).max(1);
+        let across = blocks.isqrt();
+        let [width, height] = [across, blocks.div_ceil(across)]
+            .map(|blocks| u16::try_from(blocks * 8).expect("a JPEG has at most 65,535 rows"));
+        let mut noise = Noise::new(0x9E37_79B9_7F4A_7C15 ^ self.entropy_bytes as u64);
+        let pixels: Vec<u8> = (0..usize::from(width) * usize::from(height))
+            .map(|_| noise.next_byte())
+            .collect();
+
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, Self::QUALITY);
+        if self.restart_interval > 0 {
+            encoder.set_restart_interval(self.restart_interval);
         }
+        for payload in self.exif {
+            encoder
+                .add_app_segment(1, payload)
+                .expect("an EXIF segment has at most 65,533 bytes");
+        }
+        encoder
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Luma)
+            .expect("the encoder takes any grey picture");
+        if !self.has_tables {
+            // Those of a thumbnail lie before the frame of the picture.
+            let last = |code| {
+                let marks = |pair: &[u8]| pair == [0xFF, code];
+                out.windows(2)
+                    .rposition(marks)
+                    .expect("a JPEG has them all")
+            };
+            let (frame, scan) = (last(0xC0), last(0xDA));
+            let tables = out[frame..]
+                .windows(2)
+                .position(|pair| pair == [0xFF, 0xC4]);
+            out.drain(frame + tables.expect("tables behind the frame")..scan);
+        }
+        out
     }
 }
 
@@ -318,9 +305,8 @@ impl Disk {
 
     /// A disk of `len` pseudo-random bytes, as the free space of a used one.
     ///
-    /// Unlike [`Disk::filled`] it holds `0xFF` bytes, which break an entropy
-    /// scan as unrelated data does. Without them a scan would run across a gap,
-    /// and a fragmented image would be carved as if it were whole.
+    /// Unlike [`Disk::filled`] it holds `0xFF` bytes, which end picture data as
+    /// unrelated data does.
     ///
     /// No signature is among them, so only what is placed gives a header. False
     /// footers stay, because reassembly has to cope with those.
@@ -391,15 +377,6 @@ impl Noise {
         let span = amplitude.unsigned_abs().saturating_mul(2).saturating_add(1);
         i64::try_from(self.next_u64() % span).unwrap_or(0) - amplitude
     }
-}
-
-/// Appends a JPEG marker segment: `FF <code> <len> <payload>`.
-fn segment(out: &mut Vec<u8>, code: u8, payload: &[u8]) {
-    out.extend_from_slice(&[0xFF, code]);
-    let len = u16::try_from(payload.len() + 2)
-        .unwrap_or_else(|_| panic!("segment payload of {} bytes exceeds u16", payload.len()));
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(payload);
 }
 
 /// Appends a PNG chunk with its CRC.
@@ -619,11 +596,11 @@ pub fn fragmented(len: usize, image: &[u8], starts: &[usize], block: usize) -> F
     }
 }
 
-/// A JPEG of `width` x `height` that decodes, with content like a photograph's.
+/// A JPEG of `width` x `height` with content like a photograph's.
 ///
-/// Reassembly accepts what decodes and compares neighbouring rows, so its tests
-/// need this and not a [`Jpeg`]: soft gradients with a fine texture, in which a
-/// wrong splice shows.
+/// Reassembly compares neighbouring rows, so its tests need this and not the
+/// noise of a [`Jpeg`]: soft gradients with a fine texture, in which a wrong
+/// splice shows.
 #[must_use]
 pub fn photo_jpeg(width: u16, height: u16, seed: u64) -> Vec<u8> {
     photo_jpeg_quality(width, height, seed, DEFAULT_PHOTO_QUALITY)
@@ -696,6 +673,25 @@ fn photo_pixels(width: u16, height: u16, seed: u64) -> Vec<u8> {
 /// A colour JPEG that decodes, with the 2x2 chroma subsampling a camera writes.
 #[must_use]
 pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
+    encoded_rgb(width, height, seed, |_| {})
+}
+
+/// [`photo_jpeg_rgb`] with each colour in a scan of its own.
+#[must_use]
+pub fn photo_jpeg_in_scans(width: u16, height: u16, seed: u64) -> Vec<u8> {
+    // Tables made for the picture are what this encoder does it for.
+    encoded_rgb(width, height, seed, |encoder| {
+        encoder.set_optimized_huffman_tables(true);
+    })
+}
+
+/// The colour picture of `seed`, encoded as `set_up` says.
+fn encoded_rgb(
+    width: u16,
+    height: u16,
+    seed: u64,
+    set_up: impl FnOnce(&mut jpeg_encoder::Encoder<&mut Vec<u8>>),
+) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a photo needs both dimensions");
     let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
     let mut noise = Noise::new(seed);
@@ -709,9 +705,24 @@ pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
     }
 
     let mut out = Vec::new();
-    let encoder = jpeg_encoder::Encoder::new(&mut out, 85);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, 85);
+    set_up(&mut encoder);
     encoder
         .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+        .expect("encoding a fixture photo must succeed");
+    out
+}
+
+/// A grey JPEG without any detail, encoded with tables made for it, so that its
+/// data is one long row of zeros.
+#[must_use]
+pub fn flat_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let pixels = vec![0x80; usize::from(width) * usize::from(height)];
+    let mut out = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, DEFAULT_PHOTO_QUALITY);
+    encoder.set_optimized_huffman_tables(true);
+    encoder
+        .encode(&pixels, width, height, jpeg_encoder::ColorType::Luma)
         .expect("encoding a fixture photo must succeed");
     out
 }
