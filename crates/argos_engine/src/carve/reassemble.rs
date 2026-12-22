@@ -27,6 +27,7 @@ use std::iter::successors;
 
 use serde::{Deserialize, Serialize};
 
+use super::entropy::Seam;
 use super::{Scratch, Verdict, blocks, decode, entropy, png};
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, clears_floor};
 
@@ -64,17 +65,13 @@ const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
 
 /// How far the picture may stand out at a join before an assembly is refused.
 ///
-/// Two photographs from one camera share their Huffman tables, so a splice
-/// between them decodes cleanly. The picture tells them apart: in a real one
-/// each row is close to the row above, and after a wrong splice every column
-/// moves at once.
-///
-/// A picture without a join measures 1.0 by construction. Over 2,264 block
-/// boundaries of whole pictures (eight subjects at four qualities, and
-/// subsampled frames) none reached 1.3. Two leaves room for photographs more
-/// varied than the fixtures, and the measured recovery rates hold at it with
-/// nothing fabricated.
-pub(super) const MAX_SEAM_RATIO: f32 = 2.0;
+/// A picture without a join measures about 1.0 along any line. Measured on
+/// joins between pictures of one encoder setting with the grain of a camera,
+/// 1.5 refuses no true one. It takes up to 3.5% of the joins with another
+/// picture and 7% of those with another part of the same one, where 2.0 would
+/// take 16% and 21%. In pictures without any grain it refuses one true join of
+/// eight, most of them because everything around is flat.
+pub(super) const MAX_SEAM_RATIO: f32 = 1.5;
 
 /// Ends of the first fragment tried per header.
 ///
@@ -95,11 +92,9 @@ const MAX_BRANCH: usize = 5;
 /// Fragments a path may hold and still have its steps reconsidered.
 ///
 /// Every branch is one more chance for a wrong assembly that decodes and whose
-/// joins look right. Against planted originals, three fragments is as far as
-/// the joins can tell: branching at four produced an assembly of the right
-/// length whose three joins all passed and which was not the planted bytes, and
-/// no value of [`MAX_SEAM_RATIO`] refuses it without refusing true ones. Past
-/// this depth the walk takes its best candidate and does not look back.
+/// joins look right. Against planted originals, four finds nothing that three
+/// does not and costs three times the hypotheses. Past this depth the walk takes
+/// its best candidate and does not look back.
 const MAX_BRANCHING_FRAGMENTS: usize = 3;
 
 /// How hard a reassembly is allowed to try.
@@ -677,7 +672,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.trial.push(second);
         self.cost.exact_decodes = self.cost.exact_decodes.saturating_add(1);
         self.cost.exact_bytes = self.cost.exact_bytes.saturating_add(total_len(&self.trial));
-        let Some((length, rows)) = self.decode_whole()? else {
+        let Some((length, seams)) = self.decode_whole()? else {
             return Ok(None);
         };
         let extents = trim_to(&self.trial, length);
@@ -687,7 +682,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let seam = match self.broken.format {
             // The CRC of each chunk proves that the pieces belong together.
             Format::Png => Some(0.0),
-            Format::Jpeg => self.worst_seam(&extents, &rows)?,
+            Format::Jpeg => self.worst_seam(&extents, &seams)?,
         };
         Ok(seam.map(|seam| Joined {
             reassembly: Reassembly { extents, length },
@@ -695,9 +690,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         }))
     }
 
-    /// Decodes the trial from its start: the image's length and the pixel row
-    /// each join produced, or `None` when it is not one whole image.
-    fn decode_whole(&mut self) -> Result<Option<(u64, Vec<u32>)>, MediumError> {
+    /// Decodes the trial from its start: the image's length and where in it each
+    /// join shows, or `None` when it is not one whole image.
+    fn decode_whole(&mut self) -> Result<Option<(u64, Vec<Seam>)>, MediumError> {
         if self.broken.format == Format::Png {
             return Ok(match self.walk_chunks()? {
                 Verdict::Complete { length, .. } => Some((length, Vec::new())),
@@ -717,7 +712,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             entropy::scan_watching(&mut stream, ByteOffset::new(0), at, &joins, self.scratch)?;
         Ok(outcome
             .is_complete()
-            .then(|| (outcome.end.get(), outcome.seam_rows())))
+            .then(|| (outcome.end.get(), outcome.seam_lines())))
     }
 
     /// Walks the chunks of the trial. Each carries a CRC, so the walk goes no
@@ -740,12 +735,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     fn worst_seam(
         &mut self,
         extents: &[ByteRange],
-        rows: &[u32],
+        seams: &[Seam],
     ) -> Result<Option<f32>, MediumError> {
         let length = total_len(extents);
-        // A join with no row to look at, or a picture too large to draw, cannot
-        // be judged, and what cannot be judged is refused.
-        if rows.len() + 1 != extents.len() || length > decode::MAX_DECODE_BYTES as u64 {
+        // A join with no line to look along, or a picture too large to draw,
+        // cannot be judged, and what cannot be judged is refused.
+        if seams.len() + 1 != extents.len() || length > decode::MAX_DECODE_BYTES as u64 {
             return Ok(None);
         }
         let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
@@ -761,7 +756,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             .pixels
             .saturating_add(u64::from(decoded.width).saturating_mul(u64::from(decoded.height)));
         Ok(decoded
-            .worst_seam(rows)
+            .worst_seam(seams)
             .filter(|worst| *worst <= MAX_SEAM_RATIO))
     }
 

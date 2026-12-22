@@ -116,12 +116,21 @@ fn reassembly_never_claims_an_image_that_is_not_there() {
 /// picture shows that they are two.
 #[test]
 fn a_join_that_decodes_but_shows_is_no_file() {
-    // Eighty blocks across, and a restart marker behind each row of them.
-    let photo = |seed| photo_jpeg_with_restarts(640, 480, seed, 80);
+    // Eighty blocks across, and a restart marker behind every ten. A join late
+    // in a row shows below most of that row, and next to nothing beside it.
+    for column in [0, 70] {
+        a_join_is_judged_by_the_picture(30 * 80 + column);
+    }
+}
+
+/// Two photographs, each split after `blocks` of its blocks: the first half of
+/// one completes with its own second half and not with that of the other.
+fn a_join_is_judged_by_the_picture(blocks: usize) {
+    let photo = |seed| photo_jpeg_with_restarts(640, 480, seed, 10);
     let half = |image: &[u8]| {
         let mut markers = (0..image.len() - 1)
             .filter(|&at| image[at] == 0xFF && (0xD0..=0xD7).contains(&image[at + 1]));
-        markers.nth(29).expect("sixty rows of blocks") + 2
+        markers.nth(blocks / 10 - 1).expect("a marker there") + 2
     };
     let (own, other) = (photo(0x5EA7_0001), photo(0x5EA7_0002));
     // A remark in the header lets the first half end where a block does.

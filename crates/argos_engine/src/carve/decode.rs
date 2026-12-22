@@ -13,6 +13,7 @@ use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
+use super::entropy::Seam;
 use crate::finding::{Format, PixelImage};
 
 /// Largest image this module decodes. Its bytes and its pixels are in memory at
@@ -32,15 +33,21 @@ const MAX_PIXELS: usize = 512 * 1024 * 1024;
 /// ITU-T T.81, A.2.3 and F.1.2.
 const MAX_PIXELS_PER_BYTE: usize = 128 * 8;
 
-/// Rows a frame needs before a join can be judged against its median row.
-const MIN_ROWS_FOR_SEAM: usize = 16;
+/// Rows of a JPEG block, and so the spacing of the lines where a join can show.
+const BLOCK_ROWS: i64 = 8;
 
-/// Rows of a JPEG block, and so the spacing of the boundaries where a join can
-/// show.
-const DCT_BLOCK_ROWS: usize = 8;
+/// Lines a join is compared with. From four to twenty-four gave the same
+/// answers.
+const LINES_COMPARED: usize = 8;
 
-/// Block boundaries a frame needs before a join can be judged against them.
-const MIN_BOUNDARIES_FOR_SEAM: usize = MIN_ROWS_FOR_SEAM / DCT_BLOCK_ROWS;
+/// Fewest lines whose median says how sharp the picture is around a join.
+const MIN_LINES_COMPARED: usize = 2;
+
+/// Fewest columns that say whether a join shows.
+///
+/// Noise decoded behind a photograph passed for its end in up to one case of
+/// nine along fewer, and in one of thirty along these.
+const MIN_COLUMNS_COMPARED: usize = 64;
 
 /// A decoded image, reduced to what reassembly needs to judge it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,89 +61,73 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    /// How much the worst of `rows` stands out from the picture around it.
+    /// How much the worst of `seams` stands out from the picture around it.
     ///
     /// Two photographs from one camera share their Huffman tables, so a splice
     /// from one into the other decodes cleanly. What gives it away is the
-    /// picture: after the splice every coefficient is added to the wrong
-    /// predecessor, and the whole row moves.
+    /// picture: along the whole line of the join, what is below does not go on
+    /// from what is above.
     ///
-    /// The answer is the difference between that row and the one above, over
-    /// the median difference at the frame's other block boundaries. A join
-    /// always lands on such a boundary, and quantization makes the step there
-    /// larger than inside a block, by a factor that follows the encoder's
-    /// quality and was measured to vary seven times. Against its own kind, a
-    /// frame without a join scores 1.0 whatever it shows.
-    ///
-    /// `None` when one of `rows` is not in the frame or has nothing to be
-    /// compared with. A join that cannot be measured is a reason to refuse the
-    /// assembly.
+    /// Without a join the answer is about 1.0, whatever the picture shows.
+    /// `None` when one of `seams` cannot be measured, which is a reason to
+    /// refuse the assembly.
     #[must_use]
-    pub(super) fn worst_seam(&self, rows: &[u32]) -> Option<f32> {
-        let width = self.width as usize;
-        let height = self.height as usize;
-        if width == 0 || height < MIN_ROWS_FOR_SEAM || rows.is_empty() {
-            return None;
-        }
-        // The expensive half, once per frame.
-        let boundaries: Vec<(usize, f32)> = (1..height)
-            .filter(|index| index.is_multiple_of(DCT_BLOCK_ROWS))
-            .filter_map(|index| self.row_difference(index).map(|value| (index, value)))
-            .collect();
-
-        let mut worst = 0.0_f32;
-        let mut differences = Vec::with_capacity(boundaries.len());
-        for row in rows {
-            if *row == 0 || *row as usize >= height {
-                return None;
-            }
-            let seam = self.row_difference(*row as usize)?;
-            differences.clear();
-            differences.extend(
-                boundaries
-                    .iter()
-                    .filter(|(index, _)| *index != *row as usize)
-                    .map(|(_, value)| *value),
-            );
-            if differences.len() < MIN_BOUNDARIES_FOR_SEAM {
-                return None;
-            }
-            differences.sort_by(f32::total_cmp);
-            let median = differences[differences.len() / 2];
-            if median <= f32::EPSILON {
-                // A frame with no variation at all says nothing either way.
-                return None;
-            }
-            worst = worst.max(seam / median);
-        }
-        Some(worst)
+    pub(super) fn worst_seam(&self, seams: &[Seam]) -> Option<f32> {
+        seams.iter().try_fold(0.0_f32, |worst, seam| {
+            Some(worst.max(self.sharpness_of(*seam)?))
+        })
     }
 
-    /// Luminance difference between row `row` and the one above, averaged over
-    /// the middle half of the columns.
+    /// The difference across the line of `seam`, over the median difference
+    /// across the nearest lines of its shape.
+    ///
+    /// Those run along block boundaries as well. Quantization makes the step
+    /// there larger than inside a block, by a factor that follows the encoder's
+    /// quality and was measured to vary seven times.
+    fn sharpness_of(&self, seam: Seam) -> Option<f32> {
+        let here = self.difference_along(seam, 0)?;
+        let mut around: Vec<f32> = (1..=i64::from(self.height) / BLOCK_ROWS)
+            .flat_map(|blocks| [-blocks, blocks])
+            .filter_map(|blocks| self.difference_along(seam, blocks * BLOCK_ROWS))
+            .take(LINES_COMPARED)
+            .collect();
+        if around.len() < MIN_LINES_COMPARED {
+            return None;
+        }
+        around.sort_by(f32::total_cmp);
+        let median = around[around.len() / 2];
+        // Where the picture is flat all around, nothing can be told.
+        (median > f32::EPSILON).then_some(here / median)
+    }
+
+    /// Luminance difference across the line of `seam`, had it been `moved` rows
+    /// further down: the mean over the middle half of its columns.
     ///
     /// An edge of the picture crosses some columns, which land in the top
     /// quarter and are left out. A splice moves all of them. A plain mean could
     /// not tell a large local change from a small global one, and a median
     /// would not resolve a frame of low contrast.
-    fn row_difference(&self, row: usize) -> Option<f32> {
+    fn difference_along(&self, seam: Seam, moved: i64) -> Option<f32> {
         let width = self.width as usize;
-        let above = self.luma.get((row - 1) * width..row * width)?;
-        let here = self.luma.get(row * width..(row + 1) * width)?;
-        let mut differences: Vec<u8> = above
-            .iter()
-            .zip(here)
-            .map(|(a, b)| a.abs_diff(*b))
-            .collect();
-        if differences.is_empty() {
+        let column = (seam.column as usize).min(width);
+        let row = i64::from(seam.row) + moved;
+        let mut differences: Vec<u8> = Vec::with_capacity(width);
+        for (row, columns) in [
+            (row, column..width),
+            (row + i64::from(seam.unit_rows), 0..column),
+        ] {
+            // Above the first row and below the last there is nothing to see.
+            if let (Some(above), Some(below)) = (self.row(row - 1), self.row(row)) {
+                let pairs = above[columns.clone()].iter().zip(&below[columns]);
+                differences.extend(pairs.map(|(above, below)| above.abs_diff(*below)));
+            }
+        }
+        if differences.len() < MIN_COLUMNS_COMPARED {
             return None;
         }
         differences.sort_unstable();
         let quarter = differences.len() / 4;
-        let middle = differences.get(quarter..differences.len() - quarter)?;
-        if middle.is_empty() {
-            return None;
-        }
+        let middle = &differences[quarter..differences.len() - quarter];
         let total: u32 = middle.iter().map(|d| u32::from(*d)).sum();
         #[expect(
             clippy::cast_precision_loss,
@@ -144,6 +135,14 @@ impl Decoded {
         )]
         let mean = total as f32 / middle.len() as f32;
         Some(mean)
+    }
+
+    /// The pixels of row `index`, when the picture has it.
+    fn row(&self, index: i64) -> Option<&[u8]> {
+        let height = self.height as usize;
+        let index = usize::try_from(index).ok().filter(|row| *row < height)?;
+        let width = self.width as usize;
+        self.luma.get(index * width..(index + 1) * width)
     }
 }
 
@@ -343,58 +342,72 @@ pub fn decode_jpeg_luma(bytes: &[u8]) -> Option<Decoded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::images;
 
-    /// A seamless frame's block boundaries, across encoder qualities.
+    /// What every line a join could show along measures in whole pictures of
+    /// several encoder qualities.
     fn seamless_scores() -> Vec<f32> {
         let mut scores = Vec::new();
         for sample in 0..8_u64 {
             let seed = 0x51ED_2A11_0000_0001_u64.wrapping_mul(sample + 1);
-            let mut frames = Vec::new();
-            for quality in [50_u8, 70, 85, 95] {
-                frames.push(crate::fixture::images::photo_jpeg_quality(
-                    640, 480, seed, quality,
-                ));
-            }
-            frames.push(crate::fixture::images::photo_jpeg_rgb(512, 384, seed));
-            for bytes in frames {
-                let Some(frame) = decode_jpeg_luma(&bytes) else {
-                    continue;
-                };
-                scores.extend(
-                    (1..frame.height)
-                        .filter(|row| row.is_multiple_of(8))
-                        .filter_map(|row| frame.worst_seam(&[row])),
-                );
+            let mut frames: Vec<(Vec<u8>, u32)> = [50_u8, 70, 85, 95]
+                .into_iter()
+                .map(|quality| (images::photo_jpeg_quality(640, 480, seed, quality), 8))
+                .collect();
+            frames.push((images::photo_jpeg_rgb(512, 384, seed), 16));
+            for (bytes, unit) in frames {
+                let frame = decode_jpeg_luma(&bytes).expect("a fixture photograph decodes");
+                for row in (0..frame.height).step_by(unit as usize) {
+                    for column in (0..frame.width).step_by(4 * unit as usize) {
+                        scores.extend(frame.worst_seam(&[Seam {
+                            row,
+                            column,
+                            unit_rows: unit,
+                        }]));
+                    }
+                }
             }
         }
         scores
     }
 
-    /// Judged against a median over every row, a whole frame scored up to 7.1:
-    /// a block boundary is a sharper row than one inside a block, the more so
-    /// the heavier the quantization. No threshold can tell that from a splice.
+    /// The few lines that do are short ones, in the first and the last row of
+    /// units.
     #[test]
-    fn a_frame_with_no_splice_does_not_look_spliced_at_any_block_boundary() {
+    fn a_whole_picture_hardly_ever_shows_a_join() {
         let mut scores = seamless_scores();
+        scores.sort_by(f32::total_cmp);
+        let limit = crate::carve::reassemble::MAX_SEAM_RATIO;
+        let refused = scores.iter().filter(|score| **score > limit).count();
         assert!(
-            scores.len() > 1000,
-            "the sweep must produce enough boundaries to mean something, got {}",
+            scores.len() > 20_000 && refused * 1000 < scores.len(),
+            "{refused} of {} lines",
             scores.len()
         );
-        scores.sort_by(f32::total_cmp);
-        let worst = scores[scores.len() - 1];
-        assert!(
-            worst < crate::carve::reassemble::MAX_SEAM_RATIO,
-            "a seamless frame reached {worst}, at or above the {} a splice is \
-             refused at: the measure cannot tell the picture's own edges from a \
-             join, so correct assemblies are being refused",
-            crate::carve::reassemble::MAX_SEAM_RATIO
-        );
         let median = scores[scores.len() / 2];
-        assert!(
-            (0.8..=1.25).contains(&median),
-            "a seamless boundary should measure like the boundaries it is \
-             compared against, so the median should sit at 1.0, not {median}"
-        );
+        assert!((0.95..=1.05).contains(&median), "the median is {median}");
+    }
+
+    #[test]
+    fn a_join_with_nothing_to_judge_it_by_has_no_answer() {
+        let picture = |shade: fn(u8) -> u8| Decoded {
+            width: 128,
+            height: 64,
+            luma: (0..=250).cycle().map(shade).take(128 * 64).collect(),
+        };
+        let at = |row, column| {
+            [Seam {
+                row,
+                column,
+                unit_rows: 8,
+            }]
+        };
+
+        let drawn = picture(|value| value);
+        assert!(drawn.worst_seam(&at(56, 64)).is_some());
+        assert_eq!(drawn.worst_seam(&at(56, 72)), None, "56 columns");
+        assert_eq!(drawn.worst_seam(&at(64, 0)), None, "below the picture");
+        let flat = picture(|_| 90);
+        assert_eq!(flat.worst_seam(&at(32, 0)), None, "a flat picture");
     }
 }

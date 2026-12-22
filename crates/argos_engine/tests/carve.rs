@@ -287,9 +287,12 @@ fn a_real_photograph_decodes_every_mcu_it_declares() {
     assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
     assert_eq!(outcome.end.get(), image.len() as u64);
 
-    assert_eq!(outcome.pixel_row_of(0), 0);
-    assert_eq!(outcome.pixel_row_of(outcome.mcus_across), 8);
-    assert_eq!(outcome.pixel_row_of(outcome.mcus_across * 3), 24);
+    let begins = |unit| {
+        let seam = outcome.seam_at(unit);
+        (seam.row, seam.column)
+    };
+    assert_eq!(begins(0), (0, 0));
+    assert_eq!(begins(3 * 40 + 7), (3 * 8, 7 * 8));
 }
 
 #[test]

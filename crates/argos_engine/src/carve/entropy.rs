@@ -69,10 +69,12 @@ pub struct ScanOutcome {
     pub mcus_decoded: u32,
     /// MCUs the frame header requires. Zero when no frame was parsed.
     pub mcus_required: u32,
-    /// MCUs per row, for mapping an MCU index to a pixel row.
+    /// MCUs per row, for mapping an MCU index to a place in the picture.
     pub mcus_across: u32,
     /// Pixel rows one MCU spans.
     pub mcu_rows: u32,
+    /// Pixel columns one MCU spans.
+    pub mcu_columns: u32,
     /// Pixel width the frame header declares, zero when no frame was parsed.
     /// Known before any of the data is decoded, and so for an image that never
     /// completes.
@@ -108,23 +110,24 @@ impl ScanOutcome {
             && self.mcus_decoded == self.mcus_required
     }
 
-    /// Pixel row where the MCU at `index` starts, which is where a splice at
-    /// that MCU shows.
+    /// Where a join right before the MCU at `index` shows.
     #[must_use]
-    pub fn pixel_row_of(&self, mcu_index: u32) -> u32 {
-        if self.mcus_across == 0 {
-            return 0;
+    pub fn seam_at(&self, index: u32) -> Seam {
+        let across = self.mcus_across.max(1);
+        Seam {
+            row: (index / across).saturating_mul(self.mcu_rows),
+            column: (index % across).saturating_mul(self.mcu_columns),
+            unit_rows: self.mcu_rows,
         }
-        (mcu_index / self.mcus_across).saturating_mul(self.mcu_rows)
     }
 
-    /// Pixel row of every watched offset the decoder crossed.
+    /// Where every watched offset the decoder crossed shows.
     #[must_use]
-    pub fn seam_rows(&self) -> Vec<u32> {
+    pub fn seam_lines(&self) -> Vec<Seam> {
         self.seam_mcus[..self.seams]
             .iter()
             .filter(|mcu| **mcu > 0)
-            .map(|mcu| self.pixel_row_of(*mcu))
+            .map(|mcu| self.seam_at(*mcu))
             .collect()
     }
 
@@ -135,6 +138,7 @@ impl ScanOutcome {
             mcus_required: 0,
             mcus_across: 0,
             mcu_rows: 0,
+            mcu_columns: 0,
             width: 0,
             height: 0,
             seam_mcus: [0; MAX_SEAMS],
@@ -145,6 +149,21 @@ impl ScanOutcome {
             restart_interval: 0,
         }
     }
+}
+
+/// Where in the picture a join shows: along the top of the MCUs behind it.
+///
+/// Those run to the end of the row they begin in, and fill the rows below. So
+/// the line has a step: from `column` on it lies at `row`, and before that one
+/// row of MCUs further down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seam {
+    /// Pixel row where the first MCU behind the join starts.
+    pub row: u32,
+    /// Pixel column where it starts.
+    pub column: u32,
+    /// Pixel rows one MCU spans.
+    pub unit_rows: u32,
 }
 
 /// Joins one scan can watch: those of the longest assembly a search makes.
@@ -957,6 +976,7 @@ fn decode_scan<R: Read + Seek>(
                 mcus_required: geometry.total,
                 mcus_across: geometry.across,
                 mcu_rows: geometry.rows,
+                mcu_columns: geometry.columns,
                 restart_interval,
                 width,
                 height,
@@ -1146,14 +1166,15 @@ fn extend(value: u32, size: u32) -> i32 {
 struct McuGeometry {
     across: u32,
     total: u32,
-    /// Pixel rows one MCU spans.
+    /// Pixel rows and columns one MCU spans.
     rows: u32,
+    columns: u32,
 }
 
 impl McuGeometry {
     /// Source: T.81 §A.2.2 (interleaved) and §A.2.3 (non-interleaved).
     fn of(frame: &Frame, scan: &ScanHeader) -> Option<Self> {
-        let (across, down, rows) = if scan.count == 1 {
+        let (across, down, rows, columns) = if scan.count == 1 {
             // A single-component scan is a grid of that component's blocks.
             let component = scan.entries[0].component;
             let width = ceil_div(frame.width.checked_mul(component.horizontal)?, frame.hmax);
@@ -1162,6 +1183,7 @@ impl McuGeometry {
                 ceil_div(width, BLOCK_SAMPLES),
                 ceil_div(height, BLOCK_SAMPLES),
                 BLOCK_SAMPLES.checked_mul(frame.vmax)? / component.vertical.max(1),
+                BLOCK_SAMPLES.checked_mul(frame.hmax)? / component.horizontal.max(1),
             )
         } else {
             let mcu_width = BLOCK_SAMPLES.checked_mul(frame.hmax)?;
@@ -1170,6 +1192,7 @@ impl McuGeometry {
                 ceil_div(frame.width, mcu_width),
                 ceil_div(frame.height, mcu_height),
                 mcu_height,
+                mcu_width,
             )
         };
         let total = across.checked_mul(down)?;
@@ -1180,6 +1203,7 @@ impl McuGeometry {
             across,
             total,
             rows: rows.max(1),
+            columns: columns.max(1),
         })
     }
 }

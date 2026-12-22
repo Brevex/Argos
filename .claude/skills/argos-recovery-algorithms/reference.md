@@ -345,8 +345,8 @@ decides whether the results are evidence:
   which is where the seam check below runs. Completions are rare, so the exact pass is not a cost.
 - A reassembled PNG needs no equivalent: the per-chunk CRC32 the structural validator already
   verifies makes a chance assembly impossible, and its break point is exact for the same reason.
-- Among competing complete assemblies — which the exact gate makes rare — the smoothest wins,
-  scored by the mean absolute luminance difference between vertically adjacent pixels.
+- Among competing complete assemblies, which the exact gate makes rare, the one whose worst join
+  shows least wins (see the seam check).
 - Scope is baseline and extended sequential Huffman (`SOF0`, `SOF1`). Progressive and
   arithmetic-coded frames are reported as unsupported and are **not reassembled**: claiming a
   recovery from a coding the oracle cannot check would be a guess.
@@ -503,9 +503,8 @@ For candidates with > 2 fragments:
   step instead keeps the `MAX_BRANCH` furthest-reaching and tries each in turn, depth first, under
   the one shared hypothesis ceiling.
 - **How deep it may reconsider is settled by measurement.** Against planted ground truth, four costs
-  twice the hypotheses of three and recovers nothing more; and branching at four is where it
-  produced an assembly that decoded, showed no seam and was not what was planted. So the bound is
-  three: past it the walk commits its best candidate and does not look back.
+  three times the hypotheses of three and recovers nothing more. So the bound is three: past it the
+  walk commits its best candidate and does not look back.
 - **How wide it may reconsider is measured at camera frame sizes.** On 640x480 frames three
   continuations per step suffice. On camera frames the file's own later fragments crowd the true
   continuation out of the best three, and recovery falls to 62% at three fragments and 25% at four;
@@ -548,23 +547,28 @@ one camera share Huffman tables, so a splice from one scan into the other decode
 required MCU count — the entropy decoder cannot separate them, and a photo library is the modal
 medium for this tool. What separates them is the picture at the splice:
 
-- The entropy decoder reports which MCU it was on when it crossed the fragment boundary, which
-  fixes the **stitch row** exactly.
-- A row's difference from the row above is the **trimmed mean** of its columns' absolute luminance
+- **A join shows along a line with a step in it.** The entropy decoder reports which MCU it was on
+  when it crossed the fragment boundary. The MCUs behind it run to the end of their row and fill the
+  rows below. So the line runs along the top of that row from the MCU's column on, and one row of
+  MCUs further down before it. Along a single pixel row, a join late in a row of MCUs would show in
+  few columns and be averaged away.
+- The difference across a line is the **trimmed mean** of its columns' absolute luminance
   differences, over the middle half. Mean and median both fail here, in opposite directions: an
   edge in the picture raises a few columns a lot, a splice raises every column a little, and a mean
   cannot tell those apart while a bare median is too coarse to resolve a low-contrast frame.
   Trimming discards the tail an edge lives in and keeps the middle a splice moves.
-- That difference is compared against the median difference of the frame's **other block-boundary
-  rows**, not of every row. A seam always lands on a block boundary, and JPEG quantizes each 8x8
-  block on its own, so a boundary row is sharper than a row inside a block — by a factor that
-  follows the encoder's quality setting and was measured to range over 7x across a fixture sweep.
-  Normalizing against all rows puts that factor in the score, so one threshold means different
-  things on a lightly and a heavily compressed frame: it refuses correct assemblies on the heavily
-  compressed ones and admits splices on the light ones.
-- So normalized, a seamless frame scores `1.0` whatever its content and quantization. Above
-  `MAX_SEAM_RATIO` the assembly is refused, as is one whose frame holds too few block boundaries to
-  have a median: refusing beats guessing.
+- That difference is compared with the median over the same line moved to the **eight nearest block
+  boundaries**. Nearest, because a picture is not equally sharp everywhere: a splice in a clear sky
+  is a small step, and a row of leaves a large one. Block boundaries, because JPEG quantizes each
+  8x8 block on its own, so a row there is sharper than one inside a block, by a factor that follows
+  the encoder's quality setting and was measured to range over 7x.
+- So normalized, a picture without a join measures about `1.0` whatever its content and quantization.
+  Above `MAX_SEAM_RATIO` the assembly is refused, as is one that cannot be judged: a join with fewer
+  than `MIN_COLUMNS_COMPARED` columns to look along, or with nothing but flat picture around it.
+  Refusing beats guessing.
+- **What it cannot tell.** Two pictures that are alike where they meet pass for one. Between pictures
+  of one encoder setting that is up to 3.5% of the wrong joins, and 7% when both pieces are of one
+  picture. The decoder has to take such an assembly first, to its very last MCU.
 - **The layout is checked as well as the picture**, because the two failures are different. Two
   extents that meet on the medium were one free run when the file was written, and an allocator
   fills a run forwards — so a run split across an assembly must keep its pieces in run order and
@@ -594,8 +598,8 @@ backwards, and with a competing photograph between them; three and four come bac
 and four with restart markers every time. Nothing is fabricated.
 
 What does not come back is a choice as well as a limit: the seam check refuses when it cannot judge,
-and past three fragments the walk does not look back, because reconsidering deeper is where it starts
-to fabricate and not where it starts to find. A rate is the evidence for how far the search may go.
+and past three fragments the walk does not look back, because reconsidering deeper costs hypotheses
+and finds nothing more. A rate is the evidence for how far the search may go.
 
 ## Spec: confidence tiers and finding merge
 
