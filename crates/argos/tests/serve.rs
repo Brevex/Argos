@@ -31,7 +31,11 @@ struct Engine {
 
 impl Engine {
     fn spawn() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_argos"))
+        Self::start(&mut Command::new(env!("CARGO_BIN_EXE_argos")))
+    }
+
+    fn start(program: &mut Command) -> Self {
+        let mut child = program
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -101,6 +105,7 @@ impl Engine {
     ///
     /// The engine finishes what it is doing first, so this ends on its own even
     /// when the message a test is after never comes.
+    #[cfg(unix)]
     fn read_to_end(&mut self) -> Vec<serde_json::Value> {
         self.close_input();
         let rest = (&mut self.output)
@@ -451,12 +456,13 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
     fixture(&image);
     let session = dir.path().join("session");
     std::fs::create_dir(&session).expect("create the session directory");
-    // What is written here is accepted and gone, as on a disk that fails
-    // between the write and the read.
-    std::os::unix::fs::symlink("/dev/null", session.join("manifest.json"))
-        .expect("plant the manifest");
 
-    let mut engine = Engine::spawn();
+    // Nobody may open what this engine creates, itself included: it writes
+    // its manifest and cannot read it, as on a disk that fails in between.
+    let mut closed = Command::new("sh");
+    closed.args(["-c", "umask 777 && exec \"$0\" \"$@\""]);
+    closed.arg(env!("CARGO_BIN_EXE_argos"));
+    let mut engine = Engine::start(&mut closed);
     engine.handshake();
     engine.call(
         "scan.start",
@@ -467,6 +473,9 @@ fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
         }),
     );
     let said = engine.read_to_end();
+    if std::fs::read(session.join("manifest.json")).is_ok() {
+        return; // The administrator, to whom nothing is closed.
+    }
     let states: Vec<_> = said
         .iter()
         .filter(|message| message["method"] == "state")

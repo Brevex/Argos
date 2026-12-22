@@ -13,7 +13,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ use crate::finding::{
 };
 use crate::fs::Volume;
 use crate::fs::ntfs::{Census, LostFile};
-use crate::store::ReportError;
+use crate::store::{Folder, ReportError};
 use crate::triage::{Annotation, Decision, Standing, TriageLabel};
 
 /// Name of the manifest file inside the output directory.
@@ -114,7 +114,7 @@ impl Manifest {
             .map_err(|source| ReportError::reading(&path, io::Error::other(source)))
     }
 
-    /// Writes this manifest into the directory `dir`, returning its path.
+    /// Writes this manifest into `folder`, returning its path.
     ///
     /// Streamed rather than built in memory first: serialized, the records of
     /// a large medium take as much again as they already hold
@@ -123,15 +123,13 @@ impl Manifest {
     /// # Errors
     ///
     /// Fails when the manifest cannot be serialized or written.
-    pub fn write(&self, dir: impl AsRef<Path>) -> Result<PathBuf, ReportError> {
-        let path = dir.as_ref().join(MANIFEST_FILE);
-        let into_err = |source| ReportError::writing(&path, source);
-        let file = File::create(&path).map_err(into_err)?;
-        let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
-        serde_json::to_writer_pretty(&mut out, self)
-            .map_err(|source| into_err(io::Error::other(source)))?;
-        out.flush().map_err(into_err)?;
-        Ok(path)
+    pub fn write(&self, folder: &mut Folder) -> Result<PathBuf, ReportError> {
+        folder.write(MANIFEST_FILE, |file| {
+            let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
+            serde_json::to_writer_pretty(&mut out, self)?;
+            out.flush()
+        })?;
+        Ok(folder.path().join(MANIFEST_FILE))
     }
 }
 

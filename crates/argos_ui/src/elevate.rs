@@ -20,8 +20,6 @@
 //! can be shown before there is a window: started from a menu, there is no
 //! terminal either.
 
-use std::path::Path;
-
 pub use platform::{report, start};
 
 /// User the privileged copy works for. The engine reads this and the next as
@@ -44,20 +42,120 @@ pub fn invoker_home() -> Option<String> {
     (!home.is_empty()).then_some(home)
 }
 
-/// Gives `path` to whoever opened Argos, if that is known. A failure is
-/// dropped: what this is used for is a colour scheme.
+/// Files in the home of whoever opened Argos.
+///
+/// A shell reads and writes them as that account. The administrator must not:
+/// any program of theirs can leave a link in their home, and the administrator
+/// would write over whatever it leads to.
 #[cfg(unix)]
-pub fn give_to_invoker(path: &Path) {
-    let id = |name| std::env::var(name).ok()?.parse().ok();
-    if let Some(user) = id(INVOKER_UID) {
-        let _ = std::os::unix::fs::chown(path, Some(user), id(INVOKER_GID));
+pub mod home {
+    use std::io::{Error, Result, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use super::{INVOKER_GID, INVOKER_UID, invoker_home};
+
+    const READ: &str = r#"cat -- "$1""#;
+    const WRITE: &str = r#"mkdir -p -- "$(dirname -- "$1")" && cat >"$1""#;
+
+    /// What the file at `path` holds.
+    pub fn read(path: &str) -> Result<String> {
+        as_invoker(READ, path, "")
+    }
+
+    /// Replaces the file at `path`, and creates the folders it is in.
+    pub fn write(path: &str, text: &str) -> Result<()> {
+        as_invoker(WRITE, path, text).map(drop)
+    }
+
+    fn as_invoker(line: &str, path: &str, input: &str) -> Result<String> {
+        let id = |name| std::env::var(name).ok()?.parse().ok();
+        let (Some(home), Some(user), Some(group)) =
+            (invoker_home(), id(INVOKER_UID), id(INVOKER_GID))
+        else {
+            return Err(Error::other("nobody is known to have opened Argos"));
+        };
+        let mut shell = Command::new("sh");
+        // This also takes the administrator's other groups from it.
+        shell.uid(user).gid(group).current_dir(home);
+        run(shell, line, path, input)
+    }
+
+    /// Has `shell` run `line`, whose first argument is `path` and whose input
+    /// is `input`, and returns what it printed.
+    fn run(mut shell: Command, line: &str, path: &str, input: &str) -> Result<String> {
+        let mut child = shell
+            .args(["-c", line, "sh", path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Closed at the end of the statement, or `cat` would wait for more.
+        child
+            .stdin
+            .take()
+            .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()))?;
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            String::from_utf8(output.stdout).map_err(Error::other)
+        } else {
+            Err(Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Command, READ, WRITE, run};
+
+        #[test]
+        fn a_file_is_kept_in_folders_that_were_not_there_yet() {
+            let home = std::env::temp_dir().join(format!("argos home {}", std::process::id()));
+            std::fs::create_dir_all(&home).expect("create a home");
+            let shell = || {
+                let mut shell = Command::new("sh");
+                shell.current_dir(&home);
+                shell
+            };
+            let path = "a folder/it's/ui.json";
+            assert!(run(shell(), READ, path, "").is_err(), "there is none yet");
+            for text in ["{\"theme\":\"retro\"}\n", "$HOME `id`"] {
+                run(shell(), WRITE, path, text).expect("write it");
+                assert_eq!(run(shell(), READ, path, "").expect("read it"), text);
+            }
+            std::fs::remove_dir_all(&home).expect("clean up");
+        }
     }
 }
 
-/// Windows needs nothing: a file belongs to whoever may use the folder it is
-/// in.
+/// Files in the home of whoever opened Argos.
+///
+/// Windows elevates that very account, and its home is the one of this process.
 #[cfg(not(unix))]
-pub fn give_to_invoker(_path: &Path) {}
+pub mod home {
+    use std::io::{Error, Result};
+    use std::path::PathBuf;
+
+    /// What the file at `path` holds.
+    pub fn read(path: &str) -> Result<String> {
+        std::fs::read_to_string(find(path)?)
+    }
+
+    /// Replaces the file at `path`, and creates the folders it is in.
+    pub fn write(path: &str, text: &str) -> Result<()> {
+        let path = find(path)?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(path, text)
+    }
+
+    fn find(path: &str) -> Result<PathBuf> {
+        let home = std::env::home_dir().ok_or_else(|| Error::other("this account has no home"))?;
+        Ok(home.join(path))
+    }
+}
 
 /// What the platforms that start a privileged copy of this process share.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -10,7 +10,7 @@ use argos_engine::finding::{
 };
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
-use argos_engine::store::Store;
+use argos_engine::store::{Folder, Store};
 use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
 use argos_engine::{RunState, ScanReport};
 use sha2::Digest as _;
@@ -45,7 +45,7 @@ fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
 }
 
 fn store_in(dir: &Path) -> Store {
-    Store::create(dir, None).expect("create store")
+    Store::new(Folder::create(dir, None).expect("create the folder"))
 }
 
 #[test]
@@ -209,48 +209,127 @@ fn an_artifact_that_cannot_be_read_whole_leaves_no_file_and_no_record() {
     }
 }
 
+/// What a privileged run may do in a folder that belongs to somebody else.
+///
+/// Nothing here is privileged. Handing a file to the account that has it
+/// already is a real change of owner all the same, and giving one away is
+/// refused, which shows that it was tried.
 #[cfg(unix)]
-#[test]
-fn recovered_files_are_given_to_the_account_that_asked() {
-    use std::os::unix::fs::MetadataExt;
+mod ownership {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::path::Path;
 
+    use super::{
+        ArtifactSink, Cursor, Folder, ScanReport, Store, artifact, digest, finding, store_in,
+    };
     use argos_engine::store::Owner;
 
-    // A scan of a raw device runs elevated, so everything it writes is created
-    // by the administrator. Nothing here is elevated, so the account that asks
-    // is this one — which still exercises the whole path, because handing a
-    // file to the account that already owns it is a real `chown` that a
-    // filesystem without ownership still refuses.
-    let dir = tempfile::tempdir().expect("temp dir");
-    let me = std::fs::metadata(dir.path()).expect("stat the temporary directory");
-    let owner = Owner::new(me.uid(), Some(me.gid()));
+    /// Whoever runs the tests, and whether they may give files away.
+    fn me(dir: &Path) -> (u32, u32, bool) {
+        let mine = fs::metadata(dir).expect("a directory just created");
+        (mine.uid(), mine.gid(), mine.uid() == 0)
+    }
 
-    let out = dir.path().join("out");
-    let mut store = Store::create(&out, Some(owner)).expect("create store");
-    assert!(
-        store.refusal().is_none(),
-        "a temporary directory belongs to this account already"
-    );
+    /// Saves one artifact with a preview, and the manifest.
+    fn fill(mut store: Store) {
+        let found = finding(&[(0, 3)]);
+        let bytes = &mut Cursor::new(b"abc".to_vec());
+        let sha256 = digest(b"abc");
+        store
+            .accept(&artifact(&found, sha256), bytes)
+            .expect("save");
+        store.preview(sha256, b"preview").expect("save the preview");
+        store
+            .finish("test", "fixture", Some(&ScanReport::default()))
+            .expect("write the manifest");
+    }
 
-    let found = finding(&[(0, 3)]);
-    store
-        .accept(
-            &artifact(&found, digest(b"abc")),
-            &mut Cursor::new(b"abc".to_vec()),
-        )
-        .expect("save the artifact");
-    let manifest = store
-        .finish("test", "fixture", Some(&ScanReport::default()))
-        .expect("write the manifest");
+    #[test]
+    fn recovered_files_are_given_to_the_account_that_asked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (uid, gid, _) = me(dir.path());
+        let out = dir.path().join("a").join("b");
+        let folder = Folder::create(&out, Some(Owner::new(uid, Some(gid)))).expect("create it");
+        assert!(folder.refusal().is_none());
+        fill(Store::new(folder));
+        for name in ["", "000000.jpg", "previews", "manifest.json"] {
+            let written = fs::metadata(out.join(name)).expect("what was written");
+            assert_eq!((written.uid(), written.gid()), (uid, gid), "{name:?}");
+        }
+    }
 
-    for path in [out.join("000000.jpg"), manifest] {
-        let meta = std::fs::metadata(&path).expect("stat what was written");
-        assert_eq!(
-            (meta.uid(), meta.gid()),
-            (me.uid(), me.gid()),
-            "{} was left belonging to someone else",
-            path.display()
-        );
+    #[test]
+    fn a_folder_somebody_already_uses_keeps_its_owner() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (uid, _, may_give_away) = me(dir.path());
+        let stranger = Some(Owner::new(uid ^ 1, None));
+        let open = |name| Folder::create(dir.path().join(name), stranger).expect("open it");
+
+        // One made for this run is given away, by whoever it was made.
+        fs::create_dir(dir.path().join("empty")).expect("create a directory");
+        assert_eq!(open("empty").refusal().is_none(), may_give_away);
+        assert_eq!(open("new").refusal().is_none(), may_give_away);
+
+        // What the run writes into any other is, and the folder itself is not.
+        let used = dir.path().join("used");
+        fs::create_dir(&used).expect("create a directory");
+        fs::write(used.join("letter"), b"theirs").expect("put a file in it");
+        let mut folder = open("used");
+        assert!(folder.refusal().is_none(), "nobody asked for the folder");
+        folder.file("scan.log").expect("create a file");
+        assert_eq!(folder.refusal().is_none(), may_give_away);
+        assert_eq!(fs::metadata(&used).expect("still there").uid(), uid);
+    }
+
+    #[test]
+    fn a_link_in_the_folder_is_replaced_and_never_followed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (letter, drawer) = (dir.path().join("letter"), dir.path().join("drawer"));
+        fs::write(&letter, b"somebody else's").expect("write a file");
+        fs::create_dir(&drawer).expect("create a directory");
+        let out = dir.path().join("out");
+        fs::create_dir(&out).expect("create the output");
+        for (target, name) in [
+            (&letter, "000000.jpg"),
+            (&letter, "manifest.json"),
+            (&drawer, "previews"),
+        ] {
+            symlink(target, out.join(name)).expect("leave a link");
+        }
+
+        fill(store_in(&out));
+        assert_eq!(fs::read(&letter).expect("still there"), b"somebody else's");
+        assert_eq!(fs::read_dir(&drawer).expect("still there").count(), 0);
+        assert_eq!(fs::read(out.join("000000.jpg")).expect("saved"), b"abc");
+    }
+
+    #[test]
+    fn a_link_to_another_accounts_folder_gives_nothing_away() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (uid, _, is_administrator) = me(dir.path());
+        fs::create_dir(dir.path().join("system")).expect("create a directory");
+        let out = dir.path().join("out");
+        symlink(dir.path().join("system"), &out).expect("leave a link");
+        let folder = Folder::create(&out, Some(Owner::new(uid ^ 1, None))).expect("open it");
+        // A link of the administrator's own is part of the system.
+        assert_eq!(folder.refusal().is_none(), is_administrator);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_takes_the_place_of_the_output_receives_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let [out, aside, other] = ["out", "aside", "other"].map(|name| dir.path().join(name));
+        fs::create_dir(&other).expect("create a directory");
+        let mut folder = Folder::create(&out, None).expect("create the output");
+        fs::rename(&out, &aside).expect("move it");
+        symlink(&other, &out).expect("leave a link in its place");
+        folder
+            .write("000000.jpg", |file| std::io::Write::write_all(file, b"abc"))
+            .expect("save a file");
+        assert_eq!(fs::read(aside.join("000000.jpg")).expect("saved"), b"abc");
+        assert_eq!(fs::read_dir(&other).expect("still there").count(), 0);
     }
 }
 

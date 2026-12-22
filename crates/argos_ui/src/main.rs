@@ -16,7 +16,6 @@
 mod elevate;
 mod engine;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use argos_ipc::{Call, Reply, dto};
@@ -160,31 +159,15 @@ fn invoker_home() -> String {
 /// none, or none that can be read: a window without a preference still draws.
 #[tauri::command]
 fn preferences_read() -> String {
-    preferences()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default()
+    elevate::home::read(PREFERENCES).unwrap_or_default()
 }
 
-/// Replaces the stored preferences.
-///
-/// Without a home to keep them in, they last as long as the window.
+/// Replaces the stored preferences. Those that cannot be stored last as long as
+/// the window.
 #[tauri::command]
-fn preferences_write(text: String) -> Result<(), String> {
-    let Some(path) = preferences() else {
-        return Ok(());
-    };
-    let failed = |err| format!("cannot write {}: {err}", path.display());
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(failed)?;
-        elevate::give_to_invoker(folder);
-    }
-    std::fs::write(&path, text).map_err(failed)?;
-    elevate::give_to_invoker(&path);
-    Ok(())
-}
-
-fn preferences() -> Option<PathBuf> {
-    Some(PathBuf::from(elevate::invoker_home()?).join(PREFERENCES))
+fn preferences_write(text: &str) -> Result<(), String> {
+    elevate::home::write(PREFERENCES, text)
+        .map_err(|err| format!("cannot write {PREFERENCES}: {err}"))
 }
 
 fn main() {

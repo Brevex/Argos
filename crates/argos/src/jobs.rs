@@ -32,7 +32,7 @@ use argos_engine::carve::graft::{self, Grafted, Reference};
 use argos_engine::carve::reassemble::Broken;
 use argos_engine::finding::{ByteRange, Stage};
 use argos_engine::fs::Origin;
-use argos_engine::store::{Owner, Store};
+use argos_engine::store::{Folder, Owner, ReportError, Store};
 use argos_engine::{
     Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };
@@ -124,13 +124,12 @@ impl Scan {
             .map(|reference| Graft::open(&source, &out.join("grafted"), &reference, &config))
             .transpose()?;
 
-        let store = Store::create(&out, owner())
-            .with_context(|| format!("cannot prepare output directory {}", out.display()))?;
-        if let Some(refusal) = store.refusal() {
+        let mut folder = Folder::create(&out, owner())?;
+        // The first file in it, which shows whether the person can have them.
+        let log = ScanLog::create(&mut folder)?;
+        if let Some(refusal) = folder.refusal() {
             warnings.insert(0, stays_with_the_administrator(&out, refusal));
         }
-        let log = ScanLog::create(&out)
-            .with_context(|| format!("cannot open the scan log in {}", out.display()))?;
         log.line(format_args!(
             "source         {description}, {workers} workers"
         ));
@@ -140,7 +139,7 @@ impl Scan {
             workers,
             warnings,
             medium,
-            store,
+            store: Store::new(folder),
             log,
             graft,
             resume_from,
@@ -259,7 +258,7 @@ pub struct Graft {
     pub warnings: Vec<String>,
     view: Source,
     range: ByteRange,
-    out: PathBuf,
+    out: Folder,
 }
 
 /// What a graft sweep came to.
@@ -300,14 +299,16 @@ impl Graft {
         refuse_writing_onto_source(source, out)?;
         let view = Source::open(source)?;
         let mut warnings = warnings(source, &view);
-        fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
-        warnings.extend(hand_over(out));
+        let out = Folder::create(out, owner())?;
+        if let Some(refusal) = out.refusal() {
+            warnings.push(stays_with_the_administrator(out.path(), refusal));
+        }
         Ok(Self {
             reference,
             warnings,
             range: config.range_within(view.geometry().capacity_bytes()),
             view,
-            out: out.to_path_buf(),
+            out,
         })
     }
 
@@ -335,21 +336,18 @@ impl Graft {
                     return;
                 }
                 let name = format!("grafted-{:016x}.jpg", grafted.at.get());
-                let path = self.out.join(&name);
-                if let Err(error) = fs::write(&path, &grafted.bytes) {
-                    let _ = fs::remove_file(&path);
-                    let _ = failure.set((path, error));
+                let picture = self.out.write(&name, |file| file.write_all(&grafted.bytes));
+                if let Err(error) = picture {
+                    let _ = failure.set(error);
                     return;
                 }
-                // Refused, if at all, when the directory was: said then.
-                let _ = hand_over(&path);
                 written += 1;
                 on_graft(&name, &grafted);
             },
             &|| failure.get().is_some() || cancelled(),
         );
-        if let Some((path, error)) = failure.into_inner() {
-            return Err(error).with_context(|| format!("cannot write {}", path.display()));
+        if let Some(error) = failure.into_inner() {
+            return Err(error.into());
         }
         Ok(Grafts {
             entered,
@@ -407,7 +405,9 @@ impl Acquisition {
                     to.display()
                 )
             })?;
-        warnings.extend(hand_over(to));
+        if let Some(Err(refusal)) = owner().map(|owner| owner.give(&image)) {
+            warnings.push(stays_with_the_administrator(to, &refusal));
+        }
         Ok(Self {
             sectors: medium.geometry().sector_count(),
             warnings,
@@ -557,7 +557,7 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
 /// The account this process works for, when it was given administrator rights
 /// on somebody's behalf. Without a trace of one there is nobody to give
 /// anything to.
-fn owner() -> Option<Owner> {
+pub fn owner() -> Option<Owner> {
     let id = |name| std::env::var(name).ok()?.parse().ok();
     // The window says both, `sudo` publishes both, and `pkexec` only the user.
     for (user, group) in [
@@ -569,13 +569,6 @@ fn owner() -> Option<Owner> {
         }
     }
     id("PKEXEC_UID").map(|user| Owner::new(user, None))
-}
-
-/// Gives `path`, which a job just created, to the account it works for. Says
-/// what to tell the person when it stays with the administrator.
-fn hand_over(path: &Path) -> Option<String> {
-    let refusal = owner()?.give(path).err()?;
-    Some(stays_with_the_administrator(path, &refusal))
 }
 
 /// Said before a job runs: whoever learns it at the end of four hours learns it
@@ -609,15 +602,12 @@ struct ScanLog {
 }
 
 impl ScanLog {
-    fn create(dir: &Path) -> io::Result<Self> {
-        let path = dir.join("scan.log");
+    fn create(folder: &mut Folder) -> Result<Self, ReportError> {
         let log = Self {
-            file: File::create(&path)?,
+            file: folder.file("scan.log")?,
             started: Instant::now(),
             last_progress: Mutex::new(None),
         };
-        // Refused, if at all, when the directory was: said then.
-        let _ = hand_over(&path);
         log.line("scan started");
         Ok(log)
     }

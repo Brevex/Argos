@@ -37,6 +37,7 @@ use argos_engine::fixture::volumes::{self, FilePlan};
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
+use argos_engine::store::Folder;
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 const START: ByteOffset = ByteOffset::new(0);
@@ -692,10 +693,11 @@ fn read_manifest(json: &[u8]) {
     let Ok(manifest) = Manifest::read(session.path()) else {
         return;
     };
-    manifest.write(session.path()).expect("write");
+    let mut folder = Folder::create(session.path(), None).expect("the directory");
+    manifest.write(&mut folder).expect("write");
     let written = std::fs::read(&path).expect("what was just written");
     let again = Manifest::read(session.path()).expect("what was just written");
-    again.write(session.path()).expect("write");
+    again.write(&mut folder).expect("write");
     let rewritten = std::fs::read(&path).expect("what was just written");
     assert_eq!(rewritten, written, "a manifest changes when written again");
 }

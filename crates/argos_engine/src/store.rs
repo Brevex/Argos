@@ -1,10 +1,11 @@
 //! The output directory: artifact files, previews and the scan manifest.
 //!
-//! [`Store`] is the [`ArtifactSink`] that owns one output directory. Every
-//! artifact is streamed to disk as the scan reads it, and everything ends up
-//! in a machine-readable `manifest.json` carrying full provenance: the exact
-//! source extents, the stage that recovered them, the evidence tier and the
-//! hash (A-PROVENANCE).
+//! [`Store`] is the [`ArtifactSink`] of a scan. Every artifact is streamed to
+//! disk as the scan reads it, and everything ends up in a machine-readable
+//! `manifest.json` carrying full provenance: the exact source extents, the
+//! stage that recovered them, the evidence tier and the hash (A-PROVENANCE).
+//!
+//! [`Folder`] is where all of it is created, for the account that asked.
 //!
 //! The manifest is deliberate report output and may carry a recovered file
 //! name; log and error messages never do (A-NO-CONTENT-IN-LOGS).
@@ -15,6 +16,10 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::finding::{Artifact, ArtifactSink, Digest};
@@ -39,77 +44,27 @@ const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 /// Writes artifacts and the manifest into one output directory.
 #[derive(Debug)]
 pub struct Store {
-    dir: PathBuf,
+    folder: Folder,
     records: Vec<ArtifactRecord>,
     /// Where each digest's record sits in `records`: the first one, when two
     /// carry the same digest. A whole-disk recovery writes hundreds of
     /// thousands of them, and each is found again for its preview and for what
     /// triage said about it.
     by_digest: HashMap<Digest, usize>,
-    /// Who every file is given to once it is written. `None` when nobody was
-    /// named, and when the directory itself was refused: its files are on the
-    /// same file system and would be refused one by one.
-    owner: Option<Owner>,
-    /// Why the directory could not be given to its owner.
-    refusal: Option<io::Error>,
     /// Reused streaming buffer, so saving many artifacts does not allocate per
     /// artifact.
     copy_buf: Vec<u8>,
-    /// Whether the preview directory has been created and handed over.
-    ///
-    /// Lazily, and once: a session that rendered no previews should not be left
-    /// with an empty `previews/` explaining nothing.
-    previews_ready: bool,
 }
 
 impl Store {
-    /// Creates `dir` (and parents) and an empty store over it.
-    ///
-    /// `owner` is the account the recovered files belong to. A scan of a raw
-    /// device runs elevated, so without it every file would be the
-    /// administrator's and the person who asked for the recovery could not use
-    /// what came back. A destination that does not allow it fails nothing, as
-    /// the bytes are recovered either way: [`Store::refusal`] says why.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the directory cannot be created.
-    pub fn create(dir: impl AsRef<Path>, owner: Option<Owner>) -> Result<Self, ReportError> {
-        let dir = dir.as_ref();
-        fs::create_dir_all(dir).map_err(|source| ReportError::writing(dir, source))?;
-        let refusal = owner.and_then(|owner| owner.give(dir).err());
-        Ok(Self {
-            dir: dir.to_path_buf(),
+    /// Creates an empty store that writes into `folder`.
+    #[must_use]
+    pub fn new(folder: Folder) -> Self {
+        Self {
+            folder,
             records: Vec::new(),
             by_digest: HashMap::new(),
-            owner: owner.filter(|_| refusal.is_none()),
-            refusal,
             copy_buf: Vec::new(),
-            previews_ready: false,
-        })
-    }
-
-    /// The directory this store writes into.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Why what is written here stays with the administrator, when it does.
-    #[must_use]
-    pub fn refusal(&self) -> Option<&io::Error> {
-        self.refusal.as_ref()
-    }
-
-    /// Gives one file this store just created to the account that asked.
-    ///
-    /// Failures are dropped on purpose: the directory was handed over a moment
-    /// ago on the same filesystem, so a file that refuses is a surprise with
-    /// nowhere useful to be reported — and losing a recovered artifact over
-    /// its ownership would be the wrong trade in a recovery tool.
-    fn give(&self, path: &Path) {
-        if let Some(owner) = self.owner {
-            let _ = owner.give(path);
         }
     }
 
@@ -130,40 +85,6 @@ impl Store {
     fn record_of(&mut self, digest: Digest) -> Option<&mut ArtifactRecord> {
         let index = *self.by_digest.get(&digest)?;
         self.records.get_mut(index)
-    }
-
-    /// Copies `bytes` into a new file at `path`, which must hold `length` of
-    /// them.
-    fn copy(&mut self, path: &Path, bytes: &mut dyn Read, length: u64) -> io::Result<()> {
-        let mut out = File::create(path)?;
-        self.copy_buf.resize(COPY_CHUNK_BYTES, 0);
-        let mut written = 0_u64;
-        loop {
-            let n = bytes.read(&mut self.copy_buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&self.copy_buf[..n])?;
-            written += n as u64;
-        }
-        if written == length {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "short artifact: expected {length} bytes from the source, got {written}"
-            )))
-        }
-    }
-
-    /// The preview directory, created and handed over on the first call.
-    fn preview_dir(&mut self) -> Result<PathBuf, ReportError> {
-        let dir = self.dir.join(PREVIEW_DIR);
-        if !self.previews_ready {
-            fs::create_dir_all(&dir).map_err(|source| ReportError::writing(&dir, source))?;
-            self.give(&dir);
-            self.previews_ready = true;
-        }
-        Ok(dir)
     }
 
     /// Writes `manifest.json` and returns its path.
@@ -210,9 +131,7 @@ impl Store {
             artifacts: std::mem::take(&mut self.records),
             ..told
         };
-        let path = manifest.write(&self.dir)?;
-        self.give(&path);
-        Ok(path)
+        manifest.write(&mut self.folder)
     }
 }
 
@@ -231,12 +150,10 @@ impl ArtifactSink for Store {
             self.records.len(),
             artifact.finding.format.extension()
         );
-        let path = self.dir.join(&name);
-        if let Err(source) = self.copy(&path, bytes, artifact.finding.length()) {
-            let _ = fs::remove_file(&path);
-            return Err(ReportError::writing(&path, source));
-        }
-        self.give(&path);
+        let length = artifact.finding.length();
+        self.folder.write(&name, |file| {
+            stream(bytes, file, &mut self.copy_buf, length)
+        })?;
         self.push(ArtifactRecord::new(artifact, Some(name)));
         Ok(())
     }
@@ -254,13 +171,34 @@ impl ArtifactSink for Store {
             return Ok(());
         }
         let name = format!("{sha256}.jpg");
-        let path = self.preview_dir()?.join(&name);
-        fs::write(&path, jpeg).map_err(|source| ReportError::writing(&path, source))?;
-        self.give(&path);
+        self.folder
+            .folder(PREVIEW_DIR)?
+            .write(&name, |file| file.write_all(jpeg))?;
         if let Some(record) = self.record_of(sha256) {
             record.preview = Some(format!("{PREVIEW_DIR}/{name}"));
         }
         Ok(())
+    }
+}
+
+/// Copies `bytes`, which must be `length` of them, into `file`.
+fn stream(bytes: &mut dyn Read, file: &mut File, buf: &mut Vec<u8>, length: u64) -> io::Result<()> {
+    buf.resize(COPY_CHUNK_BYTES, 0);
+    let mut written = 0_u64;
+    loop {
+        let n = bytes.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        written += n as u64;
+    }
+    if written == length {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "short artifact: expected {length} bytes from the source, got {written}"
+        )))
     }
 }
 
@@ -326,7 +264,7 @@ impl Error for ReportError {
 
 /// The account that asked for a job a privileged process does.
 ///
-/// Whoever runs the scan finds out who that is; the engine is told.
+/// Whoever runs the job finds out who that is; the engine is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     uid: u32,
@@ -343,53 +281,194 @@ impl Owner {
         Self { uid, gid }
     }
 
-    /// Gives `path` to this account.
+    /// Gives an open file to this account.
     ///
-    /// Does nothing on Windows, where a file inherits the access rules of its
+    /// The file and not its name, which may lead to another file by now. Does
+    /// nothing on Windows, where a file inherits the access rules of its
     /// folder: whoever chose the folder keeps the access they had to it.
     ///
     /// # Errors
     ///
     /// Fails when the file system cannot represent the change (FAT and exFAT
     /// have no ownership at all), or when this process may not make it.
-    pub fn give(self, path: &Path) -> io::Result<()> {
+    pub fn give(self, file: &File) -> io::Result<()> {
         #[cfg(unix)]
-        return std::os::unix::fs::chown(path, Some(self.uid), self.gid);
+        return std::os::unix::fs::fchown(file, Some(self.uid), self.gid);
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = file;
             Ok(())
         }
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::MetadataExt;
+/// A folder that a job fills with files for the account that asked.
+///
+/// A scan of a raw device runs as the administrator, and the person who asked
+/// for it could not use what came back if it stayed the administrator's.
+///
+/// Any program of theirs can leave a link in the folder, or on the way to it,
+/// and the administrator must neither write over what a link leads to nor give
+/// it away. So what already has the name of a new file is removed and never
+/// opened, and ownership changes through the open file. On Linux the folder
+/// itself stays open too, and one that takes its place later receives nothing.
+#[derive(Debug)]
+pub struct Folder {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    open: File,
+    /// Who the files are given to. `None` when nobody was named, and after the
+    /// first refusal: on that file system every file would be refused.
+    owner: Option<Owner>,
+    refusal: Option<io::Error>,
+}
 
-    use super::{Owner, Store};
-
-    #[test]
-    fn files_go_to_the_account_the_directory_could_be_given_to() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let mine = dir.path().metadata().expect("a directory just created");
-        let me = Owner::new(mine.uid(), Some(mine.gid()));
-        let create = |owner| Store::create(dir.path(), owner).expect("the directory is there");
-
-        let store = create(None);
-        assert!(store.refusal().is_none() && store.owner.is_none());
-
-        // Every account may give away to itself what it owns, so this makes the
-        // real call without privileges.
-        let store = create(Some(me));
-        assert!(store.refusal().is_none());
-        assert_eq!(store.owner, Some(me));
-
-        // Only the administrator may give a file to somebody else.
-        let stranger = Owner::new(mine.uid() ^ 1, None);
-        let store = create(Some(stranger));
-        let allowed = mine.uid() == 0;
-        assert_eq!(store.refusal().is_none(), allowed);
-        assert_eq!(store.owner, allowed.then_some(stranger));
+impl Folder {
+    /// Creates the folder `path`, and every one above it that is missing.
+    ///
+    /// They are given to `owner`. One that was there keeps the owner it has,
+    /// because a person may name `/tmp` or the top of a disk, unless it is
+    /// empty: then a dialog that runs as the administrator has just made it. A
+    /// destination that allows no change of owner fails nothing, as the files
+    /// are written either way: [`Folder::refusal`] says why.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the folder cannot be created or read.
+    pub fn create(path: impl AsRef<Path>, owner: Option<Owner>) -> Result<Self, ReportError> {
+        let path = path.as_ref();
+        let failed = |error| ReportError::writing(path, error);
+        #[cfg(unix)]
+        let new: Vec<&Path> = path
+            .ancestors()
+            .take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+            .collect();
+        fs::create_dir_all(path).map_err(failed)?;
+        #[cfg(unix)]
+        let open = File::open(path).map_err(failed)?;
+        #[cfg(unix)]
+        let refusal = owner.and_then(|owner| hand_over(owner, &open, path, &new).err());
+        #[cfg(not(unix))]
+        let refusal = None;
+        Ok(Self {
+            path: path.to_path_buf(),
+            #[cfg(target_os = "linux")]
+            open,
+            owner: owner.filter(|_| refusal.is_none()),
+            refusal,
+        })
     }
+
+    /// Creates the folder `name` in this one, or takes the one that is there.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be created or read.
+    pub fn folder(&self, name: &str) -> Result<Self, ReportError> {
+        let at = self.at(name);
+        if fs::symlink_metadata(&at).is_ok_and(|found| !found.is_dir()) {
+            self.remove(name);
+        }
+        let mut folder = Self::create(at, self.owner)?;
+        folder.path = self.path.join(name);
+        Ok(folder)
+    }
+
+    /// Creates the file `name`, in place of whatever has that name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be created.
+    pub fn file(&mut self, name: &str) -> Result<File, ReportError> {
+        self.remove(name);
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(self.at(name))
+            .map_err(|error| ReportError::writing(&self.path.join(name), error))?;
+        if let Some(Err(refusal)) = self.owner.map(|owner| owner.give(&file)) {
+            self.owner = None;
+            self.refusal = Some(refusal);
+        }
+        Ok(file)
+    }
+
+    /// Creates the file `name` and has `with` write it. One that could not be
+    /// written whole is removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be created, and when `with` does.
+    pub fn write<T>(
+        &mut self,
+        name: &str,
+        with: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> Result<T, ReportError> {
+        with(&mut self.file(name)?).map_err(|error| {
+            self.remove(name);
+            ReportError::writing(&self.path.join(name), error)
+        })
+    }
+
+    /// Removes the file `name`, if there is one. Whoever creates another in its
+    /// place finds out whether that worked.
+    pub fn remove(&self, name: &str) {
+        let _ = fs::remove_file(self.at(name));
+    }
+
+    /// Where this folder is, as it was named.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Why what is written here stays with the administrator, when it does.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&io::Error> {
+        self.refusal.as_ref()
+    }
+
+    /// The path that leads the system to `name` in this folder.
+    fn at(&self, name: &str) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return Path::new("/proc/self/fd")
+            .join(self.open.as_raw_fd().to_string())
+            .join(name);
+        #[cfg(not(target_os = "linux"))]
+        self.path.join(name)
+    }
+}
+
+/// Gives `owner` the folders in `new`, just created on the way to `path`, and
+/// says whether they may have what is written into `path`, which is `open`.
+///
+/// They may not when a link that is not the administrator's leads to a folder
+/// that is not theirs. Whoever made the link would come to own files among
+/// those of the system.
+#[cfg(unix)]
+fn hand_over(owner: Owner, open: &File, path: &Path, new: &[&Path]) -> io::Result<()> {
+    for folder in new {
+        let created = File::open(folder)?;
+        let (found, named) = (created.metadata()?, fs::symlink_metadata(folder)?);
+        if (found.dev(), found.ino()) != (named.dev(), named.ino()) {
+            return Err(io::Error::other("a link has taken its place"));
+        }
+        owner.give(&created)?;
+    }
+    if open.metadata()?.uid() == owner.uid {
+        return Ok(());
+    }
+    let is_foreign_link = |part: fs::Metadata| part.is_symlink() && part.uid() != 0;
+    if path
+        .ancestors()
+        .any(|part| fs::symlink_metadata(part).is_ok_and(is_foreign_link))
+    {
+        return Err(io::Error::other(
+            "a link leads there, and the folder belongs to another account",
+        ));
+    }
+    if fs::read_dir(path)?.next().is_none() {
+        owner.give(open)?;
+    }
+    Ok(())
 }
