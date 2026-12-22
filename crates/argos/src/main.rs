@@ -379,11 +379,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
 fn run_acquire(source: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let controls = console::spawn_stop_control(std::sync::Arc::clone(&stop));
-    let outcome = medium::acquire_image(source, to, &console::Console, &|| {
+    let outcome = medium::acquire_image(source, to, console::acquiring, &|| {
         stop.load(std::sync::atomic::Ordering::Acquire)
     });
     controls.stop();
-    outcome
+    console::acquired(&outcome?);
+    Ok(())
 }
 
 fn run_scan(
@@ -485,7 +486,7 @@ fn run_graft(
         None => 0..u64::MAX,
     };
     console::reference(reference.dimensions());
-    let (entered, written) = scan::graft(source, out, &reference, span)?;
+    let (entered, written) = scan::graft(source, out, &reference, span, &console::Console)?;
     console::grafted(entered, written);
     Ok(())
 }

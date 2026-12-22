@@ -97,6 +97,9 @@ pub trait Notice {
     /// Something about the medium the user should know before trusting the
     /// result — a mounted filesystem, or a path that is one partition.
     fn warning(&self, text: &str);
+
+    /// A fragment decoded under a borrowed header and written as `name`.
+    fn grafted(&self, name: &str, dimensions: (u32, u32), at: ByteOffset);
 }
 
 /// What a completed scan produced.
@@ -256,7 +259,7 @@ fn graft_after<N: Notice + ?Sized>(
 ) {
     let span = range.map_or(0..u64::MAX, |(start, end)| start..end.unwrap_or(u64::MAX));
     let outcome = reference_from(reference)
-        .and_then(|reference| graft(source, &out.join("grafted"), &reference, span));
+        .and_then(|reference| graft(source, &out.join("grafted"), &reference, span, notice));
     match outcome {
         Ok((entered, written)) => notice.warning(&format!(
             "grafted {written} of {entered} headerless fragments into grafted/: pixels in a header this tool supplied, not files the medium held"
@@ -894,18 +897,19 @@ pub fn reference_from(path: &Path) -> anyhow::Result<Reference> {
 }
 
 /// Sweeps `range` of `src`, writing every graft that decoded into `out`.
-pub fn graft(
+pub fn graft<N: Notice + ?Sized>(
     src: &Path,
     out: &Path,
     reference: &Reference,
     range: std::ops::Range<u64>,
+    notice: &N,
 ) -> anyhow::Result<(usize, usize)> {
     crate::medium::refuse_writing_onto_source(src, out)?;
     std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
 
     let mut opened = medium::open(src, 1)?;
     for warning in &opened.warnings {
-        eprintln!("warning: {warning}");
+        notice.warning(warning);
     }
     let end = range.end.min(opened.len);
     let mut view = opened
@@ -923,12 +927,7 @@ pub fn graft(
         match std::fs::write(out.join(&name), &grafted.bytes) {
             Ok(()) => {
                 written += 1;
-                println!(
-                    "  {name}  {}x{} entered at medium offset {}",
-                    grafted.dimensions.0,
-                    grafted.dimensions.1,
-                    grafted.at.get()
-                );
+                notice.grafted(&name, grafted.dimensions, grafted.at);
             }
             Err(error) => failed = Err(anyhow::anyhow!("cannot write {name}: {error}")),
         }

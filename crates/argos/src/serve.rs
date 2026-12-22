@@ -27,7 +27,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
+use argos_core::ByteOffset;
 use argos_core::ports::{ProgressSink, ScanEvent};
+use argos_device::acquire::Progress;
 use argos_ipc::wire::{Call, Done, ErrorCode, Notification, Reply, Request, Response};
 use argos_ipc::{SCHEMA_VERSION, dto, wire};
 use argos_report::Manifest;
@@ -196,12 +198,7 @@ impl Engine {
         source: &str,
         to: &str,
     ) -> Result<dto::AcquireStarted, (ErrorCode, String)> {
-        if self.lock_session().is_some() || self.is_acquiring() {
-            return Err((
-                ErrorCode::Busy,
-                "this engine process is already reading a medium".to_owned(),
-            ));
-        }
+        self.refuse_if_reading()?;
         *self
             .acquiring
             .lock()
@@ -219,32 +216,51 @@ impl Engine {
         let described = source_line(&source);
         let written_to = to.display().to_string();
         let (sized_tx, sized_rx) = mpsc::sync_channel::<Result<u64, String>>(1);
-        let failed_tx = sized_tx.clone();
 
         let wire = Arc::clone(&self.out);
         let image = written_to.clone();
         let acquiring = Arc::clone(&self.acquiring);
         let stop = Arc::clone(&self.stop_acquire);
         let worker = std::thread::spawn(move || {
-            let notice = Acquisition {
-                out: Arc::clone(&wire),
-                image,
-                sized: Mutex::new(Some(sized_tx)),
+            // The caller, until it is answered. Whatever happens afterwards is
+            // a notification.
+            let mut caller = Some(sized_tx);
+            // No pacer: `argos_device::acquire` already caps what it reports to
+            // a couple of hundred callbacks per pass.
+            let progress = |progress| {
+                let (pass, done, total) = match progress {
+                    Progress::Swept { done, total } => ("sweep", done, total),
+                    Progress::Refined { done, total } => ("refine", done, total),
+                };
+                // The first report is the first moment the size is known.
+                if let Some(caller) = caller.take() {
+                    let _ = caller.send(Ok(total));
+                }
+                wire.send(&Notification::AcquireProgress(dto::AcquireProgress {
+                    pass: pass.to_owned(),
+                    done,
+                    total,
+                }));
             };
-            let outcome = crate::medium::acquire_image(&source, &to, &notice, &|| {
+            let outcome = crate::medium::acquire_image(&source, &to, progress, &|| {
                 stop.load(std::sync::atomic::Ordering::Acquire)
             });
+            // Before the client is told, or it could ask for the next read
+            // and be refused for this one.
             *acquiring
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-            if let Err(err) = outcome {
-                let message = format!("{err:#}");
-                if failed_tx.try_send(Err(message.clone())).is_err() {
-                    wire.send(&Notification::Warning(dto::Warning { text: message }));
-                    wire.send(&Notification::State(dto::State {
-                        state: "failed".to_owned(),
-                    }));
-                }
+            match outcome {
+                Ok(report) => wire.send(&Notification::Acquired(dto::Acquired {
+                    image,
+                    sectors: report.sector_count(),
+                    recovered: report.recovered_sectors(),
+                    unreadable_regions: report.unreadable().len() as u64,
+                    not_attempted: report.not_attempted(),
+                    stopped_early: report.stopped_early(),
+                    complete: report.is_complete(),
+                })),
+                Err(err) => wire.fail(caller, format!("{err:#}")),
             }
         });
         *self
@@ -266,12 +282,21 @@ impl Engine {
         }
     }
 
-    /// Whether an acquisition is running in this process.
-    fn is_acquiring(&self) -> bool {
-        *self
+    /// Refuses a second read while a scan or an acquisition is under way.
+    ///
+    /// Two readers at once double the wear on a medium that may be failing.
+    fn refuse_if_reading(&self) -> Result<(), (ErrorCode, String)> {
+        let acquiring = *self
             .acquiring
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if acquiring || self.lock_session().is_some() {
+            return Err((
+                ErrorCode::Busy,
+                "this engine process is already reading a medium".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Agrees on the wire format, or refuses to speak.
@@ -300,18 +325,12 @@ impl Engine {
         &self,
         request: &dto::ScanRequest,
     ) -> Result<dto::ScanStarted, (ErrorCode, String)> {
-        if self.lock_session().is_some() {
-            return Err((
-                ErrorCode::Busy,
-                "a scan is already running in this engine process".to_owned(),
-            ));
-        }
+        self.refuse_if_reading()?;
 
         let source = PathBuf::from(&request.source);
         let out = PathBuf::from(&request.out);
         let options = translate::options(request);
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
-        let failed_tx = started_tx.clone();
 
         let wire = Arc::clone(&self.out);
         let slot = Arc::clone(&self.session);
@@ -327,11 +346,14 @@ impl Engine {
                 pacer: Arc::clone(&pacer),
                 description: Mutex::new(String::new()),
             };
+            let mut caller = Some(started_tx);
             let outcome = scan::run(&source, &out, &options, &events, &notice, |session| {
                 *slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session.clone());
-                let _ = started_tx.try_send(Ok(notice.described()));
+                if let Some(caller) = caller.take() {
+                    let _ = caller.send(Ok(notice.described()));
+                }
             });
             *slot
                 .lock()
@@ -349,22 +371,10 @@ impl Engine {
                     Ok(manifest) => wire.send(&Notification::Finished(Box::new(
                         translate::summary(&manifest, &session_dir),
                     ))),
-                    Err(err) => wire.send(&Notification::Warning(dto::Warning {
-                        text: err.to_string(),
-                    })),
+                    Err(err) => wire.fail(caller, err.to_string()),
                 },
-                // It never got as far as a medium. If the client is already
-                // waiting on the reply, this is the reply; otherwise it is a
-                // warning and a terminal state.
-                Err(err) => {
-                    let message = format!("{err:#}");
-                    if failed_tx.try_send(Err(message.clone())).is_err() {
-                        wire.send(&Notification::Warning(dto::Warning { text: message }));
-                        wire.send(&Notification::State(dto::State {
-                            state: "failed".to_owned(),
-                        }));
-                    }
-                }
+                // It never got as far as a medium.
+                Err(err) => wire.fail(caller, format!("{err:#}")),
             }
         });
         // Replacing the handle of a scan that already ended is fine; a running
@@ -455,59 +465,6 @@ fn source_line(source: &std::path::Path) -> String {
     source.display().to_string()
 }
 
-/// Turns what an acquisition says into notifications.
-///
-/// No pacer: `argos_device::acquire` already caps what it reports to a couple
-/// of hundred callbacks per pass, so every one of them can go straight out.
-struct Acquisition {
-    out: Arc<Wire>,
-    /// Path of the image being written. The report says what was read, not
-    /// where it went, so the caller's own answer is carried here.
-    image: String,
-    /// Answers the `acquire.start` call, once, with the medium's size.
-    ///
-    /// Taken on the first progress report: that is the first moment the size is
-    /// known, and the client is waiting on it. `None` afterwards, so the reply
-    /// is sent once however many reports follow.
-    sized: Mutex<Option<mpsc::SyncSender<Result<u64, String>>>>,
-}
-
-impl crate::medium::AcquireNotice for Acquisition {
-    fn progress(&self, progress: argos_device::acquire::Progress) {
-        use argos_device::acquire::Progress;
-        let (pass, done, total) = match progress {
-            Progress::Swept { done, total } => ("sweep", done, total),
-            Progress::Refined { done, total } => ("refine", done, total),
-        };
-        if let Some(sized) = self
-            .sized
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = sized.try_send(Ok(total));
-        }
-        self.out
-            .send(&Notification::AcquireProgress(dto::AcquireProgress {
-                pass: pass.to_owned(),
-                done,
-                total,
-            }));
-    }
-
-    fn finished(&self, report: &argos_device::acquire::Report) {
-        self.out.send(&Notification::Acquired(dto::Acquired {
-            image: self.image.clone(),
-            sectors: report.sector_count(),
-            recovered: report.recovered_sectors(),
-            unreadable_regions: report.unreadable().len() as u64,
-            not_attempted: report.not_attempted(),
-            stopped_early: report.stopped_early(),
-            complete: report.is_complete(),
-        }));
-    }
-}
-
 /// Turns what a scan says about itself into notifications, and remembers the
 /// source description for the `scan.start` reply.
 struct Notices {
@@ -552,6 +509,11 @@ impl scan::Notice for Notices {
             text: text.to_owned(),
         }));
     }
+
+    fn grafted(&self, _name: &str, _dimensions: (u32, u32), _at: ByteOffset) {
+        // Counted in the warning that closes the sweep. The files themselves
+        // are in the session directory, like everything else a run writes.
+    }
 }
 
 /// The outbound half of a connection.
@@ -567,6 +529,22 @@ impl Wire {
         Self {
             out: Mutex::new(BufWriter::new(std::io::stdout())),
         }
+    }
+
+    /// Says why a run ended without an account of itself, and that it ended.
+    ///
+    /// `caller` is the call that started it, if that is still waiting for its
+    /// reply: then this is the reply. A client that has one is waiting for a
+    /// terminal message instead, and a reason alone would not be it.
+    fn fail<T>(&self, caller: Option<mpsc::SyncSender<Result<T, String>>>, reason: String) {
+        if let Some(caller) = caller {
+            let _ = caller.send(Err(reason));
+            return;
+        }
+        self.send(&Notification::Warning(dto::Warning { text: reason }));
+        self.send(&Notification::State(dto::State {
+            state: "failed".to_owned(),
+        }));
     }
 
     /// Writes one message and flushes it.

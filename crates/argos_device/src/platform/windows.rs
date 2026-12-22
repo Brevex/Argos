@@ -21,6 +21,7 @@
 //! listing that needed elevation would be a listing nobody could get before
 //! deciding to elevate.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -33,21 +34,23 @@ use argos_core::ports::{Geometry, ReadError};
 use argos_core::{Lba, SectorSize};
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
-    FindNextVolumeW, FindVolumeClose, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    BusTypeFileBackedVirtual, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumeInformationW,
+    GetVolumePathNamesForVolumeNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, DEVICE_TRIM_DESCRIPTOR, DISK_EXTENT, DISK_GEOMETRY,
     GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-    StorageDeviceSeekPenaltyProperty, StorageDeviceTrimProperty, VOLUME_DISK_EXTENTS,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    StorageDeviceTrimProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 
 use crate::class::{self, TrimState};
 use crate::device::{DeviceError, aligned_slice};
+use crate::disks::{Overlap, is_own_share, windows_mount_point};
 use crate::inventory::{DeviceInfo, MountPoint};
 use crate::naming::{self, NodeKind};
 
@@ -432,6 +435,57 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
         });
     }
     found
+}
+
+pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
+    let source = source.to_string_lossy();
+    let medium = match naming::windows_drive_index(&source) {
+        Some(index) => vec![index],
+        None => volume_disks(&source),
+    };
+    let out = out.to_string_lossy();
+    let (destination, complete) = if let Some(share) = out.strip_prefix(r"\\?\UNC\") {
+        (Vec::new(), !is_own_share(share))
+    } else {
+        let volumes = read_volumes();
+        let points = volumes.iter().flat_map(|volume| &volume.mount_points);
+        let point = windows_mount_point(&out, points.map(String::as_str));
+        let disks = volumes
+            .iter()
+            .find(|volume| {
+                volume
+                    .mount_points
+                    .iter()
+                    .any(|own| Some(own.as_str()) == point)
+            })
+            .map_or_else(Vec::new, |volume| volume.disks.clone());
+        let complete = !disks.is_empty() && !disks.iter().any(|index| is_image(*index));
+        (disks, complete)
+    };
+    Overlap::between(&drives(&medium), &drives(&destination), complete)
+}
+
+/// The paths that open the drives numbered `indices`.
+fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
+    indices
+        .iter()
+        .map(|index| PathBuf::from(naming::windows_physical_drive(*index)))
+        .collect()
+}
+
+/// Whether drive `index` is an image file attached as one.
+///
+/// Its file is on another drive, and this query does not say which.
+fn is_image(index: u32) -> bool {
+    let path = PathBuf::from(naming::windows_physical_drive(index));
+    let Some(handle) = query_handle(&path).map(File::from) else {
+        return false;
+    };
+    let mut reply = [0_u8; size_of::<STORAGE_DEVICE_DESCRIPTOR>()];
+    let query = property_query(StorageDeviceProperty);
+    let bus_at = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+    control(&handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply)
+        .is_ok_and(|_| read_u32(&reply, bus_at) == Some(BusTypeFileBackedVirtual.cast_unsigned()))
 }
 
 /// One volume the OS knows, and where it lives.

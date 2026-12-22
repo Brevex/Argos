@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use argos_carve::fixture::{Disk, icon_png, photo_jpeg, png};
+use argos_carve::fixture::{Disk, icon_png, photo_jpeg, photo_jpeg_with_restarts, png};
 
 /// A client of one `argos --serve` process.
 struct Engine {
@@ -95,6 +95,19 @@ impl Engine {
     /// Closes the engine's input, which is how a client asks it to stop.
     fn close_input(&mut self) {
         self.input = None;
+    }
+
+    /// Closes the connection and returns everything still said on it.
+    ///
+    /// The engine finishes what it is doing first, so this ends on its own even
+    /// when the message a test is after never comes.
+    fn read_to_end(&mut self) -> Vec<serde_json::Value> {
+        self.close_input();
+        let rest = (&mut self.output)
+            .lines()
+            .map(|line| line.expect("read a message"))
+            .map(|line| serde_json::from_str(&line).expect("a message"));
+        self.pending.drain(..).chain(rest).collect()
     }
 
     /// Reads one message, oldest buffered first.
@@ -401,6 +414,124 @@ fn an_acquisition_over_the_wire_copies_the_medium_and_says_what_it_read() {
         results["result"]["artifacts"].as_array().map(Vec::len),
         Some(2),
         "the copy must recover what the original does: {results}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn one_medium_is_read_at_a_time_whichever_kind_of_read_asks() {
+    // An acquisition is what someone starts on a disk that may be failing.
+    // Letting a scan in beside it would double the wear on that disk.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = dir.path().join("large.img");
+    // Sparse, and large enough to still be copying when the scan is asked for.
+    std::fs::File::create(&source)
+        .and_then(|file| file.set_len(4 << 30))
+        .expect("create a large medium");
+    let scan = serde_json::json!({
+        "source": source, "out": dir.path().join("session"),
+        "filesystem": true, "carving": true, "reassembly": true,
+        "triage": false, "minLongSide": 0, "previews": false,
+    });
+
+    let mut engine = Engine::spawn();
+    engine.handshake();
+    engine.call(
+        "acquire.start",
+        &serde_json::json!({ "source": source, "to": dir.path().join("copy.img") }),
+    );
+    let refused = engine.call("scan.start", &scan);
+    engine.call("scan.cancel", &serde_json::json!(null));
+    assert_eq!(refused["error"]["code"], -32003, "{refused}");
+    assert!(
+        !dir.path().join("session").exists(),
+        "a refused scan must not prepare a session"
+    );
+
+    // Once the client is told the copy ended, the next read is accepted.
+    engine.wait_for("acquired");
+    let started = engine.call("scan.start", &scan);
+    assert!(started["result"]["source"].is_string(), "{started}");
+    engine.call("scan.cancel", &serde_json::json!(null));
+    engine.drain_until_finished();
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_scan_whose_manifest_cannot_be_read_back_still_ends() {
+    // The client waits for a terminal message. Without one, a window keeps
+    // showing a run that is over.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fixture.img");
+    fixture(&image);
+    let session = dir.path().join("session");
+    std::fs::create_dir(&session).expect("create the session directory");
+    // What is written here is accepted and gone, as on a disk that fails
+    // between the write and the read.
+    std::os::unix::fs::symlink("/dev/null", session.join("manifest.json"))
+        .expect("plant the manifest");
+
+    let mut engine = Engine::spawn();
+    engine.handshake();
+    engine.call(
+        "scan.start",
+        &serde_json::json!({
+            "source": image, "out": session,
+            "filesystem": true, "carving": true, "reassembly": true,
+            "triage": false, "minLongSide": 0, "previews": false,
+        }),
+    );
+    let said = engine.read_to_end();
+    let states: Vec<_> = said
+        .iter()
+        .filter(|message| message["method"] == "state")
+        .map(|message| message["params"]["state"].clone())
+        .collect();
+    assert_eq!(
+        states.last(),
+        Some(&serde_json::json!("failed")),
+        "{states:?}"
+    );
+    assert!(
+        said.iter().all(|message| message["method"] != "finished"),
+        "there is no account to give: {said:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn a_graft_over_the_wire_writes_its_files_and_nothing_but_messages() {
+    // Standard output is the protocol. Every line the engine writes is parsed
+    // as a message by this client, so a line meant for a terminal fails here.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, 2);
+    let reference = dir.path().join("reference.jpg");
+    std::fs::write(&reference, &photo).expect("write the reference");
+    // The second half of a photograph, whose header is nowhere on the medium.
+    let orphan = &photo[photo.len() / 2..photo.len() - 2];
+    let image = dir.path().join("fixture.img");
+    let disk = Disk::noisy(4 << 20, 0x0A0F_0000_0000_0001).with(1 << 20, orphan);
+    std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
+    let session = dir.path().join("session");
+
+    let mut engine = Engine::spawn();
+    engine.handshake();
+    engine.call(
+        "scan.start",
+        &serde_json::json!({
+            "source": image, "out": session, "reference": reference,
+            "filesystem": false, "carving": true, "reassembly": true,
+            "triage": false, "minLongSide": 0, "previews": false,
+        }),
+    );
+    engine.drain_until_finished();
+    let grafted = std::fs::read_dir(session.join("grafted"))
+        .expect("the graft sweep ran")
+        .count();
+    assert!(
+        grafted > 0,
+        "the fixture must give the sweep something to say"
     );
 }
 

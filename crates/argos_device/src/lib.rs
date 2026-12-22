@@ -7,6 +7,7 @@
 
 pub mod acquire;
 pub mod class;
+pub mod disks;
 pub mod inventory;
 pub mod mount;
 pub mod naming;
@@ -16,9 +17,9 @@ mod device;
 /// Everything this crate asks an operating system, one file per platform.
 ///
 /// The decisions — which node is a whole disk, what a rotational flag means,
-/// how a mount table is spelled — live in [`naming`], [`class`] and [`mount`],
-/// compiled and tested on every target. Only the syscalls are behind `cfg`,
-/// and they are here.
+/// where two paths share a disk — live in [`naming`], [`class`] and [`disks`],
+/// compiled and tested on every target. Only what has to ask the system is
+/// behind `cfg`, and it is here.
 mod platform {
     #[cfg(target_os = "linux")]
     pub mod linux;

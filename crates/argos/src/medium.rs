@@ -4,12 +4,10 @@
 //! a set of independent `Read + Seek` views — so the recovery code never
 //! learns which one it is scanning.
 //!
-//! The same file answers where a run may *write*. A-READ-ONLY requires an
-//! output path to be validated against the source **device**, not merely the
-//! source path: the dangerous case is not `--out` inside an image file's
-//! directory, it is `argos scan /dev/sda --out /mnt/sda2/recovered`, where the
-//! output lands on a partition of the disk being read and overwrites the
-//! unallocated space still to be carved. Only device identity reveals that.
+//! The same file answers where a run may *write*. The dangerous case is
+//! `argos scan /dev/sda --out /mnt/sda2/recovered`: the output lands on the
+//! disk being read and overwrites the unallocated space still to be carved
+//! (A-READ-ONLY).
 //!
 //! The same file also copies the medium into a raw image before anything else
 //! reads it. A scan reads the whole surface, and a scan that is run again
@@ -28,7 +26,8 @@ use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use argos_device::acquire::{self, Progress};
+use argos_device::acquire::{self, Progress, Report};
+use argos_device::disks::{self, Overlap};
 use argos_device::{BlockReader, Device, ImageSource};
 
 /// One read-only view of the source, whichever kind it turned out to be.
@@ -104,17 +103,11 @@ impl Opened {
 /// Fails when the path cannot be opened read-only, when its geometry cannot be
 /// queried, or when it is neither a regular file nor a block device.
 pub fn open(path: &Path, views: usize) -> anyhow::Result<Opened> {
-    // A device-namespace path is a device by name; nothing can stat it.
-    if looks_like_device(path) {
+    if is_device(path) {
         return open_device(path, views);
     }
     let metadata =
         std::fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
-
-    if is_device_node(&metadata) {
-        return open_device(path, views);
-    }
-
     anyhow::ensure!(
         metadata.is_file(),
         "{} is neither a regular file nor a block device",
@@ -195,6 +188,14 @@ fn warnings_for(path: &Path) -> Vec<String> {
     let text = path.to_string_lossy().into_owned();
     let mut warnings = Vec::new();
 
+    if is_shadow_copy(path) {
+        warnings.push(
+            "this is a shadow copy: Windows keeps it on the volume it was taken from and drops it \
+             when that volume needs the room, so write the recovery to another disk"
+                .to_owned(),
+        );
+    }
+
     let kind = argos_device::naming::linux_node_kind(&text)
         .or_else(|| argos_device::naming::macos_node_kind(&text))
         .or_else(|| argos_device::naming::windows_node_kind(&text));
@@ -265,148 +266,78 @@ fn is_device_node(_metadata: &std::fs::Metadata) -> bool {
 /// file type does not already say, but keeping one predicate for all three
 /// platforms keeps the routing in one place.
 fn looks_like_device(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    argos_device::naming::windows_node_kind(&text).is_some()
-        || argos_device::inventory::shadow_copy_index(&text).is_some()
+    argos_device::naming::windows_node_kind(&path.to_string_lossy()).is_some()
+        || is_shadow_copy(path)
+}
+
+/// Whether `path` is a medium to be read through the device layer.
+fn is_device(path: &Path) -> bool {
+    // A device-namespace path is a device by name; nothing can stat it.
+    looks_like_device(path) || std::fs::metadata(path).is_ok_and(|found| is_device_node(&found))
 }
 
 /// Refuses an output location that could write onto the source.
 ///
-/// Two independent checks: the output tree must not contain the source path,
-/// and — when the source is a block device — the output must not live on that
-/// device or on any partition of it.
+/// The output may not contain the source. When the source is a device, it may
+/// not be on the same disk either, nor on one the system cannot name: that one
+/// might be the disk being read.
 ///
 /// # Errors
 ///
-/// Fails when either check trips, or when a path cannot be resolved.
+/// Fails when the output is refused, or when a path cannot be resolved.
 pub fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
-    let resolved_source = std::fs::canonicalize(source)
-        .with_context(|| format!("cannot resolve source path {}", source.display()))?;
-    // `out` may not exist yet; resolve its deepest existing ancestor.
-    let resolved_out = deepest_existing_ancestor(out)?;
-
-    if resolved_source.starts_with(&resolved_out) {
-        bail!(
-            "refusing to write output under {}: it would contain the source {}",
-            out.display(),
-            source.display()
-        );
+    let resolved_out = disks::resolve(out)
+        .with_context(|| format!("cannot resolve output path {}", out.display()))?;
+    // A name in the device namespace is not a place in the file tree, so no
+    // directory can contain it and nothing can resolve it.
+    if !looks_like_device(source) {
+        let resolved_source = std::fs::canonicalize(source)
+            .with_context(|| format!("cannot resolve source path {}", source.display()))?;
+        if resolved_source.starts_with(&resolved_out) {
+            bail!(
+                "refusing to write output under {}: it would contain the source {}",
+                out.display(),
+                source.display()
+            );
+        }
     }
-    refuse_same_device(&resolved_source, &resolved_out, source, out)
-}
-
-#[cfg(target_os = "linux")]
-fn refuse_same_device(
-    resolved_source: &Path,
-    resolved_out: &Path,
-    source: &Path,
-    out: &Path,
-) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let source_meta = std::fs::metadata(resolved_source)
-        .with_context(|| format!("cannot inspect {}", source.display()))?;
-    if !is_block_device(&source_meta) {
-        // An image file is just a file; the path check above already covers it.
+    // An image file is just a file, and the check above covers it.
+    if !is_device(source) {
         return Ok(());
     }
-    // `rdev` is the device the node *is*; `dev` is the device a file lives on.
-    let source_disk = whole_disk_of(source_meta.rdev());
-    let out_meta = std::fs::metadata(resolved_out)
-        .with_context(|| format!("cannot inspect {}", out.display()))?;
-    let out_disk = whole_disk_of(out_meta.dev());
-
-    if let (Some(source_disk), Some(out_disk)) = (source_disk, out_disk)
-        && source_disk == out_disk
-    {
-        bail!(
-            "refusing to write output to {}: it is on {}, the same physical disk as the source \
-             {} — writing there would destroy the deleted data being recovered",
+    match disks::overlap(source, out) {
+        Overlap::Apart => Ok(()),
+        Overlap::Shared(disk) => bail!(
+            "refusing to write output to {}: it is on {}, the same physical disk as the source {} \
+             — writing there would destroy the deleted data being recovered. Choose a folder on \
+             another disk",
             out.display(),
-            source_disk,
+            disk.display(),
             source.display()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "one signature on every platform keeps the caller free of cfg"
-)]
-fn refuse_same_device(
-    _resolved_source: &Path,
-    _resolved_out: &Path,
-    _source: &Path,
-    _out: &Path,
-) -> anyhow::Result<()> {
-    // Device scanning only exists on Linux so far; when a HAL lands for another
-    // platform, its device-identity check lands with it.
-    Ok(())
-}
-
-/// Kernel name of the whole disk a device number belongs to.
-///
-/// A partition's `sysfs` entry has a `partition` file and sits inside its
-/// disk's directory, so `sda2` resolves to `sda` — which is what makes a
-/// partition of the source disk recognisable as the source disk.
-#[cfg(target_os = "linux")]
-fn whole_disk_of(dev: u64) -> Option<String> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "major and minor are 32-bit fields of a device number by definition"
-    )]
-    let (major, minor) = ((dev >> 8) as u32 & 0xFFF, (dev & 0xFF) as u32);
-    let entry = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
-    let resolved = std::fs::canonicalize(&entry).ok()?;
-    let disk = if entry.join("partition").exists() {
-        resolved.parent()?.to_path_buf()
-    } else {
-        resolved
-    };
-    Some(disk.file_name()?.to_string_lossy().into_owned())
-}
-
-/// Whether the source node is one `/sys/dev/block` can resolve a disk for.
-///
-/// Narrower than [`is_device_node`] on purpose: the same-device check reaches
-/// the source through its `sysfs` block entry, and a character device has
-/// none. It is only ever asked on Linux, which is the only platform whose
-/// device identity this crate can establish.
-#[cfg(target_os = "linux")]
-fn is_block_device(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-    metadata.file_type().is_block_device()
-}
-
-/// Canonicalizes the deepest ancestor of `path` that already exists, with the
-/// missing suffix appended.
-fn deepest_existing_ancestor(path: &Path) -> anyhow::Result<PathBuf> {
-    let mut existing = path;
-    let mut suffix = Vec::new();
-    loop {
-        if existing.exists() {
-            let mut resolved = std::fs::canonicalize(existing)
-                .with_context(|| format!("cannot resolve output path {}", existing.display()))?;
-            for part in suffix.iter().rev() {
-                resolved.push(part);
-            }
-            return Ok(resolved);
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                suffix.push(name.to_owned());
-                existing = parent;
-            }
-            _ => bail!("output path {} has no existing ancestor", path.display()),
-        }
+        ),
+        // Windows does not say which volume a shadow copy was taken from, and
+        // it keeps the copy intact through writes to that volume. The scan
+        // warns about the room those take instead.
+        Overlap::Unknown if is_shadow_copy(source) => Ok(()),
+        Overlap::Unknown => bail!(
+            "refusing to write output to {}: the system does not say which disk it is on, and \
+             writing to the one {} is on would destroy the deleted data being recovered. Choose a \
+             folder on another disk",
+            out.display(),
+            source.display()
+        ),
     }
 }
 
-/// Acquires `source` into a new raw image at `to`.
+/// Whether `path` names a Windows shadow copy.
+fn is_shadow_copy(path: &Path) -> bool {
+    argos_device::inventory::shadow_copy_index(&path.to_string_lossy()).is_some()
+}
+
+/// Acquires `source` into a new raw image at `to`, and says what it recovered.
 ///
-/// `cancelled` is consulted once per chunk of the sweep and once per sector of
+/// `progress` hears about every pass: one over a terabyte takes hours, and
+/// somebody is waiting for it. `cancelled` is consulted once per chunk of the sweep and once per sector of
 /// the refinement, so a stop takes effect within one read rather than at the
 /// end of the medium. What was copied before the stop stays copied: the image
 /// is a prefix of the medium, and the report says how much was never reached.
@@ -419,9 +350,9 @@ fn deepest_existing_ancestor(path: &Path) -> anyhow::Result<PathBuf> {
 pub fn acquire_image(
     source: &Path,
     to: &Path,
-    notice: &dyn AcquireNotice,
+    mut progress: impl FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Report> {
     refuse_writing_onto_source(source, to)?;
     refuse_device_destination(to)?;
 
@@ -440,27 +371,23 @@ pub fn acquire_image(
         })?;
     let mut dest = BufWriter::new(file);
 
-    let mut report = |progress: Progress| notice.progress(progress);
-    let report = match open_source(source)? {
+    match open_source(source)? {
         Source::Device(mut device) => acquire::run(
             &mut device,
             &mut dest,
             acquire::Options::new(),
-            &mut report,
+            &mut progress,
             cancelled,
         ),
         Source::Image(mut image) => acquire::run(
             &mut image,
             &mut dest,
             acquire::Options::new(),
-            &mut report,
+            &mut progress,
             cancelled,
         ),
     }
-    .with_context(|| format!("cannot write the image {}", to.display()))?;
-
-    notice.finished(&report);
-    Ok(())
+    .with_context(|| format!("cannot write the image {}", to.display()))
 }
 
 /// A source opened for acquisition, whichever kind it turned out to be.
@@ -475,14 +402,7 @@ enum Source {
 /// by another tool can itself have holes, and a second pass over it costs
 /// nothing and maps them the same way.
 fn open_source(source: &Path) -> anyhow::Result<Source> {
-    let metadata = std::fs::metadata(source);
-    let is_device = metadata
-        .as_ref()
-        .map(is_device_node)
-        .ok()
-        // A device-namespace path cannot be stat'd; it is a device by name.
-        .unwrap_or(true);
-    if is_device {
+    if is_device(source) {
         return Device::open(source)
             .map(Source::Device)
             .with_context(|| format!("cannot open device {} read-only", source.display()));
@@ -514,52 +434,15 @@ fn refuse_device_destination(to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What an acquisition tells the person waiting for it.
-///
-/// A pass over a terabyte takes hours; the CLI renders this to the terminal,
-/// and a test collects it instead.
-pub trait AcquireNotice {
-    /// One progress report from a pass.
-    fn progress(&self, progress: Progress);
-    /// What the acquisition recovered, and exactly what it did not.
-    fn finished(&self, report: &acquire::Report);
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use super::{AcquireNotice, Progress, acquire, acquire_image};
+    use super::{Progress, acquire_image};
 
     /// Sector size every fixture here is sized in multiples of.
     const SECTOR: usize = 512;
 
     /// Sectors the fixture medium holds.
     const SECTORS: u64 = 2048;
-
-    /// Collects what an acquisition reported, in the order it said it.
-    ///
-    /// This is the other implementation of [`AcquireNotice`]: the terminal renderer
-    /// shows these to a person, and this one keeps them so a test can assert
-    /// on what a person would have been told.
-    #[derive(Default)]
-    struct Collected {
-        passes: Mutex<Vec<Progress>>,
-        report: Mutex<Option<acquire::Report>>,
-    }
-
-    impl AcquireNotice for Collected {
-        fn progress(&self, progress: Progress) {
-            self.passes
-                .lock()
-                .expect("no other thread panicked")
-                .push(progress);
-        }
-
-        fn finished(&self, report: &acquire::Report) {
-            *self.report.lock().expect("no other thread panicked") = Some(report.clone());
-        }
-    }
 
     /// A medium whose every sector is distinguishable from every other, so a
     /// copy that reorders or drops one cannot compare equal.
@@ -580,8 +463,9 @@ mod tests {
         std::fs::write(&source, &planted).expect("write the source medium");
         let to = dir.path().join("copy.img");
 
-        let collected = Collected::default();
-        acquire_image(&source, &to, &collected, &|| false).expect("acquire a healthy image file");
+        let mut passes = Vec::new();
+        let report = acquire_image(&source, &to, |pass| passes.push(pass), &|| false)
+            .expect("acquire a healthy image file");
 
         assert_eq!(
             std::fs::read(&to).expect("the acquired image"),
@@ -589,9 +473,6 @@ mod tests {
             "an acquisition that is not bit-identical is not evidence"
         );
 
-        // The point of the port: a caller that renders nothing still hears
-        // about every pass, and hears the account at the end.
-        let passes = collected.passes.lock().expect("no other thread panicked");
         assert!(
             passes
                 .iter()
@@ -606,12 +487,6 @@ mod tests {
             "no pass may report more work done than it had to do: {passes:?}"
         );
 
-        let report = collected
-            .report
-            .lock()
-            .expect("no other thread panicked")
-            .clone()
-            .expect("a finished acquisition reports what it recovered");
         assert_eq!(report.sector_count(), SECTORS);
         assert_eq!(report.recovered_sectors(), SECTORS);
         assert!(
@@ -631,8 +506,8 @@ mod tests {
         let to = dir.path().join("copy.img");
         std::fs::write(&to, b"an earlier acquisition").expect("write the existing image");
 
-        let collected = Collected::default();
-        acquire_image(&source, &to, &collected, &|| false)
+        let mut passes = 0;
+        acquire_image(&source, &to, |_| passes += 1, &|| false)
             .expect_err("an existing destination must be refused");
 
         assert_eq!(
@@ -640,13 +515,6 @@ mod tests {
             b"an earlier acquisition",
             "the earlier acquisition must survive untouched"
         );
-        assert!(
-            collected
-                .report
-                .lock()
-                .expect("no other thread panicked")
-                .is_none(),
-            "a refused acquisition reports no recovery"
-        );
+        assert_eq!(passes, 0, "a refused acquisition reads nothing");
     }
 }

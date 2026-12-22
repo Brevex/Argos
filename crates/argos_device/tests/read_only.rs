@@ -23,7 +23,10 @@ use std::path::{Path, PathBuf};
 /// Spellings that grant write access, and what each would do to a medium.
 ///
 /// Comment lines are exempt: a doc comment that says a handle is never opened
-/// `GENERIC_WRITE` is the guarantee being described, not a breach of it.
+/// `GENERIC_WRITE` is the guarantee being described, not a breach of it. So is
+/// a file's test module, which plants its fixtures and is in no program. That
+/// it comes last is a lint (`clippy::items_after_test_module`), so nothing
+/// that ships can hide behind it.
 const FORBIDDEN: &[(&str, &str)] = &[
     (".write(true)", "opens a file for writing"),
     (".append(true)", "opens a file for appending"),
@@ -40,6 +43,9 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("fs::remove", "deletes a file or directory"),
     ("fs::create_dir", "creates a directory"),
 ];
+
+/// How the test module at the end of a file starts.
+const TEST_MODULE: [&str; 2] = ["#[cfg(test)]", "mod tests {"];
 
 /// Every `.rs` file under `dir`, recursively.
 fn sources(dir: &Path) -> Vec<PathBuf> {
@@ -72,7 +78,13 @@ fn no_open_in_this_crate_asks_for_write_access() {
     for file in &files {
         let text = fs::read_to_string(file)
             .unwrap_or_else(|e| panic!("reading {} failed: {e}", file.display()));
-        for (number, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        let shipped = lines.windows(2).position(|pair| pair == TEST_MODULE);
+        for (number, line) in lines
+            .iter()
+            .enumerate()
+            .take(shipped.unwrap_or(lines.len()))
+        {
             if line.trim_start().starts_with("//") {
                 continue;
             }

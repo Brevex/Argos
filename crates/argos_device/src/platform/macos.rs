@@ -16,17 +16,20 @@
 //! [`Device::open`](crate::Device::open) rather than guessed at during
 //! enumeration, which must not require the privileges a scan does.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use argos_core::ports::{Geometry, ReadError};
 use argos_core::{Lba, SectorSize};
 
 use crate::class::{self, TrimState};
 use crate::device::DeviceError;
+use crate::disks::{NodeInfo, Overlap, is_own_share};
 use crate::inventory::{DeviceInfo, MountPoint};
 use crate::mount;
 use crate::naming;
@@ -239,13 +242,32 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
     found
 }
 
+/// The mounts that name a device node.
+///
+/// Any other source is a pseudo-filesystem or a share, and belongs to no
+/// medium, exactly as on Linux.
+fn read_mounts() -> Vec<MountPoint> {
+    mount_table()
+        .into_iter()
+        .filter(|mount| mount.point.source.starts_with("/dev"))
+        .map(|mount| mount.point)
+        .collect()
+}
+
+/// One entry of the mount table.
+struct Mount {
+    point: MountPoint,
+    /// Whether the system says it is stored on this machine.
+    is_local: bool,
+}
+
 /// The mount table, via `getfsstat(2)`.
 ///
 /// Called twice on purpose: once with a null buffer to learn the count, then
 /// once to fill. The count can grow between the two calls — someone may mount
 /// a volume — so the second call's return value bounds what is read, never the
 /// first's.
-fn read_mounts() -> Vec<MountPoint> {
+fn mount_table() -> Vec<Mount> {
     // SAFETY: a null buffer with a zero size is the documented way to ask
     // `getfsstat` for the number of mounted filesystems; it writes nothing.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
@@ -274,17 +296,85 @@ fn read_mounts() -> Vec<MountPoint> {
     // is clamped to the capacity allocated above.
     unsafe { buffer.set_len(written) };
 
+    let has = |entry: &libc::statfs, flag: libc::c_int| entry.f_flags & flag.cast_unsigned() != 0;
     buffer
         .iter()
-        .map(|entry| MountPoint {
-            source: PathBuf::from(c_field_to_string(&entry.f_mntfromname)),
-            target: PathBuf::from(c_field_to_string(&entry.f_mntonname)),
-            read_only: entry.f_flags & u32::try_from(libc::MNT_RDONLY).unwrap_or(0) != 0,
+        .map(|entry| Mount {
+            point: MountPoint {
+                source: PathBuf::from(c_field_to_string(&entry.f_mntfromname)),
+                target: PathBuf::from(c_field_to_string(&entry.f_mntonname)),
+                read_only: has(entry, libc::MNT_RDONLY),
+            },
+            is_local: has(entry, libc::MNT_LOCAL),
         })
-        // A source that is not a path is a pseudo-filesystem and belongs to no
-        // medium, exactly as on Linux.
-        .filter(|point| point.source.starts_with("/dev/"))
         .collect()
+}
+
+pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
+    let mut medium = BTreeSet::new();
+    let node = naming::canonical(&source.to_string_lossy());
+    // Reading an attached image changes nothing on the disk its file is on, so
+    // for a medium the image is the end.
+    let mut complete = collect_disks(&node, &mut medium).is_some();
+
+    let mut destination = BTreeSet::new();
+    let mounts = mount_table();
+    let mount = mounts
+        .iter()
+        .filter(|mount| out.starts_with(&mount.point.target))
+        .max_by_key(|mount| mount.point.target.components().count());
+    complete &= match mount {
+        Some(mount) if mount.point.source.starts_with("/dev") => {
+            let node = mount.point.source.to_string_lossy();
+            collect_disks(&node, &mut destination) == Some(Hardware::All)
+        }
+        Some(mount) => !mount.is_local && !is_own_share(&mount.point.source.to_string_lossy()),
+        None => false,
+    };
+    Overlap::between(&medium, &destination, complete)
+}
+
+/// Whether every disk found is a device, or one of them is an attached image.
+#[derive(PartialEq, Eq)]
+enum Hardware {
+    All,
+    Some,
+}
+
+/// Adds the disks under `node` to `disks`. `None` if some are not named.
+fn collect_disks(node: &str, disks: &mut BTreeSet<PathBuf>) -> Option<Hardware> {
+    let info = diskutil(node)?;
+    // An APFS volume is in a container that looks like a disk of its own. The
+    // slices the container is made of are on the real ones.
+    let slices = match &info.stores {
+        None => vec![info],
+        Some(stores) if stores.is_empty() => return None,
+        Some(stores) => stores
+            .iter()
+            .map(|store| diskutil(store).filter(|slice| slice.stores.is_none()))
+            .collect::<Option<_>>()?,
+    };
+    let mut hardware = Hardware::All;
+    for slice in slices {
+        if slice.is_image {
+            hardware = Hardware::Some;
+        }
+        disks.insert(PathBuf::from(format!("/dev/{}", slice.disk)));
+    }
+    Some(hardware)
+}
+
+/// What the system's own disk tool says about `node`.
+///
+/// Nothing else answers this without linking `IOKit`. The path is absolute, so
+/// what runs with this program's privileges is the tool macOS ships.
+fn diskutil(node: &str) -> Option<NodeInfo> {
+    let answer = Command::new("/usr/sbin/diskutil")
+        .args(["info", "-plist", node])
+        .output()
+        .ok()
+        .filter(|answer| answer.status.success())?;
+    NodeInfo::parse(&String::from_utf8_lossy(&answer.stdout))
 }
 
 /// A fixed-size, null-padded C string field as a `String`.

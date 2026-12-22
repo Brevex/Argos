@@ -36,6 +36,15 @@ pub fn windows_physical_drive(index: u32) -> String {
     format!("{WINDOWS_PHYSICAL_DRIVE}{index}")
 }
 
+/// The number of the physical drive a Windows path addresses as a whole.
+#[must_use]
+pub fn windows_drive_index(path: &str) -> Option<u32> {
+    canonical(path)
+        .strip_prefix(&WINDOWS_PHYSICAL_DRIVE.to_ascii_lowercase())?
+        .parse()
+        .ok()
+}
+
 /// What a Windows device path addresses, when it is one Argos understands.
 ///
 /// `None` for anything outside the device namespace — a file path, a UNC
@@ -240,7 +249,7 @@ pub fn linux_whole_disk(path: &str) -> Option<String> {
 mod tests {
     use super::{
         NodeKind, canonical, linux_node_kind, linux_whole_disk, macos_node_kind, macos_raw_path,
-        macos_whole_disk, windows_node_kind, windows_physical_drive,
+        macos_whole_disk, windows_drive_index, windows_node_kind, windows_physical_drive,
     };
 
     #[test]
@@ -269,7 +278,11 @@ mod tests {
         for index in [0_u32, 1, 9, 10, 255] {
             let path = windows_physical_drive(index);
             assert_eq!(windows_node_kind(&path), Some(NodeKind::WholeDisk));
+            assert_eq!(windows_drive_index(&path), Some(index));
         }
+        assert_eq!(windows_drive_index(r"\\?\physicaldrive3"), Some(3));
+        assert_eq!(windows_drive_index(r"\\.\HarddiskVolume3"), None);
+        assert_eq!(windows_drive_index(r"C:\PhysicalDrive3"), None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use argos_core::ByteOffset;
 use argos_core::ports::{ProgressSink, RunState, ScanEvent, Unit};
 use argos_engine::{ScanReport, ScanSession};
 use argos_report::Manifest;
@@ -84,43 +85,51 @@ impl Notice for Console {
     fn warning(&self, text: &str) {
         println!("warning   {text}");
     }
+
+    fn grafted(&self, name: &str, dimensions: (u32, u32), at: ByteOffset) {
+        let (width, height) = dimensions;
+        println!(
+            "  {name}  {width}x{height} entered at medium offset {}",
+            at.get()
+        );
+    }
 }
 
-impl crate::medium::AcquireNotice for Console {
-    fn progress(&self, progress: argos_device::acquire::Progress) {
-        use argos_device::acquire::Progress::{Refined, Swept};
-        match progress {
-            Swept { done, total } => {
-                println!("sweep     {done} of {total} sectors");
-            }
-            Refined { done, total } => {
-                println!("refine    {done} of {total} sectors the sweep could not read");
-            }
+/// How far a pass of an acquisition has got.
+pub fn acquiring(progress: argos_device::acquire::Progress) {
+    use argos_device::acquire::Progress::{Refined, Swept};
+    match progress {
+        Swept { done, total } => {
+            println!("sweep     {done} of {total} sectors");
+        }
+        Refined { done, total } => {
+            println!("refine    {done} of {total} sectors the sweep could not read");
         }
     }
+}
 
-    fn finished(&self, report: &argos_device::acquire::Report) {
-        println!(
-            "acquired  {} of {} sectors",
-            report.recovered_sectors(),
-            report.sector_count()
-        );
-        if report.is_complete() {
-            println!("image     every sector was read");
-            return;
-        }
-        // Named individually, because these are the ranges where the image
-        // holds zeroes that were never on the medium. A scan of the image
-        // reports them as unreadable, and nothing is ever recovered from them
-        // (A-CONFIDENCE-HONEST).
-        println!(
-            "damage    {} unreadable runs are zero-filled placeholders in the image, never \
-             read data",
-            report.unreadable().len()
-        );
-        for range in report.unreadable() {
-            println!("          {range}");
-        }
+/// What an acquisition recovered, and exactly what it did not.
+pub fn acquired(report: &argos_device::acquire::Report) {
+    println!(
+        "acquired  {} of {} sectors",
+        report.recovered_sectors(),
+        report.sector_count()
+    );
+    if report.is_complete() {
+        println!("image     every sector was read");
+        return;
+    }
+    // Named individually, because these are the ranges where the image holds
+    // zeroes that were never on the medium. A scan of the image reports them as
+    // unreadable, and nothing is ever recovered from them
+    // (A-CONFIDENCE-HONEST).
+    println!(
+        "damage    {} unreadable runs are zero-filled placeholders in the image, never \
+         read data",
+        report.unreadable().len()
+    );
+    for range in report.unreadable() {
+        println!("          {range}");
     }
 }
 
