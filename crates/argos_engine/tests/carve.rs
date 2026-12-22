@@ -355,6 +355,44 @@ fn restart_markers_out_of_order_break_the_scan() {
     assert!(!outcome.is_complete());
 }
 
+/// Any marker may have fill before it, and an erased area reads like nothing
+/// else. It counts only when the image goes on behind it.
+#[test]
+fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
+    const FILL: [u8; 5] = [0xFF; 5];
+    const INTERVAL: u16 = 128;
+    let image = photo_jpeg_with_restarts(256, 128, 0x2468_ACE0_1357_9BDF, INTERVAL);
+    let restart = marker(&image, 0xD0);
+    let end = image.len() - 2;
+
+    let filled = [
+        &image[..restart],
+        &FILL,
+        &image[restart..end],
+        &FILL,
+        &image[end..],
+    ]
+    .concat();
+    let outcome = scan(&filled);
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(outcome.end.get(), filled.len() as u64);
+
+    let half = image.len() / 2;
+    let outcome = scan(&[&image[..half], &[0xFF; 4096]].concat());
+    assert_eq!(outcome.stop, ScanStop::Broke);
+    assert_eq!(outcome.end.get(), half as u64 + 2, "the marker it leads to");
+
+    // What follows the restart marker breaks it, and not by a marker.
+    let foreign = Disk::noisy(4096, 0x1357_9BDF_2468_ACE0).into_bytes();
+    let foreign: Vec<u8> = foreign.iter().map(|byte| byte & 0x7F).collect();
+    let [bare, filled] = [&[][..], &FILL].map(|fill| {
+        let begins = [&image[..restart], fill, &image[restart..restart + 2]].concat();
+        scan(&[&begins, foreign.as_slice()].concat())
+    });
+    assert_eq!(bare.mcus_decoded / u32::from(INTERVAL), 1, "{bare:?}");
+    assert_eq!(filled.end.get(), bare.end.get() + FILL.len() as u64);
+}
+
 /// "This cannot be checked" and "this is not an image" are different answers.
 #[test]
 fn a_progressive_frame_is_reported_unsupported_not_guessed_at() {

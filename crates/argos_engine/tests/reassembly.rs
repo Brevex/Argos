@@ -101,6 +101,16 @@ fn an_n_fragment_image_is_reassembled_by_the_graph_walk() {
     assert_whole(walk(&layout, &[]), &layout);
 }
 
+/// A memory card can give back `0xFF` for all it has erased. Behind a piece of
+/// an image that reads as fill before a marker, however much of it there is.
+#[test]
+fn an_erased_area_behind_a_piece_is_no_part_of_it() {
+    let mut layout = fragmented(64 * BLOCK, &photograph(), &[4 * BLOCK, 40 * BLOCK], BLOCK);
+    layout.disk[5 * BLOCK..40 * BLOCK].fill(0xFF);
+    assert_whole(across_a_gap(&layout, Limits::default()), &layout);
+    assert_whole(walk(&layout, &[]), &layout);
+}
+
 #[test]
 fn reassembly_never_claims_an_image_that_is_not_there() {
     let image = photograph()[..2 * BLOCK].to_vec();

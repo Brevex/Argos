@@ -391,6 +391,10 @@ decides whether the results are evidence:
   decoder confirms.
 - **Progress is MCUs decoded**, never a stream position. Garbage fails on the first Huffman code
   outside the table, so progress cannot be inflated.
+- **An image breaks off where the marker begins that ends its data.** Fill bytes (`0xFF`) before that
+  marker are no part of it. A memory card can give back `0xFF` for all it has erased, so a piece may
+  have megabytes of them behind it, and counting them would put the break far from the splice. An
+  image that is whole holds the fill before its own markers.
 - The decode is **resumed, not repeated**. Both searches ask one question thousands of times over:
   given the path so far, how far does appending these bytes carry the decoder? Decoding the path
   from `SOI` each time makes the answer cost the path rather than the candidate — linear in a

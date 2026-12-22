@@ -748,6 +748,8 @@ struct BitReader<'a, 'b, R> {
     /// counted.
     clean: u32,
     halt: Halt,
+    /// Fill bytes in the marker that ended the data.
+    fill: u64,
 }
 
 impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
@@ -761,6 +763,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             // A cursor is taken settled, with no whole byte to hand back.
             clean: 0,
             halt: cursor.halt,
+            fill: 0,
         }
     }
 
@@ -801,18 +804,31 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         if self.halt != Halt::None {
             return Ok(None);
         }
-        // `0xFF` introduces either stuffing, fill bytes, or a marker.
-        let code = match self.bytes.next()? {
-            Some(0xFF) => jpeg::marker_code(self.bytes)?,
+        match self.bytes.next()? {
+            // It introduces either stuffing, fill bytes, or a marker.
+            Some(0xFF) => {}
             Some(byte) => return Ok(Some(byte)),
-            None => None,
-        };
-        self.halt = match code {
-            Some(0x00) => return Ok(Some(0xFF)),
-            Some(code) => Halt::Marker(code),
-            None => Halt::Ended,
-        };
+            None => {
+                self.halt = Halt::Ended;
+                return Ok(None);
+            }
+        }
+        let second = self.bytes.pos();
+        let code = jpeg::marker_code(self.bytes)?;
+        if code == Some(0x00) {
+            return Ok(Some(0xFF));
+        }
+        self.end(code, second);
         Ok(None)
+    }
+
+    /// Notes the marker that ended the data and was just read. Without fill,
+    /// its second byte was at `second` and its last.
+    // Out of line, because inlined it slows the loop that reads the bytes.
+    #[inline(never)]
+    fn end(&mut self, code: Option<u8>, second: u64) {
+        self.halt = code.map_or(Halt::Ended, Halt::Marker);
+        self.fill = self.bytes.pos().saturating_sub(second + 1);
     }
 
     /// One bit, most significant first; `None` once the data ends.
@@ -915,7 +931,9 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             // Nothing has ended the data yet, so the next bytes must be the
             // marker.
             self.align();
-            self.halt = jpeg::marker(self.bytes)?.map_or(Halt::Ended, Halt::Marker);
+            let second = self.bytes.pos() + 1;
+            let code = jpeg::marker(self.bytes)?;
+            self.end(code, second);
         }
         Ok(match self.halt {
             Halt::Marker(code) => Some(code),
@@ -927,6 +945,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     fn resume(&mut self) {
         if matches!(self.halt, Halt::Marker(_)) {
             self.halt = Halt::None;
+            self.fill = 0;
         }
         self.align();
     }
@@ -969,46 +988,26 @@ fn decode_scan<R: Read + Seek>(
     // MCU the predictors and the bits describe a block that is half read.
     let mut snapshot: Option<Snapshot> = None;
 
-    let outcome =
-        |reader: &BitReader<'_, '_, R>, decoded, seam_mcus, settled: Option<Snapshot>, stop| {
-            ScanOutcome {
-                mcus_decoded: decoded,
-                mcus_required: geometry.total,
-                mcus_across: geometry.across,
-                mcu_rows: geometry.rows,
-                mcu_columns: geometry.columns,
-                restart_interval,
-                width,
-                height,
-                seam_mcus,
-                seams,
-                end: ByteOffset::new(reader.bytes.pos()),
-                settled: ByteOffset::new(settled.map_or_else(|| reader.bytes.pos(), |at| at.at)),
-                stop,
-            }
-        };
-
-    while decoded < geometry.total {
+    let stop = loop {
+        if decoded >= geometry.total {
+            // Every MCU accounted for; the frame must now end.
+            reader.align();
+            break match reader.marker()? {
+                Some(jpeg::EOI) => ScanStop::Complete,
+                // A `DNL` segment may follow by the letter of T.81, and a frame
+                // that needs one has stated its height already.
+                _ => ScanStop::Broke,
+            };
+        }
         if restart_interval > 0
             && decoded > 0
             && decoded.is_multiple_of(u32::from(restart_interval))
         {
-            reader.align();
-            let Some(code) = reader.marker()? else {
-                reader.settle();
-                return Ok((
-                    outcome(&reader, decoded, seam_mcus, snapshot, ScanStop::Broke),
-                    snapshot,
-                ));
-            };
             // They run RST0 to RST7 in order. A stream that skips one is not
             // this scan.
-            if !(jpeg::RST0..=jpeg::RST7).contains(&code) || code - jpeg::RST0 != expected_restart {
-                reader.settle();
-                return Ok((
-                    outcome(&reader, decoded, seam_mcus, snapshot, ScanStop::Broke),
-                    snapshot,
-                ));
+            reader.align();
+            if reader.marker()? != Some(jpeg::RST0 + expected_restart) {
+                break ScanStop::Broke;
             }
             expected_restart = (expected_restart + 1) % 8;
             predictors = [0_i32; MAX_COMPONENTS];
@@ -1016,11 +1015,7 @@ fn decode_scan<R: Read + Seek>(
         }
 
         if !decode_mcu(&mut reader, scan, tables, &mut predictors)? {
-            reader.settle();
-            return Ok((
-                outcome(&reader, decoded, seam_mcus, snapshot, ScanStop::Broke),
-                snapshot,
-            ));
+            break ScanStop::Broke;
         }
         decoded += 1;
         reader.settle();
@@ -1040,21 +1035,32 @@ fn decode_scan<R: Read + Seek>(
             seam_mcus[crossed] = decoded;
             crossed += 1;
         }
-    }
-
-    // Every MCU accounted for; the frame must now end.
-    reader.align();
-    let stop = match reader.marker()? {
-        Some(jpeg::EOI) => ScanStop::Complete,
-        // A `DNL` segment may follow by the letter of T.81, and a frame that
-        // needs one has stated its height already.
-        _ => ScanStop::Broke,
     };
+
     reader.settle();
-    Ok((
-        outcome(&reader, decoded, seam_mcus, snapshot, stop),
-        snapshot,
-    ))
+    let at = reader.bytes.pos();
+    let end = match stop {
+        ScanStop::Complete => at,
+        // An erased area reads as fill. Behind a scan that broke off, it is no
+        // more a part of the image than the marker it leads to.
+        ScanStop::Broke | ScanStop::Unsupported => at - reader.fill,
+    };
+    let outcome = ScanOutcome {
+        mcus_decoded: decoded,
+        mcus_required: geometry.total,
+        mcus_across: geometry.across,
+        mcu_rows: geometry.rows,
+        mcu_columns: geometry.columns,
+        restart_interval,
+        width,
+        height,
+        seam_mcus,
+        seams,
+        end: ByteOffset::new(end),
+        settled: ByteOffset::new(snapshot.map_or(end, |last| last.at)),
+        stop,
+    };
+    Ok((outcome, snapshot))
 }
 
 /// Decodes one minimum coded unit; `false` when the data is not one.
