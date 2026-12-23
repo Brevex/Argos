@@ -17,8 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 
-use crate::fs::apfs::fletcher64;
-
 /// Sector size every builder addresses in.
 pub const SECTOR: usize = 512;
 
@@ -1684,216 +1682,613 @@ pub fn exfat_checksum(set: &[[u8; 32]]) -> u16 {
 /// Bytes per block in APFS fixtures.
 pub const APFS_BLOCK: usize = 4096;
 
-/// An APFS container of `len` bytes whose previous checkpoint still describes
-/// `file`, deleted in the newest one.
+/// First offset the content of a file may have. Before it there is room for the
+/// superblocks and for 119 more objects.
+pub const APFS_DATA_AT: usize = 128 * APFS_BLOCK;
+
+/// Number of the first volume of a container. The others follow it.
+pub const APFS_VOLUME: u64 = 1026;
+
+/// When the files of the fixtures were made and written, in nanoseconds from
+/// the Unix epoch.
+pub const APFS_CREATED: u64 = 1_700_000_000_123_456_789;
+pub const APFS_WRITTEN: u64 = 1_700_000_500_000_000_000;
+
+/// Blocks of the ring of superblocks, which begins behind the first block. A
+/// checkpoint takes two of them, so there is room for four.
+const APFS_RING: usize = 8;
+
+/// Most records of a map's node, and most children of any. A few files make deep
+/// trees this way.
+const APFS_FANOUT: usize = 3;
+
+/// What an object is, with how it is stored: one that never moves has the number
+/// of its block, and one that lives in memory is only stored at a checkpoint.
+const APFS_STAYS: u32 = 0x4000_0000;
+const APFS_CONTAINER: u32 = 0x8000_0001;
+const APFS_CHECKPOINT: u32 = APFS_STAYS | 0xC;
+const APFS_MAP: u32 = 0xB;
+const APFS_SUPERBLOCK: u32 = 0xD;
+const APFS_FILES: u32 = 0xE;
+
+/// A record of a tree: its key, and what it has.
+type ApfsRecord = (Vec<u8>, Vec<u8>);
+
+/// A file, as a leaf of an APFS volume describes it.
+#[derive(Clone, Debug)]
+pub struct ApfsFile {
+    /// Number of its inode.
+    pub number: u64,
+    /// When it was made.
+    pub made: u64,
+    pub name: String,
+    pub size: u64,
+    /// Bytes of all its blocks.
+    pub allotted: u64,
+    /// How many names it has. It keeps its inode until nothing has it open.
+    pub links: u32,
+    /// The number its extents are listed under. A copy can share them.
+    pub stream: u64,
+    pub extents: Vec<ApfsExtent>,
+    /// Whether these are only extents, whose inode is in another leaf.
+    pub is_rest: bool,
+}
+
+impl ApfsFile {
+    /// The file as two leaves describe it, of which the second begins with
+    /// extent `index`.
+    #[must_use]
+    pub fn split(&self, index: usize) -> (Self, Self) {
+        let (mut first, mut rest) = (self.clone(), self.clone());
+        rest.extents = first.extents.split_off(index);
+        rest.is_rest = true;
+        (first, rest)
+    }
+
+    fn records(&self) -> Vec<ApfsRecord> {
+        let mut records = Vec::new();
+        if !self.is_rest {
+            let mut inode = apfs_inode(&self.name, 0o100_644, self.links);
+            put(&mut inode, 8, &self.stream.to_le_bytes());
+            put(&mut inode, 16, &self.made.to_le_bytes());
+            put(&mut inode, 24, &APFS_WRITTEN.to_le_bytes());
+            // The second extended field: the stream, behind the name.
+            inode[92] = 2;
+            put(&mut inode, 100, &[8, 0x20, 40, 0]);
+            inode.extend(self.size.to_le_bytes());
+            inode.extend(self.allotted.to_le_bytes());
+            inode.extend([0; 24]);
+            records.push((apfs_key(3, self.number), inode));
+            records.push((apfs_key(6, self.stream), 1_u32.to_le_bytes().to_vec()));
+        }
+        for extent in &self.extents {
+            let mut key = apfs_key(8, self.stream);
+            key.extend(extent.at.to_le_bytes());
+            let len = extent.len | u64::from(extent.flags) << 56;
+            let value = [len, extent.block, extent.key].map(u64::to_le_bytes);
+            records.push((key, value.concat()));
+        }
+        records
+    }
+}
+
+/// An extent of an [`ApfsFile`].
+#[derive(Clone, Copy, Debug)]
+pub struct ApfsExtent {
+    /// Where in the file it begins.
+    pub at: u64,
+    pub len: u64,
+    /// Its first block, or zero for a hole.
+    pub block: u64,
+    /// Whether it is encrypted, or allotted and not written. Zero is neither.
+    pub flags: u8,
+    /// Number of the key it is encrypted with.
+    pub key: u64,
+}
+
+/// The first part of a record's key: its kind, and the number it is about.
+fn apfs_key(kind: u64, number: u64) -> Vec<u8> {
+    (kind << 60 | number).to_le_bytes().to_vec()
+}
+
+/// An inode with a name and room for a second extended field.
+fn apfs_inode(name: &str, mode: u16, links: u32) -> Vec<u8> {
+    let mut inode = vec![0; 104];
+    put(&mut inode, 0, &2_u64.to_le_bytes());
+    put(&mut inode, 56, &links.to_le_bytes());
+    put(&mut inode, 80, &mode.to_le_bytes());
+    inode[92] = 1;
+    let len = name.len() as u16 + 1;
+    put(&mut inode, 96, &[4, 2]);
+    put(&mut inode, 98, &len.to_le_bytes());
+    inode.extend(name.as_bytes());
+    // It ends in a zero, and each field takes a multiple of eight bytes.
+    inode.resize(inode.len() + 8 - name.len() % 8, 0);
+    inode
+}
+
+/// The root folder with entries for `files`, which the first leaf has.
+fn apfs_folder(files: &[&ApfsFile]) -> Vec<ApfsRecord> {
+    let mut folder = apfs_inode("root", 0o040_755, files.len() as u32);
+    // One extended field less moves the name to where the second would be.
+    folder.drain(100..104);
+    let mut records = vec![(apfs_key(3, 2), folder)];
+    for file in files.iter().filter(|file| file.links > 0 && !file.is_rest) {
+        let mut key = apfs_key(9, 2);
+        // The highest bits have a hash, for the order of the entries.
+        key.extend(((file.name.len() as u32 + 1) | 0x5A5A_5400).to_le_bytes());
+        key.extend(file.name.as_bytes());
+        key.push(0);
+        let mut entry = file.number.to_le_bytes().to_vec();
+        entry.extend(APFS_WRITTEN.to_le_bytes());
+        entry.extend(8_u16.to_le_bytes());
+        records.push((key, entry));
+    }
+    records
+}
+
+/// The number of the root of `volume`'s tree of files. Those of its other nodes
+/// follow. They are as small as in a container that is in use, so each of them
+/// could be the number of a block as well.
+fn apfs_root(volume: u64) -> u64 {
+    (volume - APFS_VOLUME + 1) * 0x1000
+}
+
+/// A node of a tree of files.
+#[derive(Clone, Debug)]
+struct ApfsNode {
+    /// All of it behind the header.
+    content: Vec<u8>,
+    transaction: u64,
+    block: u64,
+    /// Whether a snapshot has it.
+    is_kept: bool,
+}
+
+/// What a volume holds in the running transaction.
+#[derive(Clone, Debug, Default)]
+struct ApfsVolume {
+    /// The nodes of its tree, by number.
+    nodes: BTreeMap<u64, ApfsNode>,
+    /// The numbers of the leaves among them, in order.
+    leaves: Vec<u64>,
+    /// What its map has besides: the nodes that only snapshots need.
+    kept: Vec<ApfsRecord>,
+    map: ApfsMap,
+    /// Where its superblock was written, and by which transaction.
+    superblock: Option<(u64, u64)>,
+}
+
+/// A map as it was written last.
+#[derive(Clone, Debug, Default)]
+struct ApfsMap {
+    /// Its nodes, by what is behind the header, with the block of each.
+    nodes: Vec<(Vec<u8>, u64)>,
+    block: u64,
+}
+
+/// An APFS container under construction.
+///
+/// It writes as APFS does. A changed node goes to a free block, and one that
+/// stays as it is belongs to the next checkpoint as well.
+#[derive(Clone, Debug)]
+pub struct ApfsContainer {
+    bytes: Vec<u8>,
+    identity: u8,
+    transaction: u64,
+    /// Number of the next inode.
+    next: u64,
+    volumes: BTreeMap<u64, ApfsVolume>,
+    /// The map that says where the superblocks of the volumes are.
+    map: ApfsMap,
+    checkpoints: usize,
+    /// Where every object lies that was written, and the first free block.
+    objects: Vec<usize>,
+    free: usize,
+}
+
+impl ApfsContainer {
+    /// A container of `len` bytes, with one volume that has no files.
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        assert!(len > APFS_DATA_AT, "{len} bytes have no room for a file");
+        let volumes = [(APFS_VOLUME, ApfsVolume::default())];
+        Self {
+            bytes: vec![0; len],
+            identity: 1,
+            transaction: 1,
+            next: 16,
+            volumes: volumes.into(),
+            map: ApfsMap::default(),
+            checkpoints: 0,
+            objects: Vec::new(),
+            free: 1 + APFS_RING,
+        }
+    }
+
+    /// The same bytes after another container was made in them. It leaves the
+    /// blocks alone that were in use.
+    #[must_use]
+    pub fn formatted(self) -> Self {
+        Self {
+            identity: self.identity + 1,
+            free: self.free,
+            bytes: self.bytes,
+            ..Self::new(APFS_DATA_AT + 1)
+        }
+    }
+
+    /// Writes the content of `plan` where it says, as a file made now. No volume
+    /// has it yet.
+    pub fn add(&mut self, plan: &FilePlan) -> ApfsFile {
+        let mut at = 0;
+        let extents = plan.parts.iter().map(|&(offset, len)| {
+            assert!(offset >= APFS_DATA_AT, "{offset} is where the trees are");
+            put(&mut self.bytes, offset, &plan.content[at..at + len]);
+            let extent = ApfsExtent {
+                at: at as u64,
+                // Whole blocks are allotted, also to a file that ends in one.
+                len: len.next_multiple_of(APFS_BLOCK) as u64,
+                block: (offset / APFS_BLOCK) as u64,
+                flags: 0,
+                key: 0,
+            };
+            at += len;
+            extent
+        });
+        let extents: Vec<_> = extents.collect();
+        self.next += 1;
+        ApfsFile {
+            number: self.next - 1,
+            made: APFS_CREATED,
+            name: plan.name.clone(),
+            size: plan.content.len() as u64,
+            allotted: extents.iter().map(|extent| extent.len).sum(),
+            links: 1,
+            stream: self.next - 1,
+            extents,
+            is_rest: false,
+        }
+    }
+
+    /// Makes the files in `leaves` all that `volume` has, which begins to be if
+    /// it is not there. A node that stays as it was is not written again.
+    pub fn write(&mut self, volume: u64, leaves: &[&[&ApfsFile]]) {
+        let mut held = self.volumes.remove(&volume).unwrap_or_default();
+        let mut before = std::mem::take(&mut held.nodes);
+        held.leaves.clear();
+        let mut children: Vec<ApfsRecord> = Vec::new();
+        let mut level = 0;
+        loop {
+            let nodes: Vec<Vec<ApfsRecord>> = if level == 0 {
+                let first = apfs_folder(leaves[0]).into_iter();
+                let records = |files: &&[&ApfsFile]| {
+                    let records = files.iter().flat_map(|file| file.records());
+                    records.collect::<Vec<_>>()
+                };
+                let mut nodes: Vec<_> = leaves.iter().map(records).collect();
+                nodes[0].splice(0..0, first);
+                nodes
+            } else {
+                children.chunks(APFS_FANOUT).map(<[_]>::to_vec).collect()
+            };
+            children.clear();
+            let is_root = nodes.len() == 1;
+            for (index, records) in nodes.iter().enumerate() {
+                // The root keeps its number, and so does any node at its place.
+                let place = if is_root {
+                    0
+                } else {
+                    level * 0x100 + 1 + index
+                };
+                let number = apfs_root(volume) + place as u64;
+                let content = apfs_node(level, is_root, false, records);
+                let node = match before.remove(&number) {
+                    Some(node) if node.content == content => node,
+                    old => {
+                        held.kept.extend(old.and_then(|node| node.kept(number)));
+                        let kind = if is_root { 2 } else { 3 };
+                        ApfsNode {
+                            block: self.write_object(Some(number), [kind, APFS_FILES], &content),
+                            transaction: self.transaction,
+                            content,
+                            is_kept: false,
+                        }
+                    }
+                };
+                held.nodes.insert(number, node);
+                if level == 0 {
+                    held.leaves.push(number);
+                }
+                children.push((records[0].0.clone(), number.to_le_bytes().to_vec()));
+            }
+            if is_root {
+                break;
+            }
+            level += 1;
+        }
+        // The map does not say that nothing leads to these any more.
+        for (number, node) in before {
+            held.kept.extend(node.kept(number));
+        }
+        self.volumes.insert(volume, held);
+    }
+
+    /// Makes a snapshot of `volume` as it is.
+    pub fn snapshot(&mut self, volume: u64) {
+        let volume = self.volumes.get_mut(&volume).expect("a volume");
+        volume
+            .nodes
+            .values_mut()
+            .for_each(|node| node.is_kept = true);
+    }
+
+    /// Deletes `volume`.
+    pub fn remove(&mut self, volume: u64) {
+        self.volumes.remove(&volume).expect("a volume");
+    }
+
+    /// Ends the transaction: writes the maps that changed, the superblocks of
+    /// their volumes, and a checkpoint with that of the container.
+    pub fn commit(&mut self) {
+        let mut superblocks = Vec::new();
+        for (number, mut volume) in std::mem::take(&mut self.volumes) {
+            let nodes = volume.nodes.iter();
+            let mut entries: Vec<_> = nodes
+                .map(|(number, node)| apfs_entry(*number, node.transaction, node.block))
+                .chain(volume.kept.iter().cloned())
+                .collect();
+            let has_changed = self.write_map(&mut volume.map, &mut entries);
+            if has_changed || volume.superblock.is_none() {
+                let mut superblock = vec![0; APFS_BLOCK - 32];
+                put(&mut superblock, 0, b"APSB");
+                put(&mut superblock, 96, &volume.map.block.to_le_bytes());
+                put(&mut superblock, 104, &apfs_root(number).to_le_bytes());
+                // It is not encrypted.
+                put(&mut superblock, 232, &1_u64.to_le_bytes());
+                let block = self.write_object(Some(number), [APFS_SUPERBLOCK, 0], &superblock);
+                volume.superblock = Some((block, self.transaction));
+            }
+            let (block, transaction) = volume.superblock.expect("written above");
+            superblocks.push(apfs_entry(number, transaction, block));
+            self.volumes.insert(number, volume);
+        }
+        let mut map = std::mem::take(&mut self.map);
+        self.write_map(&mut map, &mut superblocks);
+        self.map = map;
+
+        let first = self.checkpoints * 2 % APFS_RING;
+        let mut superblock = vec![0; APFS_BLOCK - 32];
+        let blocks = (self.bytes.len() / APFS_BLOCK) as u64;
+        put(&mut superblock, 0, b"NXSB");
+        put(&mut superblock, 4, &(APFS_BLOCK as u32).to_le_bytes());
+        put(&mut superblock, 8, &blocks.to_le_bytes());
+        put(&mut superblock, 40, &[self.identity; 16]);
+        put(&mut superblock, 72, &(APFS_RING as u32).to_le_bytes());
+        put(&mut superblock, 80, &1_u64.to_le_bytes());
+        put(&mut superblock, 104, &(first as u32).to_le_bytes());
+        put(&mut superblock, 108, &2_u32.to_le_bytes());
+        put(&mut superblock, 128, &self.map.block.to_le_bytes());
+        for (index, number) in self.volumes.keys().enumerate() {
+            put(&mut superblock, 152 + index * 8, &number.to_le_bytes());
+        }
+        self.write_object_at(1 + first, None, [APFS_CHECKPOINT, 0], &[]);
+        self.write_object_at(2 + first, Some(1), [APFS_CONTAINER, 0], &superblock);
+        self.checkpoints += 1;
+        self.transaction += 1;
+    }
+
+    /// Writes `map` again with `entries`, except for the nodes that stay as they
+    /// were, and says whether there are any others.
+    fn write_map(&mut self, map: &mut ApfsMap, entries: &mut Vec<ApfsRecord>) -> bool {
+        // The bytes of a number are in the wrong order to sort by.
+        entries.sort_by_key(|(key, _)| {
+            let (parts, _) = key.as_chunks::<8>();
+            (u64::from_le_bytes(parts[0]), u64::from_le_bytes(parts[1]))
+        });
+        let mut written = Vec::new();
+        let mut children = std::mem::take(entries);
+        for level in 0.. {
+            let nodes: Vec<Vec<ApfsRecord>> = if children.is_empty() {
+                vec![Vec::new()]
+            } else {
+                children.chunks(APFS_FANOUT).map(<[_]>::to_vec).collect()
+            };
+            children.clear();
+            let is_root = nodes.len() == 1;
+            for records in &nodes {
+                let content = apfs_node(level, is_root, true, records);
+                let same = map.nodes.iter().find(|(before, _)| *before == content);
+                let kind = APFS_STAYS | if is_root { 2 } else { 3 };
+                let block = match same {
+                    Some(&(_, block)) => block,
+                    None => self.write_object(None, [kind, APFS_MAP], &content),
+                };
+                written.push((content, block));
+                let first = records
+                    .first()
+                    .map_or_else(Vec::new, |(key, _)| key.clone());
+                children.push((first, block.to_le_bytes().to_vec()));
+            }
+            if is_root {
+                break;
+            }
+        }
+        let root = |map: &ApfsMap| map.nodes.last().map(|&(_, block)| block);
+        let before = root(map);
+        map.nodes = written;
+        let has_changed = root(map) != before;
+        if has_changed {
+            let mut object = vec![0; 24];
+            let root = map.nodes[map.nodes.len() - 1].1;
+            put(&mut object, 16, &root.to_le_bytes());
+            map.block = self.write_object(None, [APFS_STAYS | APFS_MAP, 0], &object);
+        }
+        has_changed
+    }
+
+    /// Writes an object to the next free block, and returns that.
+    fn write_object(&mut self, number: Option<u64>, kinds: [u32; 2], content: &[u8]) -> u64 {
+        let block = self.free;
+        assert!(
+            block * APFS_BLOCK < APFS_DATA_AT,
+            "no room for more objects"
+        );
+        self.free += 1;
+        self.write_object_at(block, number, kinds, content);
+        block as u64
+    }
+
+    /// Writes an object, given from behind its header. Without a number of its
+    /// own it has that of its block. `kinds` are what it is, and what the tree
+    /// holds that it is a node of.
+    fn write_object_at(
+        &mut self,
+        block: usize,
+        number: Option<u64>,
+        kinds: [u32; 2],
+        content: &[u8],
+    ) {
+        let number = number.unwrap_or(block as u64);
+        let mut object = vec![0; 32];
+        put(&mut object, 8, &number.to_le_bytes());
+        put(&mut object, 16, &self.transaction.to_le_bytes());
+        put(&mut object, 24, &kinds.map(u32::to_le_bytes).concat());
+        object.extend(content);
+        object.resize(APFS_BLOCK, 0);
+        let at = block * APFS_BLOCK;
+        put(&mut self.bytes, at, &object);
+        apfs_reseal(&mut self.bytes, at);
+        self.objects.push(at);
+    }
+
+    /// Where the leaves of `volume` lie.
+    #[must_use]
+    pub fn leaves(&self, volume: u64) -> Vec<usize> {
+        let volume = &self.volumes[&volume];
+        let blocks = volume.leaves.iter().map(|leaf| volume.nodes[leaf].block);
+        blocks.map(|block| block as usize * APFS_BLOCK).collect()
+    }
+
+    /// Where the nodes of the map of `volume` lie, the root last.
+    #[must_use]
+    pub fn map_nodes(&self, volume: u64) -> Vec<usize> {
+        let nodes = self.volumes[&volume].map.nodes.iter();
+        nodes
+            .map(|(_, block)| *block as usize * APFS_BLOCK)
+            .collect()
+    }
+
+    /// Where every object was written, in turn.
+    #[must_use]
+    pub fn objects(&self) -> &[usize] {
+        &self.objects
+    }
+
+    /// Where the superblocks of the last checkpoints lie, the newest last.
+    #[must_use]
+    pub fn superblocks(&self) -> Vec<usize> {
+        let last = self.checkpoints.saturating_sub(APFS_RING / 2)..self.checkpoints;
+        last.map(|index| (2 + index * 2 % APFS_RING) * APFS_BLOCK)
+            .collect()
+    }
+
+    /// The container as it is after it was unmounted: its first block has a copy
+    /// of the last superblock.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let last = self.superblocks().pop().expect("a checkpoint");
+        self.bytes.copy_within(last..last + APFS_BLOCK, 0);
+        self.bytes
+    }
+}
+
+impl ApfsNode {
+    /// The entry that a map keeps of a node which has changed, for a snapshot.
+    fn kept(&self, number: u64) -> Option<ApfsRecord> {
+        let entry = apfs_entry(number, self.transaction, self.block);
+        self.is_kept.then_some(entry)
+    }
+}
+
+/// An entry of a map: where the object with this number is, from a transaction
+/// on.
+fn apfs_entry(number: u64, transaction: u64, block: u64) -> ApfsRecord {
+    let key = [number, transaction].map(u64::to_le_bytes).concat();
+    let mut value = vec![0; 4];
+    value.extend((APFS_BLOCK as u32).to_le_bytes());
+    value.extend(block.to_le_bytes());
+    (key, value)
+}
+
+/// A node with `records`, from behind its header. They grow from its front, and
+/// what they have from its end. When all have one size, the table that says
+/// where they are leaves that out.
+fn apfs_node(level: usize, is_root: bool, is_fixed: bool, records: &[ApfsRecord]) -> Vec<u8> {
+    let flags = u16::from(is_root) | u16::from(level == 0) << 1 | u16::from(is_fixed) << 2;
+    let entry_bytes = if is_fixed { 4 } else { 8 };
+    // There is room for two more in the table.
+    let table = (records.len() + 2) * entry_bytes;
+    let mut node = vec![0; APFS_BLOCK];
+    put(&mut node, 32, &flags.to_le_bytes());
+    put(&mut node, 34, &(level as u16).to_le_bytes());
+    put(&mut node, 36, &(records.len() as u32).to_le_bytes());
+    put(&mut node, 42, &(table as u16).to_le_bytes());
+    let keys = 56 + table;
+    let end = APFS_BLOCK - if is_root { 40 } else { 0 };
+    let (mut key_at, mut value_at) = (0, 0);
+    for (index, (key, value)) in records.iter().enumerate() {
+        value_at += value.len();
+        assert!(
+            keys + key_at + key.len() + value_at <= end,
+            "{} records do not fit a node",
+            records.len()
+        );
+        let entry = if is_fixed {
+            vec![key_at, value_at]
+        } else {
+            vec![key_at, key.len(), value_at, value.len()]
+        };
+        let entry: Vec<u8> = entry
+            .into_iter()
+            .flat_map(|field| (field as u16).to_le_bytes())
+            .collect();
+        put(&mut node, 56 + index * entry_bytes, &entry);
+        put(&mut node, keys + key_at, key);
+        put(&mut node, end - value_at, value);
+        key_at += key.len();
+    }
+    node.split_off(32)
+}
+
+/// An APFS container of `len` bytes whose last transaction deleted `file`.
 #[must_use]
 pub fn apfs_container(len: usize, file: &FilePlan) -> Vec<u8> {
-    // Block layout: 0 newest NXSB, 1 descriptor NXSB (older xid),
-    // 2 omap(new) 3 omap-root(new) 4 volume(new) 5 fs-tree(new),
-    // 6 omap(old) 7 omap-root(old) 8 volume(old) 9 fs-tree(old).
-    assert!(
-        len >= 16 * APFS_BLOCK,
-        "apfs fixture needs at least {} bytes, got {len}",
-        16 * APFS_BLOCK
-    );
-    let blocks = (len / APFS_BLOCK) as u64;
-    let content_block = (file.offset() / APFS_BLOCK) as u64;
-
-    let newest = apfs_nxsb(blocks, 2, 2, 100, 1, 1);
-    let older = apfs_nxsb(blocks, 6, 20, 99, 1, 1);
-
-    let inode = 100_u64;
-    let live_tree = apfs_fs_tree(&[]);
-    let past_tree = apfs_fs_tree(&[FsRecord {
-        inode,
-        name: file.name.clone(),
-        size: file.content.len() as u64,
-        extent_block: content_block,
-        extent_len: file.content.len() as u64,
-    }]);
-
-    let image = Image::new(len)
-        .with(0, &newest)
-        .with(APFS_BLOCK, &older)
-        .with(2 * APFS_BLOCK, &apfs_omap(3))
-        .with(3 * APFS_BLOCK, &apfs_omap_root(2, 4))
-        .with(4 * APFS_BLOCK, &apfs_volume(5))
-        .with(5 * APFS_BLOCK, &live_tree)
-        .with(6 * APFS_BLOCK, &apfs_omap(7))
-        .with(7 * APFS_BLOCK, &apfs_omap_root(20, 8))
-        .with(8 * APFS_BLOCK, &apfs_volume(9))
-        .with(9 * APFS_BLOCK, &past_tree);
-    file.place(image).into_bytes()
+    let mut container = ApfsContainer::new(len);
+    let file = container.add(file);
+    container.write(APFS_VOLUME, &[&[&file]]);
+    container.commit();
+    container.write(APFS_VOLUME, &[&[]]);
+    container.commit();
+    container.into_bytes()
 }
 
-/// A container superblock. The checkpoints are at `desc_base` and take
-/// `desc_blocks`, and the object map of this one resolves `volume_oid`.
-#[must_use]
-fn apfs_nxsb(
-    blocks: u64,
-    omap_oid: u64,
-    volume_oid: u64,
-    xid: u64,
-    desc_base: u64,
-    desc_blocks: u32,
-) -> Vec<u8> {
-    let mut block = vec![0_u8; APFS_BLOCK];
-    block[16..24].copy_from_slice(&xid.to_le_bytes());
-    block[24..28].copy_from_slice(&0x0000_0001_u32.to_le_bytes()); // object type
-    block[32..36].copy_from_slice(&0x4253_584E_u32.to_le_bytes()); // NXSB
-    block[36..40].copy_from_slice(&(APFS_BLOCK as u32).to_le_bytes());
-    block[40..48].copy_from_slice(&blocks.to_le_bytes());
-    block[104..108].copy_from_slice(&desc_blocks.to_le_bytes());
-    block[120..128].copy_from_slice(&desc_base.to_le_bytes());
-    block[160..168].copy_from_slice(&omap_oid.to_le_bytes());
-    block[184..192].copy_from_slice(&volume_oid.to_le_bytes());
-    seal(block)
+/// Makes the object at `at` in `image` the node of a map that leads to itself.
+pub fn apfs_cycle(image: &mut [u8], at: usize) {
+    let block = (at / APFS_BLOCK) as u64;
+    let itself = (vec![0; 16], block.to_le_bytes().to_vec());
+    put(image, at + 8, &block.to_le_bytes());
+    put(image, at + 24, &(APFS_STAYS | 3).to_le_bytes());
+    put(image, at + 28, &APFS_MAP.to_le_bytes());
+    put(image, at + 32, &apfs_node(1, false, true, &[itself]));
+    apfs_reseal(image, at);
 }
 
-/// An object-map object pointing at its root node block.
-#[must_use]
-fn apfs_omap(root_block: u64) -> Vec<u8> {
-    let mut block = vec![0_u8; APFS_BLOCK];
-    block[24..28].copy_from_slice(&0x0000_000B_u32.to_le_bytes()); // omap type
-    block[48..56].copy_from_slice(&root_block.to_le_bytes());
-    seal(block)
-}
-
-/// An omap leaf node mapping `oid` to `paddr`.
-#[must_use]
-fn apfs_omap_root(oid: u64, paddr: u64) -> Vec<u8> {
-    let mut key = vec![0_u8; 16];
-    key[0..8].copy_from_slice(&oid.to_le_bytes());
-    let mut value = vec![0_u8; 16];
-    value[8..16].copy_from_slice(&paddr.to_le_bytes());
-    btree_leaf(&[(key, value)])
-}
-
-/// A volume superblock pointing at its filesystem tree block.
-#[must_use]
-fn apfs_volume(tree_block: u64) -> Vec<u8> {
-    let mut block = vec![0_u8; APFS_BLOCK];
-    block[24..28].copy_from_slice(&0x0000_000D_u32.to_le_bytes()); // volume type
-    block[32..36].copy_from_slice(&0x4253_5041_u32.to_le_bytes()); // APSB
-    block[0x30..0x38].copy_from_slice(&tree_block.to_le_bytes());
-    seal(block)
-}
-
-/// One file's records in a filesystem tree.
-#[derive(Clone, Debug)]
-struct FsRecord {
-    /// Inode number.
-    pub inode: u64,
-    /// File name.
-    pub name: String,
-    /// File size in bytes.
-    pub size: u64,
-    /// Physical start block of the file's single extent.
-    pub extent_block: u64,
-    /// Extent length in bytes.
-    pub extent_len: u64,
-}
-
-/// A filesystem-tree leaf node holding inode, extent and name records.
-#[must_use]
-fn apfs_fs_tree(records: &[FsRecord]) -> Vec<u8> {
-    let mut entries = Vec::new();
-    for record in records {
-        // Inode record: key oid tagged with the record type in the top nibble.
-        let mut key = vec![0_u8; 8];
-        key.copy_from_slice(&(record.inode | (3_u64 << 60)).to_le_bytes());
-        let mut value = vec![0_u8; 56];
-        value[8..16].copy_from_slice(&1_700_000_000_000_000_000_u64.to_le_bytes());
-        value[16..24].copy_from_slice(&1_700_000_500_000_000_000_u64.to_le_bytes());
-        value[48..56].copy_from_slice(&record.size.to_le_bytes());
-        entries.push((key, value));
-
-        // Extent record.
-        let mut key = vec![0_u8; 16];
-        key[0..8].copy_from_slice(&(record.inode | (8_u64 << 60)).to_le_bytes());
-        let mut value = vec![0_u8; 16];
-        value[0..8].copy_from_slice(&record.extent_len.to_le_bytes());
-        value[8..16].copy_from_slice(&record.extent_block.to_le_bytes());
-        entries.push((key, value));
-
-        // Directory record: name in the key after a 10-byte header.
-        let mut key = vec![0_u8; 10];
-        key[0..8].copy_from_slice(&(record.inode | (9_u64 << 60)).to_le_bytes());
-        key.extend_from_slice(record.name.as_bytes());
-        key.push(0);
-        let mut value = vec![0_u8; 8];
-        value.copy_from_slice(&record.inode.to_le_bytes());
-        entries.push((key, value));
-    }
-    btree_leaf(&entries)
-}
-
-/// An APFS tree whose index node points back at itself.
-#[must_use]
-pub fn apfs_cyclic_tree(self_block: u64) -> Vec<u8> {
-    let key = vec![0_u8; 8];
-    let mut value = vec![0_u8; 8];
-    value.copy_from_slice(&self_block.to_le_bytes());
-    let mut block = btree_node(&[(key, value)], false);
-    // Re-seal after clearing the leaf flag so the checksum still validates.
-    block[0..8].fill(0);
-    let checksum = fletcher64(&block[8..]);
-    block[0..8].copy_from_slice(&checksum.to_le_bytes());
-    block
-}
-
-/// A B-tree leaf node holding `entries` with a fixed 8-byte TOC per entry.
-fn btree_leaf(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    btree_node(entries, true)
-}
-
-/// A B-tree node; `leaf` decides whether values are records or child blocks.
-fn btree_node(entries: &[(Vec<u8>, Vec<u8>)], leaf: bool) -> Vec<u8> {
-    const HEADER_BYTES: usize = 56;
-    let mut block = vec![0_u8; APFS_BLOCK];
-    block[24..28].copy_from_slice(&0x0000_0003_u32.to_le_bytes()); // btree node
-    let flags: u16 = if leaf { 0x0002 } else { 0x0000 };
-    block[32..34].copy_from_slice(&flags.to_le_bytes());
-    block[36..40].copy_from_slice(&u32::try_from(entries.len()).unwrap_or(0).to_le_bytes());
-    block[40..42].copy_from_slice(&0_u16.to_le_bytes()); // toc offset
-    block[42..44].copy_from_slice(&0_u16.to_le_bytes()); // toc length
-
-    let toc_at = HEADER_BYTES;
-    let mut key_at = toc_at + entries.len() * 8;
-    let mut value_end = APFS_BLOCK;
-    for (index, (key, value)) in entries.iter().enumerate() {
-        let entry = toc_at + index * 8;
-        block[entry..entry + 2]
-            .copy_from_slice(&u16::try_from(key_at - toc_at).unwrap_or(0).to_le_bytes());
-        block[entry + 2..entry + 4]
-            .copy_from_slice(&u16::try_from(key.len()).unwrap_or(0).to_le_bytes());
-        block[key_at..key_at + key.len()].copy_from_slice(key);
-        key_at += key.len();
-
-        value_end -= value.len();
-        block[entry + 4..entry + 6].copy_from_slice(
-            &u16::try_from(APFS_BLOCK - value_end)
-                .unwrap_or(0)
-                .to_le_bytes(),
-        );
-        block[entry + 6..entry + 8]
-            .copy_from_slice(&u16::try_from(value.len()).unwrap_or(0).to_le_bytes());
-        block[value_end..value_end + value.len()].copy_from_slice(value);
-    }
-    seal(block)
-}
-
-/// Recomputes the checksum of the APFS object at `at` in `image`.
+/// Computes the checksum of the object at `at` in `image` again, so that an
+/// edited field reaches the reader.
 pub fn apfs_reseal(image: &mut [u8], at: usize) {
-    let block = &mut image[at..at + APFS_BLOCK];
-    let checksum = fletcher64(&block[8..]);
-    block[..8].copy_from_slice(&checksum.to_le_bytes());
-}
-
-/// Stamps an object's Fletcher-64 checksum into its first eight bytes.
-fn seal(mut block: Vec<u8>) -> Vec<u8> {
-    apfs_reseal(&mut block, 0);
-    block
+    let sum = crate::fs::apfs::fletcher64(&image[at + 8..at + APFS_BLOCK]);
+    put(image, at, &sum.to_le_bytes());
 }
 
 // corrupt variants

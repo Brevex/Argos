@@ -48,7 +48,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let goes_on = || control.wait_while_paused(progress);
 
         let view = &mut self.views[0];
-        let mut volumes = confirm_volumes(view, &sweep.anchors, self.medium_len);
+        let mut volumes = confirm_volumes(view, sweep, self.medium_len);
         self.report.volumes = volumes.iter().map(|located| located.volume).collect();
 
         let mut claims = Vec::new();
@@ -224,8 +224,8 @@ impl Located {
     /// FAT does not say where a file went on, so its reader needs to know where
     /// images begin and which extents are `whole`, and leaves out what others
     /// have itself. Of folders that nothing leads to any more, it learns from
-    /// the `sweep`. NTFS keeps a journal, whose deletions are added to
-    /// `journaled`.
+    /// the `sweep`, as the one of APFS does of former blocks. NTFS keeps a
+    /// journal, whose deletions are added to `journaled`.
     fn recover_deleted<V: Read + Seek>(
         &self,
         view: &mut V,
@@ -234,20 +234,19 @@ impl Located {
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
         journaled: &mut u64,
     ) -> Files {
-        let deleted = match &self.reader {
+        match &self.reader {
             Reader::Ntfs(fs) => {
                 let deletions = fs.change_journal(view);
                 *journaled += deletions.len() as u64;
-                return fs.recover_deleted(view, &deletions);
+                fs.recover_deleted(view, &deletions)
             }
-            Reader::Ext4(fs) => return fs.recover_deleted(view),
-            Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
-            Reader::Apfs(fs) => fs.recover_deleted(view),
-            Reader::Btrfs(fs) => return fs.recover_deleted(view),
-        };
-        Files {
-            deleted,
-            in_use: Spans::default(),
+            Reader::Ext4(fs) => fs.recover_deleted(view),
+            Reader::Fat(fs) => Files {
+                deleted: fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
+                in_use: Spans::default(),
+            },
+            Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects),
+            Reader::Btrfs(fs) => fs.recover_deleted(view),
         }
     }
 }
@@ -260,8 +259,8 @@ fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Located)
     })
 }
 
-/// The volumes that the anchors of a sweep belong to, each once and by where it
-/// begins, with what reads them.
+/// The volumes that the anchors of a `sweep` belong to, each once and by where
+/// it begins, with what reads them.
 ///
 /// A volume has several anchors, because most systems keep copies of the first.
 /// Others are 512 bytes that happen to look like one, of which a terabyte holds
@@ -269,19 +268,25 @@ fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Located)
 /// an anchor says there is: without that, a scan would open and walk every
 /// coincidence, which takes hours on a terabyte (`A-CONFIDENCE-HONEST`).
 ///
+/// An APFS container keeps no copy of a superblock away from its beginning. So
+/// one without any is looked for by the rest of what it wrote.
+///
 /// A volume that begins where the partition table of the medium has a partition
 /// is a current one. A size is the volume's own claim, and none reaches past
 /// `medium_len`.
-fn confirm_volumes<V: Read + Seek>(
-    view: &mut V,
-    anchors: &[Anchor],
-    medium_len: u64,
-) -> Vec<Located> {
+fn confirm_volumes<V: Read + Seek>(view: &mut V, sweep: &Sweep, medium_len: u64) -> Vec<Located> {
     let partitions = volumes::partition_tables(view, medium_len);
-    let readers = anchors
-        .iter()
-        .filter_map(|&anchor| Reader::locate(view, anchor));
+    let anchors = sweep.anchors.iter();
+    let mut readers: Vec<_> = anchors
+        .filter_map(|&anchor| Reader::locate(view, anchor))
+        .collect();
+    let volumes = readers.iter().map(Reader::volume);
+    let containers = volumes.filter(|volume| volume.kind == FsKind::Apfs);
+    let containers: Spans = containers.map(|container| container.range).collect();
+    let without = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
+    readers.extend(without.map(Reader::Apfs));
     let mut volumes: Vec<Located> = readers
+        .into_iter()
         .map(|reader| {
             let mut volume = reader.volume();
             let start = volume.range.start;

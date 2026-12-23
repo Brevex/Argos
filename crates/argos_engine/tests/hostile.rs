@@ -34,7 +34,7 @@ use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembl
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::volumes::{
-    self, BtrfsVolume, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
+    self, ApfsContainer, BtrfsVolume, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
@@ -314,30 +314,48 @@ fn fat_and_exfat_volumes() {
 }
 
 fn read_apfs(medium: &[u8]) {
+    // All of the medium is said to be objects.
+    let objects = [ByteRange::new(START, medium.len() as u64)];
     let src = &mut Metered::new(medium);
-    if let Some(container) = apfs::Apfs::locate(src, START) {
-        check_files(&container.recover_deleted(src), medium);
+    let located = apfs::Apfs::locate(src, START);
+    let without = apfs::Apfs::from_objects(src, &objects, &Spans::default());
+    for container in [located, without].into_iter().flatten() {
+        check_files(&container.recover_deleted(src, &objects).deleted, medium);
     }
 }
 
-fn apfs_container() -> Vec<u8> {
-    volumes::apfs_container(64 * 1024, &blank(&[(40 * 1024, 4096)]))
+/// An APFS container with a snapshot and a second volume, from which a file in
+/// two leaves is deleted. And where its objects lie.
+fn apfs_container() -> (Vec<u8>, Vec<usize>) {
+    const BLOCK: usize = volumes::APFS_BLOCK;
+    let at = volumes::APFS_DATA_AT;
+    let mut container = ApfsContainer::new(at + 8 * BLOCK);
+    let gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
+    let kept = container.add(&blank(&[(at + BLOCK, BLOCK)]));
+    let (first, rest) = gone.split(1);
+    container.write(volumes::APFS_VOLUME, &[&[&first], &[&rest, &kept]]);
+    container.write(volumes::APFS_VOLUME + 1, &[&[&kept]]);
+    container.snapshot(volumes::APFS_VOLUME);
+    container.commit();
+    container.write(volumes::APFS_VOLUME, &[&[&kept]]);
+    container.commit();
+    let mut objects = container.objects().to_vec();
+    objects.push(0);
+    (container.into_bytes(), objects)
 }
 
 #[test]
 fn apfs_containers() {
-    const BLOCK: usize = volumes::APFS_BLOCK;
-    let container = Input {
-        bytes: apfs_container(),
-        seals: vec![
-            (0..BLOCK, volumes::apfs_reseal),
-            (BLOCK..2 * BLOCK, volumes::apfs_reseal),
-        ],
-    };
-    let mut cyclic = apfs_container();
-    put(&mut cyclic, 9 * BLOCK, &volumes::apfs_cyclic_tree(9));
-    withstands(read_apfs, 1, [container]);
-    withstands(read_apfs, 0, [cyclic.into()]);
+    let (bytes, objects) = apfs_container();
+    let cyclic = objects.iter().map(|&at| {
+        let mut bytes = bytes.clone();
+        volumes::apfs_cycle(&mut bytes, at);
+        Input::from(bytes)
+    });
+    withstands(read_apfs, 0, cyclic);
+    let seal = |&at| -> Seal { (at..at + volumes::APFS_BLOCK, volumes::apfs_reseal) };
+    let seals = objects.iter().map(seal).collect();
+    withstands(read_apfs, 5, [Input { bytes, seals }]);
 }
 
 fn read_btrfs(medium: &[u8]) {
@@ -399,7 +417,7 @@ fn residue_of_earlier_formats() {
         fat_volume(FatVolume::fat32(128 * 1024, 4096), &[0; 4096]),
         fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
         ntfs_volume(),
-        apfs_container(),
+        apfs_container().0,
         btrfs_volume().0,
         vec![0; 64 * 1024],
     ];
@@ -716,14 +734,16 @@ fn whole_scans() {
     let at = 80 * 1024;
     let file = FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone());
     let btrfs_at = volumes::BTRFS_DATA_AT;
-    let far = FilePlan::new("seed.jpg", btrfs_at, photo.len()).with_content(photo.clone());
+    let apfs_at = volumes::APFS_DATA_AT;
+    let [on_btrfs, on_apfs] = [btrfs_at, apfs_at]
+        .map(|at| FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone()));
     let inputs = [
         volumes::ntfs_volume(128 * 1024, &file),
         volumes::ext4_volume(128 * 1024, &file),
         fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
-        volumes::apfs_container(128 * 1024, &file),
-        volumes::btrfs_volume(btrfs_at + 64 * 1024, &far),
+        volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),
+        volumes::btrfs_volume(btrfs_at + 64 * 1024, &on_btrfs),
     ];
     withstands(read_everything, 9_973, inputs.map(Input::from));
 }

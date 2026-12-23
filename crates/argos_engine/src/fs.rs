@@ -16,6 +16,7 @@
 //! is missing, and nothing more. The sweep of the surface lists it in the
 //! manifest.
 
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, SystemTime};
@@ -164,9 +165,21 @@ const SECTOR: usize = 512;
 /// Largest single structure any parser here reads in one call.
 ///
 /// Every structure Argos interprets is far smaller, the biggest being an ext4
-/// or APFS block of 64 KiB. This is what stops a corrupt size field from
-/// turning one read into a multi-terabyte allocation (`A-BOUNDED-ALLOC`).
+/// block of 64 KiB. This is what stops a corrupt size field from turning one
+/// read into a multi-terabyte allocation (`A-BOUNDED-ALLOC`).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+
+/// What crafted trees can cost a reader that holds what they lead to
+/// (`A-BOUNDED-ALLOC`). Of the trees of today: the blocks known, and as many
+/// files; the blocks read to learn them, and those waiting to be. Of what is
+/// deleted: each kind of fact, and the extents of one file.
+///
+/// Eight million blocks are 128 GiB of btrfs trees and 32 GiB of APFS ones.
+const MAX_HELD: usize = 1 << 23;
+const MAX_FOLLOWED: usize = 1 << 17;
+const MAX_WAITING: usize = 1 << 20;
+const MAX_LOST: usize = 1 << 20;
+const MAX_PIECES: usize = 4096;
 
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`, and
 /// says whether it has them.
@@ -307,6 +320,23 @@ impl Pieces {
 
     const fn is_whole(&self) -> bool {
         self.len == self.size
+    }
+}
+
+/// Keeps `value` for `key`, unless what is there is as new.
+///
+/// A tree that is changed is written again, so former blocks say the same of a
+/// file several times.
+fn keep<K: Ord, A: PartialOrd, V>(kept: &mut BTreeMap<K, (A, V)>, key: K, age: A, value: V) {
+    let is_full = kept.len() >= MAX_LOST;
+    match kept.entry(key) {
+        Entry::Vacant(place) if !is_full => {
+            place.insert((age, value));
+        }
+        Entry::Occupied(mut held) if held.get().0 < age => {
+            held.insert((age, value));
+        }
+        _ => {}
     }
 }
 

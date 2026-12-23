@@ -51,8 +51,8 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   do and `residual` otherwise, fed to stage C parsers, plus the regions that hold NTFS `FILE` records,
   recognised by signature *and* a verifying update sequence. Those go to the NTFS orphan scan with the
   geometry of the volume they belong to: run lists are volume-relative, so the wrong volume start yields
-  extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, for
-  the reader of those.
+  extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, and
+  every block that APFS keeps about itself, each for the reader of its filesystem.
 
 ## Spec: the content of a deleted file
 
@@ -86,10 +86,9 @@ A file with nothing left is counted and not reported. One whose image breaks off
 what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
 only some of what follows the image keeps its tier, and the size says how much is missing.
 
-Only the volume of a file is asked what is in use. Two limits remain. APFS does not say it yet. And
-an image shorter than the file proves nothing, for the same cameras: when the file that took the
-place from its first cluster on has left no metadata, its picture goes under the name of the older
-one.
+Only the volume of a file is asked what is in use. One limit remains. An image shorter than the file
+proves nothing, for the same cameras: when the file that took the place from its first cluster on
+has left no metadata, its picture goes under the name of the older one.
 
 A sector of the metadata that does not read costs the structures it held and no other. A disk that
 is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
@@ -270,17 +269,65 @@ of the surface has already put it in the manifest.
 
 ## Spec: APFS deleted-file recovery
 
-- Parse the checkpoint descriptor area: it retains a ring of recent container superblocks
-  (`NXSB`, Fletcher-64 checksummed). For each recent checkpoint, resolve its object map (omap
-  B-tree) and volume superblocks, then walk filesystem-record B-trees.
-- Implemented subset: the omap is resolved as a single leaf node, and filesystem-tree index nodes
-  are followed as physical block numbers. Multi-level omaps and oid-indirected index nodes are not
-  resolved yet; a container using them yields no records rather than wrong ones. Removing this
-  limitation updates this paragraph in the same change.
-- Diff inode sets across checkpoints: an inode present in checkpoint *n−k* but absent in *n* is
-  recently deleted; its file extents are in the older tree. Enumerate local snapshots the same way.
-- All B-tree walks are bounded (checked depth, node counts) per `A-UNTRUSTED-ONDISK`.
-- **Tier**: `FsMetadata` (checkpoint data is genuine filesystem metadata).
+- **Finding the container.** Its first blocks are a ring that holds a superblock (`NXSB`) for each
+  of the last checkpoints. Each says which block of the ring it was written to, and so where the
+  container begins. After a clean unmount the first block has a copy of the newest, which states the
+  place of the one it was made from. So an anchor is read as either, and the reading counts that has
+  more of the other superblocks where they say they are. Those of one identity are one container.
+- **Without a superblock.** No copy lies anywhere else, and a later format writes there first. The
+  rest of the container still says where it began: an object that never moves (`o_type` with
+  `0x4000_0000`) has the number of its block for its own, and lies that many blocks behind the
+  beginning. A container is there when most of them agree, among those that lie outside of every
+  container that has a superblock. Two things look like one and are none. What lies behind a
+  container and counts from its beginning is from before it was made smaller. And the parts of a
+  container that lies in pieces inside a file do not agree. All files of one that was found this way
+  are deleted. Its size is not known, so it is taken to reach up to the next container.
+- **Objects.** Every block that APFS keeps about itself begins with a checksum (Fletcher's, of 64
+  bits), a number, the transaction that wrote it, and what it is. Nothing is taken from one whose
+  checksum is wrong. An erased block of `0xFF` has a right one, so the bits that no type has are
+  tested too. The nodes of the trees of files have numbers of their own and lead to each other by
+  them. The object map (omap) of the volume says which block a number is in, for each transaction.
+- **What is there today** is what the root of each tree of files leads to. The newest superblock
+  whose map reads says which volumes there are, and each volume is as the newest one has it from
+  which its own map reads. The map does not decide it. It also has the nodes that only a snapshot
+  needs, and nothing marks them. What lies under a node that does not read is out of reach, and its
+  files are taken for deleted.
+- **Former blocks.** APFS writes no block of a tree in place. What changes is written elsewhere, and
+  the block it replaces stays until its place is given away, long after the ring has lost its
+  checkpoint. So the sweep of the surface notes every object. A leaf among them that the trees of
+  today do not lead to is a former one.
+- **Which files are deleted.** A file in a former leaf is deleted when no volume of the container
+  has an inode of its number that was made at the same moment. The number alone does not tell,
+  because every volume counts from the same one. A file that only a snapshot has is deleted. So is
+  one without a name, which is there until nothing has it open. The files of a container that
+  another was made in the place of are deleted as well, and come back through the reader of that
+  one.
+- **What is reported.** The inode has the name, the times and the size, and the number that its
+  extents are listed under. A copy of a file has that of the original. The extents can go on in the
+  next leaf. A file is deleted in several transactions, which take its extents away from the front,
+  and its inode at last. So of several leaves, the last that has all of the file describes it, and
+  otherwise the last one. The next leaf is only believed when all of the extents come to what the
+  inode says was allotted. An extent that is a hole, encrypted, or not written yet is a gap.
+- **What is in use** are the extents of the files that exist, and every object, because it is the
+  last that was written where it lies.
+- **A container inside another**, in a file or from before, counts its blocks from its own
+  beginning. Where its maps name a leaf, the outer one leaves it alone.
+- **Tiers.** `FsMetadata` while a map of one of the checkpoints in the ring names the leaf.
+  `JournalResidue` when none does: the leaf is whole, and what it names could have been given away
+  at any time since. No deletion is dated, because APFS keeps no such date.
+- **Not read**: containers with blocks other than 4,096 bytes, which only exist when somebody asked
+  `newfs_apfs` for them, encrypted volumes, sealed system volumes (their nodes have no header),
+  files that macOS compressed (`decmpfs`), the second device of a Fusion Drive, and a ring in
+  pieces. A deleted file whose copy still exists is left to carving, because its extents are in use.
+  A former leaf of a container that began elsewhere, which no map names any more, is read from the
+  wrong beginning. Then only the picture that has to be there tells. Removing one of these limits
+  updates this paragraph in the same change.
+- What a crafted container can ask for has bounds that no value on the medium decides: the blocks of
+  the ring, the nodes known and followed, and the files and extents of what is lost. A container
+  with more nodes than are held yields nothing, because a file that exists could be taken for a
+  deleted one.
+- Reference: Apple's *Apple File System Reference* (2020). The checksum is tested against blocks
+  that macOS wrote.
 
 ## Spec: btrfs deleted-file recovery
 

@@ -26,8 +26,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::{
-    DeletedFile, Files, FsKind, Pieces, Volume, array, read_at, read_pieces, u16_le, u32_le,
-    u64_le, unix_time,
+    DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Pieces,
+    Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -107,16 +107,6 @@ const MODE_REGULAR: u32 = 0x8000;
 
 /// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
-
-/// What crafted trees can cost (`A-BOUNDED-ALLOC`). Of the trees of today: the
-/// blocks known, which are 128 GiB at the usual size, and as many files; the
-/// blocks read to learn them, and the pointers waiting to be followed. Of what
-/// is deleted: files, names and extents, and the extents of one file.
-const MAX_HELD: usize = 1 << 23;
-const MAX_FOLLOWED: usize = 1 << 17;
-const MAX_WAITING: usize = 1 << 20;
-const MAX_LOST: usize = 1 << 20;
-const MAX_PIECES: usize = 4096;
 
 /// Tables for CRC-32C, the Castagnoli polynomial. `crc32fast` computes the other
 /// CRC-32, the one GPT uses. Each table is for a byte with one more byte behind
@@ -945,20 +935,6 @@ impl Lost {
             }
         }
         (files, extents)
-    }
-}
-
-/// Keeps `value` for `key`, unless what is there is as new.
-fn keep<K: Ord, A: PartialOrd, V>(kept: &mut BTreeMap<K, (A, V)>, key: K, age: A, value: V) {
-    let is_full = kept.len() >= MAX_LOST;
-    match kept.entry(key) {
-        Entry::Vacant(place) if !is_full => {
-            place.insert((age, value));
-        }
-        Entry::Occupied(mut held) if held.get().0 < age => {
-            held.insert((age, value));
-        }
-        _ => {}
     }
 }
 

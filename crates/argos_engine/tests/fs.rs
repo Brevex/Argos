@@ -12,15 +12,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::images::{Disk, photo_jpeg};
 use argos_engine::fixture::volumes::{
-    APFS_BLOCK, BTRFS_CHUNK_TREE_AT, BTRFS_CREATED, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES,
+    APFS_BLOCK, APFS_CREATED, APFS_DATA_AT, APFS_VOLUME, APFS_WRITTEN, ApfsContainer, ApfsExtent,
+    ApfsFile, BTRFS_CHUNK_TREE_AT, BTRFS_CREATED, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES,
     BTRFS_MIRRORED, BTRFS_NODE, BTRFS_SECTOR, BTRFS_STRIPED, BTRFS_SUPERBLOCK_AT, BTRFS_SYSTEM,
     BTRFS_TREES_AT, BTRFS_TWICE, BTRFS_WRITTEN, BtrfsExtent, BtrfsFile, BtrfsVolume,
     EXFAT_TABLE_AT, EXT4_BITMAP, EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT,
     EXT4_FILE_WRITTEN_AT, EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER,
     FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED,
     NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord,
-    NtfsVolume, SECTOR, apfs_container, apfs_cyclic_tree, btrfs_cycle, btrfs_reseal, btrfs_volume,
-    exfat_checksum, ext4_directory, ext4_in_use, ext4_superblock, ext4_volume,
+    NtfsVolume, SECTOR, apfs_container, apfs_cycle, apfs_reseal, btrfs_cycle, btrfs_reseal,
+    btrfs_volume, exfat_checksum, ext4_directory, ext4_in_use, ext4_superblock, ext4_volume,
     ext4_volume_with_journal, gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume, truncated,
     usn_deletion, with_u16_le, with_u32_le, zero_filled,
 };
@@ -76,6 +77,16 @@ fn ext4_files(image: &[u8]) -> Files {
     fs.recover_deleted(&mut src)
 }
 
+fn apfs_files(image: &[u8]) -> Files {
+    let found = residue(image);
+    let mut anchors = found.anchors.iter();
+    let anchor = anchors.find(|anchor| anchor.kind == FsKind::Apfs);
+    let mut src = Cursor::new(image);
+    let fs = anchor.and_then(|anchor| Apfs::locate(&mut src, anchor.at));
+    let fs = fs.expect("an APFS container");
+    fs.recover_deleted(&mut src, &found.apfs_objects)
+}
+
 fn btrfs_files(image: &[u8]) -> Files {
     let mut src = Cursor::new(image);
     let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
@@ -91,6 +102,10 @@ fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
     ext4_files(image).deleted
 }
 
+fn from_apfs(image: &[u8]) -> Vec<DeletedFile> {
+    apfs_files(image).deleted
+}
+
 fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
     btrfs_files(image).deleted
 }
@@ -99,6 +114,20 @@ fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
 fn units_in_use(files: &Files, unit: usize, image: &[u8]) -> Vec<usize> {
     let is_used = |index: &usize| files.in_use.has((index * unit) as u64);
     (0..image.len() / unit).filter(is_used).collect()
+}
+
+/// Asserts that `found` are `files`: each by its name, its one extent and its
+/// tier.
+fn assert_deleted(found: &[DeletedFile], files: &[(&str, ByteRange, Confidence)], case: &str) {
+    let found: Vec<_> = found
+        .iter()
+        .map(|file| (file.name.as_deref(), &*file.extents, file.confidence))
+        .collect();
+    let expected: Vec<_> = files
+        .iter()
+        .map(|(name, place, tier)| (Some(*name), slice::from_ref(place), *tier))
+        .collect();
+    assert_eq!(found, expected, "{case}");
 }
 
 /// Where a volume at the start of a medium has its first superblock.
@@ -178,10 +207,20 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let btrfs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("btrfs");
     let from_btrfs = btrfs.recover_deleted(&mut src).deleted;
 
+    let image = apfs_container(BTRFS_VOLUME, &file);
+    let objects = residue(&image).apfs_objects;
+    // Behind the checkpoints, the leaf that has the file comes first.
+    let trees = objects.last().expect("the trees").start.get();
+    let leaf = usize::try_from(trees).expect("within the image");
+    let mut src = Damaged::at(&image, leaf + APFS_BLOCK);
+    let apfs = Apfs::locate(&mut src, start).expect("APFS");
+    let from_apfs = apfs.recover_deleted(&mut src, &objects).deleted;
+
     for (system, found) in [
         ("NTFS", from_ntfs),
         ("ext4", from_ext4),
         ("btrfs", from_btrfs),
+        ("APFS", from_apfs),
     ] {
         assert_eq!(found.len(), 1, "{system}");
         assert_eq!(found[0].extents, expect_extents(&file), "{system}");
@@ -2434,58 +2473,805 @@ fn an_exfat_set_that_does_not_add_up_is_no_file() {
 
 // APFS
 
-#[test]
-fn apfs_recovers_an_inode_present_in_an_older_checkpoint() {
-    let file = FilePlan::new("shot.jpg", 32 * APFS_BLOCK, 2 * APFS_BLOCK);
-    let image = apfs_container(64 * APFS_BLOCK, &file);
+/// Size of the container in every APFS case: the trees, and room for content.
+const APFS_CONTAINER: usize = 1 << 20;
 
-    let mut src = Cursor::new(&image);
-    let container =
-        Apfs::locate(&mut src, ByteOffset::new(0)).expect("the container superblock must validate");
-    assert!(
-        container.checkpoints.len() >= 2,
-        "the descriptor ring must yield an older checkpoint"
-    );
-    let found = container.recover_deleted(&mut src);
+/// Bytes of each file of [`apfs_with`].
+const APFS_FILE: usize = 2 * APFS_BLOCK;
 
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
-    assert_eq!(found[0].confidence, Confidence::FsMetadata);
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+/// What the leaves of an APFS volume have.
+type ApfsLeaves<'a> = &'a [&'a [&'a ApfsFile]];
+
+/// An APFS container in which the content of files of [`APFS_FILE`] bytes lies
+/// one after another. No volume has them yet.
+fn apfs_with<const N: usize>(names: [&str; N]) -> (ApfsContainer, [ApfsFile; N]) {
+    let mut container = ApfsContainer::new(APFS_CONTAINER);
+    let mut at = APFS_DATA_AT;
+    let files = names.map(|name| {
+        let file = container.add(&FilePlan::new(name, at, APFS_FILE));
+        at += APFS_FILE;
+        file
+    });
+    (container, files)
+}
+
+/// The place that [`apfs_with`] gives the file with this index.
+fn apfs_place(index: usize) -> ByteRange {
+    let at = APFS_DATA_AT + index * APFS_FILE;
+    ByteRange::new(ByteOffset::new(at as u64), APFS_FILE as u64)
+}
+
+/// Makes each of `versions` all that the first volume has, in a transaction of
+/// its own.
+fn apfs_write(container: &mut ApfsContainer, versions: &[ApfsLeaves<'_>]) {
+    for leaves in versions {
+        container.write(APFS_VOLUME, leaves);
+        container.commit();
+    }
 }
 
 #[test]
-fn apfs_rejects_an_object_whose_checksum_does_not_match() {
-    let file = FilePlan::new("shot.jpg", 32 * APFS_BLOCK, APFS_BLOCK);
-    let mut image = apfs_container(64 * APFS_BLOCK, &file);
-    // Corrupt a byte covered by the Fletcher-64 checksum.
-    image[64] ^= 0xFF;
-
-    let container = Apfs::locate(&mut Cursor::new(&image), ByteOffset::new(0));
-    assert!(
-        container.is_none(),
-        "an object failing its checksum must never be trusted"
-    );
+fn a_deleted_apfs_file_has_its_name_its_times_and_its_place() {
+    let (block, data) = (APFS_BLOCK, APFS_DATA_AT);
+    for file in [
+        FilePlan::new("shot.jpg", data, 3 * block),
+        // In the order of the file, which is not that of the medium.
+        FilePlan::fragmented(
+            "holiday.jpg",
+            &[
+                (data + 4 * block, block),
+                (data, 2 * block),
+                (data + 8 * block, block),
+            ],
+        ),
+        // Whole blocks are allotted, and the file ends inside the last.
+        FilePlan::fragmented(
+            "praia de março.jpg",
+            &[(data + 4 * block, block), (data, block + 1234)],
+        ),
+    ] {
+        let image = apfs_container(APFS_CONTAINER, &file);
+        let at = |nanoseconds| Some(UNIX_EPOCH + Duration::from_nanos(nanoseconds));
+        let expected = DeletedFile {
+            name: Some(file.name.clone()),
+            timestamps: Timestamps {
+                created: at(APFS_CREATED),
+                modified: at(APFS_WRITTEN),
+                deleted: None,
+            },
+            size: file.content.len() as u64,
+            extents: expect_extents(&file),
+            confidence: Confidence::FsMetadata,
+            source_object: Some(16),
+        };
+        let found = from_apfs(&image);
+        assert_eq!(found, [expected]);
+        assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+    }
 }
 
 #[test]
-fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
-    let file = FilePlan::new("shot.jpg", 32 * APFS_BLOCK, APFS_BLOCK);
-    let mut image = apfs_container(64 * APFS_BLOCK, &file);
-    // The tree of the older checkpoint becomes a node that points back at
-    // itself.
-    let cyclic = apfs_cyclic_tree(9);
-    image[9 * APFS_BLOCK..10 * APFS_BLOCK].copy_from_slice(&cyclic);
+fn an_apfs_file_comes_back_without_what_its_inode_does_not_say() {
+    const BEFORE_1970: u64 = u64::MAX;
+    for (name, made) in [("", 0), ("cut\0off.jpg", BEFORE_1970)] {
+        let (mut container, [mut file]) = apfs_with([name]);
+        file.made = made;
+        apfs_write(&mut container, &[&[&[&file]], &[&[]]]);
 
-    let mut src = Cursor::new(&image);
-    let container =
-        Apfs::locate(&mut src, ByteOffset::new(0)).expect("the container superblock must validate");
-    // The bounded walk must return; that this call ends is the assertion.
-    let found = container.recover_deleted(&mut src);
-    assert!(
-        found.is_empty(),
-        "a cyclic tree carries no recoverable records"
+        let found = from_apfs(&container.into_bytes());
+
+        let [file] = found.as_slice() else {
+            panic!("one file, not {found:?}")
+        };
+        assert_eq!(file.name, None);
+        assert_eq!(file.timestamps.created, None);
+        assert_eq!(file.extents, [apfs_place(0)]);
+    }
+}
+
+#[test]
+fn a_deleted_apfs_file_is_found_however_deep_the_trees_are() {
+    let (mut container, mut files) = apfs_with(["kept.jpg"; 12]);
+    files[5].name = "gone.jpg".to_owned();
+    let files: Vec<&ApfsFile> = files.iter().collect();
+    // A leaf for each, and three children to a node.
+    let before: Vec<&[&ApfsFile]> = files.chunks(1).collect();
+    let after = [&before[..5], &before[6..]].concat();
+    apfs_write(&mut container, &[&before, &after]);
+    let map = container.map_nodes(APFS_VOLUME);
+    assert!(map.len() > 4, "the map must have more than two levels");
+
+    let expected = ("gone.jpg", apfs_place(5), Confidence::FsMetadata);
+    let found = from_apfs(&container.into_bytes());
+    assert_deleted(&found, &[expected], "the sixth of twelve");
+}
+
+#[test]
+fn an_apfs_file_is_as_the_last_leaf_with_all_of_it_describes_it() {
+    let (mut container, [file, other]) = apfs_with(["IMG_0042.JPG", "other.jpg"]);
+    let half = APFS_BLOCK as u64;
+    let mut begun = file.clone();
+    (begun.size, begun.allotted, begun.extents[0].len) = (half, half, half);
+    let renamed = ApfsFile {
+        name: "beach.jpg".to_owned(),
+        ..file
+    };
+    apfs_write(
+        &mut container,
+        &[&[&[&begun, &other]], &[&[&renamed, &other]]],
     );
+
+    // Its deletion takes the name first. When nothing has it open any more, its
+    // extents go, from the front on.
+    let open = ApfsFile {
+        links: 0,
+        ..renamed
+    };
+    let mut emptied = open.clone();
+    let extent = &mut emptied.extents[0];
+    (extent.at, extent.len, extent.block) = (half, half, extent.block + 1);
+    let steps: [(&str, &[&ApfsFile]); 3] = [
+        ("open", &[&open, &other]),
+        ("emptied", &[&emptied, &other]),
+        ("gone", &[&other]),
+    ];
+    let expected = [("beach.jpg", apfs_place(0), Confidence::FsMetadata)];
+    for (step, files) in steps {
+        apfs_write(&mut container, &[&[files]]);
+        let found = from_apfs(&container.clone().into_bytes());
+        assert_deleted(&found, &expected, step);
+    }
+}
+
+#[test]
+fn an_apfs_file_that_grew_is_as_the_last_leaf_with_all_of_it_describes_it() {
+    let block = |index| (APFS_DATA_AT + index * APFS_BLOCK, APFS_BLOCK);
+    let plan = FilePlan::fragmented("before.jpg", &[block(0), block(2)]);
+    for is_in_two_leaves in [false, true] {
+        let mut container = ApfsContainer::new(APFS_CONTAINER);
+        let file = container.add(&plan);
+        let other = container.add(&FilePlan::new("other.jpg", block(4).0, APFS_BLOCK));
+        // It goes on in a leaf that is gone.
+        let grown = ApfsFile {
+            name: "after.jpg".to_owned(),
+            size: file.size + 1,
+            allotted: file.allotted + APFS_BLOCK as u64,
+            ..file.clone()
+        };
+        let (first, rest) = file.split(1);
+        let before: ApfsLeaves<'_> = if is_in_two_leaves {
+            &[&[&first], &[&rest, &other]]
+        } else {
+            &[&[&file, &other]]
+        };
+        let versions = [before, &[&[&grown, &other]], &[&[&other]]];
+        apfs_write(&mut container, &versions);
+        let image = container.into_bytes();
+
+        let found = from_apfs(&image);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name.as_deref(), Some("before.jpg"));
+        assert_recovers_the_planted_bytes(&image, &plan, &found[0].extents);
+    }
+}
+
+#[test]
+fn an_apfs_file_can_go_on_in_the_next_leaf() {
+    let mut container = ApfsContainer::new(APFS_CONTAINER);
+    let plan = |name, at| {
+        let first = (APFS_DATA_AT + (at + 3) * APFS_BLOCK, APFS_BLOCK);
+        let second = (APFS_DATA_AT + at * APFS_BLOCK, APFS_BLOCK);
+        FilePlan::fragmented(name, &[first, second])
+    };
+    let [gone, kept] = [plan("gone.jpg", 0), plan("kept.jpg", 8)];
+    let parts = [&gone, &kept].map(|plan| container.add(plan).split(1));
+    let [(gone_first, gone_rest), (first, rest)] = &parts;
+    let before: ApfsLeaves<'_> = &[&[gone_first], &[gone_rest, first], &[rest]];
+    apfs_write(&mut container, &[before, &[&[first], &[rest]]]);
+    let image = container.into_bytes();
+
+    let found = from_apfs(&image);
+
+    let [file] = found.as_slice() else {
+        panic!("one file, not {found:?}")
+    };
+    assert_eq!(file.name.as_deref(), Some("gone.jpg"));
+    assert_recovers_the_planted_bytes(&image, &gone, &file.extents);
+}
+
+#[test]
+fn the_leaves_of_an_apfs_file_are_those_of_one_version() {
+    let block = |index| APFS_DATA_AT + index * APFS_BLOCK;
+    let place = |index| ByteRange::new(ByteOffset::new(block(index) as u64), APFS_BLOCK as u64);
+    let mut container = ApfsContainer::new(APFS_CONTAINER);
+    let parts = [(block(4), APFS_BLOCK), (block(0), APFS_BLOCK)];
+    let plan = FilePlan::fragmented("old.jpg", &parts);
+    let (old, old_rest) = container.add(&plan).split(1);
+    let other = container.add(&FilePlan::new("other.jpg", block(8), APFS_BLOCK));
+    // Its second block was written again, which puts it elsewhere.
+    let new = ApfsFile {
+        name: "new.jpg".to_owned(),
+        ..old.clone()
+    };
+    let mut new_rest = old_rest.clone();
+    new_rest.extents[0].block += 2;
+    let [old_leaves, new_leaves] = [[&old, &old_rest], [&new, &new_rest]].map(|[first, rest]| {
+        apfs_write(&mut container, &[&[&[first], &[rest, &other]]]);
+        container.leaves(APFS_VOLUME)
+    });
+    apfs_write(&mut container, &[&[&[&other]]]);
+    let image = container.into_bytes();
+
+    // What was written over since, and what is left of the file.
+    for (lost, expected) in [
+        (vec![], ("new.jpg", vec![place(4), place(2)])),
+        (vec![new_leaves[0]], ("old.jpg", vec![place(4), place(0)])),
+        // The last that is known of where it goes on.
+        (vec![new_leaves[1]], ("new.jpg", vec![place(4), place(0)])),
+        // Its leaf says that it was allotted more.
+        (
+            vec![new_leaves[1], old_leaves[1]],
+            ("new.jpg", vec![place(4)]),
+        ),
+    ] {
+        let mut image = image.clone();
+        for at in lost {
+            image[at..at + APFS_BLOCK].fill(0);
+        }
+        let found = from_apfs(&image);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name.as_deref(), Some(expected.0));
+        assert_eq!(found[0].extents, expected.1);
+    }
+}
+
+#[test]
+fn an_apfs_file_does_not_go_on_in_another_volume() {
+    // Both volumes give the same number to a file. One of them has lost the
+    // leaf in which its file goes on.
+    let mut container = ApfsContainer::new(APFS_CONTAINER);
+    let block = |index| (APFS_DATA_AT + index * APFS_BLOCK, APFS_BLOCK);
+    let long = FilePlan::fragmented("long.jpg", &[block(0), block(2), block(4)]);
+    let short = FilePlan::fragmented("short.jpg", &[block(6), block(8)]);
+    let long = container.add(&long);
+    let short = ApfsFile {
+        number: long.number,
+        stream: long.stream,
+        made: long.made + 1,
+        ..container.add(&short)
+    };
+    let volumes = [(APFS_VOLUME, long), (APFS_VOLUME + 1, short)];
+    for (volume, file) in &volumes {
+        let (first, rest) = file.split(1);
+        container.write(*volume, &[&[&first], &[&rest]]);
+    }
+    container.commit();
+    let lost = container.leaves(APFS_VOLUME)[1];
+    for (volume, _) in &volumes {
+        container.write(*volume, &[&[]]);
+    }
+    container.commit();
+    let mut image = container.into_bytes();
+    image[lost..lost + APFS_BLOCK].fill(0);
+
+    let found = from_apfs(&image);
+
+    let blocks: Vec<_> = found
+        .iter()
+        .map(|file| (file.name.as_deref(), file.extents.len()))
+        .collect();
+    assert_eq!(blocks, [(Some("long.jpg"), 1), (Some("short.jpg"), 2)]);
+}
+
+#[test]
+fn a_copy_of_an_apfs_file_has_the_extents_of_the_original() {
+    let (container, [original]) = apfs_with(["original.jpg"]);
+    // They are listed once, under the number of the original.
+    let copy = ApfsFile {
+        number: original.number + 1,
+        name: "copy.jpg".to_owned(),
+        extents: Vec::new(),
+        ..original.clone()
+    };
+    let alone = ApfsFile {
+        extents: original.extents.clone(),
+        ..copy.clone()
+    };
+    let names = ["original.jpg", "copy.jpg"];
+    let both = names.map(|name| (name, apfs_place(0), Confidence::FsMetadata));
+    let cases: [(&[&ApfsFile], _); 3] = [
+        (&[&original], &both[1..]),
+        (&[&alone], &both[..1]),
+        (&[], &both[..]),
+    ];
+    for (left, gone) in cases {
+        let mut container = container.clone();
+        apfs_write(&mut container, &[&[&[&original, &copy]], &[left]]);
+        let files = apfs_files(&container.into_bytes());
+        assert_deleted(&files.deleted, gone, &format!("{} deleted", gone.len()));
+        let is_in_use = files.in_use.overlaps(apfs_place(0));
+        assert_eq!(is_in_use, !left.is_empty(), "the other one has them");
+    }
+}
+
+#[test]
+fn an_apfs_file_ends_before_what_the_medium_does_not_have() {
+    type Make = fn(&mut ApfsExtent);
+    // The bytes of such an extent are not on the medium as they are in the file.
+    let gaps: [(&str, Make); 5] = [
+        ("a hole", |extent| extent.block = 0),
+        ("encrypted", |extent| extent.flags = 1),
+        ("encrypted with a key", |extent| extent.key = 5),
+        ("not written", |extent| extent.flags = 2),
+        ("outside the container", |extent| extent.block = 1 << 40),
+    ];
+    let first = (APFS_DATA_AT + 4 * APFS_BLOCK, APFS_BLOCK);
+    let plan = FilePlan::fragmented("shot.jpg", &[first, (APFS_DATA_AT, APFS_FILE)]);
+    for (gap, make) in gaps {
+        for index in [0, 1] {
+            let mut container = ApfsContainer::new(APFS_CONTAINER);
+            let mut file = container.add(&plan);
+            make(&mut file.extents[index]);
+            apfs_write(&mut container, &[&[&[&file]], &[&[]]]);
+
+            let place = expect_extents(&plan)[0];
+            let expected = &[("shot.jpg", place, Confidence::FsMetadata)][..index];
+            let found = from_apfs(&container.into_bytes());
+            assert_deleted(&found, expected, &format!("{gap} at {index}"));
+        }
+    }
+}
+
+#[test]
+fn a_former_apfs_leaf_is_read_long_after_its_checkpoint() {
+    let (mut container, [file]) = apfs_with(["gone.jpg"]);
+    apfs_write(&mut container, &[&[&[&file]]]);
+    container.write(APFS_VOLUME, &[&[]]);
+    for later in 1..6 {
+        container.commit();
+        // The ring has room for four checkpoints, today's included.
+        let tier = if later < 4 {
+            Confidence::FsMetadata
+        } else {
+            Confidence::JournalResidue
+        };
+        let found = from_apfs(&container.clone().into_bytes());
+        let expected = ("gone.jpg", apfs_place(0), tier);
+        assert_deleted(&found, &[expected], &format!("{later} checkpoints later"));
+    }
+}
+
+#[test]
+fn an_apfs_file_that_exists_is_not_deleted() {
+    let (container, [one, gone, two]) = apfs_with(["1.jpg", "gone.jpg", "2.jpg"]);
+    let renamed = ApfsFile {
+        name: "renamed.jpg".to_owned(),
+        ..one.clone()
+    };
+    let in_one: ApfsLeaves<'_> = &[&[&one, &gone, &two]];
+    let cases: [(&str, ApfsLeaves<'_>, ApfsLeaves<'_>); 4] = [
+        ("in one leaf", in_one, &[&[&one, &two]]),
+        ("renamed", in_one, &[&[&renamed, &two]]),
+        ("in more leaves", in_one, &[&[&one], &[&two]]),
+        (
+            "in fewer leaves",
+            &[&[&one], &[&gone], &[&two]],
+            &[&[&one, &two]],
+        ),
+    ];
+    let expected = [("gone.jpg", apfs_place(1), Confidence::FsMetadata)];
+    for (case, before, after) in cases {
+        // The map keeps what a snapshot has beside what is there today.
+        for has_snapshot in [false, true] {
+            let mut container = container.clone();
+            container.write(APFS_VOLUME, before);
+            if has_snapshot {
+                container.snapshot(APFS_VOLUME);
+            }
+            container.commit();
+            apfs_write(&mut container, &[after]);
+            let found = from_apfs(&container.into_bytes());
+            assert_deleted(&found, &expected, &format!("{case}, {has_snapshot}"));
+        }
+    }
+}
+
+#[test]
+fn an_apfs_file_that_only_a_snapshot_has_is_deleted() {
+    let (mut container, [kept, gone]) = apfs_with(["kept.jpg", "gone.jpg"]);
+    container.write(APFS_VOLUME, &[&[&kept], &[&gone]]);
+    container.snapshot(APFS_VOLUME);
+    container.commit();
+    container.write(APFS_VOLUME, &[&[&kept]]);
+    for _ in 0..5 {
+        container.commit();
+    }
+    let files = apfs_files(&container.into_bytes());
+
+    // The map of today still has its leaf, to which no tree leads.
+    let expected = ("gone.jpg", apfs_place(1), Confidence::FsMetadata);
+    assert_deleted(&files.deleted, &[expected], "in a snapshot");
+    // Its extents are in use, but by the same file.
+    assert!(!files.in_use.overlaps(apfs_place(1)));
+    assert!(files.in_use.overlaps(apfs_place(0)));
+}
+
+#[test]
+fn an_apfs_file_that_is_only_open_is_deleted() {
+    let (mut container, [mut open, kept]) = apfs_with(["open.jpg", "kept.jpg"]);
+    open.links = 0;
+    apfs_write(&mut container, &[&[&[&open, &kept]]]);
+    let expected = ("open.jpg", apfs_place(0), Confidence::FsMetadata);
+    let found = from_apfs(&container.into_bytes());
+    assert_deleted(&found, &[expected], "it has no name");
+}
+
+#[test]
+fn an_apfs_object_counts_where_and_when_it_was_written() {
+    let (mut container, [file]) = apfs_with(["kept.jpg"]);
+    apfs_write(&mut container, &[&[&[&file]]]);
+    // The leaf, the map of its volume, the volume and the map of volumes. A map
+    // has a node.
+    let objects = container.objects()[..6].to_vec();
+    let image = container.into_bytes();
+    assert_deleted(&from_apfs(&image), &[], "it exists");
+
+    let expected = ("kept.jpg", apfs_place(0), Confidence::JournalResidue);
+    for at in objects {
+        // Its number and its transaction. When either is another, something
+        // else took the place, and nothing leads to the file.
+        for stated in [8, 16] {
+            let mut image = image.clone();
+            image[at + stated] += 1;
+            apfs_reseal(&mut image, at);
+            let case = format!("byte {stated} of the object at {at}");
+            assert_deleted(&from_apfs(&image), &[expected], &case);
+        }
+    }
+}
+
+#[test]
+fn the_files_under_an_apfs_node_that_does_not_read_come_back() {
+    let (mut container, [first, second]) = apfs_with(["1.jpg", "2.jpg"]);
+    apfs_write(&mut container, &[&[&[&first], &[&second]]]);
+    let root = container.objects()[2];
+    let mut image = container.into_bytes();
+    assert_deleted(&from_apfs(&image), &[], "both are there");
+
+    image[root + APFS_BLOCK - 1] ^= 0xFF;
+    let names = [("1.jpg", 0), ("2.jpg", 1)];
+    let expected = names.map(|(name, index)| (name, apfs_place(index), Confidence::FsMetadata));
+    assert_deleted(&from_apfs(&image), &expected, "nothing leads to them");
+}
+
+#[test]
+fn the_files_of_an_apfs_volume_are_deleted_with_it() {
+    // Each volume counts its files from the same number on.
+    let (mut container, [trip, other]) = apfs_with(["trip.jpg", "other.jpg"]);
+    let other = ApfsFile {
+        number: trip.number,
+        stream: trip.stream,
+        made: trip.made + 1,
+        ..other
+    };
+    container.write(APFS_VOLUME, &[&[&other]]);
+    container.write(APFS_VOLUME + 1, &[&[&trip]]);
+    container.commit();
+    let found = from_apfs(&container.clone().into_bytes());
+    assert_deleted(&found, &[], "both are there");
+
+    let mut emptied = container.clone();
+    emptied.write(APFS_VOLUME + 1, &[&[]]);
+    container.remove(APFS_VOLUME + 1);
+    let expected = ("trip.jpg", apfs_place(0), Confidence::FsMetadata);
+    for (mut container, case) in [(emptied, "its volume is there"), (container, "or not")] {
+        container.commit();
+        let found = from_apfs(&container.into_bytes());
+        assert_deleted(&found, &[expected], case);
+    }
+}
+
+#[test]
+fn the_files_of_an_apfs_container_are_deleted_by_a_format() {
+    let (mut container, [gone, kept]) = apfs_with(["gone.jpg", "kept.jpg"]);
+    apfs_write(&mut container, &[&[&[&gone, &kept]], &[&[&kept]]]);
+    // The next one counts its transactions and its files from the beginning. Of
+    // the superblocks before it, the last is still there.
+    let mut container = container.formatted();
+    let plan = FilePlan::new("new.jpg", APFS_DATA_AT + 2 * APFS_FILE, APFS_FILE);
+    let new = ApfsFile {
+        made: gone.made + 1,
+        ..container.add(&plan)
+    };
+    assert_eq!(new.number, gone.number);
+    apfs_write(&mut container, &[&[&[&new]]]);
+
+    let names = [("gone.jpg", 0), ("kept.jpg", 1)];
+    let expected = names.map(|(name, index)| (name, apfs_place(index), Confidence::JournalResidue));
+    let found = from_apfs(&container.into_bytes());
+    assert_deleted(&found, &expected, "after a format");
+}
+
+#[test]
+fn an_apfs_container_in_another_is_told_from_it() {
+    // It counts its blocks from its own beginning, so each of its numbers is
+    // that of another block of the one around it.
+    let (mut inner, [file]) = apfs_with(["inner.jpg"]);
+    apfs_write(&mut inner, &[&[&[&file]], &[&[]]]);
+    let objects = inner.objects().to_vec();
+    let inner = inner.into_bytes();
+    let mut without_maps = inner.clone();
+    for at in objects {
+        if without_maps[at + 28] == 0xB {
+            without_maps[at..at + APFS_BLOCK].fill(0);
+        }
+    }
+
+    // One that was there before says so in its maps. In a file, it is part of
+    // that.
+    let at = APFS_CONTAINER;
+    for (content, is_in_a_file) in [(&inner, false), (&inner, true), (&without_maps, true)] {
+        let mut outer = ApfsContainer::new(2 * APFS_CONTAINER);
+        let plan = FilePlan::new("disk.img", at, inner.len());
+        let disk = ApfsFile {
+            made: file.made + 1,
+            ..outer.add(&plan.with_content(content.clone()))
+        };
+        let files: &[&ApfsFile] = if is_in_a_file { &[&disk] } else { &[] };
+        apfs_write(&mut outer, &[&[files]]);
+        let image = outer.into_bytes();
+        assert_deleted(&from_apfs(&image), &[], "the outer one");
+    }
+
+    let mut image = vec![0; at];
+    image.extend(&inner);
+    let mut expected = apfs_place(0);
+    expected.start = ByteOffset::new(expected.start.get() + at as u64);
+    let expected = ("inner.jpg", expected, Confidence::FsMetadata);
+    assert_deleted(&from_apfs(&image), &[expected], "the inner one");
+}
+
+#[test]
+fn what_an_apfs_container_has_in_use_are_its_objects_and_its_extents() {
+    let names = ["gone.jpg", "kept.jpg", "open.jpg"];
+    let (mut container, [gone, kept, mut open]) = apfs_with(names);
+    // It has no name any more, and is there until nothing has it open.
+    open.links = 0;
+    let files: &[&ApfsFile] = &[&gone, &kept, &open];
+    apfs_write(&mut container, &[&[files], &[&files[1..]]]);
+
+    // No file ever was where the superblocks are.
+    let superblocks = container.superblocks();
+    let objects = container.objects().iter();
+    let objects = objects.filter(|at| !superblocks.contains(at));
+    let second = APFS_DATA_AT + APFS_FILE;
+    let places = objects.copied().chain([second, second + APFS_BLOCK]);
+    let mut expected: Vec<usize> = places.map(|at| at / APFS_BLOCK).collect();
+    expected.sort_unstable();
+    let image = container.into_bytes();
+    let files = apfs_files(&image);
+    assert_eq!(units_in_use(&files, APFS_BLOCK, &image), expected);
+}
+
+#[test]
+fn an_apfs_container_is_found_by_any_of_its_superblocks() {
+    const AT: usize = 63 * SECTOR;
+    let (mut container, [file]) = apfs_with(["shot.jpg"]);
+    // More transactions than the ring has room for.
+    let after: ApfsLeaves<'_> = &[&[]];
+    apfs_write(&mut container, &[&[&[&file]], after, after, after, after]);
+    let superblocks = container.superblocks();
+    let mut image = vec![0; AT];
+    image.extend(container.into_bytes());
+    let objects = residue(&image).apfs_objects;
+
+    let expected = ByteRange::new(ByteOffset::new(AT as u64), APFS_CONTAINER as u64);
+    let mut place = apfs_place(0);
+    place.start = ByteOffset::new(place.start.get() + AT as u64);
+    let found_by = |image: &[u8], anchor: usize| {
+        let mut src = Cursor::new(image);
+        let anchor = ByteOffset::new((AT + anchor) as u64);
+        let fs = Apfs::locate(&mut src, anchor).expect("an APFS container");
+        assert_eq!(fs.volume().range, expected, "{anchor:?}");
+        assert_eq!(fs.volume().allocation_bytes, APFS_BLOCK as u64);
+        let found = fs.recover_deleted(&mut src, &objects).deleted;
+        assert_eq!(found[0].extents, [place], "{anchor:?}");
+    };
+    found_by(&image, 0);
+    for &anchor in &superblocks {
+        found_by(&image, anchor);
+    }
+    // A later format writes the first block, and leaves some of the others.
+    image[AT..AT + APFS_BLOCK].fill(0);
+    for &anchor in &superblocks {
+        found_by(&image, anchor);
+        image[AT + anchor..][..APFS_BLOCK / 2].fill(0);
+    }
+}
+
+#[test]
+fn an_apfs_container_without_a_superblock_begins_where_its_objects_say() {
+    // Far enough in for the numbers of nodes to pass for blocks. There are more
+    // of them than of the objects that are where their number says.
+    const AT: usize = (32 << 20) + 63 * SECTOR;
+    let names = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg"];
+    let (mut container, files) = apfs_with(names);
+    let leaves = files.each_ref().map(slice::from_ref);
+    let leaves = leaves.map(|leaf| leaf.iter().collect::<Vec<_>>());
+    let leaves: Vec<_> = leaves.iter().map(Vec::as_slice).collect();
+    apfs_write(&mut container, &[&leaves]);
+    let superblocks = container.superblocks();
+    let mut container = container.into_bytes();
+    for at in superblocks.into_iter().chain([0]) {
+        container[at..at + APFS_BLOCK].fill(0);
+    }
+    let from = |image: &[u8], other: Range<usize>| {
+        let start = ByteOffset::new(other.start as u64);
+        let others = [ByteRange::new(start, other.len() as u64)];
+        let objects = residue(image).apfs_objects;
+        let mut src = Cursor::new(image);
+        let fs = Apfs::from_objects(&mut src, &objects, &others.into_iter().collect())?;
+        let found = fs.recover_deleted(&mut src, &objects).deleted;
+        Some((fs.volume().range, found))
+    };
+    let image = [vec![0; AT], container.clone()].concat();
+    let start = ByteOffset::new(AT as u64);
+    let mut expected = names.map(|name| (name, apfs_place(0), Confidence::JournalResidue));
+    for (index, (_, place, _)) in expected.iter_mut().enumerate() {
+        *place = apfs_place(index);
+        place.start = ByteOffset::new(place.start.get() + AT as u64);
+    }
+
+    let (range, found) = from(&image, 0..0).expect("a container");
+    assert_eq!(range.start, start);
+    assert!(range.end_saturating().get() >= image.len() as u64);
+    assert_deleted(&found, &expected, "without a superblock");
+
+    // It ends where another begins that has one.
+    let next = AT + APFS_DATA_AT + APFS_FILE;
+    let (range, found) = from(&image, next..image.len()).expect("a container");
+    assert_eq!(range, ByteRange::new(start, (next - AT) as u64));
+    assert_deleted(&found, &expected[..1], "in front of another");
+
+    // What is left of the space that one had before it was made smaller.
+    assert!(from(&image, AT..AT + APFS_BLOCK).is_none());
+
+    // Two parts of one file do not agree on where the container begins. What
+    // lies in another container has no say.
+    let both = [image.clone(), container].concat();
+    assert!(from(&both, 0..0).is_none());
+    let (range, _) = from(&both, image.len()..both.len()).expect("the first");
+    assert_eq!(range.start, start);
+}
+
+#[test]
+fn an_apfs_container_is_read_as_its_last_whole_checkpoint_has_it() {
+    let (mut container, [old, new]) = apfs_with(["old.jpg", "new.jpg"]);
+    apfs_write(&mut container, &[&[&[&old]], &[&[&new]]]);
+    let first = container.superblocks()[0];
+    let objects = container.objects().to_vec();
+    let image = container.into_bytes();
+
+    // Nothing copied the last superblock to the first block.
+    let mut pulled = image.clone();
+    pulled.copy_within(first..first + APFS_BLOCK, 0);
+    let expected = ("old.jpg", apfs_place(0), Confidence::FsMetadata);
+    assert_deleted(&from_apfs(&pulled), &[expected], "the first block is old");
+
+    // The last five objects before the checkpoint are the maps of the volume
+    // and of the container, and the superblock of the volume. Without one of
+    // them the file made last is only in a leaf that nothing leads to.
+    let expected = ("new.jpg", apfs_place(1), Confidence::JournalResidue);
+    let maps = objects.len() - 7..objects.len() - 2;
+    for at in &objects[maps] {
+        let mut broken = image.clone();
+        broken[at + APFS_BLOCK - 1] ^= 0xFF;
+        assert_deleted(&from_apfs(&broken), &[expected], &format!("without {at}"));
+    }
+}
+
+#[test]
+fn the_checksum_of_apfs_is_the_one_that_macos_writes() {
+    // Two objects of the container that dfVFS has for its tests: a map, and a
+    // list of what waits to be deleted. All words but these are zero.
+    let map = [
+        (0, 0xFFFD_116F),
+        (4, 0x4002_EDD3),
+        (8, 0x55),
+        (16, 2),
+        (24, 0x4000_000B),
+        (40, 0x4000_0002),
+        (44, 0x4000_0002),
+        (48, 0x56),
+    ];
+    let reaper = [
+        (0, 0x7FB3_0311),
+        (4, 0x004C_E949),
+        (8, 0x401),
+        (16, 1),
+        (24, 0x8000_0011),
+        (32, 1),
+        (64, 1),
+        (108, 0xF90),
+    ];
+    for words in [map, reaper] {
+        let mut object = zero_filled(APFS_BLOCK);
+        for (at, word) in words {
+            object = with_u32_le(&object, at, word);
+        }
+        let whole = ByteRange::new(ByteOffset::new(0), APFS_BLOCK as u64);
+        assert_eq!(residue(&object).apfs_objects, [whole]);
+        for at in [0, 7, 8, APFS_BLOCK - 1] {
+            object[at] ^= 1;
+            assert_eq!(residue(&object).apfs_objects, [], "{at}");
+            object[at] ^= 1;
+        }
+    }
+}
+
+/// An APFS container with a deleted file, and where its objects lie: first of
+/// all the leaf that has the file.
+fn apfs_with_a_former_leaf() -> (Vec<u8>, Vec<usize>) {
+    let (mut container, [file]) = apfs_with(["shot.jpg"]);
+    apfs_write(&mut container, &[&[&[&file]], &[&[]]]);
+    let objects = container.objects().to_vec();
+    (container.into_bytes(), objects)
+}
+
+#[test]
+fn an_apfs_object_that_is_damaged_says_nothing() {
+    let (mut image, objects) = apfs_with_a_former_leaf();
+    assert_eq!(from_apfs(&image).len(), 1);
+    // A byte the checksum covers.
+    image[objects[0] + APFS_BLOCK - 1] ^= 0xFF;
+    assert_deleted(&from_apfs(&image), &[], "a flipped byte");
+}
+
+#[test]
+fn an_apfs_node_that_leads_to_itself_has_an_end() {
+    let (image, objects) = apfs_with_a_former_leaf();
+    for at in objects {
+        let mut image = image.clone();
+        apfs_cycle(&mut image, at);
+        // That this returns is what counts.
+        assert!(from_apfs(&image).len() <= 1, "{at}");
+    }
+}
+
+#[test]
+fn an_apfs_node_has_no_more_records_than_fit() {
+    let (image, objects) = apfs_with_a_former_leaf();
+    let mut image = with_u32_le(&image, objects[0] + 36, u32::MAX);
+    apfs_reseal(&mut image, objects[0]);
+
+    let expected = ("shot.jpg", apfs_place(0), Confidence::FsMetadata);
+    assert_deleted(&from_apfs(&image), &[expected], "4 billion records");
+}
+
+#[test]
+fn an_apfs_superblock_that_does_not_add_up_locates_no_container() {
+    let (image, _) = apfs_with_a_former_leaf();
+    let start = ByteOffset::new(0);
+    for keep in [0, 64, 1000, APFS_BLOCK - 1] {
+        let cut = truncated(&image, keep);
+        let container = Apfs::locate(&mut Cursor::new(&cut), start);
+        assert_eq!(container, None, "cut at {keep}");
+    }
+
+    // Blocks of 8 KiB, a ring without any blocks, and one in pieces.
+    for (at, value) in [(36, 8192), (104, 0), (104, 0x8000_0008)] {
+        let mut image = with_u32_le(&image, at, value);
+        apfs_reseal(&mut image, 0);
+        let container = Apfs::locate(&mut Cursor::new(&image), start);
+        assert_eq!(container, None, "{value:#x} at {at}");
+        assert!(
+            residue(&image)
+                .anchors
+                .iter()
+                .all(|anchor| anchor.at != start)
+        );
+    }
 }
 
 // btrfs
@@ -2513,21 +3299,6 @@ fn btrfs_with<const N: usize>(names: [&str; N]) -> (BtrfsVolume, [BtrfsFile; N])
 fn btrfs_place(index: usize) -> ByteRange {
     let at = BTRFS_DATA_AT + index * BTRFS_FILE;
     ByteRange::new(ByteOffset::new(at as u64), BTRFS_FILE as u64)
-}
-
-/// Asserts that `files` are all that is deleted in the volume of `image`: each
-/// by its name, its one extent and its tier.
-fn assert_deleted(image: &[u8], files: &[(&str, ByteRange, Confidence)], case: &str) {
-    let found = from_btrfs(image);
-    let found: Vec<_> = found
-        .iter()
-        .map(|file| (file.name.as_deref(), &*file.extents, file.confidence))
-        .collect();
-    let expected: Vec<_> = files
-        .iter()
-        .map(|(name, place, tier)| (Some(*name), slice::from_ref(place), *tier))
-        .collect();
-    assert_eq!(found, expected, "{case}");
 }
 
 #[test]
@@ -2584,7 +3355,11 @@ fn a_btrfs_file_has_its_part_of_an_extent() {
     let at = ByteOffset::new(BTRFS_DATA_AT as u64 + sector);
     let part = ByteRange::new(at, sector);
     let expected = ("shot.jpg", part, Confidence::FsMetadata);
-    assert_deleted(&volume.into_bytes(), &[expected], "the second half");
+    assert_deleted(
+        &from_btrfs(&volume.into_bytes()),
+        &[expected],
+        "the second half",
+    );
 }
 
 #[test]
@@ -2642,7 +3417,11 @@ fn a_btrfs_file_ends_before_what_the_medium_does_not_have() {
             let place = expect_extents(&plan)[0];
             let expected = ("shot.jpg", place, Confidence::FsMetadata);
             let expected = &[expected][..index];
-            assert_deleted(&volume.into_bytes(), expected, &format!("{gap} at {index}"));
+            assert_deleted(
+                &from_btrfs(&volume.into_bytes()),
+                expected,
+                &format!("{gap} at {index}"),
+            );
         }
     }
 }
@@ -2660,7 +3439,11 @@ fn a_btrfs_file_has_a_place_when_all_of_it_is_on_this_device() {
         volume.write(BTRFS_FILES, &[&[]]);
         volume.commit();
 
-        assert_deleted(&volume.into_bytes(), expected, &format!("{profile:#x}"));
+        assert_deleted(
+            &from_btrfs(&volume.into_bytes()),
+            expected,
+            &format!("{profile:#x}"),
+        );
     }
 }
 
@@ -2696,7 +3479,7 @@ fn a_btrfs_file_is_as_its_last_leaf_describes_it() {
     for (step, files) in steps {
         volume.write(BTRFS_FILES, &[files]);
         volume.commit();
-        assert_deleted(&volume.clone().into_bytes(), &expected, step);
+        assert_deleted(&from_btrfs(&volume.clone().into_bytes()), &expected, step);
     }
 }
 
@@ -2749,7 +3532,11 @@ fn a_former_btrfs_leaf_is_read_long_after_its_generation() {
         };
         let image = volume.clone().into_bytes();
         let expected = ("gone.jpg", btrfs_place(0), tier);
-        assert_deleted(&image, &[expected], &format!("{later} generations later"));
+        assert_deleted(
+            &from_btrfs(&image),
+            &[expected],
+            &format!("{later} generations later"),
+        );
     }
 }
 
@@ -2798,7 +3585,7 @@ fn a_btrfs_file_that_exists_is_not_deleted_whatever_became_of_a_snapshot() {
         back.remove(256);
         back.commit();
         let image = back.clone().into_bytes();
-        assert_deleted(&image, &[], &format!("{leaves}, in its place"));
+        assert_deleted(&from_btrfs(&image), &[], &format!("{leaves}, in its place"));
         back.write(257, after);
         back.commit();
         assert_eq!(
@@ -2823,7 +3610,7 @@ fn a_btrfs_file_that_only_a_snapshot_has_is_deleted() {
 
     // The leaf is that of a tree of today, so it is as good as any.
     let expected = ("gone.jpg", btrfs_place(1), Confidence::FsMetadata);
-    assert_deleted(&image, &[expected], "in a snapshot");
+    assert_deleted(&from_btrfs(&image), &[expected], "in a snapshot");
     // Its extent is in use, but by the same file.
     let in_use = btrfs_files(&image).in_use;
     assert!(!in_use.overlaps(btrfs_place(1)));
@@ -2840,10 +3627,14 @@ fn the_files_of_a_btrfs_subvolume_are_deleted_with_it() {
     // It loses its name first, and is taken apart later.
     volume.release(256);
     volume.commit();
-    assert_deleted(&volume.clone().into_bytes(), &expected, "released");
+    assert_deleted(
+        &from_btrfs(&volume.clone().into_bytes()),
+        &expected,
+        "released",
+    );
     volume.remove(256);
     volume.commit();
-    assert_deleted(&volume.into_bytes(), &expected, "removed");
+    assert_deleted(&from_btrfs(&volume.into_bytes()), &expected, "removed");
 }
 
 #[test]
@@ -2892,7 +3683,7 @@ fn a_btrfs_file_is_where_its_chunk_was() {
     volume.commit();
     let old = ("gone.jpg", btrfs_place(0), Confidence::FsMetadata);
     let image = volume.clone().into_bytes();
-    assert_deleted(&image, &[old], "the chunk was given up");
+    assert_deleted(&from_btrfs(&image), &[old], "the chunk was given up");
 
     // Another chunk gets the same addresses, and lies elsewhere.
     let at = BTRFS_DATA_AT + 32 * BTRFS_SECTOR;
@@ -2903,7 +3694,7 @@ fn a_btrfs_file_is_where_its_chunk_was() {
     volume.write(BTRFS_FILES, &[&[&later]]);
     volume.commit();
     let image = volume.clone().into_bytes();
-    assert_deleted(&image, &[old], "the addresses are used again");
+    assert_deleted(&from_btrfs(&image), &[old], "the addresses are used again");
     let in_use = btrfs_files(&image).in_use;
     assert!(!in_use.overlaps(btrfs_place(0)));
     assert!(in_use.overlaps(expect_extents(&plan)[0]));
@@ -2917,7 +3708,11 @@ fn a_btrfs_file_is_where_its_chunk_was() {
         expect_extents(&plan)[0],
         Confidence::FsMetadata,
     );
-    assert_deleted(&volume.into_bytes(), &[old, new], "both are deleted");
+    assert_deleted(
+        &from_btrfs(&volume.into_bytes()),
+        &[old, new],
+        "both are deleted",
+    );
 }
 
 #[test]
@@ -2940,7 +3735,11 @@ fn a_btrfs_file_is_found_after_its_trees_were_moved() {
             expected.2 = Confidence::JournalResidue;
         }
         let image = volume.clone().into_bytes();
-        assert_deleted(&image, &[expected], &format!("{generations} generations"));
+        assert_deleted(
+            &from_btrfs(&image),
+            &[expected],
+            &format!("{generations} generations"),
+        );
     }
 
     // The chunk tree is moved as well. Where the trees were is only in a leaf
@@ -2949,7 +3748,11 @@ fn a_btrfs_file_is_found_after_its_trees_were_moved() {
     volume.commit();
     volume.remove_chunk(BTRFS_CHUNK_TREE_AT);
     volume.commit();
-    assert_deleted(&volume.into_bytes(), &[expected], "the chunk tree is moved");
+    assert_deleted(
+        &from_btrfs(&volume.into_bytes()),
+        &[expected],
+        "the chunk tree is moved",
+    );
 }
 
 #[test]
@@ -2971,7 +3774,7 @@ fn a_btrfs_block_is_read_from_its_other_copy() {
     for lost in [0, half] {
         let mut image = image.clone();
         image[BTRFS_TREES_AT + lost..][..half].fill(0);
-        assert_deleted(&image, &expected, &format!("lost from {lost}"));
+        assert_deleted(&from_btrfs(&image), &expected, &format!("lost from {lost}"));
     }
 }
 
@@ -2990,7 +3793,7 @@ fn a_btrfs_address_that_was_written_again_is_not_followed() {
     volume.write(256, &[&[&a, &b]]);
     volume.commit();
 
-    assert_deleted(&volume.into_bytes(), &[], "written again");
+    assert_deleted(&from_btrfs(&volume.into_bytes()), &[], "written again");
 }
 
 #[test]
@@ -3003,7 +3806,11 @@ fn a_btrfs_volume_keeps_its_blocks_when_it_gets_another_identity() {
     volume.rename();
 
     let expected = ("gone.jpg", btrfs_place(0), Confidence::FsMetadata);
-    assert_deleted(&volume.into_bytes(), &[expected], "another identity");
+    assert_deleted(
+        &from_btrfs(&volume.into_bytes()),
+        &[expected],
+        "another identity",
+    );
 }
 
 #[test]
@@ -3039,13 +3846,13 @@ fn a_btrfs_block_that_is_damaged_says_nothing() {
     // A byte the checksum covers.
     let mut flipped = image.clone();
     flipped[leaf + BTRFS_NODE - 1] ^= 0xFF;
-    assert_deleted(&flipped, &[], "a flipped byte");
+    assert_deleted(&from_btrfs(&flipped), &[], "a flipped byte");
 
     // The block of another volume, which a file can hold.
     let mut foreign = image.clone();
     foreign[leaf + 32] ^= 0xFF;
     btrfs_reseal(&mut foreign, leaf);
-    assert_deleted(&foreign, &[], "another volume");
+    assert_deleted(&from_btrfs(&foreign), &[], "another volume");
 }
 
 #[test]
@@ -3067,7 +3874,7 @@ fn a_btrfs_leaf_has_no_more_items_than_fit() {
     btrfs_reseal(&mut image, leaf);
 
     let expected = ("shot.jpg", btrfs_place(0), Confidence::FsMetadata);
-    assert_deleted(&image, &[expected], "4 billion items");
+    assert_deleted(&from_btrfs(&image), &[expected], "4 billion items");
 }
 
 #[test]
@@ -3245,30 +4052,32 @@ fn a_volume_is_still_found_under_a_later_format() {
     // filesystem before it is further in, and still there, as is what it held.
     let on_ext4 = FilePlan::new("old.jpg", 64 * EXT4_BLOCK, 2 * EXT4_BLOCK);
     let on_btrfs = FilePlan::new("old.jpg", BTRFS_DATA_AT, 2 * BTRFS_SECTOR);
+    let on_apfs = FilePlan::new("old.jpg", APFS_DATA_AT, 2 * APFS_BLOCK);
     let ext4 = ext4_volume(512 * EXT4_BLOCK, &on_ext4);
     let btrfs = btrfs_volume(BTRFS_VOLUME, &on_btrfs);
-    let anchor = |at, kind| Anchor { at, kind };
-    for (mut image, file, before, recover) in [
+    let apfs = apfs_container(APFS_CONTAINER, &on_apfs);
+    // APFS writes its superblocks one behind another.
+    let ring = [2, 4].map(|block| ByteOffset::new(block * APFS_BLOCK as u64));
+    for (mut image, file, kind, anchors, recover) in [
         (
             ext4,
             on_ext4,
-            anchor(EXT4_ANCHOR, FsKind::Ext4),
+            FsKind::Ext4,
+            &[EXT4_ANCHOR][..],
             from_ext4 as fn(&[u8]) -> Vec<DeletedFile>,
         ),
-        (
-            btrfs,
-            on_btrfs,
-            anchor(BTRFS_ANCHOR, FsKind::Btrfs),
-            from_btrfs,
-        ),
+        (btrfs, on_btrfs, FsKind::Btrfs, &[BTRFS_ANCHOR], from_btrfs),
+        (apfs, on_apfs, FsKind::Apfs, &ring, from_apfs),
     ] {
         let formatted = NtfsVolume::new(image.len()).into_bytes();
         image[..SECTOR].copy_from_slice(&formatted[..SECTOR]);
 
-        let now = anchor(ByteOffset::new(0), FsKind::Ntfs);
-        assert_eq!(residue(&image).anchors, [now, before]);
+        let now = [(ByteOffset::new(0), FsKind::Ntfs)].into_iter();
+        let expected = now.chain(anchors.iter().map(|at| (*at, kind)));
+        let expected: Vec<_> = expected.map(|(at, kind)| Anchor { at, kind }).collect();
+        assert_eq!(residue(&image).anchors, expected);
         let found = recover(&image);
-        assert_eq!(found.len(), 1, "{before:?}");
+        assert_eq!(found.len(), 1, "{kind:?}");
         assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
     }
 }
@@ -3297,7 +4106,10 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     let mut card = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
     let entry = card.write(FatVolume::ROOT, "OTHER.TXT", &[1]).entries[0];
     let folder = card.into_bytes()[entry..entry + 32].repeat(WINDOW / 32);
-    let mut image = Image::new(volume.len()).with(0, &volume);
+    let file = FilePlan::new("shot.jpg", APFS_DATA_AT, 1);
+    let container = apfs_container(APFS_CONTAINER, &file);
+    let mut image = Image::new(volume.len() + container.len()).with(0, &volume);
+    image = image.with(volume.len(), &container);
     image = image.with(80 * 1024, &folder);
     for at in (128 * 1024..256 * 1024).step_by(24 * 1024) {
         image = image.with(at, &buffer);
@@ -3330,19 +4142,22 @@ fn windows_scanned_in_any_order_give_one_sweep() {
         "the case needs several buffers"
     );
     assert_eq!(whole.fat_folders.len(), 1, "it lies in two windows");
+    assert_eq!(whole.apfs_objects.len(), 3, "two checkpoints and the trees");
     assert_eq!(joined(windows.clone()), whole);
     assert_eq!(joined(windows.into_iter().rev().collect()), whole);
 }
 
 #[test]
-fn zero_filled_and_random_regions_yield_no_anchors() {
+fn what_no_file_system_wrote_leaves_no_residue() {
     let zeros = zero_filled(512 * 1024);
-    assert_eq!(residue(&zeros).anchors, []);
-
-    let patterned: Vec<u8> = (0..512_u32 * 1024)
+    // An erased one can be all ones, and their sum is right in APFS.
+    let ones = vec![0xFF; 512 * 1024];
+    let patterned = (0..512_u32 * 1024)
         .map(|i| u8::try_from((i * 37 + 11) % 251).unwrap_or(0))
         .collect();
-    assert_eq!(residue(&patterned).anchors, []);
+    for region in [zeros, ones, patterned] {
+        assert_eq!(residue(&region), Sweep::default(), "{}", region[0]);
+    }
 }
 
 #[test]

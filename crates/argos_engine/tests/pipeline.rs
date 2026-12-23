@@ -631,13 +631,22 @@ fn a_deleted_file_is_not_given_what_another_has_now() {
     let before = volumes::FilePlan::new("before.jpg", place, 4 * volumes::BTRFS_SECTOR);
     let now = volumes::FilePlan::new("now.jpg", place, picture.len());
     let mut btrfs = volumes::BtrfsVolume::new(CHUNK * 16);
+    let mut apfs = volumes::ApfsContainer::new(CHUNK * 16);
     for plan in [before, now.with_content(picture.clone())] {
         let file = btrfs.add(&plan);
         btrfs.write(volumes::BTRFS_FILES, &[&[&file]]);
         btrfs.commit();
+        let file = apfs.add(&plan);
+        apfs.write(volumes::APFS_VOLUME, &[&[&file]]);
+        apfs.commit();
     }
 
-    for image in [ntfs.into_bytes(), ext4, btrfs.into_bytes()] {
+    for image in [
+        ntfs.into_bytes(),
+        ext4,
+        btrfs.into_bytes(),
+        apfs.into_bytes(),
+    ] {
         let (artifacts, report) = scan(&image);
 
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");
@@ -933,56 +942,69 @@ fn a_picture_put_together_is_that_of_the_file_it_begins_with() {
 
 #[test]
 fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
-    // An ext4 volume formatted as NTFS, which writes its first 8 KiB. The
-    // journal, the content, and the superblock of the second group are still
-    // there.
+    // Volumes formatted as NTFS, which writes over their beginning. Of the ext4
+    // one, the superblock of the second group is left. All of those that the
+    // APFS one had are gone.
     let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
+    let plan = |at| volumes::FilePlan::new("older.jpg", at, jpeg.len()).with_content(jpeg.clone());
     let block = volumes::EXT4_BLOCK;
-    let file =
-        volumes::FilePlan::new("older.jpg", 64 * block, jpeg.len()).with_content(jpeg.clone());
-    let mut image = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &file);
-    let formatted = volumes::NtfsVolume::new(image.len()).into_bytes();
-    image[..8 * 1024].fill(0);
-    image[..volumes::SECTOR].copy_from_slice(&formatted[..volumes::SECTOR]);
+    let ext4 = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &plan(64 * block));
+    let at = volumes::APFS_DATA_AT;
+    let apfs = volumes::apfs_container(2 * at, &plan(at));
+    let first_object = 9 * volumes::APFS_BLOCK;
+    for (kind, mut image, written) in [
+        (FsKind::Ext4, ext4, 8 * 1024),
+        (FsKind::Apfs, apfs, first_object),
+    ] {
+        let formatted = volumes::NtfsVolume::new(image.len()).into_bytes();
+        image[..written].fill(0);
+        image[..volumes::SECTOR].copy_from_slice(&formatted[..volumes::SECTOR]);
 
-    let (artifacts, report) = scan(&image);
+        let (artifacts, report) = scan(&image);
 
-    let recovered = artifacts
-        .iter()
-        .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
-        .expect("the pre-format file must be recovered through the residue sweep");
-    assert_eq!(recovered.finding.stage, Stage::Filesystem);
-    assert!(
-        recovered.finding.source_object.is_some(),
-        "a journal-recovered finding must name the inode it came from"
-    );
-    assert_eq!(recovered.finding.name.as_deref(), Some("older.jpg"));
-    assert_eq!(recovered.bytes, jpeg);
-    assert!(
-        report
+        let recovered = artifacts
+            .iter()
+            .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
+            .expect("the file from before the format");
+        assert_eq!(recovered.finding.stage, Stage::Filesystem, "{kind:?}");
+        assert!(recovered.finding.source_object.is_some(), "{kind:?}");
+        assert_eq!(recovered.finding.name.as_deref(), Some("older.jpg"));
+        assert_eq!(recovered.bytes, jpeg, "{kind:?}");
+        let older: Vec<_> = report
             .volumes
             .iter()
-            .any(|volume| volume.origin == Origin::Residual),
-        "the pre-format volume must be reported as residue"
-    );
+            .filter(|volume| volume.kind == kind)
+            .collect();
+        let [older] = older.as_slice() else {
+            panic!("one volume of {kind:?}, not {older:?}")
+        };
+        assert_eq!(older.origin, Origin::Residual, "{kind:?}");
+        let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+        assert_eq!(older.range, whole, "{kind:?}");
+    }
 }
 
 #[test]
 fn a_volume_is_listed_once_and_says_whether_it_is_current() {
     // The NTFS volume has a copy of its boot sector behind the sectors it
-    // counts, and the partition table lists it. The ext4 volume, which has a
-    // superblock in each of its two groups, is what an earlier table listed.
+    // counts, and the partition table lists it. The others are what an earlier
+    // table listed. The ext4 volume has a superblock in each of its two groups,
+    // and the APFS container some more in its ring.
     let (first, sectors) = (128, 768);
     let ntfs_at = first as usize * volumes::SECTOR;
     let ext4_at = 1024 * 1024;
+    let apfs_at = 11 * 1024 * 1024;
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
     let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, &file);
     let ext4_blocks = volumes::EXT4_GROUP + 256;
     let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
-    let image = volumes::Image::new(10 * 1024 * 1024)
+    let content = volumes::FilePlan::new("kept.jpg", volumes::APFS_DATA_AT, 4096);
+    let apfs = volumes::apfs_container(1024 * 1024, &content);
+    let image = volumes::Image::new(13 * 1024 * 1024)
         .with(0, &volumes::mbr(first, sectors, 0x07))
         .with(ntfs_at, &ntfs)
         .with(ext4_at, &ext4)
+        .with(apfs_at, &apfs)
         .into_bytes();
 
     let (_, report) = scan(&image);
@@ -997,6 +1019,7 @@ fn a_volume_is_listed_once_and_says_whether_it_is_current() {
     let expected = [
         (FsKind::Ntfs, Origin::Current, covers(ntfs_at, counted)),
         (FsKind::Ext4, Origin::Residual, covers(ext4_at, ext4.len())),
+        (FsKind::Apfs, Origin::Residual, covers(apfs_at, apfs.len())),
     ];
     assert_eq!(listed, expected);
 }

@@ -126,8 +126,9 @@ fn sectors(first: u64, count: u64) -> Option<ByteRange> {
 
 /// How much consecutive windows given to [`scan_window`] must share.
 ///
-/// It is the largest anchor there is, a 4 KiB superblock, so one that straddles
-/// the end of a window is whole in the next.
+/// Nothing that is looked for is larger: a superblock, an index buffer and a
+/// block of an APFS tree have 4 KiB. So what straddles the end of a window is
+/// whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
 /// Bytes of an `INDX` buffer read for its slack: the default size of one, and
@@ -140,9 +141,11 @@ const INDEX_BUFFER_BYTES: u64 = 4096;
 const MAX_ANCHORS: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
 
-/// Most regions of FAT folders one sweep keeps. A large disk can have more, and
-/// then goes without the names in the rest: it is no reason to end the sweep.
+/// Most regions of FAT folders and of APFS objects one sweep keeps. A large disk
+/// can have more, and then goes without what the rest says: it is no reason to
+/// end the sweep.
 const MAX_FOLDERS: usize = 1 << 18;
+const MAX_OBJECTS: usize = 1 << 20;
 
 /// What reads as the boot sector or a superblock of a volume, or as a copy of
 /// one.
@@ -165,6 +168,10 @@ pub struct Sweep {
     pub ntfs_indexes: Vec<ByteRange>,
     /// Sectors of FAT32 and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
+    /// Blocks of APFS trees and of what else a container keeps about itself but
+    /// for its superblocks, of today and former ones, for
+    /// [`apfs::Apfs::recover_deleted`].
+    pub apfs_objects: Vec<ByteRange>,
 }
 
 impl Sweep {
@@ -174,17 +181,22 @@ impl Sweep {
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_indexes.extend(other.ntfs_indexes);
         self.fat_folders.extend(other.fat_folders);
+        self.apfs_objects.extend(other.apfs_objects);
     }
 
     /// Orders every list, so that windows scanned in any order give one result,
-    /// drops what two windows both saw, and joins the regions that touch, of
-    /// records and of folders.
+    /// drops what two windows both saw, and joins the regions that touch. Only
+    /// index buffers stay apart.
     pub fn normalize(&mut self) {
         self.anchors.sort_unstable();
         self.anchors.dedup();
         self.ntfs_indexes.sort_unstable();
         self.ntfs_indexes.dedup();
-        for regions in [&mut self.ntfs_records, &mut self.fat_folders] {
+        for regions in [
+            &mut self.ntfs_records,
+            &mut self.fat_folders,
+            &mut self.apfs_objects,
+        ] {
             regions.sort_unstable();
             regions.dedup_by(|next, last| {
                 let touch = next.start <= last.end_saturating();
@@ -222,6 +234,10 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         } else if ntfs::is_index(raw) {
             let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);
+        } else if apfs::is_object(raw) {
+            if out.apfs_objects.len() < MAX_OBJECTS {
+                push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
+            }
         } else if fat::is_folder(raw) && out.fat_folders.len() < MAX_FOLDERS {
             push_joined(&mut out.fat_folders, at, SECTOR as u64);
         }
@@ -230,7 +246,7 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
 }
 
 /// Adds `len` bytes at `at`, to the last region when they begin where that ends.
-fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
+pub(super) fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
     match regions.last_mut() {
         Some(last) if last.end_saturating().get() == at => last.len += len,
         _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),
@@ -242,16 +258,15 @@ fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
 /// Every reader tests its signature first, because this runs at each sector of
 /// the medium.
 fn anchor_at(raw: &[u8], at: ByteOffset) -> Option<Anchor> {
-    let block = || raw.get(..WINDOW_OVERLAP_BYTES);
     let kind = if Ntfs::from_boot_sector(raw, at).is_some() {
         FsKind::Ntfs
     } else if let Some(fs) = Fat::from_boot_sector(raw, at) {
         fs.kind
     } else if Ext4::from_superblock(raw, at).is_some() {
         FsKind::Ext4
-    } else if apfs::is_superblock(block()?) {
+    } else if apfs::is_superblock(raw) {
         FsKind::Apfs
-    } else if btrfs::is_superblock(block()?) {
+    } else if btrfs::is_superblock(raw) {
         FsKind::Btrfs
     } else {
         return None;
