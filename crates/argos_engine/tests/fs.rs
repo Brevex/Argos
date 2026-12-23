@@ -1119,16 +1119,17 @@ fn an_ext4_volume_says_which_of_its_blocks_are_in_use() {
     let used: Vec<usize> = (20..30).chain([40]).collect();
     assert_eq!(ext4_blocks_in_use(&image), used);
 
+    let none: [usize; 0] = [];
     // The descriptor counts other blocks than the bitmap has: one of the two
     // was written over, or is older.
     let bitmap_at = EXT4_BITMAP * EXT4_BLOCK;
     let overwritten = with_u32_le(&image, bitmap_at, 0x5A5A_5A5A);
-    assert!(ext4_blocks_in_use(&overwritten).is_empty());
+    assert_eq!(ext4_blocks_in_use(&overwritten), none);
 
     // The group says that nobody has written its bitmap.
     let flags_at = EXT4_DESCRIPTORS * EXT4_BLOCK + 18;
     let unwritten = with_u16_le(&image, flags_at, 2);
-    assert!(ext4_blocks_in_use(&unwritten).is_empty());
+    assert_eq!(ext4_blocks_in_use(&unwritten), none);
 }
 
 #[test]
@@ -2355,7 +2356,7 @@ fn a_file_has_the_cluster_in_which_some_of_a_folder_is_left() {
     assert_eq!(photo.plan.parts, [(last - FAT_CLUSTER, FAT_CLUSTER + 100)]);
     volume.delete(&photo);
     let image = volume.into_bytes();
-    assert!(!residue(&image[last..]).fat_folders.is_empty());
+    assert_ne!(residue(&image[last..]).fat_folders, []);
 
     let found = fat_files(&image, &[&photo]);
 

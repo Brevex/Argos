@@ -629,6 +629,6 @@ fn a_cancelled_sweep_keeps_what_it_found_and_reads_no_further() {
     );
 
     let found = found.into_inner();
-    assert!(!found.is_empty());
+    assert_ne!(whole.len(), 0, "there is nothing to find");
     assert_eq!(found.len() * 2, whole.len(), "the second was not read");
 }

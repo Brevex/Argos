@@ -449,7 +449,7 @@ fn the_images_that_follow_one_are_where_its_index_says() {
     assert_eq!(listed_by(&file, 0), places);
     // It counts from the image, wherever that lies.
     assert_eq!(listed_by(&[&[0x11; 700][..], &file].concat(), 700), places);
-    assert!(listed_by(&photo, 0).is_empty());
+    assert_eq!(listed_by(&photo, 0), [0_u64; 0]);
 }
 
 #[test]

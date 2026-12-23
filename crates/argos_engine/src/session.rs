@@ -535,15 +535,15 @@ impl Control {
     /// Ends the run and says how it ended. A pause asked for too late ends with
     /// it.
     fn end(&self) -> RunState {
-        let ended = self
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state != RunState::Cancelled as u8).then_some(RunState::Finished as u8)
-            });
-        if ended.is_ok() {
-            RunState::Finished
-        } else {
-            RunState::Cancelled
+        loop {
+            let state = self.state();
+            if state == RunState::Cancelled {
+                return state;
+            }
+            // Not so when it was paused, resumed or cancelled just now.
+            if self.change(state, RunState::Finished) {
+                return RunState::Finished;
+            }
         }
     }
 

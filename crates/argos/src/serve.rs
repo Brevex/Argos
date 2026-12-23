@@ -663,13 +663,13 @@ mod tests {
         // Nothing new, and the wire has gone quiet: say it again.
         assert_eq!(waiting.take(true), messages(&[progress(42)]));
         // Nothing new, but something was sent recently: stay silent.
-        assert!(waiting.take(false).is_empty());
+        assert_eq!(waiting.take(false), []);
     }
 
     #[test]
     fn a_heartbeat_before_any_progress_says_nothing() {
         // Repeating a figure that was never reported would invent one.
-        assert!(Waiting::default().take(true).is_empty());
+        assert_eq!(Waiting::default().take(true), []);
     }
 
     #[test]

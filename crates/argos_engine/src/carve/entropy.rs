@@ -723,8 +723,9 @@ impl HuffTable {
                 let first = code << shift;
                 let length = u16::try_from(length).unwrap_or(u16::MAX);
                 let entry = (length << 8) | u16::from(symbol);
-                for slot in first..(first + (1 << shift)).min(LUT_SIZE) {
-                    self.lut[slot] = entry;
+                let end = (first + (1 << shift)).min(LUT_SIZE);
+                if let Some(slots) = self.lut.get_mut(first..end) {
+                    slots.fill(entry);
                 }
             }
         }

@@ -90,7 +90,7 @@ fn every_planted_image_comes_back_byte_identical() {
         );
     }
     assert_eq!(report.state, RunState::Finished);
-    assert!(report.unreadable.is_empty());
+    assert_eq!(report.unreadable, []);
     assert_eq!(report.artifacts, planted.len() as u64);
 }
 
@@ -1100,7 +1100,7 @@ fn an_image_is_found_wherever_its_signature_falls() {
 #[test]
 fn a_medium_of_zeros_holds_nothing_to_find_or_to_reject() {
     let (artifacts, report) = scan(&images::zero_filled(CHUNK * 2));
-    assert!(artifacts.is_empty());
+    assert_eq!(artifacts, []);
     assert_eq!(report.rejected_candidates, 0);
 }
 
@@ -1379,7 +1379,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
     let file = volumes::FilePlan::new("beach.jpg", CHUNK + 4096, jpeg.len()).with_content(jpeg);
     let image = volumes::ntfs_volume(CHUNK * 4, &file);
     let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
-    assert!(artifacts.is_empty());
+    assert_eq!(artifacts, []);
     let coverage = report.coverage;
     let counted = (coverage.dropped_unreadable, coverage.metadata_unconfirmed);
     assert_eq!(counted, (1, 0));
@@ -1411,7 +1411,7 @@ fn a_picture_comes_back_up_to_the_bad_sector_in_it() {
         (1, 1)
     );
     // What comes next of it lies in the damage. There is nothing to search for.
-    assert!(report.fragmentation.is_empty());
+    assert_eq!(report.fragmentation, []);
 }
 
 /// The decoder reads ahead of itself, but the picture ends where it ends.
@@ -2405,7 +2405,7 @@ fn a_medium_of_noise_costs_reassembly_nothing() {
 
     let (artifacts, report) = scan_with(&disk, config(2));
 
-    assert!(artifacts.is_empty());
+    assert_eq!(artifacts, []);
     assert_eq!(report.coverage.reassembly_attempted, 0);
     assert!(report.coverage.ceilings.is_empty());
 }

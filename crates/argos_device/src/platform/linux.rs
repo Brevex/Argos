@@ -870,10 +870,16 @@ nothing that a table has
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
         assert_eq!(machine.overlap("sdc", &out), Overlap::Apart);
 
-        for device in ["sda", "sda2", "sdb", "sdb1"] {
-            assert_eq!(machine.mounts(device), slice::from_ref(&out), "{device}");
+        let it = slice::from_ref(&out);
+        for (device, mounts) in [
+            ("sda", it),
+            ("sda2", it),
+            ("sdb", it),
+            ("sdb1", it),
+            ("sdc", &[]),
+        ] {
+            assert_eq!(machine.mounts(device), mounts, "{device}");
         }
-        assert!(machine.mounts("sdc").is_empty());
     }
 
     #[test]

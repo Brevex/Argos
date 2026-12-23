@@ -205,7 +205,7 @@ fn an_artifact_that_cannot_be_read_whole_leaves_no_file_and_no_record() {
             .accept(&artifact(&found, digest(b"abc")), bytes)
             .expect_err("a truncated artifact must never be recorded as recovered");
         assert!(err.to_string().contains(reason), "{err}");
-        assert!(store.records().is_empty());
+        assert_eq!(store.records(), []);
         // The refused bytes are not left behind for someone to mistake for
         // output.
         assert!(!dir.path().join("000000.jpg").exists());
