@@ -117,11 +117,11 @@ impl<'a> Object<'a> {
         const KIND: u32 = 0x1F;
         const UNUSED: u32 = 0x07FF_FFE0;
 
+        let raw = raw.get(..BLOCK)?;
         let (kind, content) = (u32_le(raw, 24)?, u32_le(raw, 28)?);
-        if kind & KIND == 0 || (kind | content) & UNUSED != 0 {
+        if (kind | content) & UNUSED != 0 || kind & KIND == 0 {
             return None;
         }
-        let raw = raw.get(..BLOCK)?;
         if u64_le(raw, 0)? != fletcher64(&raw[8..]) {
             return None;
         }

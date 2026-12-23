@@ -1036,10 +1036,14 @@ pub fn is_folder(raw: &[u8]) -> bool {
     let Some(sector) = raw.first_chunk::<SECTOR>() else {
         return false;
     };
-    // This runs at each sector of the medium, and nearly all end here.
+    // This runs at each sector of the medium, and nearly all end here. A sector
+    // can begin with any byte, so a branch on that alone would be guessed wrong
+    // half of the time.
     let kind = sector[0] | EXFAT_IN_USE;
-    let is_exfat = matches!(kind, EXFAT_FILE | EXFAT_STREAM | EXFAT_FILE_NAME);
-    if sector[0] == 0 || !(is_exfat || has_fat32_flags(sector)) {
+    let [is_file, is_stream, is_name] =
+        [EXFAT_FILE, EXFAT_STREAM, EXFAT_FILE_NAME].map(|known| kind == known);
+    let is_entry = is_file | is_stream | is_name | has_fat32_flags(sector);
+    if !is_entry || sector[0] == 0 {
         return false;
     }
     holds_entries(FsKind::Fat32, sector) || holds_entries(FsKind::ExFat, sector)
