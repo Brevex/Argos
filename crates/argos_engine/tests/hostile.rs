@@ -267,6 +267,14 @@ fn read_fat(medium: &[u8]) {
             extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
         });
         check_files(&files, medium);
+        for file in &files {
+            let mut seen = Spans::default();
+            let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.add(extent);
+            assert!(
+                file.extents.iter().all(is_new),
+                "a cluster twice in one file"
+            );
+        }
     }
 }
 

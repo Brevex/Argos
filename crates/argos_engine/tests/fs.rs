@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::slice;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 use argos_engine::fixture::images::{Disk, photo_jpeg};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, APFS_CREATED, APFS_DATA_AT, APFS_VOLUME, APFS_WRITTEN, ApfsContainer, ApfsExtent,
@@ -1955,7 +1955,7 @@ fn a_file_that_exists_is_in_the_way_whatever_the_bitmap_says() {
 }
 
 #[test]
-fn a_fat_file_whose_chain_goes_in_a_circle_has_an_end() {
+fn a_fat_file_has_no_cluster_twice_whatever_its_chain_says() {
     let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
     let gap = volume.write(FatVolume::ROOT, "gap.txt", &content(FAT_CLUSTER, 1));
     volume.write(FatVolume::ROOT, "between.txt", &content(FAT_CLUSTER, 2));
@@ -1980,8 +1980,12 @@ fn a_fat_file_whose_chain_goes_in_a_circle_has_an_end() {
 
     let found = fat_files(&image, &[]);
 
-    let pieces = found.iter().map(|file| file.extents.len());
-    assert!(pieces.max() < Some(10_000));
+    assert!(!found.is_empty(), "the photograph is still there");
+    for file in found {
+        let mut seen = Spans::default();
+        let mut extents = file.extents.iter();
+        assert!(extents.all(|&extent| !seen.overlaps(extent) && seen.add(extent)));
+    }
 }
 
 #[test]

@@ -247,9 +247,10 @@ of the surface has already put it in the manifest.
     table. FAT32 clears the chain.
   - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
     size takes from the first on. None of them is given to a deleted one.
-  - What is on record holds up to the first cluster that was given to another file. When the first
-    cluster itself is in use, the deletion was cut short if all of them are and no file that exists
-    has any. Otherwise the entry says nothing.
+  - What is on record holds up to the first cluster that was given to another file, or up to where
+    the chain comes back to a cluster of its own. When the first cluster itself is in use, the
+    deletion was cut short if all of them are and no file that exists has any. Otherwise the entry
+    says nothing.
   - Past the record, a file goes on in the next clusters that no other file has, because that is how
     the drivers allocate.
 - **Files deleted after it** were in the way as well, and only their content tells where they lay. So

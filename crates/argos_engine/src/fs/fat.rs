@@ -900,11 +900,12 @@ struct Link {
 
 impl Table {
     /// The runs of clusters that the volume records for `needed` clusters of
-    /// `file` from its cluster `first` on. A chain that is corrupt may go round
-    /// in a circle.
+    /// `file` from its cluster `first` on. No file has a cluster twice, so a
+    /// chain that comes back to one ends there.
     fn recorded(&self, file: &Listed, first: u64, needed: u64) -> impl Iterator<Item = Range<u64>> {
         let is_contiguous = file.is_contiguous;
         let (mut next, mut left) = (first, needed);
+        let mut seen = Spans::default();
         iter::from_fn(move || {
             let end = next.saturating_add(left);
             let (run, after) = if is_contiguous {
@@ -917,7 +918,7 @@ impl Table {
             };
             left -= run.end - run.start;
             next = after;
-            (!run.is_empty()).then_some(run)
+            seen.add(run.clone()).then_some(run)
         })
     }
 }
