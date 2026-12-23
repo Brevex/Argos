@@ -154,6 +154,24 @@ fn an_image_cut_at_any_byte_is_not_whole() {
     }
 }
 
+/// The last bytes can make more than what is taken from the inflater at a time.
+#[test]
+fn a_png_is_whole_however_much_its_last_bytes_inflate_to() {
+    let row = 300 * 3 + 1;
+    // It compresses a little, so that a piece of it ends amid a buffer.
+    let mut pattern = Disk::noisy(120 * row, 0xA1B2_C3D4).into_bytes();
+    for byte in &mut pattern {
+        *byte &= 0x3F;
+    }
+    for flat in (0..200).step_by(10) {
+        let raw = [pattern.clone(), vec![0; flat * row]].concat();
+        let rows = u32::try_from(120 + flat).expect("a few hundred");
+        let image = png_from_raw(300, rows, &raw);
+        let whole = Verdict::Whole(image.len() as u64);
+        assert_eq!(verdict(Format::Png, &image), whole, "{flat} flat rows");
+    }
+}
+
 #[test]
 fn a_header_whose_length_runs_past_the_image_begins_nothing() {
     for (format, image) in [

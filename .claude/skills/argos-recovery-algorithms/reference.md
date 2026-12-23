@@ -442,6 +442,8 @@ of the surface has already put it in the manifest.
   CRC32 verified per chunk. `IHDR` first (dimensions sanity-capped), `IDAT` runs inflated
   incrementally (bounded output per step), `IEND` terminates.
 - Without a whole `IHDR` it is no image, and nothing is searched for.
+- The last bytes of the data can inflate to more than one buffer takes. The stream has ended only
+  when all of that was taken.
 - First CRC or inflate failure marks the fragmentation point; queue for stage E with the offset
   (an inflate failure localizes it exactly; a CRC mismatch cannot localize damage within its
   chunk, so the chunk data start is reported as the earliest offset corruption may begin).

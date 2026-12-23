@@ -9,7 +9,7 @@
 use std::io::{Read, Seek};
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
-use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use super::reassemble::Broken;
 use super::{Bytes, PNG_SIGNATURE, Scratch, Verdict};
@@ -188,30 +188,29 @@ fn feed_inflater(
     cap: u64,
 ) -> Result<(), usize> {
     let mut consumed_total = 0_usize;
-    while !input.is_empty() {
-        if *stream_ended {
-            // Trailing garbage after the zlib stream inside IDAT.
-            return Err(consumed_total);
-        }
+    while !*stream_ended {
         let result = inflate(inflater, input, out, MZFlush::None);
+        // One that fails has consumed up to where it noticed.
+        consumed_total += result.bytes_consumed;
+        input = &input[result.bytes_consumed..];
         *total_out += result.bytes_written as u64;
         if *total_out > cap {
             return Err(consumed_total);
         }
         match result.status {
             Ok(MZStatus::StreamEnd) => *stream_ended = true,
-            Ok(_) => {
-                if result.bytes_consumed == 0 && result.bytes_written == 0 {
-                    // No progress: corrupt stream state.
-                    return Err(consumed_total);
-                }
-            }
-            Err(_) => return Err(consumed_total),
+            // With the whole piece taken in there can be more to come out.
+            Ok(_) if result.bytes_consumed + result.bytes_written > 0 => {}
+            Ok(_) | Err(MZError::Buf) if input.is_empty() => return Ok(()),
+            Ok(_) | Err(_) => return Err(consumed_total),
         }
-        consumed_total += result.bytes_consumed;
-        input = &input[result.bytes_consumed..];
     }
-    Ok(())
+    // Nothing follows the stream inside its chunks.
+    if input.is_empty() {
+        Ok(())
+    } else {
+        Err(consumed_total)
+    }
 }
 
 /// Reads the `IHDR` chunk, which must follow the signature. `None` when it is
