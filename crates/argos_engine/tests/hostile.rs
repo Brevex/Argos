@@ -1,0 +1,1136 @@
+//! Every reader of untrusted bytes, given damaged input.
+//!
+//! Each test names one reader, the valid inputs that take it furthest and,
+//! where the format has loops or shared blocks to abuse, an input built to
+//! abuse them. The damage is the same for every reader and on every run:
+//!
+//! - the input cut short at every position that holds structure;
+//! - every one of those positions set to the values that break arithmetic, one
+//!   to eight bytes wide and in both byte orders, with the checksum over it
+//!   computed again, so that the reader meets the field and not the checksum;
+//! - one stretch of structure copied over another;
+//! - several of these at once, drawn from fixed seeds.
+//!
+//! A reader may refuse and may find less. It may not panic, run on, hold more
+//! memory than an input this small can justify, or answer with something its
+//! input cannot contain. The readers' own limits are what is on trial, so a
+//! new reader of on-disk bytes gets a test here with its first commit
+//! (`A-HOSTILE-EVERY-PARSER`).
+//!
+//! `ARGOS_HOSTILE_ROUNDS` multiplies the work; the CI lane that runs only this
+//! file raises it and caps the address space of the process as well.
+
+use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use argos_engine::carve::graft::Reference;
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
+use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
+use argos_engine::fixture::volumes::{
+    self, ApfsContainer, BtrfsVolume, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
+};
+use argos_engine::fixture::{Collector, images};
+use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::manifest::Manifest;
+use argos_engine::store::Folder;
+use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
+
+const START: ByteOffset = ByteOffset::new(0);
+
+// Filesystems
+
+/// What holds of the files any filesystem reader reports: a medium has room
+/// for so many descriptions, and a file for so many pieces.
+fn check_files(files: &[DeletedFile], medium: &[u8]) {
+    /// The shortest description of a file in any of these formats, which is a
+    /// FAT directory entry, and the shortest run of bytes any of them allots.
+    const ENTRY_BYTES: usize = 32;
+    const SECTOR_BYTES: usize = 512;
+
+    let room = medium.len() / ENTRY_BYTES;
+    assert!(
+        files.len() <= room,
+        "{} files where {room} fit",
+        files.len()
+    );
+    let room = medium.len() / SECTOR_BYTES;
+    for file in files {
+        let pieces = file.extents.len();
+        assert!(pieces <= room, "a file of {pieces} pieces where {room} fit");
+    }
+}
+
+fn read_partitions(medium: &[u8]) {
+    let src = &mut Metered::new(medium);
+    let partitions = fs::volumes::partition_tables(src, medium.len() as u64);
+    assert!(partitions.len() <= 1024, "more slots than are read");
+    assert!(partitions.iter().all(|partition| partition.len > 0));
+}
+
+#[test]
+fn partition_tables() {
+    let layout = [64..=127, 128..=191];
+    let gpt = Input {
+        bytes: volumes::gpt_image(128 * 1024, &layout),
+        seals: vec![(512..34 * 512, volumes::gpt_reseal)],
+    };
+    let mbr = volumes::mbr(64, 128, 0x07);
+    withstands(read_partitions, 1, [gpt, mbr.into()]);
+}
+
+fn read_ntfs(medium: &[u8]) {
+    // A volume so large that its own records are not on this medium.
+    static LARGE: LazyLock<ntfs::Ntfs> = LazyLock::new(|| {
+        let boot = NtfsVolume::new(1 << 20).into_bytes();
+        ntfs::Ntfs::from_boot_sector(&boot, START).expect("a boot sector")
+    });
+    let src = &mut Metered::new(medium);
+    let whole = ByteRange::new(START, medium.len() as u64);
+    assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
+    assert!(ntfs::indx_names(medium).len() <= medium.len() / 8);
+    assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
+
+    let mut census = ntfs::Census::default();
+    let orphans = LARGE.orphan_scan(src, whole, &mut census);
+    check_files(&orphans, medium);
+    let lost = ntfs::orphan_records(src, whole, &mut census);
+    assert_eq!(
+        lost.len(),
+        orphans.len(),
+        "one pass saw what the other missed"
+    );
+    assert!(census.seen >= census.valid && census.valid >= census.in_use);
+
+    let Some(volume) = ntfs::Ntfs::locate(src, START) else {
+        return;
+    };
+    let deletions = volume.change_journal(src);
+    let _ = volume.created(src, volumes::NTFS_FILE);
+    let files = volume.recover_deleted(src, &deletions).deleted;
+    check_files(&files, medium);
+    let records: BTreeSet<_> = files.iter().map(|file| file.source_object).collect();
+    assert_eq!(records.len(), files.len(), "one record reported twice");
+}
+
+/// Two names in a directory index, the second of which was taken out.
+fn ntfs_index() -> Vec<u8> {
+    let name = |name| volumes::ntfs_name(name, volumes::NTFS_CREATED, 8192);
+    volumes::ntfs_indx(&[(24, name("seed.jpg")), (25, name("other.jpg"))], &[25])
+}
+
+/// Two deletions in a change journal.
+fn ntfs_journal() -> Vec<u8> {
+    let entry = |name, record| volumes::usn_deletion(name, record, volumes::NTFS_DELETED);
+    [entry("seed.jpg", 24), entry("other.jpg", 25)].concat()
+}
+
+/// An NTFS volume with a deleted file split across two records, one held in its
+/// record, a change journal, a directory index, and a table in four pieces.
+fn ntfs_volume() -> Vec<u8> {
+    let layout = NtfsLayout {
+        table: vec![(4, 3), (8, 2), (7, 1), (10, 2)],
+        ..NtfsLayout::default()
+    };
+    let mut volume = NtfsVolume::laid_out(64 * 1024, layout);
+    let first = NtfsRecord::deleted("seed.jpg").list("", &[(0, 24), (1, 25)]);
+    volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
+    volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
+    volume.add(NtfsRecord::deleted("small.png").attribute(0x80, &[7; 600]));
+    let journal = ntfs_journal();
+    let runs = [(volumes::NTFS_HOLE, 3), volume.write(1, &journal)];
+    let size = 3 * volumes::NTFS_CLUSTER + journal.len();
+    volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
+    volume.write(2, &ntfs_index());
+    volume.into_bytes()
+}
+
+/// An NTFS volume whose `$MFT` claims the same cluster many times over.
+fn ntfs_repeated_table() -> Vec<u8> {
+    let mut volume = NtfsVolume::new(64 * 1024);
+    let table = NtfsRecord::live("$MFT").stream("", &[(4, 1); 200], 200 * 4096);
+    volume.set(0, table);
+    volume.into_bytes()
+}
+
+/// An NTFS volume where every deleted file names a record of its own, which
+/// holds nothing, twenty times over as the next part of its content.
+fn ntfs_repeated_parts() -> Vec<u8> {
+    let layout = NtfsLayout {
+        table: vec![(4, 25)],
+        ..NtfsLayout::default()
+    };
+    let mut volume = NtfsVolume::laid_out(128 * 1024, layout);
+    for number in (volumes::NTFS_FILE..100).step_by(2) {
+        let file = NtfsRecord::deleted("seed.jpg").list("", &[(0, number + 1); 20]);
+        volume.set(number, file);
+        let part = NtfsRecord::extension(number).part("", 0, &[], 0, 0);
+        volume.set(number + 1, part);
+    }
+    volume.into_bytes()
+}
+
+#[test]
+fn ntfs_volumes_and_records() {
+    let record = NtfsRecord::deleted("seed.jpg").attribute(0x80, &[7; 64]);
+    let record = record.into_bytes(42, volumes::NTFS_RECORD);
+    withstands(read_ntfs, 3, [ntfs_volume().into()]);
+    let parts = [record, ntfs_index(), ntfs_journal()];
+    withstands(read_ntfs, 1, parts.map(Input::from));
+    let crafted = [ntfs_repeated_table(), ntfs_repeated_parts()];
+    withstands(read_ntfs, 0, crafted.map(Input::from));
+}
+
+fn read_ext4(medium: &[u8]) {
+    let src = &mut Metered::new(medium);
+    if let Some(volume) = ext4::Ext4::locate(src, ByteOffset::new(1024)) {
+        check_files(&volume.recover_deleted(src).deleted, medium);
+    }
+}
+
+/// An ext4 volume whose deleted file has a five-level extent tree in which
+/// every entry of a level points at the same block of the next, down to extents
+/// of `blocks` blocks each.
+fn ext4_shared_tree(blocks: u32) -> Vec<u8> {
+    const BLOCK: usize = volumes::EXT4_BLOCK;
+    let mut volume = volumes::ext4_volume(64 * BLOCK, &blank(&[(40 * BLOCK, BLOCK)]));
+    let node = |entries: u16, depth: u16, child: u32| {
+        let mut node = Vec::from([0x0A, 0xF3]);
+        node.extend(
+            [entries, entries, depth, 0, 0]
+                .iter()
+                .flat_map(|n| n.to_le_bytes()),
+        );
+        for _ in 0..entries {
+            // An index entry has its block at 4, an extent its length at 4 and
+            // its block at 8.
+            let (first, second) = if depth > 0 {
+                (child, 0)
+            } else {
+                (blocks, child)
+            };
+            node.extend([0, first, second].iter().flat_map(|n| n.to_le_bytes()));
+        }
+        node
+    };
+    let inode = volumes::EXT4_FILE_WRITTEN_AT;
+    put(&mut volume, inode + 4, &[0xFF; 4]);
+    put(&mut volume, inode + 108, &[0xFF; 4]);
+    put(&mut volume, inode + 40, &node(4, 5, 20));
+    for level in 0..5_u16 {
+        let at = 20 + usize::from(level);
+        put(
+            &mut volume,
+            at * BLOCK,
+            &node(84, 4 - level, 21 + u32::from(level)),
+        );
+    }
+    volume
+}
+
+#[test]
+fn ext4_volumes() {
+    const BLOCK: usize = volumes::EXT4_BLOCK;
+    let whole = blank(&[(20 * BLOCK, 2 * BLOCK), (30 * BLOCK, BLOCK)]);
+    let scattered = blank(&[20, 22, 24, 26, 28].map(|block| (block * BLOCK, BLOCK)));
+    let inputs = [whole, scattered].map(|file| {
+        let mut volume = volumes::ext4_volume(64 * BLOCK, &file);
+        volumes::ext4_in_use(&mut volume, &[1..20, 21..23]);
+        volume.into()
+    });
+    withstands(read_ext4, 1, inputs);
+    withstands(
+        read_ext4,
+        0,
+        [0, 1].map(|blocks| ext4_shared_tree(blocks).into()),
+    );
+}
+
+fn read_fat(medium: &[u8]) {
+    let src = &mut Metered::new(medium);
+    if let Some(volume) = fat::Fat::locate(src, START) {
+        // Every place it asks about is said to hold an image, of the length
+        // the bytes there give, so that it goes on from each.
+        let images: Vec<ByteOffset> = (0..medium.len() as u64)
+            .step_by(4096)
+            .map(ByteOffset::new)
+            .collect();
+        // And all of the medium to be folders.
+        let folders = [ByteRange::new(START, medium.len() as u64)];
+        let files = volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
+            extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
+        });
+        check_files(&files, medium);
+        for file in &files {
+            let mut seen = Spans::default();
+            let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.add(extent);
+            assert!(
+                file.extents.iter().all(is_new),
+                "a cluster twice in one file"
+            );
+        }
+    }
+}
+
+/// A FAT32 or exFAT volume of `len` bytes with one deleted file of `content`,
+/// in two pieces and in a folder.
+fn fat_volume(mut volume: FatVolume, content: &[u8]) -> Vec<u8> {
+    let folder = volume.folder(FatVolume::ROOT, "DCIM", 1);
+    let gap = volume.write(folder, "gap.txt", &[0]);
+    volume.write(folder, "between.txt", &[0]);
+    volume.delete(&gap);
+    let file = volume.write(folder, "seed photo.jpg", content);
+    volume.delete(&file);
+    volume.into_bytes()
+}
+
+/// A FAT32 volume whose root directory is two clusters that each name the
+/// other as the next, full of deleted files and of folders that start there.
+fn fat_looping_directory() -> Vec<u8> {
+    const CLUSTER: usize = volumes::FAT_CLUSTER;
+    let mut volume = FatVolume::fat32(128 * 1024, CLUSTER);
+    let root = volume.offset_of(FatVolume::ROOT);
+    let file = volume.write(FatVolume::ROOT, "SEED.JPG", &[0; 512]);
+    volume.delete(&file);
+    let mut volume = volume.into_bytes();
+    let deleted = volume[root..root + 32].to_vec();
+    for slot in 0..2 * CLUSTER / 32 {
+        let mut entry = deleted.clone();
+        if slot % 2 == 1 {
+            entry[..12].copy_from_slice(b"FOLDER     \x10");
+            entry[26] = 2 + u8::from(slot % 4 == 1);
+        }
+        put(&mut volume, root + slot * 32, &entry);
+    }
+    let links = volumes::FAT32_TABLE_AT + 2 * 4;
+    put(&mut volume, links, &[3, 0, 0, 0, 2, 0, 0, 0]);
+    volume
+}
+
+#[test]
+fn fat_and_exfat_volumes() {
+    let families = [FatVolume::fat32, FatVolume::exfat];
+    let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
+    withstands(read_fat, 1, inputs);
+    withstands(read_fat, 0, [fat_looping_directory().into()]);
+}
+
+fn read_apfs(medium: &[u8]) {
+    // All of the medium is said to be objects.
+    let objects = [ByteRange::new(START, medium.len() as u64)];
+    let src = &mut Metered::new(medium);
+    let located = apfs::Apfs::locate(src, START);
+    let without = apfs::Apfs::from_objects(src, &objects, &Spans::default());
+    for container in [located, without].into_iter().flatten() {
+        check_files(&container.recover_deleted(src, &objects).deleted, medium);
+    }
+}
+
+/// An APFS container with a snapshot and a second volume, from which a file in
+/// two leaves is deleted. And where its objects lie.
+fn apfs_container() -> (Vec<u8>, Vec<usize>) {
+    const BLOCK: usize = volumes::APFS_BLOCK;
+    let at = volumes::APFS_DATA_AT;
+    let mut container = ApfsContainer::new(at + 8 * BLOCK);
+    let gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
+    let kept = container.add(&blank(&[(at + BLOCK, BLOCK)]));
+    let (first, rest) = gone.split(1);
+    container.write(volumes::APFS_VOLUME, &[&[&first], &[&rest, &kept]]);
+    container.write(volumes::APFS_VOLUME + 1, &[&[&kept]]);
+    container.snapshot(volumes::APFS_VOLUME);
+    container.commit();
+    container.write(volumes::APFS_VOLUME, &[&[&kept]]);
+    container.commit();
+    let mut objects = container.objects().to_vec();
+    objects.push(0);
+    (container.into_bytes(), objects)
+}
+
+#[test]
+fn apfs_containers() {
+    let (bytes, objects) = apfs_container();
+    let cyclic = objects.iter().map(|&at| {
+        let mut bytes = bytes.clone();
+        volumes::apfs_cycle(&mut bytes, at);
+        Input::from(bytes)
+    });
+    withstands(read_apfs, 0, cyclic);
+    let seal = |&at| -> Seal { (at..at + volumes::APFS_BLOCK, volumes::apfs_reseal) };
+    let seals = objects.iter().map(seal).collect();
+    withstands(read_apfs, 5, [Input { bytes, seals }]);
+}
+
+fn read_btrfs(medium: &[u8]) {
+    let src = &mut Metered::new(medium);
+    let anchor = ByteOffset::new(volumes::BTRFS_SUPERBLOCK_AT as u64);
+    let Some(volume) = btrfs::Btrfs::locate(src, anchor) else {
+        return;
+    };
+    check_files(&volume.recover_deleted(src).deleted, medium);
+}
+
+/// A btrfs volume with a snapshot, from which a file in two pieces is deleted.
+/// And where its tree blocks lie.
+fn btrfs_volume() -> (Vec<u8>, Vec<usize>) {
+    let at = volumes::BTRFS_DATA_AT;
+    let mut volume = BtrfsVolume::new(at + 32 * 1024);
+    let gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
+    let kept = volume.add(&blank(&[(at + 4096, 4096)]));
+    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept]]);
+    volume.snapshot(256, volumes::BTRFS_FILES);
+    volume.commit();
+    volume.write(volumes::BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    let blocks = volume.blocks().to_vec();
+    (volume.into_bytes(), blocks)
+}
+
+#[test]
+fn btrfs_volumes() {
+    let superblock = volumes::BTRFS_SUPERBLOCK_AT;
+    let mut seals: Vec<Seal> = vec![(superblock..superblock + 4096, volumes::btrfs_reseal)];
+    let (bytes, blocks) = btrfs_volume();
+    for &block in &blocks {
+        seals.push((block..block + volumes::BTRFS_NODE, volumes::btrfs_reseal));
+    }
+    let bare = bytes[superblock..superblock + 4096].to_vec();
+    let cyclic = blocks.iter().map(|&block| {
+        let mut bytes = bytes.clone();
+        volumes::btrfs_cycle(&mut bytes, block);
+        Input::from(bytes)
+    });
+    withstands(read_btrfs, 0, cyclic);
+    withstands(read_btrfs, 5, [Input { bytes, seals }, bare.into()]);
+}
+
+fn read_residue(medium: &[u8]) {
+    let mut found = fs::volumes::Sweep::default();
+    fs::volumes::scan_window(medium, START, &mut found);
+    found.normalize();
+    let sectors = medium.len() / 512;
+    assert!(found.anchors.len() <= sectors && found.ntfs_indexes.len() <= sectors);
+}
+
+#[test]
+fn residue_of_earlier_formats() {
+    let file = blank(&[(80 * 1024, 4096)]);
+    let inputs = [
+        volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat32(128 * 1024, 4096), &[0; 4096]),
+        fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
+        ntfs_volume(),
+        apfs_container().0,
+        btrfs_volume().0,
+        vec![0; 64 * 1024],
+    ];
+    withstands(read_residue, 7, inputs.map(Input::from));
+}
+
+// Images
+
+fn read_jpeg(bytes: &[u8]) {
+    let (src, scratch) = (&mut Metered::new(bytes), &mut Scratch::new());
+    let end = bytes.len() as u64;
+    let verdict = jpeg::validate(src, START, end, scratch).expect("read");
+    check_verdict(&verdict, START, end);
+    if let Some(found) = jpeg::thumbnail(src, START, end, scratch).expect("read") {
+        assert!(found.end().is_some_and(|at| at.get() <= end), "{found:?}");
+    }
+    let listed = jpeg::appended(src, START, end, scratch).expect("read");
+    assert!(listed.len() <= bytes.len() / 16, "{listed:?}");
+
+    let scan = entropy::scan(src, START, end, scratch).expect("read");
+    assert!(scan.mcus_decoded <= scan.mcus_required, "{scan:?}");
+    assert!(
+        scan.settled <= scan.end && scan.end.get() <= end,
+        "{scan:?}"
+    );
+    assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
+
+    let _ = jpeg::metadata(bytes);
+    if let Ok(reference) = Reference::read(bytes) {
+        assert!(reference.graft(bytes).len() >= reference.prefix().len());
+    }
+}
+
+/// An image lies between where it was looked for and the end of the medium, and
+/// so does the beginning of one.
+fn check_verdict(verdict: &Verdict, start: ByteOffset, end: u64) {
+    let is_right = match verdict {
+        Verdict::Whole(length) => (1..=end - start.get()).contains(length),
+        Verdict::Broken(broken) => {
+            let ends = [
+                start,
+                broken.decoded_end,
+                broken.break_at,
+                ByteOffset::new(end),
+            ];
+            broken.header == start && broken.decoded <= broken.required && ends.is_sorted()
+        }
+        Verdict::Nothing => true,
+    };
+    assert!(is_right, "{verdict:?} at {start:?} in {end} bytes");
+}
+
+fn camera_jpeg() -> Vec<u8> {
+    images::Jpeg::new()
+        .with_capture("Make", "Model", "2016:07:04 11:22:33", (4128, 3096))
+        .build()
+}
+
+#[test]
+fn jpeg_streams() {
+    use argos_engine::fixture::images::{
+        Jpeg, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
+    };
+    let thumbnail = Jpeg::new().with_entropy_bytes(128).build();
+    let inputs = [
+        Jpeg::new().with_restart_interval(4).build(),
+        Jpeg::new().with_exif_thumbnail(&thumbnail).build(),
+        images::with_appended(&thumbnail, &[&thumbnail; 2], 512),
+        camera_jpeg(),
+        photo_jpeg(32, 24, 0x51ED_2A11),
+        photo_jpeg_rgb(32, 24, 0x0F1E_2D3C),
+        photo_jpeg_with_restarts(32, 24, 0x4B5A_6978, 1),
+    ];
+    withstands(read_jpeg, 2, inputs.map(Input::from));
+}
+
+fn read_exif(tiff: &[u8]) {
+    let _ = jpeg::exif::metadata(tiff);
+    if let Some(found) = jpeg::exif::thumbnail(tiff) {
+        assert!(!found.is_empty() && found.end <= tiff.len(), "{found:?}");
+    }
+}
+
+#[test]
+fn exif_blocks() {
+    use argos_engine::fixture::images::{exif_capture, exif_payload};
+    // What the reader takes begins after the `Exif\0\0` prefix.
+    let inputs = [
+        exif_payload(&[7; 32], false),
+        exif_payload(&[7; 32], true),
+        exif_capture("Make", "Model", "2016:07:04 11:22:33", (4128, 3096)),
+    ];
+    withstands(
+        read_exif,
+        1,
+        inputs.map(|payload| payload[6..].to_vec().into()),
+    );
+}
+
+fn read_png(bytes: &[u8]) {
+    let (src, end) = (&mut Metered::new(bytes), bytes.len() as u64);
+    let verdict = png::validate(src, START, end, &mut Scratch::new());
+    check_verdict(&verdict.expect("read"), START, end);
+}
+
+/// A PNG with the checksums of its chunks, at the bit depth `depth`.
+fn png_input(depth: u8) -> Input {
+    let (width, height) = (6, 5);
+    // A row is the filter it was stored under, which is none, and its samples.
+    let mut row = vec![0];
+    row.extend((0..width * 3 * u32::from(depth) / 8).map(|at| (at * 37).to_le_bytes()[0]));
+    let raw = row.repeat(height as usize);
+    let mut bytes = images::png_from_raw(width, height, &raw);
+    bytes[24] = depth;
+    images::png_reseal(&mut bytes);
+    let seal: Seal = (0..bytes.len(), |bytes, _| {
+        images::png_reseal(bytes);
+    });
+    Input {
+        bytes,
+        seals: vec![seal],
+    }
+}
+
+#[test]
+fn png_streams() {
+    let unsealed = images::png(24, 16);
+    withstands(read_png, 1, [png_input(8), png_input(16), unsealed.into()]);
+}
+
+/// The format is what the first bytes say, as it is for the engine.
+///
+/// Images from [`LARGE`] to the most the decoder takes are left out. One may
+/// rightly hold 640 MiB, which would hide what another reader should not hold.
+fn read_pixels(bytes: &[u8]) {
+    const LARGE: u64 = 4 * 1024 * 1024;
+    let format = carve::identify(bytes).unwrap_or(Format::Jpeg);
+    let declared = decode::dimensions(format, bytes);
+    let (width, height) = declared.unwrap_or_default();
+    let pixels = u64::from(width) * u64::from(height);
+    let _ = decode::decode_jpeg_luma(bytes);
+    if (LARGE..=decode::MAX_RGBA_PIXELS).contains(&pixels) {
+        return;
+    }
+    if let Some(image) = decode::decode_rgba(format, bytes) {
+        assert_eq!(declared, Some((image.width(), image.height())));
+        assert_eq!(image.rgba().len() as u64, pixels * 4);
+        assert!((1..LARGE).contains(&pixels), "{pixels} pixels");
+    }
+}
+
+#[test]
+fn pixels_of_damaged_images() {
+    use argos_engine::fixture::images::{photo_jpeg, photo_jpeg_rgb};
+    let inputs = [
+        photo_jpeg(16, 16, 0x51ED_2A11).into(),
+        photo_jpeg_rgb(16, 16, 0x0F1E_2D3C).into(),
+        png_input(8),
+        png_input(16),
+    ];
+    withstands(read_pixels, 1, inputs);
+}
+
+/// The only decoder with `unsafe` in it is the PNG one, in what it does with
+/// sixteen-bit samples. CI runs this one test under Miri.
+#[test]
+fn a_sixteen_bit_png_decodes() {
+    let image = decode::decode_rgba(Format::Png, &png_input(16).bytes).expect("a valid image");
+    assert_eq!((image.width(), image.height()), (6, 5));
+}
+
+fn read_block(block: &[u8]) {
+    let profile = blocks::classify(block);
+    assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
+    assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
+}
+
+#[test]
+fn blocks_of_anything() {
+    use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
+    let inputs = [
+        photo_jpeg(64, 48, 0x51ED_2A11),
+        noisy_png(32, 32, 0xF00D_BEEF),
+        Disk::noisy(4096, 0x2468_ACE0).into_bytes(),
+        vec![0; 4096],
+    ];
+    withstands(read_block, 7, inputs.map(Input::from));
+}
+
+/// Looks for every signature, then for the rest of whatever breaks.
+fn read_fragments(medium: &[u8]) {
+    let (src, scratch) = (&mut Metered::new(medium), &mut Scratch::new());
+    let len = medium.len() as u64;
+    let limits = Limits {
+        max_hypotheses: 64,
+        max_fragments: 4,
+        ..Limits::default()
+    };
+    let mut hits = Vec::new();
+    Detector::new().hits_in(medium, START, 8, &mut hits);
+    let mut broken = Vec::new();
+    for hit in hits {
+        let verdict = carve::validate(hit.format, src, hit.offset, len, scratch);
+        let verdict = verdict.expect("read");
+        check_verdict(&verdict, hit.offset, len);
+        if let Verdict::Broken(found) = verdict {
+            broken.push(found);
+        }
+    }
+    // A saved session names the images to finish, and a manifest may name any
+    // place at all: here, one its first bytes choose.
+    if let Some(&[low, high, after, format]) = medium.first_chunk() {
+        let header = ByteOffset::new(u64::from(u16::from_le_bytes([low, high])));
+        let break_at = ByteOffset::new(header.get() + 64 * u64::from(after));
+        broken.push(Broken {
+            header,
+            break_at,
+            format: [Format::Jpeg, Format::Png][usize::from(format % 2)],
+            declared: None,
+            decoded: 0,
+            required: 0,
+            restarts: 0,
+            decoded_end: break_at,
+        });
+    }
+    let candidates: Vec<ByteOffset> = (0..medium.len() / blocks::BLOCK_BYTES)
+        .map(|index| ByteOffset::new((index * blocks::BLOCK_BYTES) as u64))
+        .collect();
+    for header in broken {
+        let src = &mut Metered::new(medium);
+        let gap = reassemble::bifragment(src, header, len, limits, scratch);
+        let src = &mut Metered::new(medium);
+        let none = &Spans::default();
+        let walk =
+            reassemble::parallel_unique_path(src, header, &candidates, none, len, limits, scratch);
+        let (Ok(gap), Ok(walk)) = (gap, walk) else {
+            assert!(header.break_at.get() > len, "{header:?} is on the medium");
+            continue;
+        };
+        for found in gap.reassembly.iter().chain(&walk.reassembly) {
+            check_reassembly(found, header.format, medium);
+        }
+    }
+}
+
+/// An image put together from pieces takes no byte of the medium twice, and is
+/// a whole image.
+fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
+    let mut held = vec![false; medium.len()];
+    for extent in &found.extents {
+        let start = usize::try_from(extent.start.get()).expect("an offset");
+        let len = usize::try_from(extent.len).expect("a length");
+        for held in &mut held[start..][..len] {
+            assert!(!std::mem::replace(held, true), "{found:?}");
+        }
+    }
+    let mut src = Cursor::new(medium);
+    let mut joined = Assembled::new(&mut src, &found.extents);
+    let verdict = carve::validate(
+        format,
+        &mut joined,
+        START,
+        found.length,
+        &mut Scratch::new(),
+    );
+    assert!(
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == found.length),
+        "{found:?} is not a whole {format}"
+    );
+}
+
+#[test]
+fn fragmented_images() {
+    use argos_engine::fixture::images::{Disk, fragmented, photo_jpeg, photo_png};
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    let split = [
+        photo_jpeg(320, 240, 0x2468_ACE0),
+        photo_png(120, 90, 0x2468_ACE1, 8 << 10),
+    ]
+    .map(|image| fragmented(12 * BLOCK, &image, &[BLOCK, 6 * BLOCK], BLOCK).disk);
+    let whole = Disk::filled(8 * BLOCK)
+        .with(1_000, &camera_jpeg())
+        .with(3 * BLOCK, &images::png(8, 8));
+    let inputs = split.into_iter().chain([whole.into_bytes()]);
+    withstands(read_fragments, 1_999, inputs.map(Input::from));
+}
+
+// What surrounds the readers
+
+/// A whole scan: what it reports is what the medium holds where it says.
+fn read_everything(medium: &[u8]) {
+    let config = ScanConfig::builder()
+        .workers(NonZeroUsize::MIN)
+        .min_long_side(0)
+        .build()
+        .expect("a valid configuration");
+    let mut sink = Collector::new();
+    let views = vec![Metered::new(medium.to_vec())];
+    let source = Medium::new(views, medium.len() as u64);
+    ScanSession::new(config)
+        .start(source.expect("a medium"), &mut sink, &Discard)
+        .expect("a scan that ends");
+    for artifact in sink.artifacts() {
+        let mut held = Vec::new();
+        for extent in &artifact.finding.extents {
+            let start = usize::try_from(extent.start.get()).expect("an offset");
+            let len = usize::try_from(extent.len).expect("a length");
+            held.extend_from_slice(&medium[start..][..len]);
+        }
+        assert_eq!(held, artifact.bytes, "reported bytes are not on the medium");
+    }
+}
+
+#[test]
+fn whole_scans() {
+    let photo = images::photo_jpeg(64, 48, 0x51ED_2A11);
+    let at = 80 * 1024;
+    let file = FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone());
+    let btrfs_at = volumes::BTRFS_DATA_AT;
+    let apfs_at = volumes::APFS_DATA_AT;
+    let [on_btrfs, on_apfs] = [btrfs_at, apfs_at]
+        .map(|at| FilePlan::new("seed.jpg", at, photo.len()).with_content(photo.clone()));
+    let inputs = [
+        volumes::ntfs_volume(128 * 1024, &file),
+        volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
+        fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
+        volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),
+        volumes::btrfs_volume(btrfs_at + 64 * 1024, &on_btrfs),
+    ];
+    withstands(read_everything, 9_973, inputs.map(Input::from));
+}
+
+/// A manifest is a file somebody else may have written.
+fn read_manifest(json: &[u8]) {
+    let session = tempfile::tempdir().expect("a directory");
+    let path = session.path().join("manifest.json");
+    std::fs::write(&path, json).expect("write");
+    let Ok(manifest) = Manifest::read(session.path()) else {
+        return;
+    };
+    let mut folder = Folder::create(session.path(), None).expect("the directory");
+    manifest.write(&mut folder).expect("write");
+    let written = std::fs::read(&path).expect("what was just written");
+    let again = Manifest::read(session.path()).expect("what was just written");
+    again.write(&mut folder).expect("write");
+    let rewritten = std::fs::read(&path).expect("what was just written");
+    assert_eq!(rewritten, written, "a manifest changes when written again");
+}
+
+#[test]
+fn manifests() {
+    let json = include_bytes!("../../argos/tests/manifest.snapshot.json");
+    withstands(read_manifest, 97, [json.to_vec().into()]);
+    let text = String::from_utf8_lossy(json);
+    let numbers = [
+        "-1",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1e999",
+        "null",
+    ];
+    let changed = text.match_indices(": ").flat_map(|(at, _)| {
+        let (before, after) = text.split_at(at + 2);
+        let end = after.find([',', '\n']).unwrap_or(after.len());
+        numbers.map(|number| {
+            format!("{before}{number}{}", &after[end..])
+                .into_bytes()
+                .into()
+        })
+    });
+    withstands(read_manifest, 0, changed.collect::<Vec<Input>>());
+}
+
+// The damage
+
+/// A medium that may be read only [`TIMES`] over.
+///
+/// This is what finds a loop, a structure many others name, or a search with
+/// no end: on any machine, and at the read that goes too far.
+struct Metered<B> {
+    bytes: Cursor<B>,
+    left: u64,
+}
+
+/// How many times over a reader may go through its input. The most any of them
+/// needs is five, for the readers that look at one NTFS volume in turn.
+const TIMES: u64 = 8;
+
+/// What a reader may read besides, which is what the fixed-size reads of an
+/// almost empty input come to.
+const SPARE_BYTES: u64 = 64 * 1024;
+
+impl<B: AsRef<[u8]>> Metered<B> {
+    fn new(bytes: B) -> Self {
+        Self {
+            left: bytes.as_ref().len() as u64 * TIMES + SPARE_BYTES,
+            bytes: Cursor::new(bytes),
+        }
+    }
+}
+
+impl<B: AsRef<[u8]>> Read for Metered<B> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.bytes.read(buf)?;
+        let left = self.left.checked_sub(read as u64);
+        self.left = left.expect("no reader goes over its input this many times");
+        Ok(read)
+    }
+}
+
+impl<B: AsRef<[u8]>> Seek for Metered<B> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.bytes.seek(pos)
+    }
+}
+
+/// Combinations of damage tried on each input.
+const COMBINATIONS: u64 = 4_000;
+
+/// Longest one input may hold a reader. The slowest takes a quarter of a
+/// second on a desktop; the rest is room for a machine that is busy with
+/// others, or slow.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Most memory the process may ever have held, in KiB. All the readers here
+/// together, on inputs of a few hundred kilobytes, hold a third of it.
+const MEMORY_KIB: u64 = 128 * 1024;
+
+/// Bytes in a field, and whether the highest comes first.
+const FIELDS: [(usize, bool); 7] = [
+    (1, false),
+    (2, false),
+    (2, true),
+    (4, false),
+    (4, true),
+    (8, false),
+    (8, true),
+];
+
+/// A stretch of an input under one checksum, and what computes it again given
+/// the input and where the stretch begins.
+type Seal = (Range<usize>, fn(&mut [u8], usize));
+
+/// A valid input.
+struct Input {
+    bytes: Vec<u8>,
+    seals: Vec<Seal>,
+}
+
+impl From<Vec<u8>> for Input {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            seals: Vec::new(),
+        }
+    }
+}
+
+/// One way of damaging an input. The same value always does the same thing, so
+/// a failure is repeated by the value it prints.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Nothing,
+    CutAt(usize),
+    /// The low `width` bytes of `value`, in one byte order or the other.
+    Field {
+        at: usize,
+        width: usize,
+        value: u64,
+        big_endian: bool,
+    },
+    Copied {
+        from: usize,
+        to: usize,
+        bytes: usize,
+    },
+    /// Up to eight of the others, drawn from this seed.
+    Several(u64),
+}
+
+impl Input {
+    /// Positions that hold structure: those within eight bytes of something
+    /// other than zero.
+    fn structure(&self) -> Vec<usize> {
+        let near = |at: usize| at.saturating_sub(8)..(at + 8).min(self.bytes.len());
+        (0..self.bytes.len())
+            .filter(|&at| self.bytes[near(at)].iter().any(|&byte| byte != 0))
+            .collect()
+    }
+
+    /// Damages `bytes`, a copy of this input.
+    fn apply(&self, damage: Damage, structure: &[usize], bytes: &mut Vec<u8>) {
+        let at = match damage {
+            Damage::Nothing => return,
+            Damage::CutAt(at) => return bytes.truncate(at),
+            Damage::Field {
+                at,
+                width,
+                value,
+                big_endian,
+            } => {
+                let mut field = value.to_le_bytes();
+                if big_endian {
+                    field[..width].reverse();
+                }
+                put(bytes, at, &field[..width]);
+                at
+            }
+            Damage::Copied {
+                from,
+                to,
+                bytes: count,
+            } => {
+                let end = (from + count).min(bytes.len());
+                let stretch = bytes[from.min(end)..end].to_vec();
+                put(bytes, to, &stretch);
+                to
+            }
+            Damage::Several(seed) => {
+                let mut state = seed;
+                for _ in 0..=draw(&mut state) % 8 {
+                    let one = draw_damage(&mut state, structure);
+                    self.apply(one, structure, bytes);
+                }
+                return;
+            }
+        };
+        for (covered, renew) in &self.seals {
+            if covered.contains(&at) && covered.end <= bytes.len() {
+                renew(bytes, covered.start);
+            }
+        }
+    }
+}
+
+/// An input with structure at these positions cut or changed in one place, every
+/// way there is.
+fn single(structure: &[usize]) -> impl Iterator<Item = Damage> {
+    let cuts = structure.iter().copied().map(Damage::CutAt);
+    let fields = structure.iter().flat_map(|&at| {
+        FIELDS.into_iter().flat_map(move |(width, big_endian)| {
+            let top = 1_u64 << (width * 8 - 1);
+            [0, 1, top - 1, top, u64::MAX].map(|value| Damage::Field {
+                at,
+                width,
+                value,
+                big_endian,
+            })
+        })
+    });
+    // Neighbouring positions are one stretch; an input that is all one
+    // stretch is taken in eighths.
+    let mut stretches: Vec<Range<usize>> = Vec::new();
+    for &at in structure {
+        match stretches.last_mut() {
+            Some(last) if last.end == at => last.end = at + 1,
+            _ => stretches.push(at..at + 1),
+        }
+    }
+    if let [only] = stretches.as_slice() {
+        let eighth = only.len().div_ceil(8);
+        stretches = only
+            .clone()
+            .step_by(eighth)
+            .map(|at| at..at + eighth)
+            .collect();
+    }
+    let copies: Vec<Damage> = stretches
+        .iter()
+        .flat_map(|from| {
+            stretches.iter().map(|to| Damage::Copied {
+                from: from.start,
+                to: to.start,
+                bytes: from.len(),
+            })
+        })
+        .collect();
+    cuts.chain(fields).chain(copies)
+}
+
+/// Writes as much of `value` at `at` as fits.
+fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    let room = bytes.len().saturating_sub(at).min(value.len());
+    bytes[at..][..room].copy_from_slice(&value[..room]);
+}
+
+/// The next number of a fixed sequence (`splitmix64`).
+fn draw(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut word = *state;
+    word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    word ^ (word >> 31)
+}
+
+/// A field with an extreme, a small or a random value, or a field copied from
+/// elsewhere, which is what makes one pointer into another.
+fn draw_damage(state: &mut u64, structure: &[usize]) -> Damage {
+    let mut position = || {
+        let index = draw(state) % structure.len() as u64;
+        structure[usize::try_from(index).expect("below a length")]
+    };
+    let (at, from) = (position(), position());
+    let width = 1 << (draw(state) % 4);
+    let value = match draw(state) % 4 {
+        0 => {
+            return Damage::Copied {
+                from,
+                to: at,
+                bytes: width,
+            };
+        }
+        1 => draw(state) % 64,
+        2 => u64::MAX >> (draw(state) % 64),
+        _ => draw(state),
+    };
+    Damage::Field {
+        at,
+        width,
+        value,
+        big_endian: draw(state).is_multiple_of(2),
+    }
+}
+
+/// Offers `read` every input as it is, then every `stride`-th of its damaged
+/// forms. A stride is for a reader too slow to be offered all of them, and
+/// zero offers none.
+///
+/// The reader runs on a thread of its own, so one that never returns is a
+/// failure and not a test run that hangs.
+fn withstands(read: fn(&[u8]), stride: usize, inputs: impl IntoIterator<Item = Input>) {
+    let inputs: Vec<Input> = inputs.into_iter().collect();
+    let effort = std::env::var("ARGOS_HOSTILE_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let now = Arc::new(Mutex::new((0, Damage::Nothing, Instant::now())));
+    let (running, finished) = mpsc::channel::<()>();
+    let reader = thread::spawn({
+        let now = Arc::clone(&now);
+        move || {
+            // Dropped when this thread ends, whichever way it ends.
+            let _running = running;
+            for (index, input) in inputs.iter().enumerate() {
+                let structure = input.structure();
+                let mut bytes = input.bytes.clone();
+                let mut offer = |damage| {
+                    *lock(&now) = (index, damage, Instant::now());
+                    input.apply(damage, &structure, &mut bytes);
+                    read(&bytes);
+                    bytes.clone_from(&input.bytes);
+                };
+                offer(Damage::Nothing);
+                if stride == 0 || structure.is_empty() {
+                    continue;
+                }
+                let combinations = COMBINATIONS * effort as u64;
+                single(&structure)
+                    .chain((0..combinations).map(Damage::Several))
+                    .step_by(stride.div_ceil(effort))
+                    .for_each(offer);
+            }
+        }
+    });
+    while finished.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+        let (index, damage, since) = *lock(&now);
+        let elapsed = since.elapsed();
+        assert!(
+            elapsed < PATIENCE,
+            "input {index}, {damage:?}: still reading after {elapsed:?}"
+        );
+        let held = most_memory_kib();
+        assert!(
+            held < MEMORY_KIB,
+            "input {index}, {damage:?}: {held} KiB held"
+        );
+    }
+    if reader.join().is_err() {
+        let (index, damage, _) = *lock(&now);
+        panic!("input {index}, {damage:?}: refused to survive");
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The most memory this process has held at once, where the system says.
+fn most_memory_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let line = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))?;
+            line.split_whitespace().next()?.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+/// A deleted file whose content is all zeros, so that the damage falls on what
+/// describes it.
+fn blank(parts: &[(usize, usize)]) -> FilePlan {
+    let bytes = parts.iter().map(|&(_, bytes)| bytes).sum();
+    FilePlan::fragmented("seed.jpg", parts).with_content(vec![0; bytes])
+}

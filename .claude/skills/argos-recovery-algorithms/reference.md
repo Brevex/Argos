@@ -16,7 +16,7 @@ tier), and the source literature.
 
 ## Spec: acquisition (multi-pass imaging)
 
-Copies a `BlockSource` into a raw image before analysis (stage A).
+Copies a medium into a raw image before analysis (stage A).
 
 - **Procedure** (ddrescue-derived): pass 1 sweeps sequentially in fixed chunks; a failed chunk is
   zero-filled in the image and recorded as suspect, and the sweep moves on so a dying medium
@@ -41,171 +41,388 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   and backup-superblock positions, APFS `NXSB` container superblock (checksummed), FAT/exFAT boot
   sectors, btrfs superblock (`_BHRfS_M` at offset 64, `crc32c` verified, `bytenr` naming which of
   the four mirror offsets this copy is — so the volume start is read off the anchor rather than
-  assumed from its position). Group hits into hypothesized volumes: an anchor plus self-consistent geometry fields
-  defines a candidate region `[start, start + size)`.
+  assumed from its position). An anchor is not a volume yet. The parser of its filesystem says which
+  volume it belongs to: a copy leads back to where its volume begins, and an anchor with nothing of a
+  volume behind it is a coincidence and is dropped.
 - **Invariants**: anchors are validated by internal consistency (checksums, sanity ranges), never
-  by position; overlapping candidate volumes are all kept — later stages decide by yield.
-- **Output**: candidate volumes tagged `residual`, fed to stage C parsers, plus the regions
-  holding orphaned NTFS `FILE` records (recognised by signature *and* a verifying fixup array),
-  fed to the NTFS orphan scan together with the geometry of the volume they belong to — run lists
-  are volume-relative, so the wrong volume start yields extents pointing at the wrong bytes.
+  by position. A volume is listed once, however many anchors it has. Volumes that overlap are all
+  kept: one may be what a later format left of another.
+- **Output**: the volumes, `current` when the partition table has a partition that begins where they
+  do and `residual` otherwise, fed to stage C parsers, plus the regions that hold NTFS `FILE` records,
+  recognised by signature *and* a verifying update sequence. Those go to the NTFS orphan scan with the
+  geometry of the volume they belong to: run lists are volume-relative, so the wrong volume start yields
+  extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, and
+  every block that APFS keeps about itself, each for the reader of its filesystem.
+
+## Spec: the content of a deleted file
+
+Metadata names the pieces of a file, and what of them is its content follows from the same rules
+everywhere:
+
+- **The file ends at the size its metadata states.** A filesystem allots whole blocks, clusters or
+  sectors, and what follows the file in the last one was never part of it. Included, it gives the
+  recovered file another digest than the original has.
+- **It also ends before the first gap**: a hole, space allotted and never written, or a piece that
+  is not on the medium as it is in the file, because it is compressed, encrypted or on another
+  device. What follows a gap would move to where it never was in the file. What comes before it is
+  reported, and the size says how much is missing.
+- **And before the first byte that another file wrote since.** The place of a deleted file goes to
+  the next one that needs room, and its metadata names it all the same. So a reader also says which
+  bytes the files that exist have. Of files that were deleted one after another, the place holds
+  what the last one wrote: of two that begin at one byte, only the one deleted last has what is
+  there, or the one made last where no deletion is dated.
+- **And before the next image that begins on a cluster.** It is the first of a file whose own
+  metadata is gone. An image counts from behind the one the file begins with, or from where that one
+  breaks off. Cameras append previews and further views to their files, some of them at multiples of
+  4,096 bytes, and list them in an `APP2` segment of the first image (`MPF\0`, then a TIFF structure
+  whose tag `0xB002` has 16 bytes for each image and its place at byte 8, counted from the byte
+  order mark; CIPA DC-007 §5). An image at such a place is the file's own.
+- **Images that end exactly where the metadata says the file does prove the place**: the first, or
+  the last of those it lists when both are whole. One of the two is in the metadata and the other in
+  the bytes, so those bytes are the file's own, whoever else had their place before or was given it
+  since. Any other file ends before them.
+
+A file is reported when an image begins at its first byte. The sweep has looked for signatures at
+every byte, so its hits answer that, and a hard disk need not go to each file. The medium is only
+asked where the sweep cannot tell: outside the range that it was given, at a sector that did not
+read, and when it was not looking for images or found more than it keeps.
+
+A file with nothing left is counted and not reported. One whose image breaks off, or reaches past
+what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
+only some of what follows the image keeps its tier, and the size says how much is missing.
+
+Only the volume of a file is asked what is in use. One limit remains. An image shorter than the file
+proves nothing, for the same cameras: when the file that took the place from its first cluster on
+has left no metadata, its picture goes under the name of the older one.
+
+A sector of the metadata that does not read costs the structures it held and no other. A disk that
+is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
+of the surface has already put it in the manifest.
 
 ## Spec: NTFS deleted-file recovery
 
-- Walk the live `$MFT`: records with the `FILE` signature and the in-use flag clear are deleted
-  files; parse `$STANDARD_INFORMATION`, `$FILE_NAME` (name, timestamps), and `$DATA` (resident
-  payload, or non-resident run list decoded with checked arithmetic — runs are signed deltas).
-- A file whose run list outgrew its record keeps the rest in **extension records**, named by an
-  `$ATTRIBUTE_LIST` (0x20) in the base one. Follow every entry of type `$DATA` with no attribute
-  name, in the order the list gives them — that is starting-VCN order, so the runs append in file
-  order — resolving each record number through the `$MFT`'s own extents rather than at a fixed
-  stride, since a fragmented `$MFT` puts record *n* wherever its runs place it. Bounded by
-  `MAX_EXTENSION_RECORDS`. This is the shape NTFS gives its most fragmented files, and reading only
-  the base record reports them truncated at whatever fitted — which looks like a success.
-- Independently, signature-scan the surface for **orphaned `FILE` records** (records whose LBA is
-  outside any known `$MFT`): after a re-format the new `$MFT` lands elsewhere, so old records
-  survive in place. Validate by fixup array before trusting any field.
-- Mine `$I30` index slack for directory entries of deleted files. A directory that removes an entry
-  leaves it in the index buffer's slack, so a name can outlive the `$FILE_NAME` in the file's own
-  record. The residue sweep locates `INDX` buffers the same way it locates `FILE` records.
-  An entry numbers an MFT record while a finding is identified by where its record sat, and the two
-  meet only through the geometry of the volume the index belongs to — so an index no located volume
-  covers names nothing, and a fragmented `$MFT` means a miss rather than a wrong name. A finding
-  that still has its own name keeps it: its record is the better evidence.
-- Parse `$UsnJrnl:$J` for delete records (names, timestamps, file reference numbers). The parser
-  exists and is tested; it is **not yet wired**, because reaching `$J` means reading a *named*
-  `$DATA` stream and the record walker deliberately reads only the unnamed one. Removing this
-  limitation updates this paragraph in the same change.
-- On a live Windows source, enumerate Volume Shadow Copies as additional read-only block sources.
-- **Tier**: `FsMetadata` when extents come from a validated record; names from `$I30`/`$UsnJrnl`
-  alone attach as metadata to carved artifacts, they do not create extents.
+- **Finding the volume.** The boot sector has a copy behind the last sector the volume counts, and
+  nothing in either says which of the two it is. The volume is the reading that has a file record
+  where the `$MFT` or its mirror should begin.
+- **The `$MFT`** says in its first record where it lies, and the mirror keeps a copy of that record.
+  It grows in pieces. When their list outgrows the record it goes on in others, which the pieces
+  known so far hold, so record *n* is wherever those pieces put it and at no fixed distance. A
+  volume that lost both first records still gives its geometry to the orphaned ones.
+- **A record** has 1,024 bytes, or 4,096 on a disk with sectors of that size, and a cluster up to 2
+  MiB. The last two bytes of every 512 are in the update sequence, which has to verify before any
+  field is trusted. The number a record states for itself is only there when the update sequence
+  begins behind it: Linux, like the first versions of NTFS, has the sequence in its place.
+- **Which files are gone.** Those of the records not flagged in use. A folder is no file, a record
+  with neither name nor content says nothing of one, and a record with a base reference is a part of
+  what that other one describes.
+- **Where the content lies.** In the `$DATA` that has no name. A small file is in the record itself,
+  and is put together around the bytes the update sequence took. Any other is in runs of clusters,
+  whose starts are signed distances from one another.
+- A file whose runs outgrew its record keeps the rest in **extension records**, which an
+  `$ATTRIBUTE_LIST` names in the order of the file. These are the most fragmented files, and read
+  from the first record alone they would come back cut short and look recovered. A record counts as
+  the next part when it still names this file as its base and begins at the cluster where the last
+  part ended. Otherwise the file ends there.
+- A file also ends where writing did, which is its valid size. A compressed file ends before its
+  first unit with a hole in it, because that is how a unit with compressed bytes is told.
+- **What is in use** are the clusters of the records in use, up to where each of those files was
+  written. `$Bitmap` lists them as well, but a later format can have written over it, and noise in its
+  place would cut files at random.
+- **Orphaned records** are those outside the `$MFT` and the mirror of the volume they lie in. After
+  a format the new `$MFT` is elsewhere and the old records stay where they were. They are resolved
+  against the volume that covers them. Where none does, they are reported as lost files, with their
+  runs and without extents.
+- **Names in directory indexes.** An entry is removed by moving those behind it over it, so the last
+  ones stay behind the new end as they were, and the first of them has lost its header to the mark
+  of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
+  out of the record. An entry names the file whose record it numbers, when both have the same
+  creation time: a record has one file after another. An entry whose number is gone names the one
+  file without a name that has its times and its size, and no file when there are two. A finding
+  that has a name keeps it.
+- **The change journal**, the stream `$J` of `$Extend\$UsnJrnl`, is the only place where NTFS
+  records when a file was deleted. Its front is a hole, because Windows trims it, and its end is
+  read. The newest deletion of a record is that of the file it describes when nothing changed the
+  record later and the names agree. A record without a name takes that of the deletion.
+- On a live Windows system, list the Volume Shadow Copies as further media to read.
+- **Tier**: `FsMetadata`. A name from an index or from the journal is added to a finding and never
+  makes an extent.
+- **Not read**: compressed content, and a list of attributes that outgrew its own record.
+- Sources: ntfs-3g and libntfs for the layout, Microsoft's *Master File Table* and *USN_RECORD_V2*
+  pages.
 
 ## Spec: ext4 deleted-file recovery
 
-- Read the primary superblock; on failure, backup superblocks (block group boundaries per the
-  sparse_super layout).
-- Deleted inodes in place have zeroed extent trees — do not bother. Instead scan the **jbd2
-  journal**: descriptor blocks map journaled buffers to filesystem blocks; stale copies of
-  inode-table blocks contain pre-deletion inodes whose extent trees are intact. Parse extent
-  trees to extents at **any depth**: ext4 keeps them inline until a file has more than the inode
-  holds and then pushes them into index blocks, so a deep tree marks a heavily fragmented file —
-  the very file this stage exists for. Each node is accepted only with the extent magic and a
-  depth exactly one below its parent's, and the walk is bounded by `MAX_EXTENT_DEPTH` and
-  `MAX_TREE_BLOCKS`, so a crafted tree cannot descend for ever.
-- Carve directory-entry blocks (recognizable by `rec_len`/`name_len` self-consistency chains) for
-  orphaned names. The parser exists and is tested; it is **not yet wired**, because nothing yet
-  offers it directory blocks — the journal walker reads inode tables, not directories. Removing
-  this limitation updates this paragraph in the same change.
+- **Finding the volume.** Some of the groups keep a copy of the superblock, with the descriptors of
+  all groups behind it, and a copy says which group it is in. So any of them locates the volume, also
+  after a later format wrote over its start. The inode of the journal was there as well, so the
+  journal is read through what every superblock repeats of that inode (`s_jnl_blocks`). The root
+  directory or the journal, where they should be, confirms the volume: a superblock alone does not.
+- The groups are counted from the first data block, which is block 1 when a block has 1 KiB. Counts
+  of blocks have 64 bits, and descriptors more than 32 bytes, only with the feature that says so.
+- A deleted inode in the table has an empty extent tree and size zero: it says that the file is gone
+  and nothing of where it was. That is in the **jbd2 journal**, which holds a copy of every metadata
+  block a transaction changed, as the transaction left it.
+- **Reading the log.** Its first block is the superblock of the journal, the log follows. A
+  descriptor lists blocks of the volume, one tag each, and their copies come right behind it. The
+  journal's `s_feature_incompat` decides the size of a tag: 16 bytes with checksums of version 3;
+  otherwise 8, plus 2 with checksums of version 2, plus 4 with block numbers of 64 bits. The 16
+  bytes of the journal's identity follow a tag that is not flagged as having the same one. The log
+  goes round, so what a descriptor lists may go on at the log's first block. It ends before the
+  blocks that are kept for fast commits (`s_num_fc_blks`). The copies count only when the block
+  after them belongs to the same transaction or to the next: behind a descriptor whose transaction
+  was cut short lies what an older one left there.
+- **Which files are gone.** An inode number is given out again, each time with another generation, and
+  the two together are one file. It is gone when the volume, as it is today, has another generation or
+  no link in that inode. Today's state is the block of the inode table, or its newest copy when the
+  superblock of the journal says that transactions from that one on may not be in place yet.
+- **What is reported.** The copies of inode-table blocks are gone through from the newest
+  transaction, and a file is reported once, as it was the last time it had content. Its inode number
+  follows from the group and the place of the block in that group's table.
+- **What is in use** is in the bitmap of each group, and is read for the groups that deleted files lie
+  in. The descriptor of a group has the number of its free blocks. When the bitmap has another, one of
+  the two was written over or is older, and nothing is taken from either. Both are read as a replay of
+  the journal would leave them.
+- **Times.** Creation is `i_crtime`, which only inodes of more than 128 bytes have, and never
+  `i_ctime`, which any change sets. Two bits of the field beside each time carry it past 2038. A
+  freed inode dates the deletion: `i_dtime`, or `i_ctime` while `i_dtime` still links the inodes whose
+  space is to be freed.
+- Extent trees are read at **any depth**: ext4 keeps them inline until a file has more than the inode
+  holds and then pushes them into blocks of their own, so a deep tree marks a heavily fragmented file,
+  the very file this stage exists for. Such a block is read as it was at the moment of the inode: from
+  its newest copy no younger than that, or in place when the journal has none. Each node is accepted
+  only with the extent magic and a depth exactly one below its parent's, and the walk is bounded by
+  `MAX_EXTENT_DEPTH` and `MAX_TREE_ENTRIES`, so a crafted tree cannot descend for ever.
+- **Names.** An inode holds none, and what removes an entry from a directory wipes it. The blocks of
+  directories are in the journal as well: the entries of one cover its block, one right behind the
+  other. An entry names the file whose inode had that number at that moment, and the newest that does
+  has the last name. The moment is told by the transactions: a file has its number up to the first
+  copy of its part of the table that says otherwise. A name is not carried over transactions the log
+  has lost, because the number may have changed hands there. None is lost between a transaction and
+  the one right behind it. A mount leaves out one or two numbers and, with older versions of Linux,
+  goes on at the first block of the log, so none is lost there either when the numbers say no more
+  than that.
 - **Tier**: `JournalResidue` for journal-mined extents; `FsMetadata` only for extents from
   currently valid metadata (e.g. snapshot-like cases).
 
 ## Spec: FAT32/exFAT deleted-file recovery
 
-- **The walk leaves the root.** A person's files sit in folders, and folders nest, so recovery
-  follows the root's cluster chain and descends into every live subdirectory it names, breadth
-  first — bounded by `MAX_DIRECTORIES`, `MAX_DIRECTORY_DEPTH` and `MAX_DIRECTORY_BYTES`, and by a
-  visited set so a chain that loops terminates. Reading only the root's first cluster, which is
-  what this did, makes a whole photo library invisible on a FAT volume.
-  Only *live* subdirectories are descended into: a deleted directory has lost its chain, so
-  following it would read whatever now occupies those clusters and report the names found there as
-  if they were its.
-- FAT32: directory entries starting `0xE5` are deleted; first cluster (high+low words) and size
-  survive, the FAT chain does not. exFAT: entry sets with the in-use bit clear; `NoFatChain`
-  entries retain exact extents.
-- Assume contiguity from the start cluster for `ceil(size / cluster_size)` clusters — valid for
-  most camera/SD writes. Hand the resulting byte range to the stage D validator; if it fails
-  validation, demote to stage E with the start cluster as the known first fragment. Every
-  reconstructed range is capped at the volume: an on-disk size never claims bytes the volume does
-  not contain.
-- **Tier**: an exFAT `NoFatChain` stream stores its extents exactly, so it is `FsMetadata` on the
-  strength of the metadata alone. Everything else — every FAT32 entry, and exFAT streams that use
-  the chain — rests on the contiguity *assumption*, so it is the reassembly tier until a stage D
-  validator confirms the range end to end.
+- **Finding the volume.** Both families keep a copy of the boot sector: FAT32 where the sector says,
+  usually 6 sectors behind it, and exFAT 12. Nothing in either says which of the two it is. It is the
+  copy when the same sector lies that far before it, or when an allocation table begins where the
+  volume would then have one.
+- **What is read.** The allocation table once, from whichever of its copies reads, and in exFAT the
+  bitmap of the clusters in use. Then every folder that exists, from the root on and breadth first, up
+  to its first empty entry. A cluster is read once, so a chain that loops ends.
+- **FAT32 entries.** A deleted one begins with `0xE5`, and so may each part of its long name, which
+  takes their order away. They lie right before the entry, the first part nearest, and all repeat a
+  checksum of the short name. The checksum also gives back the character that the mark replaced: a
+  long name that does not begin with it belongs to another file. Where there is no long name, `_`
+  stands for that character. The entry states no time zone, so its times are taken as UTC.
+- **exFAT entries.** Those of one file are a set, deleted when their in-use bits are clear. The set
+  has a checksum, made while the bits were set. One that does not add up is no file, and the entries
+  it claims are looked at by themselves. Times carry their distance to UTC.
+- **Folders that nothing leads to.** The files of a deleted folder have entries that no folder leads
+  to, and after a quick format so has everything that was in a folder: a format clears the root and
+  the tables. The sweep therefore notes each sector that holds entries of files and nothing else.
+  Every entry has to have values that the format allows, which are zeros where it reserves bytes.
+  Behind the first empty one there may only be empty ones, as in every folder. Of these sectors the
+  reader takes those in clusters that are free. A new folder begins behind a gap, behind an empty
+  entry, and in FAT32 with an entry that names the folder itself (`.`).
+  - No file has a cluster that begins with entries, or its content would be there. So files are laid
+    out around these folders too.
+  - A long name at the start of such a folder may have begun before it. Its last part comes first
+    and says that it is the last, until the file is deleted; then the name counts as whole when it
+    does not fill that part. Otherwise the short name is given.
+- **Whether such a folder is of this volume.** One from before a format may number the clusters in
+  another way, and its entries would give their names to the files of others. A FAT32 folder is of
+  this volume when it states the cluster that it lies in. Any other is when one of its files is
+  proved by its length, or when most of the pictures it lists, and more than one, have an image
+  where it says that is not longer than the file and at least half as long. Until then only that
+  proof gives one of its files a place, and what never gets one is reported without.
+- **Which files are gone.** An entry whose first cluster is that of an existing file or folder was
+  left by a move, or its place was given away. It is not reported, unless that number is only half
+  of one and an image completes it, as below.
+- **Where the content lies**, from the first cluster on:
+  - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
+    table. FAT32 clears the chain.
+  - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
+    size takes from the first on. None of them is given to a deleted one.
+  - What is on record holds up to the first cluster that was given to another file, or up to where
+    the chain comes back to a cluster of its own. When the first cluster itself is in use, the
+    deletion was cut short if all of them are and no file that exists has any. Otherwise the entry
+    says nothing.
+  - Past the record, a file goes on in the next clusters that no other file has, because that is how
+    the drivers allocate.
+- **Files deleted after it** were in the way as well, and only their content tells where they lay. So
+  files are settled in rounds, each around those settled before. A file is settled when an image lies
+  where it was laid out, on the strength of the strictest proof that still finds one: images that end
+  exactly where the entry says the file does; such images in a cluster that completes half a cluster
+  number, as below; and an image shorter than the file, because many phones append data. Of several
+  entries for one place the smallest that fits is taken, and the others are older.
+- **Half a cluster number.** Windows clears the upper half of the number when it deletes from FAT32.
+  An image that begins in a free cluster with the same lower half, and has the very length, completes
+  it. When images begin past cluster 65,535 and no deleted entry states such a cluster, the halves
+  were cleared: then an entry nothing completes gets no place, and an image shorter than its file
+  proves nothing. A folder that nothing leads to is judged by its own entries. One that was never
+  marked as deleted has the whole number.
+- What was not settled is reported as laid out, except where a settled file lies. The validator
+  judges it like any other claim.
+- **Tier**: `FsMetadata` when the volume records all of the content. `ContiguousCarve` when it was
+  laid out and is in one piece, `Reassembled` when it is in several.
+- **Bounds**: `MAX_FOLDERS`, `MAX_FOLDER_BYTES`, `MAX_HELD`, `MAX_PIECES` and `MAX_ROUNDS`. No extent
+  reaches past the volume or the medium, whatever size is stated.
+- Sources: Microsoft's *FAT32 File System Specification* 1.03 and *exFAT file system specification*.
 
 ## Spec: APFS deleted-file recovery
 
-- Parse the checkpoint descriptor area: it retains a ring of recent container superblocks
-  (`NXSB`, Fletcher-64 checksummed). For each recent checkpoint, resolve its object map (omap
-  B-tree) and volume superblocks, then walk filesystem-record B-trees.
-- Implemented subset: the omap is resolved as a single leaf node, and filesystem-tree index nodes
-  are followed as physical block numbers. Multi-level omaps and oid-indirected index nodes are not
-  resolved yet; a container using them yields no records rather than wrong ones. Removing this
-  limitation updates this paragraph in the same change.
-- Diff inode sets across checkpoints: an inode present in checkpoint *n−k* but absent in *n* is
-  recently deleted; its file extents are in the older tree. Enumerate local snapshots the same way.
-- All B-tree walks are bounded (checked depth, node counts) per `A-UNTRUSTED-ONDISK`.
-- **Tier**: `FsMetadata` (checkpoint data is genuine filesystem metadata).
+- **Finding the container.** Its first blocks are a ring that holds a superblock (`NXSB`) for each
+  of the last checkpoints. Each says which block of the ring it was written to, and so where the
+  container begins. After a clean unmount the first block has a copy of the newest, which states the
+  place of the one it was made from. So an anchor is read as either, and the reading counts that has
+  more of the other superblocks where they say they are. Those of one identity are one container.
+- **Without a superblock.** No copy lies anywhere else, and a later format writes there first. The
+  rest of the container still says where it began: an object that never moves (`o_type` with
+  `0x4000_0000`) has the number of its block for its own, and lies that many blocks behind the
+  beginning. A container is there when most of them agree, among those that lie outside of every
+  container that has a superblock. Two things look like one and are none. What lies behind a
+  container and counts from its beginning is from before it was made smaller. And the parts of a
+  container that lies in pieces inside a file do not agree. All files of one that was found this way
+  are deleted. Its size is not known, so it is taken to reach up to the next container.
+- **Objects.** Every block that APFS keeps about itself begins with a checksum (Fletcher's, of 64
+  bits), a number, the transaction that wrote it, and what it is. Nothing is taken from one whose
+  checksum is wrong. An erased block of `0xFF` has a right one, so the bits that no type has are
+  tested too. The nodes of the trees of files have numbers of their own and lead to each other by
+  them. The object map (omap) of the volume says which block a number is in, for each transaction.
+- **What is there today** is what the root of each tree of files leads to. The newest superblock
+  whose map reads says which volumes there are, and each volume is as the newest one has it from
+  which its own map reads. The map does not decide it. It also has the nodes that only a snapshot
+  needs, and nothing marks them. What lies under a node that does not read is out of reach, and its
+  files are taken for deleted.
+- **Former blocks.** APFS writes no block of a tree in place. What changes is written elsewhere, and
+  the block it replaces stays until its place is given away, long after the ring has lost its
+  checkpoint. So the sweep of the surface notes every object. A leaf among them that the trees of
+  today do not lead to is a former one.
+- **Which files are deleted.** A file in a former leaf is deleted when no volume of the container
+  has an inode of its number that was made at the same moment. The number alone does not tell,
+  because every volume counts from the same one. A file that only a snapshot has is deleted. So is
+  one without a name, which is there until nothing has it open. The files of a container that
+  another was made in the place of are deleted as well, and come back through the reader of that
+  one.
+- **What is reported.** The inode has the name, the times and the size, and the number that its
+  extents are listed under. A copy of a file has that of the original. The extents can go on in the
+  next leaf. A file is deleted in several transactions, which take its extents away from the front,
+  and its inode at last. So of several leaves, the last that has all of the file describes it, and
+  otherwise the last one. The next leaf is only believed when all of the extents come to what the
+  inode says was allotted. An extent that is a hole, encrypted, or not written yet is a gap.
+- **What is in use** are the extents of the files that exist, and every object, because it is the
+  last that was written where it lies.
+- **A container inside another**, in a file or from before, counts its blocks from its own
+  beginning. Where its maps name a leaf, the outer one leaves it alone.
+- **Tiers.** `FsMetadata` while a map of one of the checkpoints in the ring names the leaf.
+  `JournalResidue` when none does: the leaf is whole, and what it names could have been given away
+  at any time since. No deletion is dated, because APFS keeps no such date.
+- **Not read**: containers with blocks other than 4,096 bytes, which only exist when somebody asked
+  `newfs_apfs` for them, encrypted volumes, sealed system volumes (their nodes have no header),
+  files that macOS compressed (`decmpfs`), the second device of a Fusion Drive, and a ring in
+  pieces. A deleted file whose copy still exists is left to carving, because its extents are in use.
+  A former leaf of a container that began elsewhere, which no map names any more, is read from the
+  wrong beginning. Then only the picture that has to be there tells. Removing one of these limits
+  updates this paragraph in the same change.
+- What a crafted container can ask for has bounds that no value on the medium decides: the blocks of
+  the ring, the nodes known and followed, and the files and extents of what is lost. A container
+  with more nodes than are held yields nothing, because a file that exists could be taken for a
+  deleted one.
+- Reference: Apple's *Apple File System Reference* (2020). The checksum is tested against blocks
+  that macOS wrote.
 
 ## Spec: btrfs deleted-file recovery
 
-- **Input**: a volume anchor from the residue sweep, and the medium.
-- Read the superblock (4096 bytes, magic `_BHRfS_M` at offset 64) at its four fixed physical
-  offsets — 64 KiB, 64 MiB, 256 GiB, 1 EiB — taking the copy with the highest `generation` that
-  validates. A copy states its own physical offset in `bytenr`, so an anchor found at `at` fixes the
-  volume start at `at - bytenr`: a wiped primary is recovered from a mirror without guessing where
-  the volume began. Validation is magic, `bytenr` equal to one of the four mirror offsets, and the
-  `crc32c` over bytes 32.. matching the stored checksum.
-- **Build the chunk map before reading any tree.** Every tree pointer and every extent address in
-  btrfs is *logical* and is mapped to a physical offset by the chunk tree. Bootstrap the map from
-  the superblock's `sys_chunk_array` — a packed sequence of (`btrfs_disk_key`, `btrfs_chunk`) pairs,
-  which is exactly enough to reach the chunk root — then complete it by walking the chunk tree for
-  `CHUNK_ITEM` keys. A parser that treats logical as physical reads the wrong bytes and reports them
-  as evidence.
-- **One device, so one stripe.** Resolve a chunk through the first stripe whose `devid` matches the
-  superblock's `dev_item.devid`. That is exact for `SINGLE`, `DUP`, `RAID1`, `RAID1C3` and `RAID1C4`,
-  because each of those stripes is a whole copy. The striped profiles — `RAID0`, `RAID10`, `RAID5`,
-  `RAID6` — put only part of each stripe on any one device, so such a chunk is **not mapped** and the
-  extents inside it yield nothing rather than a guessed offset.
-- **Path A — backup roots.** `super_roots` holds four `btrfs_root_backup` entries, each naming a
-  historical `tree_root` and `fs_root` with their generations: the copy-on-write counterpart of the
-  APFS checkpoint ring. Walk an older generation's fs tree and the current one, and report inodes
-  present then and absent now, with their extents. Walk the root tree for `ROOT_ITEM` keys so every
-  subvolume and snapshot is covered, not only `FS_TREE`.
-- **Path B — stale tree blocks.** Copy-on-write does not overwrite the leaf that described a deleted
-  file: a new leaf is written elsewhere and the old one is freed but survives until reallocated.
-  Sweep the volume's range at `nodesize` granularity for blocks whose `fsid` matches the volume,
-  whose `crc32c` validates, and whose `bytenr` maps back through the chunk map to the offset the
-  block was found at; report what the leaves of those no live root reaches still describe. Driven by
-  the located volume rather than by the whole-surface sweep, because it needs the volume's `fsid`,
-  `nodesize` and chunk map — and because `nodesize` granularity is what makes it affordable.
-- Records read from a leaf: `INODE_ITEM` for size, mode and timestamps, `INODE_REF` for the name,
-  `EXTENT_DATA` for the extents. A regular-file extent's logical start is `disk_bytenr + offset` and
-  its length `num_bytes`; an inline extent's bytes are in the item itself, from byte 21, and are
-  reported as a range inside the leaf, as NTFS reports a resident `$DATA`.
-- Implemented subset: `csum_type` 0 (`crc32c`) only, and uncompressed extents only. A volume sealed
-  with `xxhash64`, `sha256` or `blake2b` fails its superblock parse; a file with any extent whose
-  `compression` field is non-zero is not reported at all, because the bytes on disk are not the
-  file's bytes and reporting them would be reporting compressed noise as a photograph. In practice
-  this costs little for what Argos looks for: btrfs declines to compress already-compressed data, so
-  JPEG and PNG land uncompressed even under `compress=zstd`. The extent tree, the free-space cache,
-  seed devices and multi-device pools are not read. Removing any of these limitations updates this
-  paragraph in the same change.
-- All tree walks are bounded in depth and node count per `A-UNTRUSTED-ONDISK`: `MAX_TREE_DEPTH`
-  follows the format's own `BTRFS_MAX_LEVEL` of 8, and `MAX_NODES`, `MAX_QUEUED`, `MAX_RECORDS`,
-  `MAX_CHUNKS` and `MAX_EXTENTS_PER_FILE` bound what a crafted tree can demand independently of any
-  on-disk count.
-- **Tier**: `FsMetadata` for path A — a complete, checksummed historical tree the filesystem itself
-  retains for recovery, which is the APFS checkpoint case exactly. `JournalResidue` for path B — the
-  leaf is checksum-valid but orphaned, the tree it belonged to is gone, and the extent it names may
-  since have been reallocated, which is the ext4 journal case exactly.
+- **Finding the volume.** The superblock has four places in a volume: 64 KiB, 64 MiB, 256 GiB and 1
+  PiB. Each copy says which of them it is, and so where the volume begins, also when the first was
+  written over. A copy counts when its magic, its place and the `crc32c` of its bytes from 32 on are
+  right, and the one of the newest generation is read.
+- **Addresses.** Every address in a tree is *logical*. The chunk tree says where on the device it
+  lies, and no address is ever taken for a position. The superblock has the chunks that hold the
+  chunk tree itself (`sys_chunk_array`). These are read whole rather than followed, because the
+  former leaves of that tree are in them too, with the chunks that were given up since. Some of
+  those held the chunk tree before, and are read in turn. Each chunk is kept with the first
+  generation known to have it, and an address that was written in one generation is looked up in the
+  chunk that had it then. A balance moves every tree and gives up the chunks they were in, so what
+  was deleted before it is only found this way.
+- **One device.** A chunk counts when one of its stripes is on the device of this superblock. `DUP`
+  has two there, and a tree block is read from either. `RAID1`, `RAID1C3` and `RAID1C4` have one
+  whole copy. `RAID0`, `RAID10`, `RAID5` and `RAID6` have only part of the content, so an extent in
+  such a chunk is a gap.
+- **Tree blocks.** A block states its volume, its address, the generation that wrote it, the tree it
+  was written for, and a `crc32c`. Nothing is taken from one whose volume or checksum is wrong. A
+  volume that was given another identity keeps the former one in its blocks, and its superblock has
+  both (`METADATA_UUID`). A pointer names an address and a generation, and leads to no block that
+  states others.
+- **Former blocks.** btrfs writes no block in place. What changes is written elsewhere, and the
+  block it replaces stays until its place is given away. The trees of today are followed from the
+  superblock down to the pointers to their leaves, and so are those of the generations before, which
+  the superblock names in `super_roots`. Then the chunks for metadata are read whole, once. A leaf
+  in them is one of today, or a former one.
+- **Which files are deleted.** A leaf describes files of the tree it was written for. A file in a
+  former leaf is deleted when that tree has no inode of its number any more: btrfs gives no number
+  twice in a tree. A snapshot shares the leaves of its source, and these go on naming the source. So
+  a leaf that only a snapshot has is a former one of the source. When the tree itself is gone, its
+  files can be in a snapshot of it, where they have the same number and were made in the same
+  generation. An inode without names is deleted as well, and is there until nothing has the file
+  open.
+- **What is reported.** `INODE_ITEM` has the size, the mode and the times, `INODE_REF` the name, and
+  `EXTENT_DATA` the extents. They can go on in the next leaf. Each is taken from the newest leaf
+  that has it, but a size of zero does not go before another: a file is emptied while it is deleted.
+  The content of an extent begins at `disk_bytenr + offset` and has `num_bytes`. That of a small
+  file is in the leaf, from byte 21 of its item on. An extent that is compressed, encrypted, a hole
+  or not written yet is a gap, also when an older leaf had bytes there.
+- **What is in use** are the extents in the extent tree of today, and every valid tree block,
+  because it is the last that was written where it lies. Only a leaf that holds the content of a
+  deleted file is not counted. A snapshot or a copy can share an extent with a deleted file. It was
+  allotted no later than the leaf that has it for that file, and is none of another.
+- **Tiers.** `FsMetadata` while the trees of today or of the generations before lead to the leaf.
+  `JournalResidue` when nothing does: the leaf is whole, and the extents it names could have been
+  given away at any time since.
+- **Not read**: volumes sealed with `xxhash64`, `sha256` or `blake2b`, compressed extents, and the
+  log trees of `fsync`. btrfs leaves what does not get smaller uncompressed, so a JPEG or a PNG is
+  as it was even under `compress=zstd`. Removing one of these limits updates this paragraph in the
+  same change.
+- What a crafted tree can ask for has bounds that no value on the medium decides: the blocks known,
+  those followed and those waiting to be, and the files, names and extents of what is lost. A volume
+  with more tree blocks than are held yields nothing, because a file that exists could be taken for
+  a deleted one.
 - Reference: the btrfs on-disk format documentation and `include/uapi/linux/btrfs_tree.h`; Rodeh,
   Bacik & Mason, *BTRFS: The Linux B-Tree Filesystem*, ACM Transactions on Storage 9(3), 2013.
 
 ## Spec: JPEG validation state machine
 
-- States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOF0|2`) → `SOS` →
-  entropy-coded scan → (`RSTn` | `EOI`). Every segment length is bounds-checked against remaining
-  candidate range before use.
-- In the entropy-coded scan, `0xFF` must be followed by `0x00` (stuffing), `RSTn` in cyclic order
-  when `DRI` set, or a legal marker; anything else marks a **fragmentation point** at the offset
-  of the `0xFF` that introduced the violation, and the candidate is queued for stage E carrying
-  the decoded-so-far state (the decode-state summary lands with stage E itself).
-- EXIF `APP1` thumbnails are extracted as separate artifacts, tier `PartialOrThumbnail`. When the
-  same extent also validates as a standalone contiguous image (the thumbnail carved directly out
-  of a broken parent), the finding-merge rule applies: the merged finding keeps
-  `ContiguousCarve` — it genuinely validated end to end — with the parent offset retained as
-  provenance.
-- Progressive JPEG: multiple `SOS` scans are legal; track `EOI` only.
+- **A signature is `SOI`, the `0xFF` of the next marker, and a code that a segment follows** (T.81,
+  Table B.1) or one more fill byte. The first three bytes alone are in every 16 MB of any data. The
+  fourth rules out four in five of these places, each of which would have to be read again. Two
+  signatures can overlap, because the last byte of the three is also the first.
+- States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOFn`) → `SOS` →
+  entropy-coded scan (with `RSTn` in cyclic order when `DRI` set) → `EOI`. Every segment length is
+  bounds-checked against remaining candidate range before use.
+- **An image is whole when every MCU its frame requires decodes and `EOI` follows the last of
+  them.** The markers alone do not tell. Zeros, text and the scan of another photograph hold none
+  that is out of place, so an image in two pieces would pass for a whole one with the gap inside.
+- Some encoders leave stray bytes before `EOI`, and decoders pass over them. Up to
+  `MAX_PADDING_BYTES` belong to the image. When a block of another photograph had taken the place of
+  one of its own, never fewer than 1,300 bytes were left over behind the last MCU.
+- Where the scan stops decoding is the **fragmentation point**, and the candidate is queued for
+  stage E. With no MCU decoded it is no image.
+- **What the entropy decoder does not know is judged by its markers up to `EOI`**: progressive and
+  arithmetic coding, a scan per component, a frame of a video that lacks its tables. In the scan,
+  `0xFF` must be followed by `0x00` (stuffing), `RSTn` in cyclic order when `DRI` set, or a legal
+  marker. Such an image is whole or it is rejected: nothing says where one breaks off, and one with
+  something else in its middle can pass for whole.
+- Fill (`0xFF`) before a marker ends after `MAX_FILL_BYTES`. A few are written to align the marker,
+  and an erased area is full of them for as far as it goes.
+- EXIF `APP1` thumbnails are extracted as separate artifacts, tier `PartialOrThumbnail`, whatever
+  became of the image around them. When the same extent also validates as a standalone contiguous
+  image (the thumbnail carved directly out of a broken parent), the finding-merge rule applies: the
+  merged finding keeps `ContiguousCarve` — it genuinely validated end to end — with the parent
+  offset retained as provenance.
 - **A candidate that cannot be completed is reported as the part of itself that decodes**, when its
   frame clears the size floor and at least `MIN_PARTIAL_PROGRESS` of it decoded. A photograph whose
   remainder was overwritten is not recoverable, but its beginning is on the medium and decodes: a
@@ -224,28 +441,33 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - 8-byte signature → chunk walk: 4-byte length (bounds-checked, ≤ remaining range), type, data,
   CRC32 verified per chunk. `IHDR` first (dimensions sanity-capped), `IDAT` runs inflated
   incrementally (bounded output per step), `IEND` terminates.
-- First CRC or inflate failure marks the fragmentation point; queue for stage E with the offset
-  (an inflate failure localizes it exactly; a CRC mismatch cannot localize damage within its
-  chunk, so the chunk data start is reported as the earliest offset corruption may begin) and
-  the inflate state summary (carried once stage E lands).
+- Without a whole `IHDR` it is no image, and nothing is searched for.
+- The last bytes of the data can inflate to more than one buffer takes. The stream has ended only
+  when all of that was taken.
+- The image breaks off in the first chunk that is not whole: whose header the format does not allow,
+  whose data does not inflate, or whose CRC is wrong. What comes before that chunk is right. Neither
+  failure tells where in it the damage is, only that it lies before the place where the walk
+  stopped. Both ends of that range are reported, and stage E starts from them.
 
 ## Spec: the search grid
 
-A fragment begins where an allocator put it, which is a multiple of the filesystem's allocation
-unit **counted from the volume's start**:
+A fragment begins where an allocator put it: on one of the units its file system allocates in, and
+those need not lie on multiples of their size. A volume can begin at any sector (sector 63, on disks
+partitioned before 2007), and FAT32 and exFAT count clusters from behind their tables.
 
-- The residue sweep already reports each located volume's range; it also reports its allocation
-  unit, which the same boot sector or superblock states. The search steps on that unit, from that
-  origin. A volume that does not begin on a multiple of its own cluster size puts every real
-  boundary off the medium's absolute grid, so an absolute grid coarser than 4 KiB would step over
-  all of them.
-- Stepping on the real unit loses nothing — every fragment boundary is one of its multiples — and
+- Each located volume states its range, its unit, and where the first unit lies. A header is searched
+  on the grid of the volume it lies in, so headers of one region may be searched on different ones.
+- Stepping on the real unit loses nothing, since every fragment boundary is one of its multiples, and
   costs proportionally fewer hypotheses: eight times fewer on a volume of 32 KiB clusters, for the
-  same reach.
-- When no located volume contains the region, or when two do and disagree on the grid, the search
-  falls back to `BLOCK_BYTES` from zero: a finer grid tries more than it needs to, while a wrong
-  coarser one would step over the boundary it was looking for. A resumed run has located no
-  volumes and therefore always uses the fallback.
+  same reach. A unit smaller than `BLOCK_BYTES` is stepped on as well, since a coarser grid would
+  step over most of the boundaries. The candidates of the graph walk are places of the same grid,
+  and a committed fragment ends on it.
+- Volumes of several formats overlap. A file begins where a unit does, so only the grids that hold
+  the header count, and the finest of them holds every place of the others.
+- Where no located volume holds the header, the unit is `BLOCK_BYTES`, counted from the header. A
+  resumed run has located no volumes and always searches this way.
+- A header off every sector boundary is an image inside another file and tells nothing about the
+  grid. It is searched on that of the one volume there, or on `BLOCK_BYTES` from zero.
 
 ## Spec: block classification
 
@@ -271,22 +493,29 @@ decides whether the results are evidence:
   following an `0xFF` make the marker parser read a segment length *out of the unknown bytes*, skip
   up to 65533 bytes and carry on. Random data therefore produces "valid structure" routinely, and
   the position the parser reaches measures where the candidate sat on the disk rather than whether
-  it is a file. For contiguous carving this is harmless — one hypothesis per header — but a search
-  that tests thousands is wrong on every scan.
+  it is a file. A search that tests thousands would be wrong on every scan.
 - A reassembled JPEG is accepted only when its **entropy-coded scan decodes**: every MCU the frame
   header requires, then `EOI`. This is exact, not a threshold. Extents are trimmed to the byte the
   decoder confirms.
 - **Progress is MCUs decoded**, never a stream position. Garbage fails on the first Huffman code
   outside the table, so progress cannot be inflated.
+- **An image that breaks off ends where an area begins that was never written.** A medium gives back
+  zeros or `0xFF` there, for megabytes. The first decode as flat blocks, and the second read as fill
+  before a marker. Counted, they would put the break far from the splice, out of reach of the
+  splices a search tries, and pass for progress. So the image ends before the first sector that
+  holds one value throughout, and before the fill of the marker that ends its data.
+  - The two bytes before such a sector must not both have that value. A row of it that began earlier
+    is picture data: a flat part of one is such a row, and only by chance begins where a sector
+    does.
+  - An image whose scan decodes to its end keeps all of it.
 - The decode is **resumed, not repeated**. Both searches ask one question thousands of times over:
   given the path so far, how far does appending these bytes carry the decoder? Decoding the path
   from `SOI` each time makes the answer cost the path rather than the candidate — linear in a
   fragment that can be megabytes, so a full sweep costs hours. The path is decoded once to the last
   MCU boundary inside it; each hypothesis restores that position (predictors, bit accumulator,
   restart phase, MCU index) and decodes only the bytes between it and the path's end — at most one
-  MCU — plus the continuation. Measured against planted photographs, this holds a rejected
-  hypothesis at roughly 7 us whatever the path's size, against 166 us for a 6 KB fragment and
-  10.6 ms for a 315 KB one before it.
+  MCU — plus the continuation. Measured on planted photographs, a rejected hypothesis costs about
+  7 us whatever the size of the path; decoding a path of 315 KB again costs 10.6 ms.
 - **The decode is carried down the search, not rebuilt at each node.** The gap search prepares one
   resume per candidate splice and spends thousands of hypotheses against it, so its preparation is
   amortized. The walk's is not: it commits a fragment and goes a level deeper, and preparing the
@@ -294,17 +523,15 @@ decides whether the results are evidence:
   with the frame while the probes it feeds grow only with the continuation. The child is built from
   the parent instead: the decoder stopped at an MCU boundary and knows how to go on, so preparing it
   costs the committed fragment and one copy of the Huffman tables. Measured on camera-sized frames,
-  this takes the bytes a walk re-decodes from 364 MiB to 89 MiB on the three-fragment pattern and
-  459 MiB to 107 MiB on the four, with every rate, hypothesis count and recovered artifact
-  unchanged.
+  a walk decodes a quarter of the bytes for it, and finds the same.
 - A resumed decode cannot see the splices before its resume point, and an assembly is a file only
   when *every* join holds. So the cheap answer settles **how far**, and a candidate it reports as
   complete is then re-decoded from the start over the whole assembly to settle **whether it is** —
   which is where the seam check below runs. Completions are rare, so the exact pass is not a cost.
-- A reassembled PNG needs no equivalent: the per-chunk CRC32 the structural validator already
-  verifies makes a chance assembly impossible, and its break point is exact for the same reason.
-- Among competing complete assemblies — which the exact gate makes rare — the smoothest wins,
-  scored by the mean absolute luminance difference between vertically adjacent pixels.
+- A PNG needs no such oracle: the CRC32 of the chunk that goes across a join covers both sides of
+  it. So it has a search of its own, below.
+- Among competing complete assemblies, which the exact gate makes rare, the one whose worst join
+  shows least wins (see the seam check).
 - Scope is baseline and extended sequential Huffman (`SOF0`, `SOF1`). Progressive and
   arithmetic-coded frames are reported as unsupported and are **not reassembled**: claiming a
   recovery from a coding the oracle cannot check would be a guess.
@@ -380,6 +607,8 @@ and establishes the same point every time. Searching from one costs minutes. So 
   established about it: header, break point, last whole unit decoded, declared dimensions, and the
   decoded/required counts. They are recorded whether or not the search that followed found
   anything — a point the budget never reached is exactly the one worth trying again.
+- An image that filesystem metadata gave back whole breaks off as well when it lies in pieces. It is
+  no such point: nothing of it is missing, and a search could only add a wrong copy of it.
 - A resumed run reads them back and starts at stage E. The sweep, the filesystem pass and the
   validation pass do not run.
 - The medium is still read. Every extent a resumed run reports is fetched back and hashed exactly
@@ -399,8 +628,10 @@ magnitude — the difference between a hypothesis costing microseconds and costi
 - A region is built to hold each of its headers' whole reach either side, *and* that header's first
   fragment — the splices a gap search tries run from the header to the break point, so a region
   ending between the two would offer the decoder a prefix it cannot read.
-- Consecutive regions therefore overlap by at most that reach, which caps the medium at being read
-  twice over — against once per header before (`docs/defects/01`).
+- Consecutive regions therefore overlap by at most that reach, so the medium is read twice over at
+  most.
+- Damage the sweep recorded is read around. It costs the search what it holds and nothing beside it,
+  and a failing disk is not asked for the same sectors again.
 - Hypotheses are bounded to the held region at both ends. An offset outside it reads as
   end-of-input, so a hypothesis that reaches past what was held fails rather than being answered
   with anything else.
@@ -458,23 +689,15 @@ For candidates with > 2 fragments:
   the true continuation, which at three fragments happens often enough to cost most of them. Each
   step instead keeps the `MAX_BRANCH` furthest-reaching and tries each in turn, depth first, under
   the one shared hypothesis ceiling.
-- **How deep it may reconsider is settled by measurement.** Against planted ground truth, three
-  fragments recovers every planted layout of two and three fragments with nothing fabricated.
-  Reconsidering to four costs twice the hypotheses — 67k to 117k on the three-fragment pattern, 55k
-  to 104k on the four — and recovers nothing more at either depth. So the bound stays at three:
-  past it the walk commits its best candidate and does not look back.
-- **How wide it may reconsider depends on the frame, which the fixtures hid.** `MAX_BRANCH` was
-  derived on 640x480 fixtures, where three continuations per step suffice. At camera frame sizes
-  they do not: the true continuation is crowded out of the best three by candidates from the file's
-  own other fragments, and three-fragment recovery falls from complete to 62% while four stays at
-  25%. Neither the budget nor the seam check is why — thirty times the hypothesis ceiling changes
-  nothing, and every assembly that reached the seam check passed it. **The width is five**, which
-  recovers 87% of both patterns with nothing fabricated, and which is affordable only because the
-  decode is carried down the search: at five the walk re-decodes 212 MiB and 270 MiB of those
-  patterns, against 364 MiB and 459 MiB at three before it was. What five does cost is hypotheses —
-  186k to 445k, 319k to 795k — and those are what the wall-clock budget rations, so a run that
-  reaches its deadline reaches fewer candidates. Any derivation of this constant that does not state
-  the frame it was measured at is describing the fixture.
+- **How deep it may reconsider is settled by measurement.** Against planted ground truth, four costs
+  three times the hypotheses of three and recovers nothing more. So the bound is three: past it the
+  walk commits its best candidate and does not look back.
+- **How wide it may reconsider is measured at camera frame sizes.** On 640x480 frames three
+  continuations per step suffice. On camera frames the file's own later fragments crowd the true
+  continuation out of the best three, and recovery falls to 62% at three fragments and 25% at four;
+  neither a larger budget nor the seam check changes that. **The width is five**, which recovers 87%
+  of both with nothing fabricated. It costs about two and a half times the hypotheses, and those are
+  what the wall-clock budget rations. A derivation of this constant states the frame it was measured at.
 - Progress and offsets inside a path are measured in the **assembled** stream, which is a
   different coordinate system from the medium once a path has more than one fragment.
 
@@ -490,26 +713,19 @@ where in the picture it belongs (Uzun & Sencar, *Carving Orphaned JPEG File Frag
   many of its fragmented candidates declare one. That fraction is the **ceiling** on any technique
   resting on restart markers: a medium whose frames carry none cannot be helped by one, however good
   it is.
-- **What they are worth, when a frame has them, is measured and it is large.** The same layouts, the
-  same eight samples and the same code, differing only in whether the encoder wrote restart markers:
-  four-fragment recovery goes from 87% to **complete**, the bytes probes decode fall from 2370 MiB to
-  86 MiB, and the suite runs in an sixth of the time — with nothing fabricated either way. Nothing had
-  to be built for this. A marker resets the DC predictors and carries a cyclic index, and the decoder
-  already refuses a stream whose next marker is not the one it expects, so a wrong splice is rejected
-  at the next interval boundary instead of decoding on through whatever followed it on the medium.
-  The technique is not a feature to add; it is a property of the evidence.
+- **Where a frame has them, the decoder alone collects what they are worth.** It refuses a stream
+  whose next marker is not the one it expects, so a wrong splice ends at the next interval instead of
+  decoding on through whatever followed it. On the same layouts and samples, restart markers take
+  the recovery of four fragments from 87% to complete, and the bytes decoded from 2370 MiB to 86.
 - **Nothing further is built on them until the prevalence is known for a real medium.** A pruning
-  rule or an index that reaches an unmeasured fraction of the queue is surface with an unknown
-  consumer (`A-NO-SPECULATIVE-SURFACE`), and what the measurement above shows is that the decoder
-  already collects the whole win wherever the markers exist. What is left to gain is the path
-  preparation, which at that point is a fifteenth of what a search spends.
+  rule that reaches an unmeasured fraction of the queue is surface with an unknown consumer
+  (`A-NO-SPECULATIVE-SURFACE`), and what is left to gain is a fifteenth of what a search spends.
 - The technique itself, when it is built: a candidate block whose first `RSTn` is not the index the
   path's decoder expects next cannot be its continuation and is refused without decoding; and with
   the interval known, a fragment's restart phase gives its position in the frame modulo eight
   intervals. Neither raises the tier — an assembly reached this way is still `Reassembled`, because
   the marker constrains where a fragment fits and does not prove the fragment is this file's.
-- `restart_points` already locates them and is already fuzzed; [`graft.rs`](crates/argos_engine/src/graft.rs)
-  already enters an orphaned run at one. The search does not use them.
+- `carve/graft.rs` enters an orphaned run at one. The search does not use them.
 
 ### The seam check
 
@@ -518,23 +734,28 @@ one camera share Huffman tables, so a splice from one scan into the other decode
 required MCU count — the entropy decoder cannot separate them, and a photo library is the modal
 medium for this tool. What separates them is the picture at the splice:
 
-- The entropy decoder reports which MCU it was on when it crossed the fragment boundary, which
-  fixes the **stitch row** exactly.
-- A row's difference from the row above is the **trimmed mean** of its columns' absolute luminance
+- **A join shows along a line with a step in it.** The entropy decoder reports which MCU it was on
+  when it crossed the fragment boundary. The MCUs behind it run to the end of their row and fill the
+  rows below. So the line runs along the top of that row from the MCU's column on, and one row of
+  MCUs further down before it. Along a single pixel row, a join late in a row of MCUs would show in
+  few columns and be averaged away.
+- The difference across a line is the **trimmed mean** of its columns' absolute luminance
   differences, over the middle half. Mean and median both fail here, in opposite directions: an
   edge in the picture raises a few columns a lot, a splice raises every column a little, and a mean
   cannot tell those apart while a bare median is too coarse to resolve a low-contrast frame.
   Trimming discards the tail an edge lives in and keeps the middle a splice moves.
-- That difference is compared against the median difference of the frame's **other block-boundary
-  rows**, not of every row. A seam always lands on a block boundary, and JPEG quantizes each 8x8
-  block on its own, so a boundary row is sharper than a row inside a block — by a factor that
-  follows the encoder's quality setting and was measured to range over 7x across a fixture sweep.
-  Normalizing against all rows puts that factor in the score, so one threshold means different
-  things on a lightly and a heavily compressed frame: it refuses correct assemblies on the heavily
-  compressed ones and admits splices on the light ones.
-- So normalized, a seamless frame scores `1.0` whatever its content and quantization. Above
-  `MAX_SEAM_RATIO` the assembly is refused, as is one whose frame holds too few block boundaries to
-  have a median: refusing beats guessing.
+- That difference is compared with the median over the same line moved to the **eight nearest block
+  boundaries**. Nearest, because a picture is not equally sharp everywhere: a splice in a clear sky
+  is a small step, and a row of leaves a large one. Block boundaries, because JPEG quantizes each
+  8x8 block on its own, so a row there is sharper than one inside a block, by a factor that follows
+  the encoder's quality setting and was measured to range over 7x.
+- So normalized, a picture without a join measures about `1.0` whatever its content and quantization.
+  Above `MAX_SEAM_RATIO` the assembly is refused, as is one that cannot be judged: a join with fewer
+  than `MIN_COLUMNS_COMPARED` columns to look along, or with nothing but flat picture around it.
+  Refusing beats guessing.
+- **What it cannot tell.** Two pictures that are alike where they meet pass for one. Between pictures
+  of one encoder setting that is up to 3.5% of the wrong joins, and 7% when both pieces are of one
+  picture. The decoder has to take such an assembly first, to its very last MCU.
 - **The layout is checked as well as the picture**, because the two failures are different. Two
   extents that meet on the medium were one free run when the file was written, and an allocator
   fills a run forwards — so a run split across an assembly must keep its pieces in run order and
@@ -558,14 +779,45 @@ The suite includes a **competing photograph from the same encoder** between the 
 is the condition that defeats an entropy-only oracle; a suite that plants one image in noise does
 not test the guarantee it asserts.
 
-Two and three fragments are recovered in most cases, forwards or backwards, and the seam check
-refuses rather than guesses when it cannot judge, which costs some recall. Past three the walk
-commits greedily and gives up often — deliberately, because the measurement showed that
-reconsidering deeper is where it starts fabricating rather than where it starts finding.
+`crates/argos_engine/tests/recovery_rate.rs` prints the rates. Over eight photographs of camera size
+for each pattern: two fragments come back every time, across a small or a large gap, forwards or
+backwards, and with a competing photograph between them; three and four come back in seven of eight,
+and four with restart markers every time. Nothing is fabricated.
 
-The rates are also what fixes the search's width: it was widened until the suite reported an answer
-that was not the planted bytes, and then bounded to the depth before that. A rate is therefore not
-just a record of how well the search does — it is the evidence for how far it is allowed to go.
+What does not come back is a choice as well as a limit: the seam check refuses when it cannot judge,
+and past three fragments the walk does not look back, because reconsidering deeper costs hypotheses
+and finds nothing more. A rate is the evidence for how far the search may go.
+
+## Spec: a PNG in pieces
+
+A PNG is a row of chunks, each with its length and its CRC32. The chunk that goes across a join
+proves that join by itself, so the pieces are found one after the other and nothing is judged.
+
+- The image is walked as if its last piece known ran to the end of the medium, up to the first chunk
+  that is not whole. The piece ends inside that chunk, at or before the place where the walk
+  stopped. Where in it is not known: in the data of another file inflating goes on until the code
+  that ends a block comes up, and in text and zeros that took up to 3 MiB.
+- **The search goes by distance.** What lies between the piece and the next moves the rest of the
+  chunk by as much, wherever in it the piece ends. The distances are multiples of the unit of the
+  grid up to `MAX_GAP_BYTES`, the nearest first, ahead of the piece and then behind it.
+- At each distance the end of the chunk is looked at first. The header of another chunk has to stand
+  behind it, and that chunk has to fit into the region searched. Only `IEND` has nothing behind it.
+  Eight bytes rule out all but one distance in a thousand. In text four letters are the rule, but
+  the four characters before them state a length of hundreds of megabytes.
+- At a distance that passes, one pass over the rest of the chunk gives the CRC32 for every place
+  where the piece can end, because the checksum of two parts follows from the one of each. So the
+  cost does not grow with the number of places.
+- The first distance at which it holds is taken, and no step is reconsidered. What comes out must
+  still be a whole image, whose pieces do not overlap and lie the way an allocator fills a run.
+- Every distance is tried and not only those to the candidates of the graph walk. The classification
+  would leave out one block of a PNG in two hundred.
+- **A piece that lies inside one chunk joins nothing**, so an image with such a piece is not found.
+  Many programs write chunks of 8 to 64 KiB, and as many put all of the data into one. Nor is an
+  image found that is cut inside a length or a checksum, or right between two chunks.
+- Measured on 1,815 PNGs of a Linux desktop, each cut in two at a place of the grid, with 400 KiB of
+  noise, of a JPEG, of another PNG, of a program, of text or of zeros in between: all come back but
+  one, which is cut inside a length, and none is wrong. A search that finds nothing takes a few
+  hundredths of a second, with an image of 10 MB as well.
 
 ## Spec: confidence tiers and finding merge
 
@@ -576,6 +828,26 @@ just a record of how well the search does — it is the evidence for how far it 
   held**. Every other tier reports bytes that lay on the medium in the order reported; a graft
   reports medium bytes inside a header this tool supplied, under a frame size taken from a different
   file. The pixels are evidence and the container is not, and no tier above the floor can say that.
-- Merge: findings from stages C and D/E are deduplicated by (a) overlapping source extents, then
-  (b) content hash. On a duplicate, keep the higher tier and attach the other's metadata (e.g. a
-  carved artifact gains the filename from an `$I30` hit over the same extents).
+- Merge: findings of all stages are compared by the bytes of the medium they hold, then by content
+  hash. Of two over the same extents the higher tier stays, with the metadata only the other had (a
+  carved artifact gains the filename from an `$I30` hit). One of which every byte lies in the extents
+  of another is part of that one, and goes when the other's tier is at least as high; an embedded
+  thumbnail stays. What lies between two extents of a file is not part of it: that is where another
+  file was.
+- No two images begin at one byte. Of the findings that do, the one of the highest tier stays, with
+  the name, the times, the object and the size that only another had: an image put together from its
+  pieces gets those of the file whose first piece it is. One longer than that file gets none of them,
+  because it took the place of the file. Of two that are partial, that of the file system stays,
+  which knows where the bytes of the file end; a decoder may go on for a while in what follows. Files
+  of a file system that copies on write can share their first bytes and still be two, so of two that
+  it gave back whole neither goes.
+- Where a file system gave an image back whole, carving reports no other from the same start: what
+  lies behind the first piece of a fragmented file is another file, and may decode to an end by
+  chance.
+- **A finding ends before the first byte of it, in the order of the file, that the medium refused.**
+  What lies in front of that is the beginning of the picture. Its tier is `PartialOrThumbnail`, and
+  it states how long the whole is when that is known. Damage is recorded in spans of
+  `RETRY_SPAN_BYTES`, and nothing of a span is reported.
+- A candidate that cannot be read to its end is validated again up to the damage. It may be whole,
+  because a decoder reads ahead of itself. When it breaks off at the damage, the part of it that
+  decodes is reported and no rest is searched for, since what comes next lies in the damage.

@@ -1,210 +1,131 @@
 /**
- * Which stages the next scan is asked to run, and how much of the machine it
- * may use.
+ * What a person chose for the next scan, and the file it is kept in.
  *
- * Every field here is a field of `ScanRequest`, and the defaults are the
- * engine's own — a window that opened with anything else would be quietly
- * running a different recovery from `argos scan` with no flags (`A-CLI-FIRST`).
+ * Every choice is a field of the engine's `ScanRequest`. What a stage does, and
+ * whether a request makes sense, is the engine's to say, and it refuses one it
+ * cannot run (`A-SHELL-NO-DOMAIN`).
  *
- * Nothing here decides anything about a recovery. Turning a stage off is
- * choosing what to ask for; what a stage *does*, whether a combination is
- * allowed and what any of it finds are the engine's, and it stays the authority
- * — an invalid request is refused there, with its reason, rather than being
- * pre-judged here (`A-SHELL-NO-DOMAIN`).
+ * The file is not the web view's own storage. The window runs as the
+ * administrator, so everybody at this computer would share what is stored
+ * there, and nobody would find it.
  */
 
 import type { ScanRequest } from './dto';
-import { load, save, section } from './preferences';
+import { preferencesRead, preferencesWrite } from './ipc';
 
-/** The key this section is stored under in the preference document. */
-const STORAGE_KEY = 'recovery';
+/**
+ * What a scan does unless told otherwise. `null` leaves a value to the engine.
+ *
+ * These are the defaults of `argos scan`, with thumbnails: a session holds
+ * thousands of files, and a folder of small pictures is how a person finds the
+ * one they came for.
+ */
+const DEFAULTS = {
+  /** Read the records of the filesystems. */
+  filesystem: true,
+  /** Read the whole surface for pictures. */
+  carving: true,
+  /** Join the pictures that carving found in pieces. */
+  reassembly: true,
+  /** Mark each picture as a photograph or an app asset. */
+  triage: true,
+  /** Save a small version of each picture. */
+  previews: true,
+  /** Shortest long side, in pixels, of a picture worth saving. */
+  minLongSide: null as number | null,
+  /** Worker threads. */
+  jobs: null as number | null,
+  /** Minutes that joining pieces may take. Zero is no limit. */
+  reassemblyBudget: null as number | null,
+  /** A photograph whose header is lent to fragments without one. */
+  reference: null as string | null,
+};
 
-class Settings {
-  /** Recover from filesystem metadata. */
-  filesystem = $state(true);
+type Choices = typeof DEFAULTS;
 
-  /** Carve the whole surface by signature. */
-  carving = $state(true);
+const FIELDS = Object.keys(DEFAULTS) as (keyof Choices)[];
 
-  /** Reassemble images the medium stored in pieces. */
-  reassembly = $state(true);
+/** What the next scan is asked for. [`change`](change) is what changes it. */
+export const settings = $state<Choices>({ ...DEFAULTS });
 
-  /** Label artifacts photograph vs synthetic asset. */
-  triage = $state(true);
-
-  /**
-   * Render a thumbnail of every artifact that decodes.
-   *
-   * On by default: a session holds thousands of files, and a folder of small
-   * pictures beside them is how a person finds the one they came for without
-   * opening each in turn.
-   */
-  previews = $state(true);
-
-  /**
-   * Smallest long side, in pixels, an image is written to disk for. `null`
-   * takes the engine's own floor.
-   *
-   * Whatever is not written is still examined, hashed and recorded with its
-   * extents and dimensions, so the manifest stays a complete account of the
-   * medium either way.
-   */
-  minLongSide = $state<number | null>(null);
-
-  /** Worker threads; `null` takes the machine's available parallelism. */
-  jobs = $state<number | null>(null);
-
-  /**
-   * Minutes reassembly may search, `0` for no limit, `null` for the engine's
-   * own budget of two hours.
-   *
-   * Kept in minutes because that is the unit the choice is made in; the wire
-   * carries seconds. This is the one stage that reaches its ceiling and stops
-   * without finishing, so it is the one worth being able to lengthen.
-   */
-  reassemblyBudget = $state<number | null>(null);
-
-  /**
-   * A photograph from the same batch as what is missing, whose header is lent
-   * to fragments that have none. `null` runs no graft sweep, which is the
-   * default.
-   *
-   * Off unless asked for, and asked for by naming a file rather than by
-   * ticking a box, because it cannot work without one: a fragment with no
-   * header decodes against nothing, and what makes it decodable is knowing the
-   * tables the camera wrote — which only a surviving sibling states. What it
-   * produces lands in `grafted/` and in no manifest: pixels in a header the
-   * tool supplied, not files the medium held.
-   */
-  reference = $state<string | null>(null);
-
-  /** Whether anything has been changed away from the engine's defaults. */
-  get customized(): boolean {
-    return (
-      !this.filesystem ||
-      !this.carving ||
-      !this.reassembly ||
-      !this.triage ||
-      !this.previews ||
-      this.minLongSide !== null ||
-      this.jobs !== null ||
-      this.reassemblyBudget !== null ||
-      this.reference !== null
-    );
-  }
-
-  /**
-   * Turns a stage on or off, keeping the pair that depend on each other
-   * consistent.
-   *
-   * Reassembly works on the candidates carving could not complete, so it has
-   * nothing to work from when carving is off. Following that here is an
-   * affordance, not a second copy of the rule: the engine refuses the
-   * combination regardless, and this only stops the window offering a switch
-   * that could not take effect.
-   */
-  setStage(stage: 'filesystem' | 'carving' | 'reassembly', on: boolean): void {
-    this[stage] = on;
-    if (stage === 'carving' && !on) this.reassembly = false;
-    if (stage === 'reassembly' && on) this.carving = true;
-    this.remember();
-  }
-
-  /** Sets a plain switch that nothing else depends on. */
-  setFlag(flag: 'triage' | 'previews', on: boolean): void {
-    this[flag] = on;
-    this.remember();
-  }
-
-  /** Names the photograph whose header is lent, or clears it. */
-  setReference(path: string | null): void {
-    this.reference = path !== null && path.length > 0 ? path : null;
-    this.remember();
-  }
-
-  /** Sets a numeric limit, treating anything unusable as "take the default". */
-  setNumber(field: 'minLongSide' | 'jobs' | 'reassemblyBudget', value: number | null): void {
-    this[field] = value !== null && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
-    this.remember();
-  }
-
-  /** Puts every field back to what `argos scan` does with no flags. */
-  reset(): void {
-    this.filesystem = true;
-    this.carving = true;
-    this.reassembly = true;
-    this.triage = true;
-    this.previews = true;
-    this.minLongSide = null;
-    this.jobs = null;
-    this.reassemblyBudget = null;
-    this.reference = null;
-    this.remember();
-  }
-
-  /**
-   * The scan request for `source` and `out`.
-   *
-   * This is the only place the window builds one, so what the button runs and
-   * what the panel shows cannot drift apart.
-   */
-  request(source: string, out: string): ScanRequest {
-    return {
-      source,
-      out,
-      jobs: this.jobs,
-      filesystem: this.filesystem,
-      carving: this.carving,
-      reassembly: this.reassembly,
-      triage: this.triage,
-      minLongSide: this.minLongSide,
-      previews: this.previews,
-      // Minutes on screen, seconds on the wire.
-      reassemblyBudgetSeconds:
-        this.reassemblyBudget === null ? null : this.reassemblyBudget * 60,
-      reference: this.reference,
-    };
-  }
-
-  /** Reads back whatever was last chosen. Absent fields keep their default. */
-  async restore(): Promise<void> {
-    const stored = section(await load(), STORAGE_KEY);
-    const flag = (key: string, fallback: boolean): boolean =>
-      typeof stored[key] === 'boolean' ? stored[key] : fallback;
-    const count = (key: string): number | null =>
-      typeof stored[key] === 'number' && Number.isFinite(stored[key]) && stored[key] >= 0
-        ? Math.floor(stored[key])
-        : null;
-
-    this.filesystem = flag('filesystem', true);
-    this.carving = flag('carving', true);
-    // Never restored into a combination the engine would refuse, which a
-    // hand-edited file could otherwise ask for.
-    this.reassembly = flag('reassembly', true) && this.carving;
-    this.triage = flag('triage', true);
-    this.previews = flag('previews', true);
-    this.minLongSide = count('minLongSide');
-    this.jobs = count('jobs');
-    this.reassemblyBudget = count('reassemblyBudget');
-    this.reference = typeof stored['reference'] === 'string' ? stored['reference'] : null;
-  }
-
-  private remember(): void {
-    save({
-      [STORAGE_KEY]: {
-        filesystem: this.filesystem,
-        carving: this.carving,
-        reassembly: this.reassembly,
-        triage: this.triage,
-        previews: this.previews,
-        minLongSide: this.minLongSide,
-        jobs: this.jobs,
-        reassemblyBudget: this.reassemblyBudget,
-        reference: this.reference,
-      },
-    });
-  }
+/** Changes some of the choices, and keeps them for the next time. */
+export function change(choices: Partial<Choices>): void {
+  Object.assign(settings, choices);
+  // Pieces are what carving leaves unfinished, so one switch follows the other.
+  // The engine refuses the combination either way.
+  if (choices.reassembly) settings.carving = true;
+  if (!settings.carving) settings.reassembly = false;
+  void remember({ recovery: settings });
 }
 
-/** The one set of settings the whole window reads. */
-export const settings = new Settings();
+/** Whether any choice is not the default. */
+export function customized(): boolean {
+  return FIELDS.some((field) => settings[field] !== DEFAULTS[field]);
+}
+
+/** Goes back to the defaults. */
+export function reset(): void {
+  change(DEFAULTS);
+}
+
+/** Takes up what was chosen last time, as far as it can be used. */
+export async function restore(): Promise<void> {
+  const chosen = record((await stored())['recovery']);
+  for (const field of FIELDS) {
+    const value = chosen[field];
+    const usable =
+      typeof DEFAULTS[field] === 'boolean'
+        ? typeof value === 'boolean'
+        : field === 'reference'
+          ? typeof value === 'string'
+          : Number.isSafeInteger(value) && Number(value) >= 0;
+    if (usable) Object.assign(settings, { [field]: value });
+  }
+  if (!settings.carving) settings.reassembly = false;
+}
+
+/** The scan these choices ask for. */
+export function request(source: string, out: string): ScanRequest {
+  const { reassemblyBudget, ...choices } = settings;
+  return {
+    source,
+    out,
+    ...choices,
+    // Chosen in minutes, sent in seconds.
+    reassemblyBudgetSeconds: reassemblyBudget === null ? null : reassemblyBudget * 60,
+  };
+}
+
+/** The file's contents, by section, once something has asked for them. */
+let contents: Promise<Record<string, unknown>> | undefined;
+
+/**
+ * The stored preferences, read once.
+ *
+ * Empty when there are none, and when what is there makes no sense: a window
+ * without a preference still has to draw.
+ */
+export function stored(): Promise<Record<string, unknown>> {
+  contents ??= preferencesRead()
+    .then((text) => record(JSON.parse(text)))
+    .catch(() => ({}));
+  return contents;
+}
+
+/**
+ * Stores `sections`, and leaves the others as they are.
+ *
+ * A preference that could not be stored still holds in the window it was
+ * chosen in, so nobody is told.
+ */
+export async function remember(sections: Record<string, unknown>): Promise<void> {
+  const all = Object.assign(await stored(), sections);
+  await preferencesWrite(JSON.stringify(all)).catch(() => undefined);
+}
+
+/** `value` when it is an object with named fields, and otherwise an empty one. */
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}

@@ -1,13 +1,13 @@
 ---
 name: argos-tauri-shell
-description: Use BEFORE writing or reviewing anything in `argos_ui` or the `--serve` mode of the CLI — Tauri commands, IPC DTOs, events, frontend code, capability/allowlist config, or the elevated engine-process bridge. Covers A-SHELL-NO-DOMAIN, A-CLI-FIRST, A-DTO-VERSIONED, A-EVENTS-NOT-POLLING.
+description: Use BEFORE writing or reviewing anything in `argos_ui`, `argos_ipc` or `argos serve` — Tauri commands, IPC DTOs, events, frontend code, capability/allowlist config, or the elevated engine-process bridge. Covers A-SHELL-NO-DOMAIN, A-CLI-FIRST, A-DTO-VERSIONED, A-EVENTS-NOT-POLLING.
 ---
 
 # Tauri shell
 
 Read [reference.md](reference.md) for the full rule text. This file is the decision layer.
 Tauri is a presentation shell over the engine and nothing more; the architecture makes this
-structural — the UI is a client of the same `--serve` JSON-RPC interface any other client uses.
+structural — the UI is a client of `argos serve`, over the JSON-RPC any other client would use.
 
 ## Decision layer
 

@@ -93,13 +93,9 @@ name = "argos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argos_carve",
- "argos_classify",
- "argos_core",
  "argos_device",
  "argos_engine",
  "argos_ipc",
- "argos_report",
  "clap",
  "mimalloc",
  "serde",
@@ -109,42 +105,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "argos_carve"
-version = "0.1.0"
-dependencies = [
- "argos_carve",
- "argos_core",
- "crc32fast",
- "criterion",
- "jpeg-encoder",
- "memchr",
- "miniz_oxide",
- "zune-jpeg",
- "zune-png",
-]
-
-[[package]]
-name = "argos_classify"
-version = "0.1.0"
-dependencies = [
- "argos_carve",
- "argos_classify",
- "argos_core",
- "criterion",
-]
-
-[[package]]
-name = "argos_core"
-version = "0.1.0"
-dependencies = [
- "argos_core",
-]
-
-[[package]]
 name = "argos_device"
 version = "0.1.0"
 dependencies = [
- "argos_core",
  "argos_device",
  "libc",
  "tempfile",
@@ -155,22 +118,19 @@ dependencies = [
 name = "argos_engine"
 version = "0.1.0"
 dependencies = [
- "argos_carve",
- "argos_classify",
- "argos_core",
  "argos_engine",
- "argos_fs",
- "crossbeam-channel",
- "sha2",
-]
-
-[[package]]
-name = "argos_fs"
-version = "0.1.0"
-dependencies = [
- "argos_core",
- "argos_fs",
  "crc32fast",
+ "criterion",
+ "crossbeam-channel",
+ "jpeg-encoder",
+ "memchr",
+ "miniz_oxide",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zune-jpeg",
+ "zune-png",
 ]
 
 [[package]]
@@ -180,18 +140,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
-]
-
-[[package]]
-name = "argos_report"
-version = "0.1.0"
-dependencies = [
- "argos_core",
- "jpeg-encoder",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]

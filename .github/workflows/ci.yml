@@ -33,12 +33,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # A link in a comment that no longer leads anywhere is the first sign of
+      # a comment that is no longer true.
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   miri:
-    # `argos_device` is the only crate with `unsafe`, and each OS has its own
-    # HAL — so each OS gets its own Miri run. The syscalls themselves are
-    # unsupported under Miri and the platform tests that touch one are
-    # `#[ignore]`d there; what this checks is the logic around them.
+    # `argos_device` is the only crate with `unsafe`, and each system has a file
+    # of its own in it, so each gets its own Miri run. The syscalls themselves
+    # are unsupported under Miri and the tests that make one are `#[ignore]`d
+    # there; what this checks is the logic around them.
     strategy:
       fail-fast: false
       matrix:
@@ -54,8 +59,8 @@ jobs:
 
   cross-targets:
     # The three-OS matrix above is the real check, but it needs three runners
-    # and the slowest of them gates the result. This lane type-checks every
-    # HAL from one machine in seconds, so a change that breaks the Windows or
+    # and the slowest of them gates the result. This lane checks all three
+    # platforms from one machine in seconds, so a change that breaks the Windows or
     # macOS build is reported before the matrix has finished booting.
     runs-on: ubuntu-latest
     steps:
@@ -65,9 +70,9 @@ jobs:
           targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Windows HAL
+      - name: Windows
         run: cargo clippy -p argos_device --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - name: macOS HAL
+      - name: macOS
         run: cargo clippy -p argos_device --all-targets --target aarch64-apple-darwin -- -D warnings
 
   audit:
@@ -96,43 +101,45 @@ jobs:
       - run: cargo install cargo-udeps --locked
       - run: cargo +nightly udeps --workspace --all-targets
 
-  fuzz:
+  hostile:
+    # Every reader of untrusted bytes against a hundred times the damage `cargo
+    # test` gives it. The cap on address space catches what the test itself does
+    # not see: memory asked for and never touched.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-fuzz --locked
-      - name: Seed corpora
-        # The seeds are derived from the fixture builders, so they are generated
-        # here rather than committed: a versioned copy drifts from its generator
-        # silently, because libFuzzer accepts any bytes as a seed
-        # (A-SUPPORT-DECLARED).
+      - run: cargo +stable test -p argos_engine --test hostile --no-run
+      - run: |
+          ulimit -v 4194304
+          cargo +stable test -p argos_engine --test hostile
+        env:
+          ARGOS_HOSTILE_ROUNDS: 100
+      # Of the decoders, only the PNG one has `unsafe` in it as it is built
+      # here, in what it does with sixteen-bit samples.
+      - run: cargo +nightly miri test -p argos_engine --test hostile a_sixteen_bit_png_decodes
+
+  real-volumes:
+    # The other lanes read volumes that a fixture builds. It follows the same
+    # descriptions of the formats as the readers, so it cannot tell what both
+    # have wrong. These volumes are written by `mkfs` and the kernel, in image
+    # files that only the administrator can mount.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Programs that make file systems
         run: |
-          cargo run -p argos_carve --example gen_fuzz_corpus
-          cargo run -p argos_fs --example gen_fuzz_corpus
-      - name: Fuzz crates build
-        # The fuzz crates are outside the workspace, so clippy and test do
-        # not cover them; a target that stopped compiling would otherwise be
-        # silently skipped.
-        run: |
-          cargo +nightly fuzz check -Zbuild-std --manifest-path crates/argos_carve/fuzz/Cargo.toml 2>/dev/null \
-            || cargo +nightly fuzz build --fuzz-dir crates/argos_carve/fuzz
-          cargo +nightly fuzz build --fuzz-dir crates/argos_fs/fuzz
-      - name: Run every carving fuzz target for a fixed budget
-        working-directory: crates/argos_carve
-        run: |
-          for target in jpeg_validate png_validate exif_thumbnail exif_metadata \
-                        carver_scan block_classify reassemble_bifragment \
-                        jpeg_entropy_scan decode_rgba reference_read; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048
-          done
-      - name: Run every filesystem fuzz target for a fixed budget
-        working-directory: crates/argos_fs
-        run: |
-          for target in part_scan ntfs_record ext4_parse fat_dir apfs_open btrfs_parse residue_sweep; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048
-          done
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs dosfstools exfatprogs ntfs-3g
+      - run: >
+          cargo test --config "target.'cfg(unix)'.runner='sudo'"
+          -p argos --test real_volumes -- --ignored
 
   triage-thresholds:
     runs-on: ubuntu-latest
@@ -140,15 +147,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Triage is deterministic statistics, and every threshold in it is a
-      # number on a scale. This runs the harness that derives them, over a
-      # range of the corpus generator disjoint from the one that grades them,
-      # so a change to a rule shows its distributions in the log rather than
-      # being taken on trust (A-EVAL-GATED).
+      # Every threshold of the triage lies between what photographs and assets
+      # measure, over a range of the generated corpus that the test of the
+      # labels never sees. The workspace's own lane asserts it; this one keeps
+      # the figures in the log, where a change to a rule shows what it moved
+      # (A-EVAL-GATED).
       - name: The thresholds' distributions are recorded
         run: >
-          cargo test -p argos_classify --features test-util --test thresholds
-          -- --ignored --nocapture
+          cargo test -p argos_engine --test triage thresholds -- --nocapture
 
   shell:
     # `argos_ui` is excluded from the engine's workspace, so nothing above
@@ -256,7 +262,8 @@ jobs:
           TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/argos_ui/ui
         run: npx tauri build --target x86_64-unknown-linux-gnu --bundles deb
       - name: The engine ships beside the shell
-        # What `Engine::locate` depends on: the two binaries in one directory.
+        # What `locate` in `argos_ui/src/engine.rs` depends on: the two
+        # programs in one directory.
         # A packaging change that separated them would install a window that
         # cannot start a scan.
         run: |

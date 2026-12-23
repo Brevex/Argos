@@ -16,7 +16,7 @@ that.
 `argos_ui` — its Rust side, its frontend, and any glue — contains no parsing, no carving, no
 scoring, no filesystem knowledge, no confidence rules, no thresholds:
 
-- A Tauri command translates a DTO to an engine/`--serve` call and maps the result back. Target
+- A Tauri command translates a DTO to a call of `argos serve` and maps the result back. Target
   shape: no branching beyond error mapping. A command that grows an `if` on domain data is moving
   logic across the boundary.
 - Frontend TypeScript computes display formatting only (units, sorting the already-scored list,
@@ -53,7 +53,7 @@ breaks silently at the worst boundary to debug.</why>
 <why>polling couples the UI to engine internals and turns long scans into busy loops; the engine
 already owns a progress port.</why>
 
-- The engine's `ProgressSink` port feeds Tauri events (or `--serve` notifications); the UI
+- The engine's `ProgressSink` port feeds the notifications of `argos serve`, and those the UI; it
   subscribes. Commands are verbs (start, pause, cancel, export) — none of them fetch progress.
 - Elevation: the application asks for administrator privileges **before it draws anything**, on
   every platform — a `requireAdministrator` manifest on Windows, a relaunch through `osascript` on

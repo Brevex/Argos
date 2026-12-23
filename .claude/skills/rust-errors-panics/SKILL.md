@@ -36,13 +36,13 @@ Better than panicking: make it impossible. Push the check into a newtype constru
 
 For every crate that is *not* the top-level binary (`M-ERRORS-CANONICAL-STRUCTS`):
 
-- [ ] A **struct**, not a public enum, one per situation (`DeviceError`, `CarveError`), reused
+- [ ] A **struct**, not a public enum, one per situation (`OpenError`, `ReportError`), reused
       across related functions — not one type per function, not one god-enum for the workspace
 - [ ] Holds a `Backtrace` captured at construction (`Backtrace::capture()` is nearly free unless
       `RUST_BACKTRACE` is set)
 - [ ] If it aggregates causes, keep a **private** `ErrorKind` enum and expose `is_io()`,
       `is_corrupt()` … — never make the kind public, or every internal failure mode becomes API
-- [ ] Contextual accessors where they help the caller: `fn offset(&self) -> Lba`, `fn device(&self) -> &Path`
+- [ ] Contextual accessors where they help the caller: `fn offset(&self) -> ByteOffset`, `fn path(&self) -> &Path`
 - [ ] `impl Debug`, `impl Display` (summary + backtrace + upstream cause), `impl std::error::Error`
 - [ ] Conversions via `impl From<..>` so `?` just works (`M-FROM-ERROR`) — `map_err` only for
       foreign types or when adding context
@@ -57,10 +57,10 @@ Libraries never do this.
 The boundary is explicit:
 
 ```
-crates/argos/          → anyhow::Result       (app layer, one chosen crate)
-crates/argos_core/     → CoreError            (canonical struct)
-crates/argos_device/   → DeviceError          (canonical struct)
-crates/argos_carve/    → CarveError           (canonical struct)
+crates/argos/          → anyhow::Result            (app layer, one chosen crate)
+crates/argos_device/   → OpenError, ReadError      (canonical structs)
+crates/argos_engine/   → ScanError, ConfigError,   (canonical structs)
+                         MediumError, ReportError
 ```
 
 ## Argos application

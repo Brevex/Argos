@@ -1,48 +1,21 @@
 /**
- * The contract between the base layout and a theme.
+ * What a theme gives the layout.
  *
- * A theme is presentation and nothing else: a name, a colour scheme, the
- * idiom its controls are drawn in, a value for every design token the layout
- * uses, and the artwork for a fixed set of glyphs. It has no markup of its
- * own, no behaviour, and no access to anything the engine said.
+ * A theme is presentation: a name, a colour scheme, the shapes its controls
+ * take, a value for every token the layout reads, and the artwork of a few
+ * glyphs. It has no markup, no behaviour and no sight of what the engine says.
  *
- * **A theme declares form, not only colour.** A token here can carry a
- * gradient, a bevel, a corner, a texture or a shape — which
- * is what lets one set of components read as three different generations of
- * interface rather than as one component set repainted. Where two idioms
- * disagree about the *kind* of control rather than its colour, the theme says
- * so in [`ThemeControls`](ThemeControls) and the layout draws what it asked
- * for: a sliding switch is right for one generation and a tick box for
- * another, and both are the same checkbox to the keyboard and the screen
- * reader.
+ * A token can hold a gradient, a bevel, a corner or a texture, and not only a
+ * colour. That is what lets one set of components look like three generations
+ * of interface. Sizes and positions are the layout's and the same under every
+ * theme, except for the window's frame and the buttons that hang from it: the
+ * frame is what a generation of windows looks like.
  *
- * **Almost nothing here is a measurement.** Sizes, spacings and positions
- * belong to the layout and are the same under every theme, so a control
- * cannot sit in one place on one theme and somewhere else on another. The
- * exception is the window frame — the band, and the caption group that hangs
- * from it — because the frame *is* what a window generation looks like: one
- * has a wide translucent border with the buttons flush against its top edge,
- * another has no border at all. Everything else a theme decides is colour,
- * fill, edge, shadow, corner, texture, typeface and artwork.
- *
- * Switching one changes custom properties and two attributes on the document
- * root; no component is remounted, so a scan in progress and everything on
- * screen survive the switch.
- *
- * `Record<ThemeToken, string>` and `Record<ThemeIcon, string>` are total. **A
- * theme that omits either does not compile**, which is the same kind of
- * guarantee the rest of this project gets from its types rather than from a
- * checklist.
+ * A theme that leaves out a token or a glyph does not compile.
  */
 
-/**
- * Every custom property the base layout reads.
- *
- * Adding one here breaks every theme until each supplies it — deliberately.
- * The alternative is a token that silently falls back to nothing in the themes
- * nobody remembered to update.
- */
-export const THEME_TOKENS = [
+/** Every custom property the layout reads. */
+const TOKENS = [
   // The frame band itself — the surface between the window's outer edge and
   // its client area, which the title bar is part of rather than sitting on
   // top of. Where a theme leaves it translucent, the real desktop shows
@@ -360,16 +333,15 @@ export const THEME_TOKENS = [
 ] as const;
 
 /** One custom property the base layout reads. */
-export type ThemeToken = (typeof THEME_TOKENS)[number];
+export type ThemeToken = (typeof TOKENS)[number];
 
 /**
- * The shape a control takes, where two idioms disagree about the kind of
- * object rather than about its colour.
+ * The shape a control takes, where themes disagree about the kind of object
+ * and not only about its colour.
  *
- * Each is written to the document root as a `data-` attribute, and the one
- * component that draws that control selects on it. The control itself does
- * not change: a checkbox is a checkbox to the keyboard, to the accessibility
- * tree and to the state it holds, whichever of these it is painted as.
+ * Each is an attribute of the document root, and the component that draws the
+ * control selects on it. To the keyboard and to a screen reader it is the same
+ * control in every shape.
  */
 export interface ThemeControls {
   /**
@@ -385,13 +357,10 @@ export interface ThemeControls {
 }
 
 /**
- * Every glyph a theme draws.
- *
- * Artwork, not markup: each is the inside of an `<svg>` whose viewBox the
- * layout fixes, so a theme chooses how a drive is drawn and cannot choose that
- * a drive is drawn somewhere else.
+ * Every glyph a theme draws: the inside of an `<svg>` whose `viewBox`, and
+ * whose place, are the layout's.
  */
-export const THEME_ICONS = [
+const ICONS = [
   /** Minimise, maximise, close. `viewBox="0 0 12 12"`. */
   'minimise',
   'maximise',
@@ -402,11 +371,11 @@ export const THEME_ICONS = [
 ] as const;
 
 /** One glyph a theme draws. */
-export type ThemeIcon = (typeof THEME_ICONS)[number];
+export type ThemeIcon = (typeof ICONS)[number];
 
-/** A theme module, as `themes/<id>/index.ts` default-exports one. */
+/** A theme, as `themes/<id>.ts` exports it. */
 export interface ThemeModule {
-  /** Stable identifier; also the directory name and what is persisted. */
+  /** What its file is called and what is stored. */
   readonly id: string;
   /** Name shown in the theme picker, and the only thing it shows. */
   readonly name: string;
@@ -423,12 +392,16 @@ export interface ThemeModule {
   readonly icons: Readonly<Record<ThemeIcon, string>>;
 }
 
+/** Compiles only for `true`. */
+type Holds<T extends true> = T;
+
 /**
- * Helper that gives a theme module its type without widening it.
- *
- * Themes call this instead of annotating, so a missing token is reported at
- * the property that is missing rather than as a mismatch on the whole object.
+ * Fails to compile when a theme could leave something out: when a value is
+ * optional, a list of names is open, or a word the layout cannot draw passes
+ * for a scheme or a shape.
  */
-export function theme(module: ThemeModule): ThemeModule {
-  return module;
-}
+export type Contract = [
+  Holds<{} extends ThemeModule['tokens'] ? false : true>,
+  Holds<{} extends ThemeModule['icons'] ? false : true>,
+  Holds<string extends ThemeModule['scheme'] | ThemeControls[keyof ThemeControls] ? false : true>,
+];

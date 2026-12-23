@@ -32,7 +32,7 @@ This is where the file-count reduction comes from, and it is nearly risk-free.
 ### Regime B — Deletion. Be conservative.
 
 `REMOVE` only. Requires three independent pieces of evidence, each anchored to `file.rs:line`:
-1. no reachable caller (CLI, GUI commands, tests, benches, examples, fuzz);
+1. no reachable caller (CLI, GUI commands, tests, benches, examples);
 2. no test exercising the behaviour;
 3. no unique behaviour — another path produces the same result.
 
@@ -72,7 +72,7 @@ If none holds, propose `MERGE`.
 
 ### Crate boundary caveat — read before proposing crate merges
 
-In a hexagonal codebase, **crate boundaries are how the architecture is mechanically enforced**. If `argos_core` cannot see the CLI crate, that is the compiler guaranteeing the dependency points inward. Merge them and the guarantee degrades into a convention that the next contributor breaks silently.
+In a hexagonal codebase, **crate boundaries are how the architecture is mechanically enforced**. If `argos_engine` cannot see the `argos` program, that is the compiler guaranteeing the dependency points inward. Merge them and the guarantee degrades into a convention that the next contributor breaks silently.
 
 Crate merges are legitimate for crates that are *not* architectural boundaries — a small helper crate, a crate split by subject rather than by layer, two adapters at the same layer. They are **not** legitimate for the core/port/adapter separation itself. When a proposed merge dissolves an enforced boundary, say so explicitly, propose the replacement enforcement (module visibility plus a dependency test), and note that it is weaker.
 
@@ -114,7 +114,7 @@ Do this first, before the per-symbol Java-ism sweep. It is what shapes the targe
 
 **Mandatory counterweight.** Also report the opposite excess: oversized files mixing unrelated responsibilities, deserving `SPLIT`. The goal is *minimum coherent* structure, not minimum count. A 4,000-line file mixing device I/O with report formatting is worse than two files, and keeping it merged to lower a number is a failure.
 
-**Targets that cannot be merged, and you must not propose it:** each file in `tests/` is a separate integration binary by design; `benches/`, `examples/`, and `fuzz/` targets are separate compilation units. You may propose reducing their *count* — merging two integration test files into one is legal and often right — but not folding them into the library.
+**Targets that cannot be merged, and you must not propose it:** each file in `tests/` is a separate integration binary by design; `benches/` and `examples/` targets are separate compilation units. You may propose reducing their *count* — merging two integration test files into one is legal and often right — but not folding them into the library.
 
 **Preserve history.** Every move should be expressed as `git mv` plus edits where possible, not delete-and-recreate. State this in the plan.
 
@@ -167,7 +167,7 @@ Most surplus files exist because of an item in this list. Report occurrences wit
 - Unused dependencies.
 - Doc comments restating the signature, or describing behaviour the code no longer has.
 - Tests asserting only that a function doesn't panic, or testing a mock.
-- `examples/` and `fuzz/` targets that don't compile or exercise a removed API.
+- `examples/` targets that don't compile or exercise a removed API.
 
 ---
 

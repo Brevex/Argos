@@ -44,8 +44,8 @@ target, skip the mutation instead.
 Two accepted shapes:
 
 ```rust,ignore
-let dev = Device::open(path)?;              // real
-let (dev, ctrl) = Device::new_mocked();     // mocked, controller returned as a tuple
+let disk = Source::open(path)?;                              // real
+let disk = Source::in_memory(sector_size, bytes, &bad);      // a disk that exists only in memory
 ```
 
 The core is a private enum dispatching to the OS or to a mock controller:
@@ -70,12 +70,13 @@ live behind a single `test-util` feature, so a production build cannot reach the
 
 - **CI has no disks.** `M-MOCKABLE-SYSCALLS` is therefore the enabling rule of the whole project:
   device access must be an enum core behind `test-util`, or nothing below the CLI is testable.
-- Prefer real-shaped fixtures over mocks where possible: small synthetic disk images (a few hundred
-  KB) built by a generator in `tests/fixtures/`, covering fragmented files, partially overwritten
-  headers, missing footers, unaligned offsets and truncated tails. Commit the generator, not
-  gigabytes of binary.
-- Carvers take `impl Read + Seek` (see `rust-type-design`), so most tests need no mocking at all —
-  a `Cursor<Vec<u8>>` is the test device.
+- Prefer real-shaped fixtures over mocks: small synthetic disk images built by
+  `argos_engine::fixture`, covering fragmented files, partially overwritten headers, missing
+  footers, unaligned offsets and truncated tails. Commit the builder, not the bytes.
+- The engine takes `impl Read + Seek` (see `rust-type-design`), so its tests need no mocking at all:
+  a `Cursor<Vec<u8>>` is the test disk.
+- A fixture is built from the specification of the format and never from the reader under test. One
+  that shares the reader's mistake proves the mistake.
 - Recovery correctness is a property: *every byte written to output must exist at the claimed offset
   in the source image*. Assert that, not the internal branch structure.
 - Never test against a real `/dev/*` node in CI, and never let a test open a device writable.

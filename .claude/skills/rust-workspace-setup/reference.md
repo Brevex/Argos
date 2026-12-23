@@ -163,16 +163,27 @@ pub async fn ping_server() {
 }
 ```
 
-## If in doubt, split the crate (M-SMALLER-CRATES) { #M-SMALLER-CRATES }
+## A crate protects a boundary (M-SMALLER-CRATES) { #M-SMALLER-CRATES }
 
-<why>fast compile times and good modularity.</why>
+<why>a boundary the compiler enforces is worth what it costs; a crate that protects none is only more to read.</why>
 
-You should err on the side of having too many crates rather than too few, as this leads to dramatic compile time improvements—especially
-during the development of these crates—and prevents cyclic component dependencies.
+Code should be a crate of its own when that lets the compiler guarantee something that a module leaves to a reviewer:
 
-Essentially, if a submodule can be used independently, its contents should be moved into a separate crate.
+- **Who may depend on whom.** What a crate does not link, it cannot call.
+- **Where a capability may be.** A lint can forbid `unsafe` or printing for a whole crate.
+- **What comes along.** A platform's libraries, or a dependency tree that most users of the code do not need.
+- **What is used, released or versioned on its own**, by more than one other crate or by somebody else.
 
-Performing this crate split may cause you to lose access to some `pub(crate)` fields or methods. In many situations, this is a desirable
+Where none of these holds, it should be a module. A crate that one other crate uses and that guards nothing costs a manifest, a public
+surface where `pub(crate)` would do, conversions between types that say the same thing, and one more name to learn. Its dead code is
+invisible as well, because the compiler takes everything `pub` for used.
+
+When modules of one crate must not know each other, a test that reads their imports should say so. That is weaker than a crate, and
+should be written down as such.
+
+Build time is a reason to split once it has been measured and hurts, and not before.
+
+Performing a split may cause you to lose access to some `pub(crate)` fields or methods. In many situations, this is a desirable
 side-effect and should prompt you to design more flexible abstractions that would give your users similar affordances.
 
 In some cases, it is desirable to re-join individual crates back into a single _umbrella crate_, such as when dealing with proc macros, or runtimes.

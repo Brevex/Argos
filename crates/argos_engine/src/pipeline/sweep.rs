@@ -1,0 +1,365 @@
+//! Reading the medium once, and validating what looked like an image.
+//!
+//! The sweep detects everything a buffer alone can show: image signatures and
+//! file system structures. Buffers go back and forth between the reader and the
+//! workers, so their number bounds both memory and how far the reader runs
+//! ahead (`M-MEM-REUSE`, `M-THROUGHPUT`).
+//!
+//! A signature is not a recovery. Every candidate goes through its format's
+//! state machine, and only one that validates to its end becomes a finding.
+
+use std::collections::HashSet;
+use std::io::{Read, Seek};
+use std::panic;
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use super::{Counter, Run, read_exact_at, share_out};
+use crate::carve::reassemble::Broken;
+use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
+use crate::manifest::Ceiling;
+use crate::session::{ScanEvent, Unit};
+
+/// Bytes two consecutive chunks share, so that what lies across the boundary is
+/// whole in one of them: the larger of what the two detectors need.
+const CHUNK_OVERLAP_BYTES: usize = if WINDOW_OVERLAP_BYTES > SIGNATURE_OVERLAP_BYTES {
+    WINDOW_OVERLAP_BYTES
+} else {
+    SIGNATURE_OVERLAP_BYTES
+};
+
+/// Bytes read at a time when a whole chunk fails to read, so that damage is
+/// reported at this size and not at a chunk's.
+const RETRY_SPAN_BYTES: usize = 64 * 1024;
+
+/// Most signature hits one worker keeps in a sweep.
+///
+/// They stay in memory until validation, and a medium filled with one repeated
+/// signature must not exhaust it (`A-BOUNDED-ALLOC`). A 4 TB disk full of 3 MB
+/// photographs holds fewer. The report says when the limit was reached.
+const MAX_CANDIDATES_PER_WORKER: usize = 2_000_000;
+
+/// One chunk of the medium on its way from the reader to a worker.
+struct Chunk {
+    start: ByteOffset,
+    buf: Vec<u8>,
+}
+
+/// What one full-surface sweep found.
+#[derive(Default)]
+pub(super) struct Swept {
+    pub(super) candidates: Vec<Candidate>,
+    pub(super) residue: volumes::Sweep,
+    /// Whether a detector hit its cap and stopped collecting.
+    pub(super) truncated: bool,
+}
+
+impl<V: Read + Seek + Send> Run<'_, V> {
+    /// Reads the medium once and detects, in parallel, what a buffer alone can
+    /// show.
+    pub(super) fn sweep(&mut self) -> Swept {
+        self.progress.emit(ScanEvent::StageStarted {
+            stage: Stage::Carve,
+            unit: Unit::Bytes,
+            total: self.range.len,
+        });
+
+        let depth = self.config.queue_depth();
+        let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(depth);
+        for _ in 0..depth {
+            // A send into a channel with free capacity cannot fail.
+            let _ = free_tx.send(Vec::new());
+        }
+        let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<Chunk>(depth);
+
+        let mut swept = thread::scope(|scope| {
+            let (stages, control) = (self.config.stages, self.control);
+            let mut workers = Vec::with_capacity(self.config.workers.get());
+            for _ in 0..self.config.workers.get() {
+                let (chunks, recycle) = (chunk_rx.clone(), free_tx.clone());
+                workers.push(scope.spawn(move || {
+                    let detector = Detector::new();
+                    let mut found = Swept::default();
+                    while let Ok(Chunk { start, buf }) = chunks.recv() {
+                        if control.is_cancelled() {
+                            break;
+                        }
+                        if stages.carving {
+                            found.truncated |= !detector.hits_in(
+                                &buf,
+                                start,
+                                MAX_CANDIDATES_PER_WORKER,
+                                &mut found.candidates,
+                            );
+                        }
+                        if stages.filesystem {
+                            found.truncated |=
+                                !volumes::scan_window(&buf, start, &mut found.residue);
+                        }
+                        // A closed pool means that the reader is gone.
+                        if recycle.send(buf).is_err() {
+                            break;
+                        }
+                    }
+                    found
+                }));
+            }
+            // Only the workers may hold these, or the reader waits on itself.
+            drop(chunk_rx);
+            drop(free_tx);
+
+            self.read_chunks(&chunk_tx, &free_rx);
+            drop(chunk_tx);
+
+            let mut all = Swept::default();
+            for worker in workers {
+                // A worker that panicked met a bug, and a surface searched in
+                // part must not pass for a whole one.
+                let found = worker
+                    .join()
+                    .unwrap_or_else(|bug| panic::resume_unwind(bug));
+                all.candidates.extend(found.candidates);
+                all.residue.merge(found.residue);
+                all.truncated |= found.truncated;
+            }
+            all
+        });
+
+        swept.candidates.sort_unstable();
+        swept.candidates.dedup();
+        swept.residue.normalize();
+        if swept.truncated {
+            self.report.coverage.ceilings.insert(Ceiling::Detection);
+        }
+        self.progress.emit(ScanEvent::StageFinished {
+            stage: Stage::Carve,
+            findings: swept.candidates.len() as u64,
+        });
+        swept
+    }
+
+    /// The sequential reader: during the sweep, nothing else touches the
+    /// medium.
+    fn read_chunks(&mut self, chunks: &Sender<Chunk>, pool: &Receiver<Vec<u8>>) {
+        let (start, end) = (self.range.start.get(), self.range.end_saturating().get());
+        let mut pos = start;
+        while pos < end {
+            if !self.control.wait_while_paused(self.progress) {
+                return;
+            }
+            let Ok(mut buf) = pool.recv() else {
+                return;
+            };
+            let want = usize::try_from(end - pos)
+                .unwrap_or(usize::MAX)
+                .min(self.config.chunk_bytes);
+            // Not cleared first: a buffer from the pool has this length
+            // already, and clearing it would write a chunk of zeros for
+            // nothing. `fill_chunk` writes every byte.
+            buf.resize(want, 0);
+            self.fill_chunk(pos, &mut buf);
+
+            let chunk = Chunk {
+                start: ByteOffset::new(pos),
+                buf,
+            };
+            if chunks.send(chunk).is_err() {
+                return;
+            }
+            let read_to = pos.saturating_add(want as u64);
+            self.report.coverage.bytes_swept = read_to - start;
+            self.progress.emit(ScanEvent::StageProgress {
+                stage: Stage::Carve,
+                unit: Unit::Bytes,
+                done: read_to - start,
+                total: self.range.len,
+            });
+            if read_to >= end {
+                return;
+            }
+            // A chunk is larger than the overlap, or this would not advance.
+            pos = read_to - CHUNK_OVERLAP_BYTES as u64;
+        }
+    }
+
+    /// Fills `buf` from `at`, and records what the medium refused to give.
+    ///
+    /// A failed span is filled with zeros. No artifact ever holds them, because
+    /// a finding ends before the first recorded range it meets.
+    fn fill_chunk(&mut self, at: u64, buf: &mut [u8]) {
+        let view = &mut self.views[0];
+        if read_exact_at(view, at, buf).is_ok() {
+            return;
+        }
+        // Read again in small spans: what can be read is searched, and what
+        // cannot is recorded.
+        for (index, span) in buf.chunks_mut(RETRY_SPAN_BYTES).enumerate() {
+            let offset = at.saturating_add((index * RETRY_SPAN_BYTES) as u64);
+            if read_exact_at(view, offset, span).is_err() {
+                span.fill(0);
+                let range = ByteRange::new(ByteOffset::new(offset), span.len() as u64);
+                self.report.unreadable.push(range);
+                self.progress.emit(ScanEvent::RegionUnreadable { range });
+            }
+        }
+    }
+
+    /// Drives every signature hit through its format's state machine. One that
+    /// fails is counted and not reported: a magic number is no evidence.
+    pub(super) fn validate(&mut self, candidates: &[Candidate]) {
+        // Announced even with nothing to do, so that a client sees every stage.
+        let counter = Counter::start(
+            self.control,
+            self.progress,
+            Stage::Validation,
+            candidates.len() as u64,
+            Unit::Items,
+        );
+        let medium_end = self.range.end_saturating().get();
+        // What a file system gave back whole may lie in pieces. A decoder that
+        // reads on past the first breaks off, or ends in what is not its file.
+        let whole: HashSet<ByteOffset> = self
+            .findings
+            .iter()
+            .filter(|finding| finding.confidence != Confidence::PartialOrThumbnail)
+            .map(Finding::start)
+            .collect();
+        let damage = self.damage();
+        let workers = self
+            .views
+            .iter_mut()
+            .map(|view| Validator::new(view, &whole, &damage))
+            .collect();
+        let workers = share_out(
+            candidates,
+            workers,
+            || !self.control.wait_while_paused(self.progress),
+            |worker, _, candidate| {
+                worker.validate(*candidate, medium_end);
+                counter.step();
+            },
+        );
+
+        let (mut found, mut broken, mut cut) = (Vec::new(), Vec::new(), Vec::new());
+        for worker in workers {
+            found.extend(worker.found);
+            broken.extend(worker.broken);
+            cut.extend(worker.cut);
+            self.report.rejected_candidates += worker.rejected;
+        }
+        // The stage after this must not depend on which worker finished first.
+        broken.sort_unstable_by_key(|entry: &Broken| (entry.header, entry.break_at));
+        self.report.fragmentation = broken;
+        self.progress.emit(ScanEvent::StageFinished {
+            stage: Stage::Validation,
+            findings: found.len() as u64,
+        });
+        self.findings.extend(found);
+        self.report.coverage.dropped_unreadable += cut.len() as u64;
+        self.keep_beginnings(&cut);
+    }
+}
+
+/// One validating thread: its view of the medium, its working memory and what
+/// it found.
+struct Validator<'a, V> {
+    view: &'a mut V,
+    /// Where the images begin that are recovered already.
+    whole: &'a HashSet<ByteOffset>,
+    /// What the sweep could not read.
+    damage: &'a Spans,
+    scratch: Scratch,
+    /// The images that validated, and the thumbnails that did.
+    found: Vec<Finding>,
+    /// The images that broke off, for reassembly to look for the rest.
+    broken: Vec<Broken>,
+    /// The images that end at bytes that do not read. What comes next of them
+    /// lies there, so nobody looks for it.
+    cut: Vec<Broken>,
+    /// Candidates that produced no finding at all.
+    rejected: u64,
+}
+
+impl<'a, V: Read + Seek> Validator<'a, V> {
+    fn new(view: &'a mut V, whole: &'a HashSet<ByteOffset>, damage: &'a Spans) -> Self {
+        Self {
+            view,
+            whole,
+            damage,
+            scratch: Scratch::new(),
+            found: Vec::new(),
+            broken: Vec::new(),
+            cut: Vec::new(),
+            rejected: 0,
+        }
+    }
+
+    /// Validates one candidate. One that breaks off is left for reassembly, and
+    /// may still carry a thumbnail.
+    fn validate(&mut self, candidate: Candidate, medium_end: u64) {
+        let Candidate {
+            offset: start,
+            format,
+        } = candidate;
+        let mut limit = medium_end.min(start.get().saturating_add(carve::MAX_IMAGE_BYTES));
+        let is_recovered = self.whole.contains(&start);
+        let before = self.found.len();
+        if !is_recovered {
+            let (verdict, readable) = self.judge(format, start, limit);
+            match verdict {
+                Verdict::Whole(length) => self.found.push(Finding::new(
+                    format,
+                    Stage::Carve,
+                    Confidence::ContiguousCarve,
+                    [ByteRange::new(start, length)],
+                )),
+                Verdict::Broken(broken)
+                    if readable < limit && broken.break_at.get() == readable =>
+                {
+                    self.cut.push(broken);
+                }
+                Verdict::Broken(broken) => self.broken.push(broken),
+                Verdict::Nothing => {}
+            }
+            limit = readable;
+        }
+        if format == Format::Jpeg
+            && let Ok(Some(thumbnail)) = jpeg::thumbnail(self.view, start, limit, &mut self.scratch)
+        {
+            self.found.push(Finding {
+                parent: Some(start),
+                ..Finding::new(
+                    Format::Jpeg,
+                    Stage::Carve,
+                    Confidence::PartialOrThumbnail,
+                    [thumbnail],
+                )
+            });
+        }
+        if self.found.len() == before && !is_recovered {
+            self.rejected += 1;
+        }
+    }
+
+    /// What begins at `start`, looked at up to `limit` or up to the damage in
+    /// front of that, and which of the two it was.
+    ///
+    /// A decoder reads ahead, so a read can fail for an image that ends before
+    /// the damage. The sweep knows where that begins. A sector that has stopped
+    /// reading since lies behind where the failed read began.
+    fn judge(&mut self, format: Format, start: ByteOffset, mut limit: u64) -> (Verdict, u64) {
+        loop {
+            match carve::validate(format, self.view, start, limit, &mut self.scratch) {
+                Ok(verdict) => return (verdict, limit),
+                Err(error) => {
+                    let known = self.damage.first_in(start.get());
+                    let began = error.offset().get();
+                    limit = if known < limit { known } else { began };
+                }
+            }
+        }
+    }
+}

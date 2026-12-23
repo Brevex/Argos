@@ -21,8 +21,8 @@ let bytes_per_sector = buf
   `argos_device` (`M-UNSAFE`, CLAUDE.md).
 - Field offsets are named constants carrying the on-disk meaning and the specification source in
   their doc comment (`M-DOCUMENTED-MAGIC`).
-- Each parsing crate may define one small checked-cursor helper over `&[u8]` to keep call sites
-  terse; the helper returns `Result` on every read and never panics.
+- One set of checked reads over `&[u8]` serves every reader (`argos_engine/src/fs.rs`), so that call
+  sites stay terse. It answers `None` for what lies outside the bytes and never panics.
 
 ## Parser memory use is bounded by the format, not the medium (A-BOUNDED-ALLOC) { #A-BOUNDED-ALLOC }
 
@@ -34,17 +34,30 @@ the format specification (e.g. an MFT record is ≤ 4 KiB by definition; a PNG c
 exceed the cap fail that object's parse; they never grow the cap. Streaming beats buffering
 wherever the format allows it.
 
-## Every parser has a fuzz target from day one (A-FUZZ-EVERY-PARSER) { #A-FUZZ-EVERY-PARSER }
+## Every reader is tried on damaged input from day one (A-HOSTILE-EVERY-PARSER) { #A-HOSTILE-EVERY-PARSER }
 
-<why>checked reads make hostile input *return errors*; only fuzzing demonstrates it.</why>
+<why>checked reads are meant to make hostile input *return errors*; only hostile input shows that
+they do.</why>
 
-Each public parser entry point gets a `cargo-fuzz` target feeding it arbitrary bytes, committed in
-the same change that introduces the parser. The property under fuzz is total: for any input, the
-parser returns `Ok` or `Err` in bounded time and bounded memory — no panic, no OOM, no hang.
-Fuzz targets live in the owning crate's `fuzz/` directory; CI runs each target for a fixed budget,
-and the seed corpus under `fuzz/corpus/` is **generated, not committed**: a committed generator
-writes one named seed per case, and the lane that fuzzes runs it first. A reproducer found by hand
-is added to the generator, where it acquires the name and the intent a seed is required to carry.
+Each public entry point that reads bytes from a medium, an image or a session has a test in
+`crates/argos_engine/tests/hostile.rs`, committed in the same change that introduces the reader. The
+test gives:
+
+- the reader, as a function of `&[u8]` that also asserts what holds of any answer: no more files
+  than the input has room for, no offset past its end, no record reported twice;
+- the valid inputs that take it furthest, from the fixture builders (`A-FIXTURE-BUILDER`);
+- the checksums over them, so that a damaged field reaches the reader and not just its checksum;
+- where the format has tables or trees to abuse, one input that abuses them: a table that claims
+  itself, a node that names itself.
+
+The damage is the same for every reader and on every run: cuts, extreme values in every field,
+stretches copied over others, and several of these at once from fixed seeds. For any of it the
+reader returns `Ok` or `Err`, having gone over the input a few times at most and held no more memory
+than its size justifies: no panic, no hang. A failure prints the input and the damage that repeat it.
+
+When a reader gains a check that a small input can trip, take it out once and see this test fail.
+`cargo test` runs it on every platform, and the `hostile` lane runs it for longer with the address
+space capped.
 
 ## Every parser ships a fixture builder and corrupt-input tests (A-FIXTURE-BUILDER) { #A-FIXTURE-BUILDER }
 

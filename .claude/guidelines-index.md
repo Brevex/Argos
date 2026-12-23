@@ -55,7 +55,7 @@ groups; `code-hygiene-reviewer` audits `argos-code-hygiene`.
 | --- | --- | ---: |
 | [argos-evidence-handling](skills/argos-evidence-handling/SKILL.md) | Read-only media, untrusted on-disk values, provenance, honest confidence, content-free logs | 5 |
 | [argos-code-hygiene](skills/argos-code-hygiene/SKILL.md) | Reachability, one implementation, orphans of removals, declared support material, speculative surface | 5 |
-| [argos-ondisk-parsing](skills/argos-ondisk-parsing/SKILL.md) | Safe checked parsing, bounded allocation, fuzzing and corrupt fixtures | 4 |
+| [argos-ondisk-parsing](skills/argos-ondisk-parsing/SKILL.md) | Safe checked parsing, bounded allocation, damaged input and corrupt fixtures | 4 |
 | [argos-ml-triage](skills/argos-ml-triage/SKILL.md) | Pinned local model, triage-not-verdict, pure-Rust inference, eval gating | 4 |
 | [argos-tauri-shell](skills/argos-tauri-shell/SKILL.md) | Shell without domain logic, CLI-first, versioned DTOs, event-driven progress | 4 |
 | [argos-recovery-algorithms](skills/argos-recovery-algorithms/SKILL.md) | Implement from written algorithm specs | 1 |
@@ -72,7 +72,7 @@ groups; `code-hygiene-reviewer` audits `argos-code-hygiene`.
 | [`A-EVAL-GATED`](skills/argos-ml-triage/reference.md#A-EVAL-GATED) | argos-ml-triage |
 | [`A-EVENTS-NOT-POLLING`](skills/argos-tauri-shell/reference.md#A-EVENTS-NOT-POLLING) | argos-tauri-shell |
 | [`A-FIXTURE-BUILDER`](skills/argos-ondisk-parsing/reference.md#A-FIXTURE-BUILDER) | argos-ondisk-parsing |
-| [`A-FUZZ-EVERY-PARSER`](skills/argos-ondisk-parsing/reference.md#A-FUZZ-EVERY-PARSER) | argos-ondisk-parsing |
+| [`A-HOSTILE-EVERY-PARSER`](skills/argos-ondisk-parsing/reference.md#A-HOSTILE-EVERY-PARSER) | argos-ondisk-parsing |
 | [`A-INFERENCE-PURE-RUST`](skills/argos-ml-triage/reference.md#A-INFERENCE-PURE-RUST) | argos-ml-triage |
 | [`A-NO-ORPHANS`](skills/argos-code-hygiene/reference.md#A-NO-ORPHANS) | argos-code-hygiene |
 | [`A-NO-SPECULATIVE-SURFACE`](skills/argos-code-hygiene/reference.md#A-NO-SPECULATIVE-SURFACE) | argos-code-hygiene |

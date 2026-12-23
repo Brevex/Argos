@@ -1,836 +1,713 @@
-//! End-to-end: the binary scans a fixture disk and recovers every image.
+//! The program as a person at a terminal uses it: images are scanned, copied,
+//! searched again, listed and exported, and what comes out is compared with
+//! what was planted.
 
-use std::process::Command;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
-use argos_carve::fixture::{Disk, Jpeg, png};
+use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
+use argos_engine::fixture::images::{
+    Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
+};
+use argos_engine::triage::RULES_VERSION;
+use serde_json::Value;
+use tempfile::TempDir;
 
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn scan_recovers_all_images_bit_identical_end_to_end() {
-    let jpeg_bytes = Jpeg::new().build();
-    let png_bytes = png(32, 24);
-    let disk = Disk::filled(1024 * 1024)
-        .with(10_000, &jpeg_bytes)
-        .with(600_000, &png_bytes)
-        .into_bytes();
+/// A folder for one test, with the image of a medium in it.
+struct Case(TempDir);
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-    let out = dir.path().join("recovered");
+impl Case {
+    fn of(medium: Disk) -> Self {
+        let case = Self(tempfile::tempdir().expect("a temporary folder"));
+        std::fs::write(case.image(), medium.into_bytes()).expect("room for the medium");
+        case
+    }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&out)
-        // The fixtures are a few dozen pixels across on purpose, so the size
-        // floor is turned off here: this test is about what is recovered, and
-        // the floor has a test of its own.
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        output.status.success(),
-        "scan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    fn image(&self) -> PathBuf {
+        self.at("medium.img")
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    /// A scan of the medium into the folder `name`, whatever the size of the
+    /// pictures. The ones planted here are small.
+    fn scan(&self, name: &str) -> Command {
+        self.scan_above("0", name)
+    }
+
+    /// The same, writing only pictures with a side of `floor` pixels.
+    fn scan_above(&self, floor: &str, name: &str) -> Command {
+        let mut scan = argos("scan");
+        scan.arg(self.image()).arg("--out").arg(self.at(name));
+        scan.args(["--min-long-side", floor]);
+        scan
+    }
+}
+
+fn argos(command: &str) -> Command {
+    let mut argos = Command::new(env!("CARGO_BIN_EXE_argos"));
+    argos.arg(command);
+    argos
+}
+
+fn export(from: &Path, to: &Path) -> Command {
+    let mut export = argos("export");
+    export.arg("--from").arg(from).arg("--to").arg(to);
+    export
+}
+
+fn output(command: &mut Command) -> (bool, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().expect("the program starts");
+    let text = |bytes| String::from_utf8(bytes).expect("text");
+    (status.success(), text(stdout), text(stderr))
+}
+
+/// Runs what has to succeed: what it printed, and what it said on the way.
+fn run(command: &mut Command) -> (String, String) {
+    let (succeeded, printed, said) = output(command);
+    assert!(succeeded, "{command:?}:\n{said}");
+    (printed, said)
+}
+
+/// Runs what has to fail: what it printed, and the reason it gave.
+fn refusal(command: &mut Command) -> (String, String) {
+    let (succeeded, printed, said) = output(command);
+    assert!(!succeeded, "{command:?} was accepted:\n{printed}");
+    (printed, said)
+}
+
+fn read(path: impl AsRef<Path>) -> Vec<u8> {
+    let path = path.as_ref();
+    std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn manifest_of(session: &Path) -> Value {
+    serde_json::from_slice(&read(session.join("manifest.json"))).expect("JSON")
+}
+
+fn artifacts(manifest: &Value) -> &[Value] {
+    manifest["artifacts"].as_array().expect("a list")
+}
+
+/// The name and the contents of every file in `folder`.
+fn contents(folder: &Path) -> BTreeMap<OsString, Vec<u8>> {
+    std::fs::read_dir(folder)
+        .expect("a folder")
+        .map(|entry| entry.expect("an entry"))
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| (entry.file_name(), read(entry.path())))
+        .collect()
+}
+
+/// A medium with a photograph and a drawing, and the session a scan made of it.
+fn scanned(settings: &[&str]) -> (Case, PathBuf) {
+    let case = Case::of(
+        Disk::filled(1 << 20)
+            .with(10_000, &photo_jpeg(320, 240, 0x5EED_0001))
+            .with(600_000, &png(32, 24)),
     );
-
-    let recovered_jpeg = std::fs::read(out.join("000000.jpg")).expect("recovered jpeg");
-    let recovered_png = std::fs::read(out.join("000001.png")).expect("recovered png");
-    assert_eq!(recovered_jpeg, jpeg_bytes);
-    assert_eq!(recovered_png, png_bytes);
-
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    assert_eq!(manifest["artifacts"].as_array().map(Vec::len), Some(2));
-    assert_eq!(manifest["rejected_candidates"], 0);
-    // Provenance a reader can replay against the source.
-    assert_eq!(manifest["artifacts"][0]["extents"][0]["offset"], 10_000);
-    assert_eq!(manifest["artifacts"][0]["confidence"], "contiguous-carve");
-    assert_eq!(manifest["artifacts"][0]["stage"], "carve");
-    assert!(manifest["unreadable"].as_array().is_some_and(Vec::is_empty));
-    // The run's own account of its reach, so a later reader can tell a medium
-    // that held nothing from a run that stopped short of looking.
-    assert_eq!(manifest["coverage"]["omitted_assets"], 0);
-    assert_eq!(manifest["coverage"]["dropped_unreadable"], 0);
-    assert_eq!(manifest["coverage"]["unattributed_residue"], 0);
-    assert!(manifest["coverage"]["bytes_swept"].as_u64().unwrap_or(0) > 0);
+    run(case.scan("session").args(settings));
+    let session = case.at("session");
+    (case, session)
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
+fn scan_recovers_all_images_bit_identical_end_to_end() {
+    let (first, second) = (Jpeg::new().build(), png(32, 24));
+    let case = Case::of(
+        Disk::filled(1 << 20)
+            .with(10_000, &first)
+            .with(600_000, &second),
+    );
+
+    let (printed, _) = run(&mut case.scan("out"));
+
+    assert_eq!(read(case.at("out/000000.jpg")), first);
+    assert_eq!(read(case.at("out/000001.png")), second);
+    // Nothing else writes to an image, so there is nothing to warn about.
+    assert!(!printed.contains("warning"), "{printed}");
+
+    let manifest = manifest_of(&case.at("out"));
+    assert_eq!(artifacts(&manifest).len(), 2);
+    let record = &artifacts(&manifest)[0];
+    assert_eq!(record["extents"][0]["offset"], 10_000);
+    assert_eq!(record["confidence"], "contiguous-carve");
+    assert_eq!(record["stage"], "carve");
+    // What the run covered, which tells a medium that held nothing from one
+    // that was not looked at.
+    assert_eq!(manifest["rejected_candidates"], 0);
+    assert_eq!(manifest["unreadable"], serde_json::json!([]));
+    let coverage = &manifest["coverage"];
+    assert_eq!(coverage["bytes_swept"], 1 << 20);
+    for nothing in [
+        "omitted_assets",
+        "dropped_unreadable",
+        "unattributed_residue",
+    ] {
+        assert_eq!(coverage[nothing], 0, "{nothing}");
+    }
+}
+
+#[test]
+fn a_single_worker_scan_recovers_exactly_what_a_parallel_one_does() {
+    let photograph = Jpeg::new().build();
+    let case = Case::of(
+        Disk::filled(2 << 20)
+            .with(70_000, &photograph)
+            .with(1_500_000, &png(16, 16)),
+    );
+
+    let manifests = ["1", "8"].map(|jobs| {
+        run(case.scan(jobs).args(["--jobs", jobs]));
+        assert_eq!(read(case.at(jobs).join("000000.jpg")), photograph);
+        manifest_of(&case.at(jobs))
+    });
+
+    assert_eq!(manifests[0], manifests[1]);
+}
+
+/// Files deleted together were written together, so the neighbourhood of a
+/// picture that came back is worth a scan of its own.
+#[test]
 fn a_range_scans_its_neighbourhood_and_reports_only_what_it_covered() {
-    // The anchor-directed mode: files deleted together were written together,
-    // so the surroundings of a photograph that did come back are where the rest
-    // of its batch is. A whole disk is hours; a neighbourhood is minutes, and
-    // can afford settings the whole disk cannot.
-    let inside = Jpeg::new().with_entropy_bytes(2048).build();
-    let outside = Jpeg::new().with_entropy_bytes(4096).build();
-    let disk = Disk::filled(4 * 1024 * 1024)
-        .with(100_000, &outside)
-        .with(2_000_000, &inside)
-        .into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-    let out = dir.path().join("recovered");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&out)
-        .args(["--min-long-side", "0"])
-        .args(["--range", "1_500_000..2_500_000"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        output.status.success(),
-        "ranged scan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let case = Case::of(
+        Disk::filled(4 << 20)
+            .with(100_000, &Jpeg::new().with_entropy_bytes(4096).build())
+            .with(2_000_000, &Jpeg::new().with_entropy_bytes(2048).build()),
     );
 
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    let offsets: Vec<u64> = manifest["artifacts"]
-        .as_array()
-        .expect("artifacts")
-        .iter()
-        .filter_map(|record| record["source_offset"].as_u64())
-        .collect();
-    assert_eq!(
-        offsets,
-        vec![2_000_000],
-        "only the image inside the range may be reported: {offsets:?}"
-    );
-    // And the account describes the range, not the medium.
+    run(case.scan("out").args(["--range", "1_500_000..2_500_000"]));
+
+    let manifest = manifest_of(&case.at("out"));
+    assert_eq!(artifacts(&manifest).len(), 1);
+    assert_eq!(artifacts(&manifest)[0]["source_offset"], 2_000_000);
     assert_eq!(manifest["coverage"]["bytes_swept"], 1_000_000);
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn a_range_that_covers_nothing_is_refused_rather_than_scanned() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, Disk::filled(64 * 1024).into_bytes()).expect("write fixture disk");
+fn a_scan_that_cannot_be_right_is_refused_before_it_creates_anything() {
+    let case = Case::of(Disk::filled(64 * 1024));
+    let drawing = case.at("reference.png");
+    std::fs::write(&drawing, png(32, 24)).expect("room for a reference");
+    let before = contents(case.0.path());
 
-    for bad in ["2000..1000", "notarange", "10..abc"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-            .arg("scan")
-            .arg(&image)
-            .arg("--out")
-            .arg(dir.path().join(format!("out-{}", bad.len())))
-            .args(["--range", bad])
-            .output()
-            .expect("run argos scan");
-        assert!(
-            !output.status.success(),
-            "{bad} must be refused rather than interpreted: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+    for settings in [
+        &["--range", "2000..1000"][..],
+        &["--range", "notarange"],
+        &["--range", "10..abc"],
+        &["--carve-only", "--metadata-only"],
+        // The sweep that needs the reference comes after a scan of hours.
+        &["--reference", drawing.to_str().expect("a name in UTF-8")],
+    ] {
+        refusal(case.scan("out").args(settings));
+        assert!(!case.at("out").exists(), "{settings:?} left a folder");
     }
+    // Into the folder that holds the medium.
+    refusal(&mut case.scan(""));
+
+    assert_eq!(contents(case.0.path()), before);
 }
 
+/// A disk that has no more room for a picture. Told to ignore the signal, the
+/// program sees a write that fails.
+#[cfg(unix)]
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn acquire_copies_a_medium_and_the_copy_scans_to_the_same_images() {
-    // The point of acquiring: everything afterwards works from the image, so a
-    // failing medium is read exactly once. The property that makes that safe is
-    // that the copy is the medium — bit for bit — and recovers the same files.
-    let jpeg_bytes = Jpeg::new().build();
-    let disk = Disk::filled(512 * 1024)
-        .with(20_000, &jpeg_bytes)
-        .into_bytes();
+fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
+    let case = Case::of(Disk::filled(1 << 20).with(10_000, &photo_jpeg(640, 480, 7)));
+    let scan = case.scan("out");
+    let mut limited = Command::new("sh");
+    limited.args(["-c", "trap '' XFSZ && ulimit -f 16 && exec \"$0\" \"$@\""]);
+    limited.arg(scan.get_program()).args(scan.get_args());
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let source = dir.path().join("source.img");
-    std::fs::write(&source, &disk).expect("write fixture disk");
-    let copy = dir.path().join("copy.img");
+    let (_, reason) = refusal(&mut limited);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("acquire")
-        .arg(&source)
-        .arg("--to")
-        .arg(&copy)
-        .output()
-        .expect("run argos acquire");
-    assert!(
-        output.status.success(),
-        "acquire failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read(&copy).expect("the acquired image"),
-        disk,
-        "an acquisition that is not bit-identical is not evidence"
-    );
-
-    let out = dir.path().join("recovered");
-    let scan = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&copy)
-        .arg("--out")
-        .arg(&out)
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos scan");
-    assert!(scan.status.success());
-    assert_eq!(
-        std::fs::read(out.join("000000.jpg")).expect("recovered jpeg"),
-        jpeg_bytes
-    );
+    assert!(reason.contains("cannot write"), "{reason}");
+    assert!(reason.contains("000000.jpg"), "{reason}");
+    assert_eq!(manifest_of(&case.at("out"))["scan_state"], "failed");
+    assert!(!case.at("out/000000.jpg").exists(), "a part of a picture");
 }
 
+/// The writing of the manifest is the last stretch of a run of hours, and one
+/// that says nothing looks like a run that has stopped.
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn acquire_refuses_to_overwrite_an_image_that_already_exists() {
-    // An acquisition that silently overwrote an earlier one would destroy the
-    // only copy of a medium that may no longer be readable.
-    let dir = tempfile::tempdir().expect("temp dir");
-    let source = dir.path().join("source.img");
-    std::fs::write(&source, Disk::filled(64 * 1024).into_bytes()).expect("write fixture disk");
-    let copy = dir.path().join("copy.img");
-    std::fs::write(&copy, b"an earlier acquisition").expect("write the existing image");
+fn the_manifest_stage_announces_itself_after_the_last_artifact_is_written() {
+    let case = Case::of(Disk::filled(1 << 20).with(10_000, &photo_jpeg(320, 240, 1)));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("acquire")
-        .arg(&source)
-        .arg("--to")
-        .arg(&copy)
-        .output()
-        .expect("run argos acquire");
+    let (_, said) = run(&mut case.scan("out"));
 
-    assert!(!output.status.success(), "an existing image must be kept");
-    assert_eq!(
-        std::fs::read(&copy).expect("the earlier image"),
-        b"an earlier acquisition",
-        "and it must be untouched"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn a_single_worker_scan_recovers_exactly_what_a_parallel_one_does() {
-    let jpeg_bytes = Jpeg::new().build();
-    let png_bytes = png(16, 16);
-    let disk = Disk::filled(2 * 1024 * 1024)
-        .with(70_000, &jpeg_bytes)
-        .with(1_500_000, &png_bytes)
-        .into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-
-    let manifests: Vec<serde_json::Value> = ["1", "8"]
-        .iter()
-        .map(|jobs| {
-            let out = dir.path().join(format!("recovered-{jobs}"));
-            let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-                .args(["scan"])
-                .arg(&image)
-                .arg("--out")
-                .arg(&out)
-                .args(["--jobs", jobs])
-                // The fixtures here are a few pixels across and this test is
-                // about what the workers agree on, not about which sizes reach
-                // a directory.
-                .args(["--min-long-side", "0"])
-                .output()
-                .expect("run argos scan");
-            assert!(
-                output.status.success(),
-                "scan with {jobs} jobs failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let mut manifest: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(out.join("manifest.json")).expect("manifest"),
-            )
-            .expect("valid json");
-            // The source description embeds the output-specific path.
-            manifest["source"] = serde_json::Value::Null;
-            manifest
-        })
+    let done: Vec<&str> = said
+        .lines()
+        .filter(|line| line.contains("done"))
+        .filter_map(|line| line.split_whitespace().next())
         .collect();
+    assert!(done.ends_with(&["report", "manifest"]), "{said}");
+}
 
-    assert_eq!(
-        manifests[0], manifests[1],
-        "the manifest must not depend on how many workers ran"
-    );
-    let recovered = std::fs::read(dir.path().join("recovered-8/000000.jpg")).expect("jpeg");
-    assert_eq!(recovered, jpeg_bytes);
+/// Everything after a copy works from it, so that a failing medium is read
+/// once.
+#[test]
+fn acquire_copies_a_medium_and_the_copy_scans_to_the_same_images() {
+    let photograph = Jpeg::new().build();
+    let case = Case::of(Disk::filled(512 * 1024).with(20_000, &photograph));
+    let copy = case.at("copy.img");
+
+    run(argos("acquire").arg(case.image()).arg("--to").arg(&copy));
+    assert_eq!(read(&copy), read(case.image()));
+
+    let mut scan = argos("scan");
+    scan.arg(&copy).arg("--out").arg(case.at("out"));
+    run(scan.args(["--min-long-side", "0"]));
+    assert_eq!(read(case.at("out/000000.jpg")), photograph);
+}
+
+/// The earlier copy may be all that is left of a medium.
+#[test]
+fn acquire_refuses_to_overwrite_an_image_that_already_exists() {
+    let case = Case::of(Disk::filled(64 * 1024));
+    let copy = case.at("copy.img");
+    std::fs::write(&copy, "an earlier copy").expect("room for a copy");
+
+    refusal(argos("acquire").arg(case.image()).arg("--to").arg(&copy));
+
+    assert_eq!(read(&copy), b"an earlier copy");
+}
+
+/// What the medium refused and what nobody asked it for are different facts,
+/// and only one of them is a reason to worry about a disk.
+#[test]
+fn a_copy_stopped_halfway_does_not_call_the_medium_damaged() {
+    let case = Case::of(Disk::filled(1));
+    // Holes, and enough of them to still be copying when the stop is read.
+    std::fs::File::create(case.image())
+        .and_then(|file| file.set_len(4 << 30))
+        .expect("a large medium");
+
+    let mut copy = argos("acquire")
+        .arg(case.image())
+        .arg("--to")
+        .arg(case.at("copy.img"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the program starts");
+    let mut keys = copy.stdin.take().expect("a pipe to type into");
+    keys.write_all(b"q\n").expect("a program that reads keys");
+    let output = copy.wait_with_output().expect("the program ends");
+
+    assert!(output.status.success(), "a stop is no failure");
+    let printed = String::from_utf8(output.stdout).expect("text");
+    assert!(printed.contains("sectors were never tried"), "{printed}");
+    assert!(!printed.contains("unreadable"), "{printed}");
+}
+
+/// Listing is what a person does before deciding what to scan. A system that
+/// tells nothing about its disks still lets them name one.
+#[test]
+fn listing_devices_needs_no_privileges_and_never_fails() {
+    run(&mut argos("devices"));
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn a_scan_with_every_stage_disabled_is_refused() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, Disk::filled(1024 * 1024).into_bytes()).expect("write fixture disk");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(dir.path().join("out"))
-        .args(["--carve-only", "--metadata-only"])
-        .output()
-        .expect("run argos scan");
-
-    assert!(!output.status.success());
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn scan_refuses_an_output_directory_containing_the_source() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, Disk::filled(4096).into_bytes()).expect("write fixture disk");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(dir.path())
-        .output()
-        .expect("run argos scan");
-    assert!(
-        !output.status.success(),
-        "an output directory containing the source must be refused"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn the_manifest_carries_triage_labels_and_what_decided_them() {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE01);
-    let disk = Disk::noisy(1024 * 1024, 0x5EED_0001)
-        .with(10_000, &photo)
-        .into_bytes();
+    let photograph = photo_jpeg(320, 240, 0xC0FF_EE01);
+    let case = Case::of(Disk::noisy(1 << 20, 0x5EED_0001).with(10_000, &photograph));
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-    let out = dir.path().join("recovered");
+    run(&mut case.scan("out"));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&out)
-        // The fixtures are a few dozen pixels across on purpose, so the size
-        // floor is turned off here: this test is about what is recovered, and
-        // the floor has a test of its own.
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        output.status.success(),
-        "scan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-
-    // What labelled the scan is named, so a result can be reproduced against
-    // that procedure and no other (A-MODEL-PINNED).
+    let manifest = manifest_of(&case.at("out"));
     assert_eq!(manifest["triage"]["status"], "scored");
-    assert_eq!(
-        manifest["triage"]["model_version"],
-        argos_classify::RULES_VERSION
-    );
+    assert_eq!(manifest["triage"]["model_version"], RULES_VERSION);
     assert_eq!(manifest["triage"]["degraded"], false);
-
-    // The annotation reaches the record, and says what decided it — which is
-    // checkable against the image in a way a probability never was. *Which*
-    // label a given image earns is gated by the eval harness in
-    // `argos_classify`, against a corpus built for it; asserting a particular
-    // one here would tie the plumbing test to one fixture's statistics.
-    let artifact = &manifest["artifacts"][0];
-    let label = artifact["triage_label"].as_str().expect("a label");
-    let decided = artifact["triage_decided_by"].as_str().expect("a reason");
-    assert!(
-        ["photograph", "synthetic-asset", "ambiguous"].contains(&label),
-        "unknown label {label}"
-    );
+    // Which label a picture gets is for the tests of the rules.
+    let record = &artifacts(&manifest)[0];
+    let word = |field: &str| record[field].as_str().expect("a word");
+    let label = word("triage_label");
+    assert!(["photograph", "synthetic-asset", "ambiguous"].contains(&label));
     assert_eq!(
         label == "ambiguous",
-        decided == "inconclusive",
-        "an unclear label and an unclear reason go together: {label} / {decided}"
+        word("triage_decided_by") == "inconclusive"
     );
-    assert!(
-        artifact["perceptual_hash"].as_str().is_some_and(|hash| {
-            hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
-        }),
-        "the perceptual hash must be recorded as 16 hex digits"
-    );
-    // The recovered bytes are untouched by any of it.
-    assert_eq!(
-        std::fs::read(out.join("000000.jpg")).expect("artifact"),
-        photo
-    );
+    let hash = word("perceptual_hash");
+    assert_eq!(hash.len(), 16);
+    assert!(hash.chars().all(|digit| digit.is_ascii_hexdigit()));
 }
 
+/// Labels and previews are made in one pass over the pictures, and each can be
+/// had without the other.
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn disabling_triage_removes_the_labels_and_nothing_else() {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE02);
-    let disk = Disk::noisy(1024 * 1024, 0x5EED_0002)
-        .with(10_000, &photo)
-        .into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-
-    let manifests: Vec<serde_json::Value> = [true, false]
-        .into_iter()
-        .map(|triage| {
-            let out = dir.path().join(if triage { "with" } else { "without" });
-            let mut command = Command::new(env!("CARGO_BIN_EXE_argos"));
-            command.arg("scan").arg(&image).arg("--out").arg(&out);
-            if !triage {
-                command.arg("--no-triage");
-            }
-            let output = command.output().expect("run argos scan");
-            assert!(output.status.success());
-            assert_eq!(
-                std::fs::read(out.join("000000.jpg")).expect("artifact"),
-                photo,
-                "the recovered bytes must not depend on whether triage ran"
-            );
-            serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-                .expect("valid json")
-        })
-        .collect();
-
-    let (with, without) = (&manifests[0], &manifests[1]);
-    assert_eq!(
-        with["artifacts"].as_array().map(Vec::len),
-        without["artifacts"].as_array().map(Vec::len),
-        "triage must not change how many artifacts are reported"
-    );
-    assert_eq!(
-        with["artifacts"][0]["sha256"], without["artifacts"][0]["sha256"],
-        "triage must not change what was recovered"
-    );
-    assert!(with["artifacts"][0]["triage_label"].is_string());
-    assert!(
-        without["artifacts"][0]["triage_label"].is_null(),
-        "a scan without triage carries no label"
-    );
-    assert_eq!(without["triage"]["status"], "disabled");
-    assert_eq!(without["triage"]["disabled_reason"], "not requested");
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn listing_devices_needs_no_privileges_and_never_fails() {
-    // Enumeration is what a user runs before deciding what to scan, so it has
-    // to work unprivileged on every platform. A machine that publishes no
-    // device list says so and still exits successfully — the user can always
-    // name a path.
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("devices")
-        .output()
-        .expect("run argos devices");
-    assert!(
-        output.status.success(),
-        "listing devices failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn scanning_an_image_file_warns_about_nothing() {
-    // The mount and partition warnings exist for real media. An image file is
-    // a snapshot nothing else is writing to, so a scan of one must stay
-    // silent — a warning that fires on everything trains users to ignore it.
-    let jpeg = Jpeg::new().build();
-    let disk = Disk::filled(256 * 1024).with(4096, &jpeg).into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(dir.path().join("recovered"))
-        .output()
-        .expect("run argos scan");
-    assert!(output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        !stdout.contains("warning"),
-        "an image-file scan warned about something: {stdout}"
-    );
-}
-
-/// Fields of the manifest that describe *what was recovered from where*.
-///
-/// Deliberately not the whole manifest. A manifest also records where the run
-/// wrote, what version produced it and what it labelled — none of which is the
-/// claim under test. What must not differ is the recovery: the same bytes, at
-/// the same offsets, at the same confidence tier, in the same order.
-fn provenance_digest(manifest: &serde_json::Value) -> String {
-    use sha2::{Digest as _, Sha256};
-
-    let mut hasher = Sha256::new();
-    let artifacts = manifest["artifacts"]
-        .as_array()
-        .expect("the manifest lists artifacts");
-    for artifact in artifacts {
-        for field in ["name", "stage", "format", "confidence", "sha256", "length"] {
-            hasher.update(artifact[field].to_string().as_bytes());
+fn labels_and_previews_come_when_asked_for_and_change_nothing_else() {
+    let sessions = [
+        (true, false, &[][..]),
+        (false, false, &["--no-triage"]),
+        (false, true, &["--no-triage", "--previews"]),
+    ]
+    .map(|(labels, previews, settings)| {
+        let (case, session) = scanned(settings);
+        let manifest = manifest_of(&session);
+        let triage = &manifest["triage"];
+        if labels {
+            assert_eq!(triage["status"], "scored");
+        } else {
+            assert_eq!(triage["status"], "disabled");
+            assert_eq!(triage["disabled_reason"], "not requested");
         }
-        for extent in artifact["extents"]
-            .as_array()
-            .expect("every artifact records its extents")
-        {
-            hasher.update(extent["offset"].to_string().as_bytes());
-            hasher.update(extent["length"].to_string().as_bytes());
+        assert_eq!(session.join("previews").exists(), previews);
+        assert_eq!(artifacts(&manifest).len(), 2);
+        for record in artifacts(&manifest) {
+            assert_eq!(record["triage_label"].is_string(), labels);
+            assert_eq!(record["preview"].is_string(), previews);
         }
+        let recovered = ["000000.jpg", "000001.png"].map(|name| read(session.join(name)));
+        let facts: Vec<Value> = artifacts(&manifest)
+            .iter()
+            .flat_map(|record| {
+                ["sha256", "length", "confidence", "stage", "extents"]
+                    .map(|field| record[field].clone())
+            })
+            .collect();
+        drop(case);
+        (recovered, facts)
+    });
+
+    assert_eq!(sessions[0], sessions[1]);
+    assert_eq!(sessions[0], sessions[2]);
+}
+
+#[test]
+fn a_preview_is_written_per_artifact_and_named_by_its_hash() {
+    let (_case, session) = scanned(&["--previews"]);
+
+    for record in artifacts(&manifest_of(&session)) {
+        let sha256 = record["sha256"].as_str().expect("a hash");
+        assert_eq!(record["preview"], format!("previews/{sha256}.jpg"));
+
+        let preview = read(session.join("previews").join(format!("{sha256}.jpg")));
+        assert!(preview.starts_with(&[0xFF, 0xD8]), "no JPEG");
+        assert!(preview.len() < 64 * 1024, "{} bytes", preview.len());
     }
-    hasher.update(manifest["rejected_candidates"].to_string().as_bytes());
-    hasher.update(manifest["scan_state"].to_string().as_bytes());
-    argos_core::ports::Digest::new(hasher.finalize().into()).to_string()
 }
 
+/// Recovered and recorded as it lay there, with nothing to show.
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn the_recovery_is_identical_on_every_platform() {
-    // The exit criterion of the multi-OS phase, mechanised. This same constant
-    // is checked by the Linux, Windows and macOS legs of the CI matrix, so a
-    // HAL or path-handling difference that changed what a scan recovers fails
-    // on the platform that changed it — rather than being noticed months later
-    // by an examiner comparing two reports.
-    const RECORDED: &str = "5adacb28911f9ceddbd717439fad208cd1e4f4e9c398ddb01562b53e034e55b4";
+fn an_artifact_that_does_not_decode_is_reported_without_a_preview() {
+    let photograph = Jpeg::new().without_tables().build();
+    let case = Case::of(Disk::filled(512 * 1024).with(10_000, &photograph));
 
-    let mut disk = argos_carve::fixture::Disk::noisy(512 * 1024, 0x9E7A_0001);
-    disk = disk.with(4096, &Jpeg::new().build());
-    disk = disk.with(120_000, &png(24, 18));
-    disk = disk.with(
-        300_000,
-        &argos_carve::fixture::photo_jpeg(96, 72, 0x9E7A_0002),
-    );
+    run(case.scan("out").arg("--previews"));
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
-    let out = dir.path().join("recovered");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&out)
-        .args(["--jobs", "2"])
-        // The floor is off: this fixture's images are deliberately tiny, and
-        // what is being pinned here is the recovery, not the write policy.
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        output.status.success(),
-        "scan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    assert!(
-        !manifest["artifacts"]
-            .as_array()
-            .expect("artifacts")
-            .is_empty(),
-        "the fixture must recover something for this to mean anything"
-    );
-
-    let digest = provenance_digest(&manifest);
-    assert_eq!(
-        digest, RECORDED,
-        "this platform recovered something different from the recorded result. The fixture is \
-         deterministic and the recovery must be too: a difference here is a real difference in \
-         what an examiner would be shown on one operating system versus another"
-    );
+    let manifest = manifest_of(&case.at("out"));
+    assert_eq!(artifacts(&manifest).len(), 1);
+    assert_eq!(artifacts(&manifest)[0].get("preview"), None);
+    assert_eq!(read(case.at("out/000000.jpg")), photograph);
 }
 
+/// A used disk holds mostly small copies of pictures. What is left out is still
+/// on record, with all it takes to find it again.
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn an_image_below_the_size_floor_is_recorded_and_not_written() {
-    // What a used disk is mostly made of: small derived images. The floor is
-    // the only thing about them that is not a matter of opinion, so it is what
-    // decides — and the decision costs no evidence, because the record stays.
-    let small = argos_carve::fixture::photo_jpeg(96, 72, 0x5EED_0003);
-    let large = argos_carve::fixture::photo_jpeg(640, 480, 0x5EED_0004);
-    let disk = Disk::noisy(4 * 1024 * 1024, 0x5EED_0002)
-        .with(20_000, &small)
-        .with(600_000, &large)
-        .into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-
-    let run = |out: &std::path::Path, floor: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_argos"))
-            .arg("scan")
-            .arg(&image)
-            .arg("--out")
-            .arg(out)
-            .args(["--min-long-side", floor])
-            .output()
-            .expect("run argos scan");
-        assert!(
-            output.status.success(),
-            "scan failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(
-            &std::fs::read(out.join("manifest.json")).expect("manifest"),
-        )
-        .expect("valid json")
-    };
-
-    let kept = dir.path().join("kept");
-    let floored = dir.path().join("floored");
-    let all = run(&kept, "0");
-    let some = run(&floored, "300");
-
-    let all_records = all["artifacts"].as_array().expect("artifacts");
-    let some_records = some["artifacts"].as_array().expect("artifacts");
-    assert!(
-        all_records.len() >= 2,
-        "the fixture must recover both images: {all_records:?}"
-    );
-    assert_eq!(
-        all_records.len(),
-        some_records.len(),
-        "a floor must not change how many artifacts are accounted for"
+    let case = Case::of(
+        Disk::noisy(4 << 20, 0x5EED_0002)
+            .with(20_000, &photo_jpeg(96, 72, 0x5EED_0003))
+            .with(600_000, &photo_jpeg(640, 480, 0x5EED_0004)),
     );
 
-    // Every record carries the picture's size, which is what lets a reader
-    // tell a photograph from a cache entry without opening a file.
-    for record in all_records {
-        assert!(
-            record["width"].as_u64().is_some() && record["height"].as_u64().is_some(),
-            "an artifact that decoded records its dimensions: {record}"
-        );
+    let sessions = ["0", "300"].map(|floor| {
+        run(&mut case.scan_above(floor, floor));
+        manifest_of(&case.at(floor))
+    });
+
+    let [all, some] = sessions.each_ref().map(artifacts);
+    assert_eq!((all.len(), some.len()), (2, 2));
+    let frame = |record: &Value| (record["width"].as_u64(), record["height"].as_u64());
+    for (small, large) in [(&all[0], &all[1]), (&some[0], &some[1])] {
+        assert_eq!(frame(small), (Some(96), Some(72)));
+        assert_eq!(frame(large), (Some(640), Some(480)));
+        assert_eq!(large["written"], true);
     }
+    assert_eq!(all[0]["written"], true);
 
-    let omitted: Vec<&serde_json::Value> = some_records
-        .iter()
-        .filter(|record| record["written"] == serde_json::json!(false))
-        .collect();
-    assert_eq!(
-        omitted.len(),
-        1,
-        "only the image under the floor should be left unwritten: {omitted:?}"
-    );
-    let record = omitted[0];
-    assert_eq!(record["width"], 96);
-    assert_eq!(record["height"], 72);
-    assert_eq!(record["omitted_because"], "below-size-floor");
-    assert!(
-        record["name"].is_null(),
-        "an unwritten artifact names no file"
-    );
-
-    // Everything that makes the artifact findable again is still there.
-    assert!(
-        record["sha256"]
-            .as_str()
-            .is_some_and(|hash| hash.len() == 64)
-    );
-    assert!(!record["extents"].as_array().expect("extents").is_empty());
-    assert!(record["length"].as_u64().is_some_and(|length| length > 0));
-
-    // The one above the floor was written in both runs.
-    let written: Vec<&serde_json::Value> = some_records
-        .iter()
-        .filter(|record| record["written"] == serde_json::json!(true))
-        .collect();
-    assert!(
-        written.iter().any(|record| record["width"] == 640),
-        "the 640x480 image belongs in the directory: {written:?}"
-    );
+    let left_out = &some[0];
+    assert_eq!(left_out["written"], false);
+    assert_eq!(left_out["omitted_because"], "below-size-floor");
+    assert_eq!(left_out["name"], Value::Null);
+    for field in ["sha256", "length", "extents"] {
+        assert_eq!(left_out[field], all[0][field], "{field}");
+    }
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
-fn a_batch_of_photographs_can_be_exported_by_camera_and_date() {
-    // The question a person actually has after a scan of a used disk: not
-    // "which artifact has hash 4f2c…" but "which of these hundreds of
-    // thousands are the ones I lost". A camera and a year answer it; an offset
-    // and a byte count do not.
-    let lost_first = Jpeg::new()
-        .with_capture(
-            "NIKON CORPORATION",
-            "NIKON D80",
-            "2009:07:14 16:22:05",
-            (3872, 2592),
-        )
-        .with_entropy_bytes(3000)
-        .build();
-    let lost_second = Jpeg::new()
-        .with_capture(
-            "NIKON CORPORATION",
-            "NIKON D80",
-            "2009:07:14 16:31:40",
-            (3872, 2592),
-        )
-        .with_entropy_bytes(3100)
-        .build();
-    let unrelated = Jpeg::new()
-        .with_capture("Apple", "iPhone 12", "2021:03:02 11:00:00", (4032, 3024))
-        .with_entropy_bytes(3200)
-        .build();
-
-    let disk = Disk::filled(1024 * 1024)
-        .with(10_000, &lost_first)
-        .with(200_000, &lost_second)
-        .with(600_000, &unrelated)
-        .into_bytes();
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &disk).expect("write fixture disk");
-    let out = dir.path().join("recovered");
-
-    let scan = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&out)
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        scan.status.success(),
-        "scan failed: {}",
-        String::from_utf8_lossy(&scan.stderr)
-    );
-
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    assert_eq!(manifest["artifacts"][0]["camera_model"], "NIKON D80");
-    assert_eq!(manifest["artifacts"][0]["taken"], "2009:07:14 16:22:05");
-
-    let exported = dir.path().join("the-batch");
-    let export = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("export")
-        .args(["--from".as_ref(), out.as_os_str()])
-        .args(["--to".as_ref(), exported.as_os_str()])
-        .args(["--camera", "nikon"])
-        .args(["--taken-from", "2009"])
-        .args(["--taken-until", "2009"])
-        .output()
-        .expect("run argos export");
-    assert!(
-        export.status.success(),
-        "export failed: {}",
-        String::from_utf8_lossy(&export.stderr)
-    );
-
-    let taken: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(exported.join("manifest.json")).expect("exported manifest"),
-    )
-    .expect("valid json");
-    let models: Vec<&str> = taken["artifacts"]
-        .as_array()
-        .expect("artifacts")
-        .iter()
-        .map(|record| record["camera_model"].as_str().unwrap_or_default())
-        .collect();
-    assert_eq!(
-        models,
-        ["NIKON D80", "NIKON D80"],
-        "the export must hold that camera's pictures from that year, and only those"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the compiled binary")]
 fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
-    // A scan of a large disk spends its hours sweeping the surface and driving
-    // every signature hit through a state machine, and both establish the same
-    // fragmentation points every time. Recording them is what lets a longer
-    // budget or a lower floor be tried in minutes.
-    //
-    // The first run is given a floor no photograph on this disk clears, so its
-    // search skips the fragmented image entirely. The second run lowers the
-    // floor and finds it — from the manifest, with the sweep never repeated.
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0x5E55_1000_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let layout =
-        argos_carve::fixture::fragmented(512 * block, &photo, &[8 * block, 40 * block], block);
+    let photograph = photo_jpeg(320, 240, 0x5E55_1000_0000_0001);
+    let pieces = [8 * BLOCK, 40 * BLOCK];
+    let layout = fragmented(512 * BLOCK, &photograph, &pieces, BLOCK);
+    let case = Case::of(Disk::filled(layout.disk.len()).with(0, &layout.disk));
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let image = dir.path().join("fixture.img");
-    std::fs::write(&image, &layout.disk).expect("write fixture disk");
-    let first = dir.path().join("first");
+    // Under this floor nothing here is worth putting together.
+    let first = case.at("first");
+    run(&mut case.scan_above("4000", "first"));
+    let manifest = manifest_of(&first);
+    assert_eq!(artifacts(&manifest).len(), 0);
+    assert_eq!(manifest["fragmentation"][0]["offset"], 8 * BLOCK as u64);
 
-    let scan = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("scan")
-        .arg(&image)
-        .arg("--out")
-        .arg(&first)
-        .args(["--min-long-side", "4000"])
-        .output()
-        .expect("run argos scan");
-    assert!(
-        scan.status.success(),
-        "scan failed: {}",
-        String::from_utf8_lossy(&scan.stderr)
-    );
+    let again = |out: &Path| {
+        let mut again = argos("reassemble");
+        again.arg("--from").arg(&first).arg(case.image());
+        again.arg("--out").arg(out).args(["--min-long-side", "0"]);
+        again
+    };
+    refusal(&mut again(&first));
 
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(first.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    let points = manifest["fragmentation"]
-        .as_array()
-        .expect("the manifest must record where the search could be picked up");
-    assert!(!points.is_empty());
-    assert_eq!(points[0]["offset"], (8 * block) as u64);
+    let second = case.at("second");
+    run(&mut again(&second));
+    assert_eq!(read(second.join("000000.jpg")), photograph);
+    let manifest = manifest_of(&second);
+    assert_eq!(manifest["coverage"]["bytes_swept"], 0);
+    let record = &artifacts(&manifest)[0];
+    assert_eq!(record["confidence"], "reassembled");
+    assert_eq!(record["extents"].as_array().map(Vec::len), Some(2));
+}
 
-    let second = dir.path().join("second");
-    let again = Command::new(env!("CARGO_BIN_EXE_argos"))
-        .arg("reassemble")
-        .args(["--from".as_ref(), first.as_os_str()])
-        .arg(&image)
-        .args(["--out".as_ref(), second.as_os_str()])
-        .args(["--min-long-side", "0"])
-        .output()
-        .expect("run argos reassemble");
-    assert!(
-        again.status.success(),
-        "reassemble failed: {}",
-        String::from_utf8_lossy(&again.stderr)
-    );
+/// During a scan or without one, and never among the files the medium held.
+#[test]
+fn a_photograph_lends_its_header_to_a_fragment_that_lost_its_own() {
+    let photograph = photo_jpeg_with_restarts(1024, 768, 0x6E4F, 2);
+    let fragment = &photograph[photograph.len() / 2..];
+    let case = Case::of(Disk::noisy(4 << 20, 0x6E50).with(1 << 20, fragment));
+    let reference = case.at("reference.jpg");
+    std::fs::write(&reference, &photograph).expect("room for a reference");
 
-    let recovered = std::fs::read(second.join("000000.jpg")).expect("the reassembled photograph");
+    run(case.scan("scan").arg("--reference").arg(&reference));
+    let mut graft = argos("graft");
+    graft.arg(case.image()).arg("--reference").arg(&reference);
+    let (printed, _) = run(graft.arg("--out").arg(case.at("alone")));
+
+    let pictures = contents(&case.at("alone"));
+    assert!(!pictures.is_empty(), "{printed}");
+    assert_eq!(contents(&case.at("scan/grafted")), pictures);
+    assert_eq!(artifacts(&manifest_of(&case.at("scan"))).len(), 0);
+    assert!(printed.contains("not files the medium held"), "{printed}");
+}
+
+#[test]
+fn report_reads_back_every_artifact_the_scan_recorded() {
+    let (_case, session) = scanned(&["--previews"]);
+
+    let (printed, _) = run(argos("report").arg(&session));
+
+    for line in [
+        "recorded  2 artifacts, 2 of them written",
+        "000000.jpg",
+        "000001.png",
+        "+preview",
+    ] {
+        assert!(printed.contains(line), "no {line:?} in:\n{printed}");
+    }
+}
+
+#[test]
+fn export_copies_what_was_selected_and_nothing_else() {
+    let (case, session) = scanned(&["--previews"]);
+    let manifest = manifest_of(&session);
+    let wanted = artifacts(&manifest)[0]["sha256"].as_str().expect("a hash");
+    let to = case.at("exported");
+
+    // The beginning of a hash names an artifact, when it is long enough.
+    refusal(export(&session, &to).args(["--sha256", &wanted[..3]]));
+    run(export(&session, &to).args(["--sha256", &wanted[..12]]));
+
     assert_eq!(
-        recovered, photo,
-        "a resumed search must land on the planted bytes exactly, as a scan's would"
+        read(to.join("000000.jpg")),
+        read(session.join("000000.jpg"))
     );
-    let resumed: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(second.join("manifest.json")).expect("manifest"))
-            .expect("valid json");
-    assert_eq!(resumed["artifacts"][0]["confidence"], "reassembled");
-    assert_eq!(
-        resumed["artifacts"][0]["extents"].as_array().map(Vec::len),
-        Some(2)
+    assert!(!to.join("000001.png").exists());
+    assert!(to.join("previews").join(format!("{wanted}.jpg")).is_file());
+    let exported = manifest_of(&to);
+    assert_eq!(artifacts(&exported), &artifacts(&manifest)[..1]);
+    assert_eq!(exported["source"], manifest["source"]);
+}
+
+/// Which of hundreds of thousands are the ones that were lost: a camera and a
+/// year tell, an offset does not.
+#[test]
+fn a_batch_of_photographs_can_be_exported_by_camera_and_date() {
+    let photograph = |bytes, make, model, taken| {
+        Jpeg::new()
+            .with_capture(make, model, taken, (3872, 2592))
+            .with_entropy_bytes(bytes)
+            .build()
+    };
+    let nikon = |bytes, taken| photograph(bytes, "NIKON CORPORATION", "NIKON D80", taken);
+    let case = Case::of(
+        Disk::filled(1 << 20)
+            .with(10_000, &nikon(3000, "2009:07:14 16:22:05"))
+            .with(200_000, &nikon(3100, "2009:07:14 16:31:40"))
+            .with(400_000, &nikon(3200, "2012:01:01 10:00:00"))
+            .with(
+                600_000,
+                &photograph(3300, "Apple", "iPhone 12", "2009:07:14 11:00:00"),
+            ),
     );
+    run(&mut case.scan("out"));
+    let session = manifest_of(&case.at("out"));
+    assert_eq!(artifacts(&session)[0]["camera_model"], "NIKON D80");
+    assert_eq!(artifacts(&session)[0]["taken"], "2009:07:14 16:22:05");
+
+    let batch = case.at("batch");
+    run(export(&case.at("out"), &batch).args([
+        "--camera",
+        "nikon",
+        "--taken-from",
+        "2009",
+        "--taken-until",
+        "2009",
+    ]));
+
+    assert_eq!(artifacts(&manifest_of(&batch)), &artifacts(&session)[..2]);
+}
+
+#[test]
+fn export_refuses_an_artifact_whose_bytes_changed_since_the_scan() {
+    let (case, session) = scanned(&[]);
+    let mut altered = read(session.join("000000.jpg"));
+    altered[100] ^= 0xFF;
+    std::fs::write(session.join("000000.jpg"), &altered).expect("room for the change");
+    let to = case.at("exported");
+
+    let (printed, _) = refusal(&mut export(&session, &to));
+
+    assert!(printed.contains("refused   000000.jpg"), "{printed}");
+    assert!(!to.join("000000.jpg").exists());
+    // One damaged file does not deny the others.
+    assert!(to.join("000001.png").is_file());
+    assert_eq!(artifacts(&manifest_of(&to)).len(), 1);
+}
+
+/// Anybody can edit a manifest, and a session can come from somebody else.
+#[test]
+fn export_writes_nothing_outside_its_destination() {
+    let (case, session) = scanned(&["--previews"]);
+    let genuine = manifest_of(&session);
+    std::fs::create_dir(case.at("kept")).expect("a new folder");
+    let (to, neighbour) = (case.at("kept/exported"), case.at("kept/mine.jpg"));
+
+    for field in ["name", "preview"] {
+        for outside in ["../mine.jpg", neighbour.to_str().expect("a name in UTF-8")] {
+            std::fs::write(case.at("mine.jpg"), "planted").expect("room for a file");
+            std::fs::write(&neighbour, "a file of the user").expect("room for a file");
+            let mut edited = genuine.clone();
+            edited["artifacts"][0][field] = outside.into();
+            std::fs::write(session.join("manifest.json"), edited.to_string())
+                .expect("room for the manifest");
+
+            refusal(&mut export(&session, &to));
+
+            assert_eq!(read(&neighbour), b"a file of the user", "{field} {outside}");
+            assert!(!to.exists(), "a refused export copies nothing");
+        }
+    }
+}
+
+/// The first run may hold the only copy left of a picture, and every run gives
+/// its files the same names.
+#[test]
+fn nothing_writes_over_the_results_of_an_earlier_run() {
+    let (case, session) = scanned(&[]);
+    // Pictures somebody moved out of a session, without its manifest.
+    let sorted = case.at("sorted");
+    std::fs::create_dir(&sorted).expect("a new folder");
+    std::fs::copy(session.join("000000.jpg"), sorted.join("000123.jpg")).expect("room for it");
+    let before = (contents(&session), contents(&sorted));
+
+    for (name, used) in [("session", &session), ("sorted", &sorted)] {
+        for mut command in [case.scan(name), export(&session, used)] {
+            let (_, reason) = refusal(&mut command);
+            assert!(reason.contains("earlier run"), "{reason}");
+        }
+    }
+    assert_eq!((contents(&session), contents(&sorted)), before);
+
+    // A folder that holds something else is as good as an empty one.
+    std::fs::create_dir(case.at("mixed")).expect("a new folder");
+    std::fs::write(case.at("mixed/20240101.old.txt"), "notes").expect("room for a file");
+    run(&mut case.scan("mixed"));
+}
+
+/// A medium with every kind of thing a scan can bring back, each at its place.
+fn everything() -> Disk {
+    let piece = |image: &[u8], pieces: usize| {
+        let length = image.len() / pieces / BLOCK * BLOCK;
+        assert!(length > 0, "a piece has to fill a block");
+        length
+    };
+    let dated = Jpeg::new()
+        .with_entropy_bytes(3072)
+        .with_capture("Argos", "Fixture One", "2016:07:04 11:22:33", (1600, 1200))
+        .build();
+    let with_thumbnail = Jpeg::new()
+        .with_entropy_bytes(4096)
+        .with_exif_thumbnail(&Jpeg::new().with_entropy_bytes(512).build())
+        .build();
+    let in_two = photo_jpeg(640, 480, 0x51);
+    let two = piece(&in_two, 2);
+    let in_three = photo_jpeg(800, 600, 0x77);
+    let three = piece(&in_three, 3);
+
+    Disk::noisy(8 << 20, 0x5EED_0005)
+        .with(0x01_0000, &Jpeg::new().without_tables().build())
+        .with(0x08_0000, &dated)
+        .with(0x10_0000, &with_thumbnail)
+        .with(0x18_0000, &png(64, 48))
+        .with(0x20_0000, &in_two[..two])
+        .with(0x28_0000, &in_two[two..])
+        .with(0x30_0000, &in_three[..three])
+        .with(0x38_0000, &in_three[three..2 * three])
+        .with(0x3A_0000, &in_three[2 * three..])
+        // The rest of this one was written over.
+        .with(
+            0x40_0000,
+            &truncated(&photo_jpeg(640, 480, 0x93), 2 * BLOCK),
+        )
+        .with(0x48_0000, &icon_png(32, 7))
+}
+
+/// The whole manifest of one scan, held to a recording.
+///
+/// Whether a recovery is right is for other tests. This one tells a change of
+/// the code from a change of what comes back, and one operating system from
+/// another, because all of them are held to the same file.
+/// `ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded` records it
+/// again, when the change is the point: every line of the difference is a
+/// statement about what a person gets back.
+#[test]
+fn a_scan_brings_back_what_was_recorded() {
+    let case = Case::of(everything());
+    // Neither the number of processors nor a clock has a say in it.
+    run(case
+        .scan("out")
+        .args(["--jobs", "1", "--reassembly-budget", "0", "--previews"]));
+
+    let mut manifest = manifest_of(&case.at("out"));
+    let fields = manifest.as_object_mut().expect("an object");
+    fields.remove("tool_version").expect("a version");
+    fields.remove("source").expect("where the medium was");
+
+    if std::env::var_os("ARGOS_UPDATE_SNAPSHOT").is_some() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/manifest.snapshot.json");
+        let text = serde_json::to_string_pretty(&manifest).expect("JSON");
+        std::fs::write(path, text + "\n").expect("a file to record into");
+        return;
+    }
+    let recorded: Value =
+        serde_json::from_str(include_str!("manifest.snapshot.json")).expect("JSON");
+    assert_eq!(manifest, recorded);
 }

@@ -1,6 +1,6 @@
 ---
 name: argos-ondisk-parsing
-description: Use BEFORE writing or reviewing any parser of on-disk structures — partition tables, filesystem metadata (MFT records, superblocks, inodes, dirents, APFS objects), or file-format structures (JPEG segments, PNG chunks) — and before adding a fuzz target or a parser fixture. Covers A-PARSER-SAFE, A-BOUNDED-ALLOC, A-FUZZ-EVERY-PARSER, A-FIXTURE-BUILDER.
+description: Use BEFORE writing or reviewing any parser of on-disk structures — partition tables, filesystem metadata (MFT records, superblocks, inodes, dirents, APFS objects), or file-format structures (JPEG segments, PNG chunks) — and before adding a reader to the hostile-input test or a parser fixture. Covers A-PARSER-SAFE, A-BOUNDED-ALLOC, A-HOSTILE-EVERY-PARSER, A-FIXTURE-BUILDER.
 ---
 
 # On-disk structure parsing
@@ -14,8 +14,8 @@ are built.
 
 - `A-PARSER-SAFE` — parsers contain zero `unsafe`. Fixed layouts are decoded with explicit
   checked reads (`u32::from_le_bytes` over `get(..)` slices), never by casting bytes to a
-  `#[repr(C)]` struct. A helper "cursor over `&[u8]` returning `Result`" pattern per crate keeps
-  this terse; write offsets once, as named constants with the on-disk meaning documented
+  `#[repr(C)]` struct. The checked reads at the top of `argos_engine/src/fs.rs` keep this terse, and
+  every reader uses them; write offsets once, as named constants with the on-disk meaning documented
   (`M-DOCUMENTED-MAGIC`).
 - `A-BOUNDED-ALLOC` — a parser's memory use is bounded by named constants derived from the format
   specification, independent of any value read from the medium.
@@ -23,11 +23,12 @@ are built.
   the scan continues), and bug (panic per `M-PANIC-ON-BUG`, with values). Corruption is the
   expected condition; reaching for a panic in a parser is almost always wrong.
 
-## Every parser is fuzzed and fixtured
+## Every parser is tried on damaged input and fixtured
 
-- `A-FUZZ-EVERY-PARSER` — each parser entry point ships a `cargo-fuzz` target in the crate's
-  `fuzz/` directory the day it lands, not later. The target feeds raw bytes straight into the
-  entry point; any panic, OOM or timeout is a bug by definition.
+- `A-HOSTILE-EVERY-PARSER` — each parser entry point gets a test in
+  `crates/argos_engine/tests/hostile.rs` the day it lands, not later: the reader, the valid inputs
+  that take it furthest, the checksums over them, and an input that abuses the format's own loops.
+  Any panic, hang, runaway read or memory out of proportion is a bug by definition.
 - `A-FIXTURE-BUILDER` — each parser ships a builder that constructs valid *and* deliberately
   corrupt fixtures (`M-TEST-UTIL`), and its test suite includes corrupt-input cases as
   first-class tests: truncated at every field boundary, overflowing lengths, cyclic references,
@@ -35,5 +36,5 @@ are built.
 
 ## Full rule text
 
-[reference.md](reference.md) — `A-PARSER-SAFE`, `A-BOUNDED-ALLOC`, `A-FUZZ-EVERY-PARSER`,
+[reference.md](reference.md) — `A-PARSER-SAFE`, `A-BOUNDED-ALLOC`, `A-HOSTILE-EVERY-PARSER`,
 `A-FIXTURE-BUILDER`.

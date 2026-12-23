@@ -1,15 +1,13 @@
 <script lang="ts">
   /**
-   * The base layout, and the only structure this application has.
+   * The window: one screen and one button.
    *
-   * One screen, three blocks and one button: choose a drive, choose where the
-   * pictures go, watch what happens. There are no other views and no navigation,
-   * because there is nothing else the tool does — everything a scan produces
-   * lands in the destination folder, and the manifest beside it is the record.
+   * Choose a drive, what to do with it and where the result goes, then watch.
+   * There is no other view, because the tool does nothing else: what a scan
+   * recovers is in the destination folder, with the manifest beside it.
    *
-   * A theme contributes values for the tokens this markup reads and nothing
-   * else: no component here is ever swapped, so switching a theme costs
-   * nothing and loses nothing, including mid-scan.
+   * A theme gives values to the tokens this markup reads and swaps no
+   * component, so changing it in the middle of a scan loses nothing.
    */
   import { onMount, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -17,75 +15,98 @@
 
   import type { Device } from '../lib/dto';
   import * as ipc from '../lib/ipc';
-  import { session, subscribe } from '../lib/session.svelte';
-  import { settings } from '../lib/settings.svelte';
-  import { active, apply, remembered } from '../themes/active.svelte';
+  import { session, type Job } from '../lib/session.svelte';
+  import * as settings from '../lib/settings.svelte';
+  import * as themes from '../themes/index.svelte';
+  import Activity from './Activity.svelte';
+  import Button from './Button.svelte';
+  import Caption from './Caption.svelte';
+  import Destination from './Destination.svelte';
+  import Dialog from './Dialog.svelte';
+  import DriveTable from './DriveTable.svelte';
+  import JobChoice from './JobChoice.svelte';
+  import SettingsDialog from './SettingsDialog.svelte';
 
-  import TitleBar from './parts/TitleBar.svelte';
-  import DriveTable from './parts/DriveTable.svelte';
-  import JobChoice, { type Job } from './parts/JobChoice.svelte';
-  import Destination from './parts/Destination.svelte';
-  import Activity from './parts/Activity.svelte';
-  import Button from './parts/Button.svelte';
-  import ConfirmDialog from './parts/ConfirmDialog.svelte';
-  import SettingsDialog from './parts/SettingsDialog.svelte';
-
-  /** How often the elapsed clock advances while a scan runs. */
+  /** How often the clock moves while a run is under way. */
   const TICK_MS = 500;
 
-  /** Extensions a raw drive image is usually given. The picker offers any file. */
+  /** What an image of a drive is usually called. The dialog offers any file. */
   const IMAGE_EXTENSIONS = ['img', 'dd', 'raw', 'bin', 'iso'];
 
-  let devices = $state<Device[]>([]);
-  /** Drive images opened in this window, in the order they were. */
-  let images = $state<string[]>([]);
-  let source = $state('');
-  let destination = $state('');
-  let busy = $state(false);
-  /** Whether there is an engine on the other end to ask. */
-  let connected = $state(false);
-  let listing = $state<'reading' | 'failed' | 'read'>('reading');
-  let settingsOpen = $state(false);
-  /**
-   * What the window is asking before a run loses something for good: closing
-   * it, or giving up the writing a cancelled one still has to do.
-   *
-   * Only ever while a run is under way. A window with nothing running closes
-   * on the first press, because there is nothing to lose by closing it.
-   */
-  let asking = $state<'quit' | 'skip' | null>(null);
-  let job = $state<Job>('scan');
-  /** Where each job writes, kept apart so switching does not lose either. */
-  let imagePath = $state('');
+  const frame = getCurrentWindow();
 
-  const target = $derived(job === 'acquire' ? imagePath : destination);
-  /** What a run still needs to be told, asked for one thing at a time. */
+  let devices = $state<Device[]>([]);
+  /** Images opened in this window, in the order they were. */
+  let images = $state<string[]>([]);
+  let listing = $state<'reading' | 'failed' | 'read'>('reading');
+  /** Whether there is an engine to ask. */
+  let connected = $state(false);
+
+  let source = $state('');
+  let job = $state<Job>('scan');
+  /** Where each job writes, apart, so that changing jobs loses neither. */
+  let targets = $state<Record<Job, string>>({ scan: '', acquire: '' });
+
+  /** Whether the system says that this is the window being worked in. */
+  let focused = $state(true);
+  let settingsOpen = $state(false);
+  /** What is being asked before a run loses something for good. */
+  let asking = $state<'quit' | 'skip' | null>(null);
+
+  /** What has to be chosen next, one thing at a time. */
   const missing = $derived.by(() => {
     if (source === '') return 'drive';
-    if (target === '') return job === 'acquire' ? 'copy' : 'folder';
+    if (targets[job] === '') return job === 'acquire' ? 'copy' : 'folder';
     return null;
   });
-  const ready = $derived(connected && missing === null && !busy);
 
   /**
-   * The single button: what it says, what it does, and whether it can be
-   * pressed.
+   * The one button: what it says, whether it can be pressed, and what it does.
    *
-   * Cancel stops the search and lets the run write what the search found: on a
-   * large drive, the hours of reading that came before the press. That writing
-   * is itself a stage worth minutes, so it can be given up too — but it is
-   * asked about first, because it sits where Cancel was and a double press
-   * would otherwise throw away the very thing Cancel promised to keep. A copy
-   * has nothing after its stop, so there its button is spent.
+   * Cancel ends the search, and the run then saves what the search found. That
+   * can take minutes, so it can be given up as well, but only after a question:
+   * the button sits where Cancel was, and a double press would throw away what
+   * Cancel promised to keep. A copy has nothing left to do after its stop.
    */
   const action = $derived.by(() => {
-    if (session.stopping) {
+    const free = !session.busy;
+    if (session.run.stopping) {
       return session.job === 'acquire'
         ? { label: 'Stopping…', enabled: false, press: () => undefined }
-        : { label: 'Skip saving…', enabled: !busy, press: () => (asking = 'skip') };
+        : { label: 'Skip saving…', enabled: free, press: () => (asking = 'skip') };
     }
-    if (session.running) return { label: 'Cancel', enabled: !busy, press: stop };
-    return { label: job === 'acquire' ? 'Copy drive' : 'Start scan', enabled: ready, press: start };
+    if (session.running) return { label: 'Cancel', enabled: free, press: () => session.stop() };
+    return {
+      label: job === 'acquire' ? 'Copy drive' : 'Start scan',
+      enabled: free && connected && missing === null,
+      press: () => session.start(job, source, targets[job]),
+    };
+  });
+
+  const question = $derived.by(() => {
+    if (asking === 'quit') {
+      return {
+        title: 'Close Argos?',
+        text:
+          session.job === 'acquire'
+            ? 'The drive is still being copied. Closing now leaves the file unfinished.'
+            : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.',
+        yes: 'Close anyway',
+        no: 'Keep running',
+        // Asking the window to close would bring this question back.
+        act: () => frame.destroy(),
+      };
+    }
+    if (asking === 'skip') {
+      return {
+        title: 'Skip saving?',
+        text: 'Pictures that were found and not saved yet will be lost. Finding them again means scanning the drive again.',
+        yes: 'Skip saving',
+        no: 'Keep saving',
+        act: () => session.stop(),
+      };
+    }
+    return null;
   });
 
   // A run that ended while the question was up answered it.
@@ -93,196 +114,107 @@
     if (!session.running) asking = null;
   });
 
-  // A finished copy is the thing to scan next, so it joins the list by itself.
+  // A finished copy is what to scan next, so it joins the list by itself.
   $effect(() => {
-    const image = session.acquired?.image;
+    const image = session.run.copy?.image;
     if (image !== undefined) untrack(() => addImage(image));
   });
-
-  /** Takes the job, and shows its own figures while there are none to lose. */
-  function choose(chosen: Job): void {
-    job = chosen;
-    if (session.phase === 'idle') session.job = chosen;
-  }
 
   function addImage(path: string): void {
     if (!images.includes(path)) images.push(path);
   }
 
+  /** Changes the job, and the figures shown while there are none to lose. */
+  function choose(chosen: Job): void {
+    job = chosen;
+    if (session.phase === 'idle') session.job = chosen;
+  }
+
   /**
-   * Reads what this machine has, connecting to the engine first when there is
-   * no connection, so the same button recovers from an engine that would not
-   * start or that stopped.
-   *
-   * The engine runs with the privileges this window already holds, so what is
-   * listed here is what a scan will actually be able to read. A selection that
-   * no longer exists is dropped rather than carried.
+   * Lists the drives, starting the engine when there is none: the same button
+   * recovers from one that would not start and from one that stopped.
    */
   async function refresh(): Promise<void> {
     listing = 'reading';
-    session.problem = '';
+    session.run.problem = '';
     try {
-      if (!connected) await ipc.connect();
-      connected = true;
-      // Whole disks only. A scan of one partition cannot see the partition
-      // table, the space between partitions, or the residue an earlier
-      // filesystem left behind, and this tool exists to read the whole medium.
-      const inventory = await ipc.devices();
-      devices = inventory.devices.filter((device) => device.kind === 'disk');
+      const { devices: found } = connected
+        ? await ipc.devices().catch(reconnect)
+        : await reconnect();
+      // Whole disks only. A partition leaves out the partition table, the space
+      // between partitions and what an earlier filesystem left there.
+      devices = found.filter((device) => device.kind === 'disk');
       listing = 'read';
     } catch (err) {
-      connected = false;
       devices = [];
       listing = 'failed';
-      session.problem = String(err);
+      session.run.problem = String(err);
     }
     if (![...devices.map((device) => device.path), ...images].includes(source)) source = '';
   }
 
-  /** Adds a copy of a drive to the list and chooses it. */
+  async function reconnect() {
+    connected = false;
+    await ipc.connect();
+    connected = true;
+    return ipc.devices();
+  }
+
+  /** Adds an image of a drive to the list and chooses it. */
   async function openImage(): Promise<void> {
     try {
       const picked = await openDialog({
         title: 'Open a drive image',
-        multiple: false,
-        directory: false,
-        defaultPath: (await ipc.invokerHome().catch(() => '')) || undefined,
+        defaultPath: await ipc.home(),
         filters: [
           { name: 'Drive images', extensions: IMAGE_EXTENSIONS },
           { name: 'All files', extensions: ['*'] },
         ],
       });
-      if (typeof picked !== 'string') return;
+      if (picked === null) return;
       addImage(picked);
       source = picked;
     } catch (err) {
-      session.problem = String(err);
-    }
-  }
-
-  async function start(): Promise<void> {
-    busy = true;
-    session.problem = '';
-    session.job = job;
-    session.phase = 'connecting';
-    try {
-      // The settings panel builds this, and it opens on the engine's own
-      // defaults — so a window nobody has touched runs exactly what
-      // `argos scan <source> --out <destination>` runs, and one that has been
-      // touched runs the same scan the equivalent flags would (`A-CLI-FIRST`).
-      // Every field is a field of `ScanRequest`; nothing is decided here.
-      if (job === 'acquire') {
-        // Copying does not scan what it copied. Two jobs, asked for one at a
-        // time, so the person choosing to read a failing disk exactly once is
-        // not then made to read it again by the same button.
-        const copy = await ipc.acquireStart(source, imagePath);
-        session.begin(copy.source, 'acquire');
-        return;
-      }
-      const started = await ipc.scanStart(settings.request(source, destination));
-      session.begin(started.source);
-    } catch (err) {
-      session.problem = String(err);
-      session.phase = 'failed';
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function stop(): Promise<void> {
-    busy = true;
-    // Set before the call, not after it: the engine stops at the next artifact
-    // boundary and the run can go on for a moment afterwards, and a screen
-    // that says nothing in that moment is a screen the user presses again.
-    session.stopping = true;
-    try {
-      await ipc.scanCancel();
-    } catch (err) {
-      session.problem = String(err);
-      session.stopping = false;
-    } finally {
-      busy = false;
-    }
-  }
-
-  /**
-   * Closes for real, having been told to.
-   *
-   * `destroy` rather than `close`: a close is a request, and this window
-   * answers requests with the very dialog that produced this call.
-   */
-  function quit(): void {
-    asking = null;
-    void getCurrentWindow().destroy();
-  }
-
-  /** Gives up the writing a cancelled run still has to do. */
-  function skip(): void {
-    asking = null;
-    void stop();
-  }
-
-  /**
-   * Suspends the run, or lets it carry on.
-   *
-   * Nothing recovered is discarded either way and the medium stays open, so
-   * this is not a smaller Cancel: it is how a scan that runs for hours gives
-   * the machine back without losing the hours. Which way it goes is read from
-   * the engine's own state, never from a flag this window keeps.
-   */
-  async function suspend(): Promise<void> {
-    busy = true;
-    try {
-      await (session.paused ? ipc.scanResume() : ipc.scanPause());
-    } catch (err) {
-      session.problem = String(err);
-    } finally {
-      busy = false;
+      session.run.problem = String(err);
     }
   }
 
   onMount(() => {
-    void remembered().then(apply);
-    // The panel opens on whatever was last chosen. Read once, here, so the
-    // button and the panel cannot disagree about what the next scan will run.
+    void themes.restore();
     void settings.restore();
-
-    let unlisten: (() => void) | undefined;
-    void subscribe().then((stop) => {
-      unlisten = stop;
-    });
-    void refresh();
-
-    // Every way out arrives here: the caption's X, the window menu, Alt+F4.
-    // A recovery is hours of reading a disk that may not survive being read
-    // again, and one stray press must not be able to end it.
-    let unclose: (() => void) | undefined;
-    void getCurrentWindow()
-      .onCloseRequested((event) => {
-        // Left unprevented, the close goes through as it always has: nothing
-        // is running, so there is nothing to lose by letting the window go.
+    const listeners = [
+      ipc.onMessage((message) => session.hear(message)),
+      frame.onFocusChanged(({ payload }) => (focused = payload)),
+      // Every way out comes through here: the caption, the window's menu, the
+      // keyboard. A run is hours of reading a drive that may not survive being
+      // read again, and one stray press must not end it.
+      frame.onCloseRequested((event) => {
         if (!session.running) return;
         event.preventDefault();
         asking = 'quit';
-      })
-      .then((off) => {
-        unclose = off;
-      });
-
-    const tick = setInterval(() => {
-      if (session.phase === 'scanning') session.now = Date.now();
-    }, TICK_MS);
-
+      }),
+    ];
+    void refresh();
+    const clock = setInterval(() => session.tick(), TICK_MS);
     return () => {
-      unlisten?.();
-      unclose?.();
-      clearInterval(tick);
+      clearInterval(clock);
+      for (const listener of listeners) void listener.then((stop) => stop());
     };
   });
 </script>
 
 <div class="window">
-  <TitleBar covered={settingsOpen || asking !== null} />
+  <Caption
+    title="Argos"
+    level="h1"
+    drag
+    inactive={settingsOpen || asking !== null || !focused}
+    buttons={[
+      { icon: 'minimise', label: 'Minimise', press: () => void frame.minimize() },
+      { icon: 'maximise', label: 'Maximise', press: () => void frame.toggleMaximize() },
+      { icon: 'close', label: 'Close', press: () => void frame.close() },
+    ]}
+  />
 
   <main>
     <div class="form">
@@ -293,32 +225,31 @@
         selected={source}
         disabled={session.running}
         onSelect={(path) => (source = path)}
-        onRefresh={() => void refresh()}
-        onOpenImage={() => void openImage()}
+        onRefresh={refresh}
+        onOpenImage={openImage}
         onSettings={() => (settingsOpen = true)}
       />
       <JobChoice {job} disabled={session.running} onChange={choose} />
       <Destination
-        value={target}
+        value={targets[job]}
         kind={job === 'acquire' ? 'file' : 'folder'}
         disabled={session.running}
-        onChange={(path) => (job === 'acquire' ? (imagePath = path) : (destination = path))}
-        onProblem={(reason) => (session.problem = reason)}
+        onChange={(path) => (targets[job] = path)}
+        onProblem={(reason) => (session.run.problem = reason)}
       />
     </div>
 
     <Activity {missing} />
 
     <div class="controls">
-      <!-- Only while there is something to suspend: not once the engine is
-           winding down, and not for a copy, which has no stages to stop
-           between. -->
-      {#if session.running && !session.stopping && session.job === 'scan'}
-        <Button large width="9.4rem" disabled={busy} onclick={suspend}>
-          {session.paused ? 'Resume' : 'Pause'}
+      <!-- Not while the engine is winding down, and not for a copy, which has no
+           stages to stop between. -->
+      {#if session.running && !session.run.stopping && session.job === 'scan'}
+        <Button large width="9.4rem" disabled={session.busy} onclick={() => session.suspend()}>
+          {session.run.paused ? 'Resume' : 'Pause'}
         </Button>
       {/if}
-      <!-- The accent is for starting. Stopping is offered, never urged. -->
+      <!-- The accent is for starting. Stopping is offered and never urged. -->
       <Button
         kind={session.running ? 'ordinary' : 'action'}
         large
@@ -332,50 +263,37 @@
   </main>
 </div>
 
-{#if asking === 'quit'}
-  <ConfirmDialog
-    title="Close Argos?"
-    text={session.job === 'acquire'
-      ? 'The drive is still being copied. Closing now leaves the file unfinished.'
-      : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.'}
-    confirm="Close anyway"
-    keep="Keep running"
-    onConfirm={quit}
-    onKeep={() => (asking = null)}
-  />
-{:else if asking === 'skip'}
-  <ConfirmDialog
-    title="Skip saving?"
-    text="Pictures that were found and not saved yet will be lost. Finding them again means scanning the drive again."
-    confirm="Skip saving"
-    keep="Keep saving"
-    onConfirm={skip}
-    onKeep={() => (asking = null)}
-  />
+{#if question}
+  <Dialog title={question.title} width="32rem" onClose={() => (asking = null)}>
+    <p>{question.text}</p>
+    <div class="answers">
+      <!-- Neither wears the accent, which would recommend it. The safe one has
+           the focus, for whoever dismisses a dialog by reflex. -->
+      <Button
+        onclick={() => {
+          void question.act();
+          asking = null;
+        }}
+      >
+        {question.yes}
+      </Button>
+      <!-- svelte-ignore a11y_autofocus -->
+      <Button autofocus onclick={() => (asking = null)}>{question.no}</Button>
+    </div>
+  </Dialog>
 {/if}
 
 {#if settingsOpen}
-  <SettingsDialog
-    active={active.id}
-    onChoose={(id) => void apply(id)}
-    onClose={() => (settingsOpen = false)}
-  />
+  <SettingsDialog onClose={() => (settingsOpen = false)} />
 {/if}
 
 <style>
   /*
-   * The frame and the layout's scale.
+   * The frame and the measures of the layout. The system draws no decoration:
+   * edge, corner and shadow are these rules.
    *
-   * The system draws no decorations, so the edge, the corner and the shadow
-   * around this application are these rules and nothing else.
-   *
-   * Every measure that dominates the window's height is derived from it, with
-   * a floor and a ceiling, so the blocks shrink together and nothing ever has
-   * to scroll. `vh` rather than a media query because the frame is continuous:
-   * there is no size at which the layout becomes a different layout. These
-   * measures are the layout's, never a theme's — a theme decides colour, edge,
-   * corner, texture and typeface, and a control sits in the same place under
-   * all of them.
+   * What takes up the window's height is derived from it, with a floor and a
+   * ceiling, so that the blocks shrink together and nothing has to scroll.
    */
   .window {
     --block-gap: clamp(0.5rem, 1.45vh, 1.1rem);
@@ -393,13 +311,12 @@
     border: 1px solid var(--window-edge);
     border-radius: var(--window-radius);
     box-shadow: var(--window-shadow);
-    /* The corner has to cut what is inside it, or a pane's own corner would
-       show through the frame's. */
+    /* The frame's corner cuts whatever is inside it. */
     overflow: hidden;
   }
 
-  /* The bright line inside the dark one. Its own element because a theme with
-     no shadow cannot have one appended to `none`. */
+  /* The bright line inside the dark one. An element of its own, because no
+     shadow can be added to a theme's `none`. */
   .window::before {
     content: '';
     position: absolute;
@@ -410,16 +327,13 @@
     box-shadow: inset 0 0 0 1px var(--window-border);
   }
 
-  /* The client area, inside the frame band. On a theme whose frame is a
-     hairline this is the whole window and nothing shows; on one with a wide
-     translucent border it is the sheet the controls sit on, and the band
-     around it is the frame. */
+  /* What the frame goes around. Under a theme whose frame is a line this is
+     the whole window. */
   main {
     flex: 1;
     min-height: 0;
-    /* Nothing here scrolls. The blocks have fixed heights and the activity
-       block takes whatever is left over, so a warning or an error arriving
-       cannot move them. */
+    /* Nothing scrolls. The form's height is fixed and the activity takes what
+       is left, so that a message cannot move anything. */
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -433,14 +347,11 @@
     box-shadow: var(--main-shadow);
   }
 
-  /* Whether choosing what to read and choosing where to write are one sheet or
-     two separate controls is the theme's call, so this carries no appearance
-     of its own beyond what a theme gives it. */
+  /* One sheet or separate controls: a theme decides by filling this or not. */
   .form {
     width: 100%;
     max-width: 70rem;
-    /* Never shrinks. Its height is fixed by the drive table's, and a sheet that
-       gave ground would clip a row rather than hide one. */
+    /* A form that gave ground would cut a row of the table in half. */
     flex: none;
     display: flex;
     flex-direction: column;
@@ -452,9 +363,20 @@
     box-shadow: var(--form-pane-shadow);
   }
 
-  .controls {
+  .controls,
+  .answers {
     display: flex;
     align-items: center;
     gap: var(--space-3);
+  }
+
+  p {
+    margin: 0;
+    max-width: var(--measure);
+  }
+
+  .answers {
+    justify-content: flex-end;
+    margin-top: var(--space-6);
   }
 </style>

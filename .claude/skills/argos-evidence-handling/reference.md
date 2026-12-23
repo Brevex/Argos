@@ -8,7 +8,7 @@ exactly one file, reviewers cite ids. Index: [../../guidelines-index.md](../../g
 <why>the source medium is evidence; a single stray write can destroy it irrecoverably.</why>
 
 Devices and images under analysis are opened read-only at the lowest layer (`O_RDONLY`,
-`GENERIC_READ`), and the abstraction over them — the `BlockSource` port — exposes no write,
+`GENERIC_READ`), and the type that stands for them — `argos_device::Source` — exposes no write,
 truncate, discard or ioctl-passthrough method. There is deliberately nothing to review for
 write-safety, because the capability does not exist in the type system.
 

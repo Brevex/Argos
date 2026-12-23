@@ -7,14 +7,11 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Mocked device core and shared fixtures; production builds cannot reach them.
-test-util = ["argos_core/test-util"]
+# `Source::in_memory`, a disk that exists only in memory. No program can reach it.
+test-util = []
 
-[dependencies]
-argos_core.workspace = true
-
-# The platform HALs. Each OS pulls in only what its own syscalls need; nothing
-# platform-specific reaches the rest of the workspace (`M-OOBE`).
+# Each system pulls in only what its own syscalls need, and nothing specific to
+# one reaches the rest of the workspace (`M-OOBE`).
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

@@ -1,21 +1,17 @@
 //! No write path to a source medium exists, checked rather than reviewed.
 //!
-//! [`BlockSource`](argos_core::ports::BlockSource) has no write, discard or
-//! passthrough method, so a *caller* cannot modify a medium and the compiler is
-//! what says so. That leaves the one thing the port's shape cannot reach: this
-//! crate's own syscall layer, which is where a handle is actually opened. The
-//! three opens there are read-only — `linux.rs` asks for `O_DIRECT` over
-//! `.read(true)`, `macos.rs` for `O_RDONLY`, `windows.rs` for `GENERIC_READ` —
-//! and nothing fails if a fourth is added that is not.
+//! [`Source`](argos_device::Source) can be read and nothing else, so a *caller*
+//! cannot change a medium and the compiler is what says so. That leaves this
+//! crate itself, which is where a disk is opened. It opens one in three places,
+//! all read-only, and nothing would fail if a fourth were not.
 //!
 //! So this reads the crate's own sources and refuses the spellings that grant
 //! write access. It is a floor rather than a proof: a raw `libc::open` handed a
-//! flag integer computed at run time would pass it. What it covers is every way
-//! the three current opens are written, which is how a fourth would be written.
+//! flag computed at run time would pass it. What it covers is every way the
+//! three opens are written, which is how a fourth would be.
 //!
-//! The acquisition *destination* is written outside this crate, by the binary,
-//! which is why the crate can be held to zero rather than to a list of
-//! exceptions.
+//! The image a copy is written to is opened by the program, which is why this
+//! crate can be held to zero rather than to a list of exceptions.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +19,10 @@ use std::path::{Path, PathBuf};
 /// Spellings that grant write access, and what each would do to a medium.
 ///
 /// Comment lines are exempt: a doc comment that says a handle is never opened
-/// `GENERIC_WRITE` is the guarantee being described, not a breach of it.
+/// `GENERIC_WRITE` is the guarantee being described, not a breach of it. So is
+/// a file's test module, which plants its fixtures and is in no program. That
+/// it comes last is a lint (`clippy::items_after_test_module`), so nothing
+/// that ships can hide behind it.
 const FORBIDDEN: &[(&str, &str)] = &[
     (".write(true)", "opens a file for writing"),
     (".append(true)", "opens a file for appending"),
@@ -40,6 +39,9 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("fs::remove", "deletes a file or directory"),
     ("fs::create_dir", "creates a directory"),
 ];
+
+/// How the test module at the end of a file starts.
+const TEST_MODULE: [&str; 2] = ["#[cfg(test)]", "mod tests {"];
 
 /// Every `.rs` file under `dir`, recursively.
 fn sources(dir: &Path) -> Vec<PathBuf> {
@@ -72,7 +74,13 @@ fn no_open_in_this_crate_asks_for_write_access() {
     for file in &files {
         let text = fs::read_to_string(file)
             .unwrap_or_else(|e| panic!("reading {} failed: {e}", file.display()));
-        for (number, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        let shipped = lines.windows(2).position(|pair| pair == TEST_MODULE);
+        for (number, line) in lines
+            .iter()
+            .enumerate()
+            .take(shipped.unwrap_or(lines.len()))
+        {
             if line.trim_start().starts_with("//") {
                 continue;
             }

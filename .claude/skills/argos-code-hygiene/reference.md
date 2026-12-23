@@ -23,10 +23,9 @@ token and configuration key is reachable from at least one of four things:
 Something reachable from none of the four is removed, or the reason it stays is written where it
 lives. "It might be needed later" is not that reason — see `A-NO-SPECULATIVE-SURFACE`.
 
-The fourth item is not a loophole, it is the load-bearing one. `crates/argos_carve/fuzz/` is
-reachable from no binary and no test, and it stays, because `A-FUZZ-EVERY-PARSER` requires it and
-the `fuzz` lane runs it. Reachability is judged by evidence, never by whether a directory looks
-like scaffolding.
+The fourth item is not a loophole, it is the load-bearing one. `benches/` is reachable from no
+binary and no test, and it stays, because `M-HOTPATH` requires it and the `bench` lane runs it.
+Reachability is judged by evidence, never by whether a directory looks like scaffolding.
 
 Two failure shapes this project has actually produced, both of which compiled and passed every
 reviewer:
@@ -66,7 +65,7 @@ What this rule does **not** forbid:
 untouched, because nothing references them and nothing complains.</why>
 
 Removing a capability removes, in the same change, everything that existed only to serve it:
-fixtures, corpora, generators, model files and weights, benchmarks, fuzz targets, dependencies,
+fixtures, corpora, generators, model files and weights, benchmarks, dependencies,
 `[workspace.dependencies]` entries, `.gitignore` rules, CI lanes and documentation sections.
 
 Orphans are the single most common form of accumulation in an agent-built codebase, because each
@@ -84,24 +83,21 @@ feature sits in the root manifest.
 ## Support directories say who runs them (A-SUPPORT-DECLARED) { #A-SUPPORT-DECLARED }
 
 <why>a directory of non-source files is indistinguishable from abandoned scaffolding unless it
-states its purpose, and the cost of guessing wrong is deleting the thing that proves a parser
-survives hostile input.</why>
+states its purpose, and the cost of guessing wrong is deleting the only measurement of what a scan
+costs.</why>
 
-Every directory that holds something other than shipped source — `fuzz/`, `benches/`, `examples/`,
-`corpus/`, fixture and model directories — carries one line, in its own README or in the manifest
-that owns it, saying **what runs it and what it guarantees**:
+Every directory that holds something other than shipped source — `benches/`, `examples/`, fixture
+and model directories — carries one line, in its own README, in the manifest that owns it or at the
+head of its files, saying **what runs it and what it guarantees**:
 
 ```text
-Run by the `fuzz` lane in .github/workflows/ci.yml; proves every parser returns errors on
-hostile input rather than panicking (A-FUZZ-EVERY-PARSER).
+Run by the `bench` lane in .github/workflows/ci.yml; shows what the hot paths cost per byte
+(M-HOTPATH).
 ```
 
 A support directory that no lane runs and no rule requires is not support. It is weight, and it is
-removed under `A-EARNS-ITS-PLACE`.
-
-Corpus directories additionally hold **only authored seeds**. A fuzzer's own output written back
-into the tree is not a seed: it is unbounded, it is named by hash, it carries no intent, and it
-grows without limit. Seeds are produced by a committed generator and named for the case they cover.
+removed under `A-EARNS-ITS-PLACE`. Inputs a test needs are built by a committed builder rather than
+committed themselves: a file of bytes carries no intent, and drifts from what made it.
 
 ## No surface without a consumer (A-NO-SPECULATIVE-SURFACE) { #A-NO-SPECULATIVE-SURFACE }
 

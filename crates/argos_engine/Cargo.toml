@@ -7,20 +7,34 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Collecting artifact sink and scan fixtures shared with dependent crates' tests.
-test-util = ["argos_carve/test-util", "argos_fs/test-util"]
+# `fixture`: synthetic disks and pictures, for the tests of this crate and of
+# those that use it. No program can reach it.
+test-util = []
 
 [dependencies]
-argos_carve.workspace = true
-argos_classify.workspace = true
-argos_core.workspace = true
-argos_fs.workspace = true
+crc32fast.workspace = true
 crossbeam-channel.workspace = true
+jpeg-encoder.workspace = true
+memchr.workspace = true
+miniz_oxide.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+zune-jpeg.workspace = true
+zune-png.workspace = true
 
 [dev-dependencies]
 argos_engine = { workspace = true, features = ["test-util"] }
-argos_carve = { workspace = true, features = ["test-util"] }
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "engine"
+harness = false
+
+[[bench]]
+name = "replay"
+harness = false
 
 [lints]
 workspace = true

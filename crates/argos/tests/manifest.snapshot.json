@@ -1,0 +1,314 @@
+{
+  "artifacts": [
+    {
+      "confidence": "contiguous-carve",
+      "extents": [
+        {
+          "length": 2243,
+          "offset": 65536
+        }
+      ],
+      "format": "jpeg",
+      "height": 64,
+      "length": 2243,
+      "name": "000000.jpg",
+      "sha256": "91eab8275a0abf9215670af331d6316039cb90e98898c18b00b4a79bc5b86062",
+      "source_offset": 65536,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "width": 48,
+      "written": true
+    },
+    {
+      "camera_make": "Argos",
+      "camera_model": "Fixture One",
+      "confidence": "contiguous-carve",
+      "declared_height": 1200,
+      "declared_width": 1600,
+      "extents": [
+        {
+          "length": 3652,
+          "offset": 524288
+        }
+      ],
+      "format": "jpeg",
+      "height": 72,
+      "length": 3652,
+      "name": "000001.jpg",
+      "perceptual_hash": "da9e690c8449d654",
+      "preview": "previews/9e35583900f458cb980a718014c3751223d3115f504de5c2273f4e4321e3ce4f.jpg",
+      "sha256": "9e35583900f458cb980a718014c3751223d3115f504de5c2273f4e4321e3ce4f",
+      "source_offset": 524288,
+      "stage": "carve",
+      "standing": "camera-named",
+      "taken": "2016:07:04 11:22:33",
+      "triage_decided_by": "sensor-texture",
+      "triage_label": "photograph",
+      "width": 64,
+      "written": true
+    },
+    {
+      "confidence": "contiguous-carve",
+      "extents": [
+        {
+          "length": 5646,
+          "offset": 1048576
+        }
+      ],
+      "format": "jpeg",
+      "height": 88,
+      "length": 5646,
+      "name": "000002.jpg",
+      "perceptual_hash": "909cd156844f3dcb",
+      "preview": "previews/f7ec2ee6bf30f3ee4aca00123ac3bb5d5169deb360998ce9e5f3ff4d1f28c6ff.jpg",
+      "sha256": "f7ec2ee6bf30f3ee4aca00123ac3bb5d5169deb360998ce9e5f3ff4d1f28c6ff",
+      "source_offset": 1048576,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "sensor-texture",
+      "triage_label": "photograph",
+      "width": 72,
+      "written": true
+    },
+    {
+      "confidence": "partial-or-thumbnail",
+      "extents": [
+        {
+          "length": 917,
+          "offset": 1048662
+        }
+      ],
+      "format": "jpeg",
+      "height": 32,
+      "length": 917,
+      "name": "000003.jpg",
+      "parent_offset": 1048576,
+      "perceptual_hash": "c1e16f89265c5719",
+      "preview": "previews/168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820.jpg",
+      "sha256": "168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820",
+      "source_offset": 1048662,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "sensor-texture",
+      "triage_label": "photograph",
+      "width": 24,
+      "written": true
+    },
+    {
+      "confidence": "contiguous-carve",
+      "extents": [
+        {
+          "length": 592,
+          "offset": 1572864
+        }
+      ],
+      "format": "png",
+      "height": 48,
+      "length": 592,
+      "name": "000004.png",
+      "perceptual_hash": "6db6db4d24924924",
+      "preview": "previews/4a94016d7e6788f45cf0245af25510af6c791c87672a593564e765c390f88fd1.jpg",
+      "sha256": "4a94016d7e6788f45cf0245af25510af6c791c87672a593564e765c390f88fd1",
+      "source_offset": 1572864,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "inconclusive",
+      "triage_label": "ambiguous",
+      "width": 64,
+      "written": true
+    },
+    {
+      "confidence": "reassembled",
+      "extents": [
+        {
+          "length": 16384,
+          "offset": 2097152
+        },
+        {
+          "length": 23031,
+          "offset": 2621440
+        }
+      ],
+      "format": "jpeg",
+      "height": 480,
+      "length": 39415,
+      "name": "000005.jpg",
+      "perceptual_hash": "f0f0e1c3c3070f0f",
+      "preview": "previews/04d3fe37ca18a0d3004db9a7e43660ebcd5a03b871285907088b4de9bc0afd7d.jpg",
+      "sha256": "04d3fe37ca18a0d3004db9a7e43660ebcd5a03b871285907088b4de9bc0afd7d",
+      "source_offset": 2097152,
+      "stage": "reassembly",
+      "standing": "photograph-sized",
+      "triage_decided_by": "inconclusive",
+      "triage_label": "ambiguous",
+      "width": 640,
+      "written": true
+    },
+    {
+      "confidence": "reassembled",
+      "extents": [
+        {
+          "length": 20480,
+          "offset": 3145728
+        },
+        {
+          "length": 20480,
+          "offset": 3670016
+        },
+        {
+          "length": 24730,
+          "offset": 3801088
+        }
+      ],
+      "format": "jpeg",
+      "height": 600,
+      "length": 65690,
+      "name": "000006.jpg",
+      "perceptual_hash": "c383070f0f0f0f0f",
+      "preview": "previews/38b373596682f5acfe51bfd73548cd3ac30647c2717bcf0af81937d8b25e686e.jpg",
+      "sha256": "38b373596682f5acfe51bfd73548cd3ac30647c2717bcf0af81937d8b25e686e",
+      "source_offset": 3145728,
+      "stage": "reassembly",
+      "standing": "photograph-sized",
+      "triage_decided_by": "inconclusive",
+      "triage_label": "ambiguous",
+      "width": 800,
+      "written": true
+    },
+    {
+      "confidence": "partial-or-thumbnail",
+      "extents": [
+        {
+          "length": 8329,
+          "offset": 4194304
+        }
+      ],
+      "format": "jpeg",
+      "height": 480,
+      "length": 8329,
+      "name": "000007.jpg",
+      "preview": "previews/cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251.jpg",
+      "sha256": "cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251",
+      "source_offset": 4194304,
+      "stage": "carve",
+      "standing": "photograph-sized",
+      "triage_decided_by": "inconclusive",
+      "triage_label": "ambiguous",
+      "width": 640,
+      "written": true
+    },
+    {
+      "confidence": "contiguous-carve",
+      "extents": [
+        {
+          "length": 118,
+          "offset": 4718592
+        }
+      ],
+      "format": "png",
+      "height": 32,
+      "length": 118,
+      "name": "000008.png",
+      "perceptual_hash": "0303030303030303",
+      "preview": "previews/d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2.jpg",
+      "sha256": "d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2",
+      "source_offset": 4718592,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "flat-fill",
+      "triage_label": "synthetic-asset",
+      "width": 32,
+      "written": true
+    }
+  ],
+  "coverage": {
+    "attributed_residue": 0,
+    "bytes_swept": 8388608,
+    "dropped_unreadable": 0,
+    "duplicates": 0,
+    "journal_deletions": 0,
+    "metadata_unconfirmed": 0,
+    "omitted_assets": 0,
+    "partial_prefixes": 1,
+    "reassembled": 2,
+    "reassembly_attempted": 3,
+    "reassembly_cost": {
+      "exact_bytes": 15040512,
+      "exact_decodes": 3,
+      "hypotheses": 456641,
+      "path_bytes": 2826462,
+      "path_decodes": 227,
+      "pixel_decodes": 2,
+      "pixels": 787200,
+      "probe_bytes": 74855998
+    },
+    "reassembly_skipped_small": 0,
+    "residue_census": {
+      "distinct_instants": 0,
+      "image_named": 0,
+      "in_use": 0,
+      "largest_minute": 0,
+      "non_resident": 0,
+      "resident": 0,
+      "runs": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "seen": 0,
+      "valid": 0
+    },
+    "unattributed_residue": 0,
+    "unrecoverable": 0
+  },
+  "fragmentation": [
+    {
+      "break_at": 2113739,
+      "declared_height": 480,
+      "declared_width": 640,
+      "decoded": 1853,
+      "decoded_end": 2113710,
+      "format": "jpeg",
+      "offset": 2097152,
+      "required": 4800,
+      "restarts": 0
+    },
+    {
+      "break_at": 3166210,
+      "declared_height": 600,
+      "declared_width": 800,
+      "decoded": 3148,
+      "decoded_end": 3166162,
+      "format": "jpeg",
+      "offset": 3145728,
+      "required": 7500,
+      "restarts": 0
+    },
+    {
+      "break_at": 4202635,
+      "declared_height": 480,
+      "declared_width": 640,
+      "decoded": 782,
+      "decoded_end": 4202633,
+      "format": "jpeg",
+      "offset": 4194304,
+      "required": 4800,
+      "restarts": 0
+    }
+  ],
+  "rejected_candidates": 3,
+  "scan_state": "finished",
+  "triage": {
+    "degraded": false,
+    "model_version": "rules-v2",
+    "scored": 8,
+    "status": "scored",
+    "unscored": 1
+  },
+  "unreadable": []
+}

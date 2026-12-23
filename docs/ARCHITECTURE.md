@@ -1,0 +1,113 @@
+# Architecture
+
+Argos is two programs and three libraries. The libraries do not know each
+other: the `argos` program joins them.
+
+```
+    argos_ui                         argos
+    the window                       the terminal, and the engine process
+        │                              │              │              │
+        └────────►  argos_ipc  ◄───────┘              ▼              ▼
+                    what the two say            argos_engine    argos_device
+                    to each other               the recovery    the disks,
+                                                                read only
+```
+
+## From a disk to a picture
+
+1. **Open.** A job in [jobs.rs](../crates/argos/src/jobs.rs) opens the disk, or
+   a file holding the image of one, as a read-only
+   [`Source`](../crates/argos_device/src/source.rs). It opens one per worker
+   and hands them to a
+   [`ScanSession`](../crates/argos_engine/src/session.rs), which can be paused
+   and cancelled.
+2. **Sweep.** One thread reads the medium from end to end, once. Workers look
+   in what it read for the signatures of images
+   ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
+   file systems, earlier ones included
+   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)).
+3. **File systems.** Each volume is asked for the files it has deleted
+   ([fs/](../crates/argos_engine/src/fs)). This is the best evidence there is:
+   it gives the name, the dates and every piece of the file.
+4. **Validation.** Every signature is followed to the end of its image, or to
+   the point where the image breaks
+   ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
+   [png.rs](../crates/argos_engine/src/carve/png.rs)).
+5. **Reassembly.** The medium is searched for the missing pieces of each broken
+   image ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)). An
+   assembly counts only if it decodes to the end and shows no seam. When none
+   does, the part of a JPEG before the break is kept, and reported as partial.
+6. **Report.** Findings of the same bytes become one, the best evidence first.
+   Each is read again, hashed, labelled
+   ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
+   [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
+   in `manifest.json`
+   ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
+
+[pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
+order. Their code is beside it in
+[pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
+in `sweep.rs`, and the others in `filesystem.rs`, `reassembly.rs` and
+`output.rs`.
+
+The window takes the same path. It starts `argos serve` as a child process,
+sends it the commands a terminal has, and draws what it answers.
+
+**To learn the code,** read
+[finding.rs](../crates/argos_engine/src/finding.rs) first, because it holds the
+words everything else uses. Then `session.rs`, `pipeline.rs`, and the stage you
+care about.
+
+## Where to change what
+
+Paths are inside `crates/`, and in the first five rows inside
+`argos_engine/`.
+
+| To | Change |
+| --- | --- |
+| read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
+| read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
+| join pieces better | `src/carve/reassemble.rs` and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
+| record something new | `src/manifest.rs` |
+| add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
+| offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
+| support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
+| add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
+
+A reader of bytes from a disk also needs a builder in `src/fixture/` and a test
+in `tests/hostile.rs`, in the same change. A file system that Linux can write
+gets a row in `argos/tests/real_volumes.rs` as well. Two files are written by a
+test and never by hand:
+
+```bash
+# after changing what the window and the engine say to each other
+cargo test -p argos_ipc --features bindings              # argos_ui/ui/src/lib/dto.ts
+# after changing on purpose what a scan reports
+ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.snapshot.json
+```
+
+## What keeps the rules true
+
+| Rule | Held by |
+| --- | --- |
+| Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
+| `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
+| Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
+| No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs` |
+| Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
+| The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
+| The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
+| It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |
+| Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs` |
+| `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
+| The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
+| Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/dto.rs`, and CI compares them |
+
+## What it cannot do
+
+A file whose bytes were written over is gone, and so is one on an SSD that has
+erased the blocks it was told are free (TRIM). An encrypted volume is noise,
+unless the unlocked device is what gets scanned. A photograph in pieces that no
+file system remembers comes back only when each piece lies within 64 MiB of the
+one before it.

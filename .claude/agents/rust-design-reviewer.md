@@ -44,7 +44,7 @@ Public API is where you spend your attention; private internals matter far less.
    `From` into a constrained type, or no fallible constructor at all. In Argos this is the rule that
    keeps `Lba`, `ByteOffset` and `SectorSize` from silently degrading into `u64`.
 3. **Weak types where a strong one exists** (`M-STRONG-TYPES`) — `String` for a path, a bare integer
-   where a domain newtype exists in `argos_core`.
+   where a domain newtype exists in `argos_engine/src/finding.rs` or `argos_device/src/lib.rs`.
 4. **Missing `Debug`** on a public type (`M-PUBLIC-DEBUG`), or a derived `Debug` on a type holding
    recovered content or user paths, where a redacting impl plus a leak test is required. Missing
    `Display` on an error or a string-like wrapper (`M-PUBLIC-DISPLAY`).

@@ -73,14 +73,15 @@ types used instantaneously.
 plus CPU matching. Revisit only if we add network or many-device orchestration. Until that decision
 is made, the async rules above are conditional; the rest apply now.
 
-- Partition the device into byte ranges per worker (`M-THROUGHPUT`), each with its own reusable
-  buffer (`rust-performance`) and its own file descriptor — with the overlap window carried so
-  signatures straddling a partition boundary are not lost.
-- Aggregate findings per batch through a channel; never lock a shared `Vec` per hit.
-- No global scan counters or config in `static`s (`M-AVOID-STATICS`) — pass a `Device`/`ScanConfig`
-  handle down. Statics also make the two-scan-at-once case silently wrong.
-- `Device`, and anything an examiner constructs once and shares, follows the `Arc<Inner>` clone
-  pattern and asserts `Send`.
+- One thread sweeps the medium from end to end and hands chunks to the workers through a bounded
+  queue. A disk that has to seek between several readers is slower than any processor here. The
+  overlap is carried, so that a signature across two chunks is not lost.
+- Work that jumps about the medium, such as validation, is shared out by item: each worker keeps a
+  view of the medium, its buffers and what it learns to itself, and gives them back at the end
+  (`M-THROUGHPUT`). Never lock a shared `Vec` per hit.
+- No global scan counters or config in `static`s (`M-AVOID-STATICS`): `Run` carries them down.
+  Statics also make the two-scans-at-once case silently wrong.
+- `ScanSession` is what a caller shares between threads: one runs it, another pauses or cancels it.
 - Progress reporting is a batched event, never a per-sector message.
 
 ## Full rule text

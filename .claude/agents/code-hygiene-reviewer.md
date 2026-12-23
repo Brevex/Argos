@@ -45,7 +45,7 @@ Answer all four from evidence and report **only what fails all four**. Failing o
 not a verdict.
 
 1. **Reachability** — does anything reference it?
-2. **Mandate** — does a written rule require it? *This is what saves `fuzz/`.*
+2. **Mandate** — does a written rule require it? *This is what saves `benches/`.*
 3. **Consumption** — does anything read its output: a lane, a test, a component?
 4. **Orphanhood** — did it exist to serve something now gone?
 
@@ -60,28 +60,29 @@ references it; no rule requires it; no lane runs it; the code that loaded it was
    `dead_code`.
 2. **Two implementations of one behaviour** (`A-ONE-IMPLEMENTATION`) — same algorithm in two
    crates, two cursor helpers, two functions deciding one thing. Not a finding: per-crate `fixture`
-   modules, per-OS HAL modules, `src/X.rs` beside `tests/X.rs`.
-3. **Support nothing runs** (`A-SUPPORT-DECLARED`) — a `fuzz/`, `benches/`, `examples/`, corpus or
-   fixture directory that no lane executes and no rule mandates, or that runs but never says so.
+   modules, one file per operating system in `platform/`, `src/X.rs` beside `tests/X.rs`.
+3. **Support nothing runs** (`A-SUPPORT-DECLARED`) — a `benches/`, `examples/` or fixture directory
+   that no lane executes and no rule mandates, or that runs but never says so.
 4. **Orphans of a removal** (`A-NO-ORPHANS`) — model files, corpora, generators, benchmarks,
    `[workspace.dependencies]` entries, `.gitignore` rules and doc sections left behind by a feature
    that is gone. `cargo udeps` cannot see the workspace-manifest case; check it by hand.
 5. **Speculative surface** (`A-NO-SPECULATIVE-SURFACE`) — one implementor, one instantiation, one
    call site passing one value, a variant nothing constructs. Exempt where `M-INIT-BUILDER` or
    `M-ERRORS-CANONICAL-STRUCTS` mandate the shape.
-6. **Fuzzer output committed as seeds** (`A-SUPPORT-DECLARED`) — hash-named files in a corpus
-   directory beside hand-named ones; report the count and the ratio to authored seeds.
+6. **Inputs committed as bytes** (`A-SUPPORT-DECLARED`) — a test input kept as a file when a
+   builder could make it; report what made it and what reads it.
 
 ## Argos-specific
 
 The expensive mistake here is the false positive, not the miss. This project mandates material that
-looks exactly like abandoned scaffolding: `A-FUZZ-EVERY-PARSER` requires a fuzz target per parser,
-`A-FIXTURE-BUILDER` requires corrupt-fixture builders, `M-HOTPATH` requires a benchmark before an
-optimisation, `M-TEST-UTIL` requires fixtures behind a feature. Never judge any of these by shape;
+looks exactly like abandoned scaffolding: `A-FIXTURE-BUILDER` requires corrupt-fixture builders,
+`M-HOTPATH` requires a benchmark before an optimisation, `M-TEST-UTIL` requires fixtures behind a
+feature. Never judge any of these by shape;
 find the lane in `ci.yml` and the rule that names them, or find their absence, and say which.
 
-Two more traps: `M-SMALLER-CRATES` means a thin crate is not a finding, and `argos_ipc` is consumed
-by `argos_ui`, outside the workspace, so `cargo udeps --workspace` misses half its use. When a thing
+Two more traps: a crate that protects a boundary is not a finding however thin it is, while one that
+protects none is (`M-SMALLER-CRATES`), and `argos_ipc` is consumed by `argos_ui`, outside the
+workspace, so `cargo udeps --workspace` misses half its use. When a thing
 touches recovered artifacts, provenance or the manifest, downgrade rather than recommend removal.
 
 ## Output

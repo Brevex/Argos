@@ -76,12 +76,13 @@ the README's design-principles section, not in item docs.
   const JPEG_SOI: [u8; 3] = [0xFF, 0xD8, 0xFF];
   ```
 
-  The same applies to sector sizes, cluster limits, `O_DIRECT` alignment, MFT record size (1024),
-  ext4 superblock offset (1024) and every scan-window constant.
+  The same applies to sector sizes, cluster limits, `O_DIRECT` alignment, the size of an MFT record,
+  the offset of an ext4 superblock and every scan-window constant.
 - Module docs for `argos_device` must state the observable side effects: which devices are opened,
   in which mode, and the guarantee that nothing is ever written — that statement is part of the
   forensic contract.
 - Parser modules document the on-disk layout they implement and cite the specification.
+- `docs/ARCHITECTURE.md` is the only page about structure. A change that makes it false updates it.
 - Document what recovery **cannot** do (fragmented files without metadata, TRIMmed SSD blocks,
   encrypted volumes). Overstated capability is a correctness problem in a forensic tool.
 - Doc examples must run without a real disk — build them on in-memory images (`rust-testing`).

@@ -1,18 +1,15 @@
-//! Build script for the shell.
+//! Build script of the window.
 //!
-//! Besides Tauri's own code generation, this is where the Windows binary is
-//! told to run as Administrator. Reading `\\.\PhysicalDrive0` needs that
-//! privilege, and Windows only grants it to a process whose manifest asked for
-//! it before the process started — there is no way to acquire it later.
+//! Besides what Tauri generates, it has the Windows program ask to run as
+//! Administrator, which reading `\\.\PhysicalDrive0` takes. Windows grants that
+//! only to a program whose manifest asks for it before it starts.
 
-/// The application manifest embedded in the Windows executable.
+/// The application manifest inside the Windows program.
 ///
-/// Two things are declared here. `requireAdministrator` makes Windows show the
-/// consent prompt before the window exists, so the engine this process spawns
-/// inherits the privileges a raw device needs. The Common Controls dependency
-/// is Tauri's own default and has to be repeated, because supplying a manifest
-/// replaces theirs rather than adding to it — without it the folder picker
-/// draws with the pre-XP control set.
+/// `requireAdministrator` makes Windows ask before there is a window, and the
+/// engine inherits the answer. The Common Controls are what Tauri's own
+/// manifest asks for, which this one replaces: without them the folder picker
+/// looks like Windows 95.
 const WINDOWS_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>

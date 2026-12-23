@@ -1,34 +1,26 @@
-//! End-to-end scans over synthetic media.
-//!
-//! Every test asserts on the bytes the sink received, not on counts alone: a
-//! pipeline that reports the right number of artifacts with the wrong content
-//! is worse than one that reports nothing.
-//!
-//! The last suite here is about what merging costs on the shape of medium
-//! that makes it expensive. The findings a real disk produces are not
-//! independent: a carve that swallowed a region of the surface is one weakly
-//! evidenced finding spanning thousands of files the filesystem also named,
-//! and because its evidence is *weaker* than theirs it can cover none of
-//! them. Every one of them is kept, which is correct — and what makes the
-//! naive shape of that stage quadratic in findings that all survive. It is a
-//! silent stage between the sweep and the first recovered image, so nothing
-//! on screen moves while it runs, and a test that only checked the result
-//! would have passed throughout.
+//! End-to-end scans over synthetic media, judged by the bytes the sink
+//! received.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use argos_core::ports::{Discard, ProgressSink, RunState, ScanEvent, Unit};
-use argos_core::{ByteOffset, ByteRange, Confidence, Format, Stage, Timestamps};
-use argos_engine::fixture::{Collected, Collector, Events};
-use argos_engine::{Finding, Medium, ScanConfig, ScanReport, ScanSession, Stages};
+use argos_engine::carve::decode::MAX_DECODE_BYTES;
+use argos_engine::carve::{self, Scratch, Verdict};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
+use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
+use argos_engine::fs::{FsKind, Origin};
+use argos_engine::manifest::Ceiling;
+use argos_engine::{
+    Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
+    Stages, Unit,
+};
 
-/// Chunk size used throughout: the configured minimum, so a few hundred
-/// kilobytes of fixture still exercises multi-chunk reading and the overlap.
-const CHUNK: usize = argos_engine::config::MIN_CHUNK_BYTES;
+/// The smallest chunk a scan may use, so that a small medium still has many of
+/// them.
+const CHUNK: usize = argos_engine::MIN_CHUNK_BYTES;
 
 fn views(image: &[u8], count: usize) -> Vec<Cursor<Vec<u8>>> {
     (0..count).map(|_| Cursor::new(image.to_vec())).collect()
@@ -38,8 +30,7 @@ fn config(workers: usize) -> ScanConfig {
     ScanConfig::builder()
         .workers(NonZeroUsize::new(workers).expect("at least one worker"))
         .chunk_bytes(CHUNK)
-        // The generated fixtures are a few dozen pixels across; these tests
-        // are about the pipeline, not about which sizes reach a directory.
+        // The generated pictures are a few dozen pixels across.
         .min_long_side(0)
         .build()
         .expect("valid configuration")
@@ -47,9 +38,17 @@ fn config(workers: usize) -> ScanConfig {
 
 /// Runs a full scan and returns what the sink collected alongside the report.
 fn scan_with(image: &[u8], config: ScanConfig) -> (Vec<Collected>, ScanReport) {
-    let workers = config.workers().get();
+    scan_through(views(image, config.workers().get()), image.len(), config)
+}
+
+/// The same through views of another kind, over a medium of `len` bytes.
+fn scan_through<V: Read + Seek + Send>(
+    views: Vec<V>,
+    len: usize,
+    config: ScanConfig,
+) -> (Vec<Collected>, ScanReport) {
     let session = ScanSession::new(config);
-    let medium = Medium::new(views(image, workers), image.len() as u64).expect("medium");
+    let medium = Medium::new(views, len as u64).expect("medium");
     let mut sink = Collector::new();
     let report = session.start(medium, &mut sink, &Discard).expect("scan");
     (sink.artifacts().to_vec(), report)
@@ -59,19 +58,19 @@ fn scan(image: &[u8]) -> (Vec<Collected>, ScanReport) {
     scan_with(image, config(4))
 }
 
-/// A disk with `count` distinct JPEGs and one PNG, spread far enough apart to
-/// straddle several chunk boundaries.
+/// A disk with `count` different JPEGs and one PNG, far enough apart to cross
+/// several chunk boundaries.
 fn disk_with_images(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 4);
+    let mut disk = images::Disk::filled(CHUNK * 4);
     let mut planted = Vec::new();
     for index in 0..count {
-        let image = argos_carve::fixture::Jpeg::new()
+        let image = images::Jpeg::new()
             .with_entropy_bytes(64 + index * 7)
             .build();
         disk = disk.with(CHUNK / 2 + index * CHUNK, &image);
         planted.push(image);
     }
-    let png = argos_carve::fixture::png(9, 4);
+    let png = images::png(9, 4);
     disk = disk.with(CHUNK * 3 + 1024, &png);
     planted.push(png);
     (disk.into_bytes(), planted)
@@ -91,14 +90,14 @@ fn every_planted_image_comes_back_byte_identical() {
         );
     }
     assert_eq!(report.state, RunState::Finished);
-    assert!(report.unreadable.is_empty());
+    assert_eq!(report.unreadable, []);
     assert_eq!(report.artifacts, planted.len() as u64);
 }
 
 #[test]
 fn a_carved_artifact_is_reported_at_the_carving_tier_with_its_extents() {
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 2);
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
+    let mut disk = images::Disk::filled(CHUNK * 2);
+    let jpeg = images::Jpeg::new().build();
     let at = CHUNK + 4096;
     disk = disk.with(at, &jpeg);
 
@@ -107,13 +106,13 @@ fn a_carved_artifact_is_reported_at_the_carving_tier_with_its_extents() {
     let [artifact] = artifacts.as_slice() else {
         panic!("expected exactly one artifact, got {}", artifacts.len());
     };
-    assert_eq!(artifact.format, Format::Jpeg);
-    assert_eq!(artifact.stage, Stage::Carve);
+    assert_eq!(artifact.finding.format, Format::Jpeg);
+    assert_eq!(artifact.finding.stage, Stage::Carve);
     // Carving proves contiguity and nothing more: never a metadata tier.
-    assert_eq!(artifact.confidence, Confidence::ContiguousCarve);
-    assert_eq!(artifact.extents.len(), 1);
-    assert_eq!(artifact.extents[0].start.get(), at as u64);
-    assert_eq!(artifact.extents[0].len, jpeg.len() as u64);
+    assert_eq!(artifact.finding.confidence, Confidence::ContiguousCarve);
+    assert_eq!(artifact.finding.extents.len(), 1);
+    assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
+    assert_eq!(artifact.finding.extents[0].len, jpeg.len() as u64);
     assert_eq!(artifact.bytes, jpeg);
 }
 
@@ -134,19 +133,16 @@ fn the_result_does_not_depend_on_how_many_workers_ran() {
 
 #[test]
 fn the_search_finds_the_same_images_however_many_threads_ran_it() {
-    // A region's headers are searched across threads, and one recovery changes
-    // which bytes the next header may be offered. What a thread happened to
-    // finish first must not decide that: the region's outcome is settled in
-    // header order, so a run on twelve cores reports exactly what a run on one
-    // reports. The images above are whole, and cover none of this.
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let mut disk = argos_carve::fixture::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
+    // The headers of a region are searched by several threads, and one recovery
+    // changes which bytes the next header may take. Broken images, because the
+    // whole ones above say nothing about that.
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let mut disk = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
     for nth in 0..4_usize {
-        let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
+        let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
         let at = (8 + nth * 20) * block;
         disk = disk.with(at, &photo[..block]);
-        // Two of the four have a remainder to find; the others spend the whole
-        // search and recover nothing, which is the medium's usual answer.
+        // Two of the four have a rest to find.
         if nth % 2 == 1 {
             disk = disk.with(at + 6 * block, &photo[block..]);
         }
@@ -157,17 +153,20 @@ fn the_search_finds_the_same_images_however_many_threads_ran_it() {
     let (many, report_many) = scan_with(&image, config(8));
 
     assert!(
-        report_one.reassembled > 0,
+        report_one.coverage.reassembled > 0,
         "the fixture must reassemble something for this to mean anything"
     );
     assert_eq!(
         one, many,
         "the same medium searched on more threads must yield the same artifacts"
     );
-    assert_eq!(report_one.reassembled, report_many.reassembled);
     assert_eq!(
-        report_one.reassembly_attempted,
-        report_many.reassembly_attempted
+        report_one.coverage.reassembled,
+        report_many.coverage.reassembled
+    );
+    assert_eq!(
+        report_one.coverage.reassembly_attempted,
+        report_many.coverage.reassembly_attempted
     );
 }
 
@@ -183,8 +182,8 @@ fn two_runs_over_the_same_medium_produce_the_same_manifest() {
 
 #[test]
 fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
+    let jpeg = images::Jpeg::new().build();
+    let image = images::Disk::filled(CHUNK * 3)
         .with(4096, &jpeg)
         .with(CHUNK * 2, &jpeg)
         .into_bytes();
@@ -194,29 +193,37 @@ fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
     let [artifact] = artifacts.as_slice() else {
         panic!("identical content must collapse to one artifact");
     };
-    assert_eq!(artifact.extents[0].start.get(), 4096);
-    assert_eq!(report.duplicates, 1);
+    assert_eq!(artifact.finding.extents[0].start.get(), 4096);
+    assert_eq!(report.coverage.duplicates, 1);
     assert_eq!(artifact.bytes, jpeg);
 }
 
 #[test]
 fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len())
-        .with_content(jpeg.clone());
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    let jpeg = images::Jpeg::new().build();
+    let file =
+        volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+    let record = volume.hold(volumes::NtfsRecord::deleted(&file.name), &file);
+    let number = volume.add(record);
+    let entry = volumes::usn_deletion(&file.name, number, volumes::NTFS_DELETED);
+    let run = volume.write(20, &entry);
+    let journal = volumes::NtfsRecord::live("$UsnJrnl");
+    volume.add(journal.stream("$J", &[run], entry.len() as u64));
 
-    let (artifacts, _) = scan(&image);
+    let (artifacts, report) = scan(&volume.into_bytes());
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the deleted file must come back with its name");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("holiday.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("holiday.jpg"));
+    assert!(recovered.finding.timestamps.deleted.is_some());
+    assert_eq!(report.coverage.journal_deletions, 1);
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert!(
-        recovered.source_object.is_some(),
+        recovered.finding.source_object.is_some(),
         "a finding must be traceable back to the filesystem object it came from"
     );
     assert_eq!(recovered.bytes, jpeg);
@@ -230,26 +237,22 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
 
 #[test]
 fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new(
-        "holiday.jpg",
-        argos_fs::fixture::BTRFS_DATA_AT,
-        jpeg.len(),
-    )
-    .with_content(jpeg.clone());
-    let image = argos_fs::fixture::btrfs_volume(CHUNK * 12, &file);
+    let jpeg = images::Jpeg::new().build();
+    let file = volumes::FilePlan::new("holiday.jpg", volumes::BTRFS_DATA_AT, jpeg.len())
+        .with_content(jpeg.clone());
+    let image = volumes::btrfs_volume(CHUNK * 16, &file);
 
     let (artifacts, _) = scan(&image);
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the deleted file must come back with its name");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("holiday.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("holiday.jpg"));
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert!(
-        recovered.source_object.is_some(),
+        recovered.finding.source_object.is_some(),
         "a finding must be traceable back to the filesystem object it came from"
     );
     assert_eq!(recovered.bytes, jpeg);
@@ -262,17 +265,11 @@ fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
 
 #[test]
 fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
-    // PNG verifies per chunk, so a file whose tail is gone has a truncated
-    // `IDAT` that cannot verify and a confirmed prefix that stops at the
-    // `IHDR` — thirty-three bytes describing a picture, with none of it. A
-    // JPEG in the same state has a proven share of its frame, because its
-    // entropy decoder confirms MCU by MCU.
+    // A PNG is verified chunk by chunk, so one that lost its end has proven its
+    // `IHDR` and no part of the picture. The break is recorded, and nothing is
+    // written.
     //
-    // So the two are not symmetric, and this asserts the honest half: the
-    // break is recorded, the header is not written as a recovery. Reporting
-    // one would be reporting a description as a photograph.
-    // Noise rather than a gradient: a compressible fixture makes a PNG smaller
-    // than the prefix threshold, which would prove nothing.
+    // Noise, because a gradient compresses to less than the smallest prefix.
     let (width, height) = (96_u32, 96_u32);
     let mut raw = Vec::new();
     let mut seed = 0x2E7F_1B93_u32;
@@ -284,20 +281,20 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
             raw.push((seed >> 24) as u8);
         }
     }
-    let png = argos_carve::fixture::png_from_raw(width, height, &raw);
+    let png = images::png_from_raw(width, height, &raw);
     assert!(
         png.len() > 2048,
         "the fixture must be big enough that half of it is a meaningful prefix"
     );
     let at = 8192;
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
+    let image = images::Disk::filled(CHUNK * 3)
         .with(at, &png[..png.len() / 2])
         .into_bytes();
 
     let (artifacts, report) = scan(&image);
 
     assert_eq!(
-        report.partial_prefixes, 0,
+        report.coverage.partial_prefixes, 0,
         "a PNG header is not a recovery: {report:?}"
     );
     assert!(
@@ -305,8 +302,7 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
         "nothing verified past the header, so nothing may be written"
     );
 
-    // But the break is recorded with what the frame declares, so a later run
-    // can search it and a reader can see it was there at all.
+    // With what the frame declares, so that a later run can search it.
     let [point] = report.fragmentation.as_slice() else {
         panic!("the break must be recorded: {report:?}");
     };
@@ -321,24 +317,18 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
 
 #[test]
 fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
-    // The shape a re-formatted disk actually has. A later format writes its own
-    // structures over the start of the volume that was there, so the NTFS boot
-    // sector is gone — but the copy in the volume's last sector, thousands of
-    // clusters away, is not, and neither is the `$MFT`.
-    //
-    // Read as a volume start, that copy points a volume's length past itself:
-    // the `$MFT` lands outside the medium, every extent resolves to unrelated
-    // bytes, and the deleted file the metadata still describes is reported by
-    // nobody. Confirming the anchor against the `$MFT` is what turns the copy
-    // back into the volume it belongs to.
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let file = argos_fs::fixture::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len())
-        .with_content(jpeg.clone());
-    let volume = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    // A later format wrote over the start of the volume. The boot sector is
+    // gone, and its copy at the end and the `$MFT` are not. Taken for a start,
+    // the copy points a volume's length past itself, and nobody would report
+    // the file.
+    let jpeg = images::Jpeg::new().build();
+    let file =
+        volumes::FilePlan::new("childhood.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
+    let volume = volumes::ntfs_volume(CHUNK * 6, &file);
 
     // Wipe the primary boot sector, leaving the copy at the last sector.
     let mut image = volume;
-    let sector = argos_fs::fixture::SECTOR;
+    let sector = volumes::SECTOR;
     image[..sector].fill(0);
     assert_ne!(
         image[image.len() - sector..],
@@ -350,23 +340,21 @@ fn a_volume_whose_first_sector_was_overwritten_is_still_found_by_its_copy() {
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the copy must lead back to the volume and its deleted file");
-    assert_eq!(recovered.recovered_name.as_deref(), Some("childhood.jpg"));
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert_eq!(recovered.confidence, Confidence::FsMetadata);
+    assert_eq!(recovered.finding.name.as_deref(), Some("childhood.jpg"));
+    assert_eq!(recovered.finding.stage, Stage::Filesystem);
+    assert_eq!(recovered.finding.confidence, Confidence::FsMetadata);
     assert_eq!(recovered.bytes, jpeg);
 }
 
 #[test]
 fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(8192)
-        .build();
-    // Runs are cluster-granular and deliberately out of physical order: a
-    // recovery that concatenated by address would fail the byte comparison.
-    let cluster = argos_fs::fixture::NTFS_CLUSTER;
-    let file = argos_fs::fixture::FilePlan::fragmented(
+    let jpeg = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0002);
+    // Not in the order of the medium: joined by address, the bytes would
+    // differ.
+    let cluster = volumes::NTFS_CLUSTER;
+    let file = volumes::FilePlan::fragmented(
         "split.jpg",
         &[
             (64 * cluster, cluster),
@@ -374,49 +362,179 @@ fn a_fragmented_deleted_file_is_reassembled_from_its_extents_in_order() {
         ],
     )
     .with_content(jpeg.clone());
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, &file);
 
-    let (artifacts, _) = scan(&image);
+    let (artifacts, report) = scan(&image);
 
-    let recovered = artifacts
-        .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
-        .expect("the fragmented file must be recovered from metadata");
-    assert_eq!(recovered.extents.len(), 2, "both fragments are reported");
+    let [recovered] = artifacts.as_slice() else {
+        panic!("expected one artifact, got {artifacts:?}");
+    };
+    assert!(recovered.finding.name.is_some());
+    assert_eq!(
+        recovered.finding.extents.len(),
+        2,
+        "both fragments are reported"
+    );
     assert_eq!(
         recovered.bytes, jpeg,
         "the extents must concatenate to the planted bytes, in file order"
     );
+    // Its header breaks off for the decoder, and nothing is left to search for.
+    assert_eq!(report.fragmentation, []);
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert_eq!(report.rejected_candidates, 0);
+}
+
+/// No two pictures begin at one byte. Where a file system says how one goes on,
+/// what lies behind its first piece is no second one, even if it decodes to an
+/// end.
+#[test]
+fn a_picture_its_file_system_gave_back_is_not_carved_again_from_its_first_piece() {
+    let photo = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0003);
+    let cluster = volumes::NTFS_CLUSTER;
+    let is_an_image = |bytes: &[u8]| {
+        let (start, end) = (ByteOffset::new(0), bytes.len() as u64);
+        let mut medium = Cursor::new(bytes);
+        let verdict = carve::validate(Format::Jpeg, &mut medium, start, end, &mut Scratch::new());
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == end)
+    };
+    let another = (cluster + 1..photo.len())
+        .map(|at| {
+            let mut another = photo.clone();
+            another[at] ^= 1;
+            another
+        })
+        .find(|another| is_an_image(another))
+        .expect("a bit that changes the picture and not where it ends");
+    let file = volumes::FilePlan::fragmented(
+        "split.jpg",
+        &[
+            (32 * cluster, cluster),
+            (64 * cluster, photo.len() - cluster),
+        ],
+    )
+    .with_content(photo.clone());
+    let mut image = volumes::ntfs_volume(CHUNK * 8, &file);
+    image[33 * cluster..][..photo.len() - cluster].copy_from_slice(&another[cluster..]);
+
+    let (artifacts, report) = scan(&image);
+
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    assert_eq!(artifacts[0].bytes, photo);
+    assert_eq!(report.rejected_candidates, 0);
+}
+
+#[test]
+fn photographs_deleted_from_a_card_come_back_whole_and_named() {
+    let photos = [5, 6].map(|seed| images::photo_jpeg(320, 240, seed));
+    let (len, cluster) = (40 * 1024 * 1024, 512);
+    for (is_fat32, mut card) in [
+        (true, volumes::FatVolume::fat32(len, cluster)),
+        (false, volumes::FatVolume::exfat(len, cluster)),
+    ] {
+        let root = volumes::FatVolume::ROOT;
+        // More than half a cluster number can tell apart, which is all that
+        // Windows leaves in an entry of FAT32.
+        card.write(root, "long.mov", &vec![0; 35 * 1024 * 1024]);
+        let older = card.write(root, "older.txt", &[0; 3000]);
+        let first = card.write(root, "first.jpg", &photos[0]);
+        card.delete(&older);
+        let second = card.write(root, "second.jpg", &photos[1]);
+        assert_eq!(second.plan.parts.len(), 2, "it lies around the first");
+        card.delete(&first);
+        card.delete(&second);
+        let mut image = card.into_bytes();
+        for file in [&older, &first, &second].into_iter().filter(|_| is_fat32) {
+            let entry = *file.entries.last().expect("an entry");
+            image[entry + 20..entry + 22].fill(0);
+        }
+
+        let (artifacts, report) = scan(&image);
+
+        for (name, photo) in ["first.jpg", "second.jpg"].iter().zip(&photos) {
+            let named = |found: &&Collected| found.finding.name.as_deref() == Some(*name);
+            let found = artifacts.iter().find(named).expect(name);
+            assert_eq!(&found.bytes, photo, "{name}");
+        }
+        assert_eq!(artifacts.len(), 2);
+        // Their directory said enough, so nothing was left to search for, and
+        // the older file is one whose content is gone.
+        assert_eq!(report.coverage.reassembly_attempted, 0);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn a_photograph_from_a_deleted_folder_has_its_own_name() {
+    let photo = images::photo_jpeg(640, 480, 5);
+    let (len, cluster, root) = (4 * 1024 * 1024, 4096, volumes::FatVolume::ROOT);
+    for mut card in [
+        volumes::FatVolume::fat32(len, cluster),
+        volumes::FatVolume::exfat(len, cluster),
+    ] {
+        let trip = card.folder(root, "trip", 1);
+        // The photograph begins where this one was, whose entry a folder that
+        // still exists has.
+        let older = card.write(root, "older.txt", &[0x11; 3000]);
+        card.write(root, "still here.txt", &[0; 100]);
+        card.delete(&older);
+        let file = card.write(trip, "photo.jpg", &photo);
+        assert_eq!(file.plan.parts.len(), 2);
+        card.delete(&file);
+        card.delete_folder(trip);
+
+        let (artifacts, report) = scan(&card.into_bytes());
+
+        assert_eq!(artifacts.len(), 1);
+        let name = artifacts[0].finding.name.as_deref();
+        assert_eq!(name, Some("photo.jpg"));
+        assert_eq!(artifacts[0].bytes, photo);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn a_camera_file_from_before_a_format_is_told_by_its_last_image() {
+    // Nothing in a folder of exFAT says that it is one of this volume. The size
+    // of a file in it does when its images end exactly there.
+    let photos = [5, 6].map(|seed| images::photo_jpeg(640, 480, seed));
+    let previews = [(320, 7), (160, 8)].map(|(width, seed)| images::photo_jpeg(width, 120, seed));
+    let listed = images::with_appended(&photos[0], &previews, 512);
+    let trailed = [&*photos[1], &[7; 900]].concat();
+    let (cluster, root) = (4096, volumes::FatVolume::ROOT);
+    let mut card = volumes::FatVolume::exfat(4 * 1024 * 1024, cluster);
+    for (name, content) in [("listed.jpg", &listed), ("trailed.jpg", &trailed)] {
+        let folder = card.folder(root, name, 1);
+        card.write(folder, name, content);
+    }
+
+    let (artifacts, _) = scan(&card.formatted(cluster).into_bytes());
+
+    let found: Vec<(Option<&str>, &[u8])> = artifacts
+        .iter()
+        .map(|found| (found.finding.name.as_deref(), &*found.bytes))
+        .collect();
+    assert_eq!(found, [(Some("listed.jpg"), &*listed), (None, &photos[1])]);
 }
 
 #[test]
 fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
-    // The state a re-format leaves: the `FILE` record survives on the surface,
-    // the boot sector that said where the volume began does not. Its content
-    // cannot be placed — a run list counts clusters of a volume nobody can
-    // find — but the record still says which file it was, how large, and when.
-    // Losing that is losing the only evidence the file ever existed.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(4096)
-        .build();
-    let file =
-        argos_fs::fixture::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
-    let mft_at = 32 * 1024;
-    let mut image = argos_fs::fixture::ntfs_volume(CHUNK * 6, mft_at, &file);
-    // Neither boot sector: NTFS keeps one at the volume's first sector and a
-    // copy at its last, and a re-format that leaves either behind leaves a
-    // volume the sweep can still resolve. Both gone is the case with nothing
-    // left to resolve against — and the case the record has to survive.
-    let sector = argos_fs::fixture::SECTOR;
+    // A format left the record and no boot sector. The clusters cannot be
+    // placed, but the record still says which file it was, how large and when.
+    let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
+    let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
+    let mut image = volumes::ntfs_volume(CHUNK * 6, &file);
+    // Neither boot sector: with one of the two the volume could still be
+    // placed.
+    let sector = volumes::SECTOR;
     image[..sector].fill(0);
     let end = image.len() - sector;
     image[end..].fill(0);
-    let record_at = mft_at + 1024;
 
     let (_, report) = scan(&image);
 
     assert!(
-        report.unattributed_residue > 0,
+        report.coverage.unattributed_residue > 0,
         "the record sits in a region no volume covers"
     );
     let named = report
@@ -430,7 +548,8 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
         "the record carries the times the file was made and last written"
     );
     assert_eq!(
-        named.record_at, record_at as u64,
+        named.record_at,
+        volumes::NTFS_FILE_AT as u64,
         "where the record lay is where the lost $MFT lay"
     );
     assert!(
@@ -438,10 +557,9 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
         "the map of the file's fragments survives with the record that carried it"
     );
 
-    // The census is what makes the count above readable: a run that placed
-    // nothing here has to say how much there was to place, or a re-formatted
-    // disk and an empty one report the same way (A-CONFIDENCE-HONEST).
-    let census = report.orphan_census;
+    // Says how much there was to place, or a disk that was formatted again
+    // would look like an empty one (`A-CONFIDENCE-HONEST`).
+    let census = report.coverage.residue_census;
     assert!(
         census.seen >= census.valid && census.valid > 0,
         "the records the sweep found were read, not merely counted: {census:?}"
@@ -459,46 +577,28 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
 
 #[test]
 fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
-    // A run list that survived a re-format can point at clusters since reused.
-    // The double confirmation drops the claim, which is right — but a drop
-    // that leaves no trace makes "the bytes were overwritten" and "this run
-    // never looked" the same silence.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(4096)
-        .build();
-    let file =
-        argos_fs::fixture::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
-    let mft_at = 32 * 1024;
-    let intact = argos_fs::fixture::ntfs_volume(CHUNK * 6, mft_at, &file);
+    // A claim about clusters that hold something else by now is dropped, and
+    // counted: "the bytes were overwritten" is not "nobody looked".
+    let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
+    let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
+    let intact = volumes::ntfs_volume(CHUNK * 6, &file);
 
     // Control: with the clusters still holding the file, the claim confirms.
     let (_, before) = scan(&intact);
     assert_eq!(
-        before.metadata_unconfirmed, 0,
+        before.coverage.metadata_unconfirmed, 0,
         "a claim the medium confirms is not counted as contradicted"
     );
 
-    // One variable changes: the clusters the record still claims now hold
-    // something else, exactly as reuse after a delete leaves them.
+    // Only the clusters of the file change.
     let mut reused = intact;
     let at = file.offset();
     reused[at..at + file.content.len()].fill(0x5A);
 
     let (_, after) = scan(&reused);
-    // Twice, and that is the pipeline being described accurately rather than
-    // a miscount: a located volume's own `$MFT` is also a region of `FILE`
-    // records the sweep finds, so the record is resolved once by the `$MFT`
-    // walk and once by the orphan scan over the region containing it. When
-    // both confirm, `consolidate` merges the two findings and the duplication
-    // is invisible; when neither does, the counter is what makes it visible.
-    assert!(
-        after.attributed_residue > 0,
-        "the `$MFT` sits in a region the located volume covers"
-    );
-    assert_eq!(
-        after.metadata_unconfirmed, 2,
-        "one claim per path that resolved it, and neither path reported one"
-    );
+    assert_eq!(after.coverage.metadata_unconfirmed, 1);
+    // The records of a volume's own `$MFT` are not residue as well.
+    assert_eq!(after.coverage.attributed_residue, 0);
     assert!(
         !after
             .lost_files
@@ -508,52 +608,435 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     );
 }
 
+/// What a deleted file had goes to the next one that needs room. The picture
+/// that is there then is not the deleted file's, and gets no name from it.
+#[test]
+fn a_deleted_file_is_not_given_what_another_has_now() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let (cluster, block) = (volumes::NTFS_CLUSTER, volumes::EXT4_BLOCK);
+
+    let now = volumes::FilePlan::new("now.jpg", 40 * cluster, picture.len());
+    let now = now.with_content(picture.clone());
+    let mut ntfs = volumes::NtfsVolume::new(CHUNK * 6);
+    let record = ntfs.hold(volumes::NtfsRecord::live("now.jpg"), &now);
+    ntfs.add(record);
+    let before = volumes::NtfsRecord::deleted("before.jpg");
+    ntfs.add(before.stream("", &[(40, 4)], 4 * cluster as u64));
+
+    let before = volumes::FilePlan::new("before.jpg", 64 * block, 16 * block);
+    let mut ext4 = volumes::ext4_volume(CHUNK * 6, &before);
+    ext4[64 * block..][..picture.len()].copy_from_slice(&picture);
+    volumes::ext4_in_use(&mut ext4, &[1..20, 64..72]);
+
+    let place = volumes::BTRFS_DATA_AT;
+    let before = volumes::FilePlan::new("before.jpg", place, 4 * volumes::BTRFS_SECTOR);
+    let now = volumes::FilePlan::new("now.jpg", place, picture.len());
+    let mut btrfs = volumes::BtrfsVolume::new(CHUNK * 16);
+    let mut apfs = volumes::ApfsContainer::new(CHUNK * 16);
+    for plan in [before, now.with_content(picture.clone())] {
+        let file = btrfs.add(&plan);
+        btrfs.write(volumes::BTRFS_FILES, &[&[&file]]);
+        btrfs.commit();
+        let file = apfs.add(&plan);
+        apfs.write(volumes::APFS_VOLUME, &[&[&file]]);
+        apfs.commit();
+    }
+
+    for image in [
+        ntfs.into_bytes(),
+        ext4,
+        btrfs.into_bytes(),
+        apfs.into_bytes(),
+    ] {
+        let (artifacts, report) = scan(&image);
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(artifacts[0].finding.name, None);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn of_the_files_that_had_one_place_the_last_to_write_there_has_what_it_holds() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let cluster = volumes::NTFS_CLUSTER;
+    let last = volumes::FilePlan::new("last.jpg", 40 * cluster, picture.len());
+    let last = last.with_content(picture.clone());
+    for is_listed_first in [true, false] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+        let last = volume.hold(volumes::NtfsRecord::deleted("last.jpg"), &last);
+        let before = volumes::NtfsRecord::deleted("before.jpg");
+        let before = before.stream("", &[(40, 4)], 4 * cluster as u64);
+        let mut records = [last, before];
+        if !is_listed_first {
+            records.reverse();
+        }
+        for record in records {
+            volume.add(record);
+        }
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("last.jpg"));
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+/// A file can have been given blocks and not have written to them yet. What the
+/// deleted one left there is its own when the size agrees. When it does not,
+/// the picture still begins in blocks that nobody else has.
+#[test]
+fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let block = volumes::EXT4_BLOCK;
+    let mut appended = picture.clone();
+    appended.resize(8 * block, 0x5A);
+    // Its images end where the file does, as the picture alone would.
+    let listed = images::with_appended(&picture, &[images::Jpeg::new().build()], block);
+    for (content, kept) in [
+        (&picture, &picture),
+        (&appended, &picture),
+        (&listed, &listed),
+    ] {
+        let file = volumes::FilePlan::new("photo.jpg", 64 * block, content.len());
+        let file = file.with_content(content.clone());
+        let mut image = volumes::ext4_volume(CHUNK * 6, &file);
+        volumes::ext4_in_use(&mut image, &[1..20, 66..72]);
+
+        let (artifacts, _) = scan(&image);
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
+        assert_eq!(artifacts[0].bytes, *kept);
+    }
+}
+
+#[test]
+fn a_deleted_file_ends_before_the_first_bytes_of_another() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let clusters = picture.len().div_ceil(cluster);
+    // Some cameras append to their pictures.
+    let mut appended = picture.clone();
+    appended.resize((clusters + 3) * cluster, 0x5A);
+    // That the last image is whole says nothing of what lies before it.
+    let listed = images::with_appended(&picture, &[images::photo_jpeg(320, 240, 7)], cluster);
+    // The first of these stops a decoder. The other decodes for a while.
+    let others = [
+        vec![0xFF; cluster],
+        images::Disk::noisy(cluster, 7).into_bytes(),
+    ];
+    for (content, kept, confidence, others_found) in [
+        (picture, 3, Confidence::PartialOrThumbnail, 0),
+        (listed, 3, Confidence::PartialOrThumbnail, 1),
+        // All of the picture is there.
+        (appended, clusters + 1, Confidence::FsMetadata, 0),
+    ] {
+        for other in &others {
+            let len = content.len();
+            let file = volumes::FilePlan::new("photo.jpg", 40 * cluster, len);
+            let file = file.with_content(content.clone());
+            let other = volumes::FilePlan::new("other", (40 + kept) * cluster, cluster)
+                .with_content(other.clone());
+            let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+            for (record, file) in [
+                (volumes::NtfsRecord::deleted("photo.jpg"), &file),
+                (volumes::NtfsRecord::live("other"), &other),
+            ] {
+                let record = volume.hold(record, file);
+                volume.add(record);
+            }
+
+            let (artifacts, _) = scan(&volume.into_bytes());
+
+            assert_eq!(artifacts.len(), 1 + others_found, "{artifacts:?}");
+            assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
+            assert_eq!(artifacts[0].finding.confidence, confidence);
+            assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
+            assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
+        }
+    }
+}
+
+/// What a scan finds of a deleted file that lies in two pieces.
+fn scan_pieces(content: &[u8]) -> Vec<Collected> {
+    let cluster = volumes::NTFS_CLUSTER;
+    let first = 2 * cluster;
+    let parts = [(60 * cluster, first), (40 * cluster, content.len() - first)];
+    let file = volumes::FilePlan::fragmented("photo.jpg", &parts).with_content(content.to_vec());
+    scan(&volumes::ntfs_volume(CHUNK * 8, &file)).0
+}
+
+#[test]
+fn a_deleted_file_ends_before_the_picture_of_one_that_left_no_metadata() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    // Its data goes on in what lies behind it until a code comes up that ends
+    // it, and all of that is one chunk.
+    let screenshot = images::photo_png(300, 200, 0x51ED_2A11_0000_0004, usize::MAX);
+    let others = [
+        images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0005),
+        images::noisy_png(64, 64, 9),
+    ];
+    for (picture, other) in [&photo, &screenshot]
+        .into_iter()
+        .flat_map(|picture| others.iter().map(move |other| (picture, other)))
+    {
+        let behind = picture.len().next_multiple_of(cluster) + cluster;
+        // In the middle of the picture, and behind it.
+        for at in [3 * cluster, behind] {
+            let mut content = picture.clone();
+            content.resize(at, 0x5A);
+            content.extend(other);
+            content.resize(content.len() + cluster, 0x5A);
+
+            let artifacts = scan_pieces(&content);
+
+            assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+            for artifact in artifacts {
+                let is_named = artifact.finding.name.is_some();
+                let expected = if is_named { &content[..at] } else { other };
+                assert_eq!(artifact.bytes, expected);
+            }
+        }
+    }
+}
+
+/// Cameras append pictures to their own and list them in the first, whose own
+/// thumbnail can begin on a cluster as well.
+#[test]
+fn the_further_pictures_of_a_file_stay_in_it() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let preview = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0005);
+
+    let mut described = images::Jpeg::new()
+        .with_exif_thumbnail(&images::Jpeg::new().build())
+        .with_entropy_bytes(2 * cluster)
+        .build();
+    let starts = described.windows(3).skip(2);
+    let thumbnail = 2 + starts.take_while(|bytes| **bytes != described[..3]).count();
+    // A comment moves the thumbnail to where a cluster begins.
+    let comment = cluster - thumbnail - 2;
+    let mut segment = vec![0xFF, 0xFE];
+    segment.extend(u16::try_from(comment).expect("short").to_be_bytes());
+    segment.resize(comment + 2, b' ');
+    described.splice(2..2, segment);
+
+    for mut content in [
+        images::with_appended(&picture, &[&preview], cluster),
+        [&*picture, &preview].concat(),
+        described,
+        // Shorter than a cluster.
+        images::Jpeg::new().build(),
+    ] {
+        content.resize(content.len() + 2 * cluster, 0x5A);
+
+        let artifacts = scan_pieces(&content);
+
+        let mut found = artifacts
+            .iter()
+            .filter(|found| found.finding.parent.is_none());
+        let whole = found.next().expect("the file");
+        assert_eq!(whole.finding.name.as_deref(), Some("photo.jpg"));
+        assert!(whole.bytes == content, "{artifacts:?}");
+        assert!(found.next().is_none(), "{artifacts:?}");
+    }
+}
+
+/// A file system that copies on write keeps once what a file and its changed
+/// copy have in common.
+#[test]
+fn two_files_that_share_their_first_bytes_both_come_back() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let mut rows = images::Disk::noisy(128 * 385, 9).into_bytes();
+    for row in rows.chunks_mut(385) {
+        row[0] = 0; // Not filtered.
+    }
+    let original = images::png_from_raw(128, 128, &rows);
+    *rows.last_mut().expect("a row") ^= 1;
+    let changed = images::png_from_raw(128, 128, &rows);
+    assert_eq!(original[..cluster], changed[..cluster]);
+
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+    let first = volume.write(40, &original[..cluster]);
+    let files = [("original.png", original, 41), ("changed.png", changed, 80)];
+    for (age, (name, content, rest)) in files.iter().enumerate() {
+        let created = volumes::NTFS_CREATED + age as u64;
+        let record = volumes::NtfsRecord::deleted(name).created(created);
+        let rest = volume.write(*rest, &content[cluster..]);
+        volume.add(record.stream("", &[first, rest], content.len() as u64));
+    }
+
+    let (artifacts, _) = scan(&volume.into_bytes());
+
+    assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+    for (name, content, _) in files {
+        let mut named = artifacts.iter();
+        let found = named.find(|found| found.finding.name.as_deref() == Some(name));
+        assert_eq!(found.expect("both have a name").bytes, content);
+    }
+}
+
+/// A place is given to another file only after the one that had it is gone.
+#[test]
+fn of_two_files_with_one_beginning_the_later_has_the_picture() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let mut content = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    content.resize(content.len().next_multiple_of(cluster) + 4 * cluster, 0x5A);
+    let clusters = (content.len() / cluster) as u64;
+    let second = |time: u64, seconds: u64| time + seconds * 10_000_000;
+    for (created, deleted) in [
+        ([0, 1], None),
+        ([0, 0], Some([0, 1])),
+        // One moved here from another disk keeps the time it was made there.
+        ([1, 0], Some([0, 1])),
+    ] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        volume.write(40, &content);
+        let mut journal = Vec::new();
+        for (index, name) in ["before.jpg", "after.jpg"].into_iter().enumerate() {
+            let created = second(volumes::NTFS_CREATED, created[index]);
+            let clusters = clusters - index as u64;
+            let record = volumes::NtfsRecord::deleted(name).created(created);
+            let size = clusters * cluster as u64;
+            let number = volume.add(record.stream("", &[(40, clusters)], size));
+            if let Some(deleted) = deleted {
+                let deleted = second(volumes::NTFS_DELETED, deleted[index]);
+                journal.extend(volumes::usn_deletion(name, number, deleted));
+            }
+        }
+        let run = volume.write(20, &journal);
+        let entries = volumes::NtfsRecord::live("$UsnJrnl");
+        volume.add(entries.stream("$J", &[run], journal.len() as u64));
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("after.jpg"));
+        assert_eq!(artifacts[0].bytes, content[..content.len() - cluster]);
+        assert_eq!(report.coverage.metadata_unconfirmed, 1);
+    }
+}
+
+#[test]
+fn a_picture_put_together_is_that_of_the_file_it_begins_with() {
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0005);
+    let cluster = volumes::NTFS_CLUSTER;
+    let len = picture.len() as u64;
+    // A picture that is longer than the file took its place.
+    for (size, name) in [(len, Some("photo.jpg")), (len - 1, None)] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        let first = volume.write(40, &picture[..2 * cluster]);
+        volume.write(42, &vec![0xFF; 18 * cluster]);
+        volume.write(60, &picture[2 * cluster..]);
+        // The record with the rest of its runs is gone.
+        let record = volumes::NtfsRecord::deleted("photo.jpg");
+        volume.add(record.stream("", &[first], size));
+
+        let (artifacts, _) = scan(&volume.into_bytes());
+
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert!(artifacts[0].bytes == picture, "other bytes");
+        let finding = &artifacts[0].finding;
+        assert_eq!(finding.confidence, Confidence::Reassembled);
+        assert_eq!(finding.name.as_deref(), name);
+        assert_eq!(finding.declared_size, name.map(|_| size));
+    }
+}
+
 #[test]
 fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
-    // An ext4 volume re-formatted as NTFS: the new boot sector lands at
-    // offset 0, while the ext4 superblock a kibibyte in, its journal and the
-    // file content all survive elsewhere on the surface.
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(2048)
-        .build();
-    let block = argos_fs::fixture::EXT4_BLOCK;
-    let file = argos_fs::fixture::FilePlan::new("older.jpg", 64 * block, jpeg.len())
-        .with_content(jpeg.clone());
-    let mut image = argos_fs::fixture::ext4_volume(512 * block, &file);
-    let boot =
-        argos_fs::fixture::ntfs_boot_sector(image.len(), 64 * argos_fs::fixture::NTFS_CLUSTER);
-    image[..argos_fs::fixture::SECTOR].copy_from_slice(&boot);
+    // Volumes formatted as NTFS, which writes over their beginning. Of the ext4
+    // one, the superblock of the second group is left. All of those that the
+    // APFS one had are gone.
+    let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
+    let plan = |at| volumes::FilePlan::new("older.jpg", at, jpeg.len()).with_content(jpeg.clone());
+    let block = volumes::EXT4_BLOCK;
+    let ext4 = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &plan(64 * block));
+    let at = volumes::APFS_DATA_AT;
+    let apfs = volumes::apfs_container(2 * at, &plan(at));
+    let first_object = 9 * volumes::APFS_BLOCK;
+    for (kind, mut image, written) in [
+        (FsKind::Ext4, ext4, 8 * 1024),
+        (FsKind::Apfs, apfs, first_object),
+    ] {
+        let formatted = volumes::NtfsVolume::new(image.len()).into_bytes();
+        image[..written].fill(0);
+        image[..volumes::SECTOR].copy_from_slice(&formatted[..volumes::SECTOR]);
 
-    let (artifacts, report) = scan(&image);
+        let (artifacts, report) = scan(&image);
 
-    // An ext4 inode carries no name — names live in directory entries — so
-    // what the journal gives back is the extent tree, at the journal tier.
-    let recovered = artifacts
-        .iter()
-        .find(|artifact| artifact.confidence == Confidence::JournalResidue)
-        .expect("the pre-format file must be recovered through the residue sweep");
-    assert_eq!(recovered.stage, Stage::Filesystem);
-    assert!(
-        recovered.source_object.is_some(),
-        "a journal-recovered finding must name the inode it came from"
-    );
-    assert_eq!(recovered.bytes, jpeg);
-    assert!(
-        report
+        let recovered = artifacts
+            .iter()
+            .find(|artifact| artifact.finding.confidence == Confidence::JournalResidue)
+            .expect("the file from before the format");
+        assert_eq!(recovered.finding.stage, Stage::Filesystem, "{kind:?}");
+        assert!(recovered.finding.source_object.is_some(), "{kind:?}");
+        assert_eq!(recovered.finding.name.as_deref(), Some("older.jpg"));
+        assert_eq!(recovered.bytes, jpeg, "{kind:?}");
+        let older: Vec<_> = report
             .volumes
             .iter()
-            .any(|volume| volume.origin == argos_fs::Origin::Residual),
-        "the pre-format volume must be reported as residue"
-    );
+            .filter(|volume| volume.kind == kind)
+            .collect();
+        let [older] = older.as_slice() else {
+            panic!("one volume of {kind:?}, not {older:?}")
+        };
+        assert_eq!(older.origin, Origin::Residual, "{kind:?}");
+        let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+        assert_eq!(older.range, whole, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_volume_is_listed_once_and_says_whether_it_is_current() {
+    // The NTFS volume has a copy of its boot sector behind the sectors it
+    // counts, and the partition table lists it. The others are what an earlier
+    // table listed. The ext4 volume has a superblock in each of its two groups,
+    // and the APFS container some more in its ring.
+    let (first, sectors) = (128, 768);
+    let ntfs_at = first as usize * volumes::SECTOR;
+    let ext4_at = 1024 * 1024;
+    let apfs_at = 11 * 1024 * 1024;
+    let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
+    let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, &file);
+    let ext4_blocks = volumes::EXT4_GROUP + 256;
+    let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
+    let content = volumes::FilePlan::new("kept.jpg", volumes::APFS_DATA_AT, 4096);
+    let apfs = volumes::apfs_container(1024 * 1024, &content);
+    let image = volumes::Image::new(13 * 1024 * 1024)
+        .with(0, &volumes::mbr(first, sectors, 0x07))
+        .with(ntfs_at, &ntfs)
+        .with(ext4_at, &ext4)
+        .with(apfs_at, &apfs)
+        .into_bytes();
+
+    let (_, report) = scan(&image);
+
+    let listed: Vec<_> = report
+        .volumes
+        .iter()
+        .map(|volume| (volume.kind, volume.origin, volume.range))
+        .collect();
+    let covers = |at: usize, len: usize| ByteRange::new(ByteOffset::new(at as u64), len as u64);
+    let counted = ntfs.len() - volumes::SECTOR;
+    let expected = [
+        (FsKind::Ntfs, Origin::Current, covers(ntfs_at, counted)),
+        (FsKind::Ext4, Origin::Residual, covers(ext4_at, ext4.len())),
+        (FsKind::Apfs, Origin::Residual, covers(apfs_at, apfs.len())),
+    ];
+    assert_eq!(listed, expected);
 }
 
 #[test]
 fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
-    // Extents that survived a format can point anywhere. Without a signature
-    // at the start, there is no image to claim — at any tier.
-    let file = argos_fs::fixture::FilePlan::new("stale.jpg", 128 * 1024, 4096)
-        .with_content(vec![0x5A; 4096]);
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
+    // Without a signature at the start there is no image to claim, at any tier.
+    let file = volumes::FilePlan::new("stale.jpg", 128 * 1024, 4096).with_content(vec![0x5A; 4096]);
+    let image = volumes::ntfs_volume(CHUNK * 6, &file);
 
     let (artifacts, report) = scan(&image);
 
@@ -565,49 +1048,81 @@ fn metadata_pointing_at_bytes_that_are_not_an_image_yields_nothing() {
 }
 
 #[test]
-fn a_corrupt_candidate_is_counted_never_reported() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let truncated = argos_carve::fixture::truncated(&jpeg, jpeg.len() / 2);
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 2)
-        .with(4096, &truncated)
+fn a_corrupt_candidate_is_counted_and_never_reported() {
+    let jpeg = images::Jpeg::new().build();
+    let survivor = images::png(16, 16);
+    let image = images::Disk::filled(CHUNK * 4)
+        // Its picture is gone.
+        .with(4096, &images::truncated(&jpeg, 256))
+        // The length of its first segment, then a byte its header's checksum
+        // covers.
+        .with(CHUNK, &images::with_flipped_byte(&jpeg, 4))
+        .with(
+            2 * CHUNK,
+            &images::with_flipped_byte(&images::png(32, 32), 20),
+        )
+        .with(3 * CHUNK, &survivor)
         .into_bytes();
 
     let (artifacts, report) = scan(&image);
 
-    assert!(artifacts.is_empty());
-    assert_eq!(report.rejected_candidates, 1);
+    let bytes: Vec<_> = artifacts.iter().map(|artifact| &artifact.bytes).collect();
+    assert_eq!(bytes, [&survivor], "what follows them is still found");
+    assert_eq!(report.rejected_candidates, 3);
 }
 
-/// Broken candidates planted for the budget test.
-///
-/// Enough of them that a stage which charges every failure its whole
-/// per-candidate ceiling runs out partway, which is what a used disk does:
-/// its fragmentation points number in the thousands.
+#[test]
+fn an_image_is_found_wherever_its_signature_falls() {
+    let len = CHUNK * 3;
+    let restarts = images::Jpeg::new().with_restart_interval(4).build();
+    // The bytes before it can look like the beginning of another one.
+    let before: [&[u8]; 3] = [&[], &[0xFF, 0xD8], &[0xFF, 0xD8, 0xFF, 0xD8]];
+    for picture in [images::png(16, 16), restarts] {
+        // On no boundary at all, across the edge of a chunk, and at the very
+        // end.
+        for at in [1_003, CHUNK - 3, 2 * CHUNK - 1, len - picture.len()] {
+            for before in before {
+                let image = images::Disk::filled(len)
+                    .with(at - before.len(), before)
+                    .with(at, &picture);
+                let (artifacts, _) = scan(&image.into_bytes());
+                let [artifact] = artifacts.as_slice() else {
+                    let count = artifacts.len();
+                    panic!("{count} artifacts for the picture at {at} behind {before:?}");
+                };
+                assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
+                assert_eq!(artifact.bytes, picture);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_medium_of_zeros_holds_nothing_to_find_or_to_reject() {
+    let (artifacts, report) = scan(&images::zero_filled(CHUNK * 2));
+    assert_eq!(artifacts, []);
+    assert_eq!(report.rejected_candidates, 0);
+}
+
+/// Broken candidates for the test of the budget: enough that a stage that
+/// spends its whole limit on each would run out.
 const BROKEN_CANDIDATES: usize = 200;
 
 const MIB: u64 = 1024 * 1024;
 
 #[test]
 fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
-    // A photograph overwritten partway through cannot be reassembled: the
-    // bytes are not on the medium to be found. What is there is its beginning,
-    // and the decoder can say exactly how much of it decodes. Before, such a
-    // candidate produced no file at all.
-    //
-    // Beside it, a thumbnail-cache entry truncated the same way. It must
-    // produce nothing: the search floor is what keeps a used disk's caches out
-    // of the output, and it has to hold for partials as it does for whole
-    // files (docs/defects/02-thumbnail-provenance.md).
-    let photo = argos_carve::fixture::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
-    let cache = argos_carve::fixture::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
-    let disk = argos_carve::fixture::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
-        .with(
-            64 * 1024,
-            &argos_carve::fixture::truncated(&photo, photo.len() * 6 / 10),
-        )
+    // A photograph overwritten in part cannot be completed, and its beginning
+    // decodes. Beside it, an entry of a thumbnail cache cut in the same way,
+    // which must give nothing: the smallest size holds for a part as for a
+    // whole.
+    let photo = images::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
+    let cache = images::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
+    let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
+        .with(64 * 1024, &images::truncated(&photo, photo.len() * 6 / 10))
         .with(
             2 * 1024 * 1024,
-            &argos_carve::fixture::truncated(&cache, cache.len() * 6 / 10),
+            &images::truncated(&cache, cache.len() * 6 / 10),
         )
         .into_bytes();
 
@@ -621,17 +1136,15 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
 
     let partials: Vec<_> = artifacts
         .iter()
-        .filter(|artifact| artifact.confidence == Confidence::PartialOrThumbnail)
+        .filter(|artifact| artifact.finding.confidence == Confidence::PartialOrThumbnail)
         .collect();
     let [partial] = partials.as_slice() else {
         panic!("expected exactly the photograph's prefix, got {partials:?}");
     };
-    assert_eq!(partial.extents[0].start.get(), 64 * 1024);
-    // The decoder cannot see where the planted bytes ended, so it may walk a
-    // little way into whatever followed before a Huffman code stops matching.
-    // Those bytes are on the medium and did decode, so reporting them is
-    // honest; what must hold is that everything the photograph did cover comes
-    // back exactly, and nothing is padded or invented.
+    assert_eq!(partial.finding.extents[0].start.get(), 64 * 1024);
+    // The decoder may go a little into what follows before a code stops
+    // matching. Those bytes are on the medium. All that the photograph did
+    // cover has to come back, and nothing invented.
     let planted = photo.len() * 6 / 10;
     let overlap = partial.bytes.len().min(planted);
     assert_eq!(
@@ -649,25 +1162,22 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
         "and must not run far past it: {} of {planted}",
         partial.bytes.len()
     );
-    assert_eq!(report.partial_prefixes, 1);
+    assert_eq!(report.coverage.partial_prefixes, 1);
     assert_eq!(
-        report.reassembly_skipped_small, 1,
+        report.coverage.reassembly_skipped_small, 1,
         "the cache entry declares 258 pixels and is left to the floor"
     );
 }
 
 #[test]
 fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
-    // The condition the region search exists for, and the one no fixture of a
-    // few hundred kilobytes can pose: a header two hundred megabytes in, whose
-    // continuation is near it and whose candidate blocks are nowhere near the
-    // start of the medium. The medium is generated per byte read rather than
-    // held, so the distances are a disk's.
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES as u64;
+    // A header two hundred megabytes in, with its rest nearby and most blocks
+    // far away. The medium is generated as it is read, so the distances are a
+    // disk's.
+    let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
     let header = 200 * MIB;
-    let layout =
-        argos_carve::fixture::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
+    let layout = images::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
 
     let workers = 4;
     let session = ScanSession::new(config(workers));
@@ -679,196 +1189,375 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
     let recovered = sink
         .artifacts()
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::Reassembled)
+        .find(|artifact| artifact.finding.confidence == Confidence::Reassembled)
         .expect("the fragmented photograph must be reassembled");
     assert_eq!(
         recovered.bytes, photo,
         "a reassembly must be the planted bytes, not merely something that decoded"
     );
     assert_eq!(
-        recovered.extents.len(),
+        recovered.finding.extents.len(),
         2,
         "both fragments are reported: {:?}",
-        recovered.extents
+        recovered.finding.extents
     );
-    assert_eq!(report.reassembled, 1);
+    assert_eq!(report.coverage.reassembled, 1);
 }
 
 #[test]
 fn every_fragmentation_point_is_offered_to_reassembly() {
-    // None of these can be reassembled — their remainders are not on the
-    // medium — so each costs the search one failed attempt and nothing else.
-    // A stage that stops before the last one has spent its budget on the
-    // accounting rather than on the medium, and the candidates it never
-    // reached are the ones a real disk holds furthest in.
-    // Real encoded photographs, so the entropy decoder actually walks a scan
-    // and reports a fragmentation point; a distinct one each, so a search
-    // cannot complete one candidate out of another's bytes.
+    // None has a rest to find, so each costs one failed attempt. A stage that
+    // stops before the last has spent its budget on something else.
+    //
+    // Real photographs, so that the decoder has a scan to walk, and each
+    // another one, so that none completes another.
     let stride = 16384;
-    let mut disk =
-        argos_carve::fixture::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
+    let mut disk = images::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
     for index in 0..BROKEN_CANDIDATES {
-        let photo =
-            argos_carve::fixture::photo_jpeg(160, 120, 0x51ED_0000_0000_0001 + index as u64);
-        let truncated = argos_carve::fixture::truncated(&photo, photo.len() / 2);
+        let photo = images::photo_jpeg(160, 120, 0x51ED_0000_0000_0001 + index as u64);
+        let truncated = images::truncated(&photo, photo.len() / 2);
         disk = disk.with(stride * (index + 1), &truncated);
     }
 
     let (_, report) = scan(&disk.into_bytes());
 
     assert_eq!(
-        report.reassembly_attempted, BROKEN_CANDIDATES as u64,
+        report.coverage.reassembly_attempted, BROKEN_CANDIDATES as u64,
         "every fragmentation point the sweep found must reach the search"
     );
     assert_eq!(
-        report.reassembled, 0,
+        report.coverage.reassembled, 0,
         "no remainder was planted, so reassembling one would be inventing it"
     );
 }
 
-/// A view that fails every read overlapping a chosen range, the way a medium
-/// with a bad sector does.
-struct Damaged {
-    inner: Cursor<Vec<u8>>,
-    bad: std::ops::Range<u64>,
+/// Notes whether a scan is in a stage.
+struct During {
+    stage: Stage,
+    now: Arc<AtomicBool>,
 }
 
-impl std::io::Read for Damaged {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let at = self.inner.position();
-        let end = at.saturating_add(buf.len() as u64);
-        if at < self.bad.end && self.bad.start < end {
-            return Err(std::io::Error::other("medium reports bad sector"));
+impl During {
+    fn new(stage: Stage) -> Self {
+        let now = Arc::default();
+        Self { stage, now }
+    }
+}
+
+impl ProgressSink for During {
+    fn emit(&self, event: ScanEvent) {
+        if let ScanEvent::StageStarted { stage, .. } = event {
+            self.now.store(stage == self.stage, Ordering::Release);
         }
-        std::io::Read::read(&mut self.inner, buf)
     }
 }
 
-impl std::io::Seek for Damaged {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        std::io::Seek::seek(&mut self.inner, pos)
+/// A view that fails every read of a range, as a medium with a bad sector does,
+/// while `fails` is set.
+struct Damaged<V> {
+    inner: V,
+    bad: Range<u64>,
+    fails: Arc<AtomicBool>,
+    /// How many reads have failed.
+    failed: Arc<AtomicU64>,
+}
+
+impl<V> Damaged<V> {
+    fn always(inner: V, bad: Range<usize>) -> Self {
+        Self::when(Arc::new(AtomicBool::new(true)), inner, bad)
+    }
+
+    fn when(fails: Arc<AtomicBool>, inner: V, bad: Range<usize>) -> Self {
+        let bad = bad.start as u64..bad.end as u64;
+        let failed = Arc::default();
+        Self {
+            inner,
+            bad,
+            fails,
+            failed,
+        }
     }
 }
 
-#[test]
-fn an_unreadable_region_is_reported_and_never_recovered_from() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let readable_at = 4096;
-    let damaged_at = CHUNK + 8192;
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 3)
-        .with(readable_at, &jpeg)
-        .with(damaged_at, &jpeg)
-        .into_bytes();
-    let bad = damaged_at as u64..(damaged_at + jpeg.len()) as u64;
+impl<V: Read + Seek> Read for Damaged<V> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let at = self.inner.stream_position()?;
+        let end = at.saturating_add(buf.len() as u64);
+        let is_hit = at < self.bad.end && self.bad.start < end;
+        if is_hit && self.fails.load(Ordering::Acquire) {
+            self.failed.fetch_add(1, Ordering::Release);
+            return Err(io::Error::other("medium reports bad sector"));
+        }
+        self.inner.read(buf)
+    }
+}
 
-    let session = ScanSession::new(config(2));
-    let medium = Medium::new(
-        (0..2)
-            .map(|_| Damaged {
-                inner: Cursor::new(image.clone()),
-                bad: bad.clone(),
-            })
-            .collect(),
-        image.len() as u64,
-    )
-    .expect("medium");
-    let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &Discard).expect("scan");
+impl<V: Seek> Seek for Damaged<V> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
 
-    assert!(
-        !report.unreadable.is_empty(),
-        "damage must be reported, not silently skipped"
-    );
-    // The intact copy is still recovered; nothing is reported from the damage.
-    let artifacts = sink.artifacts();
-    assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].extents[0].start.get(), readable_at as u64);
+/// Scans a medium that does not read at `bad`. It is swept as one chunk, so all
+/// of the `CHUNK` bytes around that, from a multiple of it on, count as damage.
+fn scan_damaged(image: &[u8], bad: Range<usize>) -> (Vec<Collected>, ScanReport) {
+    let config = ScanConfig::builder()
+        .workers(NonZeroUsize::new(2).expect("at least one worker"))
+        .chunk_bytes(image.len())
+        .min_long_side(0)
+        .build()
+        .expect("valid configuration");
+    let views = views(image, 2).into_iter();
+    let views = views
+        .map(|view| Damaged::always(view, bad.clone()))
+        .collect();
+    let (artifacts, report) = scan_through(views, image.len(), config);
+
+    let damaged = bad.start / CHUNK * CHUNK;
+    let damaged = ByteRange::new(ByteOffset::new(damaged as u64), CHUNK as u64);
+    assert_eq!(report.unreadable, [damaged]);
     assert!(
         !report.is_complete(),
         "a damaged scan is not a complete one"
     );
+    for artifact in &artifacts {
+        let extents = &artifact.finding.extents;
+        assert!(!extents.iter().any(|extent| extent.overlaps(damaged)));
+    }
+    (artifacts, report)
 }
 
 #[test]
-fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
-    // Damage is recorded at retry-span granularity, so a bad sector condemns
-    // the whole span around it — including images that were individually
-    // readable and did validate. Dropping them is right: their bytes overlap a
-    // range whose content is unknown, and reporting one would report zeroes as
-    // evidence. Doing it silently is not, because the run then reads as a
-    // medium that held nothing rather than as one where damage cost a photo.
-    const SPAN: usize = 64 * 1024;
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    // Straddling the span boundary: the header lands in the span that reads,
-    // so the sweep still finds it, and the tail lands in the span that does
-    // not, so the finding overlaps the damage.
-    let straddling = SPAN - jpeg.len() / 2;
-    // Far enough past the image that validating it never reads these bytes:
-    // the finding must be lost to the *recorded range*, not to a failed read,
-    // which is already counted as `unrecoverable`.
-    let bad = (SPAN + 55 * 1024) as u64..(SPAN + 55 * 1024 + 512) as u64;
-    assert!(
-        ((straddling + jpeg.len()) as u64) < bad.start,
-        "the fixture must not put the image itself inside the bad sector"
-    );
+fn an_unreadable_region_is_reported_and_never_recovered_from() {
+    let jpeg = images::Jpeg::new().build();
+    let readable_at = 4096;
+    let damaged_at = CHUNK + 8192;
+    let image = images::Disk::filled(CHUNK * 3)
+        .with(readable_at, &jpeg)
+        .with(damaged_at, &jpeg)
+        .into_bytes();
 
-    let image = argos_carve::fixture::Disk::filled(SPAN * 4)
+    let (artifacts, _) = scan_damaged(&image, damaged_at..damaged_at + jpeg.len());
+
+    // The intact copy is still recovered; nothing is reported from the damage.
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(
+        artifacts[0].finding.extents[0].start.get(),
+        readable_at as u64
+    );
+}
+
+/// Damage is recorded in whole spans, so a bad sector also costs the images
+/// around it. The contents of the span are unknown, and the report says so.
+#[test]
+fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
+    let jpeg = images::Jpeg::new().build();
+    // The header is in the span that reads, and the rest in the one that does
+    // not.
+    let straddling = CHUNK - jpeg.len() / 2;
+    // Past the image, so that validation never reads it. What costs the finding
+    // is the recorded range and not a failed read.
+    let bad = CHUNK + 55 * 1024;
+    let image = images::Disk::filled(CHUNK * 4)
         .with(straddling, &jpeg)
         .into_bytes();
-    let config = ScanConfig::builder()
-        .workers(NonZeroUsize::new(1).expect("at least one worker"))
-        // Four retry spans to a chunk, so the damage costs a span rather than
-        // the whole read and the span before it still yields its signature.
-        .chunk_bytes(SPAN * 4)
-        .min_long_side(0)
-        .build()
-        .expect("valid configuration");
 
-    let session = ScanSession::new(config);
-    let medium = Medium::new(
-        vec![Damaged {
-            inner: Cursor::new(image.clone()),
-            bad,
-        }],
-        image.len() as u64,
-    )
-    .expect("medium");
-    let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &Discard).expect("scan");
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
 
-    assert_eq!(
-        report.dropped_unreadable, 1,
-        "an image that ran into damage must be counted: {report:?}"
-    );
-
-    // The tail is bytes the medium never gave and is not reported. The head
-    // is: those extents read cleanly and are, byte for byte, the start of the
-    // picture — losing them to a bad sector a kilobyte later is losing a
-    // photograph to the granularity of a retry.
-    let [head] = sink.artifacts() else {
-        panic!(
-            "the part before the damage must come back, got {}",
-            sink.artifacts().len()
-        );
+    assert_eq!(report.coverage.dropped_unreadable, 1);
+    // The beginning read well, and is the start of the picture.
+    let [head] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
     };
-    assert_eq!(head.confidence, Confidence::PartialOrThumbnail);
-    assert_eq!(head.extents.len(), 1);
-    assert_eq!(head.extents[0].start.get(), straddling as u64);
+    assert_eq!(head.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(head.finding.start().get(), straddling as u64);
+    assert_eq!(head.bytes, image[straddling..CHUNK], "nothing is padded");
+    assert_eq!(head.finding.declared_size, Some(jpeg.len() as u64));
+
+    // The metadata of this one is right, and all of it is in the span that
+    // does not read.
+    let file = volumes::FilePlan::new("beach.jpg", CHUNK + 4096, jpeg.len()).with_content(jpeg);
+    let image = volumes::ntfs_volume(CHUNK * 4, &file);
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
+    assert_eq!(artifacts, []);
+    let coverage = report.coverage;
+    let counted = (coverage.dropped_unreadable, coverage.metadata_unconfirmed);
+    assert_eq!(counted, (1, 0));
+}
+
+#[test]
+fn a_picture_comes_back_up_to_the_bad_sector_in_it() {
+    let photo = images::photo_jpeg(1280, 960, 0x5EED_0BAD_5EC7_0001);
+    let (at, bad) = (4096, CHUNK + 1000);
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0002)
+        .with(at, &photo)
+        .into_bytes();
+    assert!(at + photo.len() > 2 * CHUNK, "the photograph is too short");
+
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
+
+    let [head] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(head.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(head.finding.start().get(), at as u64);
+    assert_eq!(head.bytes, photo[..head.bytes.len()]);
+    // To the last unit of the picture in front of the damage.
+    let lost = CHUNK - (at + head.bytes.len());
+    assert!(lost < 256, "{lost} bytes that read are not in it");
+    let coverage = &report.coverage;
     assert_eq!(
-        head.extents[0].end_saturating().get(),
-        SPAN as u64,
-        "it must stop exactly where the damage starts"
+        (coverage.partial_prefixes, coverage.dropped_unreadable),
+        (1, 1)
     );
-    assert_eq!(
-        head.bytes,
-        image[straddling..SPAN],
-        "and hold the medium's own bytes, with nothing padded"
-    );
+    // What comes next of it lies in the damage. There is nothing to search for.
+    assert_eq!(report.fragmentation, []);
+}
+
+/// The decoder reads ahead of itself, but the picture ends where it ends.
+#[test]
+fn a_picture_right_in_front_of_a_bad_sector_comes_back_whole() {
+    let photo = images::photo_jpeg(640, 480, 0x5EED_0BAD_5EC7_0003);
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0004)
+        .with(2 * CHUNK - photo.len(), &photo)
+        .into_bytes();
+
+    let (artifacts, report) = scan_damaged(&image, 2 * CHUNK..2 * CHUNK + 512);
+
+    let [whole] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(whole.finding.confidence, Confidence::ContiguousCarve);
+    assert_eq!(whole.bytes, photo);
+    assert_eq!(report.coverage.dropped_unreadable, 0);
+}
+
+#[test]
+fn a_picture_is_put_together_from_pieces_on_either_side_of_a_bad_sector() {
+    let block = carve::blocks::BLOCK_BYTES;
+    let photo = images::photo_jpeg(640, 480, 0x5EED_0BAD_5EC7_0005);
+    let (first, second) = photo.split_at(5 * block);
+    let at = CHUNK - 2 * block - first.len();
+    let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0006)
+        .with(at, first)
+        .with(2 * CHUNK, second)
+        .into_bytes();
+
+    let (artifacts, _) = scan_damaged(&image, CHUNK..CHUNK + 512);
+
+    let [whole] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert_eq!(whole.bytes, photo);
+}
+
+#[test]
+fn a_thumbnail_in_front_of_a_bad_sector_comes_back() {
+    let thumbnail = images::photo_jpeg(320, 240, 0x5EED_0BAD_5EC7_0007);
+    let photo = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let within = photo.windows(thumbnail.len());
+    let within = within.clone().position(|bytes| bytes == thumbnail);
+    let at = CHUNK - thumbnail.len() - within.expect("the photograph carries it");
+    let image = images::Disk::noisy(CHUNK * 3, 0x5EED_0BAD_5EC7_0008)
+        .with(at, &photo)
+        .into_bytes();
+
+    let (artifacts, _) = scan_damaged(&image, CHUNK..CHUNK + 512);
+
+    let [artifact] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(artifact.finding.parent, Some(ByteOffset::new(at as u64)));
+    assert_eq!(artifact.bytes, thumbnail);
+}
+
+/// A failing disk loses sectors while it is read.
+#[test]
+fn a_sector_that_stops_reading_after_the_sweep_costs_little_more_than_it_held() {
+    let photo = images::photo_jpeg(1280, 960, 0x5EED_0BAD_5EC7_0009);
+    let (at, bad, known) = (4096, CHUNK + 1000, 7 * CHUNK);
+    let image = images::Disk::noisy(CHUNK * 8, 0x5EED_0BAD_5EC7_000A)
+        .with(at, &photo)
+        .into_bytes();
+
+    let validation = During::new(Stage::Validation);
+    let view = Damaged::always(Cursor::new(image.clone()), known..known + 512);
+    let view = Damaged::when(Arc::clone(&validation.now), view, bad..bad + 512);
+    let medium = Medium::new(vec![view], image.len() as u64).expect("medium");
+    let mut sink = Collector::new();
+    let session = ScanSession::new(config(1));
+    let report = session.start(medium, &mut sink, &validation).expect("scan");
+
+    let recorded: Spans = report.unreadable.iter().copied().collect();
+    assert!(recorded.has(known as u64) && !recorded.has(bad as u64));
+    let [head] = sink.artifacts() else {
+        panic!("{} artifacts and not one", sink.artifacts().len());
+    };
+    assert_eq!(head.bytes, photo[..head.bytes.len()]);
+    // One read ahead, and what of a unit was in front of it.
+    let lost = bad - (at + head.bytes.len());
     assert!(
-        head.expected_length
-            .is_some_and(|whole| whole > head.bytes.len() as u64),
-        "the shortfall must be stated rather than the head presented as whole"
+        lost < 64 * 1024 + 256,
+        "{lost} bytes that read are not in it"
     );
+}
+
+#[test]
+fn a_deleted_file_in_which_no_image_begins_is_not_read() {
+    // On a hard disk each of these reads waits until the head is there, and a
+    // volume can have a hundred thousand deleted files.
+    let at = 2 * CHUNK;
+    let note = volumes::FilePlan::new("note.txt", at, 5_000);
+    let image = volumes::ntfs_volume(CHUNK * 6, &note);
+    let reads = |stages: Stages, swept: usize| {
+        let recovery = During::new(Stage::Filesystem);
+        let medium = Cursor::new(image.clone());
+        let view = Damaged::when(Arc::clone(&recovery.now), medium, at..at + 512);
+        let failed = Arc::clone(&view.failed);
+        let config = ScanConfig::builder()
+            .chunk_bytes(CHUNK)
+            .stages(stages)
+            .range(..ByteOffset::new(swept as u64))
+            .build()
+            .expect("valid configuration");
+        let medium = Medium::new(vec![view], image.len() as u64).expect("medium");
+        let session = ScanSession::new(config);
+        let report = session.start(medium, &mut Collector::new(), &recovery);
+        let coverage = report.expect("scan").coverage;
+        assert_eq!(coverage.metadata_unconfirmed, 1);
+        failed.load(Ordering::Acquire)
+    };
+
+    assert_eq!(reads(Stages::default(), image.len()), 0, "the sweep saw it");
+    let only_metadata = Stages {
+        carving: false,
+        reassembly: false,
+        ..Stages::default()
+    };
+    assert_eq!(reads(only_metadata, image.len()), 1, "nobody looked");
+    assert_eq!(reads(Stages::default(), at), 1, "nobody looked there");
+}
+
+#[test]
+fn a_deleted_picture_is_found_behind_more_signatures_than_are_kept() {
+    // A worker keeps two million.
+    let signatures = [0xFF, 0xD8, 0xFF, 0xFF].repeat(2_010_000);
+    let at = (CHUNK + signatures.len()).next_multiple_of(CHUNK);
+    let photo = images::photo_jpeg(320, 240, 0x5EED_0BAD_5EC7_000B);
+    let file = volumes::FilePlan::new("beach.jpg", at, photo.len()).with_content(photo.clone());
+    let mut image = volumes::ntfs_volume(at + 4 * CHUNK, &file);
+    image[CHUNK..CHUNK + signatures.len()].copy_from_slice(&signatures);
+
+    let (artifacts, report) = scan_with(&image, config(1));
+
+    assert_eq!(report.coverage.ceilings, [Ceiling::Detection].into());
+    assert!(!report.is_complete(), "not all of it was searched");
+    let [found] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(found.finding.name.as_deref(), Some("beach.jpg"));
+    assert_eq!(found.bytes, photo);
 }
 
 /// A progress sink that cancels the run the first time the sweep reports.
@@ -907,7 +1596,7 @@ fn cancelling_stops_the_scan_and_keeps_what_was_already_found() {
     assert!(seen_progress.load(Ordering::Relaxed) >= 1);
     // Cancellation takes effect within one chunk of the request.
     assert!(
-        report.bytes_swept < image.len() as u64,
+        report.coverage.bytes_swept < image.len() as u64,
         "cancelling must stop the sweep, not merely mark it"
     );
 }
@@ -928,16 +1617,73 @@ impl ProgressSink for CancelOnStage {
     }
 }
 
+/// A medium that cancels the run when its byte at `at` is read for a deleted
+/// file.
+struct CancelOnRead {
+    inner: Cursor<Vec<u8>>,
+    at: u64,
+    session: ScanSession,
+    stage: Arc<AtomicBool>,
+}
+
+impl Read for CancelOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let from = self.inner.position();
+        let holds = (from..from + buf.len() as u64).contains(&self.at);
+        if holds && self.stage.load(Ordering::Acquire) {
+            self.session.cancel();
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for CancelOnRead {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
+    let root = volumes::FatVolume::ROOT;
+    let mut card = volumes::FatVolume::exfat(1024 * 1024, 4096);
+    let files = [(160, 1), (320, 2), (640, 3)].map(|(width, seed)| {
+        let photo = images::photo_jpeg(width, 240, seed);
+        card.write(root, &format!("photo {seed}.jpg"), &photo)
+    });
+    for file in &files {
+        card.delete(file);
+    }
+
+    let session = ScanSession::new(config(1));
+    let reading = During::new(Stage::Filesystem);
+    let view = CancelOnRead {
+        inner: Cursor::new(card.into_bytes()),
+        at: files[1].plan.offset() as u64,
+        session: session.clone(),
+        stage: Arc::clone(&reading.now),
+    };
+    let medium = Medium::new(vec![view], 1024 * 1024).expect("medium");
+    let mut sink = Collector::new();
+    let report = session.start(medium, &mut sink, &reading);
+
+    // The smallest is looked at first, and the largest not at all.
+    let report = report.expect("scan");
+    assert_eq!(report.state, RunState::Cancelled);
+    let artifacts = sink.artifacts().iter();
+    let names: Vec<_> = artifacts.map(|file| file.finding.name.as_deref()).collect();
+    assert_eq!(names, [Some("photo 1.jpg"), Some("photo 2.jpg")]);
+    assert_eq!(report.coverage.metadata_unconfirmed, 0);
+}
+
 #[test]
 fn cancelling_stops_the_stage_that_writes_artifacts() {
-    // The stage a run spends its time in on a real disk, and the one where a
-    // cancel button that does nothing is most visible: reading each finding
-    // back and handing it to the sink takes as long as there are findings.
-    // Cancellation is read between two artifacts, so what was written is whole
-    // and the manifest still describes it.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 6);
+    // On a real disk, reading the findings back takes as long as there are
+    // findings. A stop takes effect between two of them, so every file is whole
+    // and in the manifest.
+    let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
-        let jpeg = argos_carve::fixture::Jpeg::new()
+        let jpeg = images::Jpeg::new()
             .with_entropy_bytes(512 + index * 3)
             .build();
         disk = disk.with(4096 + index * 8192, &jpeg);
@@ -961,8 +1707,7 @@ fn cancelling_stops_the_stage_that_writes_artifacts() {
         "cancelling before the first artifact must stop the stage, not run it to the end"
     );
 
-    // And the same medium, uncancelled, has plenty for it to have written —
-    // otherwise the assertion above would hold for the wrong reason.
+    // Without the stop there is more to write.
     let (all, _) = scan(&image);
     assert!(
         all.len() > 8,
@@ -989,13 +1734,11 @@ impl ProgressSink for CancelWhenStageEnds {
 
 #[test]
 fn cancelling_the_search_still_writes_what_the_search_found() {
-    // Cancel means "stop searching and write what you have". What the earlier
-    // stages established is what the run has to show for itself — on a large
-    // medium, hours of reading — and a stop aimed at the search must not take
-    // it along. Stopping the writing as well is a second request.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 6);
+    // Cancelling means to stop searching and write what was found. Stopping
+    // that as well takes a second request.
+    let mut disk = images::Disk::filled(CHUNK * 6);
     for index in 0..24 {
-        let jpeg = argos_carve::fixture::Jpeg::new()
+        let jpeg = images::Jpeg::new()
             .with_entropy_bytes(512 + index * 3)
             .build();
         disk = disk.with(4096 + index * 8192, &jpeg);
@@ -1003,8 +1746,7 @@ fn cancelling_the_search_still_writes_what_the_search_found() {
     let image = disk.into_bytes();
 
     let session = ScanSession::new(config(2));
-    // As validation ends: every carved finding exists and none has been
-    // written yet, which is where a cancel during a long search lands.
+    // As validation ends, when every finding exists and none is written.
     let progress = CancelWhenStageEnds {
         session: session.clone(),
         stage: Stage::Validation,
@@ -1048,7 +1790,92 @@ fn pausing_suspends_the_run_until_it_is_resumed() {
     waiter.join().expect("resumer thread");
 
     assert_eq!(report.state, RunState::Finished);
-    assert_eq!(report.bytes_swept, image.len() as u64);
+    assert_eq!(report.coverage.bytes_swept, image.len() as u64);
+}
+
+/// Pauses the run as a given stage begins, and lets it go on as soon as it says
+/// that it stopped.
+struct PauseWhenStageBegins {
+    session: ScanSession,
+    stage: Stage,
+    events: Events,
+}
+
+impl ProgressSink for PauseWhenStageBegins {
+    fn emit(&self, event: ScanEvent) {
+        self.events.emit(event);
+        match event {
+            ScanEvent::StageStarted { stage, .. } if stage == self.stage => self.session.pause(),
+            ScanEvent::StateChanged {
+                state: RunState::Paused,
+            } => self.session.resume(),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_pause_is_kept_and_announced_in_whatever_stage_it_lands() {
+    // A display lets a person resume a run only once the run says that it
+    // stopped. A deleted file and a photograph in two pieces give every stage
+    // something to do.
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let deleted = images::Jpeg::new().build();
+    let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, deleted.len())
+        .with_content(deleted.clone());
+    let volume = volumes::ntfs_volume(CHUNK * 6, &file);
+    let photo = images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
+    let mut image =
+        images::fragmented(256 * block, &photo, &[160 * block, 180 * block], block).disk;
+    image[..volume.len()].copy_from_slice(&volume);
+    let (expected, _) = scan_with(&image, config(2));
+
+    // The sweep comes last: a run that kept a pause without saying so would
+    // wait there for ever.
+    for stage in [
+        Stage::Filesystem,
+        Stage::Validation,
+        Stage::Reassembly,
+        Stage::Report,
+        Stage::Carve,
+    ] {
+        let session = ScanSession::new(config(2));
+        let progress = PauseWhenStageBegins {
+            session: session.clone(),
+            stage,
+            events: Events::new(),
+        };
+        let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
+        let mut sink = Collector::new();
+        let report = session.start(medium, &mut sink, &progress).expect("scan");
+
+        let states: Vec<_> = progress
+            .events
+            .seen()
+            .into_iter()
+            .skip_while(
+                |event| !matches!(event, ScanEvent::StageStarted { stage: s, .. } if *s == stage),
+            )
+            .take_while(
+                |event| !matches!(event, ScanEvent::StageFinished { stage: s, .. } if *s == stage),
+            )
+            .filter_map(|event| match event {
+                ScanEvent::StateChanged { state } => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [RunState::Paused, RunState::Running],
+            "what {stage} said about being paused"
+        );
+        assert_eq!(report.state, RunState::Finished);
+        assert_eq!(
+            sink.artifacts(),
+            expected,
+            "a pause during {stage} changed what the scan recovers"
+        );
+    }
 }
 
 #[test]
@@ -1057,12 +1884,19 @@ fn a_sink_that_refuses_an_artifact_stops_the_scan() {
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
     let mut sink = Collector::failing_at(1);
+    let events = Events::new();
 
     let err = session
-        .start(medium, &mut sink, &Discard)
+        .start(medium, &mut sink, &events)
         .expect_err("a sink failure must not be swallowed");
 
     assert!(err.is_sink());
+    assert!(
+        !events.seen().contains(&ScanEvent::StateChanged {
+            state: RunState::Finished
+        }),
+        "a run that failed must not announce that it finished"
+    );
     assert_eq!(
         sink.artifacts().len(),
         1,
@@ -1100,8 +1934,7 @@ fn progress_events_bracket_every_stage_and_carry_no_content() {
             "stage {stage} never announced itself"
         );
     }
-    // Progress is batched per chunk, never per sector: a 256 KiB medium in
-    // 64 KiB chunks cannot produce hundreds of events.
+    // One per chunk and never one per sector.
     let progress = seen
         .iter()
         .filter(|event| matches!(event, ScanEvent::StageProgress { .. }))
@@ -1114,12 +1947,8 @@ fn progress_events_bracket_every_stage_and_carry_no_content() {
 
 #[test]
 fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
-    // A display can only show what the pipeline says. Validation drives every
-    // signature hit through a state machine and the report stage reads each
-    // finding back: on a real medium either can run for minutes, and a stage
-    // that reports nothing for minutes is indistinguishable from a stalled
-    // one. The sweep having reached its total is not an answer, because by
-    // then it is over.
+    // Validation and the report can each run for minutes on a real medium, and
+    // a stage that says nothing for minutes looks stalled.
     let (image, _) = disk_with_images(3);
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
@@ -1138,8 +1967,7 @@ fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
         );
     }
 
-    // And each says what it counted, so a percentage over candidates is never
-    // read as one over bytes.
+    // A percentage of candidates is not one of bytes.
     let unit_of = |wanted: Stage| {
         seen.iter().find_map(|event| match event {
             ScanEvent::StageProgress { stage, unit, .. } if *stage == wanted => Some(*unit),
@@ -1151,15 +1979,15 @@ fn every_stage_that_can_run_long_reports_progress_while_it_runs() {
     assert_eq!(unit_of(Stage::Report), Some(Unit::Bytes));
 }
 
-/// Scans a medium holding one fragmented photograph under `budget`, and hands
-/// back what reassembly announced itself as, every event seen, and the report.
+/// Scans a medium with one photograph in pieces under `budget`. Returns what
+/// reassembly announced itself as, every event, and the report.
 fn reassembly_under(
     budget: Option<std::time::Duration>,
 ) -> ((Unit, u64), Vec<ScanEvent>, ScanReport) {
-    let photo = argos_carve::fixture::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_carve::classify::BLOCK_BYTES as u64;
+    let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
+    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
     let header = 2 * MIB;
-    let layout = argos_carve::fixture::planted(8 * MIB, &photo, &[header, header + MIB], block);
+    let layout = images::planted(8 * MIB, &photo, &[header, header + MIB], block);
 
     let workers = 2;
     let config = ScanConfig::builder()
@@ -1189,8 +2017,7 @@ fn reassembly_under(
     (announced, seen, report)
 }
 
-/// Every reassembly progress event, so a test can hold the whole stage to one
-/// unit rather than to whichever event it happened to look at.
+/// The unit of every progress event of reassembly.
 fn reassembly_units(seen: &[ScanEvent]) -> Vec<Unit> {
     seen.iter()
         .filter_map(|event| match event {
@@ -1205,11 +2032,8 @@ fn reassembly_units(seen: &[ScanEvent]) -> Vec<Unit> {
 #[test]
 fn a_deadline_bounded_reassembly_reports_against_the_deadline() {
     // The stage ends on its budget, so that is what it reports against. Its
-    // queue cannot stand in: a step costs anything from seconds to over an
-    // hour, and `plan_search` hands the expensive ones out first, so a
-    // fraction of the steps runs far behind the work actually done — the field
-    // run of `docs/defects/09` showed 1.75% of them having covered the regions
-    // three quarters of the queue's weight sat in, and was stopped for it.
+    // steps cost from seconds to more than an hour, the largest first, and
+    // their share would run far behind the work done.
     let budget = std::time::Duration::from_secs(3600);
     let ((unit, total), seen, _) = reassembly_under(Some(budget));
 
@@ -1234,14 +2058,9 @@ fn a_deadline_bounded_reassembly_reports_against_the_deadline() {
 
 #[test]
 fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
-    // Without a deadline there is nothing proportional to the time left, so
-    // the stage falls back to what it can honestly say: how much of its queue
-    // it has been through. That total is steps and not headers — the stage
-    // searches every header twice, a gap search and a walk, and reads a region
-    // besides. Reported as `items` it invites the arithmetic it cannot
-    // support: a reader takes a quarter of the queue searched for an eighth,
-    // and the manifest's `reassembly_attempted` is the number that means
-    // headers (`A-CONFIDENCE-HONEST`).
+    // Without a budget the stage says how much of its queue it went through, in
+    // steps and not in headers: each header is searched twice, and each region
+    // is read as well (`A-CONFIDENCE-HONEST`).
     let ((unit, total), seen, report) = reassembly_under(None);
 
     assert_eq!(
@@ -1250,7 +2069,7 @@ fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
         "a stage whose item costs several steps counts steps, and says so"
     );
     assert!(
-        total > report.reassembly_attempted,
+        total > report.coverage.reassembly_attempted,
         "the premise: {total} steps stands for fewer headers, so reading it as headers \
          understates what was searched"
     );
@@ -1266,17 +2085,11 @@ fn reassembly_counts_steps_and_does_not_offer_them_as_a_candidate_count() {
 
 #[test]
 fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
-    // Progress measures the work a stage got through, and every finding costs
-    // it a read whatever becomes of it. The duplicate below is read, hashed and
-    // then not stored — as is any finding that reads back short, and any a
-    // caller asked to leave unwritten. If those were missing from the numerator
-    // the bar would stop short of the end on a run that did everything it
-    // could, which reads on screen as a failure. What was *stored* is a
-    // separate figure and stays separate.
-    let mut disk = argos_carve::fixture::Disk::filled(CHUNK * 4);
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(96)
-        .build();
+    // Every finding costs the stage a read, whatever becomes of it. The
+    // duplicate here is read, hashed and not stored. Left out of the count, it
+    // would keep the bar from filling.
+    let mut disk = images::Disk::filled(CHUNK * 4);
+    let jpeg = images::Jpeg::new().with_entropy_bytes(96).build();
     disk = disk.with(CHUNK / 2, &jpeg);
     disk = disk.with(CHUNK * 2, &jpeg);
     let image = disk.into_bytes();
@@ -1288,7 +2101,10 @@ fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
 
     let report = session.start(medium, &mut sink, &events).expect("scan");
 
-    assert_eq!(report.duplicates, 1, "the fixture must produce a duplicate");
+    assert_eq!(
+        report.coverage.duplicates, 1,
+        "the fixture must produce a duplicate"
+    );
     assert_eq!(report.artifacts, 1, "and only one copy may be stored");
 
     let last = events
@@ -1314,11 +2130,9 @@ fn the_report_stage_reaches_its_total_even_when_findings_are_not_stored() {
 
 #[test]
 fn stored_events_count_recoveries_and_never_candidates() {
-    // What a live display shows while a scan runs comes from these events, so
-    // what they count matters: a signature hit that has not passed its
-    // format's state machine is not a recovery. The fixture disk below holds
-    // three real images in noise that also yields hits which fail validation —
-    // and the counts must follow the three (A-CONFIDENCE-HONEST).
+    // A display shows these figures while a scan runs. The disk holds three
+    // images in noise that also gives signatures, and only the three count
+    // (`A-CONFIDENCE-HONEST`).
     let (image, expected) = disk_with_images(3);
     let session = ScanSession::new(config(2));
     let medium = Medium::new(views(&image, 2), image.len() as u64).expect("medium");
@@ -1340,8 +2154,7 @@ fn stored_events_count_recoveries_and_never_candidates() {
         report.artifacts,
         "one event per artifact stored, no more and no fewer"
     );
-    // Cumulative and monotonic: a display reads the latest and shows it, so a
-    // figure that ever went backwards would be a figure that lied.
+    // They only grow.
     for pair in stored.windows(2) {
         let (before, after) = (pair[0], pair[1]);
         assert_eq!(after.0, before.0 + 1, "artifact counts skip nothing");
@@ -1358,8 +2171,8 @@ fn stored_events_count_recoveries_and_never_candidates() {
 
 #[test]
 fn restricting_the_range_restricts_what_is_found() {
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 4)
+    let jpeg = images::Jpeg::new().build();
+    let image = images::Disk::filled(CHUNK * 4)
         .with(4096, &jpeg)
         .with(CHUNK * 3, &jpeg)
         .into_bytes();
@@ -1367,7 +2180,7 @@ fn restricting_the_range_restricts_what_is_found() {
         .workers(NonZeroUsize::new(2).expect("two workers"))
         .chunk_bytes(CHUNK)
         .min_long_side(0)
-        .range(argos_core::ByteOffset::new(CHUNK as u64)..)
+        .range(argos_engine::finding::ByteOffset::new(CHUNK as u64)..)
         .stages(Stages {
             filesystem: false,
             carving: true,
@@ -1381,16 +2194,14 @@ fn restricting_the_range_restricts_what_is_found() {
     let [artifact] = artifacts.as_slice() else {
         panic!("expected only the image inside the range");
     };
-    assert_eq!(artifact.extents[0].start.get(), (CHUNK * 3) as u64);
+    assert_eq!(artifact.finding.extents[0].start.get(), (CHUNK * 3) as u64);
 }
 
 #[test]
 fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
-    let thumbnail = argos_carve::fixture::Jpeg::new().build();
-    let parent = argos_carve::fixture::Jpeg::new()
-        .with_exif_thumbnail(thumbnail.clone())
-        .build();
-    let image = argos_carve::fixture::Disk::filled(CHUNK * 2)
+    let thumbnail = images::Jpeg::new().build();
+    let parent = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let image = images::Disk::filled(CHUNK * 2)
         .with(4096, &parent)
         .into_bytes();
 
@@ -1398,16 +2209,47 @@ fn an_embedded_thumbnail_is_a_separate_lower_tier_artifact() {
 
     let thumb = artifacts
         .iter()
-        .find(|artifact| artifact.parent.is_some())
+        .find(|artifact| artifact.finding.parent.is_some())
         .expect("the embedded thumbnail must be reported");
-    assert_eq!(thumb.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(thumb.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(thumb.finding.parent, Some(ByteOffset::new(4096)));
     assert_eq!(thumb.bytes, thumbnail);
     assert!(
         artifacts
             .iter()
-            .any(|artifact| artifact.bytes == parent && artifact.parent.is_none()),
+            .any(|artifact| artifact.bytes == parent && artifact.finding.parent.is_none()),
         "the parent image is reported in its own right"
     );
+}
+
+#[test]
+fn an_embedded_thumbnail_outlives_the_picture_it_was_made_of() {
+    let thumbnail = images::Jpeg::new().with_entropy_bytes(256).build();
+    let parent = images::Jpeg::new().with_exif_thumbnail(&thumbnail).build();
+    let at = parent
+        .windows(thumbnail.len())
+        .position(|bytes| bytes == thumbnail)
+        .expect("the parent carries it");
+    let image = images::Disk::filled(CHUNK * 2)
+        .with(4096, &images::truncated(&parent, at + thumbnail.len()))
+        .into_bytes();
+
+    let (artifacts, report) = scan(&image);
+
+    assert_eq!(
+        report.rejected_candidates, 0,
+        "a candidate that gave a picture back was not rejected"
+    );
+    let [artifact] = artifacts.as_slice() else {
+        panic!(
+            "{} artifacts, where only the thumbnail is whole",
+            artifacts.len()
+        );
+    };
+    assert_eq!(artifact.bytes, thumbnail);
+    // It validates on its own as well, and is a thumbnail all the same.
+    assert_eq!(artifact.finding.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(artifact.finding.parent, Some(ByteOffset::new(4096)));
 }
 
 #[test]
@@ -1429,131 +2271,151 @@ fn a_scan_that_covers_nothing_is_a_configuration_error() {
 
 #[test]
 fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
-    // Metadata pointing at bytes that do not assemble into a valid image —
-    // the shape a sparse run, a lost fragment or a reallocated cluster
-    // produces. The metadata is still evidence a file lived here, but the
-    // result must not be reported as a whole file at the strongest tier
-    // there is (A-CONFIDENCE-HONEST).
-    let jpeg = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(8192)
-        .build();
-    let cluster = argos_fs::fixture::NTFS_CLUSTER;
+    // The metadata points at bytes that are no valid image. A file did live
+    // here, but it must not come back as a whole one at the strongest tier
+    // (`A-CONFIDENCE-HONEST`).
+    let jpeg = images::Jpeg::new().with_entropy_bytes(8192).build();
+    let cluster = volumes::NTFS_CLUSTER;
     let kept = jpeg.len() - cluster;
-    let mut file = argos_fs::fixture::FilePlan::fragmented(
+    let mut file = volumes::FilePlan::fragmented(
         "holed.jpg",
         &[(64 * cluster, cluster), (32 * cluster, kept - cluster)],
     )
     .with_content(jpeg[..kept].to_vec());
     // The metadata insists the file is longer than the extents describe.
     file.content = jpeg[..kept].to_vec();
-    let image = argos_fs::fixture::ntfs_volume(CHUNK * 8, 4 * cluster, &file);
+    let image = volumes::ntfs_volume(CHUNK * 8, &file);
 
     let (artifacts, _) = scan(&image);
 
     let recovered = artifacts
         .iter()
-        .find(|artifact| artifact.recovered_name.is_some())
+        .find(|artifact| artifact.finding.name.is_some())
         .expect("the metadata is still evidence that a file lived here");
-    // Structure broke, so the claim drops to the partial tier rather than
-    // presenting a spliced file as filesystem-confirmed.
-    assert_eq!(recovered.confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(recovered.finding.confidence, Confidence::PartialOrThumbnail);
     assert!(
-        recovered.expected_length.is_some(),
+        recovered.finding.declared_size.is_some(),
         "an artifact must state the length its metadata claimed"
     );
 }
 
 #[test]
-fn a_name_is_never_reported_against_a_different_filesystem_object() {
-    use argos_core::{ByteOffset, ByteRange};
-    use argos_engine::Finding;
-
-    // Two findings over identical extents: one named, one not, from different
-    // objects. Merging them must not attach the name to the other's object.
-    let extents: Box<[ByteRange]> = Box::from([ByteRange::new(ByteOffset::new(4096), 16)]);
-    let named = Finding {
-        format: Format::Jpeg,
-        stage: Stage::Filesystem,
-        confidence: Confidence::FsMetadata,
-        extents: extents.clone(),
-        declared_size: Some(16),
-        timestamps: argos_core::Timestamps::default(),
-        deleted: None,
-        name: Some("IMG_4471.JPG".into()),
-        source_object: Some(100),
-        parent: None,
-    };
-    let anonymous = Finding {
-        name: None,
-        source_object: Some(250),
-        ..named.clone()
-    };
-
-    let merged = argos_engine::merge_for_test(vec![anonymous, named]);
-
-    let [only] = merged.as_slice() else {
-        panic!("identical extents collapse to one finding");
-    };
-    assert!(
-        only.name.is_none() || only.source_object == Some(100),
-        "a recovered name must stay with the object it was read from, got \
-         name on object {:?}",
-        only.source_object
-    );
+fn confidence_orders_metadata_above_all_carving() {
+    let tiers = [
+        Confidence::PartialOrThumbnail,
+        Confidence::Reassembled,
+        Confidence::ContiguousCarve,
+        Confidence::JournalResidue,
+        Confidence::FsMetadata,
+    ];
+    assert!(tiers.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(tiers.iter().max(), Some(&Confidence::FsMetadata));
 }
 
+/// What lies between two pieces of a picture is no part of it, whatever a
+/// decoder makes of it. The artifact has to name both extents, so that anybody
+/// can check them against the medium.
 #[test]
-fn a_fragmented_image_comes_back_through_the_pipeline_as_a_reassembly() {
-    // The medium stored this image in two pieces with unrelated data between
-    // them, which is what stage E exists for. It must come out of the scan as
-    // an artifact — at the reassembled tier, with both extents recorded so the
-    // claim can be replayed against the medium.
-    let block = argos_carve::classify::BLOCK_BYTES;
-    let image = argos_carve::fixture::photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
-    let layout =
-        argos_carve::fixture::fragmented(96 * block, &image, &[4 * block, 20 * block], block);
+fn a_photograph_in_two_pieces_comes_back_without_what_lies_between_them() {
+    let photograph = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0001);
+    comes_back_from_two_pieces(&photograph);
+    let screenshot = images::photo_png(300, 200, 0x51ED_2A11_0000_0001, 8 << 10);
+    comes_back_from_two_pieces(&screenshot);
+}
+
+fn comes_back_from_two_pieces(image: &[u8]) {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let half = image.len() / 2 / block * block;
+    let (first, second) = (4 * block, 24 * block);
+    let gap = second - first - half;
+    let other = images::photo_jpeg(1024, 768, 0x51ED_2A11_0000_0002);
+    let text = b"Neither of these lines belongs to a photograph.\n".repeat(gap);
+    for (what, between) in [
+        ("other data", images::Disk::noisy(gap, 5).into_bytes()),
+        ("never written", vec![0x00; gap]),
+        ("erased", vec![0xFF; gap]),
+        ("text", text[..gap].to_vec()),
+        ("another photograph", other[block..][..gap].to_vec()),
+    ] {
+        let disk = images::Disk::noisy(96 * block, 6)
+            .with(first, &image[..half])
+            .with(first + half, &between)
+            .with(second, &image[half..])
+            .into_bytes();
+
+        let (artifacts, report) = scan_with(&disk, config(2));
+
+        assert_eq!(artifacts.len(), 1, "{what}: {artifacts:?}");
+        assert!(artifacts[0].bytes == image, "{what}: other bytes");
+        let finding = &artifacts[0].finding;
+        assert_eq!(finding.confidence, Confidence::Reassembled, "{what}");
+        assert_eq!(finding.stage, Stage::Reassembly, "{what}");
+        let begins: Vec<_> = finding.extents.iter().map(|it| it.start.get()).collect();
+        assert_eq!(begins, [first as u64, second as u64], "{what}");
+        assert_eq!(report.coverage.reassembled, 1, "{what}");
+    }
+}
+
+/// The first partition of a disk used to begin at sector 63, and the tables of
+/// a FAT32 volume end at any sector. A file begins where a cluster does, so its
+/// header tells where the others lie when no volume was found around it.
+#[test]
+fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0063);
+    let starts = [4 * block, 20 * block, 44 * block];
+    let layout = images::fragmented(96 * block, &image, &starts, block);
+    // A picture at any offset, as inside a document, in front of it.
+    let document = images::truncated(&images::photo_jpeg(320, 240, 7), 5000);
+    let before = images::Disk::noisy(63 * 512, 0x51ED_2A11_0000_0064).with(700, &document);
+    let medium = [before.into_bytes(), layout.disk].concat();
+
+    let (artifacts, _) = scan_with(&medium, config(2));
+
+    let whole = artifacts.iter().find(|artifact| artifact.bytes == image);
+    let whole = whole.expect("the photograph, byte for byte");
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert_eq!(whole.finding.extents.len(), 3);
+}
+
+/// An earlier version of a file can leave its first piece on the medium, and
+/// what completes one of the two completes the other.
+#[test]
+fn the_pieces_of_one_picture_are_not_given_to_another_header() {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0065);
+    let starts = [4 * block, 20 * block, 44 * block];
+    let mut layout = images::fragmented(96 * block, &image, &starts, block);
+    let first = starts[0]..starts[0] + 3 * block;
+    layout.disk.copy_within(first, 70 * block);
 
     let (artifacts, report) = scan_with(&layout.disk, config(2));
 
-    let reassembled = artifacts
-        .iter()
-        .find(|artifact| artifact.confidence == Confidence::Reassembled)
-        .unwrap_or_else(|| panic!("the fragmented image must be reassembled, got {artifacts:?}"));
-    assert_eq!(reassembled.stage, Stage::Reassembly);
-    assert_eq!(reassembled.extents.len(), 2, "both fragments are recorded");
-    assert_eq!(
-        reassembled.bytes, image,
-        "the extents must hold the planted image, byte for byte"
-    );
-    assert_eq!(report.reassembled, 1);
-    assert!(report.reassembly_attempted >= 1);
+    let whole = artifacts.iter().filter(|artifact| artifact.bytes == image);
+    assert_eq!(whole.count(), 1, "{artifacts:?}");
+    assert_eq!(report.coverage.reassembly_attempted, 2);
+    assert_eq!(report.coverage.reassembled, 1);
 }
 
 #[test]
 fn a_medium_of_noise_costs_reassembly_nothing() {
-    // False signature hits are the common case on a used disk. None of them
-    // decodes a single MCU, so none becomes a fragmentation point and the
-    // stage does no searching at all — which is what keeps it affordable
-    // enough to run by default.
-    let disk = argos_carve::fixture::Disk::noisy(CHUNK * 4, 0x2468_ACE0_1357_9BDF).into_bytes();
+    // False signatures are the common case on a used disk. None of them
+    // decodes, so there is nothing to search for.
+    let disk = images::Disk::noisy(CHUNK * 4, 0x2468_ACE0_1357_9BDF).into_bytes();
 
     let (artifacts, report) = scan_with(&disk, config(2));
 
-    assert!(artifacts.is_empty());
-    assert_eq!(report.reassembly_attempted, 0);
-    assert!(!report.ceilings.reassembly_decodes);
+    assert_eq!(artifacts, []);
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert!(report.coverage.ceilings.is_empty());
 }
 
 #[test]
 fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
-    // Two photographs from one camera on one afternoon, and a third from
-    // another camera years earlier. Nothing about their offsets or their byte
-    // counts separates them; what does is what each records about itself.
-    //
-    // The second is truncated, so it comes back only as the part that decodes
-    // — and it must still say when it was taken, because that is exactly the
-    // recovery a person cannot identify any other way.
-    let whole = argos_carve::fixture::Jpeg::new()
+    // Two pictures of one camera on one afternoon, and one of another camera
+    // years before. Only what they say about themselves tells them apart. The
+    // second is cut, and must still say when it was taken.
+    let whole = images::Jpeg::new()
         .with_capture(
             "NIKON CORPORATION",
             "NIKON D80",
@@ -1562,8 +2424,8 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
         )
         .with_entropy_bytes(4096)
         .build();
-    let partial_source = argos_carve::fixture::photo_jpeg(1600, 1200, 0x0CA5_0000_0000_0003);
-    let older = argos_carve::fixture::Jpeg::new()
+    let partial_source = images::photo_jpeg(1600, 1200, 0x0CA5_0000_0000_0003);
+    let older = images::Jpeg::new()
         .with_capture(
             "Canon",
             "Canon PowerShot A590",
@@ -1573,7 +2435,7 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
         .with_entropy_bytes(4096)
         .build();
 
-    let disk = argos_carve::fixture::Disk::noisy(3 * 1024 * 1024, 0x0DA7_E000_0000_0001)
+    let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0DA7_E000_0000_0001)
         .with(64 * 1024, &whole)
         .with(512 * 1024, &partial_source[..partial_source.len() * 6 / 10])
         .with(2 * 1024 * 1024, &older)
@@ -1597,7 +2459,7 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     // A photograph without EXIF records nothing rather than something invented.
     let partial = artifacts
         .iter()
-        .find(|artifact| artifact.confidence == Confidence::PartialOrThumbnail)
+        .find(|artifact| artifact.finding.confidence == Confidence::PartialOrThumbnail)
         .expect("the truncated photograph must come back as its decodable part");
     assert!(
         partial.capture.is_empty(),
@@ -1606,134 +2468,138 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     );
 }
 
-#[test]
-fn a_recovery_whose_own_record_lost_its_name_is_named_by_the_index_slack() {
-    // A directory that removes an entry leaves the entry in its index
-    // buffer's slack, so a file's name can outlive the `$FILE_NAME` in its own
-    // record. The index entry carries the MFT record number, which is what
-    // ties the name to a recovery — it creates no extent, and a recovery that
-    // still has its own name keeps it.
-    let jpeg = argos_carve::fixture::Jpeg::new().build();
-    // The record is planted nameless; only the index knows what it was called.
-    let file =
-        argos_fs::fixture::FilePlan::new("", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
-    let mut image = argos_fs::fixture::ntfs_volume(CHUNK * 6, 32 * 1024, &file);
-
-    // An INDX buffer naming MFT record 1 — the record the fixture plants the
-    // deleted file in — somewhere the sweep will meet it.
-    let index = argos_fs::fixture::ntfs_indx(&[("childhood-birthday.jpg", 1)]);
-    let at = CHUNK * 4;
-    image[at..at + index.len()].copy_from_slice(&index);
-
-    let (artifacts, _) = scan(&image);
-
-    let recovered = artifacts
-        .iter()
-        .find(|artifact| artifact.stage == Stage::Filesystem)
-        .expect("the deleted file must be recovered from its record");
-    assert_eq!(
-        recovered.recovered_name.as_deref(),
-        Some("childhood-birthday.jpg"),
-        "a name surviving only in index slack must reach the artifact"
-    );
-    assert_eq!(recovered.bytes, jpeg, "and it names the right bytes");
-}
-
-/// Findings in the pathological arrangement, for `count` inner files.
-fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
-    let finding = |start: u64, len: u64, confidence: Confidence| Finding {
-        format: Format::Jpeg,
-        stage: Stage::Carve,
-        confidence,
-        extents: Box::from([ByteRange::new(ByteOffset::new(start), len)]),
-        declared_size: None,
-        timestamps: Timestamps::default(),
-        deleted: None,
-        name: None,
-        source_object: None,
-        parent: None,
-    };
-
-    let mut findings = vec![finding(0, count * 4096 + 4096, Confidence::ContiguousCarve)];
-    for index in 0..count {
-        findings.push(finding(index * 4096 + 16, 512, Confidence::FsMetadata));
+/// The names that deleted files come back with from a volume that has `records`,
+/// with the same picture in each, and an index with `names` for them, given as
+/// record and entry, of which those of the `removed` records were taken out.
+fn named_by_an_index(
+    records: &[volumes::NtfsRecord],
+    names: &[(u64, Vec<u8>)],
+    removed: &[u64],
+) -> Vec<Option<String>> {
+    let jpeg = images::Jpeg::new().build();
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+    for (record, at) in records.iter().zip((CHUNK * 2..).step_by(CHUNK / 2)) {
+        let file = volumes::FilePlan::new("", at, jpeg.len()).with_content(jpeg.clone());
+        let record = volume.hold(record.clone(), &file);
+        volume.add(record);
     }
-    findings
+    volume.write(20, &volumes::ntfs_indx(names, removed));
+    let (artifacts, _) = scan(&volume.into_bytes());
+    let of_records = artifacts
+        .iter()
+        .filter(|artifact| artifact.finding.stage == Stage::Filesystem);
+    of_records
+        .map(|artifact| artifact.finding.name.as_deref().map(str::to_owned))
+        .collect()
 }
 
 #[test]
-fn merging_stays_affordable_when_one_weak_finding_spans_thousands() {
-    let count = 16_000_u64;
-    let findings = spanning_carve_over_named_files(count);
-
-    let at = Instant::now();
-    let merged = argos_engine::merge_for_test(findings);
-    let took = at.elapsed();
-
-    // Nothing may be lost: the span is weaker evidence than what lies inside
-    // it, so it covers none of them and everything is reported.
-    assert_eq!(
-        merged.len() as u64,
-        count + 1,
-        "a container that cannot cover what it spans must not remove it"
-    );
-
-    // The ceiling is deliberately loose — this measures roughly 11 ms here, and
-    // the arrangement above took 11 *seconds* before the search was ordered by
-    // reach. Two seconds is far enough above the real cost to survive a slow
-    // machine and far enough below the quadratic cost to fail if it returns.
-    assert!(
-        took.as_secs_f64() < 2.0,
-        "merging {count} findings took {took:?}; the coverage search is scanning \
-         everything kept so far again"
-    );
-}
-
-#[test]
-fn merging_scales_with_the_findings_rather_than_their_square() {
-    // Doubling the input must roughly double the work. Quadratic growth
-    // quadruples it, which is the difference between a stage that takes a
-    // moment on a real disk and one that takes an hour.
-    let time = |count: u64| {
-        let findings = spanning_carve_over_named_files(count);
-        let at = Instant::now();
-        let merged = argos_engine::merge_for_test(findings);
-        assert_eq!(merged.len() as u64, count + 1);
-        at.elapsed().as_secs_f64()
+fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
+    // Linux takes the name out of the record of a file it deletes. The index of
+    // the folder keeps the entry until another is written there.
+    const MADE: u64 = volumes::NTFS_CREATED;
+    let size = images::Jpeg::new().build().len() as u64;
+    let nameless = || volumes::NtfsRecord::deleted("");
+    let own = volumes::NTFS_FILE;
+    let name = |name, made, size| volumes::ntfs_name(name, made, size);
+    let photo = || name("childhood.jpg", MADE, size);
+    // The same file under another name, which it had since `changed`.
+    let since = |mut entry: Vec<u8>, changed: u64| {
+        entry[24..32].copy_from_slice(&changed.to_le_bytes());
+        entry
+    };
+    let alias = |mut entry: Vec<u8>| {
+        entry[65] = 2;
+        entry
     };
 
-    // Warm the allocator so the first measurement is not the slow one.
-    let _ = time(2_000);
-    let small = time(4_000).max(f64::MIN_POSITIVE);
-    let large = time(16_000);
+    for (records, names, removed, expected) in [
+        // By the number of the record. By the times and the size when the entry
+        // lost its number, or has one that leads to no such file.
+        (
+            vec![nameless()],
+            vec![(own, photo())],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        (
+            vec![nameless()],
+            vec![(own, photo())],
+            vec![own],
+            Some("childhood.jpg"),
+        ),
+        (
+            vec![nameless()],
+            vec![(own + 5, photo())],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        // Of a file that had the record before, or of another size.
+        (
+            vec![nameless()],
+            vec![(own, name("older.jpg", MADE - 1, size))],
+            vec![],
+            None,
+        ),
+        (
+            vec![nameless()],
+            vec![(own, name("other.jpg", MADE, size + 1))],
+            vec![own],
+            None,
+        ),
+        // Of a file made at the same moment, that is still there.
+        (
+            vec![nameless(), volumes::NtfsRecord::live("copy.jpg")],
+            vec![(own + 1, name("copy.jpg", MADE, size))],
+            vec![],
+            None,
+        ),
+        // It could be that of either.
+        (
+            vec![nameless(), nameless()],
+            vec![(own, photo())],
+            vec![own],
+            None,
+        ),
+        // The last of the names it had, and never the alias of one.
+        (
+            vec![nameless()],
+            vec![
+                (own, since(photo(), MADE + 2)),
+                (own, since(name("draft.jpg", MADE, size), MADE + 1)),
+                (
+                    own,
+                    alias(since(name("CHILDH~1.JPG", MADE, size), MADE + 3)),
+                ),
+            ],
+            vec![],
+            Some("childhood.jpg"),
+        ),
+        // What the record itself says is better evidence.
+        (
+            vec![volumes::NtfsRecord::deleted("own.jpg")],
+            vec![(own, photo())],
+            vec![],
+            Some("own.jpg"),
+        ),
+    ] {
+        let found = named_by_an_index(&records, &names, &removed);
 
-    // Four times the input. Linear predicts 4x, quadratic predicts 16x; a
-    // ceiling of 8 separates them with room for measurement noise.
-    let growth = large / small;
-    assert!(
-        growth < 8.0,
-        "four times the findings cost {growth:.1} times the work, which is the \
-         shape of a quadratic search, not a linear one"
-    );
+        // Two with the same content are one artifact.
+        assert_eq!(found, [expected.map(str::to_owned)], "{names:?}");
+    }
 }
 
 #[test]
-fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_decode() {
-    // A frame header and a scan are two different things, and a used medium is
-    // full of files where the first survived and the second did not. The size
-    // such a file states is a fact about the file, and the floor is entitled to
-    // act on it: an 8-pixel frame is an 8-pixel frame whether or not its
-    // entropy data still decodes.
-    let small = argos_carve::fixture::Jpeg::new()
-        .with_entropy_bytes(3072)
-        .build();
-    let disk = argos_carve::fixture::Disk::filled(CHUNK * 4)
+fn a_picture_that_cannot_be_decoded_is_still_measured_by_its_frame() {
+    let small = images::Jpeg::new().without_tables().build();
+    let disk = images::Disk::filled(CHUNK * 4)
         .with(64 * 1024, &small)
         .into_bytes();
 
     let (kept, report) = scan_with(&disk, config(2));
     assert_eq!(kept.len(), 1, "with no floor the artifact is written");
-    assert_eq!(report.omitted_assets, 0);
+    assert_eq!(report.coverage.omitted_assets, 0);
 
     let floored = ScanConfig::builder()
         .workers(NonZeroUsize::new(2).expect("at least one worker"))
@@ -1747,7 +2613,7 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
         "a frame smaller than the floor stays out of the directory: {written:?}"
     );
     assert_eq!(
-        report.omitted_assets, 1,
+        report.coverage.omitted_assets, 1,
         "and is recorded as omitted rather than dropped, so the manifest still \
          locates its bytes"
     );
@@ -1755,15 +2621,12 @@ fn a_picture_whose_frame_survives_is_measured_by_it_even_when_its_scan_does_not_
 
 #[test]
 fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
-    // Nothing in a scan's results says how many times it read the medium to
-    // produce them, and on a rotational disk that number is most of the cost:
-    // each extra pass is a seek back to the artifact's first byte and a second
-    // sweep of the head across it. Counting the bytes handed back is the only
-    // way this property can be tested at all.
-    let mut disk = argos_carve::fixture::Disk::filled(4 * 1024 * 1024);
+    // The results do not show how often a scan read the medium, and on a
+    // spinning disk that is most of what it costs.
+    let mut disk = images::Disk::filled(4 * 1024 * 1024);
     for n in 0..8_usize {
         // Distinct, or deduplication by content hash collapses them into one.
-        let photo = argos_carve::fixture::photo_jpeg(640, 480, 0x51 + n as u64);
+        let photo = images::photo_jpeg(640, 480, 0x51 + n as u64);
         disk = disk.with(256 * 1024 * (n + 1), &photo);
     }
     let image = disk.into_bytes();
@@ -1772,9 +2635,7 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .workers(NonZeroUsize::new(1).expect("at least one worker"))
         .chunk_bytes(CHUNK)
         .min_long_side(0)
-        // Previews on: rendering one wants the artifact decoded, which is the
-        // work that used to read the medium a second time after the writing
-        // stage had already finished with it.
+        // Making one takes the picture decoded, and must not take another read.
         .previews(true)
         .build()
         .expect("valid configuration");
@@ -1796,15 +2657,9 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .map(|artifact| artifact.bytes.len() as u64)
         .sum();
 
-    // What a scan reads beyond its one sweep of the surface, per byte it
-    // recovered. Two passes are inherent: validation runs the format's state
-    // machine over each candidate, and the writing stage reads it once. The
-    // measurement here is 3.4, the rest being the slack of a chunked reader
-    // reading past the end of each artifact.
-    //
-    // It was 6.4 when the writing stage hashed, measured and stored from three
-    // separate reads and annotation went back to the medium for a fourth. A
-    // ceiling of 4.0 fails if any one of those four returns.
+    // Bytes read beyond the one sweep, for each byte recovered. Validation
+    // reads every candidate, and the writing once more; with the rest of each
+    // chunk that is 3.4 here. One more pass over the artifacts would exceed 4.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a read-volume ratio does not need more than f64 precision"
@@ -1815,4 +2670,75 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         "the scan read {beyond:.1} times each recovered byte beyond its sweep of the \
          medium; a stage is reading artifacts it already has"
     );
+}
+
+#[test]
+fn a_medium_that_answers_differently_the_second_time_ends_the_scan() {
+    // An artifact too large to hold is read twice. A medium that gives other
+    // bytes the second time cannot be trusted, so the run ends, and the sink
+    // hears of it before it keeps them.
+    let image = images::Jpeg::new()
+        .with_entropy_bytes(MAX_DECODE_BYTES / 8 * 9)
+        .build();
+    assert!(image.len() > MAX_DECODE_BYTES);
+    let at = 64 * 1024;
+    let disk: Arc<[u8]> = images::Disk::filled(image.len() + 2 * at)
+        .with(at, &image)
+        .into_bytes()
+        .into();
+
+    let scan = |changes: bool| {
+        let writing = During::new(Stage::Report);
+        let view = Changing {
+            inner: Cursor::new(Arc::clone(&disk)),
+            at: changes.then_some((at + image.len() / 2) as u64),
+            writing: Arc::clone(&writing.now),
+            seen: false,
+        };
+        let medium = Medium::new(vec![view], disk.len() as u64).expect("medium");
+        let mut sink = Collector::new();
+        let ended = ScanSession::new(config(1)).start(medium, &mut sink, &writing);
+        (ended, sink)
+    };
+
+    let (steady, sink) = scan(false);
+    assert_eq!(steady.expect("a steady medium").artifacts, 1);
+    assert!(sink.artifacts()[0].bytes == image, "stored whole");
+
+    let (changed, sink) = scan(true);
+    let err = changed.expect_err("nothing read from this medium can be trusted");
+    assert!(err.to_string().contains("different bytes"), "{err}");
+    assert!(sink.artifacts().is_empty(), "and nothing of it was kept");
+}
+
+/// A medium whose byte at `at` is another from the second time it is read while
+/// artifacts are written.
+struct Changing {
+    inner: Cursor<Arc<[u8]>>,
+    at: Option<u64>,
+    writing: Arc<AtomicBool>,
+    seen: bool,
+}
+
+impl Read for Changing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let from = self.inner.position();
+        let read = self.inner.read(buf)?;
+        let hit = self
+            .at
+            .and_then(|at| usize::try_from(at.checked_sub(from)?).ok())
+            .filter(|hit| *hit < read && self.writing.load(Ordering::Acquire));
+        if let Some(hit) = hit
+            && std::mem::replace(&mut self.seen, true)
+        {
+            buf[hit] ^= 1;
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for Changing {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }

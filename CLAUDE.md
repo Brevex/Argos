@@ -31,18 +31,19 @@ cite it by id (`M-UNSOUND`, `M-HOTPATH`).
 | emit a log, metric or progress event | `rust-telemetry` |
 | reach for a macro | `rust-macros` |
 | open a device/image, parse bytes from a medium, record or report an artifact | `argos-evidence-handling` |
-| write a parser of on-disk structures, or its fuzz target/fixtures | `argos-ondisk-parsing` |
+| write a parser of on-disk structures, or its hostile-input test/fixtures | `argos-ondisk-parsing` |
 | implement or change a recovery technique (carving, FS recovery, reassembly) | `argos-recovery-algorithms` |
-| touch `argos_classify`: rules, thresholds, dedup | `argos-ml-triage` |
-| touch `argos_ui` or the `--serve` IPC surface | `argos-tauri-shell` |
+| touch `argos_engine/src/triage.rs`: rules, thresholds, dedup | `argos-ml-triage` |
+| touch `argos_ui`, `argos_ipc` or `argos serve` | `argos-tauri-shell` |
 | remove a capability, add a support directory, or add surface with one consumer | `argos-code-hygiene` |
 
 Reviews are on demand, read-only, and cite rule ids: `rust-design-reviewer`, `rust-safety-reviewer`,
 `rust-perf-reviewer`, `rust-test-reviewer`, `forensic-boundary-reviewer` (the `A-*` rules) and
 `code-hygiene-reviewer` (what has stopped earning its place).
 
-The development plan — target architecture, algorithm pipeline, phases P0–P9 with per-phase skills,
-reviewers and exit criteria — is [docs/DEVELOPMENT-PLAN.md](docs/DEVELOPMENT-PLAN.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the page to read before changing structure: the path
+of a picture from the disk to the manifest, where to change what, and what keeps each rule true. A
+change that makes it false updates it in the same commit.
 
 ## Non-negotiables
 
@@ -70,34 +71,25 @@ These hold without consulting a skill:
 ## Layout
 
 ```
-crates/argos/          CLI binary — stdout is its UI; also the engine process (`serve`);
-                       may use one app-error crate (anyhow/eyre)
-crates/argos_core/     domain newtypes (Lba, ByteOffset, SectorSize, DeviceClass, Confidence),
-                       port traits (BlockSource, …) and canonical errors shared across crates
-crates/argos_device/   BlockSource adapters: per-OS HAL (Linux/Windows/macOS), device
-                       enumeration and mount state, image files, acquisition — the only
-                       crate allowed to contain unsafe. Path conventions and device-class
-                       decisions live in modules compiled on every target, so they are
-                       tested everywhere; only syscalls sit behind cfg
-crates/argos_fs/       partition tables + filesystem metadata recovery (NTFS/ext4/FAT/APFS/btrfs)
-                       + prior-filesystem residue scan
-crates/argos_carve/    signature carving, block classification and fragment reassembly over
-                       `impl Read + Seek` (sans-IO, testable in memory)
-crates/argos_classify/ triage by deterministic image statistics + perceptual-hash dedup
-crates/argos_engine/   scan pipeline, session lifecycle, concurrency, finding merge, confidence
-crates/argos_report/   findings, manifests, hashes, chain of custody
-crates/argos_ipc/      the wire format between the engine process and its clients — DTOs,
-                       schema version, JSON-RPC framing; depends on nothing in the workspace,
-                       which is what stops an engine type reaching a client
-crates/argos_ui/       Tauri presentation shell. Outside the workspace, and it does not link
-                       argos_engine: it cannot contain recovery logic because it cannot reach
-                       any. Frontend is Svelte 5 + TypeScript under crates/argos_ui/ui/
+crates/argos/         the terminal, and the engine process (`argos serve`). Only `console.rs`
+                      prints. May use an application error crate (`anyhow`)
+crates/argos_engine/  all recovery, over `impl Read + Seek`: `fs` reads file systems, `carve`
+                      recognises and reassembles images, `triage` labels and orders them, and
+                      `pipeline` joins the three. `session`, `store` and `manifest` are what a
+                      caller uses; `finding` is the vocabulary
+crates/argos_device/  the disks and files holding the image of one, read-only: `Source`, `disks`,
+                      `acquire`, and a file per system in `platform/`. The only crate allowed to
+                      contain unsafe
+crates/argos_ipc/     what the engine process and its clients say to each other
+crates/argos_ui/      the window: Tauri in `src/`, Svelte 5 and TypeScript in `ui/`. A workspace
+                      of its own
 ```
 
-Library crates use canonical error structs (`M-ERRORS-CANONICAL-STRUCTS`); only the binary may use
-an application error crate (`M-APP-ERROR`). The dependency DAG in
-[docs/DEVELOPMENT-PLAN.md](docs/DEVELOPMENT-PLAN.md) §2.2 is binding: `argos_fs`, `argos_carve`
-and `argos_classify` never depend on each other or on `argos_device`; they meet in `argos_engine`.
+Dependencies are binding. The three libraries depend on nothing of this project, `argos` joins them,
+and `argos_ui` depends on `argos_ipc` alone, so it cannot contain recovery logic. Inside the engine,
+`fs`, `carve` and `triage` import `finding` and not each other; a test in `argos_engine/src/lib.rs`
+fails when one does. Libraries use canonical error structs (`M-ERRORS-CANONICAL-STRUCTS`); only the
+programs may use an application error crate (`M-APP-ERROR`).
 
 ## Checks
 
@@ -106,6 +98,14 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo +nightly miri test -p argos_device     # whenever unsafe changes
+
+# whenever a reader in `fs/` changes: volumes that Linux wrote, which only root can mount
+cargo test --config "target.'cfg(unix)'.runner='sudo'" -p argos --test real_volumes -- --ignored
+
+# the window, whose crate is not a member of the workspace
+cargo clippy --manifest-path crates/argos_ui/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path crates/argos_ui/Cargo.toml
+npm --prefix crates/argos_ui/ui run check
 ```
 
 The lint tables to apply live verbatim under `M-STATIC-VERIFICATION` in

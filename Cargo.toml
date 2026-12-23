@@ -6,11 +6,7 @@ members = ["crates/*"]
 # and would otherwise decide the outcome of `cargo audit`, `cargo udeps`,
 # `feature-powerset` and `clippy::cargo/multiple_crate_versions` for code that
 # reads evidence. It builds in a CI lane of its own.
-exclude = [
-    "crates/argos_carve/fuzz",
-    "crates/argos_fs/fuzz",
-    "crates/argos_ui",
-]
+exclude = ["crates/argos_ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,14 +16,9 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
-argos_carve = { path = "crates/argos_carve", version = "0.1.0" }
-argos_classify = { path = "crates/argos_classify", version = "0.1.0" }
-argos_core = { path = "crates/argos_core", version = "0.1.0" }
 argos_device = { path = "crates/argos_device", version = "0.1.0" }
 argos_engine = { path = "crates/argos_engine", version = "0.1.0" }
-argos_fs = { path = "crates/argos_fs", version = "0.1.0" }
 argos_ipc = { path = "crates/argos_ipc", version = "0.1.0" }
-argos_report = { path = "crates/argos_report", version = "0.1.0" }
 
 anyhow = "1.0.104"
 clap = { version = "4.6.6", features = ["derive"] }
@@ -93,6 +84,11 @@ too_long_first_doc_paragraph = "warn"
 
 # May cause issues with structured logging otherwise.
 literal_string_with_formatting_args = "allow"
+
+# The suites decode thousands of camera-sized frames. Optimised, with overflow
+# checks still on, they finish in under a minute rather than several.
+[profile.test]
+opt-level = 2
 
 # Benchmarks are profiled, and a profile without symbols is not actionable
 # (`M-HOTPATH`).

@@ -1,418 +1,557 @@
-//! Stages F and H: measuring, hashing and writing what the stages found.
+//! Merging, hashing and writing what the stages found.
 //!
-//! The last thing a finding passes through: its bytes are read off the medium,
-//! hashed, measured, and handed to the sink with the hash the engine computed
-//! at recovery time.
+//! An artifact that fits in memory is read once, so the bytes stored are the
+//! bytes hashed. One that does not fit is read twice, and the second read must
+//! repeat the first, or the scan ends with [`ScanError::unstable_medium`].
 //!
-//! An artifact that fits in memory is read **once** and everything below works
-//! from that buffer, so the digest recorded and the bytes stored are the same
-//! bytes by construction rather than by comparing two reads of them. One that
-//! does not fit is streamed twice and the two reads are compared, which is
-//! what [`ScanError::unstable_medium`] reports. On a rotational medium the
-//! difference is three passes of the head per artifact against one.
+//! A thread of its own works out what describes an artifact, its preview and
+//! its label, from bytes the sink has already taken. They come back as an
+//! [`Annotation`], and no decision here reads one (`A-TRIAGE-NOT-VERDICT`).
 
-use super::*;
+use std::collections::HashSet;
+use std::io::{self, Cursor, Read, Seek};
+use std::{mem, thread};
 
-/// Largest artifact the read buffer keeps its capacity for between findings.
-///
-/// A whole-disk recovery is overwhelmingly small artifacts with the occasional
-/// large one, and holding the largest one's capacity for the rest of the run
-/// would leave tens of megabytes resident to serve a few kilobytes at a time
+use crossbeam_channel::{Receiver, Sender};
+use sha2::{Digest as _, Sha256};
+
+use super::Run;
+use crate::ScanError;
+use crate::carve::decode::{self, MAX_DECODE_BYTES};
+use crate::carve::jpeg;
+use crate::carve::reassemble::Assembled;
+use crate::finding::{
+    self, Artifact, ArtifactSink, Capture, Digest, Finding, Format, PixelImage, Stage,
+    clears_floor, over_white,
+};
+use crate::manifest::TriageRun;
+use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
+use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
+
+/// Largest capacity the read buffer keeps between findings. Most artifacts are
+/// small, and one large one must not hold its memory for the rest of the run
 /// (`M-SHRINK-TO-FIT`).
 const KEEP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// What reading an artifact back established about the picture.
-///
-/// The dimensions are the only property of a recovered image that is both
-/// cheap to establish and impossible to argue with, and they are what
-/// separates a photograph from the thumbnail caches that dominate a used disk.
-/// They also feed the manifest, so a reader can tell the two apart without
-/// opening a single file.
-///
-/// A triage label decided this once, and could not: measured against real
-/// media its rules call 4128x3096 camera frames ambiguous and 258x258 cache
-/// entries photographs. A label that unreliable must not choose what reaches
-/// the output directory (`A-TRIAGE-NOT-VERDICT`).
-#[derive(Clone, Debug, Default)]
-pub struct Measured {
-    /// Pixel dimensions the frame header declares, or `None` when no header
-    /// this engine can read is there.
+/// Bytes read per step when hashing an artifact too large to hold.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+impl<V: Read + Seek + Send> Run<'_, V> {
+    /// Merges the findings, hashes them in medium order and hands them to
+    /// `sink`.
     ///
-    /// `None` is not a verdict: an artifact whose picture cannot be measured
-    /// is written, because a decoder that gave up is not evidence that the
-    /// bytes are worthless.
-    pub pixels: Option<(u32, u32)>,
-    /// What the picture records about itself and its camera.
-    pub capture: argos_core::ports::Capture,
-}
+    /// One after the other, because this is the order of the manifest, and it
+    /// must not depend on how many workers the machine has.
+    pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
+        let mut findings = mem::take(&mut self.findings);
+        self.report.coverage.dropped_unreadable +=
+            finding::consolidate(&mut findings, &self.report.unreadable);
 
-/// Measures the picture `bytes` holds.
-///
-/// Both answers come from the header: the frame declares its own size, and the
-/// metadata walk stops at the start of the scan. Decoding the pixels would
-/// establish the same dimensions — [`argos_carve::decode::decode_rgba`] sizes
-/// its expectation from these very numbers and refuses an image that does not
-/// match them — at the cost of materializing a plane of up to 256 MiB that
-/// nothing here would read.
-fn measure(format: Format, bytes: &[u8]) -> Measured {
-    Measured {
-        pixels: argos_carve::decode::dimensions(format, bytes),
-        capture: argos_carve::metadata(bytes),
-    }
-}
-
-/// Whether `dimensions` clear the floor this run was given.
-///
-/// An artifact whose frame could not be read at all clears it: the floor
-/// exists to keep caches of small pictures out of the directory, and a picture
-/// whose size is unknown is not known to be small.
-fn clears_floor(dimensions: Option<(u32, u32)>, floor: u32) -> bool {
-    dimensions.is_none_or(|(width, height)| width.max(height) >= floor)
-}
-
-/// Hashes every finding in medium order and hands the survivors to the sink.
-///
-/// Sequential on purpose: the order artifacts reach the sink is the order they
-/// appear in the manifest, and that order must not depend on how many workers
-/// the machine had. Returns what was actually persisted, which is what the
-/// triage stage is allowed to see.
-/// Where each artifact goes, and what happens to it once it is there.
-///
-/// The three travel together because they are one decision made three times
-/// over: what clears the floor, what stores it, and what describes it
-/// afterwards.
-pub(super) struct Output<'a, S> {
-    /// Where artifacts are stored and previews are rendered.
-    pub sink: &'a mut S,
-    /// Smallest long side an artifact needs to reach the output directory.
-    pub min_long_side: u32,
-    /// What describes each artifact once the sink has taken it.
-    pub annotating: &'a mut crate::annotate::Annotating,
-}
-
-pub(super) fn emit<V, S, P>(
-    control: &Control,
-    views: &mut [V],
-    findings: &[Finding],
-    output: Output<'_, S>,
-    progress: &P,
-    report: &mut ScanReport,
-) -> Result<Vec<crate::annotate::Emitted>, ScanError>
-where
-    V: Read + Seek,
-    S: ArtifactSink,
-    P: ProgressSink + ?Sized,
-{
-    let mut emitted = Vec::new();
-    let Some(view) = views.first_mut() else {
-        return Ok(emitted);
-    };
-    // Cancelling means "stop searching and write what you have". The findings
-    // below are everything the earlier stages established, and on a large
-    // medium they are hours of reading; a stop aimed at the search must not
-    // take them with it. Stopping the writing as well takes a second request,
-    // made while the writing is what is running — which is why this is a count
-    // read on entry rather than a flag.
-    let asked_before = control.stops_requested();
-    // The work this stage has to get through: every finding costs a read of
-    // its extents whatever becomes of it. This is the denominator of the
-    // progress figure, and the numerator counts findings *disposed of* rather
-    // than findings stored — a duplicate, an unreadable run and an artifact a
-    // caller asked not to write all cost this stage the same read, so counting
-    // only the stored ones is what leaves a bar resting short of the end on a
-    // run that did everything it could. What was actually stored is a separate
-    // figure, reported by `ArtifactStored` and totalled in the manifest.
-    let total_work = findings
-        .iter()
-        .fold(0_u64, |sum, finding| sum.saturating_add(finding.length()));
-    progress.emit(ScanEvent::StageStarted {
-        stage: Stage::Report,
-        unit: Unit::Bytes,
-        total: total_work,
-    });
-
-    let mut writer = Writing {
-        output,
-        seen: HashSet::with_capacity(findings.len()),
-        whole: Vec::new(),
-        chunk: vec![0_u8; STREAM_CHUNK_BYTES],
-        stored_bytes: 0,
-    };
-    let mut done_work = 0_u64;
-    for finding in findings {
-        // Between two artifacts, which is the only place this stage can stop
-        // without leaving a half-written file: the manifest has to describe
-        // files that are whole. A stage that reads no request at all is a stage
-        // where the button does nothing, and on a system disk this is the stage
-        // a run spends its time in.
-        if control.stops_requested() > asked_before {
-            break;
-        }
-        let disposition = writer.dispose(view, finding, progress, report)?;
-
-        done_work = done_work.saturating_add(finding.length());
-        progress.emit(ScanEvent::StageProgress {
+        // Cancelling means to stop searching and write what was found, which on
+        // a large medium took hours. A second request, made while the writing
+        // runs, stops that too.
+        let asked_before = self.control.stops_requested();
+        // Counts what was settled and not what was stored, or the bar would
+        // never fill.
+        let total = findings
+            .iter()
+            .fold(0_u64, |sum, finding| sum.saturating_add(finding.length()));
+        self.progress.emit(ScanEvent::StageStarted {
             stage: Stage::Report,
             unit: Unit::Bytes,
-            done: done_work,
-            total: total_work,
+            total,
         });
-        if let Some(item) = disposition {
-            emitted.push(item);
-        }
-    }
 
-    progress.emit(ScanEvent::StageFinished {
-        stage: Stage::Report,
-        findings: report.artifacts,
-    });
-    Ok(emitted)
+        let config = self.config;
+        thread::scope(|scope| {
+            // One artifact waits beside the one being looked at: the thread
+            // stays busy, and memory stays bounded (`A-BOUNDED-ALLOC`).
+            let (jobs, queue) = crossbeam_channel::bounded(1);
+            let (out, described) = crossbeam_channel::unbounded();
+            let wanted = config.previews || config.triage;
+            if wanted {
+                scope.spawn(move || describe(&queue, &out, config));
+            }
+            let mut writer = Writer {
+                view: &mut self.views[0],
+                sink,
+                progress: self.progress,
+                report: &mut self.report,
+                min_long_side: config.min_long_side,
+                jobs: wanted.then_some(jobs),
+                described,
+                seen: HashSet::with_capacity(findings.len()),
+                whole: Vec::new(),
+                spare: Vec::new(),
+                stored_bytes: 0,
+                evidence: Vec::new(),
+            };
+            let mut done = 0_u64;
+            for finding in &findings {
+                // Between two artifacts, so that no file is left half written.
+                self.control.wait_while_paused(self.progress);
+                if self.control.stops_requested() > asked_before {
+                    break;
+                }
+                writer.dispose(finding)?;
+                done = done.saturating_add(finding.length());
+                self.progress.emit(ScanEvent::StageProgress {
+                    stage: Stage::Report,
+                    unit: Unit::Bytes,
+                    done,
+                    total,
+                });
+            }
+            writer.finish();
+            Ok(())
+        })?;
+
+        if config.triage {
+            let rows = &self.report.annotations;
+            let scored = rows.iter().filter(|row| row.score.is_some()).count();
+            let unscored = rows.len() - scored;
+            self.report.triage = TriageRun::scored(RULES_VERSION, scored as u64, unscored as u64);
+        }
+        self.progress.emit(ScanEvent::StageFinished {
+            stage: Stage::Report,
+            findings: self.report.artifacts,
+        });
+        Ok(())
+    }
 }
 
 /// What the writing stage carries from one finding to the next.
-struct Writing<'a, S> {
-    output: Output<'a, S>,
+struct Writer<'a, V, S> {
+    view: &'a mut V,
+    sink: &'a mut S,
+    progress: &'a dyn ProgressSink,
+    report: &'a mut ScanReport,
+    min_long_side: u32,
+    /// Stored artifacts on their way to be described, if anybody asked for
+    /// that.
+    jobs: Option<Sender<Described>>,
+    /// The same artifacts, coming back.
+    described: Receiver<Described>,
     /// Digests already stored, so one file recovered twice is stored once.
     seen: HashSet<Digest>,
-    /// One whole artifact, read once and used for the digest, the measurement
-    /// and the bytes handed to the sink. Reused by every finding.
+    /// One whole artifact, read once for its digest, its size in pixels and the
+    /// sink.
     whole: Vec<u8>,
-    /// Working memory for the streaming path's hashing read, which never holds
-    /// a whole artifact. Reused by every finding that takes it.
-    chunk: Vec<u8>,
+    /// Buffers to be `whole` again, once what they held has been described.
+    spare: Vec<Vec<u8>>,
     /// Bytes handed to the sink so far.
     stored_bytes: u64,
+    /// Where each stored artifact starts and what is known about it, one for
+    /// each of the report's annotations.
+    evidence: Vec<(u64, Evidence)>,
 }
 
-impl<S: ArtifactSink> Writing<'_, S> {
-    /// Settles one finding: stores it, records it unwritten, or drops it.
+impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
+    /// Settles one finding: stores it, records it unwritten or drops it, and
+    /// counts which.
     ///
-    /// `Ok(None)` means nothing was stored, and the counter in `report` says
-    /// which of the reasons it was. The error cases are a sink that refused
-    /// and a medium that changed underneath the run; both end the scan.
-    fn dispose<V, P>(
-        &mut self,
-        view: &mut V,
-        finding: &Finding,
-        progress: &P,
-        report: &mut ScanReport,
-    ) -> Result<Option<crate::annotate::Emitted>, ScanError>
-    where
-        V: Read + Seek,
-        P: ProgressSink + ?Sized,
-    {
-        let expected = finding.length();
-        // Which of the two shapes this artifact takes. Both are bounded by a
-        // constant of this engine's own, never by a length the medium stated
-        // (`A-BOUNDED-ALLOC`).
-        let buffered = usize::try_from(expected)
+    /// Fails when the sink refuses or the medium changed under the run. Both
+    /// end the scan.
+    fn dispose(&mut self, finding: &Finding) -> Result<(), ScanError> {
+        let length = finding.length();
+        // Whether it fits in memory. The bound is the engine's own and not a
+        // length the medium gives (`A-BOUNDED-ALLOC`).
+        let held = usize::try_from(length)
             .ok()
-            .filter(|length| *length <= argos_carve::decode::MAX_DECODE_BYTES);
-
-        let (sha256, measured) = if let Some(length) = buffered {
-            let Some(sha256) = read_extents(view, &finding.extents, length, &mut self.whole) else {
-                // The bytes this finding claims cannot be read back. It is not
-                // reported, and nothing is invented in its place.
-                report.unrecoverable = report.unrecoverable.saturating_add(1);
-                return Ok(None);
-            };
-            if !self.seen.insert(sha256) {
-                report.duplicates = report.duplicates.saturating_add(1);
-                return Ok(None);
-            }
-            (sha256, measure(finding.format, &self.whole))
-        } else {
-            let Some((sha256, read)) = hash_extents(view, &finding.extents, &mut self.chunk) else {
-                report.unrecoverable = report.unrecoverable.saturating_add(1);
-                return Ok(None);
-            };
-            if read != expected {
-                report.unrecoverable = report.unrecoverable.saturating_add(1);
-                return Ok(None);
-            }
-            if !self.seen.insert(sha256) {
-                report.duplicates = report.duplicates.saturating_add(1);
-                return Ok(None);
-            }
-            // Past the decode bound there is no header this engine will read
-            // and no plane it would materialize, so nothing is claimed about
-            // the picture.
-            (sha256, Measured::default())
+            .filter(|length| *length <= MAX_DECODE_BYTES);
+        let bytes = Assembled::new(self.view, &finding.extents);
+        let digest = match held {
+            Some(length) => read_whole(bytes, length, &mut self.whole),
+            None => digest_of(bytes, length),
         };
-
-        let artifact = Artifact {
-            format: finding.format,
-            stage: finding.stage,
-            confidence: finding.confidence,
-            extents: &finding.extents,
-            length: expected,
-            expected_length: finding.declared_size,
-            sha256,
-            timestamps: finding.timestamps,
-            deleted: finding.deleted,
-            recovered_name: finding.name.as_deref(),
-            source_object: finding.source_object,
-            parent: finding.parent,
-            // The picture is measured before anything is written, because that
-            // is the decision below: an image too small to be a photograph
-            // stays out of the directory. It is recorded either way, with its
-            // dimensions, so the manifest describes the medium whole even when
-            // the directory does not, and the extents locate the bytes exactly
-            // for a rerun with a lower floor.
-            pixels: measured.pixels,
-            capture: &measured.capture,
+        let coverage = &mut self.report.coverage;
+        let Some(sha256) = digest else {
+            // The bytes cannot be read back, so nothing is reported.
+            coverage.unrecoverable += 1;
+            return Ok(());
         };
-        let dimensions = artifact.pixels;
-        if !clears_floor(dimensions, self.output.min_long_side) {
-            self.output
-                .sink
-                .omit(&artifact, "below-size-floor")
-                .map_err(ScanError::sink)?;
-            report.omitted_assets = report.omitted_assets.saturating_add(1);
-            return Ok(None);
+        if !self.seen.insert(sha256) {
+            coverage.duplicates += 1;
+            return Ok(());
         }
 
-        if buffered.is_some() {
-            // The sink is handed the very bytes the digest was taken over, so
-            // the manifest describes what was stored without a second read of
-            // the medium to prove it. There is no window between the two for
-            // the medium to answer differently.
-            self.output
-                .sink
-                .accept(&artifact, &mut std::io::Cursor::new(&*self.whole))
+        // Both come from the header. An artifact too large to hold has none
+        // read, and nothing is said about its picture.
+        let (pixels, capture) = if held.is_some() {
+            let pixels = decode::dimensions(finding.format, &self.whole);
+            (pixels, jpeg::metadata(&self.whole))
+        } else {
+            (None, Capture::default())
+        };
+        let artifact = Artifact {
+            finding,
+            sha256,
+            pixels,
+            capture: &capture,
+        };
+        // Settled before anything is written. What is left out is recorded with
+        // its extents, and a scan with a lower floor finds the same bytes.
+        if !clears_floor(pixels, self.min_long_side) {
+            self.sink.omit(&artifact).map_err(ScanError::sink)?;
+            coverage.omitted_assets += 1;
+            return Ok(());
+        }
+
+        if held.is_some() {
+            // The very bytes the digest was taken over.
+            self.sink
+                .accept(&artifact, &mut Cursor::new(&self.whole))
                 .map_err(ScanError::sink)?;
         } else {
-            // Nothing held this artifact's bytes, so the sink reads the medium
-            // again and the digests of the two reads are compared.
-            let mut bytes = Hashing::new(Assembled::new(view, &finding.extents));
-            self.output
-                .sink
-                .accept(&artifact, &mut bytes)
-                .map_err(ScanError::sink)?;
-            if bytes.finish() != sha256 {
-                // The medium answered differently between the two reads.
-                // Nothing recovered from it can be trusted, so the run stops
-                // rather than record a hash that does not describe the stored
-                // bytes.
+            let mut again = Repeat {
+                inner: Assembled::new(self.view, &finding.extents),
+                hasher: Sha256::new(),
+                expected: sha256,
+                differed: false,
+            };
+            let taken = self.sink.accept(&artifact, &mut again);
+            // A medium that gives other bytes the second time cannot be trusted
+            // with anything, so the run stops.
+            if again.differed || (taken.is_ok() && !again.matches()) {
                 return Err(ScanError::unstable_medium(finding.start()));
             }
-        }
-        // Stored, hashed and recorded. Only now is the picture decoded, and
-        // only from the bytes the sink was handed — an annotation cannot reach
-        // any decision above, because it produces no value any of them read
-        // (`A-TRIAGE-NOT-VERDICT`).
-        if buffered.is_some() {
-            self.output.annotating.annotate(
-                self.output.sink,
-                sha256,
-                finding.format,
-                &self.whole,
-                report,
-            );
-        } else {
-            // Nothing held this artifact's bytes and it is past the ceiling
-            // anything here would decode, so it is recorded unannotated.
-            self.output.annotating.undecoded(sha256);
+            taken.map_err(ScanError::sink)?;
         }
 
-        report.artifacts = report.artifacts.saturating_add(1);
-        self.stored_bytes = self.stored_bytes.saturating_add(expected);
-        progress.emit(ScanEvent::ArtifactStored {
-            artifacts: report.artifacts,
+        let at = self.report.annotations.len();
+        self.report.annotations.push(Annotation::new(sha256));
+        self.evidence
+            .push((finding.start().get(), Evidence::measured(pixels, &capture)));
+        if held.is_some() {
+            self.send(at, finding.format);
+        }
+
+        self.report.artifacts += 1;
+        self.stored_bytes = self.stored_bytes.saturating_add(length);
+        self.progress.emit(ScanEvent::ArtifactStored {
+            artifacts: self.report.artifacts,
             bytes: self.stored_bytes,
         });
-        Ok(Some(crate::annotate::Emitted {
-            sha256,
-            offset: finding.start().get(),
-            pixels: dimensions,
-            // Carried from the measure the floor decision already made, so the
-            // ordering below costs no second decode and no second read of the
-            // metadata.
-            evidence: argos_classify::rank::Evidence::measured(dimensions, &measured.capture),
-        }))
+        Ok(())
     }
-}
 
-/// Wraps a reader and digests everything that passes through it.
-struct Hashing<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-impl<R: Read> Hashing<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
+    /// Sends the artifact just stored to be described, with the buffer that
+    /// holds it, and takes in what has come back.
+    fn send(&mut self, at: usize, format: Format) {
+        let Some(jobs) = &self.jobs else { return };
+        let job = Described {
+            at,
+            row: self.report.annotations[at],
+            format,
+            bytes: mem::replace(&mut self.whole, self.spare.pop().unwrap_or_default()),
+            preview: None,
+        };
+        // A thread that is gone panicked, and the scope that owns it says so.
+        let _ = jobs.send(job);
+        while let Ok(described) = self.described.try_recv() {
+            self.take_in(described);
         }
     }
 
-    /// The digest of everything read so far.
-    fn finish(self) -> Digest {
-        Digest::new(self.hasher.finalize().into())
+    /// Records what the pixels of one artifact said, and stores its preview.
+    fn take_in(&mut self, described: Described) {
+        self.report.annotations[described.at] = described.row;
+        self.spare.push(described.bytes);
+        if let Some(jpeg) = described.preview {
+            match self.sink.preview(described.row.sha256, &jpeg) {
+                Ok(()) => self.report.previews_written += 1,
+                // The artifact is stored and recorded. Only its preview is
+                // lost.
+                Err(_) => self.report.previews_failed += 1,
+            }
+        }
+    }
+
+    /// Waits for what is still being described, then gives every artifact its
+    /// standing. It depends on the artifacts around it, so it is known only
+    /// now.
+    fn finish(mut self) {
+        if self.jobs.take().is_some() {
+            while let Ok(described) = self.described.recv() {
+                self.take_in(described);
+            }
+        }
+        triage::count_neighbours(&mut self.evidence);
+        for (row, (_, evidence)) in self.report.annotations.iter_mut().zip(&self.evidence) {
+            row.same_size_neighbours = evidence.same_size_neighbours;
+            row.standing = triage::standing(evidence);
+        }
     }
 }
 
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+/// Reads all of `bytes` into `buf` and returns their digest.
+///
+/// `None` when the medium refuses a part of them or does not hold `length`: the
+/// finding describes something that is not there.
+fn read_whole(mut bytes: impl Read, length: usize, buf: &mut Vec<u8>) -> Option<Digest> {
+    buf.clear();
+    buf.shrink_to(KEEP_BUFFER_BYTES.max(length));
+    buf.reserve(length);
+    bytes.read_to_end(buf).ok()?;
+    (buf.len() == length).then(|| Digest::new(Sha256::digest(&*buf).into()))
+}
+
+/// The digest of `bytes`, on the same terms, without holding them.
+fn digest_of(mut bytes: impl Read, length: u64) -> Option<Digest> {
+    let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total = 0_u64;
+    loop {
+        let read = bytes.read(&mut chunk).ok()?;
+        if read == 0 {
+            return (total == length).then(|| Digest::new(hasher.finalize().into()));
+        }
+        hasher.update(&chunk[..read]);
+        total += read as u64;
+    }
+}
+
+/// The second read of an artifact too large to hold, which has to give the
+/// bytes the first one did.
+///
+/// It fails otherwise, so a sink never keeps a file that its digest does not
+/// describe.
+struct Repeat<R> {
+    inner: R,
+    hasher: Sha256,
+    expected: Digest,
+    /// Whether the bytes ended without being the ones expected.
+    differed: bool,
+}
+
+impl<R> Repeat<R> {
+    fn matches(&self) -> bool {
+        Digest::new(self.hasher.clone().finalize().into()) == self.expected
+    }
+}
+
+impl<R: Read> Read for Repeat<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
         self.hasher.update(&buf[..read]);
+        if read == 0 && !buf.is_empty() && !self.matches() {
+            self.differed = true;
+            return Err(io::Error::other(
+                "the medium returned different bytes the second time",
+            ));
+        }
         Ok(read)
     }
 }
 
-/// Reads the concatenated extents into `buf` and returns their digest.
-///
-/// One forward pass of the medium: the extents are visited in order and each
-/// is seeked to once, so an artifact costs its own length in reads rather than
-/// a multiple of it.
-///
-/// `None` when the medium refuses part of the range or answers with a
-/// different number of bytes than the finding claims — in both cases the
-/// finding describes something that is not there, and nothing is recorded for
-/// it.
-fn read_extents<V: Read + Seek>(
-    view: &mut V,
-    extents: &[ByteRange],
-    length: usize,
-    buf: &mut Vec<u8>,
-) -> Option<Digest> {
-    buf.clear();
-    // One large artifact leaves a large buffer behind it. Hand the capacity
-    // back before the next finding, unless that one needs it too
-    // (`M-SHRINK-TO-FIT`).
-    let keep = KEEP_BUFFER_BYTES.max(length);
-    if buf.capacity() > keep {
-        buf.shrink_to(keep);
-    }
-    // Bounded by the caller against `MAX_DECODE_BYTES` before we get here, so
-    // this reserves against a ceiling of this engine's own rather than against
-    // a length the medium stated (`A-BOUNDED-ALLOC`).
-    buf.reserve(length);
-    Assembled::new(view, extents).read_to_end(buf).ok()?;
-    if buf.len() != length {
-        return None;
-    }
-    Some(Digest::new(Sha256::digest(&*buf).into()))
+/// One stored artifact, on its way to be described and back.
+struct Described {
+    /// Its row in the report's annotations, by position and as it stands.
+    at: usize,
+    row: Annotation,
+    format: Format,
+    /// The bytes it was stored from.
+    bytes: Vec<u8>,
+    /// Its preview, encoded, once rendered.
+    preview: Option<Vec<u8>>,
 }
 
-/// SHA-256 of the concatenated extents, with the byte count actually read.
-/// `None` when the medium refuses part of the range.
-fn hash_extents<V: Read + Seek>(
-    view: &mut V,
-    extents: &[ByteRange],
-    buf: &mut [u8],
-) -> Option<(Digest, u64)> {
-    let mut hasher = Sha256::new();
-    let mut total = 0_u64;
-    let mut bytes = Assembled::new(view, extents);
-    loop {
-        let read = bytes.read(buf).ok()?;
-        if read == 0 {
-            break;
+/// Decodes each stored artifact once, for its preview and for its label.
+///
+/// One that does not decode goes back as it came. It is still an artifact, and
+/// the manifest says that it was not scored.
+fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanConfig) {
+    let mut groups = Groups::default();
+    for mut artifact in queue {
+        if let Some(image) = decode::decode_rgba(artifact.format, &artifact.bytes) {
+            if config.previews {
+                artifact.preview = encode_preview(&image);
+            }
+            if config.triage {
+                let held = decode::rows_held(artifact.format, &image);
+                if held == image.height() {
+                    groups.describe(&mut artifact.row, &image);
+                } else {
+                    // What it lost is no part of the picture. Nor can what is
+                    // left be told from the top of another: skies look alike.
+                    artifact.row.score = Some(triage::decide(&image.top(held)));
+                }
+            }
         }
-        hasher.update(&buf[..read]);
-        total = total.saturating_add(read as u64);
+        if out.send(artifact).is_err() {
+            return;
+        }
     }
-    Some((Digest::new(hasher.finalize().into()), total))
+}
+
+/// Longest edge of a preview, in pixels: enough to recognise a photograph, and
+/// thousands of them cost less than one recovered image.
+const MAX_EDGE: u32 = 256;
+
+/// JPEG quality of a preview. At this size more of it cannot be seen.
+const QUALITY: u8 = 80;
+
+/// Channels in the encoder's input.
+const RGB_CHANNELS: usize = 3;
+
+/// A small JPEG of `image`, or `None` when it has no pixels to show.
+///
+/// Transparency is laid over white, as a file manager shows it. A black square
+/// would look like an overwritten region.
+fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
+    let (width, height) = (image.width(), image.height());
+    let (target_width, target_height) = fit(width, height)?;
+
+    let mut rgb = vec![
+        0_u8;
+        usize::try_from(target_width)
+            .ok()?
+            .checked_mul(usize::try_from(target_height).ok()?)?
+            .checked_mul(RGB_CHANNELS)?
+    ];
+    resample(image, target_width, target_height, &mut rgb);
+
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, QUALITY)
+        .encode(
+            &rgb,
+            u16::try_from(target_width).ok()?,
+            u16::try_from(target_height).ok()?,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// `width`×`height` scaled to fit [`MAX_EDGE`], never enlarged and never zero.
+/// `None` for an image with no pixels.
+fn fit(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let longest = width.max(height);
+    if longest <= MAX_EDGE {
+        return Some((width, height));
+    }
+    // In `u64`: the medium gives these numbers, and their product can exceed
+    // `u32` (`A-UNTRUSTED-ONDISK`).
+    let scale = |edge: u32| -> u32 {
+        let scaled = u64::from(edge) * u64::from(MAX_EDGE) / u64::from(longest);
+        u32::try_from(scaled).unwrap_or(MAX_EDGE).max(1)
+    };
+    Some((scale(width), scale(height)))
+}
+
+/// Averages each pixel of the preview over the part of the source it covers.
+///
+/// A photograph reduced by taking single pixels gets hard edges it does not
+/// have, and can look like a drawing.
+fn resample(image: &PixelImage, target_width: u32, target_height: u32, out: &mut [u8]) {
+    let (width, height) = (image.width(), image.height());
+    let pixels = image.rgba();
+    let stride = usize::try_from(width).unwrap_or(0) * PixelImage::BYTES_PER_PIXEL;
+
+    for ty in 0..target_height {
+        let (top, bottom) = box_edges(ty, target_height, height);
+        for tx in 0..target_width {
+            let (left, right) = box_edges(tx, target_width, width);
+
+            let (mut red, mut green, mut blue, mut count) = (0_u64, 0_u64, 0_u64, 0_u64);
+            for y in top..bottom {
+                let row = usize::try_from(y).unwrap_or(0) * stride;
+                for x in left..right {
+                    let at = row + usize::try_from(x).unwrap_or(0) * PixelImage::BYTES_PER_PIXEL;
+                    let Some(pixel) = pixels.get(at..).and_then(|rest| rest.first_chunk()) else {
+                        continue;
+                    };
+                    let shown = over_white(*pixel);
+                    red += u64::from(shown[0]);
+                    green += u64::from(shown[1]);
+                    blue += u64::from(shown[2]);
+                    count += 1;
+                }
+            }
+
+            let at = (usize::try_from(ty).unwrap_or(0)
+                * usize::try_from(target_width).unwrap_or(0)
+                + usize::try_from(tx).unwrap_or(0))
+                * RGB_CHANNELS;
+            let Some(target) = out.get_mut(at..at + RGB_CHANNELS) else {
+                continue;
+            };
+            // No part is empty, but a preview must not panic over one.
+            let mean = |sum: u64| u8::try_from(sum / count.max(1)).unwrap_or(u8::MAX);
+            target[0] = mean(red);
+            target[1] = mean(green);
+            target[2] = mean(blue);
+        }
+    }
+}
+
+/// The half-open part of a source of `source_len` pixels that pixel `at` of
+/// `target_len` covers. Never empty, never past the source.
+fn box_edges(at: u32, target_len: u32, source_len: u32) -> (u32, u32) {
+    let span = |index: u64| -> u32 {
+        let scaled = index * u64::from(source_len) / u64::from(target_len.max(1));
+        u32::try_from(scaled).unwrap_or(source_len).min(source_len)
+    };
+    let start = span(u64::from(at));
+    let end = span(u64::from(at) + 1)
+        .max(start.saturating_add(1))
+        .min(source_len);
+    (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_EDGE, encode_preview, fit};
+    use crate::finding::PixelImage;
+
+    fn solid(width: u32, height: u32, rgba: [u8; 4]) -> PixelImage {
+        let count = (width as usize) * (height as usize);
+        PixelImage::new(width, height, rgba.repeat(count))
+    }
+
+    #[test]
+    fn a_preview_never_enlarges_a_small_image() {
+        // More pixels than the artifact has would say something false about it.
+        assert_eq!(fit(32, 32), Some((32, 32)));
+        assert_eq!(fit(MAX_EDGE, MAX_EDGE), Some((MAX_EDGE, MAX_EDGE)));
+    }
+
+    #[test]
+    fn a_large_image_keeps_its_aspect_ratio() {
+        assert_eq!(fit(4000, 3000), Some((256, 192)));
+        assert_eq!(fit(3000, 4000), Some((192, 256)));
+        // An extreme panorama still has a visible edge rather than none.
+        let (width, height) = fit(100_000, 10).expect("a panorama has pixels");
+        assert_eq!(width, MAX_EDGE);
+        assert!(height >= 1, "an edge must not round away to nothing");
+    }
+
+    #[test]
+    fn an_empty_image_has_no_preview() {
+        assert_eq!(fit(0, 100), None);
+        assert_eq!(fit(100, 0), None);
+        assert!(encode_preview(&solid(0, 0, [0; 4])).is_none());
+    }
+
+    #[test]
+    fn a_preview_is_a_decodable_jpeg() {
+        let bytes =
+            encode_preview(&solid(300, 200, [200, 40, 40, 255])).expect("a solid image encodes");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG starts with SOI");
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0xFF, 0xD9],
+            "and ends with EOI"
+        );
+    }
+
+    #[test]
+    fn transparency_is_composited_over_white_not_over_black() {
+        let clear = encode_preview(&solid(64, 64, [0, 0, 0, 0])).expect("a clear image encodes");
+        let black = encode_preview(&solid(64, 64, [0, 0, 0, 255])).expect("a black image encodes");
+        assert_ne!(clear, black);
+    }
 }
