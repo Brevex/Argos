@@ -93,11 +93,13 @@ impl Detector {
             offset: ByteOffset::new(start.get().saturating_add(i as u64)),
             format,
         };
-        out.extend(
-            self.jpeg_header
-                .find_iter(window)
-                .map(|i| at(i, Format::Jpeg)),
-        );
+        for i in self.jpeg_header.find_iter(window) {
+            // The finder goes on behind a hit, whose last byte can be the first
+            // of the next one.
+            let hits = [i, i + 2].into_iter();
+            let hits = hits.filter(|&i| begins_jpeg(&window[i..]));
+            out.extend(hits.map(|i| at(i, Format::Jpeg)));
+        }
         out.extend(
             self.png_header
                 .find_iter(window)
@@ -121,11 +123,22 @@ pub const MAX_SIGNATURE_BYTES: usize = PNG_SIGNATURE.len();
 pub fn identify(prefix: &[u8]) -> Option<Format> {
     if prefix.starts_with(&PNG_SIGNATURE) {
         Some(Format::Png)
-    } else if prefix.starts_with(&JPEG_SOI) {
+    } else if begins_jpeg(prefix) {
         Some(Format::Jpeg)
     } else {
         None
     }
+}
+
+/// Whether `bytes` begin as a JPEG does: with its signature, and with a marker
+/// that a segment follows.
+///
+/// The three bytes of the signature are in every 16 MB of any data, and only a
+/// fifth of those places has such a marker. To look at each of the others is one
+/// more place for a hard disk to go to.
+fn begins_jpeg(bytes: &[u8]) -> bool {
+    let is_marker = |code: &u8| *code == 0xFF || jpeg::has_segment(*code);
+    bytes.starts_with(&JPEG_SOI) && bytes.get(JPEG_SOI.len()).is_none_or(is_marker)
 }
 
 /// Validates the candidate at `start` as `format`, reading at most `limit -

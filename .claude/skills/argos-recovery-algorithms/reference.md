@@ -82,6 +82,11 @@ everywhere:
   the bytes, so those bytes are the file's own, whoever else had their place before or was given it
   since. Any other file ends before them.
 
+A file is reported when an image begins at its first byte. The sweep has looked for signatures at
+every byte, so its hits answer that, and a hard disk need not go to each file. The medium is only
+asked where the sweep cannot tell: outside the range that it was given, at a sector that did not
+read, and when it was not looking for images or found more than it keeps.
+
 A file with nothing left is counted and not reported. One whose image breaks off, or reaches past
 what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
 only some of what follows the image keeps its tier, and the size says how much is missing.
@@ -390,6 +395,10 @@ of the surface has already put it in the manifest.
 
 ## Spec: JPEG validation state machine
 
+- **A signature is `SOI`, the `0xFF` of the next marker, and a code that a segment follows** (T.81,
+  Table B.1) or one more fill byte. The first three bytes alone are in every 16 MB of any data. The
+  fourth rules out four in five of these places, each of which would have to be read again. Two
+  signatures can overlap, because the last byte of the three is also the first.
 - States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOFn`) → `SOS` →
   entropy-coded scan (with `RSTn` in cyclic order when `DRI` set) → `EOI`. Every segment length is
   bounds-checked against remaining candidate range before use.

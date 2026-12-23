@@ -12,6 +12,7 @@ use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
+use argos_engine::manifest::Ceiling;
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
     Stages, Unit,
@@ -1067,17 +1068,24 @@ fn a_corrupt_candidate_is_counted_and_never_reported() {
 fn an_image_is_found_wherever_its_signature_falls() {
     let len = CHUNK * 3;
     let restarts = images::Jpeg::new().with_restart_interval(4).build();
+    // The bytes before it can look like the beginning of another one.
+    let before: [&[u8]; 3] = [&[], &[0xFF, 0xD8], &[0xFF, 0xD8, 0xFF, 0xD8]];
     for picture in [images::png(16, 16), restarts] {
         // On no boundary at all, across the edge of a chunk, and at the very
         // end.
         for at in [1_003, CHUNK - 3, 2 * CHUNK - 1, len - picture.len()] {
-            let image = images::Disk::filled(len).with(at, &picture).into_bytes();
-            let (artifacts, _) = scan(&image);
-            let [artifact] = artifacts.as_slice() else {
-                panic!("{} artifacts for the picture at {at}", artifacts.len());
-            };
-            assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
-            assert_eq!(artifact.bytes, picture);
+            for before in before {
+                let image = images::Disk::filled(len)
+                    .with(at - before.len(), before)
+                    .with(at, &picture);
+                let (artifacts, _) = scan(&image.into_bytes());
+                let [artifact] = artifacts.as_slice() else {
+                    let count = artifacts.len();
+                    panic!("{count} artifacts for the picture at {at} behind {before:?}");
+                };
+                assert_eq!(artifact.finding.extents[0].start.get(), at as u64);
+                assert_eq!(artifact.bytes, picture);
+            }
         }
     }
 }
@@ -1243,6 +1251,8 @@ struct Damaged<V> {
     inner: V,
     bad: Range<u64>,
     fails: Arc<AtomicBool>,
+    /// How many reads have failed.
+    failed: Arc<AtomicU64>,
 }
 
 impl<V> Damaged<V> {
@@ -1252,7 +1262,13 @@ impl<V> Damaged<V> {
 
     fn when(fails: Arc<AtomicBool>, inner: V, bad: Range<usize>) -> Self {
         let bad = bad.start as u64..bad.end as u64;
-        Self { inner, bad, fails }
+        let failed = Arc::default();
+        Self {
+            inner,
+            bad,
+            fails,
+            failed,
+        }
     }
 }
 
@@ -1262,6 +1278,7 @@ impl<V: Read + Seek> Read for Damaged<V> {
         let end = at.saturating_add(buf.len() as u64);
         let is_hit = at < self.bad.end && self.bad.start < end;
         if is_hit && self.fails.load(Ordering::Acquire) {
+            self.failed.fetch_add(1, Ordering::Release);
             return Err(io::Error::other("medium reports bad sector"));
         }
         self.inner.read(buf)
@@ -1349,6 +1366,16 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
     assert_eq!(head.finding.start().get(), straddling as u64);
     assert_eq!(head.bytes, image[straddling..CHUNK], "nothing is padded");
     assert_eq!(head.finding.declared_size, Some(jpeg.len() as u64));
+
+    // The metadata of this one is right, and all of it is in the span that
+    // does not read.
+    let file = volumes::FilePlan::new("beach.jpg", CHUNK + 4096, jpeg.len()).with_content(jpeg);
+    let image = volumes::ntfs_volume(CHUNK * 4, &file);
+    let (artifacts, report) = scan_damaged(&image, bad..bad + 512);
+    assert!(artifacts.is_empty());
+    let coverage = report.coverage;
+    let counted = (coverage.dropped_unreadable, coverage.metadata_unconfirmed);
+    assert_eq!(counted, (1, 0));
 }
 
 #[test]
@@ -1467,6 +1494,63 @@ fn a_sector_that_stops_reading_after_the_sweep_costs_little_more_than_it_held() 
         lost < 64 * 1024 + 256,
         "{lost} bytes that read are not in it"
     );
+}
+
+#[test]
+fn a_deleted_file_in_which_no_image_begins_is_not_read() {
+    // On a hard disk each of these reads waits until the head is there, and a
+    // volume can have a hundred thousand deleted files.
+    let at = 2 * CHUNK;
+    let note = volumes::FilePlan::new("note.txt", at, 5_000);
+    let image = volumes::ntfs_volume(CHUNK * 6, &note);
+    let reads = |stages: Stages, swept: usize| {
+        let recovery = During::new(Stage::Filesystem);
+        let medium = Cursor::new(image.clone());
+        let view = Damaged::when(Arc::clone(&recovery.now), medium, at..at + 512);
+        let failed = Arc::clone(&view.failed);
+        let config = ScanConfig::builder()
+            .chunk_bytes(CHUNK)
+            .stages(stages)
+            .range(..ByteOffset::new(swept as u64))
+            .build()
+            .expect("valid configuration");
+        let medium = Medium::new(vec![view], image.len() as u64).expect("medium");
+        let session = ScanSession::new(config);
+        let report = session.start(medium, &mut Collector::new(), &recovery);
+        let coverage = report.expect("scan").coverage;
+        assert_eq!(coverage.metadata_unconfirmed, 1);
+        failed.load(Ordering::Acquire)
+    };
+
+    assert_eq!(reads(Stages::default(), image.len()), 0, "the sweep saw it");
+    let only_metadata = Stages {
+        carving: false,
+        reassembly: false,
+        ..Stages::default()
+    };
+    assert_eq!(reads(only_metadata, image.len()), 1, "nobody looked");
+    assert_eq!(reads(Stages::default(), at), 1, "nobody looked there");
+}
+
+#[test]
+fn a_deleted_picture_is_found_behind_more_signatures_than_are_kept() {
+    // A worker keeps two million.
+    let signatures = [0xFF, 0xD8, 0xFF, 0xFF].repeat(2_010_000);
+    let at = (CHUNK + signatures.len()).next_multiple_of(CHUNK);
+    let photo = images::photo_jpeg(320, 240, 0x5EED_0BAD_5EC7_000B);
+    let file = volumes::FilePlan::new("beach.jpg", at, photo.len()).with_content(photo.clone());
+    let mut image = volumes::ntfs_volume(at + 4 * CHUNK, &file);
+    image[CHUNK..CHUNK + signatures.len()].copy_from_slice(&signatures);
+
+    let (artifacts, report) = scan_with(&image, config(1));
+
+    assert_eq!(report.coverage.ceilings, [Ceiling::Detection].into());
+    assert!(!report.is_complete(), "not all of it was searched");
+    let [found] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(found.finding.name.as_deref(), Some("beach.jpg"));
+    assert_eq!(found.bytes, photo);
 }
 
 /// A progress sink that cancels the run the first time the sweep reports.

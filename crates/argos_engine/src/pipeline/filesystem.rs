@@ -43,7 +43,12 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     fn recover_deleted(&mut self, swept: &Swept) -> Vec<Finding> {
         let sweep = &swept.residue;
-        let starts: Vec<ByteOffset> = swept.candidates.iter().map(|image| image.offset).collect();
+        let has_all = self.config.stages.carving && !swept.truncated;
+        let starts = Starts {
+            found: swept.candidates.iter().map(|image| image.offset).collect(),
+            searched: has_all.then_some(self.range),
+            damage: self.damage(),
+        };
         let (control, progress) = (self.control, self.progress);
         let goes_on = || control.wait_while_paused(progress);
 
@@ -69,7 +74,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let mut images = Images::new(&located.volume, &starts, &goes_on);
             let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
             let journaled = &mut coverage.journal_deletions;
-            let files = located.recover_deleted(view, sweep, &starts, &mut whole, journaled);
+            let files = located.recover_deleted(view, sweep, &starts.found, &mut whole, journaled);
             located.in_use = files.in_use;
             coverage.metadata_unconfirmed +=
                 images.confirm(view, files.deleted, &located.in_use, &mut claims);
@@ -390,6 +395,27 @@ fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
     (found, contradicted)
 }
 
+/// Where the images of the medium begin.
+struct Starts {
+    /// Those that the sweep found, ascending.
+    found: Vec<ByteOffset>,
+    /// Where it looked and kept all it found, but for the damage.
+    searched: Option<ByteRange>,
+    damage: Spans,
+}
+
+impl Starts {
+    /// Whether an image can begin at `at`. The sweep found one there, or could
+    /// not tell.
+    fn can_be_at(&self, at: ByteOffset) -> bool {
+        let signature = ByteRange::new(at, carve::MAX_SIGNATURE_BYTES as u64);
+        let was_searched = self
+            .searched
+            .is_some_and(|range| range.contains(signature) && !self.damage.overlaps(signature));
+        !was_searched || self.found.binary_search(&at).is_ok()
+    }
+}
+
 /// What the extents of the files of one volume hold.
 ///
 /// It keeps the answers, so that a file its reader asked about is not decoded
@@ -397,8 +423,7 @@ fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
 struct Images<'a> {
     /// Bytes of a cluster, the least a file is given.
     cluster: u64,
-    /// Where an image begins on the medium, ascending.
-    starts: &'a [ByteOffset],
+    starts: &'a Starts,
     /// Waits while the run is paused, and says whether it goes on.
     goes_on: &'a dyn Fn() -> bool,
     known: HashMap<Vec<ByteRange>, Option<Image>>,
@@ -421,7 +446,7 @@ struct Image {
 }
 
 impl<'a> Images<'a> {
-    fn new(volume: &Volume, starts: &'a [ByteOffset], goes_on: &'a dyn Fn() -> bool) -> Self {
+    fn new(volume: &Volume, starts: &'a Starts, goes_on: &'a dyn Fn() -> bool) -> Self {
         Self {
             cluster: volume.allocation_bytes,
             starts,
@@ -468,12 +493,13 @@ impl<'a> Images<'a> {
     /// first of another file. Cameras append images to their files as well, but
     /// list them in the first.
     fn next_file(&self, claim: &Claim) -> Option<ByteOffset> {
+        let starts = &self.starts.found;
         let mut before = 0_u64;
         for extent in &claim.file.extents {
             let end = extent.end_saturating();
-            let first = self.starts.partition_point(|start| *start < extent.start);
-            let after = self.starts.partition_point(|start| *start < end);
-            for &start in &self.starts[first..after] {
+            let first = starts.partition_point(|start| *start < extent.start);
+            let after = starts.partition_point(|start| *start < end);
+            for &start in &starts[first..after] {
                 let within = start.get() - extent.start.get();
                 let at = before.saturating_add(within);
                 let is_behind = at > 0 && at.saturating_add(self.cluster) > claim.image.end;
@@ -502,8 +528,14 @@ impl<'a> Images<'a> {
     }
 
     fn look<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
+        let start = extents.first()?.start;
+        // Most deleted files are no picture, and there can be a hundred thousand
+        // of them. A hard disk needs about ten milliseconds to go to each.
+        if !self.starts.can_be_at(start) {
+            return None;
+        }
         let mut prefix = [0_u8; carve::MAX_SIGNATURE_BYTES];
-        read_exact_at(view, extents.first()?.start.get(), &mut prefix).ok()?;
+        read_exact_at(view, start.get(), &mut prefix).ok()?;
         let format = carve::identify(&prefix)?;
 
         let scratch = &mut self.scratch;

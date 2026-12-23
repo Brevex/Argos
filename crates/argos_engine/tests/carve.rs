@@ -9,7 +9,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
 use argos_engine::carve::reassemble::Broken;
-use argos_engine::carve::{self, Scratch, Verdict, jpeg};
+use argos_engine::carve::{self, Detector, Scratch, Verdict, jpeg};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, photo_jpeg, photo_jpeg_in_scans,
@@ -74,6 +74,41 @@ fn jpeg_stating(width: u16, height: u16) -> Vec<u8> {
     let photo = photo_jpeg(64, 48, 0xDECD_0001);
     let frame = marker(&photo, 0xC0);
     with_u16_be(&with_u16_be(&photo, frame + 5, height), frame + 7, width)
+}
+
+#[test]
+fn a_jpeg_begins_with_a_marker_that_a_segment_follows() {
+    let hits = |bytes: &[u8]| {
+        let mut hits = Vec::new();
+        assert!(Detector::new().hits_in(bytes, START, usize::MAX, &mut hits));
+        let places = hits.iter().map(|hit| hit.offset.get());
+        places.collect::<Vec<_>>()
+    };
+    // Application data, tables, frames, a comment, and a byte of fill.
+    for code in [0xE0, 0xEF, 0xC4, 0xDB, 0xDD, 0xC0, 0xC2, 0xFE, 0xFF] {
+        let bytes = [0xFF, 0xD8, 0xFF, code, 0, 16, 0, 0];
+        assert_eq!(carve::identify(&bytes), Some(Format::Jpeg), "{code:#x}");
+        assert_eq!(hits(&bytes), [0], "{code:#x}");
+    }
+    // Stuffing, what no standard defines, restarts, another start, and the end.
+    for code in [0x00, 0x01, 0x4A, 0xBF, 0xD0, 0xD7, 0xD8, 0xD9] {
+        let bytes = [0xFF, 0xD8, 0xFF, code, 0, 16, 0, 0];
+        assert_eq!(carve::identify(&bytes), None, "{code:#x}");
+        assert!(hits(&bytes).is_empty(), "{code:#x}");
+    }
+    // The next window has what follows.
+    assert_eq!(hits(&[0, 0xFF, 0xD8, 0xFF]), [1]);
+
+    // None that the validator takes is passed over.
+    let photo = photo_jpeg(64, 48, 0xDECD_0002);
+    let whole = (0..=0xFF).filter(|&code| {
+        let (start, rest) = photo.split_at(2);
+        let image = [start, &[0xFF, code, 0, 4, 0, 0], rest].concat();
+        let is_whole = matches!(verdict(Format::Jpeg, &image), Verdict::Whole(_));
+        assert!(!is_whole || !hits(&image).is_empty(), "{code:#x}");
+        is_whole
+    });
+    assert!(whole.count() > 16, "application data and more");
 }
 
 #[test]

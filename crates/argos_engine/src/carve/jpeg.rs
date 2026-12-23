@@ -48,6 +48,12 @@ pub(super) const fn is_frame(code: u8) -> bool {
     matches!(code, 0xC0..=0xCF) && !matches!(code, DHT | JPG | DAC)
 }
 
+/// Whether a segment follows the marker `code`. The others stand alone or mean
+/// nothing. Source: T.81, Table B.1.
+pub(super) const fn has_segment(code: u8) -> bool {
+    matches!(code, 0xC0..=0xCF | SOS..=COM)
+}
+
 /// Reads the `SOI` every JPEG begins with.
 pub(super) fn starts_image<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<bool, MediumError> {
     Ok(bytes.next()? == Some(0xFF) && bytes.next()? == Some(SOI))
@@ -319,13 +325,18 @@ fn first_tiff<R: Read + Seek, T>(
     if !starts_image(bytes)? {
         return Ok(None);
     }
-    while let Some(code) = marker(bytes)? {
-        if matches!(code, SOS | EOI) || !read_segment(bytes, seg)? {
+    while let Some(code) = marker(bytes)?.filter(|code| *code != SOS && has_segment(*code)) {
+        // Of the other kinds nothing is read, and the payload stays empty.
+        seg.clear();
+        let is_whole = if code == kind {
+            read_segment(bytes, seg)?
+        } else {
+            skip_segment(bytes)?
+        };
+        if !is_whole {
             break;
         }
-        if code == kind
-            && let Some(tiff) = seg.strip_prefix(header)
-        {
+        if let Some(tiff) = seg.strip_prefix(header) {
             let found = read(tiff, bytes.pos() - tiff.len() as u64);
             if found.is_some() {
                 return Ok(found);

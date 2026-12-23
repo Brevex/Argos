@@ -54,7 +54,7 @@ pub(super) struct Swept {
     pub(super) candidates: Vec<Candidate>,
     pub(super) residue: volumes::Sweep,
     /// Whether a detector hit its cap and stopped collecting.
-    truncated: bool,
+    pub(super) truncated: bool,
 }
 
 impl<V: Read + Seek + Send> Run<'_, V> {
