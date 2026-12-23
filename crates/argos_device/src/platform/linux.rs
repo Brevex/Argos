@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::disks::{DeviceInfo, MountPoint, Overlap, is_own_share, mounts_of, node_kind};
+use crate::disks::{DeviceInfo, MountPoint, Mounted, Overlap, is_own_share, node_kind};
 use crate::source::Buffer;
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
@@ -164,11 +164,9 @@ fn sysfs_entry(dev: &Path, sys: &Path, node: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
-    let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
-    let mounts = mount_points(&table);
     let mut found = Vec::new();
     for disk in listing(Path::new("/sys/block")) {
-        let Some(info) = describe(&disk, &mounts) else {
+        let Some(info) = describe(&disk) else {
             continue;
         };
         found.push(info);
@@ -176,7 +174,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
         found.extend(
             partitions
                 .filter(|entry| entry.join("partition").exists())
-                .filter_map(|entry| describe(&entry, &mounts)),
+                .filter_map(|entry| describe(&entry)),
         );
     }
     found
@@ -185,7 +183,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 /// Everything sysfs says about one node without opening it.
 ///
 /// `None` for a name with no convention, which is not presented as a disk.
-fn describe(entry: &Path, mounts: &[MountPoint]) -> Option<DeviceInfo> {
+fn describe(entry: &Path) -> Option<DeviceInfo> {
     /// What `size` counts in, whatever the sectors of the disk are.
     const SIZE_UNIT: u64 = 512;
 
@@ -197,7 +195,7 @@ fn describe(entry: &Path, mounts: &[MountPoint]) -> Option<DeviceInfo> {
             .and_then(|size| size.parse::<u64>().ok()?.checked_mul(SIZE_UNIT)),
         class,
         trim,
-        mounts: mounts_of(&path, mounts),
+        mounts: Vec::new(),
         model: attribute(&entry.join("device/model")),
         path,
     })
@@ -206,19 +204,6 @@ fn describe(entry: &Path, mounts: &[MountPoint]) -> Option<DeviceInfo> {
 /// The kernel's list of what is mounted where. Unlike `/proc/mounts` it numbers
 /// its entries.
 const MOUNT_TABLE: &str = "/proc/self/mountinfo";
-
-/// The entries of a mount table whose source is a path. The others, as `proc`
-/// and `tmpfs`, are on no medium.
-fn mount_points(table: &str) -> Vec<MountPoint> {
-    mounts(table)
-        .filter(|mount| mount.source.starts_with('/'))
-        .map(|mount| MountPoint {
-            source: PathBuf::from(mount.source),
-            target: PathBuf::from(mount.target),
-            read_only: mount.read_only,
-        })
-        .collect()
-}
 
 /// One entry of the mount table.
 struct Mount<'a> {
@@ -332,14 +317,12 @@ const MAX_PLACES: usize = 256;
 
 pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
     let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
-    Kernel {
-        dev: Path::new("/dev"),
-        sys: Path::new("/sys"),
-        table: &table,
-        mount_of: &mount_of,
-        is_unheld: &is_unheld,
-    }
-    .overlap(source, out)
+    Kernel::running(&table).overlap(source, out)
+}
+
+pub(crate) fn mounted() -> Vec<Mounted> {
+    let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
+    Kernel::running(&table).mounted()
 }
 
 /// The mount `path` is on, by its number in the mount table.
@@ -390,6 +373,8 @@ enum Place {
 #[derive(Default)]
 struct Found {
     disks: BTreeSet<PathBuf>,
+    /// They, and every device on the way to them.
+    passed: BTreeSet<PathBuf>,
     /// There are more, held by a filesystem in the kernel that does not say
     /// which.
     held: bool,
@@ -397,10 +382,21 @@ struct Found {
     hidden: bool,
 }
 
-impl Kernel<'_> {
+impl<'a> Kernel<'a> {
+    /// The one this program runs on, which published `table`.
+    fn running(table: &'a str) -> Self {
+        Self {
+            dev: Path::new("/dev"),
+            sys: Path::new("/sys"),
+            table,
+            mount_of: &mount_of,
+            is_unheld: &is_unheld,
+        }
+    }
+
     fn overlap(&self, source: &Path, out: &Path) -> Overlap {
-        let medium = self.follow(Place::Path(source.to_path_buf()), false);
-        let destination = self.follow(Place::Path(out.to_path_buf()), true);
+        let medium = self.follow(vec![Place::Path(source.to_path_buf())], false);
+        let destination = self.follow(vec![Place::Path(out.to_path_buf())], true);
         // A disk nothing holds is not one of those a filesystem keeps to
         // itself, whichever those are.
         let held = destination.held && !medium.disks.iter().all(|disk| (self.is_unheld)(disk));
@@ -411,14 +407,33 @@ impl Kernel<'_> {
         )
     }
 
-    /// Finds the whole disks under `start`.
+    /// The entries of the mount table whose source is a device. Any other is on
+    /// no medium, or on what another entry has mounted.
+    fn mounted(&self) -> Vec<Mounted> {
+        mounts(self.table)
+            .filter(|mount| Path::new(&mount.source).starts_with(self.dev))
+            .map(|mount| {
+                let mut left = Vec::new();
+                self.filesystem(&mount, &mut left, &mut Found::default());
+                Mounted {
+                    devices: self.follow(left, false).passed,
+                    point: MountPoint {
+                        source: PathBuf::from(mount.source),
+                        target: PathBuf::from(mount.target),
+                        read_only: mount.read_only,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Finds the whole disks under all that is `left` to look at.
     ///
     /// `into_files` goes on from a loop device to the disk its file is on,
     /// which is where writing to it lands. Reading one writes nothing there,
     /// so for a medium the loop device is the end.
-    fn follow(&self, start: Place, into_files: bool) -> Found {
+    fn follow(&self, mut left: Vec<Place>, into_files: bool) -> Found {
         let mut found = Found::default();
-        let mut left = vec![start];
         for _ in 0..MAX_PLACES {
             let Some(place) = left.pop() else {
                 return found;
@@ -442,16 +457,19 @@ impl Kernel<'_> {
     /// One block device: the disk it is a part of, or what that is made of.
     fn device(&self, entry: &Path, into_files: bool, left: &mut Vec<Place>, found: &mut Found) {
         let disk = disk_of(entry);
+        found
+            .passed
+            .extend([entry, disk].map(|entry| self.node(entry)));
         let members = listing(&disk.join("slaves"));
         if !members.is_empty() {
             left.extend(members.into_iter().map(Place::Device));
             return;
         }
-        let name = disk.file_name().unwrap_or_default().to_string_lossy();
-        found.disks.insert(self.dev.join(name.replace('!', "/")));
+        found.disks.insert(self.node(disk));
         if !into_files {
             return;
         }
+        let name = disk.file_name().unwrap_or_default().to_string_lossy();
         if let Ok(file) = fs::read_to_string(disk.join("loop/backing_file")) {
             left.push(Place::Path(PathBuf::from(file.trim_end_matches('\n'))));
         } else if disk
@@ -536,6 +554,13 @@ impl Kernel<'_> {
     fn entry(&self, node: &Path) -> Option<PathBuf> {
         sysfs_entry(self.dev, self.sys, node)
     }
+
+    /// The node of the device whose directory in sysfs is `entry`, which has an
+    /// exclamation mark for each slash.
+    fn node(&self, entry: &Path) -> PathBuf {
+        let name = entry.file_name().unwrap_or_default().to_string_lossy();
+        self.dev.join(name.replace('!', "/"))
+    }
 }
 
 /// What `directory` holds, with links followed. Nothing if it cannot be read.
@@ -554,9 +579,10 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::slice;
 
-    use super::{Kernel, class_and_trim, mount_of, mount_points, mounts};
-    use crate::disks::{Overlap, mounts_of};
+    use super::{Kernel, class_and_trim, mount_of, mounts};
+    use crate::disks::{Overlap, mounts_on};
     use crate::{DeviceClass, TrimState};
 
     #[test]
@@ -588,85 +614,34 @@ mod tests {
         }
     }
 
-    /// A mount table of the shape a running Linux system publishes.
-    const TABLE: &str = "\
+    #[test]
+    fn a_mount_table_is_read_as_linux_writes_it() {
+        let table = "\
 21 27 0:20 / /proc rw,nosuid,relatime shared:5 - proc proc rw
-24 27 0:6 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=4096k
-30 27 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro
-31 30 8:1 / /boot ro,relatime shared:9 - vfat /dev/sda1 ro,fmask=0022
-32 30 259:3 / /home rw,relatime shared:12 - ext4 /dev/nvme0n1p3 rw
+30 27 8:2 / / rw,relatime - ext4 /dev/sda2 rw,errors=remount-ro
+31 30 8:1 / /boot ro,relatime shared:9 - vfat /dev/sda1 rw,fmask=0022
+32 30 259:3 / /home rw,relatime master:12 propagate_from:2 - ext4 /dev/nvme0n1p3 ro
 33 30 8:17 / /media/My\\040Disk rw,relatime shared:14 - ext4 /dev/sdb1 rw
+nothing that a table has
+21 27 0:20 / /without/a/source rw - proc
 ";
+        let found: Vec<_> = mounts(table)
+            .map(|mount| (mount.number, mount.target, mount.source, mount.read_only))
+            .collect();
 
-    #[test]
-    fn pseudo_filesystems_are_not_mounts_of_any_medium() {
-        let mounts = mount_points(TABLE);
-        assert!(
-            mounts.iter().all(|mount| mount.source.starts_with("/dev/")),
-            "proc, devtmpfs and friends belong to no medium: {mounts:?}"
-        );
-        assert_eq!(mounts.len(), 4);
-    }
-
-    #[test]
-    fn a_read_only_mount_is_recognised_from_either_option_list() {
-        let mounts = mount_points(TABLE);
-        let boot = mounts
-            .iter()
-            .find(|mount| mount.target == Path::new("/boot"))
-            .expect("/boot is in the fixture");
-        assert!(boot.read_only);
-
-        // `errors=remount-ro` does not make a mount read-only.
-        let root = mounts
-            .iter()
-            .find(|mount| mount.target == Path::new("/"))
-            .expect("/ is in the fixture");
-        assert!(
-            !root.read_only,
-            "errors=remount-ro is not a read-only mount"
-        );
-    }
-
-    #[test]
-    fn a_mount_path_with_a_space_survives_parsing() {
-        let mounts = mount_points(TABLE);
-        let media = mounts
-            .iter()
-            .find(|mount| mount.source == Path::new("/dev/sdb1"))
-            .expect("/dev/sdb1 is in the fixture");
-        assert_eq!(media.target, PathBuf::from("/media/My Disk"));
-    }
-
-    #[test]
-    fn a_disk_inherits_the_mounts_of_its_partitions() {
-        let mounts = mount_points(TABLE);
-
-        // Both of its partitions count, though no mount names the disk.
-        let sda = mounts_of(Path::new("/dev/sda"), &mounts);
-        assert_eq!(sda.len(), 2, "sda1 and sda2 both sit on /dev/sda");
-
-        // An NVMe disk names its partitions in another way.
-        let nvme = mounts_of(Path::new("/dev/nvme0n1"), &mounts);
-        assert_eq!(nvme.len(), 1);
-
-        let idle = mounts_of(Path::new("/dev/sdz"), &mounts);
-        assert!(idle.is_empty());
-    }
-
-    #[test]
-    fn a_partition_matches_only_its_own_mount() {
-        let mounts = mount_points(TABLE);
-        let sda1 = mounts_of(Path::new("/dev/sda1"), &mounts);
-        assert_eq!(sda1.len(), 1);
-        assert_eq!(sda1[0].target, PathBuf::from("/boot"));
-    }
-
-    #[test]
-    fn a_mountinfo_line_without_a_separator_is_skipped_not_guessed_at() {
-        assert!(mount_points("garbage").is_empty());
-        assert!(mount_points("").is_empty());
-        assert!(mount_points("21 27 0:20 / /proc rw - proc").is_empty());
+        // `errors=remount-ro` does not make a mount read-only, and either list of
+        // options may.
+        let expected = [
+            ("0:20", "/proc", "proc", false),
+            ("8:2", "/", "/dev/sda2", false),
+            ("8:1", "/boot", "/dev/sda1", true),
+            ("259:3", "/home", "/dev/nvme0n1p3", true),
+            ("8:17", "/media/My Disk", "/dev/sdb1", false),
+        ]
+        .map(|(number, target, source, read_only)| {
+            (number, target.to_owned(), source.to_owned(), read_only)
+        });
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -712,11 +687,13 @@ mod tests {
             path
         }
 
-        /// Adds the block device `name` with its sysfs entry at `entry`.
+        /// Adds the block device sysfs calls `name`, with its entry at `entry`.
         fn device(&self, name: &str, entry: &str) -> &Self {
             let entry = self.directory(entry);
             symlink(&entry, self.directory("sys/class/block").join(name)).expect("link the entry");
-            fs::write(self.directory("dev").join(name), b"").expect("make the node");
+            let node = self.root.join("dev").join(name.replace('!', "/"));
+            fs::create_dir_all(node.parent().expect("a directory")).expect("create it");
+            fs::write(node, b"").expect("make the node");
             self
         }
 
@@ -788,7 +765,7 @@ mod tests {
             self.root.join("dev").join(name).display().to_string()
         }
 
-        fn overlap(&self, medium: &str, out: &Path) -> Overlap {
+        fn ask<T>(&self, question: impl FnOnce(&Kernel<'_>) -> T) -> T {
             // The mount in force is the last one made on the deepest target.
             let mount_of = |path: &Path| {
                 (1_u32..)
@@ -797,14 +774,25 @@ mod tests {
                     .max_by_key(|(_, target)| target.components().count())
                     .map(|(id, _)| id)
             };
-            Kernel {
+            question(&Kernel {
                 dev: &self.root.join("dev"),
                 sys: &self.root.join("sys"),
                 table: &self.table,
                 mount_of: &mount_of,
                 is_unheld: &|_| !self.held,
-            }
-            .overlap(Path::new(&self.node(medium)), out)
+            })
+        }
+
+        fn overlap(&self, medium: &str, out: &Path) -> Overlap {
+            self.ask(|kernel| kernel.overlap(Path::new(&self.node(medium)), out))
+        }
+
+        /// Where the things are mounted that are stored on `device`.
+        fn mounts(&self, device: &str) -> Vec<PathBuf> {
+            self.ask(|kernel| mounts_on(Path::new(&self.node(device)), &kernel.mounted()))
+                .into_iter()
+                .map(|mount| mount.target)
+                .collect()
         }
 
         fn shared(&self, disk: &str) -> Overlap {
@@ -828,6 +816,25 @@ mod tests {
         // Another partition of the disk is still the disk.
         assert_eq!(machine.overlap("sda1", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), Overlap::Apart);
+
+        for (device, mounts) in [("sda", 1), ("sda2", 1), ("sda1", 0), ("sdb", 0)] {
+            assert_eq!(
+                machine.mounts(device),
+                vec![out.clone(); mounts],
+                "{device}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "plants a tree of files")]
+    fn a_disk_whose_node_is_in_a_directory_is_known_by_it() {
+        let mut machine = Machine::new();
+        machine.disk("cciss!c0d0").number("cciss!c0d0", "104:0");
+        let disk = "cciss/c0d0";
+        let out = machine.mount("104:0", "ext4", &machine.node(disk), "srv", "rw");
+        assert_eq!(machine.overlap(disk, &out), machine.shared(disk));
+        assert_eq!(machine.mounts(disk), [out]);
     }
 
     #[test]
@@ -862,6 +869,11 @@ mod tests {
         assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
         assert_eq!(machine.overlap("sdc", &out), Overlap::Apart);
+
+        for device in ["sda", "sda2", "sdb", "sdb1"] {
+            assert_eq!(machine.mounts(device), slice::from_ref(&out), "{device}");
+        }
+        assert!(machine.mounts("sdc").is_empty());
     }
 
     #[test]
@@ -881,7 +893,8 @@ mod tests {
         for (name, node) in [("luks", "../dm-0"), ("vg-home", "../dm-1")] {
             symlink(node, mapped.join(name)).expect("name the mapping");
         }
-        let home = machine.mount("253:1", "ext4", "/dev/mapper/vg-home", "home", "rw");
+        let volume = machine.node("mapper/vg-home");
+        let home = machine.mount("253:1", "ext4", &volume, "home", "rw");
         assert_eq!(machine.overlap("nvme0n1", &home), machine.shared("nvme0n1"));
         assert_eq!(machine.overlap("sda", &home), Overlap::Apart);
 
@@ -892,11 +905,24 @@ mod tests {
         assert_eq!(machine.overlap("nvme0n1", &data), machine.shared("nvme0n1"));
 
         // Reading the unlocked volume is reading the disk under it.
-        let boot = machine.mount("259:1", "vfat", "/dev/nvme0n1p1", "boot", "rw");
+        let source = machine.node("nvme0n1p1");
+        let boot = machine.mount("259:1", "vfat", &source, "boot", "rw");
         assert_eq!(
             machine.overlap("mapper/vg-home", &boot),
             machine.shared("nvme0n1")
         );
+
+        for (device, mounts) in [
+            ("nvme0n1", vec![&home, &data, &boot]),
+            ("nvme0n1p1", vec![&boot]),
+            ("nvme0n1p3", vec![&home, &data]),
+            ("dm-0", vec![&home, &data]),
+            ("dm-1", vec![&home]),
+            ("sda", vec![]),
+        ] {
+            let found = machine.mounts(device);
+            assert_eq!(found.iter().collect::<Vec<_>>(), mounts, "{device}");
+        }
     }
 
     #[test]
@@ -909,7 +935,8 @@ mod tests {
             .disk("sdb")
             .device("loop0", "sys/devices/virtual/block/loop0")
             .number("loop0", "7:0");
-        let home = machine.mount("8:0", "ext4", "/dev/sda", "home", "rw");
+        let [disk, attached] = ["sda", "loop0"].map(|name| machine.node(name));
+        let home = machine.mount("8:0", "ext4", &disk, "home", "rw");
         let image = home.join("disk.img");
         fs::write(&image, b"").expect("create the image");
         fs::write(
@@ -919,13 +946,15 @@ mod tests {
             format!("{}\n", image.display()),
         )
         .expect("back the loop device");
-        let inside = machine.mount("7:0", "ext4", "/dev/loop0", "mnt", "rw");
+        let inside = machine.mount("7:0", "ext4", &attached, "mnt", "rw");
 
         assert_eq!(machine.overlap("sda", &inside), machine.shared("sda"));
         assert_eq!(machine.overlap("loop0", &inside), machine.shared("loop0"));
         assert_eq!(machine.overlap("sdb", &inside), Overlap::Apart);
         // Scanning an attached image beside its file is scanning the file.
         assert_eq!(machine.overlap("loop0", &home), Overlap::Apart);
+        assert_eq!(machine.mounts("loop0"), [inside]);
+        assert_eq!(machine.mounts("sda"), [home]);
     }
 
     #[test]
@@ -944,6 +973,7 @@ mod tests {
             let out = machine.mount("0:50", kind, source, "out", "rw");
             assert_eq!(machine.overlap("sda", &out), expected, "{kind} {source}");
         }
+        assert!(machine.ask(|kernel| kernel.mounted().is_empty()));
     }
 
     #[test]
@@ -951,7 +981,8 @@ mod tests {
     fn a_stacked_filesystem_is_where_its_directory_is() {
         let mut machine = Machine::new();
         machine.disk("sda").number("sda", "8:0").disk("sdb");
-        let below = machine.mount("8:0", "ext4", "/dev/sda", "below", "rw");
+        let disk = machine.node("sda");
+        let below = machine.mount("8:0", "ext4", &disk, "below", "rw");
         let upper = below.join("upper");
         fs::create_dir(&upper).expect("create the upper directory");
         let upper = upper.display().to_string();
@@ -963,6 +994,8 @@ mod tests {
             assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
             assert_eq!(machine.overlap("sdb", &out), Overlap::Apart);
         }
+        // The disk is mounted once, whatever goes through that.
+        assert_eq!(machine.mounts("sda"), [below]);
     }
 
     #[test]

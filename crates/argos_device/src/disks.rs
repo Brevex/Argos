@@ -39,7 +39,7 @@ pub struct DeviceInfo {
     pub class: DeviceClass,
     /// Whether the medium reports TRIM enabled.
     pub trim: TrimState,
-    /// Where the system has it mounted, if anywhere.
+    /// What is mounted from it, or from anything that is stored on it.
     pub mounts: Vec<MountPoint>,
     /// Model, when the system tells it without privileges.
     pub model: Option<String>,
@@ -58,7 +58,8 @@ impl DeviceInfo {
 /// One place a medium is mounted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountPoint {
-    /// The device the mount names: a partition, usually, not the disk.
+    /// The device the mount names: a partition, usually, not the disk, or what
+    /// encryption and volume managers make of one.
     pub source: PathBuf,
     /// Where it is mounted.
     pub target: PathBuf,
@@ -82,34 +83,36 @@ impl fmt::Display for MountPoint {
 /// directly then, so that is not an error.
 #[must_use]
 pub fn list() -> Vec<DeviceInfo> {
+    let mounted = platform::mounted();
     let mut found = platform::list();
+    for device in &mut found {
+        device.mounts = mounts_on(&device.path, &mounted);
+    }
     found.sort_by(|left, right| (left.kind, &left.path).cmp(&(right.kind, &right.path)));
     found
 }
 
-/// What [`list`] says about `path`, in whichever way `path` is written.
+/// What is mounted from the device at `node`, or from anything that is stored on
+/// it. [`resolve`] finds the node behind a link.
 #[must_use]
-pub fn find(path: &Path) -> Option<DeviceInfo> {
-    let wanted = canonical(path);
-    list()
-        .into_iter()
-        .find(|device| canonical(&device.path) == wanted)
+pub fn mounts(node: &Path) -> Vec<MountPoint> {
+    mounts_on(node, &platform::mounted())
 }
 
-/// The entries of `mounts` that are on the disk or partition at `device`.
-///
-/// A mount names a partition and a scan reads the disk, so a mount is on the
-/// device it names and on the disk that is a part of.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub(crate) fn mounts_of(device: &Path, mounts: &[MountPoint]) -> Vec<MountPoint> {
-    mounts
-        .iter()
-        .filter(|mount| {
-            let node = mount.source.to_str().and_then(unix_node);
-            mount.source == device || node.is_some_and(|(disk, _)| Path::new(disk) == device)
-        })
-        .cloned()
-        .collect()
+/// A mount, and every device that what it shows is stored on.
+#[derive(Debug)]
+pub(crate) struct Mounted {
+    /// The one it names, those that one is made of, and the disks they are on,
+    /// each as [`canonical`] writes it.
+    pub(crate) devices: BTreeSet<PathBuf>,
+    pub(crate) point: MountPoint,
+}
+
+/// Which of `mounted` are stored on the device at `node`.
+pub(crate) fn mounts_on(node: &Path, mounted: &[Mounted]) -> Vec<MountPoint> {
+    let node = canonical(node);
+    let here = mounted.iter().filter(|mount| mount.devices.contains(&node));
+    here.map(|mount| mount.point.clone()).collect()
 }
 
 /// What a device path addresses.
@@ -143,7 +146,7 @@ pub fn node_kind(path: &Path) -> Option<NodeKind> {
 ///
 /// On macOS `disk0` is a disk and `disk0s2` a slice of it. An `r` in front is
 /// the same medium without the system's cache.
-fn unix_node(path: &str) -> Option<(&str, NodeKind)> {
+pub(crate) fn unix_node(path: &str) -> Option<(&str, NodeKind)> {
     let is_digit = |character: char| character.is_ascii_digit();
     let is_number = |text: &str| !text.is_empty() && text.chars().all(is_digit);
     let name = path.strip_prefix("/dev/")?;
@@ -487,15 +490,34 @@ impl NodeInfo {
     }
 }
 
+/// Every device that the macOS volume at `node` is stored on, given what the
+/// system says of it.
+///
+/// A container of APFS looks like a disk of its own. The slices it is made of
+/// are on the real ones.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_devices(node: &Path, info: Option<&NodeInfo>) -> BTreeSet<PathBuf> {
+    let slices = info.and_then(|info| info.stores.as_deref());
+    let slices = slices.unwrap_or_default().iter();
+    let mut devices: BTreeSet<PathBuf> = slices
+        .map(|slice| PathBuf::from(format!("/dev/{slice}")))
+        .chain([node.to_path_buf()])
+        .collect();
+    let disk_of = |node: &PathBuf| Some(PathBuf::from(unix_node(node.to_str()?)?.0));
+    let disks: Vec<PathBuf> = devices.iter().filter_map(disk_of).collect();
+    devices.extend(disks);
+    devices
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
     use super::{
-        DeviceInfo, MountPoint, NodeInfo, NodeKind, Overlap, canonical, is_own_share,
-        is_shadow_copy, list, macos_raw, mounts_of, node_kind, shadow_copies, shadow_copy,
-        unix_node, windows_drive, windows_drive_index, windows_mount_point,
+        DeviceInfo, MountPoint, Mounted, NodeInfo, NodeKind, Overlap, canonical, is_own_share,
+        is_shadow_copy, list, macos_devices, macos_raw, mounts_on, node_kind, shadow_copies,
+        shadow_copy, unix_node, windows_drive, windows_drive_index, windows_mount_point,
     };
     use crate::{DeviceClass, TrimState};
 
@@ -532,16 +554,6 @@ mod tests {
         assert!(!disk(Vec::new()).has_writable_mount());
         assert!(!disk(vec![boot.clone()]).has_writable_mount());
         assert!(disk(vec![boot, root]).has_writable_mount());
-    }
-
-    #[test]
-    fn a_macos_slice_is_mounted_on_its_disk() {
-        let mounts = [
-            mount("/dev/disk0s2", "/", false),
-            mount("/dev/disk1s1", "/Volumes/Backup", true),
-        ];
-        let found = mounts_of(Path::new("/dev/disk0"), &mounts);
-        assert_eq!(found, mounts[..1]);
     }
 
     /// Each path, and the disk it is on when it is a partition.
@@ -644,6 +656,11 @@ mod tests {
         assert!(same("/dev/rdisk2s1", "/dev/disk2s1"));
         assert!(same(r"\\?\PhysicalDrive0", r"\\.\PhysicalDrive0"));
         assert!(same(r"\\.\physicaldrive3", r"\\.\PhysicalDrive3"));
+        let mounted = Mounted {
+            devices: BTreeSet::from([PathBuf::from("/dev/disk0")]),
+            point: mount("/dev/disk0s1", "/", false),
+        };
+        assert_eq!(mounts_on(Path::new("/dev/rdisk0"), &[mounted]).len(), 1);
 
         assert!(!same("/dev/disk0", "/dev/disk1"));
         assert!(!same("/dev/disk0", "/dev/disk0s1"));
@@ -758,6 +775,24 @@ mod tests {
         assert_eq!(
             info.stores.as_deref(),
             Some(["disk0s2".to_owned(), "disk1s2".to_owned()].as_slice())
+        );
+
+        // What is mounted from it is mounted from each of these.
+        let devices = |node: &str, info| -> Vec<String> {
+            let devices = macos_devices(Path::new(node), info);
+            devices
+                .iter()
+                .map(|node| node.display().to_string())
+                .collect()
+        };
+        let expected = ["0", "0s2", "1", "1s2", "3", "3s1s1"];
+        assert_eq!(
+            devices("/dev/disk3s1s1", Some(&info)),
+            expected.map(|name| format!("/dev/disk{name}"))
+        );
+        assert_eq!(
+            devices("/dev/disk2s1", None),
+            ["/dev/disk2", "/dev/disk2s1"]
         );
     }
 

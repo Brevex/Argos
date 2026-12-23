@@ -6,7 +6,7 @@
 //! The disks are the `/dev/diskN` nodes. Their size and class need the disk
 //! open, which takes an administrator, so the list leaves them out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::disks::{
-    DeviceInfo, MountPoint, NodeInfo, Overlap, canonical, is_own_share, macos_raw, mounts_of,
-    node_kind,
+    DeviceInfo, MountPoint, Mounted, NodeInfo, Overlap, canonical, is_own_share, macos_devices,
+    macos_raw, node_kind, unix_node,
 };
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
@@ -111,7 +111,6 @@ fn u64_ioctl(file: &File, request: libc::c_ulong) -> io::Result<u64> {
 }
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
-    let mounts = read_mounts();
     let nodes = fs::read_dir("/dev").into_iter().flatten().flatten();
     nodes
         // Each disk has a second node, past the cache. People and `diskutil`
@@ -124,7 +123,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
                 capacity_bytes: None,
                 class: DeviceClass::Unknown,
                 trim: TrimState::Unknown,
-                mounts: mounts_of(&path, &mounts),
+                mounts: Vec::new(),
                 model: None,
                 path,
             })
@@ -134,11 +133,23 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 
 /// The mounts of a device node. Any other source is a pseudo file system or a
 /// share, and is on no medium.
-fn read_mounts() -> Vec<MountPoint> {
+pub(crate) fn mounted() -> Vec<Mounted> {
+    let mut asked = BTreeMap::new();
     mount_table()
         .into_iter()
-        .filter(|mount| mount.point.source.starts_with("/dev"))
         .map(|mount| mount.point)
+        .filter(|point| point.source.starts_with("/dev"))
+        .map(|point| {
+            // Every volume of a container is on the same slices, and an answer
+            // takes a moment, so one of them is asked about.
+            let node = point.source.to_string_lossy();
+            let disk = unix_node(&node).map(|(disk, _)| disk.to_owned());
+            let info = asked.entry(disk).or_insert_with(|| diskutil(&node));
+            Mounted {
+                devices: macos_devices(&point.source, info.as_ref()),
+                point,
+            }
+        })
         .collect()
 }
 

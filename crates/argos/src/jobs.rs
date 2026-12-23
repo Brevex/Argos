@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use argos_device::acquire::{self, Progress, Report};
-use argos_device::disks::{self, NodeKind, Overlap};
+use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::{DeviceClass, Source};
 use argos_engine::carve::graft::{self, Grafted, Reference};
 use argos_engine::carve::reassemble::Broken;
@@ -479,7 +479,9 @@ fn warnings(path: &Path, medium: &Source) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if disks::node_kind(path) == Some(NodeKind::Partition) {
+    // A name under `/dev/disk` is a link to the node.
+    let node = disks::resolve(path).unwrap_or_else(|_unresolvable| path.to_path_buf());
+    if disks::node_kind(&node) == Some(NodeKind::Partition) {
         warnings.push(
             "this path is one partition, not the whole disk: the partition table, the space \
              between partitions and any residue of earlier filesystems lie outside it and will \
@@ -487,20 +489,25 @@ fn warnings(path: &Path, medium: &Source) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if let Some(disk) = disks::find(path).filter(|disk| !disk.mounts.is_empty()) {
-        let mounts: Vec<String> = disk.mounts.iter().map(ToString::to_string).collect();
-        let mounts = mounts.join(", ");
-        warnings.push(if disk.has_writable_mount() {
-            format!(
-                "this medium is mounted writable ({mounts}): the system can change it while it is \
-                 read, so the first bytes read and the last can belong to different moments. \
-                 Unmount it if the evidence matters"
-            )
-        } else {
-            format!("this medium is mounted read-only ({mounts})")
-        });
-    }
+    warnings.extend(mount_warning(&disks::mounts(&node)));
     warnings
+}
+
+/// What it means for a medium to be mounted in all of `mounts`.
+fn mount_warning(mounts: &[MountPoint]) -> Option<String> {
+    let names: Vec<String> = mounts.iter().map(ToString::to_string).collect();
+    let names = names.join(", ");
+    if mounts.is_empty() {
+        None
+    } else if mounts.iter().all(|mount| mount.read_only) {
+        Some(format!("this medium is mounted read-only ({names})"))
+    } else {
+        Some(format!(
+            "this medium is mounted writable ({names}): the system can change it while it is \
+             read, so the first bytes read and the last can belong to different moments. \
+             Unmount it if the evidence matters"
+        ))
+    }
 }
 
 /// Refuses an output location that could write onto the source.
@@ -789,7 +796,9 @@ impl ProgressSink for Tee<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Acquisition, Progress};
+    use argos_device::disks::MountPoint;
+
+    use super::{Acquisition, Progress, mount_warning};
 
     /// Sector size every fixture here is sized in multiples of.
     const SECTOR: usize = 512;
@@ -876,5 +885,23 @@ mod tests {
             b"an earlier acquisition",
             "the earlier acquisition must survive untouched"
         );
+    }
+
+    #[test]
+    fn a_medium_can_change_while_anything_on_it_is_mounted_writable() {
+        let mount = |target: &str, read_only| MountPoint {
+            source: "the volume".into(),
+            target: target.into(),
+            read_only,
+        };
+        let warning = |mounts: &[MountPoint]| mount_warning(mounts).unwrap_or_default();
+        let [boot, home] = [mount("/boot", true), mount("/home", false)];
+
+        assert_eq!(mount_warning(&[]), None);
+        let both = warning(&[boot.clone(), home]);
+        assert!(both.contains("mounted writable"), "{both}");
+        assert!(both.contains("/boot") && both.contains("/home"), "{both}");
+        let one = warning(&[boot]);
+        assert!(one.contains("mounted read-only"), "{one}");
     }
 }

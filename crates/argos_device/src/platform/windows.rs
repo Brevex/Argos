@@ -35,8 +35,8 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 
 use crate::disks::{
-    self, DeviceInfo, MountPoint, NodeKind, Overlap, is_own_share, windows_drive,
-    windows_drive_index, windows_mount_point,
+    self, DeviceInfo, MountPoint, Mounted, NodeKind, Overlap, canonical, is_own_share,
+    windows_drive, windows_drive_index, windows_mount_point,
 };
 use crate::source::Buffer;
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
@@ -277,25 +277,10 @@ const MAX_VOLUME_EXTENTS: usize = 16;
 const VOLUME_NAME_UNITS: u32 = MAX_PATH;
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
-    let volumes = read_volumes();
-    let mut found = Vec::new();
-    for index in 0..MAX_PHYSICAL_DRIVE {
-        let path = windows_drive(index);
-        if query_handle(&path).is_none() {
-            continue;
-        }
-        found.push(DeviceInfo {
-            mounts: volumes
-                .iter()
-                .filter(|volume| volume.disks.contains(&index))
-                .flat_map(|volume| {
-                    volume.mount_points.iter().map(|target| MountPoint {
-                        source: PathBuf::from(volume.name.clone()),
-                        target: PathBuf::from(target),
-                        read_only: volume.read_only,
-                    })
-                })
-                .collect(),
+    (0..MAX_PHYSICAL_DRIVE)
+        .map(windows_drive)
+        .filter(|path| query_handle(path).is_some())
+        .map(|path| DeviceInfo {
             path,
             kind: NodeKind::WholeDisk,
             // Both take a handle that can read, and so an administrator. The
@@ -303,8 +288,32 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
             capacity_bytes: None,
             class: DeviceClass::Unknown,
             trim: TrimState::Unknown,
+            mounts: Vec::new(),
             model: None,
-        });
+        })
+        .collect()
+}
+
+/// Each place a volume is mounted, which is on the drives of the volume. A drive
+/// letter opens the volume as well.
+pub(crate) fn mounted() -> Vec<Mounted> {
+    let mut found = Vec::new();
+    for volume in read_volumes() {
+        let letters = volume.mount_points.iter();
+        let letters = letters.map(|point| format!(r"\\.\{}", point.trim_end_matches('\\')));
+        let devices: BTreeSet<PathBuf> = drives(&volume.disks)
+            .into_iter()
+            .chain(letters.map(PathBuf::from))
+            .map(|path| canonical(&path))
+            .collect();
+        found.extend(volume.mount_points.iter().map(|target| Mounted {
+            devices: devices.clone(),
+            point: MountPoint {
+                source: PathBuf::from(&volume.name),
+                target: PathBuf::from(target),
+                read_only: volume.read_only,
+            },
+        }));
     }
     found
 }

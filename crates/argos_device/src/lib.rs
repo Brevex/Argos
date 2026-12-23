@@ -24,25 +24,26 @@ mod source;
 
 /// What this crate asks an operating system, one file per system.
 ///
-/// Each answers the same three questions: `Disk` opens and reads a disk,
-/// `list` names the disks of the machine, and `overlap` says whether a
-/// directory is on the disk being read. Whatever can be decided without asking
-/// is decided in [`disks`], which is compiled and tested on every target.
+/// Each answers the same four questions: `Disk` opens and reads a disk, `list`
+/// names the disks of the machine, `mounted` says what is mounted from which of
+/// them, and `overlap` whether a directory is on the disk being read. Whatever
+/// can be decided without asking is decided in [`disks`], which is compiled and
+/// tested on every target.
 mod platform {
     #[cfg(target_os = "linux")]
     mod linux;
     #[cfg(target_os = "linux")]
-    pub(crate) use linux::{Disk, list, overlap};
+    pub(crate) use linux::{Disk, list, mounted, overlap};
 
     #[cfg(target_os = "macos")]
     mod macos;
     #[cfg(target_os = "macos")]
-    pub(crate) use macos::{Disk, list, overlap};
+    pub(crate) use macos::{Disk, list, mounted, overlap};
 
     #[cfg(windows)]
     mod windows;
     #[cfg(windows)]
-    pub(crate) use windows::{Disk, list, overlap};
+    pub(crate) use windows::{Disk, list, mounted, overlap};
 
     /// A system this crate does not know: images can be read, disks cannot.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -50,7 +51,7 @@ mod platform {
         use std::io;
         use std::path::Path;
 
-        use crate::disks::{DeviceInfo, Overlap};
+        use crate::disks::{DeviceInfo, Mounted, Overlap};
         use crate::{DeviceClass, Geometry, TrimState};
 
         #[derive(Debug)]
@@ -77,12 +78,16 @@ mod platform {
             Vec::new()
         }
 
+        pub(crate) fn mounted() -> Vec<Mounted> {
+            Vec::new()
+        }
+
         pub(crate) fn overlap(_source: &Path, _out: &Path) -> Overlap {
             Overlap::Unknown
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub(crate) use unknown::{Disk, list, overlap};
+    pub(crate) use unknown::{Disk, list, mounted, overlap};
 }
 
 pub use source::{OpenError, ReadError, Source};

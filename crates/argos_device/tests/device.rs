@@ -327,7 +327,7 @@ fn a_stopped_copy_tells_what_it_never_reached_from_what_the_medium_refused() {
 #[cfg_attr(miri, ignore = "asks the running system")]
 fn a_mounted_disk_is_recognised_as_the_one_its_files_are_on() {
     for disk in disks::list() {
-        assert_eq!(disks::find(&disk.path), Some(disk.clone()));
+        assert_eq!(disks::mounts(&disk.path), disk.mounts);
         for mount in &disk.mounts {
             let answer = disks::overlap(&disk.path, &mount.target);
             assert!(
