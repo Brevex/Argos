@@ -324,10 +324,9 @@ impl Search<'_> {
 /// Nothing is appended, and what the decoder read before it noticed the break
 /// is left out, since it belongs to whatever follows (`A-PROVENANCE`).
 ///
-/// Only a JPEG has such a beginning. Its decoder accounts for the frame unit by
-/// unit, so every byte before [`Broken::decoded_end`] is proven to be this
-/// image. A PNG is verified chunk by chunk, and one that lost its end has
-/// proven nothing after its `IHDR`, which describes a picture and holds none
+/// Only a JPEG is reported this way. Its decoder accounts for the frame unit by
+/// unit, so it is known how much of the picture is there. The chunks of a PNG
+/// are proven as well, but nothing says how many rows they hold
 /// (`A-CONFIDENCE-HONEST`).
 fn partial_prefix(broken: &Broken) -> Option<Finding> {
     if broken.format != Format::Jpeg || broken.progress() < MIN_PARTIAL_PROGRESS {

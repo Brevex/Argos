@@ -17,7 +17,7 @@ use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format};
 use argos_engine::fixture::images::{
     Disk, Fragmented, Jpeg, fragmented, icon_png, idat_payload_offset, noisy_png, photo_jpeg,
-    photo_jpeg_rgb, photo_jpeg_with_restarts, png,
+    photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_reseal,
 };
 
 const MEMORY: &str = "memory has no bad sectors";
@@ -29,6 +29,26 @@ fn photograph() -> Vec<u8> {
 
 fn range(start: usize, len: usize) -> ByteRange {
     ByteRange::new(ByteOffset::new(start as u64), len as u64)
+}
+
+/// `image` in pieces, each of as many units of `unit` bytes as told and
+/// beginning at the unit told. They are counted from `origin`, and the last
+/// piece runs to the end of the image.
+fn split(image: &[u8], origin: usize, unit: usize, pieces: &[(usize, usize)]) -> Fragmented {
+    let mut disk = Disk::noisy(192 * BLOCK, 0x9A11_0000_0000_0001);
+    let (mut extents, mut rest) = (Vec::new(), image);
+    for (held, start) in pieces {
+        let (piece, after) = rest.split_at((held * unit).min(rest.len()));
+        disk = disk.with(origin + start * unit, piece);
+        extents.push(range(origin + start * unit, piece.len()));
+        rest = after;
+    }
+    assert!(rest.is_empty(), "every byte of the image is planted");
+    Fragmented {
+        disk: disk.into_bytes(),
+        extents,
+        image: image.to_vec(),
+    }
 }
 
 /// Where the image that begins at `header` stops making sense.
@@ -203,15 +223,100 @@ fn pieces_of_one_run_in_another_order_are_no_file() {
     assert_whole(walk(&layout(1), &[]), &layout(1));
 }
 
+/// The checksum of the chunk that goes across a join covers both sides of it,
+/// so a PNG comes back wherever it was split and whichever way it went on.
+#[test]
+fn a_png_in_pieces_comes_back_wherever_it_was_split() {
+    // What libpng writes, the most that encoders do, and one chunk for it all.
+    for chunk in [8 << 10, 64 << 10, usize::MAX] {
+        let image = photo_png(360, 240, 0x0432_1006, chunk);
+        let blocks = image.len().div_ceil(BLOCK);
+        assert!(blocks > 16, "larger than the chunks that end inside it");
+        for held in 1..blocks {
+            for rest in [1, 120] {
+                let pieces = [(held, 60), (blocks - held, rest)];
+                let layout = split(&image, 0, BLOCK, &pieces);
+                assert_whole(walk(&layout, &[]), &layout);
+            }
+        }
+    }
+
+    let image = photo_png(300, 200, 0x0432_1007, 8 << 10);
+    let layout = split(&image, 0, BLOCK, &[(5, 60), (4, 20), (3, 90), (64, 100)]);
+    assert_whole(walk(&layout, &[]), &layout);
+}
+
+/// The join is proven by a length on one side of it and a whole checksum on
+/// the other.
+#[test]
+fn a_png_cut_inside_a_length_or_a_checksum_is_not_found() {
+    let plain = photo_png(120, 90, 0x0432_1009, 8 << 10);
+    let ihdr_end = idat_payload_offset(&plain) - 8;
+    let is_lost = |tail: &usize| {
+        // As much text as leaves `tail` bytes behind the last place of the grid.
+        let text = (tail + 2 * BLOCK - (plain.len() + 12) % BLOCK) % BLOCK;
+        let length = u32::try_from(text).expect("less than a block");
+        let mut chunk = [&length.to_be_bytes(), &b"tEXt"[..]].concat();
+        chunk.resize(12 + text, 0);
+        let mut image = plain.clone();
+        image.splice(ihdr_end..ihdr_end, chunk);
+        png_reseal(&mut image);
+
+        let held = image.len() / BLOCK;
+        assert_eq!(image.len() % BLOCK, *tail);
+        let layout = split(&image, 0, BLOCK, &[(held, 60), (1, 100)]);
+        let found = walk(&layout, &[]).reassembly;
+        found.is_none_or(|found| {
+            assert_eq!(found.extents, layout.extents);
+            false
+        })
+    };
+    // At the end of the file: a checksum and, behind it, the last chunk, which
+    // is a length, four letters and a checksum.
+    let lost: Vec<usize> = (1..=20).filter(is_lost).collect();
+    assert_eq!(lost, [1, 2, 3, 9, 10, 11, 12, 13, 14, 15]);
+}
+
+/// Four letters name a chunk, and in text most places have four.
+#[test]
+fn a_png_is_looked_for_in_text_at_little_cost() {
+    let image = photo_png(360, 240, 0x0432_1008, usize::MAX);
+    let (header, held, rest) = (90 * BLOCK, 9 * BLOCK, 160 * BLOCK);
+    // Of an odd length, so that every letter comes to stand on every place.
+    let mut disk = b"Nothing here is a picture or goes on with one. ".repeat(16 << 10);
+    disk[header..][..held].copy_from_slice(&image[..held]);
+    let mut layout = Fragmented {
+        disk,
+        extents: vec![range(header, held), range(rest, image.len() - held)],
+        image,
+    };
+
+    let attempt = walk(&layout, &[]);
+    assert_eq!(attempt.reassembly, None);
+    assert!(attempt.cost.hypotheses > 100, "{:?}", attempt.cost);
+    assert_eq!(attempt.cost.probe_bytes, 0, "{:?}", attempt.cost);
+
+    let missing = &layout.image[held..];
+    layout.disk[rest..][..missing.len()].copy_from_slice(missing);
+    let attempt = walk(&layout, &[]);
+    let length = layout.image.len() as u64;
+    assert!((1..=length).contains(&attempt.cost.probe_bytes));
+    assert_whole(attempt, &layout);
+}
+
 /// Two artifacts over the same bytes would be two reports of one file, which
 /// no merge can join because their hashes differ.
 #[test]
 fn bytes_another_recovery_already_claimed_are_not_offered_to_the_walk() {
-    let image = photo_jpeg(640, 480, 0x0432_1002);
-    let layout = fragmented(160 * BLOCK, &image, &[4 * BLOCK, 60 * BLOCK], BLOCK);
+    for image in [
+        photo_jpeg(640, 480, 0x0432_1002),
+        photo_png(300, 200, 0x0432_1002, 8 << 10),
+    ] {
+        let layout = fragmented(160 * BLOCK, &image, &[4 * BLOCK, 60 * BLOCK], BLOCK);
 
-    assert_whole(walk(&layout, &[]), &layout);
-    assert_eq!(walk(&layout, &layout.extents[1..]).reassembly, None);
+        assert_whole(walk(&layout, &[]), &layout);
+        assert_eq!(walk(&layout, &layout.extents[1..]).reassembly, None);
+    }
 }
 
 /// A fragment behind the header runs forward from there and can reach back over
@@ -260,22 +365,27 @@ fn no_byte_is_reported_twice_in_one_image() {
         .with(8 * BLOCK, held);
 
     let whole = layout(torn.clone().with(20 * BLOCK, missing));
-    assert_whole(across_a_gap(&whole, Limits::default()), &whole);
-    let torn = layout(torn);
-    assert_eq!(across_a_gap(&torn, Limits::default()).reassembly, None);
-    assert_eq!(walk(&torn, &[]).reassembly, None);
+    assert_whole(walk(&whole, &[]), &whole);
+    assert_eq!(walk(&layout(torn), &[]).reassembly, None);
 }
 
 #[test]
 fn the_hypothesis_budget_bounds_the_search() {
-    let layout = fragmented(64 * BLOCK, &photograph(), &[4 * BLOCK, 20 * BLOCK], BLOCK);
+    let in_two = |image: &[u8]| fragmented(64 * BLOCK, image, &[4 * BLOCK, 40 * BLOCK], BLOCK);
+    let photo = in_two(&photograph());
+    let drawing = in_two(&photo_png(300, 200, 0x0432_100A, 8 << 10));
     let one = Limits {
         max_hypotheses: 1,
         ..Limits::default()
     };
-    let attempt = across_a_gap(&layout, one);
-    assert_eq!(attempt.reassembly, None);
-    assert_eq!(attempt.cost.hypotheses, 1);
+    for attempt in [
+        across_a_gap(&photo, one),
+        walk_within(&photo, &[], one),
+        walk_within(&drawing, &[], one),
+    ] {
+        assert_eq!(attempt.reassembly, None);
+        assert_eq!(attempt.cost.hypotheses, 1);
+    }
 }
 
 /// A filesystem allocates in clusters counted from its own start, so the
@@ -284,37 +394,22 @@ fn the_hypothesis_budget_bounds_the_search() {
 #[test]
 fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
     let (volume, cluster) = (BLOCK, 2 * BLOCK);
-    // A photograph whose fragments hold as many clusters as told and begin at
-    // the clusters told, the last one running to its end.
-    let layout = |clusters: &[(usize, usize)]| {
-        let image = photo_jpeg(640, 480, 0x0432_1005);
-        let mut disk = Disk::noisy(96 * BLOCK, 0x9A11_0000_0000_0001);
-        let (mut extents, mut rest) = (Vec::new(), image.as_slice());
-        for (held, start) in clusters {
-            let (piece, after) = rest.split_at((held * cluster).min(rest.len()));
-            disk = disk.with(volume + start * cluster, piece);
-            extents.push(range(volume + start * cluster, piece.len()));
-            rest = after;
-        }
-        assert!(rest.is_empty(), "every byte of the image is planted");
-        Fragmented {
-            disk: disk.into_bytes(),
-            extents,
-            image,
-        }
-    };
+    let image = photo_jpeg(640, 480, 0x0432_1005);
     let counted_from = |origin: usize| Limits {
         block_bytes: cluster as u64,
         block_origin: origin as u64,
         ..Limits::default()
     };
 
-    let two = layout(&[(1, 0), (32, 6)]);
+    let two = split(&image, volume, cluster, &[(1, 0), (32, 6)]);
     assert_eq!(across_a_gap(&two, counted_from(0)).reassembly, None);
     assert_whole(across_a_gap(&two, counted_from(volume)), &two);
 
-    let three = layout(&[(1, 0), (2, 6), (32, 14)]);
-    assert_whole(walk_within(&three, &[], counted_from(volume)), &three);
+    for image in [image, photo_png(300, 200, 0x0432_1005, 8 << 10)] {
+        let three = split(&image, volume, cluster, &[(1, 0), (2, 6), (32, 14)]);
+        assert_eq!(walk_within(&three, &[], counted_from(0)).reassembly, None);
+        assert_whole(walk_within(&three, &[], counted_from(volume)), &three);
+    }
 }
 
 #[test]

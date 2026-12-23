@@ -444,9 +444,10 @@ of the surface has already put it in the manifest.
 - Without a whole `IHDR` it is no image, and nothing is searched for.
 - The last bytes of the data can inflate to more than one buffer takes. The stream has ended only
   when all of that was taken.
-- First CRC or inflate failure marks the fragmentation point; queue for stage E with the offset
-  (an inflate failure localizes it exactly; a CRC mismatch cannot localize damage within its
-  chunk, so the chunk data start is reported as the earliest offset corruption may begin).
+- The image breaks off in the first chunk that is not whole: whose header the format does not allow,
+  whose data does not inflate, or whose CRC is wrong. What comes before that chunk is right. Neither
+  failure tells where in it the damage is, only that it lies before the place where the walk
+  stopped. Both ends of that range are reported, and stage E starts from them.
 
 ## Spec: the search grid
 
@@ -527,8 +528,8 @@ decides whether the results are evidence:
   when *every* join holds. So the cheap answer settles **how far**, and a candidate it reports as
   complete is then re-decoded from the start over the whole assembly to settle **whether it is** —
   which is where the seam check below runs. Completions are rare, so the exact pass is not a cost.
-- A reassembled PNG needs no equivalent: the per-chunk CRC32 the structural validator already
-  verifies makes a chance assembly impossible, and its break point is exact for the same reason.
+- A PNG needs no such oracle: the CRC32 of the chunk that goes across a join covers both sides of
+  it. So it has a search of its own, below.
 - Among competing complete assemblies, which the exact gate makes rare, the one whose worst join
   shows least wins (see the seam check).
 - Scope is baseline and extended sequential Huffman (`SOF0`, `SOF1`). Progressive and
@@ -786,6 +787,37 @@ and four with restart markers every time. Nothing is fabricated.
 What does not come back is a choice as well as a limit: the seam check refuses when it cannot judge,
 and past three fragments the walk does not look back, because reconsidering deeper costs hypotheses
 and finds nothing more. A rate is the evidence for how far the search may go.
+
+## Spec: a PNG in pieces
+
+A PNG is a row of chunks, each with its length and its CRC32. The chunk that goes across a join
+proves that join by itself, so the pieces are found one after the other and nothing is judged.
+
+- The image is walked as if its last piece known ran to the end of the medium, up to the first chunk
+  that is not whole. The piece ends inside that chunk, at or before the place where the walk
+  stopped. Where in it is not known: in the data of another file inflating goes on until the code
+  that ends a block comes up, and in text and zeros that took up to 3 MiB.
+- **The search goes by distance.** What lies between the piece and the next moves the rest of the
+  chunk by as much, wherever in it the piece ends. The distances are multiples of the unit of the
+  grid up to `MAX_GAP_BYTES`, the nearest first, ahead of the piece and then behind it.
+- At each distance the end of the chunk is looked at first. The header of another chunk has to stand
+  behind it, and that chunk has to fit into the region searched. Only `IEND` has nothing behind it.
+  Eight bytes rule out all but one distance in a thousand. In text four letters are the rule, but
+  the four characters before them state a length of hundreds of megabytes.
+- At a distance that passes, one pass over the rest of the chunk gives the CRC32 for every place
+  where the piece can end, because the checksum of two parts follows from the one of each. So the
+  cost does not grow with the number of places.
+- The first distance at which it holds is taken, and no step is reconsidered. What comes out must
+  still be a whole image, whose pieces do not overlap and lie the way an allocator fills a run.
+- Every distance is tried and not only those to the candidates of the graph walk. The classification
+  would leave out one block of a PNG in two hundred.
+- **A piece that lies inside one chunk joins nothing**, so an image with such a piece is not found.
+  Many programs write chunks of 8 to 64 KiB, and as many put all of the data into one. Nor is an
+  image found that is cut inside a length or a checksum, or right between two chunks.
+- Measured on 1,815 PNGs of a Linux desktop, each cut in two at a place of the grid, with 400 KiB of
+  noise, of a JPEG, of another PNG, of a program, of text or of zeros in between: all come back but
+  one, which is cut inside a length, and none is wrong. A search that finds nothing takes a few
+  hundredths of a second, with an image of 10 MB as well.
 
 ## Spec: confidence tiers and finding merge
 

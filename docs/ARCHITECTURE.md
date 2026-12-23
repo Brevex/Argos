@@ -36,7 +36,7 @@ other: the `argos` program joins them.
 5. **Reassembly.** The medium is searched for the missing pieces of each broken
    image ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)). An
    assembly counts only if it decodes to the end and shows no seam. When none
-   does, the part before the break is kept, and reported as partial.
+   does, the part of a JPEG before the break is kept, and reported as partial.
 6. **Report.** Findings of the same bytes become one, the best evidence first.
    Each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the

@@ -13,7 +13,8 @@
 //!   fast object validation", DFRWS 2007).
 //! - [`parallel_unique_path`] looks for more, growing the best path from a
 //!   header through blocks no other recovery has claimed (Pal, Sencar & Memon,
-//!   DFRWS 2008; Pal & Memon, IEEE SPM 2009).
+//!   DFRWS 2008; Pal & Memon, IEEE SPM 2009). A PNG it follows from piece to
+//!   piece, since the checksum of the chunk across a join proves the join.
 //!
 //! What they find is [`Confidence::Reassembled`], below a contiguous carve:
 //! that its bytes belong together is what the decoder accepted, not how the
@@ -24,6 +25,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::iter::successors;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -158,12 +160,12 @@ pub struct Broken {
     /// Where the image starts on the medium.
     #[serde(rename = "offset")]
     pub header: ByteOffset,
-    /// Earliest offset at which the stream stopped being this file: where the
-    /// fragment ends, as far as the decoder can tell.
+    /// Where the decoder stopped. The fragment ends there or before, because it
+    /// can go on for a while in the bytes of something else.
     pub break_at: ByteOffset,
     /// First byte past the last unit that decoded whole, at or below
-    /// [`Broken::break_at`]. `[header, decoded_end)` is what the medium still
-    /// holds of the image, and what is reported when the rest is not found.
+    /// [`Broken::break_at`]: an MCU of a JPEG, a chunk of a PNG. `[header,
+    /// decoded_end)` is what the medium still holds of the image.
     pub decoded_end: ByteOffset,
     /// Format the header claimed.
     pub format: Format,
@@ -270,11 +272,13 @@ pub struct Attempt {
 /// itself, and on photographs of camera size they are most of the cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
-    /// Continuations put to the decoder.
+    /// Continuations put to the decoder, or distances looked at for the rest of
+    /// a PNG.
     pub hypotheses: u64,
-    /// Bytes those continuations decoded before the decoder stopped. Among
-    /// scans from one encoder a wrong continuation goes on for long, and then
-    /// the number of hypotheses says little about the work.
+    /// Bytes those continuations decoded before the decoder stopped, or had to
+    /// be summed up for a PNG. Among scans from one encoder a wrong
+    /// continuation goes on for long, and then the number of hypotheses says
+    /// little about the work.
     pub probe_bytes: u64,
     /// Paths decoded from their start, or carried on over a new fragment.
     pub path_decodes: u64,
@@ -306,7 +310,7 @@ impl Cost {
     }
 }
 
-/// Searches for a second fragment that completes `broken`.
+/// Searches for a second fragment that completes `broken`, a JPEG.
 ///
 /// The first fragment ends at a block boundary at or below
 /// [`Broken::break_at`], and the second begins at another. The smallest gap is
@@ -317,6 +321,8 @@ impl Cost {
 /// The second fragment is offered up to the end of the region and cut to the
 /// length the decoder reports. Looking for footers instead would make the
 /// answer depend on which of the many false `FF D9` came first.
+///
+/// A PNG says where it goes on, and [`parallel_unique_path`] asks it.
 ///
 /// # Errors
 ///
@@ -330,8 +336,11 @@ pub fn bifragment<R: Read + Seek>(
     scratch: &mut Scratch,
 ) -> Result<Attempt, MediumError> {
     let mut search = Search::new(src, broken, medium_len, limits, scratch);
-    let found = search.across_a_gap()?;
-    Ok(search.ended(found))
+    let found = match broken.format {
+        Format::Jpeg => search.across_a_gap()?,
+        Format::Png => None,
+    };
+    Ok(search.ended(found.map(|joined| joined.reassembly)))
 }
 
 /// Grows the best path of extents from one broken image, block by block.
@@ -346,6 +355,9 @@ pub fn bifragment<R: Read + Seek>(
 /// decoder may accept it and draw the remaining rows from coefficients that do
 /// not match. Every complete assembly is scored by its joins, and the smoothest
 /// wins.
+///
+/// The joins of a PNG are proven by the checksums of its chunks. They are looked
+/// for at every place and not only at the `candidates`.
 ///
 /// # Errors
 ///
@@ -369,6 +381,10 @@ pub fn parallel_unique_path<R: Read + Seek>(
         spoken_for,
     };
     let mut search = Search::new(src, broken, medium_len, limits, scratch);
+    if broken.format == Format::Png {
+        let found = search.chunk_by_chunk(spoken_for)?;
+        return Ok(search.ended(found));
+    }
     let mut best = None;
     for first_end in search.first_ends() {
         if search.is_spent() {
@@ -378,7 +394,7 @@ pub fn parallel_unique_path<R: Read + Seek>(
             search.grow(&decoder, 0, &free, &mut best)?;
         }
     }
-    Ok(search.ended(best))
+    Ok(search.ended(best.map(|joined| joined.reassembly)))
 }
 
 /// The search for one broken image, as it stands.
@@ -406,10 +422,9 @@ struct Joined {
 /// What one hypothesis told the decoder, in the path's own coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Probed {
-    /// How much of the file the decoder accounted for: MCUs of a JPEG, verified
-    /// bytes of a PNG. Not a position in the stream: unknown bytes provoke
-    /// segment skips that inflate one, and candidates would be ranked by where
-    /// they lie on the disk.
+    /// MCUs the decoder accounted for. Not a position in the stream: unknown
+    /// bytes provoke segment skips that inflate one, and candidates would be
+    /// ranked by where they lie on the disk.
     progress: u64,
     /// First byte past what the decoder consumed, where a committed fragment is
     /// cut.
@@ -418,20 +433,15 @@ struct Probed {
     complete: bool,
 }
 
-/// A path prepared once, so that each continuation costs its own bytes and not
+/// A path decoded once, so that each continuation costs its own bytes and not
 /// those of the path, which can be megabytes.
 #[derive(Debug)]
-enum Decoder {
-    /// The entropy decoder stopped inside the path, ready to carry on.
-    Jpeg {
-        resume: Box<entropy::Resume>,
-        /// The path from where the decoder stopped to its end, read again
-        /// before each continuation. It stops at an MCU boundary, so this is
-        /// one MCU at most.
-        replay: Vec<ByteRange>,
-    },
-    /// The walk over the chunks of a PNG is cheap enough to repeat.
-    Png,
+struct Decoder {
+    /// Where the decoder stopped inside the path, ready to carry on.
+    resume: entropy::Resume,
+    /// The path from there to its end, read again before each continuation. The
+    /// decoder stops at an MCU boundary, so this is one MCU at most.
+    replay: Vec<ByteRange>,
 }
 
 impl Decoder {
@@ -439,9 +449,9 @@ impl Decoder {
     /// stopped past the path's end.
     fn stopped(resume: entropy::Resume, path: &[ByteRange]) -> Option<Self> {
         let at = resume.replay_from().get();
-        (at <= total_len(path)).then(|| Self::Jpeg {
+        (at <= total_len(path)).then(|| Self {
             replay: tail_extents(path, at),
-            resume: Box::new(resume),
+            resume,
         })
     }
 }
@@ -467,9 +477,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     }
 
     /// The search's answer, with what it spent getting there.
-    fn ended(self, found: Option<Joined>) -> Attempt {
+    fn ended(self, reassembly: Option<Reassembly>) -> Attempt {
         Attempt {
-            reassembly: found.map(|joined| joined.reassembly),
+            reassembly,
             cost: self.cost,
         }
     }
@@ -521,14 +531,10 @@ impl<'a, R: Read + Seek> Search<'a, R> {
 
     /// Decodes the whole path from its start.
     fn prepare(&mut self) -> Result<Option<Decoder>, MediumError> {
-        if self.broken.format == Format::Png {
-            return Ok(Some(Decoder::Png));
-        }
         let length = total_len(&self.path);
         // Before the decode, so that a path that does not decode is charged
         // too.
-        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-        self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
+        self.charge_path(length);
         let mut stream = Assembled::new(self.src, &self.path);
         let resume = entropy::resume_at(&mut stream, ByteOffset::new(0), length, self.scratch)?;
         Ok(resume.and_then(|resume| Decoder::stopped(resume, &self.path)))
@@ -537,65 +543,42 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// Carries `decoder` on over the fragment the path has just gained,
     /// decoding that fragment and the path's tail and nothing else.
     fn carry(&mut self, decoder: &Decoder) -> Result<Option<Decoder>, MediumError> {
-        let Decoder::Jpeg { resume, replay } = decoder else {
-            return Ok(Some(Decoder::Png));
-        };
+        let Decoder { resume, replay } = decoder;
         self.trial.clear();
         self.trial.extend_from_slice(replay);
         self.trial.extend(self.path.last());
         let length = total_len(&self.trial);
-        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-        self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
+        self.charge_path(length);
         let mut stream = Assembled::new(self.src, &self.trial);
         let joined_at = total_len(replay);
         let (_, reached) =
             entropy::scan_resumed(resume, &mut stream, joined_at, length, self.scratch)?;
         // A fragment without an MCU boundary leaves the decoder where it stood,
         // with that much more to replay.
-        let resume = reached.map_or_else(|| (**resume).clone(), |reached| resume.carry(reached));
+        let resume = reached.map_or_else(|| resume.clone(), |reached| resume.carry(reached));
         Ok(Decoder::stopped(resume, &self.path))
     }
 
     /// Runs the decoder over the path followed by `second`.
     fn probe(&mut self, decoder: &Decoder, second: ByteRange) -> Result<Probed, MediumError> {
+        let Decoder { resume, replay } = decoder;
         self.trial.clear();
-        let (read, probed) = match decoder {
-            Decoder::Jpeg { resume, replay } => {
-                self.trial.extend_from_slice(replay);
-                self.trial.push(second);
-                let length = total_len(&self.trial);
-                let mut stream = Assembled::new(self.src, &self.trial);
-                let joined_at = total_len(replay);
-                let (outcome, _) =
-                    entropy::scan_resumed(resume, &mut stream, joined_at, length, self.scratch)?;
-                let read = outcome.end.get();
-                let probed = Probed {
-                    progress: u64::from(outcome.mcus_decoded),
-                    consumed: resume.replay_from().get().saturating_add(read),
-                    complete: outcome.is_complete(),
-                };
-                (read, probed)
-            }
-            Decoder::Png => {
-                self.trial.extend_from_slice(&self.path);
-                self.trial.push(second);
-                let (reached, complete) = match self.walk_chunks()? {
-                    Verdict::Whole(length) => (length, true),
-                    Verdict::Broken(broken) => (broken.break_at.get(), false),
-                    Verdict::Nothing => (0, false),
-                };
-                let probed = Probed {
-                    progress: reached,
-                    consumed: reached,
-                    complete,
-                };
-                (reached, probed)
-            }
-        };
+        self.trial.extend_from_slice(replay);
+        self.trial.push(second);
+        let length = total_len(&self.trial);
+        let mut stream = Assembled::new(self.src, &self.trial);
+        let joined_at = total_len(replay);
+        let (outcome, _) =
+            entropy::scan_resumed(resume, &mut stream, joined_at, length, self.scratch)?;
         // What was read, the replay included, and not where in the path it
         // ended.
+        let read = outcome.end.get();
         self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(read);
-        Ok(probed)
+        Ok(Probed {
+            progress: u64::from(outcome.mcus_decoded),
+            consumed: resume.replay_from().get().saturating_add(read),
+            complete: outcome.is_complete(),
+        })
     }
 
     /// Decodes the path followed by `second` from its start, and judges every
@@ -610,30 +593,25 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let Some((length, seams)) = self.decode_whole()? else {
             return Ok(None);
         };
-        let extents = trim_to(&self.trial, length);
-        if extents.len() != self.trial.len() || !disjoint(&extents) || !runs_in_order(&extents) {
+        let Some(reassembly) = self.cut_to(length) else {
             return Ok(None);
-        }
-        let seam = match self.broken.format {
-            // The CRC of each chunk proves that the pieces belong together.
-            Format::Png => Some(0.0),
-            Format::Jpeg => self.worst_seam(&extents, &seams)?,
         };
-        Ok(seam.map(|seam| Joined {
-            reassembly: Reassembly { extents, length },
-            seam,
-        }))
+        let seam = self.worst_seam(&reassembly.extents, &seams)?;
+        Ok(seam.map(|seam| Joined { reassembly, seam }))
+    }
+
+    /// The trial as an image of `length` bytes, if an allocator could have
+    /// written one that way.
+    fn cut_to(&self, length: u64) -> Option<Reassembly> {
+        let extents = trim_to(&self.trial, length);
+        let has_all = extents.len() == self.trial.len();
+        (has_all && disjoint(&extents) && runs_in_order(&extents))
+            .then_some(Reassembly { extents, length })
     }
 
     /// Decodes the trial from its start: the image's length and where in it each
     /// join shows, or `None` when it is not one whole image.
     fn decode_whole(&mut self) -> Result<Option<(u64, Vec<Seam>)>, MediumError> {
-        if self.broken.format == Format::Png {
-            return Ok(match self.walk_chunks()? {
-                Verdict::Whole(length) => Some((length, Vec::new())),
-                Verdict::Broken(_) | Verdict::Nothing => None,
-            });
-        }
         let mut joins = Vec::with_capacity(self.trial.len());
         let mut at = 0_u64;
         for extent in &self.trial {
@@ -650,12 +628,10 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             .then(|| (outcome.end.get(), outcome.seam_lines())))
     }
 
-    /// Walks the chunks of the trial. Each carries a CRC, so the walk goes no
-    /// further than what it verified.
-    fn walk_chunks(&mut self) -> Result<Verdict, MediumError> {
-        let length = total_len(&self.trial);
-        let mut stream = Assembled::new(self.src, &self.trial);
-        png::validate(&mut stream, ByteOffset::new(0), length, self.scratch)
+    /// Counts one decode of `length` bytes of the path.
+    fn charge_path(&mut self, length: u64) {
+        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
+        self.cost.path_bytes = self.cost.path_bytes.saturating_add(length);
     }
 
     /// How far the worst join of a complete JPEG stands out, or `None` to
@@ -742,6 +718,85 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 {
                     return Ok(Some(found));
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Puts a PNG together, in however many pieces it is.
+    ///
+    /// The checksum of the chunk that goes across a join covers both sides of
+    /// it. So the first distance at which that chunk is whole is the right one,
+    /// and no step is reconsidered. A piece inside one chunk joins nothing, and
+    /// an image with such a piece is not found.
+    fn chunk_by_chunk(&mut self, spoken_for: &Spans) -> Result<Option<Reassembly>, MediumError> {
+        let mut start = self.broken.header.get();
+        while self.path.len() < self.limits.max_fragments
+            && let Some(rest) = self.rest_from(start)
+        {
+            self.trial.clone_from(&self.path);
+            self.trial.push(rest);
+            let mut stream = Assembled::new(self.src, &self.trial);
+            let (from, to) = (ByteOffset::new(0), stream.len());
+            let broken = match png::validate(&mut stream, from, to, self.scratch)? {
+                Verdict::Whole(length) => return Ok(self.cut_to(length)),
+                Verdict::Broken(broken) => broken,
+                Verdict::Nothing => break,
+            };
+            self.charge_path(broken.break_at.get());
+
+            // From places in the file to places on the medium. A chunk whose
+            // checksum holds can still break off before the join it proved.
+            let before = total_len(&self.path);
+            let on_medium =
+                |at: ByteOffset| Some(start.saturating_add(at.get().checked_sub(before)?));
+            let open = on_medium(broken.decoded_end).zip(on_medium(broken.break_at));
+            let Some((open, stopped)) = open else { break };
+            let Some((end, next)) = self.next_piece(start, open..stopped, spoken_for)? else {
+                break;
+            };
+            self.path.push(ByteRange::new(rest.start, end - start));
+            start = next;
+        }
+        Ok(None)
+    }
+
+    /// Where the piece at `start` ends and where the file goes on, when the
+    /// piece ends inside the chunk that is `open`.
+    fn next_piece(
+        &mut self,
+        start: u64,
+        open: Range<u64>,
+        spoken_for: &Spans,
+    ) -> Result<Option<(u64, u64)>, MediumError> {
+        let (limits, step) = (self.limits, self.limits.block_bytes.max(1));
+        let first = limits.ceil(open.start.max(start.saturating_add(1)));
+        let ends =
+            successors(Some(first), |end| end.checked_add(step)).take_while(|end| *end <= open.end);
+        let Some(chunk) = png::SplitChunk::read(self.src, open.start, ends, self.scratch)? else {
+            return Ok(None);
+        };
+        // The nearest first, and those ahead before those behind.
+        let furthest = i64::try_from(limits.max_gap_bytes).unwrap_or(i64::MAX);
+        let step = i64::try_from(step).unwrap_or(i64::MAX);
+        let ahead = successors(Some(step), |distance| distance.checked_add(step))
+            .take_while(|distance| *distance <= furthest);
+        let reach = limits.search_floor..self.medium_len;
+        for distance in ahead.clone().chain(ahead.map(|distance| -distance)) {
+            if self.is_spent() {
+                break;
+            }
+            self.cost.hypotheses += 1;
+            if !chunk.can_go_on(self.src, distance, &reach, self.scratch)? {
+                continue;
+            }
+            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(chunk.rest_bytes());
+            let end = chunk.end_for(self.src, distance, &reach, self.scratch)?;
+            let next = end.and_then(|end| end.checked_add_signed(distance));
+            if let Some((end, next)) = end.zip(next)
+                && !spoken_for.has(next)
+            {
+                return Ok(Some((end, next)));
             }
         }
         Ok(None)
@@ -1140,10 +1195,7 @@ mod tests {
                 .expect("in-memory read")
                 .expect("the planted assembly decodes");
 
-            let state = |decoder: &Decoder| match decoder {
-                Decoder::Jpeg { resume, replay } => (resume.replay_from(), replay.clone()),
-                Decoder::Png => panic!("a JPEG path must prepare a JPEG decoder"),
-            };
+            let state = |decoder: &Decoder| (decoder.resume.replay_from(), decoder.replay.clone());
             assert_eq!(
                 state(&whole),
                 state(&carried),

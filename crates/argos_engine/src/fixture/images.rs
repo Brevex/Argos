@@ -155,15 +155,6 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
         width > 0 && height > 0,
         "png fixture dimensions must be non-zero, got {width}x{height}"
     );
-    let mut out = PNG_SIGNATURE.to_vec();
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    // 8-bit truecolour, deflate, adaptive filtering, no interlace.
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    chunk(&mut out, *b"IHDR", &ihdr);
-
     let row_bytes = width as usize * 3;
     let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
     for y in 0..height as usize {
@@ -172,22 +163,28 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
             raw.push(((x * 7 + y * 13) % 251) as u8);
         }
     }
-    chunk(&mut out, *b"IDAT", &compress_to_vec_zlib(&raw, 6));
-    chunk(&mut out, *b"IEND", &[]);
-    out
+    png_from_raw(width, height, &raw)
 }
 
 /// Wraps scanlines that are already filtered into a truecolour PNG.
 #[must_use]
 pub fn png_from_raw(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
+    png_in_chunks(width, height, raw, usize::MAX)
+}
+
+/// [`png_from_raw`] with its data in chunks of `chunk_bytes`.
+fn png_in_chunks(width: u32, height: u32, raw: &[u8], chunk_bytes: usize) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a png needs both dimensions");
     let mut out = PNG_SIGNATURE.to_vec();
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
+    // 8-bit truecolour, deflate, adaptive filtering, no interlace.
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     chunk(&mut out, *b"IHDR", &ihdr);
-    chunk(&mut out, *b"IDAT", &compress_to_vec_zlib(raw, 6));
+    for data in compress_to_vec_zlib(raw, 6).chunks(chunk_bytes) {
+        chunk(&mut out, *b"IDAT", data);
+    }
     chunk(&mut out, *b"IEND", &[]);
     out
 }
@@ -797,6 +794,19 @@ pub fn noisy_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
         }
     }
     png_from_raw(width, height, &raw)
+}
+
+/// A PNG with content like a photograph's, its data in chunks of
+/// `chunk_bytes`. Encoders write them of 8 to 64 KiB, or a single one.
+#[must_use]
+pub fn photo_png(width: u16, height: u16, seed: u64, chunk_bytes: usize) -> Vec<u8> {
+    let pixels = photo_pixels(width, height, seed);
+    let mut raw = Vec::with_capacity(pixels.len() * 3 + usize::from(height));
+    for row in pixels.chunks(usize::from(width)) {
+        raw.push(0); // PNG per-row filter: none.
+        raw.extend(row.iter().flat_map(|&luma| [luma, luma / 2, !luma]));
+    }
+    png_in_chunks(u32::from(width), u32::from(height), &raw, chunk_bytes)
 }
 
 /// A PNG of flat colours with hard edges, as an icon: what every rule for

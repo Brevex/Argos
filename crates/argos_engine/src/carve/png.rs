@@ -3,10 +3,11 @@
 //! It goes through a candidate as signature, `IHDR`, chunks, `IEND`. The length
 //! and the CRC of every chunk are checked, and so are the size and the colour
 //! type of `IHDR`. The `IDAT` stream is inflated as it goes by and dropped, up
-//! to a limit, so that no crafted stream can fill the memory. The first
-//! violation is where the image breaks off.
+//! to a limit, so that no crafted stream can fill the memory. The image breaks
+//! off in the first chunk that is not whole.
 
 use std::io::{Read, Seek};
+use std::ops::Range;
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -71,10 +72,10 @@ pub fn validate<R: Read + Seek>(
             Ok(end) => Verdict::Whole(end - start.get()),
             // It counts bytes and not units of the picture, so nothing is said
             // about how much of that there is.
-            Err(at) => Verdict::Broken(Broken {
+            Err(open) => Verdict::Broken(Broken {
                 header: start,
-                break_at: ByteOffset::new(at),
-                decoded_end: ByteOffset::new(at),
+                break_at: ByteOffset::new(open.end),
+                decoded_end: ByteOffset::new(open.start),
                 format: Format::Png,
                 declared: Some((ihdr.width, ihdr.height)),
                 decoded: 0,
@@ -85,15 +86,161 @@ pub fn validate<R: Read + Seek>(
     )
 }
 
+/// The chunk in which a piece of the file ends.
+///
+/// What lies between that piece and the next moves the rest of the chunk by as
+/// much, wherever in it the piece ends. So one look at its end rules a distance
+/// out, and one pass over the rest tells which of its places is the right one.
+pub(super) struct SplitChunk {
+    /// Where its data ends when nothing lies between the pieces.
+    data_end: u64,
+    /// Whether it has no data, as the last chunk of a file.
+    is_empty: bool,
+    /// Where the piece can end, and the checksum of the chunk up to there.
+    ends: Vec<(u64, crc32fast::Hasher)>,
+}
+
+impl SplitChunk {
+    /// Reads the chunk at `start`, for a piece that ends at one of `ends`, which
+    /// are in ascending order. Its length is taken from that piece.
+    pub(super) fn read<R: Read + Seek>(
+        src: &mut R,
+        start: u64,
+        ends: impl Iterator<Item = u64>,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Self>, MediumError> {
+        let Scratch { stream, seg, .. } = scratch;
+        let mut bytes = Bytes::new(src, start, u64::MAX, stream);
+        let Some(length) = bytes.array()?.map(u32::from_be_bytes) else {
+            return Ok(None);
+        };
+        let data_end = bytes.pos().saturating_add(4 + u64::from(length));
+        let mut crc = crc32fast::Hasher::new();
+        let mut held = Vec::new();
+        for end in ends.take_while(|end| *end <= data_end) {
+            if !add_up_to(&mut bytes, end, &mut crc, seg)? {
+                return Ok(None);
+            }
+            held.push((end, crc.clone()));
+        }
+        Ok(Some(Self {
+            data_end,
+            is_empty: length == 0,
+            ends: held,
+        }))
+    }
+
+    /// Bytes the rest of it has at most.
+    pub(super) fn rest_bytes(&self) -> u64 {
+        let first = self.ends.first().map_or(self.data_end, |(end, _)| *end);
+        self.data_end - first
+    }
+
+    /// Whether the rest of it can lie `distance` bytes further on: another
+    /// chunk follows it there, and all of that one is in `reach`.
+    ///
+    /// It takes eight bytes to tell, and is so by chance at one distance in a
+    /// thousand.
+    pub(super) fn can_go_on<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        distance: i64,
+        reach: &Range<u64>,
+        scratch: &mut Scratch,
+    ) -> Result<bool, MediumError> {
+        let Some(data_end) = moved(self.data_end, distance, reach) else {
+            return Ok(false);
+        };
+        let mut bytes = Bytes::new(src, data_end, reach.end, &mut scratch.stream);
+        if bytes.array::<4>()?.is_none() {
+            return Ok(false);
+        }
+        let next = read_chunk_header(&mut bytes)?;
+        Ok(self.is_empty || next.is_some_and(|next| bytes.skip(u64::from(next.length) + 4)))
+    }
+
+    /// Where the piece ends when the rest of it lies `distance` bytes further
+    /// on. `None` when the checksum holds for no place.
+    pub(super) fn end_for<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        distance: i64,
+        reach: &Range<u64>,
+        scratch: &mut Scratch,
+    ) -> Result<Option<u64>, MediumError> {
+        let Scratch { stream, seg, .. } = scratch;
+        // From behind, the rest can begin before the reach for the first ends.
+        let out = |(end, _): &(u64, _)| moved(*end, distance, reach).is_none();
+        let ends = self.ends.get(self.ends.partition_point(out)..);
+        let ends = ends.unwrap_or_default();
+        let Some(first) = (ends.first()).and_then(|(end, _)| moved(*end, distance, reach)) else {
+            return Ok(None);
+        };
+
+        // What the chunk has between each end and the next, and behind the last.
+        let mut bytes = Bytes::new(src, first, reach.end, stream);
+        let mut parts = Vec::with_capacity(ends.len());
+        let nexts = ends.iter().skip(1).map(|(end, _)| *end);
+        for next in nexts.chain([self.data_end]) {
+            let next = next.saturating_add_signed(distance);
+            let mut part = crc32fast::Hasher::new();
+            if !add_up_to(&mut bytes, next, &mut part, seg)? {
+                return Ok(None);
+            }
+            parts.push(part);
+        }
+        let Some(stored) = bytes.array()?.map(u32::from_be_bytes) else {
+            return Ok(None);
+        };
+        let mut rest = crc32fast::Hasher::new();
+        for ((end, held), mut part) in ends.iter().zip(parts).rev() {
+            part.combine(&rest);
+            rest = part;
+            let mut whole = held.clone();
+            whole.combine(&rest);
+            if whole.finalize() == stored {
+                return Ok(Some(*end));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `at` moved by `distance`, unless that is before the `reach`.
+fn moved(at: u64, distance: i64, reach: &Range<u64>) -> Option<u64> {
+    at.checked_add_signed(distance)
+        .filter(|at| *at >= reach.start)
+}
+
+/// Adds the bytes up to `end` to `crc`. `false` when they are not there.
+fn add_up_to<R: Read + Seek>(
+    bytes: &mut Bytes<'_, R>,
+    end: u64,
+    crc: &mut crc32fast::Hasher,
+    seg: &mut Vec<u8>,
+) -> Result<bool, MediumError> {
+    loop {
+        let left = usize::try_from(end.saturating_sub(bytes.pos())).unwrap_or(PIECE_BYTES);
+        if left == 0 {
+            return Ok(true);
+        }
+        seg.clear();
+        if !bytes.read_into(seg, left.min(PIECE_BYTES))? {
+            return Ok(false);
+        }
+        crc.update(seg);
+    }
+}
+
 /// Walks the chunk sequence after `IHDR` up to a validated `IEND`, and returns
-/// where that ends. The error is the offset at which the walk broke, the
-/// earliest at which the damage can begin.
+/// where that ends. The error is where in the first chunk that is not whole the
+/// image can break off: from its beginning to where the walk stopped.
 fn walk_chunks<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
     seg: &mut Vec<u8>,
     inflate_out: &mut Vec<u8>,
     inflate_cap: u64,
-) -> Result<Result<u64, u64>, MediumError> {
+) -> Result<Result<u64, Range<u64>>, MediumError> {
     let mut inflater = InflateState::new_boxed(DataFormat::Zlib);
     inflate_out.resize(PIECE_BYTES, 0);
     let mut total_out = 0_u64;
@@ -102,16 +249,14 @@ fn walk_chunks<R: Read + Seek>(
     let mut idat_closed = false;
 
     loop {
+        let start = bytes.pos();
         let Some(chunk) = read_chunk_header(bytes)? else {
-            return Ok(Err(bytes.pos()));
+            return Ok(Err(start..bytes.pos()));
         };
-        if chunk.length > MAX_CHUNK_BYTES || !chunk.kind.iter().all(u8::is_ascii_alphabetic) {
-            return Ok(Err(bytes.pos()));
-        }
         let is_idat = &chunk.kind == b"IDAT";
         // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
         if is_idat && idat_closed {
-            return Ok(Err(bytes.pos()));
+            return Ok(Err(start..bytes.pos()));
         }
         if !is_idat && idat_seen {
             idat_closed = true;
@@ -120,14 +265,13 @@ fn walk_chunks<R: Read + Seek>(
 
         let mut crc = crc32fast::Hasher::new();
         crc.update(&chunk.kind);
-        let data_start = bytes.pos();
         let mut remaining = chunk.length as usize;
         while remaining > 0 {
             let take = remaining.min(PIECE_BYTES);
             seg.clear();
             let at = bytes.pos();
             if !bytes.read_into(seg, take)? {
-                return Ok(Err(bytes.pos()));
+                return Ok(Err(start..bytes.pos()));
             }
             crc.update(seg);
             if is_idat
@@ -140,19 +284,17 @@ fn walk_chunks<R: Read + Seek>(
                     inflate_cap,
                 )
             {
-                return Ok(Err(at + consumed as u64));
+                return Ok(Err(start..at + consumed as u64));
             }
             remaining -= take;
         }
         if !check_crc(bytes, crc)? {
-            // A CRC cannot tell where in the chunk the damage is, so it may
-            // begin with the data.
-            return Ok(Err(data_start));
+            return Ok(Err(start..bytes.pos()));
         }
 
         if &chunk.kind == b"IEND" {
-            if chunk.length != 0 || !idat_seen || !stream_ended {
-                return Ok(Err(bytes.pos()));
+            if !idat_seen || !stream_ended {
+                return Ok(Err(start..bytes.pos()));
             }
             return Ok(Ok(bytes.pos()));
         }
@@ -165,16 +307,18 @@ struct ChunkHeader {
     kind: [u8; 4],
 }
 
+/// Reads the header of a chunk. `None` when it is none that the format allows.
 fn read_chunk_header<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
 ) -> Result<Option<ChunkHeader>, MediumError> {
-    let (Some(length), Some(kind)) = (bytes.array()?, bytes.array()?) else {
+    let (Some(length), Some(kind)) = (bytes.array()?, bytes.array::<4>()?) else {
         return Ok(None);
     };
-    Ok(Some(ChunkHeader {
-        length: u32::from_be_bytes(length),
-        kind,
-    }))
+    let length = u32::from_be_bytes(length);
+    let is_legal = length <= MAX_CHUNK_BYTES
+        && kind.iter().all(u8::is_ascii_alphabetic)
+        && (&kind != b"IEND" || length == 0);
+    Ok(is_legal.then_some(ChunkHeader { length, kind }))
 }
 
 /// Inflates one piece of `IDAT` data and drops the output. On failure returns

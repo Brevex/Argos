@@ -699,14 +699,17 @@ fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
 
 #[test]
 fn fragmented_images() {
-    use argos_engine::fixture::images::{Disk, fragmented, photo_jpeg};
+    use argos_engine::fixture::images::{Disk, fragmented, photo_jpeg, photo_png};
     const BLOCK: usize = blocks::BLOCK_BYTES;
-    let photo = photo_jpeg(320, 240, 0x2468_ACE0);
-    let split = fragmented(12 * BLOCK, &photo, &[BLOCK, 6 * BLOCK], BLOCK);
+    let split = [
+        photo_jpeg(320, 240, 0x2468_ACE0),
+        photo_png(120, 90, 0x2468_ACE1, 8 << 10),
+    ]
+    .map(|image| fragmented(12 * BLOCK, &image, &[BLOCK, 6 * BLOCK], BLOCK).disk);
     let whole = Disk::filled(8 * BLOCK)
         .with(1_000, &camera_jpeg())
         .with(3 * BLOCK, &images::png(8, 8));
-    let inputs = [split.disk, whole.into_bytes()];
+    let inputs = split.into_iter().chain([whole.into_bytes()]);
     withstands(read_fragments, 1_999, inputs.map(Input::from));
 }
 

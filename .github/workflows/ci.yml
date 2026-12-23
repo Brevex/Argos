@@ -102,9 +102,9 @@ jobs:
       - run: cargo +nightly udeps --workspace --all-targets
 
   hostile:
-    # Every reader of untrusted bytes against ten times the damage `cargo test`
-    # gives it. The cap on address space catches what the test itself does not
-    # see: memory asked for and never touched.
+    # Every reader of untrusted bytes against a hundred times the damage `cargo
+    # test` gives it. The cap on address space catches what the test itself does
+    # not see: memory asked for and never touched.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +118,7 @@ jobs:
           ulimit -v 4194304
           cargo +stable test -p argos_engine --test hostile
         env:
-          ARGOS_HOSTILE_ROUNDS: 10
+          ARGOS_HOSTILE_ROUNDS: 100
       # Of the decoders, only the PNG one has `unsafe` in it as it is built
       # here, in what it does with sixteen-bit samples.
       - run: cargo +nightly miri test -p argos_engine --test hostile a_sixteen_bit_png_decodes

@@ -773,17 +773,24 @@ fn scan_pieces(content: &[u8]) -> Vec<Collected> {
 #[test]
 fn a_deleted_file_ends_before_the_picture_of_one_that_left_no_metadata() {
     let cluster = volumes::NTFS_CLUSTER;
-    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
-    let behind = picture.len().next_multiple_of(cluster) + cluster;
-    for other in [
+    let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    // Its data goes on in what lies behind it until a code comes up that ends
+    // it, and all of that is one chunk.
+    let screenshot = images::photo_png(300, 200, 0x51ED_2A11_0000_0004, usize::MAX);
+    let others = [
         images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0005),
         images::noisy_png(64, 64, 9),
-    ] {
+    ];
+    for (picture, other) in [&photo, &screenshot]
+        .into_iter()
+        .flat_map(|picture| others.iter().map(move |other| (picture, other)))
+    {
+        let behind = picture.len().next_multiple_of(cluster) + cluster;
         // In the middle of the picture, and behind it.
         for at in [3 * cluster, behind] {
             let mut content = picture.clone();
             content.resize(at, 0x5A);
-            content.extend(&other);
+            content.extend(other);
             content.resize(content.len() + cluster, 0x5A);
 
             let artifacts = scan_pieces(&content);
@@ -791,7 +798,7 @@ fn a_deleted_file_ends_before_the_picture_of_one_that_left_no_metadata() {
             assert_eq!(artifacts.len(), 2, "{artifacts:?}");
             for artifact in artifacts {
                 let is_named = artifact.finding.name.is_some();
-                let expected = if is_named { &content[..at] } else { &other };
+                let expected = if is_named { &content[..at] } else { other };
                 assert_eq!(artifact.bytes, expected);
             }
         }
@@ -2310,8 +2317,14 @@ fn confidence_orders_metadata_above_all_carving() {
 /// can check them against the medium.
 #[test]
 fn a_photograph_in_two_pieces_comes_back_without_what_lies_between_them() {
+    let photograph = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0001);
+    comes_back_from_two_pieces(&photograph);
+    let screenshot = images::photo_png(300, 200, 0x51ED_2A11_0000_0001, 8 << 10);
+    comes_back_from_two_pieces(&screenshot);
+}
+
+fn comes_back_from_two_pieces(image: &[u8]) {
     let block = argos_engine::carve::blocks::BLOCK_BYTES;
-    let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0001);
     let half = image.len() / 2 / block * block;
     let (first, second) = (4 * block, 24 * block);
     let gap = second - first - half;

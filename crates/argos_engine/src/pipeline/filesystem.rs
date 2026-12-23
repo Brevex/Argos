@@ -544,7 +544,7 @@ impl<'a> Images<'a> {
         let verdict = carve::validate(format, &mut bytes, start, limit, scratch);
         let (len, end) = match verdict {
             Ok(Verdict::Whole(length)) => (Some(length), length),
-            Ok(Verdict::Broken(broken)) => (None, broken.break_at.get()),
+            Ok(Verdict::Broken(broken)) => (None, broken.decoded_end.get()),
             Ok(Verdict::Nothing) | Err(_) => (None, 0),
         };
         let mut image = Image {

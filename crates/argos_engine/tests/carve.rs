@@ -12,9 +12,9 @@ use argos_engine::carve::reassemble::Broken;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, jpeg};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
-    Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, photo_jpeg, photo_jpeg_in_scans,
-    photo_jpeg_rgb, photo_jpeg_with_restarts, png, png_from_raw, png_reseal, with_appended,
-    with_u16_be, with_u32_be,
+    Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, idat_payload_offset, photo_jpeg,
+    photo_jpeg_in_scans, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_from_raw,
+    png_reseal, with_appended, with_flipped_byte, with_u16_be, with_u32_be,
 };
 
 const START: ByteOffset = ByteOffset::new(0);
@@ -32,14 +32,15 @@ fn verdict(format: Format, bytes: &[u8]) -> Verdict {
     verdict_at(format, bytes, 0)
 }
 
-/// Where the JPEG `bytes` begin with breaks off.
+/// Where the image `bytes` begin with breaks off.
 fn broken(bytes: &[u8]) -> Broken {
     broken_at(bytes, 0)
 }
 
-/// Where the JPEG that begins at `start` breaks off.
+/// Where the image that begins at `start` breaks off.
 fn broken_at(bytes: &[u8], start: usize) -> Broken {
-    match verdict_at(Format::Jpeg, bytes, start) {
+    let format = carve::identify(&bytes[start..]).expect("the beginning of an image");
+    match verdict_at(format, bytes, start) {
         Verdict::Broken(broken) => broken,
         verdict => panic!("it does not break off: {verdict:?}"),
     }
@@ -169,6 +170,51 @@ fn a_png_is_whole_however_much_its_last_bytes_inflate_to() {
         let image = png_from_raw(300, rows, &raw);
         let whole = Verdict::Whole(image.len() as u64);
         assert_eq!(verdict(Format::Png, &image), whole, "{flat} flat rows");
+    }
+}
+
+/// All of its checksums are right, and it is still no PNG.
+#[test]
+fn a_png_breaks_off_at_a_chunk_that_the_format_does_not_allow() {
+    let image = photo_png(120, 90, 0xA1B2_C3D5, 4 << 10);
+    let first = idat_payload_offset(&image) - 8;
+    let (second, last) = (first + (4 << 10) + 12, image.len() - 12);
+    let chunk = |name: &[u8; 4], data: &[u8]| {
+        let length = u32::try_from(data.len()).expect("a short chunk");
+        [&length.to_be_bytes(), &name[..], data, &[0; 4]].concat()
+    };
+    for (what, at, replaced, new) in [
+        ("an end with data", last, 12, chunk(b"IEND", b"data")),
+        ("a name with a digit", last, 0, chunk(b"t3xt", b"")),
+        ("data behind another chunk", second, 0, chunk(b"tEXt", b"")),
+        (
+            "data behind the end of its stream",
+            last,
+            0,
+            chunk(b"IDAT", b"data"),
+        ),
+    ] {
+        let mut wrong = image.clone();
+        wrong.splice(at..at + replaced, new);
+        png_reseal(&mut wrong);
+        assert!(broken(&wrong).break_at.get() > at as u64, "{what}");
+    }
+}
+
+/// The checksum of a chunk does not tell where in it the damage is. What comes
+/// before the chunk is right, and nothing behind it was looked at.
+#[test]
+fn a_png_breaks_off_inside_the_first_chunk_that_does_not_add_up() {
+    let chunk = 8 << 10;
+    let image = photo_png(300, 200, 0xA1B2_C3D4, chunk);
+    let first = idat_payload_offset(&image) - 8;
+    for (index, at) in [(0, 40), (1, 0), (3, chunk - 1)] {
+        let begins = first + index * (chunk + 12);
+        let broken = broken(&with_flipped_byte(&image, begins + 8 + at));
+
+        assert_eq!(broken.decoded_end.get(), begins as u64, "{broken:?}");
+        let inside = (begins + 8 + at) as u64..=(begins + chunk + 12) as u64;
+        assert!(inside.contains(&broken.break_at.get()), "{broken:?}");
     }
 }
 
