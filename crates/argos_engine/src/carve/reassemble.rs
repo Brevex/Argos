@@ -12,9 +12,12 @@
 //!   most common case (Garfinkel, "Carving contiguous and fragmented files with
 //!   fast object validation", DFRWS 2007).
 //! - [`parallel_unique_path`] looks for more, growing the best path from a
-//!   header through blocks no other recovery has claimed (Pal, Sencar & Memon,
-//!   DFRWS 2008; Pal & Memon, IEEE SPM 2009). A PNG it follows from piece to
-//!   piece, since the checksum of the chunk across a join proves the join.
+//!   header (Pal, Sencar & Memon, DFRWS 2008; Pal & Memon, IEEE SPM 2009). A PNG
+//!   it follows from piece to piece, since the checksum of the chunk across a
+//!   join proves the join.
+//!
+//! Both look only where a piece can lie: in the blocks that could hold one and
+//! that no other recovery has claimed ([`Free`]).
 //!
 //! What they find is [`Confidence::Reassembled`], below a contiguous carve:
 //! that its bytes belong together is what the decoder accepted, not how the
@@ -64,6 +67,13 @@ pub const MAX_HYPOTHESES: u64 = 262_144;
 /// Beyond it the candidates are blocks of other files, and testing them takes
 /// the budget the near ones need.
 const SEARCH_RADIUS_BYTES: u64 = MAX_GAP_BYTES;
+
+/// Decode attempts between two looks at whether the search is to stop.
+///
+/// An attempt takes microseconds in most data and up to tens of milliseconds
+/// among photographs of one camera. So a search ends within a second of being
+/// told to, and asking costs next to nothing.
+const ATTEMPTS_PER_CHECK: u64 = 16;
 
 /// How far the picture may stand out at a join before an assembly is refused.
 ///
@@ -151,6 +161,32 @@ impl Limits {
         } else {
             below.saturating_add(self.block_bytes.max(1))
         }
+    }
+}
+
+/// Where on the medium the rest of an image may lie.
+#[derive(Clone, Copy, Debug)]
+pub struct Free<'a> {
+    /// Places where a piece of a JPEG could begin, in medium order
+    /// ([`blocks::can_hold_scan`]). The rest of a PNG is looked for at every
+    /// place.
+    pub candidates: &'a [ByteOffset],
+    /// The bytes other recoveries account for. Offered again, one file could be
+    /// reported twice, under two hashes that nothing can merge
+    /// (`A-PROVENANCE`).
+    pub spoken_for: &'a Spans,
+}
+
+impl Free<'_> {
+    /// The candidates in `range` that nothing has claimed, in medium order.
+    fn within(self, range: Range<u64>) -> impl DoubleEndedIterator<Item = u64> {
+        let from = self.candidates.partition_point(|at| at.get() < range.start);
+        let to = self.candidates.partition_point(|at| at.get() < range.end);
+        let found = self.candidates.get(from..to).unwrap_or_default();
+        found
+            .iter()
+            .map(|at| at.get())
+            .filter(move |at| !self.spoken_for.has(*at))
     }
 }
 
@@ -257,7 +293,7 @@ pub struct Reassembly {
 ///
 /// The cost is there whether or not anything was found, because the budget all
 /// the broken images of a medium share is charged for both.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attempt {
     /// The image, when the decoder and the picture confirmed one.
     pub reassembly: Option<Reassembly>,
@@ -313,8 +349,8 @@ impl Cost {
 /// Searches for a second fragment that completes `broken`, a JPEG.
 ///
 /// The first fragment ends at a block boundary at or below
-/// [`Broken::break_at`], and the second begins at another. The smallest gap is
-/// tried first, because an allocator that split a file usually put the rest
+/// [`Broken::break_at`], and the second begins at a candidate. The smallest gap
+/// is tried first, because an allocator that split a file usually put the rest
 /// nearby: ahead of the first fragment, then behind the header, where the rest
 /// lands when it fills a hole passed over before.
 ///
@@ -324,6 +360,8 @@ impl Cost {
 ///
 /// A PNG says where it goes on, and [`parallel_unique_path`] asks it.
 ///
+/// `cancelled` is asked every so often, and a search it ends finds nothing.
+///
 /// # Errors
 ///
 /// Fails when `src` cannot be read. A hypothesis that does not decode is no
@@ -331,11 +369,13 @@ impl Cost {
 pub fn bifragment<R: Read + Seek>(
     src: &mut R,
     broken: Broken,
+    free: Free<'_>,
     medium_len: u64,
     limits: Limits,
     scratch: &mut Scratch,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Attempt, MediumError> {
-    let mut search = Search::new(src, broken, medium_len, limits, scratch);
+    let mut search = Search::new(src, broken, free, medium_len, limits, scratch, cancelled);
     let found = match broken.format {
         Format::Jpeg => search.across_a_gap()?,
         Format::Png => None,
@@ -345,19 +385,15 @@ pub fn bifragment<R: Read + Seek>(
 
 /// Grows the best path of extents from one broken image, block by block.
 ///
-/// `candidates` are the starts of the blocks that could hold image data, in
-/// medium order. `spoken_for` are the bytes other recoveries account for:
-/// offered again, one file could be reported twice, under two hashes that
-/// nothing can merge (`A-PROVENANCE`).
-///
 /// The walk does not stop at the first assembly that decodes, because a shorter
 /// and wrong one often does: with a later fragment right after the first, the
 /// decoder may accept it and draw the remaining rows from coefficients that do
 /// not match. Every complete assembly is scored by its joins, and the smoothest
 /// wins.
 ///
-/// The joins of a PNG are proven by the checksums of its chunks. They are looked
-/// for at every place and not only at the `candidates`.
+/// The joins of a PNG are proven by the checksums of its chunks.
+///
+/// `cancelled` is asked every so often. A search it ends keeps the best it has.
 ///
 /// # Errors
 ///
@@ -365,33 +401,24 @@ pub fn bifragment<R: Read + Seek>(
 pub fn parallel_unique_path<R: Read + Seek>(
     src: &mut R,
     broken: Broken,
-    candidates: &[ByteOffset],
-    spoken_for: &Spans,
+    free: Free<'_>,
     medium_len: u64,
     limits: Limits,
     scratch: &mut Scratch,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Attempt, MediumError> {
-    debug_assert!(
-        candidates.is_sorted(),
-        "candidates must be in medium order: the walk locates the blocks nearest \
-         a header by binary search over them"
-    );
-    let free = Free {
-        candidates,
-        spoken_for,
-    };
-    let mut search = Search::new(src, broken, medium_len, limits, scratch);
+    let mut search = Search::new(src, broken, free, medium_len, limits, scratch, cancelled);
     if broken.format == Format::Png {
-        let found = search.chunk_by_chunk(spoken_for)?;
+        let found = search.chunk_by_chunk()?;
         return Ok(search.ended(found));
     }
     let mut best = None;
     for first_end in search.first_ends() {
-        if search.is_spent() {
+        if search.is_over() {
             break;
         }
         if let Some(decoder) = search.begin(first_end)? {
-            search.grow(&decoder, 0, &free, &mut best)?;
+            search.grow(&decoder, 0, &mut best)?;
         }
     }
     Ok(search.ended(best.map(|joined| joined.reassembly)))
@@ -402,8 +429,12 @@ struct Search<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
     broken: Broken,
+    free: Free<'a>,
     medium_len: u64,
     limits: Limits,
+    /// Whether to stop, and what it said last.
+    cancelled: &'a dyn Fn() -> bool,
+    is_cancelled: bool,
     /// Fragments committed so far, in file order.
     path: Vec<ByteRange>,
     /// Extents of the hypothesis being tested, reused so the hottest loop
@@ -460,16 +491,26 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     fn new(
         src: &'a mut R,
         broken: Broken,
+        free: Free<'a>,
         medium_len: u64,
         limits: Limits,
         scratch: &'a mut Scratch,
+        cancelled: &'a dyn Fn() -> bool,
     ) -> Self {
+        debug_assert!(
+            free.candidates.is_sorted(),
+            "candidates must be in medium order: a search finds the nearest by \
+             halving them"
+        );
         Self {
             src,
             scratch,
             broken,
+            free,
             medium_len,
             limits,
+            cancelled,
+            is_cancelled: false,
             path: Vec::new(),
             trial: Vec::new(),
             cost: Cost::default(),
@@ -484,9 +525,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         }
     }
 
-    /// Whether the search has made every decode attempt it may.
-    fn is_spent(&self) -> bool {
-        self.cost.hypotheses >= self.limits.max_hypotheses
+    /// Whether the search has to end: it made every decode attempt it may, or
+    /// was told to stop.
+    fn is_over(&mut self) -> bool {
+        if !self.is_cancelled && self.cost.hypotheses.is_multiple_of(ATTEMPTS_PER_CHECK) {
+            self.is_cancelled = (self.cancelled)();
+        }
+        self.is_cancelled || self.cost.hypotheses >= self.limits.max_hypotheses
     }
 
     /// Block boundaries where the first fragment could end, nearest the break
@@ -671,7 +716,6 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             return Ok(None);
         }
         let limits = self.limits;
-        let step = limits.block_bytes.max(1);
         let header = self.broken.header.get();
         let first_ends = self.first_ends();
         for (tried, &first_end) in first_ends.iter().enumerate() {
@@ -689,24 +733,20 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 continue;
             };
 
-            let nearest = limits.ceil(first_end.saturating_add(1));
-            let furthest = nearest
+            let behind_it = first_end.saturating_add(1);
+            let furthest = behind_it
                 .saturating_add(limits.max_gap_bytes)
                 .min(self.medium_len);
-            let ahead = successors(Some(nearest), |at| at.checked_add(step))
-                .take_while(|at| *at < furthest);
+            let ahead = self.free.within(behind_it..furthest);
             // From behind the header a fragment can run on across it. `confirm`
             // refuses extents that overlap.
             let lowest = header
                 .saturating_sub(limits.max_gap_bytes)
                 .max(limits.search_floor);
-            let behind = successors(limits.floor(header).checked_sub(step), |at| {
-                at.checked_sub(step)
-            })
-            .take_while(|at| *at >= lowest);
+            let behind = self.free.within(lowest..header).rev();
 
             for start in ahead.chain(behind) {
-                if self.cost.hypotheses >= ceiling {
+                if self.cost.hypotheses >= ceiling || self.is_over() {
                     break;
                 }
                 let Some(second) = self.rest_from(start) else {
@@ -729,7 +769,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// it. So the first distance at which that chunk is whole is the right one,
     /// and no step is reconsidered. A piece inside one chunk joins nothing, and
     /// an image with such a piece is not found.
-    fn chunk_by_chunk(&mut self, spoken_for: &Spans) -> Result<Option<Reassembly>, MediumError> {
+    fn chunk_by_chunk(&mut self) -> Result<Option<Reassembly>, MediumError> {
         let mut start = self.broken.header.get();
         while self.path.len() < self.limits.max_fragments
             && let Some(rest) = self.rest_from(start)
@@ -752,7 +792,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 |at: ByteOffset| Some(start.saturating_add(at.get().checked_sub(before)?));
             let open = on_medium(broken.decoded_end).zip(on_medium(broken.break_at));
             let Some((open, stopped)) = open else { break };
-            let Some((end, next)) = self.next_piece(start, open..stopped, spoken_for)? else {
+            let Some((end, next)) = self.next_piece(start, open..stopped)? else {
                 break;
             };
             self.path.push(ByteRange::new(rest.start, end - start));
@@ -767,7 +807,6 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         &mut self,
         start: u64,
         open: Range<u64>,
-        spoken_for: &Spans,
     ) -> Result<Option<(u64, u64)>, MediumError> {
         let (limits, step) = (self.limits, self.limits.block_bytes.max(1));
         let first = limits.ceil(open.start.max(start.saturating_add(1)));
@@ -783,7 +822,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             .take_while(|distance| *distance <= furthest);
         let reach = limits.search_floor..self.medium_len;
         for distance in ahead.clone().chain(ahead.map(|distance| -distance)) {
-            if self.is_spent() {
+            if self.is_over() {
                 break;
             }
             self.cost.hypotheses += 1;
@@ -794,7 +833,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let end = chunk.end_for(self.src, distance, &reach, self.scratch)?;
             let next = end.and_then(|end| end.checked_add_signed(distance));
             if let Some((end, next)) = end.zip(next)
-                && !spoken_for.has(next)
+                && !self.free.spoken_for.has(next)
             {
                 return Ok(Some((end, next)));
             }
@@ -812,10 +851,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         &mut self,
         decoder: &Decoder,
         reached: u64,
-        free: &Free<'_>,
         best: &mut Option<Joined>,
     ) -> Result<(), MediumError> {
-        if self.path.len() >= self.limits.max_fragments || self.is_spent() {
+        if self.path.len() >= self.limits.max_fragments || self.is_over() {
             return Ok(());
         }
         // The allocator was writing forward and took the nearest run it could.
@@ -832,12 +870,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         };
         let mut branches: Vec<(Probed, u64)> = Vec::with_capacity(width + 1);
 
-        for start in nearest_first(free.candidates, pivot, self.limits.search_radius_bytes) {
-            if self.is_spent() {
+        for start in nearest_first(self.free, pivot, self.limits.search_radius_bytes) {
+            if self.is_over() {
                 break;
             }
-            // Held by another recovery, or by this path already.
-            if free.spoken_for.has(start) || covers(&self.path, start) {
+            // What follows at once was no end of a piece, and a longer first
+            // piece stands for it.
+            if start == pivot || covers(&self.path, start) {
                 continue;
             }
             let Some(second) = self.rest_from(start) else {
@@ -861,7 +900,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         }
 
         for (probed, start) in branches {
-            if self.is_spent() {
+            if self.is_over() {
                 break;
             }
             let Some(rest) = self.rest_from(start) else {
@@ -878,7 +917,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 .min(rest.len);
             self.path.push(ByteRange::new(rest.start, len));
             if let Some(carried) = self.carry(decoder)? {
-                self.grow(&carried, probed.progress, free, best)?;
+                self.grow(&carried, probed.progress, best)?;
             }
             self.path.pop();
         }
@@ -886,35 +925,14 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     }
 }
 
-/// Where a path may still grow.
-struct Free<'a> {
-    /// Starts of the blocks that could hold image data, in medium order.
-    candidates: &'a [ByteOffset],
-    /// The bytes other recoveries account for.
-    spoken_for: &'a Spans,
-}
-
-/// Candidates within `radius` of `pivot`, nearest first. They come in medium
-/// order, so both sides are walked outwards from where `pivot` would be.
-fn nearest_first(
-    candidates: &[ByteOffset],
-    pivot: u64,
-    radius: u64,
-) -> impl Iterator<Item = u64> + '_ {
+/// The free candidates within `radius` of `pivot`, nearest first. They come in
+/// medium order, so both sides are walked outwards from where `pivot` would be.
+fn nearest_first(free: Free<'_>, pivot: u64, radius: u64) -> impl Iterator<Item = u64> {
     let away = move |at: u64| at.abs_diff(pivot);
-    let split = candidates.partition_point(|at| at.get() < pivot);
-    let (below, above) = candidates.split_at(split);
-    let mut above = above
-        .iter()
-        .map(|at| at.get())
-        .take_while(move |at| away(*at) <= radius)
-        .peekable();
-    let mut below = below
-        .iter()
-        .rev()
-        .map(|at| at.get())
-        .take_while(move |at| away(*at) <= radius)
-        .peekable();
+    let furthest = pivot.saturating_add(radius).saturating_add(1);
+    let mut above = free.within(pivot..furthest).peekable();
+    let below = free.within(pivot.saturating_sub(radius)..pivot);
+    let mut below = below.rev().peekable();
     std::iter::from_fn(move || match (above.peek(), below.peek()) {
         (Some(up), Some(down)) if away(*down) < away(*up) => below.next(),
         (None, _) => below.next(),
@@ -1171,15 +1189,13 @@ mod tests {
                 required: 0,
                 restarts: 0,
             };
-            let mut src = Cursor::new(planted.disk.as_slice());
-            let mut scratch = Scratch::new();
-            let mut search = Search::new(
-                &mut src,
-                broken,
-                medium_len,
-                Limits::default(),
-                &mut scratch,
-            );
+            let free = Free {
+                candidates: &[],
+                spoken_for: &Spans::default(),
+            };
+            let (src, scratch) = (&mut Cursor::new(&planted.disk), &mut Scratch::new());
+            let limits = Limits::default();
+            let mut search = Search::new(src, broken, free, medium_len, limits, scratch, &|| false);
 
             let parent = search
                 .begin(prefix.end_saturating().get())

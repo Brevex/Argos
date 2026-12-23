@@ -9,14 +9,15 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::Cursor;
 
-use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, BlockClass, classify};
+use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, can_hold_scan};
 use argos_engine::carve::decode::{decode_jpeg_luma, decode_rgba};
 use argos_engine::carve::graft::{self, Fault, Grafted, Reference};
-use argos_engine::carve::reassemble::{self, Attempt, Broken, Limits};
+use argos_engine::carve::reassemble::{self, Attempt, Broken, Free, Limits};
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, MediumError, Spans};
+use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
-    Disk, Fragmented, Jpeg, fragmented, icon_png, idat_payload_offset, noisy_png, photo_jpeg,
+    Camera, Disk, Fragmented, fragmented, icon_png, idat_payload_offset, noisy_png, photo_jpeg,
     photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_reseal,
 };
 
@@ -51,6 +52,20 @@ fn split(image: &[u8], origin: usize, unit: usize, pieces: &[(usize, usize)]) ->
     }
 }
 
+/// `layout` with the data of another photograph in every other block, so that
+/// any of them could hold the rest.
+fn among_others(mut layout: Fragmented) -> Fragmented {
+    let other = photo_jpeg(2048, 1536, 0x0432_100E);
+    let mut data = other.as_chunks::<BLOCK>().0.iter().skip(1).cycle();
+    for (index, block) in layout.disk.chunks_mut(BLOCK).enumerate() {
+        let here = range(index * BLOCK, block.len());
+        if !layout.extents.iter().any(|extent| extent.overlaps(here)) {
+            block.copy_from_slice(&data.next().expect("it repeats")[..block.len()]);
+        }
+    }
+    layout
+}
+
 /// Where the image that begins at `header` stops making sense.
 fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
     let (mut src, end) = (Cursor::new(disk), disk.len() as u64);
@@ -64,9 +79,7 @@ fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
 
 /// Looks for the one fragment that completes the image of `layout`.
 fn across_a_gap(layout: &Fragmented, limits: Limits) -> Attempt {
-    let broken = break_of(&layout.disk, layout.extents[0].start);
-    let (mut src, end) = (layout.source(), layout.disk.len() as u64);
-    reassemble::bifragment(&mut src, broken, end, limits, &mut Scratch::new()).expect(MEMORY)
+    search(reassemble::bifragment, layout, &[], limits)
 }
 
 /// Follows the image of `layout` from fragment to fragment, over every
@@ -76,16 +89,37 @@ fn walk(layout: &Fragmented, claimed: &[ByteRange]) -> Attempt {
 }
 
 fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: Limits) -> Attempt {
+    search(reassemble::parallel_unique_path, layout, claimed, limits)
+}
+
+/// One of the two searches, over a disk in memory.
+type Technique<'a> = fn(
+    &mut Cursor<&'a [u8]>,
+    Broken,
+    Free<'_>,
+    u64,
+    Limits,
+    &mut Scratch,
+    &dyn Fn() -> bool,
+) -> Result<Attempt, MediumError>;
+
+fn search<'a>(
+    technique: Technique<'a>,
+    layout: &'a Fragmented,
+    claimed: &[ByteRange],
+    limits: Limits,
+) -> Attempt {
     let broken = break_of(&layout.disk, layout.extents[0].start);
-    reassemble::parallel_unique_path(
-        &mut layout.source(),
-        broken,
-        &layout.candidates(),
-        &claimed.iter().copied().collect(),
-        layout.disk.len() as u64,
-        limits,
-        &mut Scratch::new(),
-    )
+    let [origin, unit] = [limits.block_origin, limits.block_bytes]
+        .map(|bytes| usize::try_from(bytes).expect("a small grid"));
+    let free = Free {
+        candidates: &layout.candidates(origin, unit),
+        spoken_for: &claimed.iter().copied().collect(),
+    };
+    let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
+    technique(src, broken, free, end, limits, &mut Scratch::new(), &|| {
+        false
+    })
     .expect(MEMORY)
 }
 
@@ -307,16 +341,60 @@ fn a_png_is_looked_for_in_text_at_little_cost() {
 /// Two artifacts over the same bytes would be two reports of one file, which
 /// no merge can join because their hashes differ.
 #[test]
-fn bytes_another_recovery_already_claimed_are_not_offered_to_the_walk() {
-    for image in [
+fn bytes_another_recovery_already_claimed_are_not_offered_to_a_search() {
+    let [photo, drawing] = [
         photo_jpeg(640, 480, 0x0432_1002),
         photo_png(300, 200, 0x0432_1002, 8 << 10),
+    ]
+    .map(|image| fragmented(160 * BLOCK, &image, &[4 * BLOCK, 60 * BLOCK], BLOCK));
+    let walk: Technique<'_> = reassemble::parallel_unique_path;
+    for (technique, layout) in [
+        (reassemble::bifragment as Technique<'_>, &photo),
+        (walk, &photo),
+        (walk, &drawing),
     ] {
-        let layout = fragmented(160 * BLOCK, &image, &[4 * BLOCK, 60 * BLOCK], BLOCK);
-
-        assert_whole(walk(&layout, &[]), &layout);
-        assert_eq!(walk(&layout, &layout.extents[1..]).reassembly, None);
+        let search = |claimed| search(technique, layout, claimed, Limits::default());
+        assert_whole(search(&[]), layout);
+        assert_eq!(search(&layout.extents[1..]).reassembly, None);
     }
+}
+
+/// An erased area decodes as flat blocks for as long as it lasts, and most of a
+/// disk can be one.
+#[test]
+fn a_search_does_not_decode_its_way_through_an_erased_area() {
+    const ERASED: usize = 64 * BLOCK;
+    let [torn, other] = [0x0432_100C, 0x0432_100D].map(|seed| photo_jpeg(640, 480, seed));
+    let mut disk = vec![0; 32 * ERASED];
+    disk[..4 * BLOCK].copy_from_slice(&torn[..4 * BLOCK]);
+    // A block of another photograph in front of each.
+    for start in (ERASED..disk.len()).step_by(ERASED) {
+        disk[start..][..BLOCK].copy_from_slice(&other[4 * BLOCK..5 * BLOCK]);
+    }
+    let layout = Fragmented {
+        extents: vec![range(0, 4 * BLOCK)],
+        image: torn,
+        disk,
+    };
+    let (broken, end) = (
+        break_of(&layout.disk, ByteOffset::new(0)),
+        layout.disk.len() as u64,
+    );
+    let free = Free {
+        candidates: &layout.candidates(0, BLOCK),
+        spoken_for: &Spans::default(),
+    };
+
+    let reads = Reads::new();
+    let (src, scratch) = (&mut reads.watching(layout.source()), &mut Scratch::new());
+    let gap = reassemble::bifragment(src, broken, free, end, Limits::default(), scratch, &|| {
+        false
+    });
+    let gap = gap.expect(MEMORY);
+    assert_eq!(gap.reassembly, None);
+    assert!(gap.cost.hypotheses >= 31, "{:?}", gap.cost);
+    let each = reads.bytes() / gap.cost.hypotheses;
+    assert!(each < 4 * BLOCK as u64, "{each} bytes for each attempt");
 }
 
 /// A fragment behind the header runs forward from there and can reach back over
@@ -372,7 +450,7 @@ fn no_byte_is_reported_twice_in_one_image() {
 #[test]
 fn the_hypothesis_budget_bounds_the_search() {
     let in_two = |image: &[u8]| fragmented(64 * BLOCK, image, &[4 * BLOCK, 40 * BLOCK], BLOCK);
-    let photo = in_two(&photograph());
+    let photo = among_others(in_two(&photograph()));
     let drawing = in_two(&photo_png(300, 200, 0x0432_100A, 8 << 10));
     let one = Limits {
         max_hypotheses: 1,
@@ -416,6 +494,7 @@ fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
 fn a_coarser_grid_costs_proportionally_fewer_hypotheses() {
     // The second fragment is out of reach, so either search tries everything.
     let layout = fragmented(96 * BLOCK, &photograph(), &[4 * BLOCK, 60 * BLOCK], BLOCK);
+    let layout = among_others(layout);
     let tried = |step: usize| {
         let limits = Limits {
             block_bytes: step as u64,
@@ -462,42 +541,76 @@ fn a_broken_candidate_reports_whether_its_frame_declares_restart_markers() {
     }
 }
 
+/// What an encoder writes has no `0xFF` it did not escape, so nearly all data
+/// that is dense and no JPEG gives itself away.
 #[test]
-fn a_block_is_classified_by_what_it_could_hold() {
-    let scan = Jpeg::new().with_entropy_bytes(8 * BLOCK).build();
-    // Noise does not compress, so its chunk is as dense as a photograph's.
-    let dense = noisy_png(128, 128, 0xF00D_BEEF);
-    let stream = idat_payload_offset(&dense);
-    for (block, class) in [
-        (&scan[3 * BLOCK..4 * BLOCK], BlockClass::JpegStream),
-        (&dense[stream..stream + BLOCK], BlockClass::Deflate),
-        (&[0; BLOCK], BlockClass::LowEntropy),
+fn a_piece_can_begin_only_where_a_scan_could_have_put_it() {
+    for (image, name) in [
+        (
+            Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0xF00D),
+            "compact",
+        ),
+        (
+            Camera::PHONE.picture(1024, 768, "2017:01:02 10:20:30", 0xBEEF),
+            "phone",
+        ),
+        (
+            photo_jpeg_with_restarts(640, 480, 0xF00D_BEEF, 8),
+            "restart markers",
+        ),
     ] {
-        assert_eq!(classify(block).class, class);
+        let data = Reference::read(&image).expect("a header").prefix().len();
+        let data = &image[data.next_multiple_of(BLOCK)..];
+        for unit in [512, 2048, BLOCK] {
+            let blocks = data.chunks(unit);
+            assert!(blocks.clone().all(can_hold_scan), "{name}, by {unit} bytes");
+        }
     }
-    assert!(BlockClass::JpegStream.can_hold_image_data());
-    assert!(BlockClass::Deflate.can_hold_image_data());
 
-    let filler = Disk::filled(BLOCK).into_bytes();
-    assert_ne!(classify(&filler).class, BlockClass::JpegStream);
-
-    // A smooth area has few bytes that a scan escapes, and one says what it is.
+    // Dense data without any `0xFF`, and what one says that comes to stand in it.
     let noise = Disk::noisy(BLOCK, 0xF00D_BEEF).into_bytes();
     let without: Vec<u8> = noise.iter().map(|byte| (*byte).min(0xFE)).collect();
-    let followed_by = |next| {
+    let with = |found: &[u8]| {
         let mut block = without.clone();
-        block[100..102].copy_from_slice(&[0xFF, next]);
-        classify(&block).class
+        block[100..][..found.len()].copy_from_slice(found);
+        can_hold_scan(&block)
     };
-    assert_eq!(followed_by(0x00), BlockClass::JpegStream);
-    assert_eq!(followed_by(0x01), BlockClass::HighEntropy);
-    for other in [&noise, &without] {
-        assert_eq!(classify(other).class, BlockClass::HighEntropy);
-    }
+    assert!(with(&[]) && with(&[0xFF, 0x00]) && with(&[0xFF, 0xFF, 0xD3]));
+    assert!(!with(&[0xFF, 0x01]) && !with(&[0xFF, 0xDA]) && !with(&[0xFF, 0xFF, 0xC4]));
+    // Behind the end of an image anything may stand, and in front of it not.
+    assert!(with(&[0xFF, 0xD9, 0xFF, 0x01]));
+    assert!(!with(&[0xFF, 0x01, 0xFF, 0xD9]));
 
-    let short = classify(&[0xFF, 0x00, 0xFF, 0x00]);
-    assert!(!short.class.can_hold_image_data());
-    assert!(short.score.abs() < f32::EPSILON, "{short:?}");
+    let deflated = noisy_png(128, 128, 0xF00D_BEEF);
+    let deflated = &deflated[idat_payload_offset(&deflated)..][..BLOCK];
+    for other in [&noise, deflated, &[0; BLOCK], &[0xFF; BLOCK], &[b' '; 100]] {
+        assert!(!can_hold_scan(other));
+    }
+}
+
+/// What a search is told to stop with keeps it from going on.
+#[test]
+fn a_search_ends_when_it_is_told_to() {
+    let in_two = |image: &[u8]| fragmented(64 * BLOCK, image, &[4 * BLOCK, 40 * BLOCK], BLOCK);
+    for image in [photograph(), photo_png(300, 200, 0x0432_100B, 8 << 10)] {
+        let layout = in_two(&image);
+        for technique in [
+            reassemble::bifragment as Technique<'_>,
+            reassemble::parallel_unique_path,
+        ] {
+            let broken = break_of(&layout.disk, layout.extents[0].start);
+            let free = Free {
+                candidates: &layout.candidates(0, BLOCK),
+                spoken_for: &Spans::default(),
+            };
+            let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
+            let scratch = &mut Scratch::new();
+            let attempt = technique(src, broken, free, end, Limits::default(), scratch, &|| true);
+            let attempt = attempt.expect(MEMORY);
+            assert_eq!(attempt.reassembly, None);
+            assert_eq!(attempt.cost.hypotheses, 0);
+        }
+    }
 }
 
 #[test]

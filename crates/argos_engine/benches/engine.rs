@@ -9,8 +9,9 @@
 use std::io::Cursor;
 
 use argos_engine::carve::blocks::{self, Surface};
-use argos_engine::carve::{self, Detector, Scratch, Verdict, reassemble};
-use argos_engine::finding::{ByteOffset, Format};
+use argos_engine::carve::reassemble::{self, Free};
+use argos_engine::carve::{self, Detector, Scratch, Verdict};
+use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{self, Disk, Slice, noisy_png, photo_jpeg, sample};
 use argos_engine::fs::volumes::{self, Sweep};
@@ -90,10 +91,10 @@ fn surface_passes(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("block classification", |b| {
+    group.bench_function("places for a piece", |b| {
         b.iter(|| {
             for block in surface.chunks(blocks::BLOCK_BYTES) {
-                std::hint::black_box(blocks::classify(block));
+                std::hint::black_box(blocks::can_hold_scan(block));
             }
         });
     });
@@ -139,6 +140,14 @@ fn reassembly_search(c: &mut Criterion) {
     let missing = Disk::noisy(64 * block, 0x1357_9BDF_2468_ACE0)
         .with(4 * block, &image[..2 * block])
         .into_bytes();
+    // Every block, as if each could hold the rest.
+    let candidates: Vec<ByteOffset> = (0..64)
+        .map(|index| ByteOffset::new(index * block as u64))
+        .collect();
+    let free = Free {
+        candidates: &candidates,
+        spoken_for: &Spans::default(),
+    };
 
     let mut group = c.benchmark_group("reassembly");
     group.sample_size(20);
@@ -162,9 +171,11 @@ fn reassembly_search(c: &mut Criterion) {
                     reassemble::bifragment(
                         &mut src,
                         broken,
+                        free,
                         len,
                         reassemble::Limits::default(),
                         &mut scratch,
+                        &|| false,
                     )
                     .expect("in-memory read"),
                 );

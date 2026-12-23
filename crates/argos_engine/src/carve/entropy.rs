@@ -211,7 +211,14 @@ pub fn scan_watching<R: Read + Seek>(
         Ok(header) => header,
         Err(outcome) => return Ok(outcome),
     };
-    let (outcome, _) = decode_scan(&mut bytes, &header, Cursor::default(), watch, start.get())?;
+    let (outcome, _) = decode_scan(
+        &mut bytes,
+        &header,
+        Cursor::default(),
+        watch,
+        start.get(),
+        Blank::MayPass,
+    )?;
     Ok(outcome)
 }
 
@@ -290,7 +297,14 @@ pub fn resume_at<R: Read + Seek>(
     let Ok(header) = parse_header(&mut bytes, seg)? else {
         return Ok(None);
     };
-    let (_, snapshot) = decode_scan(&mut bytes, &header, Cursor::default(), &[], start.get())?;
+    let (_, snapshot) = decode_scan(
+        &mut bytes,
+        &header,
+        Cursor::default(),
+        &[],
+        start.get(),
+        Blank::MayPass,
+    )?;
     Ok(snapshot.map(|snapshot| Resume {
         header,
         cursor: snapshot.cursor,
@@ -301,6 +315,10 @@ pub fn resume_at<R: Read + Seek>(
 /// Carries a [`Resume`] on over `src`, which holds the bytes to replay followed
 /// by the continuation to test. That begins at `joined_at`, and where a sector
 /// of the medium does.
+///
+/// It stops at the first blank sector. An erased area decodes as flat blocks
+/// for megabytes, and a search would pay for them at every continuation that
+/// runs into one.
 ///
 /// The offsets returned are those of that stream. The MCUs count from the start
 /// of the image, as those of an unresumed scan do.
@@ -322,7 +340,14 @@ pub fn scan_resumed<R: Read + Seek>(
     let Scratch { stream, .. } = scratch;
     let mut bytes = Bytes::new(src, 0, limit, stream);
     bytes.align_sectors(joined_at);
-    let (outcome, snapshot) = decode_scan(&mut bytes, &resume.header, resume.cursor, &[], 0)?;
+    let (outcome, snapshot) = decode_scan(
+        &mut bytes,
+        &resume.header,
+        resume.cursor,
+        &[],
+        0,
+        Blank::Ends,
+    )?;
     let reached = snapshot.map(|snapshot| Reached {
         cursor: snapshot.cursor,
         at: snapshot.at,
@@ -968,6 +993,16 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     }
 }
 
+/// What a decode does at a sector that holds one value throughout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blank {
+    /// It goes on, since a flat picture can hold one, and an image that decodes
+    /// to its end keeps all of it.
+    MayPass,
+    /// It ends there.
+    Ends,
+}
+
 /// Decodes the scan, returning how much of the frame it accounted for.
 fn decode_scan<R: Read + Seek>(
     bytes: &mut Bytes<'_, R>,
@@ -975,6 +1010,7 @@ fn decode_scan<R: Read + Seek>(
     start: Cursor,
     watch: &[u64],
     origin: u64,
+    blank: Blank,
 ) -> Result<(ScanOutcome, Option<Snapshot>), MediumError> {
     let Header {
         scan,
@@ -1044,6 +1080,9 @@ fn decode_scan<R: Read + Seek>(
         if at > reader.bytes.blank && !is_past_blank {
             is_past_blank = true;
             before_blank = snapshot;
+            if blank == Blank::Ends {
+                break ScanStop::Broke;
+            }
         }
         snapshot = Some(Snapshot {
             cursor: Cursor {

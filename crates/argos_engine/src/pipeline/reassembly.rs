@@ -19,9 +19,11 @@ use std::time::Duration;
 use crossbeam_channel::RecvTimeoutError;
 
 use super::{Counter, Run, read_exact_at, share_out};
-use crate::carve::reassemble::{self, Broken, Limits, Reassembly};
+use crate::carve::reassemble::{self, Attempt, Broken, Free, Limits, Reassembly};
 use crate::carve::{Scratch, blocks};
-use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Finding, Format, MediumError, Spans, Stage,
+};
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Coverage};
 use crate::session::{Control, ScanEvent, Unit};
@@ -161,6 +163,21 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     }
 }
 
+/// One of the two searches of [`reassemble`], over a region in memory.
+type Technique<'r> = fn(
+    &mut RegionView<'r>,
+    Broken,
+    Free<'_>,
+    u64,
+    Limits,
+    &mut Scratch,
+    &dyn Fn() -> bool,
+) -> Result<Attempt, MediumError>;
+
+/// Where in a region a piece of a JPEG could begin, for every grid its headers
+/// lie on.
+type Candidates = BTreeMap<Grid, Vec<ByteOffset>>;
+
 /// The search under way: what may stop it, what it must not touch, and what it
 /// has found.
 struct Search<'a> {
@@ -190,29 +207,24 @@ impl Search<'_> {
     /// and the cheaper question. Then along the graph of the blocks, for what
     /// is still incomplete.
     fn region(&mut self, region: &Region, headers: &[Broken]) {
-        let range = region.range();
-        let searchable = range.end_saturating().get();
-        let volumes = self.volumes;
-        let limits = |grid: Grid| Limits {
-            search_floor: range.start.get(),
-            block_bytes: grid.unit,
-            block_origin: grid.origin,
-            ..Limits::default()
-        };
+        let mut candidates = Candidates::new();
+        for broken in headers
+            .iter()
+            .filter(|broken| broken.format == Format::Jpeg)
+        {
+            let grid = allocation_grid(self.volumes, broken.header);
+            let places = candidates.entry(grid);
+            places.or_insert_with(|| region.candidates(grid));
+        }
 
         // Here no header depends on another, so any thread may take any of
         // them.
-        let gaps = self.each(headers, region, |view, scratch, broken| {
-            let limits = limits(allocation_grid(volumes, broken.header));
-            reassemble::bifragment(view, *broken, searchable, limits, scratch)
-        });
+        let gaps = self.each(reassemble::bifragment, headers, region, &candidates);
         let mut unresolved = Vec::new();
-        for (&broken, outcome) in headers.iter().zip(gaps) {
+        for (&broken, attempt) in headers.iter().zip(gaps) {
             // A header the search never reached is not a header it failed on.
-            let Some(outcome) = outcome else { continue };
+            let Some(attempt) = attempt else { continue };
             self.coverage.reassembly_attempted += 1;
-            // Already counted as attempted.
-            let Ok(attempt) = outcome else { continue };
             self.coverage.reassembly_cost.merge(attempt.cost);
             match attempt.reassembly {
                 Some(reassembly) => self.recovered(broken, reassembly),
@@ -225,39 +237,17 @@ impl Search<'_> {
         // after those before it. If not, its walk is run again, so any number
         // of threads gives what one would. That is rare: five recoveries in 399
         // attempts on measured media.
-        let mut blocks = BTreeMap::new();
-        for broken in &unresolved {
-            let grid = allocation_grid(volumes, broken.header);
-            blocks.entry(grid).or_insert_with(|| region.blocks(grid));
-        }
-        let walk = |view: &mut RegionView<'_>, scratch: &mut _, broken: Broken, claimed: &Spans| {
-            let grid = allocation_grid(volumes, broken.header);
-            reassemble::parallel_unique_path(
-                view,
-                broken,
-                &blocks[&grid],
-                claimed,
-                searchable,
-                limits(grid),
-                scratch,
-            )
-        };
-        let walks = self.each(&unresolved, region, |view, scratch, broken| {
-            walk(view, scratch, *broken, &self.spoken_for)
-        });
-        for (broken, outcome) in unresolved.into_iter().zip(walks) {
-            let Some(Ok(mut attempt)) = outcome else {
-                continue;
-            };
+        let walk = reassemble::parallel_unique_path;
+        let walks = self.each(walk, &unresolved, region, &candidates);
+        for (broken, attempt) in unresolved.into_iter().zip(walks) {
+            let Some(mut attempt) = attempt else { continue };
             self.coverage.reassembly_cost.merge(attempt.cost);
             let mut extents = attempt.reassembly.iter().flat_map(|found| &found.extents);
             if extents.any(|&extent| self.spoken_for.overlaps(extent)) {
                 // Charged again, because it cost the stage twice.
-                let view = &mut region.view();
-                let again = walk(view, &mut Scratch::new(), broken, &self.spoken_for);
-                let Ok(again) = again else { continue };
-                self.coverage.reassembly_cost.merge(again.cost);
+                let again = self.one(walk, broken, region, &candidates, &mut Scratch::new());
                 attempt = again;
+                self.coverage.reassembly_cost.merge(attempt.cost);
             }
             if let Some(reassembly) = attempt.reassembly {
                 self.recovered(broken, reassembly);
@@ -270,12 +260,13 @@ impl Search<'_> {
     ///
     /// `None` is an item the search never reached, because it was cancelled or
     /// its budget ran out.
-    fn each<R: Send>(
+    fn each<'r>(
         &self,
+        technique: Technique<'r>,
         items: &[Broken],
-        region: &Region,
-        search: impl Fn(&mut RegionView<'_>, &mut Scratch, &Broken) -> R + Sync,
-    ) -> Vec<Option<R>> {
+        region: &'r Region,
+        candidates: &Candidates,
+    ) -> Vec<Option<Attempt>> {
         let workers = iter::repeat_with(|| (Scratch::new(), Vec::new()))
             .take(self.workers.min(items.len()))
             .collect();
@@ -284,15 +275,52 @@ impl Search<'_> {
             workers,
             || self.must_stop(),
             |(scratch, results), index, item| {
-                results.push((index, search(&mut region.view(), scratch, item)));
+                let attempt = self.one(technique, *item, region, candidates, scratch);
+                results.push((index, attempt));
                 self.counter.step();
             },
         );
         let mut out: Vec<_> = iter::repeat_with(|| None).take(items.len()).collect();
-        for (index, result) in workers.into_iter().flat_map(|(_, results)| results) {
-            out[index] = Some(result);
+        for (index, attempt) in workers.into_iter().flat_map(|(_, results)| results) {
+            out[index] = Some(attempt);
         }
         out
+    }
+
+    /// Searches for the rest of one image, until it is found or the stage has
+    /// to stop.
+    fn one<'r>(
+        &self,
+        technique: Technique<'r>,
+        broken: Broken,
+        region: &'r Region,
+        candidates: &Candidates,
+        scratch: &mut Scratch,
+    ) -> Attempt {
+        let grid = allocation_grid(self.volumes, broken.header);
+        let limits = Limits {
+            search_floor: region.start,
+            block_bytes: grid.unit,
+            block_origin: grid.origin,
+            ..Limits::default()
+        };
+        let free = Free {
+            candidates: candidates.get(&grid).map_or(&[], Vec::as_slice),
+            spoken_for: &self.spoken_for,
+        };
+        let end = region.range().end_saturating().get();
+        let stop = || self.must_stop();
+        let attempt = technique(
+            &mut region.view(),
+            broken,
+            free,
+            end,
+            limits,
+            scratch,
+            &stop,
+        );
+        // A first piece that runs out of the region is not all there to decode.
+        attempt.unwrap_or_default()
     }
 
     /// Takes in a confirmed reassembly, whose bytes nothing after it may claim.
@@ -530,8 +558,9 @@ impl Region {
         Self { start, bytes }
     }
 
-    /// The places of `grid` where image data could begin, in medium order.
-    fn blocks(&self, grid: Grid) -> Vec<ByteOffset> {
+    /// The places of `grid` where a piece of a JPEG could begin, in medium
+    /// order.
+    fn candidates(&self, grid: Grid) -> Vec<ByteOffset> {
         let unit = usize::try_from(grid.unit).unwrap_or(usize::MAX);
         let looked_at = unit.min(blocks::BLOCK_BYTES);
         let first = (grid.unit + grid.origin - self.start % grid.unit) % grid.unit;
@@ -539,7 +568,7 @@ impl Region {
             .step_by(unit)
             .filter(|&at| {
                 let block = self.bytes[at..].get(..looked_at);
-                block.is_some_and(|block| blocks::classify(block).class.can_hold_image_data())
+                block.is_some_and(blocks::can_hold_scan)
             })
             .map(|at| ByteOffset::new(self.start.saturating_add(at as u64)))
             .collect()

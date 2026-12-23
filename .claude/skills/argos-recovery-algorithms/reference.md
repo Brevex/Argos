@@ -60,8 +60,11 @@ Says how much a medium can still hold of the photographs that a scan did not bri
 
 - **Input**: the same sequential sweep, in blocks of 4 KiB counted from the start of the medium, and
   at the end of the scan what was recovered.
-- **A block** is blank when it has one value throughout, and holds the data of a JPEG when its class
-  is `jpeg-stream` (block classification, below).
+- **A block** is blank when it has one value throughout. It holds the data of a JPEG when there is at
+  least one `0xFF 0x00` pair in it, at least four in five of the `0xFF` bytes are escaped or restart
+  markers in order, and its entropy is 6 bits or more. A smooth area has few `0xFF` and repeats
+  itself, so asking for more of either misses skies and walls. Other compressed data has about
+  sixteen `0xFF` in 4 KiB, and nothing follows them in any order.
 - **Each byte that was swept counts once**, as the first of these that it is: one the medium refused;
   one that an artifact has, whether that was written, left out for its size or found twice; one in use
   today, by what the readers of the current volumes say; one in a blank block; one in a block of JPEG
@@ -489,22 +492,25 @@ partitioned before 2007), and FAT32 and exFAT count clusters from behind their t
 - A header off every sector boundary is an image inside another file and tells nothing about the
   grid. It is searched on that of the one volume there, or on `BLOCK_BYTES` from zero.
 
-## Spec: block classification
+## Spec: where a piece can begin
 
-Cheap per-block features to shrink the reassembly search space. Classification is a *hint* that
-gates which blocks enter a graph; it never decides a recovery, and it is deliberately permissive,
-because excluding a block wrongly loses a recovery while including one wrongly only costs search
-time:
+The search for the pieces of a JPEG looks only at blocks that could hold one. This decides no
+recovery. Leaving a block out wrongly loses one, and letting one in wrongly costs time, because the
+decoder still has to accept it.
 
-- Shannon entropy over the block; byte-histogram chi-square distance to reference profiles.
-- JPEG-stream detector: at least one `0xFF 0x00` pair, at least four in five of the `0xFF` bytes
-  escaped or of restart markers in order, and an entropy of 6 bits or more. A smooth area has few
-  `0xFF` and repeats itself, so asking for more of either misses skies and walls. Other compressed
-  data has about sixteen `0xFF` in 4 KiB, and nothing follows them in any order.
-- zlib/deflate detector: header check bytes, plausible Huffman block structure at offset 0.
-- Output: block class ∈ {jpeg-stream, deflate, text/sparse, other-high-entropy, low-entropy} with
-  a score. Classes gate which blocks enter reassembly graphs.
-- Reference: Garfinkel (DFRWS 2007); Fitzgerald et al. on fragment classification.
+- **An encoder escapes every `0xFF` it writes.** So up to the end of the image each is followed by a
+  zero, a restart marker or more fill. One followed by anything else refuses the block. Other dense
+  data has sixteen `0xFF` in 4 KiB and escapes none, so it nearly always gives itself away.
+- A block with the marker that ends an image is let in whatever its size, since behind that anything
+  may stand. Every other has to have 6 bits of entropy, or text and tables would pass for having no
+  `0xFF` at all.
+- **What it lets in, measured.** All blocks of photographs with the noise of a sensor, down to units
+  of 512 bytes, and 99% of those of drawings without any. Of the files of a Linux system one block in
+  27, and of compressed ones that are no JPEG one in 260. A rule by entropy alone lets in nine tenths
+  of the latter, which are most of what fills a disk.
+- What another recovery accounts for is no candidate either (`A-PROVENANCE`).
+- The rest of a PNG is looked for at every place, because its checksums rule one out at less cost.
+- Reference: Garfinkel (DFRWS 2007), on ruling out what a fragment cannot be before joining any.
 
 ## Spec: object validation as the reassembly oracle
 
@@ -529,7 +535,9 @@ decides whether the results are evidence:
   - The two bytes before such a sector must not both have that value. A row of it that began earlier
     is picture data: a flat part of one is such a row, and only by chance begins where a sector
     does.
-  - An image whose scan decodes to its end keeps all of it.
+  - An image whose scan decodes to its end keeps all of it. A continuation that a search tries is
+    given up at the first blank sector instead: decoding on through an erased area costs megabytes
+    for each of thousands, and joins nothing.
 - The decode is **resumed, not repeated**. Both searches ask one question thousands of times over:
   given the path so far, how far does appending these bytes carry the decoder? Decoding the path
   from `SOI` each time makes the answer cost the path rather than the candidate — linear in a
@@ -578,7 +586,9 @@ part of the algorithm rather than an implementation detail.
   tenth decoded, and on a medium whose photographs are the large frames a share orders the budget
   against them. A format that counts no units contributes zero, so its regions sort last. Ties keep
   medium order, so two runs over one medium agree.
-- When the budget runs out, what was not tried is reported as not tried (`A-CONFIDENCE-HONEST`).
+- When the budget runs out, or the run is cancelled, the searches under way end as well, within a
+  second. One of them can take minutes among photographs of one camera. What was not tried is
+  reported as not tried (`A-CONFIDENCE-HONEST`).
 
 ## Spec: a known reference, and carving orphaned fragments
 
@@ -646,7 +656,8 @@ seek apiece, and on rotational media a seek outweighs the decode it feeds by thr
 magnitude — the difference between a hypothesis costing microseconds and costing milliseconds.
 
 - The stretch a candidate can reach is read **once, sequentially, and held**; every hypothesis then
-  reads memory. Block classification runs over the held bytes, so the surface is not read twice.
+  reads memory. Where a piece can begin is looked up in the held bytes, so the surface is not read
+  twice.
 - A region is built to hold each of its headers' whole reach either side, *and* that header's first
   fragment — the splices a gap search tries run from the header to the break point, so a region
   ending between the two would offer the decoder a prefix it cannot read.
@@ -668,8 +679,8 @@ For a candidate with header at `h` and fragmentation point at `h + k`:
   (`MAX_PREFIX_CANDIDATES`). Each gets its own share of `MAX_HYPOTHESES`, and whatever a share
   leaves unspent rolls forward; a ceiling consumed entirely by the first splice would leave the
   rest untried, which is the same as not having them.
-- The second fragment starts at another block boundary, tried in increasing distance from the
-  first: **ahead** of it to `MAX_GAP_BYTES` (an allocator that split a file usually put the
+- The second fragment starts at one of the places where a piece can begin, tried in increasing
+  distance from the first: **ahead** of it to `MAX_GAP_BYTES` (an allocator that split a file usually put the
   remainder just past it), then **behind the header** to the same bound, which is where one lands
   when the allocator fills a hole it had passed over. A trial fragment always runs forward, so one
   proposed behind the header can reach back across it; an assembly whose trimmed extents overlap
@@ -686,7 +697,7 @@ For a candidate with header at `h` and fragmentation point at `h + k`:
 
 For candidates with > 2 fragments:
 
-- Nodes: classified candidate blocks/extents. Edge weight between extents = decoder continuation
+- Nodes: the places where a piece can begin. Edge weight between extents = decoder continuation
   success (hard gate) + pixel-row boundary smoothness (sum of absolute luminance differences
   across the stitch row; lower is better).
 - Parallel Unique Path: grow the best path per header greedily, all headers in parallel, each
@@ -831,8 +842,7 @@ proves that join by itself, so the pieces are found one after the other and noth
   cost does not grow with the number of places.
 - The first distance at which it holds is taken, and no step is reconsidered. What comes out must
   still be a whole image, whose pieces do not overlap and lie the way an allocator fills a run.
-- Every distance is tried and not only those to the candidates of the graph walk. The classification
-  would leave out one block of a PNG in two hundred.
+- Every distance is tried. Where a piece of a JPEG can begin says nothing about a PNG.
 - **A piece that lies inside one chunk joins nothing**, so an image with such a piece is not found.
   Many programs write chunks of 8 to 64 KiB, and as many put all of the data into one. Nor is an
   image found that is cut inside a length or a checksum, or right between two chunks.

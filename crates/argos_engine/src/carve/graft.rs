@@ -18,7 +18,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use memchr::memmem;
 
-use super::blocks::{self, BlockClass};
+use super::blocks::{self, BLOCK_BYTES};
 use super::{Bytes, entropy, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, MediumError};
 
@@ -255,17 +255,17 @@ pub fn sweep<V: Read + Seek>(
     entered
 }
 
-/// Ranges of `window` that look like JPEG data. No other class counts: entering
-/// deflate or unknown data draws noise the decoder happens to accept.
+/// Ranges of `window` that hold the data of a JPEG. Entering anything else
+/// draws noise the decoder happens to accept.
 fn orphan_runs(window: &[u8]) -> Vec<std::ops::Range<usize>> {
-    let block = blocks::BLOCK_BYTES;
+    let block = BLOCK_BYTES;
     let mut runs = Vec::new();
     let mut current: Option<std::ops::Range<usize>> = None;
     let long_enough =
         |run: &std::ops::Range<usize>| (run.end - run.start) / block >= MIN_RUN_BLOCKS;
 
-    for (index, chunk) in window.chunks_exact(block).enumerate() {
-        let is_scan = blocks::classify(chunk).class == BlockClass::JpegStream;
+    for (index, chunk) in window.as_chunks::<BLOCK_BYTES>().0.iter().enumerate() {
+        let is_scan = blocks::is_jpeg_data(chunk);
         let start = index * block;
         let full = current
             .as_ref()

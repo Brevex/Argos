@@ -1,6 +1,6 @@
 ---
 name: argos-recovery-algorithms
-description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, block classification, bifragment gap carving, graph reassembly — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
+description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, where a piece can begin, bifragment gap carving, graph reassembly — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
 ---
 
 # Recovery algorithms
@@ -28,7 +28,7 @@ exists only in code drifts, and two agents will implement it two ways.
 | btrfs backup roots, chunk map, stale copy-on-write tree blocks | C |
 | JPEG validation state machine (+ EXIF thumbnails) | D |
 | PNG validation state machine | D |
-| Block classification (entropy/histogram/JPEG-stream/zlib) | E |
+| Where a piece of a JPEG can begin | E |
 | Bifragment gap carving | E |
 | Graph reassembly (PUP) + restart-marker orphan decoding | E |
 | Confidence tiers and finding merge/dedup | F |

@@ -243,12 +243,12 @@
     "reassembly_cost": {
       "exact_bytes": 15040512,
       "exact_decodes": 3,
-      "hypotheses": 456641,
-      "path_bytes": 2826462,
-      "path_decodes": 227,
+      "hypotheses": 9164,
+      "path_bytes": 5787108,
+      "path_decodes": 420,
       "pixel_decodes": 2,
       "pixels": 787200,
-      "probe_bytes": 74855998
+      "probe_bytes": 17051107
     },
     "reassembly_skipped_small": 0,
     "residue_census": {

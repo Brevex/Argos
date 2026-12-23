@@ -1,43 +1,33 @@
-//! What a block of the medium probably holds.
+//! What a block of the medium can hold.
 //!
 //! Reassembly searches for the blocks that belong to a file, and the whole
-//! medium is where it could look. A cheap measure of each block leaves it
-//! thousands of candidates instead of billions (Garfinkel, DFRWS 2007).
+//! medium is where it could look. A cheap look at each block leaves it a few
+//! hundred candidates instead of billions (Garfinkel, DFRWS 2007).
 //!
-//! A class is a hint and decides no recovery: what the search assembles still
-//! has to pass the real decoder.
+//! [`can_hold_scan`] says where the next piece of a JPEG could begin. It is a
+//! hint and decides no recovery: what the search assembles still has to pass
+//! the real decoder.
 //!
 //! [`Surface`] asks a simpler question of every block of the medium: which are
 //! blank, and which hold the data of a JPEG. What of the latter belongs to
 //! nothing is what a scan can have missed.
 //!
-//! Both run over every byte of the medium, so they make one pass over a block,
-//! allocate nothing for it and compute with integers.
+//! Both make one pass over a block, allocate nothing for it and compute with
+//! integers for as long as they can.
 
 use super::jpeg;
 use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
-/// Bytes per classified block: 4 KiB is the smallest cluster in ordinary use,
-/// so a fragment begins and ends on a multiple of it.
+/// Bytes per block: 4 KiB is the smallest cluster in ordinary use, so a
+/// fragment begins and ends on a multiple of it.
 pub const BLOCK_BYTES: usize = 4096;
-
-/// Shortest block worth classifying. A histogram of fewer bytes is too sparse
-/// for its entropy to mean anything.
-const MIN_BLOCK_BYTES: usize = 256;
-
-/// Entropy, in bits per byte, from which a block counts as compressed or
-/// encrypted. Compressed data measures about 7.9, text and records less than 6.
-const HIGH_ENTROPY_BITS: f32 = 7.0;
-
-/// Entropy at or below which a block is treated as sparse or padding.
-const LOW_ENTROPY_BITS: f32 = 2.0;
 
 /// Entropy, in bits per byte, from which a block counts as the data of a JPEG
 /// when its `0xFF` bytes say so. A sky or a wall repeats itself, and measures
 /// less than other compressed data.
 ///
 /// With this and the next two limits, no block is missed of a photograph with
-/// the noise of a sensor and a quality of 85 or more, among 106,000. Of 77,830
+/// the noise of a sensor and a quality of 85 or more, among 86,000. Of 77,830
 /// blocks of the files of a Linux system, 23 pass.
 const JPEG_ENTROPY_BITS: f32 = 6.0;
 
@@ -53,74 +43,32 @@ const MIN_STUFFING_PER_BLOCK: u32 = 1;
 /// marker. Inside a scan all of them are.
 const MIN_LEGAL_FF_PERCENT: u32 = 80;
 
-/// zlib compression method nibble for deflate. Source: RFC 1950 §2.2.
-const ZLIB_DEFLATE_METHOD: u8 = 8;
-
-/// What a block of the medium looks like, the least useful to reassembly first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BlockClass {
-    /// Zeros, padding or a long run of one byte: never file content.
-    LowEntropy,
-    /// Readable text or structured records: not image payload.
-    TextOrSparse,
-    /// Compressed or encrypted, but not recognisably image payload.
-    #[default]
-    HighEntropy,
-    /// A zlib/deflate stream — PNG `IDAT` payload looks like this.
-    Deflate,
-    /// A JPEG entropy-coded scan.
-    JpegStream,
-}
-
-impl BlockClass {
-    /// Whether such a block can be part of an image. Leaving one out loses a
-    /// recovery, and letting one in costs time, because the decoder still has
-    /// to accept it.
-    #[must_use]
-    pub const fn can_hold_image_data(self) -> bool {
-        matches!(self, Self::JpegStream | Self::Deflate | Self::HighEntropy)
-    }
-}
-
-impl std::fmt::Display for BlockClass {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::LowEntropy => "low-entropy",
-            Self::TextOrSparse => "text-or-sparse",
-            Self::HighEntropy => "high-entropy",
-            Self::Deflate => "deflate",
-            Self::JpegStream => "jpeg-stream",
-        };
-        f.write_str(name)
-    }
-}
-
-/// One block's class and what was measured to find it, by which blocks of one
-/// class can be ordered.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BlockProfile {
-    /// What the block looks like.
-    pub class: BlockClass,
-    /// Confidence in the class, 0.0 to 1.0.
-    pub score: f32,
-    /// Shannon entropy of the block in bits per byte, 0.0 to 8.0.
-    pub entropy: f32,
-    /// `0xFF 0x00` stuffing pairs found.
-    pub stuffing: u32,
-    /// Restart markers found in cyclic order.
-    pub restarts: u32,
-}
-
-impl Default for BlockProfile {
-    fn default() -> Self {
-        Self {
-            class: BlockClass::LowEntropy,
-            score: 0.0,
-            entropy: 0.0,
-            stuffing: 0,
-            restarts: 0,
+/// Whether a piece of a JPEG's data could begin with `block`.
+///
+/// An encoder escapes every `0xFF` it writes, so inside a scan one is followed
+/// by nothing but a zero, the letter of a restart marker or more of the same,
+/// up to the marker that ends the image. Behind that anything may stand. A
+/// block without that marker has to be as dense as the data of a picture too.
+///
+/// Leaving a block out loses a recovery, and letting one in costs time, because
+/// the decoder still has to accept it. No block of a photograph is left out
+/// down to pieces of 512 bytes, and 1% of those of a drawing without any grain.
+/// Of compressed data that is no JPEG one block in 260 is let in, and one in 27
+/// of the files of a Linux system.
+#[must_use]
+pub fn can_hold_scan(block: &[u8]) -> bool {
+    let mut from = 0_usize;
+    while let Some(ahead) = memchr::memchr(0xFF, &block[from..]) {
+        from += ahead + 1;
+        match block.get(from) {
+            Some(0x00 | jpeg::RST0..=jpeg::RST7) => from += 1,
+            // Fill before a marker, or the last byte of the block.
+            Some(0xFF) | None => {}
+            Some(&jpeg::EOI) => return true,
+            Some(_) => return false,
         }
     }
+    entropy(block) >= JPEG_ENTROPY_BITS
 }
 
 /// Where a medium is blank and where it holds the data of a JPEG, in blocks of
@@ -186,11 +134,11 @@ fn is_blank(block: &[u8; BLOCK_BYTES]) -> bool {
     block[1..] == block[..BLOCK_BYTES - 1]
 }
 
-/// Whether [`classify`] says [`BlockClass::JpegStream`]. The cheaper questions
-/// come first, because nearly every block of a medium fails them.
-fn is_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
+/// Whether a block holds the data of a JPEG, and not only could. The cheaper
+/// questions come first, because nearly every block of a medium fails them.
+pub(super) fn is_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
     stuffing(block) >= MIN_STUFFING_PER_BLOCK
-        && jpeg_stream_features(block).is_of_a_scan()
+        && mostly_escapes(block)
         && entropy(block) >= JPEG_ENTROPY_BITS
 }
 
@@ -210,53 +158,6 @@ fn stuffing(block: &[u8; BLOCK_BYTES]) -> u32 {
         })
     });
     counts.map(u32::from).sum()
-}
-
-/// Classifies one block. One shorter than `MIN_BLOCK_BYTES` has too little in
-/// it to measure and is [`BlockClass::LowEntropy`], with a score of zero.
-#[must_use]
-pub fn classify(block: &[u8]) -> BlockProfile {
-    if block.len() < MIN_BLOCK_BYTES {
-        return BlockProfile::default();
-    }
-
-    let entropy = entropy(block);
-    let jpeg = jpeg_stream_features(block);
-
-    if entropy >= JPEG_ENTROPY_BITS && jpeg.is_of_a_scan() {
-        return BlockProfile {
-            class: BlockClass::JpegStream,
-            score: confidence_from(jpeg.legal_percent()),
-            entropy,
-            stuffing: jpeg.stuffing,
-            restarts: jpeg.restarts,
-        };
-    }
-
-    if entropy >= HIGH_ENTROPY_BITS && starts_zlib_stream(block) {
-        return BlockProfile {
-            class: BlockClass::Deflate,
-            score: 0.75,
-            entropy,
-            stuffing: jpeg.stuffing,
-            restarts: jpeg.restarts,
-        };
-    }
-
-    let class = if entropy <= LOW_ENTROPY_BITS {
-        BlockClass::LowEntropy
-    } else if entropy >= HIGH_ENTROPY_BITS {
-        BlockClass::HighEntropy
-    } else {
-        BlockClass::TextOrSparse
-    };
-    BlockProfile {
-        class,
-        score: normalized_entropy(entropy),
-        entropy,
-        stuffing: jpeg.stuffing,
-        restarts: jpeg.restarts,
-    }
 }
 
 /// Shannon entropy of `block`, in bits per byte.
@@ -285,57 +186,11 @@ fn entropy(block: &[u8]) -> f32 {
     entropy
 }
 
-/// Entropy scaled to 0.0..=1.0, for use as a score.
-fn normalized_entropy(entropy: f32) -> f32 {
-    (entropy / 8.0).clamp(0.0, 1.0)
-}
-
-/// A percentage turned into a 0.0..=1.0 score.
-fn confidence_from(percent: u32) -> f32 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a percentage is exactly representable in f32"
-    )]
-    let value = percent as f32 / 100.0;
-    value.clamp(0.0, 1.0)
-}
-
-/// What the JPEG-stream detector measured in a block.
-struct JpegFeatures {
-    /// `0xFF 0x00` pairs: the escape a scan must use for a literal `0xFF`.
-    stuffing: u32,
-    /// Restart markers appearing in cyclic `RST0..RST7` order.
-    restarts: u32,
-    /// `0xFF` bytes followed by something a scan does not allow.
-    illegal: u32,
-}
-
-impl JpegFeatures {
-    /// Whether the block is of a scan: every `0xFF` escaped, and restart markers
-    /// in order.
-    fn is_of_a_scan(&self) -> bool {
-        self.stuffing >= MIN_STUFFING_PER_BLOCK && self.legal_percent() >= MIN_LEGAL_FF_PERCENT
-    }
-
-    /// Percentage of `0xFF` bytes that a scan would accept.
-    fn legal_percent(&self) -> u32 {
-        let legal = self.stuffing.saturating_add(self.restarts);
-        let total = legal.saturating_add(self.illegal);
-        if total == 0 {
-            return 0;
-        }
-        legal.saturating_mul(100) / total
-    }
-}
-
-/// Measures how a block uses `0xFF`, which tells a scan from other data of high
-/// entropy. Source: T.81 §B.2.1.
-fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
-    let mut features = JpegFeatures {
-        stuffing: 0,
-        restarts: 0,
-        illegal: 0,
-    };
+/// Whether at least [`MIN_LEGAL_FF_PERCENT`] of the `0xFF` in `block` are used
+/// as a scan uses them: escaped, or restart markers in their order.
+/// Source: T.81 §B.2.1.
+fn mostly_escapes(block: &[u8; BLOCK_BYTES]) -> bool {
+    let (mut legal, mut total) = (0_u32, 0_u32);
     // Restart markers run RST0 to RST7. A block starts anywhere in that cycle,
     // so its first marker sets the phase.
     let mut expected: Option<u8> = None;
@@ -346,40 +201,22 @@ fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
             break;
         };
         from += ahead + 2;
-        match next {
-            0x00 => features.stuffing += 1,
-            // RST0..RST7. Source: T.81 Table B.1.
+        let is_legal = match next {
+            0x00 => true,
             jpeg::RST0..=jpeg::RST7 => {
-                let marker = next - jpeg::RST0;
-                match expected {
-                    None => features.restarts += 1,
-                    Some(want) if want == marker => features.restarts += 1,
-                    Some(_) => features.illegal += 1,
-                }
-                expected = Some((marker + 1) % 8);
+                let follows = expected.is_none_or(|expected| expected == next);
+                expected = Some(jpeg::RST0 + (next - jpeg::RST0 + 1) % 8);
+                follows
             }
             // A fill byte before another marker is legal; keep scanning from it.
-            0xFF => from -= 1,
-            _ => features.illegal += 1,
-        }
+            0xFF => {
+                from -= 1;
+                continue;
+            }
+            _ => false,
+        };
+        legal += u32::from(is_legal);
+        total += 1;
     }
-    features
-}
-
-/// Whether a block opens with a plausible zlib header, as the first block of a
-/// PNG's image data does. Later ones are deflate without a header and count as
-/// high entropy. Source: RFC 1950 §2.2.
-fn starts_zlib_stream(block: &[u8]) -> bool {
-    let (Some(&cmf), Some(&flg)) = (block.first(), block.get(1)) else {
-        return false;
-    };
-    if cmf & 0x0F != ZLIB_DEFLATE_METHOD {
-        return false;
-    }
-    // The window size must be one deflate defines, and the two bytes a multiple
-    // of 31.
-    if cmf >> 4 > 7 {
-        return false;
-    }
-    (u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31)
+    legal * 100 >= total * MIN_LEGAL_FF_PERCENT
 }

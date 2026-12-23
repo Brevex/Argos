@@ -29,9 +29,9 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::blocks::{BlockClass, Surface};
+use argos_engine::carve::blocks::Surface;
 use argos_engine::carve::graft::Reference;
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Free, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::volumes::{
@@ -599,10 +599,13 @@ fn a_sixteen_bit_png_decodes() {
     assert_eq!((image.width(), image.height()), (6, 5));
 }
 
+/// No block is taken for a piece of a scan that a decoder would refuse for its
+/// first marker.
 fn read_block(block: &[u8]) {
-    let profile = blocks::classify(block);
-    assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
-    assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
+    let image_end = block.windows(2).position(|pair| pair == [0xFF, 0xD9]);
+    let held = &block[..image_end.unwrap_or(block.len())];
+    let is_legal = |pair: &[u8]| pair[0] != 0xFF || matches!(pair[1], 0 | 0xD0..=0xD7 | 0xFF);
+    assert!(held.windows(2).all(is_legal) || !blocks::can_hold_scan(block));
 }
 
 /// What a medium looks like is the same however it was read, and a block of it
@@ -630,8 +633,9 @@ fn read_surface(medium: &[u8]) {
     let blocks = medium.get(700..).unwrap_or_default().as_chunks::<BLOCK>().0;
     for (index, block) in blocks.iter().enumerate() {
         let at = 700 + index * BLOCK;
-        let is_jpeg = blocks::classify(block).class == BlockClass::JpegStream;
-        assert_eq!(has(&whole.jpeg, at), is_jpeg, "{at}");
+        let mut alone = Surface::default();
+        alone.scan(block, START);
+        assert_eq!(has(&whole.jpeg, at), !alone.jpeg.is_empty(), "{at}");
         let is_blank = block.iter().all(|byte| *byte == block[0]);
         assert_eq!(has(&whole.blank, at), is_blank, "{at}");
     }
@@ -703,13 +707,16 @@ fn read_fragments(medium: &[u8]) {
     let candidates: Vec<ByteOffset> = (0..medium.len() / blocks::BLOCK_BYTES)
         .map(|index| ByteOffset::new((index * blocks::BLOCK_BYTES) as u64))
         .collect();
+    let free = Free {
+        candidates: &candidates,
+        spoken_for: &Spans::default(),
+    };
     for header in broken {
         let src = &mut Metered::new(medium);
-        let gap = reassemble::bifragment(src, header, len, limits, scratch);
+        let gap = reassemble::bifragment(src, header, free, len, limits, scratch, &|| false);
         let src = &mut Metered::new(medium);
-        let none = &Spans::default();
         let walk =
-            reassemble::parallel_unique_path(src, header, &candidates, none, len, limits, scratch);
+            reassemble::parallel_unique_path(src, header, free, len, limits, scratch, &|| false);
         let (Ok(gap), Ok(walk)) = (gap, walk) else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
