@@ -12,6 +12,7 @@
 
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
+use std::mem;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use argos_device::{SectorRange, TrimState};
 use argos_engine::carve::graft::Grafted;
 use argos_engine::finding::ByteRange;
 use argos_engine::fs::{FsKind, Origin, Volume};
-use argos_engine::manifest::{Ceiling, Coverage, Manifest, TriageStatus};
+use argos_engine::manifest::{Balance, Ceiling, Coverage, Manifest, TriageStatus};
 use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
@@ -254,6 +255,9 @@ fn summary(report: &ScanReport) {
     labels(report);
     metadata(report);
     shortfalls(report);
+    if let Some(found) = &coverage.balance {
+        balance(found);
+    }
 }
 
 /// Prints what the filesystems on the medium still knew.
@@ -406,6 +410,50 @@ fn labels(report: &ScanReport) {
         report.triage.unscored,
         "artifacts could not be scored and are reported unlabelled",
     );
+}
+
+/// Prints what the bytes that were read are. The last line is there even when
+/// it says zero, because it is the one that says whether to go on looking.
+fn balance(balance: &Balance) {
+    let mut label = "balance";
+    for (bytes, text) in [
+        (balance.recovered, "of what was recovered"),
+        (balance.in_use, "in use today"),
+        (balance.blank, "blank"),
+        (balance.unreadable, "that could not be read"),
+        (balance.other, "of anything else"),
+    ] {
+        if bytes > 0 {
+            line(
+                mem::take(&mut label),
+                format_args!("{} {text}", size(bytes)),
+            );
+        }
+    }
+    line(
+        label,
+        format_args!(
+            "{} of JPEG data that none of these has, which is what can be left of pictures that \
+             did not come back",
+            size(balance.orphaned_jpeg)
+        ),
+    );
+}
+
+/// `bytes` in the largest unit of which there is at least one.
+fn size(bytes: u64) -> String {
+    let (mut unit, mut below) = ("bytes", 1);
+    for larger in ["KiB", "MiB", "GiB", "TiB"] {
+        if bytes / below < 1024 {
+            break;
+        }
+        (unit, below) = (larger, below * 1024);
+    }
+    if below == 1 {
+        return format!("{bytes} {unit}");
+    }
+    let tenths = u128::from(bytes) * 10 / u128::from(below);
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
 }
 
 /// Prints how much of the medium refused to be read, and what follows from it.
@@ -643,6 +691,9 @@ fn coverage(coverage: &Coverage) {
             format_args!("{ceiling} reached; the run looked at less than it set out to"),
         );
     }
+    if let Some(found) = &coverage.balance {
+        balance(found);
+    }
 }
 
 /// Shortest time between two drawings of the status line. Ten a second read as
@@ -674,7 +725,7 @@ struct Shown {
 impl Shown {
     /// Writes a line that stays, over the status line if there is one.
     fn say(&mut self, text: impl Display) {
-        let width = std::mem::take(&mut self.width);
+        let width = mem::take(&mut self.width);
         let start = if width > 0 { "\r" } else { "" };
         eprintln!("{start}  {:<width$}", text.to_string());
     }
@@ -698,7 +749,7 @@ impl Status {
     /// a line of its own.
     pub fn finish(&self) {
         let mut shown = lock(&self.shown);
-        if std::mem::take(&mut shown.width) > 0 {
+        if mem::take(&mut shown.width) > 0 {
             eprintln!();
         }
     }
@@ -841,7 +892,7 @@ pub fn on_key(act: impl Fn(&str) + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::clock;
+    use super::{clock, size};
 
     /// A budget and what is gone of it are read side by side, so both take the
     /// same form.
@@ -858,5 +909,15 @@ mod tests {
         assert_eq!(clock(3661), "1h01m");
         assert_eq!(clock(7200), "2h00m");
         assert_eq!(clock(86_399), "23h59m");
+    }
+
+    #[test]
+    fn a_size_is_never_rounded_up_to_more_than_there_is() {
+        assert_eq!(size(0), "0 bytes");
+        assert_eq!(size(1023), "1023 bytes");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size((10 << 20) - 1), "9.9 MiB");
+        assert_eq!(size(1_000_204_886_016), "931.5 GiB");
+        assert_eq!(size(u64::MAX), "16777215.9 TiB");
     }
 }

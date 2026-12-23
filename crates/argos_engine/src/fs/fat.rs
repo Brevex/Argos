@@ -24,8 +24,8 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, FsKind, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le, u32_le, u64_le,
-    unix_time, utf16le_name,
+    DeletedFile, Files, FsKind, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le, u32_le,
+    u64_le, unix_time, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -283,7 +283,8 @@ impl Fat {
         })
     }
 
-    /// The files of this volume that are gone, and where the medium held them.
+    /// The files of this volume that are gone, where the medium held them, and
+    /// what the others have.
     ///
     /// Where an entry does not say how its file went on, the content is looked
     /// for around the clusters of other files, deleted ones included. That takes
@@ -298,7 +299,7 @@ impl Fat {
         folders: &[ByteRange],
         images: &[ByteOffset],
         whole: &mut dyn FnMut(&mut R, &[ByteRange]) -> Option<u64>,
-    ) -> Vec<DeletedFile> {
+    ) -> Files {
         let mut clusters = Clusters {
             table: self.read_table(src),
             taken: Spans::default(),
@@ -309,6 +310,8 @@ impl Fat {
             kept,
             bitmap,
         } = self.walk(src, &mut clusters);
+        let of_today = clusters.settled.runs();
+        let in_use = of_today.map(|run| self.extent(run)).collect();
         self.add_in_use(src, bitmap.as_ref(), &mut clusters);
         let mut is_ours = self.add_stray(src, folders, &mut clusters.taken, &mut lost);
 
@@ -393,7 +396,10 @@ impl Fat {
             let place = is_known.then(|| self.content(file, file.first, &clusters));
             file.at(place.flatten())
         }));
-        found
+        Files {
+            deleted: found,
+            in_use,
+        }
     }
 
     /// Adds to `lost` the files in those of `folders` that nothing leads to any

@@ -22,12 +22,11 @@ use std::io::{Read, Seek};
 use std::mem;
 use std::time::{Duration, SystemTime};
 
-use super::volumes::push_joined;
 use super::{
     DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Pieces,
     Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_joined};
 
 /// Bytes of a block. The format allows larger ones, but a container only has
 /// them when somebody asked `newfs_apfs` for it.

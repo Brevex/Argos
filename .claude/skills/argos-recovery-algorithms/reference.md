@@ -54,6 +54,25 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, and
   every block that APFS keeps about itself, each for the reader of its filesystem.
 
+## Spec: the balance of a medium
+
+Says how much a medium can still hold of the photographs that a scan did not bring back.
+
+- **Input**: the same sequential sweep, in blocks of 4 KiB counted from the start of the medium, and
+  at the end of the scan what was recovered.
+- **A block** is blank when it has one value throughout, and holds the data of a JPEG when its class
+  is `jpeg-stream` (block classification, below).
+- **Each byte that was swept counts once**, as the first of these that it is: one the medium refused;
+  one that an artifact has, whether that was written, left out for its size or found twice; one in use
+  today, by what the readers of the current volumes say; one in a blank block; one in a block of JPEG
+  data; anything else. So the numbers add up to the bytes swept.
+- **What it means.** JPEG data that nothing has is what can be left of pictures that did not come
+  back. It can be more than that, because films and documents hold such data too. It is hardly less:
+  a flat area is taken for something else, and so are the ends of a piece that do not fill a block.
+- **Bounds**: `MAX_RUNS` runs of each kind for each thread. JPEG data beyond it is counted and not
+  located, and is taken for data that nothing has.
+- A search that goes on from an earlier run sweeps nothing, and gives no balance.
+
 ## Spec: the content of a deleted file
 
 Metadata names the pieces of a file, and what of them is its content follows from the same rules
@@ -125,8 +144,9 @@ of the surface has already put it in the manifest.
   part ended. Otherwise the file ends there.
 - A file also ends where writing did, which is its valid size. A compressed file ends before its
   first unit with a hole in it, because that is how a unit with compressed bytes is told.
-- **What is in use** are the clusters of the records in use, up to where each of those files was
-  written. `$Bitmap` lists them as well, but a later format can have written over it, and noise in its
+- **What is in use** are the records in use and the clusters of each, up to where its file was
+  written. The rest of the `$MFT` is not, because the record of a deleted file can hold its content.
+  `$Bitmap` lists the clusters as well, but a later format can have written over it, and noise in its
   place would cut files at random.
 - **Orphaned records** are those outside the `$MFT` and the mirror of the volume they lie in. After
   a format the new `$MFT` is elsewhere and the old records stay where they were. They are resolved
@@ -246,7 +266,7 @@ of the surface has already put it in the manifest.
   - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
     table. FAT32 clears the chain.
   - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
-    size takes from the first on. None of them is given to a deleted one.
+    size takes from the first on. None of them is given to a deleted one. They are what is in use.
   - What is on record holds up to the first cluster that was given to another file, or up to where
     the chain comes back to a cluster of its own. When the first cluster itself is in use, the
     deletion was cut short if all of them are and no file that exists has any. Otherwise the entry
@@ -477,8 +497,10 @@ because excluding a block wrongly loses a recovery while including one wrongly o
 time:
 
 - Shannon entropy over the block; byte-histogram chi-square distance to reference profiles.
-- JPEG-stream detector: frequency of `0xFF 0x00` stuffing, absence of forbidden marker bytes,
-  RST cadence.
+- JPEG-stream detector: at least one `0xFF 0x00` pair, at least four in five of the `0xFF` bytes
+  escaped or of restart markers in order, and an entropy of 6 bits or more. A smooth area has few
+  `0xFF` and repeats itself, so asking for more of either misses skies and walls. Other compressed
+  data has about sixteen `0xFF` in 4 KiB, and nothing follows them in any order.
 - zlib/deflate detector: header check bytes, plausible Huffman block structure at offset 0.
 - Output: block class ∈ {jpeg-stream, deflate, text/sparse, other-high-entropy, low-entropy} with
   a score. Classes gate which blocks enter reassembly graphs.

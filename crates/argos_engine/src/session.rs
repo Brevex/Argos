@@ -19,8 +19,9 @@ use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
 
 /// Bytes read per chunk by default: large enough for the sequential reads
-/// spinning disks are fast at, small enough to queue and to stop between.
-const DEFAULT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// spinning disks are fast at, and small enough to stop between and for several
+/// workers to have one each within [`MAX_INFLIGHT_BYTES`].
+const DEFAULT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Smallest chunk a scan may use. It has to exceed the overlap by far, or the
 /// sweep reads more than it advances.

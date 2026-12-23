@@ -1,9 +1,10 @@
 //! Reading the medium once, and validating what looked like an image.
 //!
-//! The sweep detects everything a buffer alone can show: image signatures and
-//! file system structures. Buffers go back and forth between the reader and the
-//! workers, so their number bounds both memory and how far the reader runs
-//! ahead (`M-MEM-REUSE`, `M-THROUGHPUT`).
+//! The sweep detects everything a buffer alone can show: image signatures, file
+//! system structures, and the blocks that are blank or hold the data of a JPEG.
+//! Buffers go back and forth between the reader and the workers, so their
+//! number bounds both memory and how far the reader runs ahead (`M-MEM-REUSE`,
+//! `M-THROUGHPUT`).
 //!
 //! A signature is not a recovery. Every candidate goes through its format's
 //! state machine, and only one that validates to its end becomes a finding.
@@ -16,20 +17,25 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender};
 
 use super::{Counter, Run, read_exact_at, share_out};
+use crate::carve::blocks::{BLOCK_BYTES, Surface};
 use crate::carve::reassemble::Broken;
 use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
-use crate::session::{ScanEvent, Unit};
+use crate::session::{ScanEvent, Stages, Unit};
 
 /// Bytes two consecutive chunks share, so that what lies across the boundary is
-/// whole in one of them: the larger of what the two detectors need.
-const CHUNK_OVERLAP_BYTES: usize = if WINDOW_OVERLAP_BYTES > SIGNATURE_OVERLAP_BYTES {
-    WINDOW_OVERLAP_BYTES
-} else {
-    SIGNATURE_OVERLAP_BYTES
-};
+/// whole in one of them.
+const CHUNK_OVERLAP_BYTES: usize = WINDOW_OVERLAP_BYTES;
+const _: () = assert!(CHUNK_OVERLAP_BYTES >= SIGNATURE_OVERLAP_BYTES);
+const _: () = assert!(CHUNK_OVERLAP_BYTES >= BLOCK_BYTES);
+
+/// Bytes of a chunk that every detector looks at before any of them goes on.
+///
+/// As many fit the cache of one processor, so they come out of memory once and
+/// not once for each detector, which is most of what looking at them costs.
+const PART_BYTES: usize = 128 * 1024;
 
 /// Bytes read at a time when a whole chunk fails to read, so that damage is
 /// reported at this size and not at a chunk's.
@@ -53,8 +59,24 @@ struct Chunk {
 pub(super) struct Swept {
     pub(super) candidates: Vec<Candidate>,
     pub(super) residue: volumes::Sweep,
+    pub(super) surface: Surface,
     /// Whether a detector hit its cap and stopped collecting.
     pub(super) truncated: bool,
+}
+
+impl Swept {
+    /// Adds what `part` of the medium, which begins at `start`, shows of what
+    /// the `stages` of the run need.
+    fn look_at(&mut self, part: &[u8], start: ByteOffset, detector: &Detector, stages: Stages) {
+        if stages.carving {
+            let candidates = &mut self.candidates;
+            self.truncated |= !detector.hits_in(part, start, MAX_CANDIDATES_PER_WORKER, candidates);
+        }
+        if stages.filesystem {
+            self.truncated |= !volumes::scan_window(part, start, &mut self.residue);
+        }
+        self.surface.scan(part, start);
+    }
 }
 
 impl<V: Read + Seek + Send> Run<'_, V> {
@@ -87,17 +109,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                         if control.is_cancelled() {
                             break;
                         }
-                        if stages.carving {
-                            found.truncated |= !detector.hits_in(
-                                &buf,
-                                start,
-                                MAX_CANDIDATES_PER_WORKER,
-                                &mut found.candidates,
-                            );
-                        }
-                        if stages.filesystem {
-                            found.truncated |=
-                                !volumes::scan_window(&buf, start, &mut found.residue);
+                        for from in (0..buf.len()).step_by(PART_BYTES) {
+                            let end = buf.len().min(from + PART_BYTES + CHUNK_OVERLAP_BYTES);
+                            let part = &buf[from..end];
+                            let start = ByteOffset::new(start.get() + from as u64);
+                            found.look_at(part, start, &detector, stages);
                         }
                         // A closed pool means that the reader is gone.
                         if recycle.send(buf).is_err() {
@@ -123,6 +139,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     .unwrap_or_else(|bug| panic::resume_unwind(bug));
                 all.candidates.extend(found.candidates);
                 all.residue.merge(found.residue);
+                all.surface.merge(found.surface);
                 all.truncated |= found.truncated;
             }
             all
@@ -131,6 +148,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         swept.candidates.sort_unstable();
         swept.candidates.dedup();
         swept.residue.normalize();
+        swept.surface.normalize();
         if swept.truncated {
             self.report.coverage.ceilings.insert(Ceiling::Detection);
         }

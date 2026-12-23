@@ -7,10 +7,15 @@
 //! A class is a hint and decides no recovery: what the search assembles still
 //! has to pass the real decoder.
 //!
-//! This runs over every byte of the medium, so it makes one pass over a block,
-//! allocates nothing and computes with integers.
+//! [`Surface`] asks a simpler question of every block of the medium: which are
+//! blank, and which hold the data of a JPEG. What of the latter belongs to
+//! nothing is what a scan can have missed.
+//!
+//! Both run over every byte of the medium, so they make one pass over a block,
+//! allocate nothing for it and compute with integers.
 
 use super::jpeg;
+use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
 /// Bytes per classified block: 4 KiB is the smallest cluster in ordinary use,
 /// so a fragment begins and ends on a multiple of it.
@@ -27,12 +32,22 @@ const HIGH_ENTROPY_BITS: f32 = 7.0;
 /// Entropy at or below which a block is treated as sparse or padding.
 const LOW_ENTROPY_BITS: f32 = 2.0;
 
+/// Entropy, in bits per byte, from which a block counts as the data of a JPEG
+/// when its `0xFF` bytes say so. A sky or a wall repeats itself, and measures
+/// less than other compressed data.
+///
+/// With this and the next two limits, no block is missed of a photograph with
+/// the noise of a sensor and a quality of 85 or more, among 106,000. Of 77,830
+/// blocks of the files of a Linux system, 23 pass.
+const JPEG_ENTROPY_BITS: f32 = 6.0;
+
 /// Fewest `FF 00` pairs in a block of JPEG data.
 ///
-/// A scan has to escape every `0xFF`, which comes about once in 256 bytes of
-/// compressed data, so 4 KiB of it hold about sixteen pairs. Asking for several
-/// keeps other data of high entropy out.
-const MIN_STUFFING_PER_BLOCK: u32 = 4;
+/// A scan has to escape every `0xFF`. In 4 KiB of it there are about sixteen,
+/// and in a smooth area only a few. One is enough: other compressed data has as
+/// many `0xFF`, and a zero behind all of them happens in one block of a hundred
+/// million.
+const MIN_STUFFING_PER_BLOCK: u32 = 1;
 
 /// Percentage of the `0xFF` bytes that must be followed by `0x00` or a restart
 /// marker. Inside a scan all of them are.
@@ -108,6 +123,95 @@ impl Default for BlockProfile {
     }
 }
 
+/// Where a medium is blank and where it holds the data of a JPEG, in blocks of
+/// [`BLOCK_BYTES`] counted from its start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Surface {
+    /// Blocks with one value throughout: never written, or erased.
+    pub blank: Vec<ByteRange>,
+    /// Blocks with the data of a JPEG, whole or not.
+    pub jpeg: Vec<ByteRange>,
+    /// Bytes of such data for which there was no room in the list.
+    pub unlisted: u64,
+}
+
+impl Surface {
+    /// Most runs of each kind that one thread keeps, in 8 MB
+    /// (`A-BOUNDED-ALLOC`). A disk of 1 TB full of photographs has about as
+    /// many runs as it has photographs, and they are shared out.
+    const MAX_RUNS: usize = 1 << 19;
+
+    /// Adds every block that lies whole in `window`, which begins at `start`.
+    /// So no block is lost when consecutive windows share [`BLOCK_BYTES`].
+    pub fn scan(&mut self, window: &[u8], start: ByteOffset) {
+        let start = start.get();
+        let first = usize::try_from(start.wrapping_neg() % BLOCK_BYTES as u64).unwrap_or(0);
+        let blocks = window.get(first..).unwrap_or_default().as_chunks().0;
+        let places = (start.saturating_add(first as u64)..).step_by(BLOCK_BYTES);
+        for (at, block) in places.zip(blocks) {
+            let is_blank = is_blank(block);
+            if !is_blank && !is_jpeg_data(block) {
+                continue;
+            }
+            let runs = if is_blank {
+                &mut self.blank
+            } else {
+                &mut self.jpeg
+            };
+            if runs.len() < Self::MAX_RUNS {
+                push_joined(runs, at, BLOCK_BYTES as u64);
+            } else if !is_blank {
+                self.unlisted += BLOCK_BYTES as u64;
+            }
+        }
+    }
+
+    /// Adds what other windows held. [`Surface::normalize`] follows the last
+    /// one.
+    pub fn merge(&mut self, other: Self) {
+        self.blank.extend(other.blank);
+        self.jpeg.extend(other.jpeg);
+        self.unlisted += other.unlisted;
+    }
+
+    /// Puts both lists in the order of the medium, each block in them once.
+    pub fn normalize(&mut self) {
+        join_runs(&mut self.blank);
+        join_runs(&mut self.jpeg);
+    }
+}
+
+/// Whether a block holds one value throughout.
+fn is_blank(block: &[u8; BLOCK_BYTES]) -> bool {
+    block[1..] == block[..BLOCK_BYTES - 1]
+}
+
+/// Whether [`classify`] says [`BlockClass::JpegStream`]. The cheaper questions
+/// come first, because nearly every block of a medium fails them.
+fn is_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
+    stuffing(block) >= MIN_STUFFING_PER_BLOCK
+        && jpeg_stream_features(block).is_of_a_scan()
+        && entropy(block) >= JPEG_ENTROPY_BITS
+}
+
+/// How many `FF 00` pairs a block holds.
+fn stuffing(block: &[u8; BLOCK_BYTES]) -> u32 {
+    /// Short enough for a byte to count what is in it, so that the compiler
+    /// counts as many places at once as a register has bytes.
+    const GROUP_BYTES: usize = 128;
+
+    let groups = block
+        .chunks(GROUP_BYTES)
+        .zip(block[1..].chunks(GROUP_BYTES));
+    let counts = groups.map(|(group, after)| {
+        let places = group.iter().zip(after);
+        places.fold(0_u8, |count, (&byte, &next)| {
+            count + u8::from(byte == 0xFF && next == 0)
+        })
+    });
+    counts.map(u32::from).sum()
+}
+
 /// Classifies one block. One shorter than `MIN_BLOCK_BYTES` has too little in
 /// it to measure and is [`BlockClass::LowEntropy`], with a score of zero.
 #[must_use]
@@ -116,19 +220,10 @@ pub fn classify(block: &[u8]) -> BlockProfile {
         return BlockProfile::default();
     }
 
-    let mut histogram = [0_u32; 256];
-    for &byte in block {
-        histogram[usize::from(byte)] += 1;
-    }
-    let entropy = shannon_entropy(&histogram, block.len());
+    let entropy = entropy(block);
     let jpeg = jpeg_stream_features(block);
 
-    // What no other data of high entropy has: every `0xFF` escaped, and restart
-    // markers in order.
-    if entropy >= HIGH_ENTROPY_BITS
-        && jpeg.stuffing >= MIN_STUFFING_PER_BLOCK
-        && jpeg.legal_percent() >= MIN_LEGAL_FF_PERCENT
-    {
+    if entropy >= JPEG_ENTROPY_BITS && jpeg.is_of_a_scan() {
         return BlockProfile {
             class: BlockClass::JpegStream,
             score: confidence_from(jpeg.legal_percent()),
@@ -164,18 +259,19 @@ pub fn classify(block: &[u8]) -> BlockProfile {
     }
 }
 
-/// Shannon entropy of a byte histogram, in bits per byte.
-fn shannon_entropy(histogram: &[u32; 256], len: usize) -> f32 {
-    if len == 0 {
-        return 0.0;
+/// Shannon entropy of `block`, in bits per byte.
+fn entropy(block: &[u8]) -> f32 {
+    let mut histogram = [0_u32; 256];
+    for &byte in block {
+        histogram[usize::from(byte)] += 1;
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "entropy is a heuristic score; f32 precision is far beyond what it needs"
     )]
-    let total = len as f32;
+    let total = block.len() as f32;
     let mut entropy = 0.0_f32;
-    for &count in histogram {
+    for count in histogram {
         if count == 0 {
             continue;
         }
@@ -215,6 +311,12 @@ struct JpegFeatures {
 }
 
 impl JpegFeatures {
+    /// Whether the block is of a scan: every `0xFF` escaped, and restart markers
+    /// in order.
+    fn is_of_a_scan(&self) -> bool {
+        self.stuffing >= MIN_STUFFING_PER_BLOCK && self.legal_percent() >= MIN_LEGAL_FF_PERCENT
+    }
+
     /// Percentage of `0xFF` bytes that a scan would accept.
     fn legal_percent(&self) -> u32 {
         let legal = self.stuffing.saturating_add(self.restarts);
@@ -238,18 +340,14 @@ fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
     // so its first marker sets the phase.
     let mut expected: Option<u8> = None;
 
-    let mut index = 0_usize;
-    while index + 1 < block.len() {
-        if block[index] != 0xFF {
-            index += 1;
-            continue;
-        }
-        let next = block[index + 1];
+    let mut from = 0_usize;
+    while let Some(ahead) = memchr::memchr(0xFF, &block[from..]) {
+        let Some(&next) = block.get(from + ahead + 1) else {
+            break;
+        };
+        from += ahead + 2;
         match next {
-            0x00 => {
-                features.stuffing += 1;
-                index += 2;
-            }
+            0x00 => features.stuffing += 1,
             // RST0..RST7. Source: T.81 Table B.1.
             jpeg::RST0..=jpeg::RST7 => {
                 let marker = next - jpeg::RST0;
@@ -259,14 +357,10 @@ fn jpeg_stream_features(block: &[u8]) -> JpegFeatures {
                     Some(_) => features.illegal += 1,
                 }
                 expected = Some((marker + 1) % 8);
-                index += 2;
             }
             // A fill byte before another marker is legal; keep scanning from it.
-            0xFF => index += 1,
-            _ => {
-                features.illegal += 1;
-                index += 2;
-            }
+            0xFF => from -= 1,
+            _ => features.illegal += 1,
         }
     }
     features

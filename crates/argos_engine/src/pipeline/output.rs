@@ -4,12 +4,17 @@
 //! bytes hashed. One that does not fit is read twice, and the second read must
 //! repeat the first, or the scan ends with [`ScanError::unstable_medium`].
 //!
+//! Once it is known which bytes came back, those that were swept are balanced:
+//! what looks like the data of a JPEG and belongs to nothing is what a scan can
+//! have missed.
+//!
 //! A thread of its own works out what describes an artifact, its preview and
 //! its label, from bytes the sink has already taken. They come back as an
 //! [`Annotation`], and no decision here reads one (`A-TRIAGE-NOT-VERDICT`).
 
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek};
+use std::ops::Range;
 use std::{mem, thread};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -21,10 +26,10 @@ use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
 use crate::finding::{
-    self, Artifact, ArtifactSink, Capture, Digest, Finding, Format, PixelImage, Stage,
-    clears_floor, over_white,
+    self, Artifact, ArtifactSink, ByteRange, Capture, Digest, Finding, Format, PixelImage, Spans,
+    Stage, clears_floor, over_white,
 };
-use crate::manifest::TriageRun;
+use crate::manifest::{Balance, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 
@@ -63,7 +68,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         });
 
         let config = self.config;
-        thread::scope(|scope| {
+        let recovered = thread::scope(|scope| {
             // One artifact waits beside the one being looked at: the thread
             // stays busy, and memory stays bounded (`A-BOUNDED-ALLOC`).
             let (jobs, queue) = crossbeam_channel::bounded(1);
@@ -84,6 +89,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 whole: Vec::new(),
                 spare: Vec::new(),
                 stored_bytes: 0,
+                recovered: Spans::default(),
                 evidence: Vec::new(),
             };
             let mut done = 0_u64;
@@ -102,9 +108,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     total,
                 });
             }
-            writer.finish();
-            Ok(())
+            Ok::<_, ScanError>(writer.finish())
         })?;
+        self.report.coverage.balance = self.balance(&recovered);
 
         if config.triage {
             let rows = &self.report.annotations;
@@ -117,6 +123,42 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             findings: self.report.artifacts,
         });
         Ok(())
+    }
+
+    /// What the bytes that were swept are, of which some were `recovered`.
+    fn balance(&self, recovered: &Spans) -> Option<Balance> {
+        let surface = self.surface.as_ref()?;
+        let len = |run: Range<u64>| run.end - run.start;
+        let swept = self.report.coverage.bytes_swept;
+        let start = self.range.start.get();
+        let mut owned = Spans::default();
+        let mut claim = |run: Range<u64>| -> u64 {
+            let run = run.start.max(start)..run.end.min(start.saturating_add(swept));
+            let new = owned.outside(run.clone()).map(len).sum();
+            owned.add(run);
+            new
+        };
+        let unreadable = self.report.unreadable.iter();
+        let unreadable = unreadable.map(|&run| claim(run.into())).sum();
+        let recovered = recovered.runs().map(&mut claim).sum();
+        let in_use = self.in_use.runs().map(&mut claim).sum();
+
+        let free = |runs: &[ByteRange]| -> u64 {
+            let runs = runs.iter().flat_map(|&run| owned.outside(run));
+            runs.map(len).sum()
+        };
+        let blank = free(&surface.blank);
+        let orphaned_jpeg = free(&surface.jpeg).saturating_add(surface.unlisted);
+        let known = [unreadable, recovered, in_use, blank, orphaned_jpeg];
+        let known = known.into_iter().fold(0, u64::saturating_add);
+        Some(Balance {
+            unreadable,
+            recovered,
+            in_use,
+            blank,
+            orphaned_jpeg,
+            other: swept.saturating_sub(known),
+        })
     }
 }
 
@@ -141,6 +183,8 @@ struct Writer<'a, V, S> {
     spare: Vec<Vec<u8>>,
     /// Bytes handed to the sink so far.
     stored_bytes: u64,
+    /// Where the findings lie that could be read back, stored or not.
+    recovered: Spans,
     /// Where each stored artifact starts and what is known about it, one for
     /// each of the report's annotations.
     evidence: Vec<(u64, Evidence)>,
@@ -170,6 +214,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             coverage.unrecoverable += 1;
             return Ok(());
         };
+        self.recovered.extend(finding.extents.iter().copied());
         if !self.seen.insert(sha256) {
             coverage.duplicates += 1;
             return Ok(());
@@ -269,8 +314,8 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
     /// Waits for what is still being described, then gives every artifact its
     /// standing. It depends on the artifacts around it, so it is known only
-    /// now.
-    fn finish(mut self) {
+    /// now. Returns where the medium held what was recovered.
+    fn finish(mut self) -> Spans {
         if self.jobs.take().is_some() {
             while let Ok(described) = self.described.recv() {
                 self.take_in(described);
@@ -281,6 +326,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             row.same_size_neighbours = evidence.same_size_neighbours;
             row.standing = triage::standing(evidence);
         }
+        self.recovered
     }
 }
 

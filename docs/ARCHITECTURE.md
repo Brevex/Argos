@@ -25,7 +25,9 @@ other: the `argos` program joins them.
    in what it read for the signatures of images
    ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
    file systems, earlier ones included
-   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)).
+   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)). They also note
+   where it is blank and where it holds the data of a JPEG
+   ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
 3. **File systems.** Each volume is asked for the files it has deleted
    ([fs/](../crates/argos_engine/src/fs)). This is the best evidence there is:
    it gives the name, the dates and every piece of the file.
@@ -42,7 +44,9 @@ other: the `argos` program joins them.
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
    [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
    in `manifest.json`
-   ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
+   ([manifest.rs](../crates/argos_engine/src/manifest.rs)). A balance there says
+   what every byte of the disk is. The JPEG data in it that belongs to nothing
+   is what can be left of pictures that did not come back.
 
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. Their code is beside it in

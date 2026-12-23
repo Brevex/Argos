@@ -109,6 +109,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let (mut found, contradicted) = settle(claims);
         coverage.metadata_unconfirmed += contradicted;
         self.name_from_index_slack(sweep, &volumes, &mut found);
+        for located in volumes {
+            if located.volume.origin == Origin::Current {
+                self.in_use.unite(located.in_use);
+            }
+        }
         found
     }
 
@@ -246,10 +251,7 @@ impl Located {
                 fs.recover_deleted(view, &deletions)
             }
             Reader::Ext4(fs) => fs.recover_deleted(view),
-            Reader::Fat(fs) => Files {
-                deleted: fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
-                in_use: Spans::default(),
-            },
+            Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
             Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects),
             Reader::Btrfs(fs) => fs.recover_deleted(view),
         }

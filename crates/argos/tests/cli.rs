@@ -472,6 +472,7 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     assert_eq!(read(second.join("000000.jpg")), photograph);
     let manifest = manifest_of(&second);
     assert_eq!(manifest["coverage"]["bytes_swept"], 0);
+    assert_eq!(manifest["coverage"]["balance"], Value::Null);
     let record = &artifacts(&manifest)[0];
     assert_eq!(record["confidence"], "reassembled");
     assert_eq!(record["extents"].as_array().map(Vec::len), Some(2));

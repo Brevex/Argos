@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::iter;
 use std::mem;
 use std::ops::Range;
 use std::time::SystemTime;
@@ -117,6 +118,28 @@ impl From<ByteRange> for Range<u64> {
     }
 }
 
+/// Adds the `len` bytes at `at` to `runs`, and to the last of them when they
+/// begin where that ends.
+pub(crate) fn push_joined(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
+    match runs.last_mut() {
+        Some(last) if last.end_saturating().get() == at => last.len += len,
+        _ => runs.push(ByteRange::new(ByteOffset::new(at), len)),
+    }
+}
+
+/// Puts `runs` in the order of the medium, and makes one of those that touch.
+pub(crate) fn join_runs(runs: &mut Vec<ByteRange>) {
+    runs.sort_unstable();
+    runs.dedup_by(|next, last| {
+        let touch = next.start <= last.end_saturating();
+        if touch {
+            let end = last.end_saturating().max(next.end_saturating());
+            last.len = end.get() - last.start.get();
+        }
+        touch
+    });
+}
+
 /// A set of positions, as runs that neither overlap nor touch.
 ///
 /// They count bytes of a medium or clusters of a volume. A question takes
@@ -170,6 +193,17 @@ impl Spans {
         self.add(run);
     }
 
+    /// Adds what is in `other`.
+    pub(crate) fn unite(&mut self, other: Self) {
+        if self.0.is_empty() {
+            *self = other;
+        } else {
+            for (start, end) in other.0 {
+                self.add(start..end);
+            }
+        }
+    }
+
     /// `extents` up to the first byte that is in the set.
     pub(crate) fn before(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
         let mut free = Vec::with_capacity(extents.len());
@@ -184,6 +218,21 @@ impl Spans {
             }
         }
         free
+    }
+
+    /// The runs of the set, in order.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = Range<u64>> {
+        self.0.iter().map(|(&start, &end)| start..end)
+    }
+
+    /// The parts of `run` that are not in the set, in order.
+    pub(crate) fn outside(&self, run: impl Into<Range<u64>>) -> impl Iterator<Item = Range<u64>> {
+        let Range { start: mut at, end } = run.into();
+        iter::from_fn(move || {
+            let from = self.first_out(at);
+            at = self.first_in(from).min(end);
+            (from < end).then_some(from..at)
+        })
     }
 
     /// The first position from `from` on that is in the set.
@@ -1000,7 +1049,10 @@ fn drop_parts(findings: &mut Vec<Finding>) {
 mod tests {
     use std::time::Instant;
 
-    use super::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate};
+    use super::{
+        ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate, join_runs,
+        push_joined,
+    };
 
     /// Merges findings the way a scan does.
     fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
@@ -1045,6 +1097,44 @@ mod tests {
             }
         }
         assert_eq!(spans.0.len(), 2, "runs that touch are one");
+
+        for (start, end) in [(0, 90), (15, 45), (45, 75), (5, 10), (50, 70), (7, 7)] {
+            let parts: Vec<u64> = spans.outside(start..end).flatten().collect();
+            let free: Vec<u64> = (start..end).filter(|at| !held(at)).collect();
+            assert_eq!(parts, free, "{start}..{end}");
+        }
+    }
+
+    #[test]
+    fn two_sets_of_spans_make_the_one_with_both() {
+        let set = |runs: &[(u64, u64)]| {
+            let mut spans = Spans::default();
+            for &(start, end) in runs {
+                spans.add(start..end);
+            }
+            spans
+        };
+        let (left, right) = ([(10, 20), (40, 50)], [(0, 5), (15, 40)]);
+        for (first, second) in [(left, right), (right, left)] {
+            let mut both = set(&first);
+            both.unite(set(&second));
+            assert!(both.runs().eq([0..5, 10..50]), "{both:?}");
+        }
+        let mut both = Spans::default();
+        both.unite(set(&left));
+        assert!(both.runs().eq([10..20, 40..50]), "{both:?}");
+    }
+
+    #[test]
+    fn runs_that_touch_or_overlap_become_one() {
+        let run = |start, len| ByteRange::new(ByteOffset::new(start), len);
+        let mut runs = vec![run(40, 10), run(0, 10), run(10, 5), run(42, 3), run(12, 8)];
+        join_runs(&mut runs);
+        assert_eq!(runs, [run(0, 20), run(40, 10)]);
+
+        push_joined(&mut runs, 50, 5);
+        push_joined(&mut runs, 60, 5);
+        assert_eq!(runs, [run(0, 20), run(40, 15), run(60, 5)]);
     }
 
     #[test]

@@ -481,6 +481,20 @@ fn a_block_is_classified_by_what_it_could_hold() {
     let filler = Disk::filled(BLOCK).into_bytes();
     assert_ne!(classify(&filler).class, BlockClass::JpegStream);
 
+    // A smooth area has few bytes that a scan escapes, and one says what it is.
+    let noise = Disk::noisy(BLOCK, 0xF00D_BEEF).into_bytes();
+    let without: Vec<u8> = noise.iter().map(|byte| (*byte).min(0xFE)).collect();
+    let followed_by = |next| {
+        let mut block = without.clone();
+        block[100..102].copy_from_slice(&[0xFF, next]);
+        classify(&block).class
+    };
+    assert_eq!(followed_by(0x00), BlockClass::JpegStream);
+    assert_eq!(followed_by(0x01), BlockClass::HighEntropy);
+    for other in [&noise, &without] {
+        assert_eq!(classify(other).class, BlockClass::HighEntropy);
+    }
+
     let short = classify(&[0xFF, 0x00, 0xFF, 0x00]);
     assert!(!short.class.can_hold_image_data());
     assert!(short.score.abs() < f32::EPSILON, "{short:?}");

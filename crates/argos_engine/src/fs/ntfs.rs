@@ -266,7 +266,7 @@ impl Ntfs {
         part == own || read().is_some_and(|part| record.absorb(part, own))
     }
 
-    /// Every file the `$MFT` marks deleted, and the clusters of the others.
+    /// Every file the `$MFT` marks deleted, and what the others have.
     /// Those that one of `deletions` is about, which are what
     /// [`Ntfs::change_journal`] returns, say when it was.
     pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, deletions: &[UsnDeletion]) -> Files {
@@ -275,15 +275,20 @@ impl Ntfs {
             .iter()
             .map(|deletion| (deletion.record, deletion))
             .collect();
+        let record_bytes = self.record_bytes as u64;
         let mut files = Files::default();
         self.each_file(src, CONTENT, |number, record| {
-            // What a record holds itself lies in the clusters of the table.
-            if !record.is_deleted
-                && number != TABLE_RECORD
-                && let Content::Clusters(stream) = &record.content
-            {
-                let held = stream.pieces(self, stream.written).into_iter();
-                files.in_use.extend(held.map(|(_, piece)| piece));
+            // A record can hold the content of its file itself. So of the table
+            // only the records of the others are in use.
+            if !record.is_deleted {
+                let own = ByteRange::new(ByteOffset::new(record.position), record_bytes);
+                files.in_use.extend([own]);
+                if number != TABLE_RECORD
+                    && let Content::Clusters(stream) = &record.content
+                {
+                    let held = stream.pieces(self, stream.written).into_iter();
+                    files.in_use.extend(held.map(|(_, piece)| piece));
+                }
             }
             if record.is_deleted && record.is_of_a_file() {
                 let deletion = last.get(&number);
@@ -358,16 +363,10 @@ impl Ntfs {
         let mirror = self.cluster_at(self.tables[1]);
         let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
         let table: Spans = self.mft.iter().copied().chain(mirror).collect();
-        let mut outside = Vec::new();
-        let Range { start: mut at, end } = range.into();
-        while at < end {
-            let from = table.first_out(at).min(end);
-            at = table.first_in(from).min(end);
-            if from < at {
-                outside.push(ByteRange::new(ByteOffset::new(from), at - from));
-            }
-        }
+        let outside = table.outside(range);
         outside
+            .map(|part| ByteRange::new(ByteOffset::new(part.start), part.end - part.start))
+            .collect()
     }
 
     /// The deletions this volume's change journal recorded, the oldest first;

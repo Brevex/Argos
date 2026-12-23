@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ScanError;
+use crate::carve::blocks::Surface;
 use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
@@ -40,6 +41,10 @@ struct Run<'a, V> {
     medium_len: u64,
     /// The bytes this scan covers.
     range: ByteRange,
+    /// What the blocks of the medium look like, when this run swept it.
+    surface: Option<Surface>,
+    /// Bytes that the files of the volumes of today have.
+    in_use: Spans,
     report: ScanReport,
     findings: Vec<Finding>,
 }
@@ -75,6 +80,8 @@ where
         range: config.range_within(medium.len),
         medium_len: medium.len,
         views: medium.views,
+        surface: None,
+        in_use: Spans::default(),
         report: ScanReport::default(),
         findings: Vec::new(),
     };
@@ -88,6 +95,7 @@ where
         if config.stages.carving {
             run.validate(&swept.candidates);
         }
+        run.surface = Some(swept.surface);
     }
     run.reassemble();
     run.write(sink)?;

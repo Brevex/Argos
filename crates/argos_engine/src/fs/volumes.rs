@@ -15,7 +15,7 @@ use super::ext4::Ext4;
 use super::fat::{self, Fat};
 use super::ntfs::{self, Ntfs};
 use super::{FsKind, SECTOR, apfs, btrfs, read_at, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange};
+use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
 /// Most entries a GPT may state, and the largest each may be. The specification
 /// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).
@@ -197,15 +197,7 @@ impl Sweep {
             &mut self.fat_folders,
             &mut self.apfs_objects,
         ] {
-            regions.sort_unstable();
-            regions.dedup_by(|next, last| {
-                let touch = next.start <= last.end_saturating();
-                if touch {
-                    let end = last.end_saturating().max(next.end_saturating());
-                    last.len = end.get() - last.start.get();
-                }
-                touch
-            });
+            join_runs(regions);
         }
     }
 }
@@ -243,14 +235,6 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         }
     }
     true
-}
-
-/// Adds `len` bytes at `at`, to the last region when they begin where that ends.
-pub(super) fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
-    match regions.last_mut() {
-        Some(last) if last.end_saturating().get() == at => last.len += len,
-        _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),
-    }
 }
 
 /// The anchor that `raw`, which lies at `at`, begins with.

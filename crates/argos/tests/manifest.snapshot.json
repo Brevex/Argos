@@ -223,6 +223,14 @@
   ],
   "coverage": {
     "attributed_residue": 0,
+    "balance": {
+      "blank": 0,
+      "in_use": 0,
+      "orphaned_jpeg": 0,
+      "other": 8262923,
+      "recovered": 125685,
+      "unreadable": 0
+    },
     "bytes_swept": 8388608,
     "dropped_unreadable": 0,
     "duplicates": 0,

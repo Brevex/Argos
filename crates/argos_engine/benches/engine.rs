@@ -8,7 +8,8 @@
 
 use std::io::Cursor;
 
-use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, reassemble};
+use argos_engine::carve::blocks::{self, Surface};
+use argos_engine::carve::{self, Detector, Scratch, Verdict, reassemble};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{self, Disk, Slice, noisy_png, photo_jpeg, sample};
@@ -77,6 +78,14 @@ fn surface_passes(c: &mut Criterion) {
         b.iter(|| {
             let mut found = Sweep::default();
             volumes::scan_window(&surface, ByteOffset::new(0), &mut found);
+            found
+        });
+    });
+
+    group.bench_function("blank and JPEG blocks", |b| {
+        b.iter(|| {
+            let mut found = Surface::default();
+            found.scan(&surface, ByteOffset::new(0));
             found
         });
     });

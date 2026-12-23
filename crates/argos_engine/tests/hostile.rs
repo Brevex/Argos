@@ -29,6 +29,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use argos_engine::carve::blocks::{BlockClass, Surface};
 use argos_engine::carve::graft::Reference;
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
@@ -266,6 +267,7 @@ fn read_fat(medium: &[u8]) {
         let files = volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
             extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
         });
+        let files = files.deleted;
         check_files(&files, medium);
         for file in &files {
             let mut seen = Spans::default();
@@ -601,6 +603,53 @@ fn read_block(block: &[u8]) {
     let profile = blocks::classify(block);
     assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
     assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
+}
+
+/// What a medium looks like is the same however it was read, and a block of it
+/// is what a look at that block alone says.
+fn read_surface(medium: &[u8]) {
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    // The medium goes on in front of what is given, and not by whole blocks.
+    let start = 5 * BLOCK - 700;
+    let mut whole = Surface::default();
+    whole.scan(medium, ByteOffset::new(start as u64));
+    let mut parts = Surface::default();
+    for from in (0..medium.len()).step_by(3 * BLOCK + 512).rev() {
+        let end = medium.len().min(from + 4 * BLOCK + 512);
+        let mut part = Surface::default();
+        part.scan(&medium[from..end], ByteOffset::new((start + from) as u64));
+        parts.merge(part);
+    }
+    parts.normalize();
+    assert_eq!(parts, whole);
+
+    let has = |runs: &[ByteRange], at: usize| {
+        let block = ByteRange::new(ByteOffset::new((start + at) as u64), BLOCK as u64);
+        runs.iter().any(|run| run.contains(block))
+    };
+    let blocks = medium.get(700..).unwrap_or_default().as_chunks::<BLOCK>().0;
+    for (index, block) in blocks.iter().enumerate() {
+        let at = 700 + index * BLOCK;
+        let is_jpeg = blocks::classify(block).class == BlockClass::JpegStream;
+        assert_eq!(has(&whole.jpeg, at), is_jpeg, "{at}");
+        let is_blank = block.iter().all(|byte| *byte == block[0]);
+        assert_eq!(has(&whole.blank, at), is_blank, "{at}");
+    }
+}
+
+#[test]
+fn surfaces_of_anything() {
+    use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
+    // Blocks of a scan, which begin 700 bytes in.
+    let photograph = photo_jpeg(320, 240, 0x51ED_2A11);
+    let restarted = photo_jpeg_with_restarts(320, 240, 0x51ED_2A12, 8);
+    let inputs = [
+        photograph[1000..10_000].to_vec(),
+        restarted[2000..7000].to_vec(),
+        Disk::noisy(5000, 0x2468_ACE0).into_bytes(),
+        [[0; 5000], [0xFF; 5000]].concat(),
+    ];
+    withstands(read_surface, 31, inputs.map(Input::from));
 }
 
 #[test]

@@ -159,9 +159,37 @@ pub struct Coverage {
     /// What the reassembly searches spent, by kind of work.
     #[serde(default)]
     pub reassembly_cost: Cost,
+    /// What became of the bytes that were swept. Absent when none were: a search
+    /// can go on from where an earlier run left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<Balance>,
     /// Limits the run reached, each of which made it look at less.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ceilings: BTreeSet<Ceiling>,
+}
+
+/// What the bytes that a run swept are. Each counts once, as the first of these
+/// that it is, so together they are [`Coverage::bytes_swept`].
+///
+/// It says how much a medium can still have to give: a photograph that was not
+/// recovered is in [`Balance::orphaned_jpeg`], or it is gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Balance {
+    /// The medium refused them.
+    pub unreadable: u64,
+    /// An artifact has them, written or not.
+    pub recovered: u64,
+    /// They are in use today, by what the file systems that were read say. Not
+    /// all that these keep for themselves is here; the rest is `other`.
+    pub in_use: u64,
+    /// They lie in blocks with one value throughout: never written, or erased.
+    pub blank: u64,
+    /// They lie in blocks that hold the data of a JPEG, and nothing above has
+    /// them. Films and documents hold such data too, so this may be more than
+    /// is left of pictures. It is hardly less: only flat areas go unnoticed.
+    pub orphaned_jpeg: u64,
+    /// Anything else.
+    pub other: u64,
 }
 
 /// A limit that, once reached, makes a run look at less than it set out to.

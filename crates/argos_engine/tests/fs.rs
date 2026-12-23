@@ -533,7 +533,7 @@ fn an_ntfs_file_ends_where_its_own_bytes_do() {
 }
 
 #[test]
-fn the_clusters_an_ntfs_file_wrote_are_in_use() {
+fn what_an_ntfs_file_wrote_is_in_use() {
     let cluster = NTFS_CLUSTER as u64;
     let live = NtfsRecord::live;
     let mut volume = NtfsVolume::new(NTFS_VOLUME);
@@ -545,7 +545,7 @@ fn the_clusters_an_ntfs_file_wrote_are_in_use() {
         live("packed.txt")
             .stream("", &[(70, 3), (NTFS_HOLE, 13)], 16 * cluster)
             .compressed(),
-        // Its own record holds it, in the clusters of the `$MFT`.
+        // Its own record holds it.
         live("small.txt").attribute(0x80, &[7; 200]),
         NtfsRecord::deleted("gone.jpg").stream("", &[(80, 2)], 2 * cluster),
     ] {
@@ -555,9 +555,10 @@ fn the_clusters_an_ntfs_file_wrote_are_in_use() {
 
     let used = units_in_use(&ntfs_files(&image), NTFS_CLUSTER, &image);
 
-    // The third is `$Bitmap`, and `$MFTMirr` is the last but one.
+    // The third is `$Bitmap`, and `$MFTMirr` is the last but one. Two clusters
+    // of the `$MFT` begin with the record of a file.
     let mirror = NTFS_VOLUME / NTFS_CLUSTER - 2;
-    assert_eq!(used, [3, 40, 41, 42, 50, 60, 70, 71, 72, mirror]);
+    assert_eq!(used, [3, 4, 10, 40, 41, 42, 50, 60, 70, 71, 72, mirror]);
 }
 
 #[test]
@@ -1571,12 +1572,13 @@ fn from_fat<R: Read + Seek>(
     let begin = pictures.iter().map(|picture| picture.at as u64);
     let images: Vec<ByteOffset> = begin.map(ByteOffset::new).collect();
     let folders = residue(image).fat_folders;
-    volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
+    let files = volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
         let held = held(image, extents);
         let mut bytes = pictures.iter().map(|picture| picture.bytes);
         let whole = bytes.find(|bytes| held.starts_with(bytes))?;
         Some(whole.len() as u64)
-    })
+    });
+    files.deleted
 }
 
 /// What it finds in the volume at the start of `image`.
@@ -1650,6 +1652,32 @@ fn a_deleted_fat_file_has_its_name_its_times_and_its_place() {
                 _ => Confidence::FsMetadata,
             };
             assert_eq!(found.confidence, tier);
+        }
+    }
+}
+
+#[test]
+fn what_is_in_use_in_a_fat_volume_is_what_its_files_have() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let camera = volume.folder(FatVolume::ROOT, "DCIM", 1);
+        let kept = volume.write(camera, "kept.jpg", &content(9000, 1));
+        let gone = volume.write(camera, "gone.jpg", &content(9000, 2));
+        volume.delete(&gone);
+        let image = volume.into_bytes();
+
+        let mut src = Cursor::new(&image);
+        let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("a FAT volume");
+        let files = volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None);
+
+        for extent in expect_extents(&kept.plan) {
+            let end = extent.end_saturating().get();
+            assert!(
+                files.in_use.first_out(extent.start.get()) >= end,
+                "{kind:?}"
+            );
+        }
+        for extent in expect_extents(&gone.plan) {
+            assert!(!files.in_use.overlaps(extent), "{kind:?}");
         }
     }
 }
@@ -2016,9 +2044,9 @@ fn a_fat_volume_is_found_by_either_copy_of_its_boot_sector() {
             let volume = Fat::locate(&mut src, anchor).expect("a FAT volume");
             assert_eq!(volume.kind, kind);
             assert_eq!(volume.volume().range.start.get(), at as u64);
-            let found = volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None);
+            let files = volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None);
             let place = ByteOffset::new((at + file.plan.offset()) as u64);
-            assert_eq!(found[0].extents, [ByteRange::new(place, 9000)]);
+            assert_eq!(files.deleted[0].extents, [ByteRange::new(place, 9000)]);
         }
     }
 }

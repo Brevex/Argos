@@ -12,7 +12,7 @@ use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
-use argos_engine::manifest::Ceiling;
+use argos_engine::manifest::{Balance, Ceiling};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
     Stages, Unit,
@@ -51,7 +51,23 @@ fn scan_through<V: Read + Seek + Send>(
     let medium = Medium::new(views, len as u64).expect("medium");
     let mut sink = Collector::new();
     let report = session.start(medium, &mut sink, &Discard).expect("scan");
+    let coverage = &report.coverage;
+    let balance = coverage.balance.as_ref().expect("a medium was swept");
+    assert_eq!(sum(balance), coverage.bytes_swept, "each byte once");
     (sink.artifacts().to_vec(), report)
+}
+
+/// The bytes that `balance` has under some heading.
+fn sum(balance: &Balance) -> u64 {
+    let Balance {
+        unreadable,
+        recovered,
+        in_use,
+        blank,
+        orphaned_jpeg,
+        other,
+    } = *balance;
+    unreadable + recovered + in_use + blank + orphaned_jpeg + other
 }
 
 fn scan(image: &[u8]) -> (Vec<Collected>, ScanReport) {
@@ -1345,6 +1361,77 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
         artifacts[0].finding.extents[0].start.get(),
         readable_at as u64
     );
+}
+
+/// A medium with some of each thing that a balance tells apart. The numbers are
+/// those of the layout, and no picture ends or begins a block of another kind.
+#[test]
+fn the_balance_says_what_every_byte_of_the_medium_is() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0070);
+    let other = images::photo_jpeg(1024, 768, 0x51ED_2A11_0000_0071);
+    // What follows the picture in its last block, which no JPEG has.
+    let rest = [0xFF, 0x01].repeat((photo.len().next_multiple_of(BLOCK) - photo.len()) / 2);
+    let blocks = photo.len().div_ceil(BLOCK);
+    assert!(blocks < CHUNK / BLOCK, "the photograph fits a chunk");
+
+    // One chunk of table, two of the volume of today, and then one of each.
+    let volume_at = CHUNK;
+    let kept = volumes::FilePlan::new("kept.txt", 20 * BLOCK, 3 * BLOCK);
+    let mut volume = volumes::NtfsVolume::new(2 * CHUNK);
+    let record = volume.hold(volumes::NtfsRecord::live("kept.txt"), &kept);
+    volume.add(record);
+    let sectors = |bytes: usize| u32::try_from(bytes / volumes::SECTOR).expect("a small disk");
+    let table = volumes::mbr(sectors(volume_at), sectors(2 * CHUNK), 0x07);
+    let (damaged, photo_at, copy_at) = (3 * CHUNK, 4 * CHUNK, 5 * CHUNK);
+    let (erased, orphaned, noise) = (6 * CHUNK, 7 * CHUNK, 8 * CHUNK);
+    let image = images::Disk::noisy(9 * CHUNK, 0x51ED_2A11_0000_0072)
+        .with(0, &images::zero_filled(CHUNK))
+        .with(0, &table)
+        .with(volume_at, &volume.into_bytes())
+        .with(damaged, &photo)
+        .with(photo_at, &photo)
+        .with(photo_at + photo.len(), &rest)
+        .with(copy_at, &photo)
+        .with(copy_at + photo.len(), &rest)
+        .with(erased, &vec![0xFF; CHUNK])
+        .with(orphaned, &other[4 * BLOCK..][..5 * BLOCK])
+        .into_bytes();
+
+    let (artifacts, report) = scan_damaged(&image, damaged..damaged + 1);
+
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    let block = BLOCK as u64;
+    // The records of four files, the copy of the first ones, a bit for each of
+    // the 32 clusters, and the file.
+    let in_use = 4 * volumes::NTFS_RECORD as u64 + block + 32 / 8 + 3 * block;
+    // The partition table is not blank, and of the volume neither are the two
+    // boot sectors, the list of clusters, the copy of the first records, the
+    // file and three clusters with records.
+    let blank = (16 - 1) + (32 - 2 - 1 - 1 - 3 - 3) + 16;
+    let expected = Balance {
+        unreadable: CHUNK as u64,
+        recovered: 2 * photo.len() as u64,
+        in_use,
+        blank: blank * block,
+        orphaned_jpeg: 5 * block,
+        other: 0,
+    };
+    let other = (9 * CHUNK) as u64 - sum(&expected);
+    let expected = Balance { other, ..expected };
+    assert_eq!(report.coverage.balance, Some(expected));
+
+    // Asked for less of it, a scan answers for less.
+    let range = ByteOffset::new(orphaned as u64 + 2 * block)..ByteOffset::new(noise as u64);
+    let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+    let config = builder.range(range).build().expect("valid configuration");
+    let (_, report) = scan_with(&image, config);
+    let expected = Balance {
+        orphaned_jpeg: 3 * block,
+        other: (noise - orphaned) as u64 - 5 * block,
+        ..Balance::default()
+    };
+    assert_eq!(report.coverage.balance, Some(expected));
 }
 
 /// Damage is recorded in whole spans, so a bad sector also costs the images
