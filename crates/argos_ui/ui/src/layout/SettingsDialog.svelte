@@ -219,7 +219,7 @@
             <li>
               <div role="radiogroup" aria-label="Theme">
                 {#each loaded as { id, name } (id)}
-                  <label class="theme" class:selected={id === active.id}>
+                  <label class={['theme', { selected: id === active.id }]}>
                     <Radio
                       name="theme"
                       value={id}

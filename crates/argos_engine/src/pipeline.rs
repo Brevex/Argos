@@ -337,7 +337,7 @@ mod tests {
     fn a_tick_speaks_for_a_stage_that_has_not_finished_an_item() {
         let (control, sink) = (Control::default(), Spoken::default());
         let mut counter =
-            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_mins(10));
 
         // Nothing yet: the stage has only just begun and has nothing to add.
         counter.tick();
@@ -376,11 +376,11 @@ mod tests {
     fn time_spent_paused_is_not_taken_from_a_budget() {
         let (control, sink) = (Control::default(), Spoken::default());
         let mut counter =
-            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
-        counter.started -= Duration::from_secs(8 * 60 * 60);
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_mins(10));
+        counter.started -= Duration::from_hours(8);
         assert!(counter.is_out_of_time(), "the premise: hours went by");
 
-        control.pretend_paused_for(Duration::from_secs(8 * 60 * 60 - 60));
+        control.pretend_paused_for(Duration::from_mins(8 * 60 - 1));
         assert!(!counter.is_out_of_time());
         counter.tick();
         let (_, done, _) = sink.last().expect("the tick reported");

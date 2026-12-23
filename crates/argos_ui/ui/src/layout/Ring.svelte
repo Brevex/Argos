@@ -15,6 +15,9 @@
 
   let { label, fraction }: { label: string; fraction: number | null } = $props();
 
+  /** The length of a circle. */
+  const around = (radius: number) => 2 * Math.PI * radius;
+
   /** Measures in the drawing's own units. The size on screen is the window's. */
   const SIZE = 176;
   const CENTRE = SIZE / 2;
@@ -32,25 +35,24 @@
   const OUTER_LINE = RADIUS + BAND / 2 - 0.5;
 
   /** How long the sweep is. Half the arc would look like a change of colour. */
-  const SHEEN = 2 * Math.PI * RADIUS * 0.33;
+  const SHEEN = around(RADIUS) * 0.33;
 
   const uid = $props.id();
 
   const shown = $derived(fraction ?? 0);
   const percent = $derived(fraction === null ? null : percentage(fraction));
-  const filled = $derived(2 * Math.PI * RADIUS * shown);
+  const filled = $derived(around(RADIUS) * shown);
 </script>
 
 {#snippet arc(part: string, radius: number, width: number)}
-  {@const length = 2 * Math.PI * radius}
   <circle
     class={part}
     cx={CENTRE}
     cy={CENTRE}
     r={radius}
     stroke-width={width}
-    stroke-dasharray={length}
-    stroke-dashoffset={length * (1 - shown)}
+    stroke-dasharray={around(radius)}
+    stroke-dashoffset={around(radius) * (1 - shown)}
   />
 {/snippet}
 
@@ -84,7 +86,7 @@
         cy={CENTRE}
         r={RADIUS}
         stroke-width={BAND - 2}
-        stroke-dasharray="{SHEEN} {2 * Math.PI * RADIUS}"
+        stroke-dasharray="{SHEEN} {around(RADIUS)}"
         filter="url(#{uid})"
         style:--sweep-to={SHEEN - filled}
       />

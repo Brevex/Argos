@@ -55,7 +55,7 @@ const MIN_QUEUE_DEPTH: usize = 2;
 /// duration and not a number of decodes, because a decode costs what the image
 /// before it is long: a number that takes seconds with small ones takes hours
 /// with large ones. The report says when it ran out.
-pub const DEFAULT_REASSEMBLY_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+pub const DEFAULT_REASSEMBLY_BUDGET: Duration = Duration::from_hours(2);
 
 /// Smallest long side, in pixels, an artifact is written for by default.
 ///

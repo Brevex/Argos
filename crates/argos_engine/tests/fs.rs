@@ -1640,9 +1640,9 @@ fn a_deleted_fat_file_has_its_name_its_times_and_its_place() {
             assert_eq!(found.name.as_deref(), Some(name), "{kind:?}");
             assert_eq!(found.size, 5000);
             let days = |days: u64| Duration::from_secs(days * 86_400);
-            let noon = UNIX_EPOCH + days(19_358) + Duration::from_secs(12 * 3600);
+            let noon = UNIX_EPOCH + days(19_358) + Duration::from_hours(12);
             assert_eq!(found.timestamps.created, Some(noon));
-            let modified = noon + days(1) + Duration::from_secs(8 * 60);
+            let modified = noon + days(1) + Duration::from_mins(8);
             assert_eq!(found.timestamps.modified, Some(modified));
             // exFAT states that the file was in one piece. FAT32 does not.
             let tier = match kind {
@@ -1709,7 +1709,7 @@ fn fat_times_have_their_hundredths_and_exfat_ones_their_zone() {
         reseal_exfat(&mut image, entry);
         let zoned = times(&image);
         assert_eq!(zoned.created, Some(after(3 * 3_600_000 + 1500)));
-        let ahead = Duration::from_secs(5 * 3600 + 1800);
+        let ahead = Duration::from_mins(5 * 60 + 30);
         assert_eq!(zoned.modified, Some(modified - ahead));
     }
 }

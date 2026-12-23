@@ -22,7 +22,7 @@
   } = $props();
 </script>
 
-<button type="button" class={kind} class:large style:width {...rest}>
+<button type="button" class={[kind, { large }]} style:width {...rest}>
   {@render children()}
 </button>
 

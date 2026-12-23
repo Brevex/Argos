@@ -20,8 +20,8 @@ How the code is organised is on one page, in [docs/ARCHITECTURE.md](docs/ARCHITE
 
 | Dependency | Version       |
 | ---------- | ------------- |
-| Rust       | stable, 1.89+ |
-| Node.js    | 24            |
+| Rust       | stable, 1.94+ |
+| Node.js    | 24+           |
 
 ### Debian, Ubuntu and Mint
 

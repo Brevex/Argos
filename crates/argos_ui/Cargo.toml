@@ -2,7 +2,7 @@
 name = "argos_ui"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 publish = false
 license = "MIT"
 description = "Argos presentation shell"
@@ -17,15 +17,15 @@ description = "Argos presentation shell"
 # (`A-SHELL-NO-DOMAIN`).
 [dependencies]
 argos_ipc = { path = "../argos_ipc" }
-serde_json = "1"
-tauri = { version = "2", features = [] }
+serde_json = "1.0.157"
+tauri = { version = "2.13.1", features = [] }
 # A folder picker and nothing else. It grants the web view no filesystem
 # access: the user chooses a directory, and the path travels as a string that
 # the *engine* then validates and refuses if it would contain the source.
-tauri-plugin-dialog = "2"
+tauri-plugin-dialog = "2.9.0"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [lints.rust]
 missing_debug_implementations = "warn"

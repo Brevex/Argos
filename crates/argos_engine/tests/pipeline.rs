@@ -2034,7 +2034,7 @@ fn a_deadline_bounded_reassembly_reports_against_the_deadline() {
     // The stage ends on its budget, so that is what it reports against. Its
     // steps cost from seconds to more than an hour, the largest first, and
     // their share would run far behind the work done.
-    let budget = std::time::Duration::from_secs(3600);
+    let budget = std::time::Duration::from_hours(1);
     let ((unit, total), seen, _) = reassembly_under(Some(budget));
 
     assert_eq!(
