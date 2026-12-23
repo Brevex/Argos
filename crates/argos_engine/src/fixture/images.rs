@@ -91,9 +91,9 @@ impl Jpeg {
         self
     }
 
-    /// Leaves out the tables its data is coded with, as the frames of a video
-    /// do, which have them in common. Its markers are in order and its frame
-    /// has a size, but alone it cannot be decoded.
+    /// Leaves out the tables its data is coded with, and names none that a
+    /// decoder may know from the standard. Its markers are in order and its
+    /// frame has a size, but it cannot be decoded.
     #[must_use]
     pub fn without_tables(mut self) -> Self {
         self.has_tables = false;
@@ -137,7 +137,12 @@ impl Jpeg {
             let tables = out[frame..]
                 .windows(2)
                 .position(|pair| pair == [0xFF, 0xC4]);
-            out.drain(frame + tables.expect("tables behind the frame")..scan);
+            let tables = frame + tables.expect("tables behind the frame");
+            out.drain(tables..scan);
+            // The numbers of its tables, behind the marker, the length, and the
+            // count and number of the components. The standard has two of each
+            // kind to offer (T.81 K.3), which decoders take for 0 and 1.
+            out[tables + 6] = 0x22;
         }
         out
     }
