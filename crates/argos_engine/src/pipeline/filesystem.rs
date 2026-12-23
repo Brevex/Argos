@@ -243,16 +243,7 @@ impl Located {
             Reader::Ext4(fs) => return fs.recover_deleted(view),
             Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
             Reader::Apfs(fs) => fs.recover_deleted(view),
-            // Two ways, and on a used volume the second finds more: the backup
-            // roots go back four generations, while a stale leaf stays on the
-            // medium long after that. Both are compared with the live trees, so
-            // no file that still exists is reported.
-            Reader::Btrfs(fs) => {
-                let live = fs.live(view);
-                let mut files = fs.recover_deleted(view, &live);
-                files.extend(fs.orphan_scan(view, &live, self.volume.range));
-                files
-            }
+            Reader::Btrfs(fs) => return fs.recover_deleted(view),
         };
         Files {
             deleted,

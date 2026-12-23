@@ -34,7 +34,7 @@ use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembl
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::volumes::{
-    self, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
+    self, BtrfsVolume, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
@@ -346,37 +346,41 @@ fn read_btrfs(medium: &[u8]) {
     let Some(volume) = btrfs::Btrfs::locate(src, anchor) else {
         return;
     };
-    let live = volume.live(src);
-    check_files(&volume.recover_deleted(src, &live), medium);
-    let whole = ByteRange::new(START, medium.len() as u64);
-    check_files(&volume.orphan_scan(src, &live, whole), medium);
+    check_files(&volume.recover_deleted(src).deleted, medium);
 }
 
-fn btrfs_volume() -> Vec<u8> {
+/// A btrfs volume with a snapshot, from which a file in two pieces is deleted.
+/// And where its tree blocks lie.
+fn btrfs_volume() -> (Vec<u8>, Vec<usize>) {
     let at = volumes::BTRFS_DATA_AT;
-    volumes::btrfs_volume(
-        at + 32 * 1024,
-        &blank(&[(at, 4096), (at + 16 * 1024, 4096)]),
-    )
+    let mut volume = BtrfsVolume::new(at + 32 * 1024);
+    let gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
+    let kept = volume.add(&blank(&[(at + 4096, 4096)]));
+    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept]]);
+    volume.snapshot(256, volumes::BTRFS_FILES);
+    volume.commit();
+    volume.write(volumes::BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    let blocks = volume.blocks().to_vec();
+    (volume.into_bytes(), blocks)
 }
 
 #[test]
 fn btrfs_volumes() {
     let superblock = volumes::BTRFS_SUPERBLOCK_AT;
     let mut seals: Vec<Seal> = vec![(superblock..superblock + 4096, volumes::btrfs_reseal)];
-    for node in (0..5).map(volumes::btrfs_node_offset) {
-        seals.push((node..node + volumes::BTRFS_NODE, volumes::btrfs_reseal));
+    let (bytes, blocks) = btrfs_volume();
+    for &block in &blocks {
+        seals.push((block..block + volumes::BTRFS_NODE, volumes::btrfs_reseal));
     }
-    let volume = Input {
-        bytes: btrfs_volume(),
-        seals,
-    };
-    let bare = volume.bytes[superblock..superblock + 4096].to_vec();
-    let mut cyclic = btrfs_volume();
-    let tree = volumes::btrfs_cyclic_tree(volumes::btrfs_node_logical(4));
-    put(&mut cyclic, volumes::btrfs_node_offset(4), &tree);
-    withstands(read_btrfs, 5, [volume, bare.into()]);
-    withstands(read_btrfs, 0, [cyclic.into()]);
+    let bare = bytes[superblock..superblock + 4096].to_vec();
+    let cyclic = blocks.iter().map(|&block| {
+        let mut bytes = bytes.clone();
+        volumes::btrfs_cycle(&mut bytes, block);
+        Input::from(bytes)
+    });
+    withstands(read_btrfs, 0, cyclic);
+    withstands(read_btrfs, 5, [Input { bytes, seals }, bare.into()]);
 }
 
 fn read_residue(medium: &[u8]) {
@@ -396,7 +400,7 @@ fn residue_of_earlier_formats() {
         fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
         ntfs_volume(),
         apfs_container(),
-        btrfs_volume(),
+        btrfs_volume().0,
         vec![0; 64 * 1024],
     ];
     withstands(read_residue, 7, inputs.map(Input::from));

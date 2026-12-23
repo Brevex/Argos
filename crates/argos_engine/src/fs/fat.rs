@@ -464,7 +464,7 @@ impl Fat {
                 (goes_on, from) = (false, end);
                 continue;
             }
-            read_pieces(src, &[from], end - from, |at, piece| {
+            read_pieces(src, &[from], end - from, SECTOR, |at, piece| {
                 let places = (from + at..).step_by(SECTOR);
                 for (at, sector) in places.zip(piece.as_chunks::<SECTOR>().0) {
                     let entries = sector.as_chunks::<{ size_of::<Entry>() }>().0;
@@ -572,7 +572,7 @@ impl Fat {
         };
         let mut links: Vec<Link> = Vec::new();
         let len = self.numbers().end * LINK_BYTES;
-        read_pieces(src, &self.tables(), len, |at, piece| {
+        read_pieces(src, &self.tables(), len, SECTOR, |at, piece| {
             for (cluster, next) in (at / LINK_BYTES..).zip(piece.as_chunks().0) {
                 let next = u64::from(u32::from_le_bytes(*next) & bits);
                 // Zero is a free cluster, and the first two entries are of none.
@@ -613,10 +613,16 @@ impl Fat {
         // The cluster that the first bit of the next piece is about.
         let mut first = 2;
         for extent in held.map(|place| place.extents).unwrap_or_default() {
-            read_pieces(src, &[extent.start.get()], extent.len, |at, piece| {
-                clusters.taken.add_marked(first + at * 8, 1, piece);
-                true
-            });
+            read_pieces(
+                src,
+                &[extent.start.get()],
+                extent.len,
+                SECTOR,
+                |at, piece| {
+                    clusters.taken.add_marked(first + at * 8, 1, piece);
+                    true
+                },
+            );
             first += extent.len * 8;
         }
     }
@@ -709,7 +715,7 @@ impl Fat {
             }
             let held = self.extent(cluster..cluster + 1);
             let mut has_ended = false;
-            read_pieces(src, &[held.start.get()], held.len, |_, piece| {
+            read_pieces(src, &[held.start.get()], held.len, SECTOR, |_, piece| {
                 let (piece, _) = piece.as_chunks();
                 let end = piece.iter().position(|entry: &Entry| entry[0] == 0);
                 entries.extend_from_slice(&piece[..end.unwrap_or(piece.len())]);

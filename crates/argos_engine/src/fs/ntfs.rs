@@ -419,7 +419,7 @@ fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
     let start = buf.len();
     buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
     let new = &mut buf[start..];
-    read_pieces(src, &[at], len, |from, piece| {
+    read_pieces(src, &[at], len, SECTOR, |from, piece| {
         let from = usize::try_from(from).unwrap_or(usize::MAX);
         if let Some(rest) = new.get_mut(from..)
             && let Some(place) = rest.get_mut(..piece.len())

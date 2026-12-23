@@ -239,7 +239,7 @@ fn a_deleted_file_recovered_from_btrfs_keeps_its_name_and_beats_carving() {
     let jpeg = images::Jpeg::new().build();
     let file = volumes::FilePlan::new("holiday.jpg", volumes::BTRFS_DATA_AT, jpeg.len())
         .with_content(jpeg.clone());
-    let image = volumes::btrfs_volume(CHUNK * 12, &file);
+    let image = volumes::btrfs_volume(CHUNK * 16, &file);
 
     let (artifacts, _) = scan(&image);
 
@@ -627,7 +627,17 @@ fn a_deleted_file_is_not_given_what_another_has_now() {
     ext4[64 * block..][..picture.len()].copy_from_slice(&picture);
     volumes::ext4_in_use(&mut ext4, &[1..20, 64..72]);
 
-    for image in [ntfs.into_bytes(), ext4] {
+    let place = volumes::BTRFS_DATA_AT;
+    let before = volumes::FilePlan::new("before.jpg", place, 4 * volumes::BTRFS_SECTOR);
+    let now = volumes::FilePlan::new("now.jpg", place, picture.len());
+    let mut btrfs = volumes::BtrfsVolume::new(CHUNK * 16);
+    for plan in [before, now.with_content(picture.clone())] {
+        let file = btrfs.add(&plan);
+        btrfs.write(volumes::BTRFS_FILES, &[&[&file]]);
+        btrfs.commit();
+    }
+
+    for image in [ntfs.into_bytes(), ext4, btrfs.into_bytes()] {
         let (artifacts, report) = scan(&image);
 
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");

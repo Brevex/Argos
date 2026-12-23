@@ -86,10 +86,10 @@ A file with nothing left is counted and not reported. One whose image breaks off
 what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
 only some of what follows the image keeps its tier, and the size says how much is missing.
 
-Only the volume of a file is asked what is in use. Two limits remain. APFS and btrfs do not say it
-yet. And an image shorter than the file proves nothing, for the same cameras: when the file that
-took the place from its first cluster on has left no metadata, its picture goes under the name of
-the older one.
+Only the volume of a file is asked what is in use. Two limits remain. APFS does not say it yet. And
+an image shorter than the file proves nothing, for the same cameras: when the file that took the
+place from its first cluster on has left no metadata, its picture goes under the name of the older
+one.
 
 A sector of the metadata that does not read costs the structures it held and no other. A disk that
 is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
@@ -284,55 +284,60 @@ of the surface has already put it in the manifest.
 
 ## Spec: btrfs deleted-file recovery
 
-- **Input**: a volume anchor from the residue sweep, and the medium.
-- Read the superblock (4096 bytes, magic `_BHRfS_M` at offset 64) at its four fixed physical
-  offsets — 64 KiB, 64 MiB, 256 GiB, 1 PiB — taking the copy with the highest `generation` that
-  validates. A copy states its own physical offset in `bytenr`, so an anchor found at `at` fixes the
-  volume start at `at - bytenr`: a wiped primary is recovered from a mirror without guessing where
-  the volume began. Validation is magic, `bytenr` equal to one of the four mirror offsets, and the
-  `crc32c` over bytes 32.. matching the stored checksum.
-- **Build the chunk map before reading any tree.** Every tree pointer and every extent address in
-  btrfs is *logical* and is mapped to a physical offset by the chunk tree. Bootstrap the map from
-  the superblock's `sys_chunk_array` — a packed sequence of (`btrfs_disk_key`, `btrfs_chunk`) pairs,
-  which is exactly enough to reach the chunk root — then complete it by walking the chunk tree for
-  `CHUNK_ITEM` keys. A parser that treats logical as physical reads the wrong bytes and reports them
-  as evidence.
-- **One device, so one stripe.** Resolve a chunk through the first stripe whose `devid` matches the
-  superblock's `dev_item.devid`. That is exact for `SINGLE`, `DUP`, `RAID1`, `RAID1C3` and `RAID1C4`,
-  because each of those stripes is a whole copy. The striped profiles — `RAID0`, `RAID10`, `RAID5`,
-  `RAID6` — put only part of each stripe on any one device, so such a chunk is **not mapped** and the
-  extents inside it yield nothing rather than a guessed offset.
-- **Path A — backup roots.** `super_roots` holds four `btrfs_root_backup` entries, each naming a
-  historical `tree_root` and `fs_root` with their generations: the copy-on-write counterpart of the
-  APFS checkpoint ring. Walk an older generation's fs tree and the current one, and report inodes
-  present then and absent now, with their extents. Walk the root tree for `ROOT_ITEM` keys so every
-  subvolume and snapshot is covered, not only `FS_TREE`.
-- **Path B — stale tree blocks.** Copy-on-write does not overwrite the leaf that described a deleted
-  file: a new leaf is written elsewhere and the old one is freed but survives until reallocated.
-  Sweep the volume's range at `nodesize` granularity for blocks whose `fsid` matches the volume,
-  whose `crc32c` validates, and whose `bytenr` maps back through the chunk map to the offset the
-  block was found at; report what the leaves of those no live root reaches still describe. Driven by
-  the located volume rather than by the whole-surface sweep, because it needs the volume's `fsid`,
-  `nodesize` and chunk map — and because `nodesize` granularity is what makes it affordable.
-- Records read from a leaf: `INODE_ITEM` for size, mode and timestamps, `INODE_REF` for the name,
-  `EXTENT_DATA` for the extents. A regular-file extent's logical start is `disk_bytenr + offset` and
-  its length `num_bytes`; an inline extent's bytes are in the item itself, from byte 21, and are
-  reported as a range inside the leaf, as NTFS reports a resident `$DATA`.
-- Implemented subset: `csum_type` 0 (`crc32c`) only, and uncompressed extents only. A volume sealed
-  with `xxhash64`, `sha256` or `blake2b` fails its superblock parse; an extent whose `compression`
-  field is non-zero is a gap in its file, because the bytes on disk are not the file's bytes. In
-  practice this costs little for what Argos looks for: btrfs declines to compress already-compressed
-  data, so JPEG and PNG land uncompressed even under `compress=zstd`. The extent tree, the free-space
-  cache, seed devices and multi-device pools are not read. Removing any of these limitations updates
-  this paragraph in the same change.
-- All tree walks are bounded in depth and node count per `A-UNTRUSTED-ONDISK`: `MAX_TREE_DEPTH`
-  follows the format's own `BTRFS_MAX_LEVEL` of 8, and `MAX_NODES`, `MAX_QUEUED`, `MAX_RECORDS`,
-  `MAX_CHUNKS` and `MAX_EXTENTS_PER_FILE` bound what a crafted tree can demand independently of any
-  on-disk count.
-- **Tier**: `FsMetadata` for path A — a complete, checksummed historical tree the filesystem itself
-  retains for recovery, which is the APFS checkpoint case exactly. `JournalResidue` for path B — the
-  leaf is checksum-valid but orphaned, the tree it belonged to is gone, and the extent it names may
-  since have been reallocated, which is the ext4 journal case exactly.
+- **Finding the volume.** The superblock has four places in a volume: 64 KiB, 64 MiB, 256 GiB and 1
+  PiB. Each copy says which of them it is, and so where the volume begins, also when the first was
+  written over. A copy counts when its magic, its place and the `crc32c` of its bytes from 32 on are
+  right, and the one of the newest generation is read.
+- **Addresses.** Every address in a tree is *logical*. The chunk tree says where on the device it
+  lies, and no address is ever taken for a position. The superblock has the chunks that hold the
+  chunk tree itself (`sys_chunk_array`). These are read whole rather than followed, because the
+  former leaves of that tree are in them too, with the chunks that were given up since. Some of
+  those held the chunk tree before, and are read in turn. Each chunk is kept with the first
+  generation known to have it, and an address that was written in one generation is looked up in the
+  chunk that had it then. A balance moves every tree and gives up the chunks they were in, so what
+  was deleted before it is only found this way.
+- **One device.** A chunk counts when one of its stripes is on the device of this superblock. `DUP`
+  has two there, and a tree block is read from either. `RAID1`, `RAID1C3` and `RAID1C4` have one
+  whole copy. `RAID0`, `RAID10`, `RAID5` and `RAID6` have only part of the content, so an extent in
+  such a chunk is a gap.
+- **Tree blocks.** A block states its volume, its address, the generation that wrote it, the tree it
+  was written for, and a `crc32c`. Nothing is taken from one whose volume or checksum is wrong. A
+  volume that was given another identity keeps the former one in its blocks, and its superblock has
+  both (`METADATA_UUID`). A pointer names an address and a generation, and leads to no block that
+  states others.
+- **Former blocks.** btrfs writes no block in place. What changes is written elsewhere, and the
+  block it replaces stays until its place is given away. The trees of today are followed from the
+  superblock down to the pointers to their leaves, and so are those of the generations before, which
+  the superblock names in `super_roots`. Then the chunks for metadata are read whole, once. A leaf
+  in them is one of today, or a former one.
+- **Which files are deleted.** A leaf describes files of the tree it was written for. A file in a
+  former leaf is deleted when that tree has no inode of its number any more: btrfs gives no number
+  twice in a tree. A snapshot shares the leaves of its source, and these go on naming the source. So
+  a leaf that only a snapshot has is a former one of the source. When the tree itself is gone, its
+  files can be in a snapshot of it, where they have the same number and were made in the same
+  generation. An inode without names is deleted as well, and is there until nothing has the file
+  open.
+- **What is reported.** `INODE_ITEM` has the size, the mode and the times, `INODE_REF` the name, and
+  `EXTENT_DATA` the extents. They can go on in the next leaf. Each is taken from the newest leaf
+  that has it, but a size of zero does not go before another: a file is emptied while it is deleted.
+  The content of an extent begins at `disk_bytenr + offset` and has `num_bytes`. That of a small
+  file is in the leaf, from byte 21 of its item on. An extent that is compressed, encrypted, a hole
+  or not written yet is a gap, also when an older leaf had bytes there.
+- **What is in use** are the extents in the extent tree of today, and every valid tree block,
+  because it is the last that was written where it lies. Only a leaf that holds the content of a
+  deleted file is not counted. A snapshot or a copy can share an extent with a deleted file. It was
+  allotted no later than the leaf that has it for that file, and is none of another.
+- **Tiers.** `FsMetadata` while the trees of today or of the generations before lead to the leaf.
+  `JournalResidue` when nothing does: the leaf is whole, and the extents it names could have been
+  given away at any time since.
+- **Not read**: volumes sealed with `xxhash64`, `sha256` or `blake2b`, compressed extents, and the
+  log trees of `fsync`. btrfs leaves what does not get smaller uncompressed, so a JPEG or a PNG is
+  as it was even under `compress=zstd`. Removing one of these limits updates this paragraph in the
+  same change.
+- What a crafted tree can ask for has bounds that no value on the medium decides: the blocks known,
+  those followed and those waiting to be, and the files, names and extents of what is lost. A volume
+  with more tree blocks than are held yields nothing, because a file that exists could be taken for
+  a deleted one.
 - Reference: the btrfs on-disk format documentation and `include/uapi/linux/btrfs_tree.h`; Rodeh,
   Bacik & Mason, *BTRFS: The Linux B-Tree Filesystem*, ACM Transactions on Storage 9(3), 2013.
 

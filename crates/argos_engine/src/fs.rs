@@ -187,11 +187,12 @@ fn read_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u
 /// begins, until `take` returns `false`.
 ///
 /// `copies` are the offsets where the medium holds them, once or several times.
-/// What reads in none of them is left out, to the sector.
+/// What reads in none of them is left out, `unit` bytes at a time.
 fn read_pieces<R: Read + Seek>(
     src: &mut R,
     copies: &[u64],
     len: u64,
+    unit: usize,
     mut take: impl FnMut(u64, &[u8]) -> bool,
 ) {
     /// Large enough for a long table to be read as one.
@@ -211,9 +212,9 @@ fn read_pieces<R: Read + Seek>(
             }
             continue;
         }
-        for sector in (0..piece).step_by(SECTOR) {
-            let at = at + sector as u64;
-            if read(at, SECTOR.min(piece - sector), &mut buf) && !take(at, &buf) {
+        for skip in (0..piece).step_by(unit) {
+            let at = at + skip as u64;
+            if read(at, unit.min(piece - skip), &mut buf) && !take(at, &buf) {
                 return;
             }
         }

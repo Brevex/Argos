@@ -14,7 +14,7 @@
     reason = "every builder here panics on what it cannot build, as the module says"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 
 use crate::fs::apfs::fletcher64;
@@ -1947,398 +1947,682 @@ pub fn zero_filled(len: usize) -> Vec<u8> {
 pub const BTRFS_SECTOR: usize = 4096;
 
 /// Bytes per tree block in btrfs fixtures.
-pub const BTRFS_NODE: usize = 16384;
+pub const BTRFS_NODE: usize = 16_384;
 
-/// Physical offset of the primary superblock. Source: `BTRFS_SUPER_INFO_OFFSET`.
+/// Where the first superblock lies. Source: `BTRFS_SUPER_INFO_OFFSET`.
 pub const BTRFS_SUPERBLOCK_AT: usize = 0x1_0000;
 
-/// The filesystem identity every block of a fixture volume carries.
-const BTRFS_FSID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
+/// Where the first chunk of trees begins, which has room for 32 blocks, and the
+/// one of the chunk tree before it.
+pub const BTRFS_TREES_AT: usize = 0x4_0000;
+pub const BTRFS_CHUNK_TREE_AT: usize = 0x2_0000;
 
-/// Logical address of the metadata chunk. It differs from the physical one, so
-/// that a reader that takes one for the other reads wrong bytes.
-const META_LOGICAL: u64 = 0x100_0000;
+/// First offset the content of a file may have.
+pub const BTRFS_DATA_AT: usize = 0xC_0000;
 
-/// Logical address of the data chunk, which lies at physical zero: content at
-/// `offset` has the address `DATA_LOGICAL + offset`.
-const DATA_LOGICAL: u64 = 0x200_0000;
+/// When the files of the fixtures were made and written, in Unix seconds.
+pub const BTRFS_CREATED: u64 = 1_700_000_000;
+pub const BTRFS_WRITTEN: u64 = 1_700_000_500;
 
-/// Physical offset the fixture's metadata chunk starts at.
-const META_PHYSICAL: u64 = 0x2_0000;
+/// The tree of a volume's own files. Subvolumes and snapshots have numbers from
+/// 256 on.
+pub const BTRFS_FILES: u64 = 5;
 
-/// Bytes the fixture's metadata chunk spans.
-const META_LENGTH: u64 = 0x4_0000;
+/// What a chunk is for, and the profiles that spread it over two devices, keep
+/// it on each of them, and keep it twice on one.
+pub const BTRFS_DATA: u64 = 1 << 0;
+pub const BTRFS_SYSTEM: u64 = 1 << 1;
+pub const BTRFS_TREES: u64 = 1 << 2;
+pub const BTRFS_STRIPED: u64 = 1 << 3;
+pub const BTRFS_MIRRORED: u64 = 1 << 4;
+pub const BTRFS_TWICE: u64 = 1 << 5;
 
-/// First offset the content of a file may have. The superblock and the trees
-/// lie below.
-pub const BTRFS_DATA_AT: usize = (META_PHYSICAL + META_LENGTH) as usize;
+/// The trees a volume keeps about itself.
+const BTRFS_ROOTS: u64 = 1;
+const BTRFS_EXTENTS: u64 = 2;
+const BTRFS_CHUNKS: u64 = 3;
 
-/// Logical address of tree block `index` in the fixture's metadata chunk.
-#[must_use]
-pub fn btrfs_node_logical(index: u64) -> u64 {
-    META_LOGICAL + index * BTRFS_NODE as u64
-}
+/// The identity that the blocks of a fixture volume carry.
+const BTRFS_ID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
 
-/// Physical offset of tree block `index` in the fixture's metadata chunk.
-#[must_use]
-pub fn btrfs_node_offset(index: u64) -> usize {
-    META_PHYSICAL as usize + index as usize * BTRFS_NODE
-}
-
-/// A btrfs volume of `len` bytes whose previous generation still describes
-/// `file`, deleted in the newest. Its content must lie at [`BTRFS_DATA_AT`] or
-/// after.
-///
-/// Blocks of the metadata chunk: 0 chunk tree, 1 root tree, 2 file system tree
-/// (empty), 3 previous root tree, 4 previous file system tree, with `file` in
-/// it.
-#[must_use]
-pub fn btrfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    btrfs_image(len, file, BTRFS_PROFILE_SINGLE, 0)
-}
-
-/// [`btrfs_volume`] with its data striped over two devices (`RAID0`). A part of
-/// it is not on this medium, so the file must not come back at all.
-#[must_use]
-pub fn btrfs_volume_striped_data(len: usize, file: &FilePlan) -> Vec<u8> {
-    btrfs_image(len, file, BTRFS_PROFILE_RAID0, 0)
-}
-
-/// [`btrfs_volume`] with a compressed extent. What is on the medium are not the
-/// bytes of the file, so it must not come back at all.
-#[must_use]
-pub fn btrfs_volume_compressed(len: usize, file: &FilePlan) -> Vec<u8> {
-    btrfs_image(len, file, BTRFS_PROFILE_SINGLE, 1)
-}
-
-/// `BTRFS_BLOCK_GROUP_SYSTEM`, which is not striped.
-const BTRFS_PROFILE_SINGLE: u64 = 1 << 1;
-
-/// `BTRFS_BLOCK_GROUP_RAID0`, which splits a stripe across devices.
-const BTRFS_PROFILE_RAID0: u64 = 1 << 3;
-
-fn btrfs_image(len: usize, file: &FilePlan, data_profile: u64, compression: u8) -> Vec<u8> {
-    assert!(
-        len >= BTRFS_DATA_AT,
-        "btrfs fixture needs at least {BTRFS_DATA_AT} bytes, got {len}"
-    );
-    for &(offset, bytes) in &file.parts {
-        assert!(
-            offset >= BTRFS_DATA_AT,
-            "btrfs fixture content must start at or after {BTRFS_DATA_AT}, got {offset}"
-        );
-        assert!(
-            offset + bytes <= len,
-            "btrfs fixture content ends at {} past the {len}-byte volume",
-            offset + bytes
-        );
-    }
-    let inode = 257_u64;
-    let extents: Vec<BtrfsExtent> = {
-        let mut at = 0_u64;
-        file.parts
-            .iter()
-            .map(|&(offset, bytes)| {
-                // Whole sectors are allotted, also to a file that ends inside
-                // the last one.
-                let allotted = bytes.next_multiple_of(BTRFS_SECTOR) as u64;
-                let part = (at, DATA_LOGICAL + offset as u64, allotted);
-                at += allotted;
-                part
-            })
-            .collect()
-    };
-    let size = file.content.len() as u64;
-
-    let image = Image::new(len)
-        .with(
-            btrfs_node_offset(0),
-            &btrfs_chunk_tree(
-                btrfs_node_logical(0),
-                &[(DATA_LOGICAL, len as u64, 0, data_profile)],
-            ),
-        )
-        .with(
-            btrfs_node_offset(1),
-            &btrfs_root_tree(btrfs_node_logical(1), 9, btrfs_node_logical(2)),
-        )
-        .with(
-            btrfs_node_offset(2),
-            &btrfs_fs_tree(btrfs_node_logical(2), 9, &[]),
-        )
-        .with(
-            btrfs_node_offset(3),
-            &btrfs_root_tree(btrfs_node_logical(3), 6, btrfs_node_logical(4)),
-        )
-        .with(
-            btrfs_node_offset(4),
-            &btrfs_fs_tree_compressed(
-                btrfs_node_logical(4),
-                6,
-                &[BtrfsFile {
-                    inode,
-                    name: file.name.as_str(),
-                    size,
-                    extents: extents.as_slice(),
-                }],
-                compression,
-            ),
-        )
-        .with(
-            BTRFS_SUPERBLOCK_AT,
-            &btrfs_superblock(
-                BTRFS_SUPERBLOCK_AT as u64,
-                len as u64,
-                9,
-                btrfs_node_logical(1),
-                btrfs_node_logical(0),
-                &[(6, btrfs_node_logical(3)), (9, btrfs_node_logical(1))],
-            ),
-        );
-    file.place(image).into_bytes()
-}
-
-/// A superblock copy for a volume of `total` bytes.
-///
-/// `bytenr` is where in the volume this copy lies, and `backups` are the
-/// earlier (generation, root tree) pairs it keeps.
-#[must_use]
-pub fn btrfs_superblock(
-    bytenr: u64,
-    total: u64,
-    generation: u64,
-    tree_root: u64,
-    chunk_root: u64,
-    backups: &[(u64, u64)],
-) -> Vec<u8> {
-    let mut block = vec![0_u8; BTRFS_SECTOR];
-    block[32..48].copy_from_slice(&BTRFS_FSID);
-    block[48..56].copy_from_slice(&bytenr.to_le_bytes());
-    block[64..72].copy_from_slice(&0x4D5F_5366_5248_425F_u64.to_le_bytes()); // _BHRfS_M
-    block[72..80].copy_from_slice(&generation.to_le_bytes());
-    block[80..88].copy_from_slice(&tree_root.to_le_bytes());
-    block[88..96].copy_from_slice(&chunk_root.to_le_bytes());
-    block[112..120].copy_from_slice(&total.to_le_bytes());
-    block[144..148].copy_from_slice(&(BTRFS_SECTOR as u32).to_le_bytes());
-    block[148..152].copy_from_slice(&(BTRFS_NODE as u32).to_le_bytes());
-    // Of the device item: its number, and its size at 209.
-    block[201..209].copy_from_slice(&1_u64.to_le_bytes());
-    block[209..217].copy_from_slice(&total.to_le_bytes());
-
-    // The bootstrap chunk: enough to reach the chunk tree, and no more.
-    let system = btrfs_chunk_item(
-        META_LOGICAL,
-        META_LENGTH,
-        META_PHYSICAL,
-        BTRFS_PROFILE_SINGLE,
-    );
-    block[160..164].copy_from_slice(&(system.len() as u32).to_le_bytes());
-    block[811..811 + system.len()].copy_from_slice(&system);
-
-    for (index, &(generation, tree_root)) in backups.iter().take(4).enumerate() {
-        let at = 2859 + index * 168;
-        block[at..at + 8].copy_from_slice(&tree_root.to_le_bytes());
-        block[at + 8..at + 16].copy_from_slice(&generation.to_le_bytes());
-    }
-    btrfs_seal(block)
-}
-
-/// A chunk with its key, as the superblock and the chunk tree store it:
-/// `length` bytes at `logical` that lie at `physical`.
-#[must_use]
-fn btrfs_chunk_item(logical: u64, length: u64, physical: u64, profile: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    // btrfs_disk_key: objectid 256 (first chunk tree), type 228, offset logical.
-    out.extend_from_slice(&256_u64.to_le_bytes());
-    out.push(228);
-    out.extend_from_slice(&logical.to_le_bytes());
-    // btrfs_chunk: length, owner, stripe_len, type, io fields, stripe count.
-    out.extend_from_slice(&length.to_le_bytes());
-    out.extend_from_slice(&2_u64.to_le_bytes());
-    out.extend_from_slice(&65536_u64.to_le_bytes());
-    out.extend_from_slice(&profile.to_le_bytes());
-    out.extend_from_slice(&4096_u32.to_le_bytes());
-    out.extend_from_slice(&4096_u32.to_le_bytes());
-    out.extend_from_slice(&4096_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // num_stripes
-    out.extend_from_slice(&0_u16.to_le_bytes()); // sub_stripes
-    // btrfs_stripe: devid, physical offset, uuid.
-    out.extend_from_slice(&1_u64.to_le_bytes());
-    out.extend_from_slice(&physical.to_le_bytes());
-    out.extend_from_slice(&[0_u8; 16]);
-    out
-}
-
-/// A chunk-tree leaf mapping each (logical, length, physical, profile) entry.
-#[must_use]
-fn btrfs_chunk_tree(bytenr: u64, chunks: &[(u64, u64, u64, u64)]) -> Vec<u8> {
-    let items: Vec<(u64, u8, u64, Vec<u8>)> = chunks
-        .iter()
-        .map(|&(logical, length, physical, profile)| {
-            let item = btrfs_chunk_item(logical, length, physical, profile);
-            // The key goes into the header of the item.
-            (256, 228, logical, item[17..].to_vec())
-        })
-        .collect();
-    btrfs_leaf(bytenr, 9, 3, &items)
-}
-
-/// A root-tree leaf naming the filesystem tree at `fs_tree`.
-#[must_use]
-fn btrfs_root_tree(bytenr: u64, generation: u64, fs_tree: u64) -> Vec<u8> {
-    /// Bytes of a `btrfs_root_item`. Source: the struct.
-    const ROOT_ITEM_BYTES: usize = 439;
-
-    let mut item = vec![0_u8; ROOT_ITEM_BYTES];
-    item[176..184].copy_from_slice(&fs_tree.to_le_bytes());
-    btrfs_leaf(bytenr, generation, 1, &[(5, 132, 0, item)])
-}
-
-/// One extent of a fixture file: file offset, logical address, bytes.
-type BtrfsExtent = (u64, u64, u64);
-
-/// One file's records in a btrfs filesystem tree.
-#[derive(Clone, Copy, Debug)]
-struct BtrfsFile<'a> {
-    /// Inode number.
-    pub inode: u64,
-    /// File name, as an `INODE_REF` carries it.
-    pub name: &'a str,
-    /// File size in bytes.
+/// A file, as a leaf of a btrfs tree describes it.
+#[derive(Clone, Debug)]
+pub struct BtrfsFile {
+    /// Number of its inode.
+    pub number: u64,
+    /// The generation that made it.
+    pub made: u64,
+    pub name: String,
     pub size: u64,
-    /// Extents in file order.
-    pub extents: &'a [BtrfsExtent],
+    /// How many names it has. It keeps its inode until nothing has it open.
+    pub links: u32,
+    pub extents: Vec<BtrfsExtent>,
+    /// Its content, when that is held in the leaf.
+    pub inline: Vec<u8>,
+    /// Whether these are only extents, whose inode is in the leaf before.
+    pub is_rest: bool,
 }
 
-/// A filesystem-tree leaf holding one record set per file.
-#[must_use]
-fn btrfs_fs_tree(bytenr: u64, generation: u64, records: &[BtrfsFile<'_>]) -> Vec<u8> {
-    btrfs_fs_tree_compressed(bytenr, generation, records, 0)
+impl BtrfsFile {
+    /// The file as two leaves describe it, of which the second begins with
+    /// extent `index`.
+    #[must_use]
+    pub fn split(&self, index: usize) -> (Self, Self) {
+        let (mut first, mut rest) = (self.clone(), self.clone());
+        rest.extents = first.extents.split_off(index);
+        rest.is_rest = true;
+        (first, rest)
+    }
+
+    fn items(&self) -> Vec<BtrfsItem> {
+        let mut items = Vec::new();
+        if !self.is_rest {
+            let mut inode = vec![0; 160];
+            put(&mut inode, 0, &self.made.to_le_bytes());
+            put(&mut inode, 16, &self.size.to_le_bytes());
+            put(&mut inode, 40, &self.links.to_le_bytes());
+            put(&mut inode, 52, &0o100_644_u32.to_le_bytes());
+            put(&mut inode, 136, &BTRFS_WRITTEN.to_le_bytes());
+            put(&mut inode, 148, &BTRFS_CREATED.to_le_bytes());
+            items.push(((self.number, 1, 0), inode));
+        }
+        if !self.is_rest && self.links > 0 {
+            let mut name = vec![0; 8];
+            name.extend((self.name.len() as u16).to_le_bytes());
+            name.extend(self.name.as_bytes());
+            items.push(((self.number, 12, 256), name));
+        }
+        if !self.inline.is_empty() {
+            let mut extent = vec![0; 21];
+            put(&mut extent, 8, &(self.inline.len() as u64).to_le_bytes());
+            extent.extend(&self.inline);
+            items.push(((self.number, 108, 0), extent));
+        }
+        for extent in &self.extents {
+            items.push(((self.number, 108, extent.at), extent.item()));
+        }
+        items
+    }
 }
 
-/// As [`btrfs_fs_tree`], with every extent marked compressed by `compression`.
-#[must_use]
-fn btrfs_fs_tree_compressed(
-    bytenr: u64,
+/// An extent of a [`BtrfsFile`].
+#[derive(Clone, Debug)]
+pub struct BtrfsExtent {
+    /// Where in the file it begins.
+    pub at: u64,
+    /// Its address, or zero for a hole.
+    pub address: u64,
+    /// Bytes at its start that the file does not have.
+    pub skip: u64,
+    /// Bytes of it that the file has.
+    pub len: u64,
+    /// The generation it was allotted in.
+    pub made: u64,
+    /// How it is compressed and encrypted. Zero is not at all.
+    pub compression: u8,
+    pub encryption: u8,
+    /// Whether it was allotted and nothing was written to it.
+    pub is_unwritten: bool,
+}
+
+impl BtrfsExtent {
+    fn item(&self) -> Vec<u8> {
+        let mut item = vec![0; 53];
+        let whole = self.skip + self.len;
+        put(&mut item, 0, &self.made.to_le_bytes());
+        put(&mut item, 8, &whole.to_le_bytes());
+        item[16] = self.compression;
+        item[17] = self.encryption;
+        item[20] = 1 + u8::from(self.is_unwritten);
+        put(&mut item, 21, &self.address.to_le_bytes());
+        put(&mut item, 29, &whole.to_le_bytes());
+        put(&mut item, 37, &self.skip.to_le_bytes());
+        put(&mut item, 45, &self.len.to_le_bytes());
+        item
+    }
+}
+
+/// The key of an item, and an item of a leaf: its key and what it holds.
+type BtrfsKey = (u64, u8, u64);
+type BtrfsItem = (BtrfsKey, Vec<u8>);
+
+/// Where a tree leads to: an address, and the generation that wrote there.
+type BtrfsPointer = (u64, u64);
+
+/// A range of addresses, and where each of its copies lies.
+#[derive(Clone, Debug)]
+struct BtrfsChunk {
+    address: u64,
+    len: usize,
+    kind: u64,
+    copies: Vec<usize>,
+    /// Tree blocks written to it.
+    blocks: usize,
+}
+
+impl BtrfsChunk {
+    /// The `btrfs_chunk`, on device 1. A striped one goes on on device 2, and a
+    /// mirrored one is there first, elsewhere.
+    fn item(&self) -> BtrfsItem {
+        let mut stripes: Vec<(u64, usize)> = self.copies.iter().map(|&at| (1, at)).collect();
+        if self.kind & BTRFS_STRIPED != 0 {
+            stripes.push((2, self.copies[0]));
+        }
+        if self.kind & BTRFS_MIRRORED != 0 {
+            stripes.insert(0, (2, 0));
+        }
+        let mut item = vec![0; 48];
+        put(&mut item, 0, &(self.len as u64).to_le_bytes());
+        put(&mut item, 24, &self.kind.to_le_bytes());
+        put(&mut item, 44, &(stripes.len() as u16).to_le_bytes());
+        for (device, at) in stripes {
+            item.extend(device.to_le_bytes());
+            item.extend((at as u64).to_le_bytes());
+            item.extend([0; 16]);
+        }
+        ((256, 228, self.address), item)
+    }
+}
+
+/// A leaf that was written.
+#[derive(Clone, Debug)]
+struct BtrfsLeaf {
+    first: BtrfsKey,
+    /// All of it from the number of its items on.
+    content: Vec<u8>,
+    at: BtrfsPointer,
+}
+
+/// What a tree of files holds in the running generation.
+#[derive(Clone, Debug)]
+struct BtrfsTree {
+    root: BtrfsPointer,
+    leaves: Vec<BtrfsLeaf>,
+    extents: Vec<BtrfsExtent>,
+    /// How many names it has. Without any it is being deleted.
+    references: u32,
+}
+
+/// A btrfs volume under construction.
+///
+/// It writes as btrfs does. A block of a tree goes where none was before, and
+/// one that stays as it is belongs to the next generation as well.
+#[derive(Clone, Debug)]
+pub struct BtrfsVolume {
+    bytes: Vec<u8>,
     generation: u64,
-    records: &[BtrfsFile<'_>],
-    compression: u8,
-) -> Vec<u8> {
-    let mut items: Vec<(u64, u8, u64, Vec<u8>)> = Vec::new();
-    for &BtrfsFile {
-        inode,
-        name,
-        size,
-        extents,
-    } in records
-    {
-        // btrfs_inode_item: size at 16, mode at 52, mtime at 136, otime at 148.
-        let mut item = vec![0_u8; 160];
-        item[16..24].copy_from_slice(&size.to_le_bytes());
-        item[52..56].copy_from_slice(&0x0000_81A4_u32.to_le_bytes()); // S_IFREG | 0644
-        item[136..144].copy_from_slice(&1_700_000_500_u64.to_le_bytes());
-        item[148..156].copy_from_slice(&1_700_000_000_u64.to_le_bytes());
-        items.push((inode, 1, 0, item));
+    /// Number of the next inode.
+    next: u64,
+    chunks: Vec<BtrfsChunk>,
+    /// The chunk tree, unless a chunk came or went since it was written.
+    chunk_root: Option<BtrfsPointer>,
+    trees: BTreeMap<u64, BtrfsTree>,
+    /// The tree of roots of every generation.
+    roots: Vec<BtrfsPointer>,
+    /// Where tree blocks were written.
+    blocks: Vec<usize>,
+    /// Where the next block goes instead of a free place.
+    over: Option<usize>,
+    /// The identity the volume was given since.
+    id: Option<[u8; 16]>,
+}
 
-        // btrfs_inode_ref: index, name_len, then the name.
-        let mut reference = vec![0_u8; 10];
-        reference[8..10].copy_from_slice(&(name.len() as u16).to_le_bytes());
-        reference.extend_from_slice(name.as_bytes());
-        items.push((inode, 12, 256, reference));
+impl BtrfsVolume {
+    /// A volume of `len` bytes, without files.
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        Self::with_profiles(len, 0, 0)
+    }
 
-        for &(file_offset, logical, bytes) in extents {
-            let mut extent = btrfs_extent_item(logical, bytes);
-            extent[16] = compression;
-            items.push((inode, 108, file_offset, extent));
+    /// The same, with these profiles for the trees and for the content.
+    #[must_use]
+    pub fn with_profiles(len: usize, trees: u64, data: u64) -> Self {
+        let mut volume = Self {
+            bytes: vec![0; len],
+            generation: 5,
+            next: 257,
+            chunks: Vec::new(),
+            chunk_root: None,
+            trees: BTreeMap::new(),
+            roots: Vec::new(),
+            blocks: Vec::new(),
+            over: None,
+            id: None,
+        };
+        let (system, metadata) = (BTRFS_CHUNK_TREE_AT, BTRFS_TREES_AT);
+        volume.add_chunk(BTRFS_SYSTEM, system, metadata - system);
+        volume.add_chunk(BTRFS_TREES | trees, metadata, BTRFS_DATA_AT - metadata);
+        volume.add_chunk(BTRFS_DATA | data, BTRFS_DATA_AT, len - BTRFS_DATA_AT);
+        volume
+    }
+
+    /// Adds a chunk of `len` bytes at `at`, which the trees it is for are written
+    /// to from now on. Its copy, if it has one, takes the second half. It gets
+    /// the address behind those in use, as btrfs does it.
+    pub fn add_chunk(&mut self, kind: u64, at: usize, len: usize) {
+        /// Far from where any chunk lies, so that a reader that takes an
+        /// address for a position reads wrong bytes.
+        const FIRST_ADDRESS: u64 = 1 << 32;
+
+        let ends = self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.address + chunk.len as u64);
+        let (len, copies) = if kind & BTRFS_TWICE == 0 {
+            (len, vec![at])
+        } else {
+            (len / 2, vec![at, at + len / 2])
+        };
+        self.chunks.push(BtrfsChunk {
+            address: ends.max().unwrap_or(FIRST_ADDRESS),
+            len,
+            kind,
+            copies,
+            blocks: 0,
+        });
+        self.chunk_root = None;
+    }
+
+    /// Gives up the chunk that begins at `at`.
+    pub fn remove_chunk(&mut self, at: usize) {
+        self.chunks.retain(|chunk| chunk.copies[0] != at);
+        self.chunk_root = None;
+    }
+
+    /// Writes the content of `plan` where it says, as a file of the running
+    /// generation. No tree has it yet.
+    pub fn add(&mut self, plan: &FilePlan) -> BtrfsFile {
+        let mut at = 0;
+        let extents = plan.parts.iter().map(|&(offset, len)| {
+            assert!(offset >= BTRFS_DATA_AT, "{offset} is where the trees are");
+            put(&mut self.bytes, offset, &plan.content[at..at + len]);
+            let within = |chunk: &&BtrfsChunk| {
+                let skip = offset.wrapping_sub(chunk.copies[0]);
+                chunk.kind & BTRFS_DATA != 0 && skip < chunk.len
+            };
+            let chunk = self.chunks.iter().find(within).expect("a chunk for it");
+            let extent = BtrfsExtent {
+                at: at as u64,
+                address: chunk.address + (offset - chunk.copies[0]) as u64,
+                skip: 0,
+                // Whole sectors are allotted, also to a file that ends inside
+                // one.
+                len: len.next_multiple_of(BTRFS_SECTOR) as u64,
+                made: self.generation,
+                compression: 0,
+                encryption: 0,
+                is_unwritten: false,
+            };
+            at += len.next_multiple_of(BTRFS_SECTOR);
+            extent
+        });
+        let extents = extents.collect();
+        self.file(&plan.name, plan.content.len(), extents, &[])
+    }
+
+    /// A file whose content the leaf holds.
+    pub fn add_inline(&mut self, name: &str, content: &[u8]) -> BtrfsFile {
+        self.file(name, content.len(), Vec::new(), content)
+    }
+
+    fn file(
+        &mut self,
+        name: &str,
+        size: usize,
+        extents: Vec<BtrfsExtent>,
+        inline: &[u8],
+    ) -> BtrfsFile {
+        self.next += 1;
+        BtrfsFile {
+            number: self.next - 1,
+            made: self.generation,
+            name: name.to_owned(),
+            size: size as u64,
+            links: 1,
+            extents,
+            inline: inline.to_vec(),
+            is_rest: false,
         }
     }
-    btrfs_leaf(bytenr, generation, 5, &items)
-}
 
-/// A regular `btrfs_file_extent_item` covering `bytes` at `logical`.
-#[must_use]
-fn btrfs_extent_item(logical: u64, bytes: u64) -> Vec<u8> {
-    let mut item = vec![0_u8; 53];
-    item[8..16].copy_from_slice(&bytes.to_le_bytes()); // ram_bytes
-    item[20] = 1; // regular, not inline
-    item[21..29].copy_from_slice(&logical.to_le_bytes());
-    item[29..37].copy_from_slice(&bytes.to_le_bytes());
-    item[45..53].copy_from_slice(&bytes.to_le_bytes());
-    item
-}
-
-/// A tree whose interior node points back at itself.
-#[must_use]
-pub fn btrfs_cyclic_tree(bytenr: u64) -> Vec<u8> {
-    let mut block = vec![0_u8; BTRFS_NODE];
-    btrfs_header(&mut block, bytenr, 9, 5, 1, 1);
-    // One key pointer, aimed at this very block.
-    let at = 101 + 17;
-    block[at..at + 8].copy_from_slice(&bytenr.to_le_bytes());
-    btrfs_seal(block)
-}
-
-/// A leaf holding `items`, each `(key objectid, key type, key offset, payload)`.
-#[must_use]
-fn btrfs_leaf(
-    bytenr: u64,
-    generation: u64,
-    owner: u64,
-    items: &[(u64, u8, u64, Vec<u8>)],
-) -> Vec<u8> {
-    /// Bytes of a `btrfs_header`, and of one `btrfs_item`. Source: the structs.
-    const HEADER: usize = 101;
-    const ITEM: usize = 25;
-
-    let mut block = vec![0_u8; BTRFS_NODE];
-    btrfs_header(&mut block, bytenr, generation, owner, 0, items.len() as u32);
-    // The items grow from the front of the block and their contents from its
-    // end.
-    let mut payload_at = BTRFS_NODE - HEADER;
-    for (index, (objectid, key_type, key_offset, data)) in items.iter().enumerate() {
-        let at = HEADER + index * ITEM;
-        block[at..at + 8].copy_from_slice(&objectid.to_le_bytes());
-        block[at + 8] = *key_type;
-        block[at + 9..at + 17].copy_from_slice(&key_offset.to_le_bytes());
-        payload_at -= data.len();
-        block[at + 17..at + 21].copy_from_slice(&(payload_at as u32).to_le_bytes());
-        block[at + 21..at + 25].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        block[HEADER + payload_at..HEADER + payload_at + data.len()].copy_from_slice(data);
-    }
-    btrfs_seal(block)
-}
-
-/// Writes a `btrfs_header` into the first 101 bytes of `block`.
-fn btrfs_header(block: &mut [u8], bytenr: u64, generation: u64, owner: u64, level: u8, items: u32) {
-    block[32..48].copy_from_slice(&BTRFS_FSID);
-    block[48..56].copy_from_slice(&bytenr.to_le_bytes());
-    block[80..88].copy_from_slice(&generation.to_le_bytes());
-    block[88..96].copy_from_slice(&owner.to_le_bytes());
-    block[96..100].copy_from_slice(&items.to_le_bytes());
-    block[100] = level;
-}
-
-/// Recomputes the checksum of the superblock or tree block at `at` in `image`,
-/// so that an edited field reaches the reader.
-pub fn btrfs_reseal(image: &mut [u8], at: usize) {
-    let end = at
-        + if at == BTRFS_SUPERBLOCK_AT {
-            BTRFS_SECTOR
-        } else {
-            BTRFS_NODE
+    /// Makes the files in `leaves` all that `tree` has. A leaf that stays as it
+    /// was is not written again.
+    pub fn write(&mut self, tree: u64, leaves: &[&[&BtrfsFile]]) {
+        let before = self.trees.remove(&tree).map(|tree| tree.leaves);
+        let before = before.unwrap_or_default();
+        let mut written = Vec::new();
+        for (index, files) in leaves.iter().enumerate() {
+            let items: Vec<BtrfsItem> = files.iter().flat_map(|file| file.items()).collect();
+            let first = items.first().map_or((0, 0, 0), |&(key, _)| key);
+            let content = btrfs_leaf(&items);
+            let same = before.get(index).filter(|leaf| leaf.content == content);
+            let at = match same {
+                Some(leaf) => leaf.at,
+                None => self.write_block(tree, &content),
+            };
+            written.push(BtrfsLeaf { first, content, at });
+        }
+        let root = self.write_nodes(tree, &written);
+        let files = leaves.iter().copied().flatten();
+        let extents = files.flat_map(|file| file.extents.clone()).collect();
+        let written = BtrfsTree {
+            root,
+            leaves: written,
+            extents,
+            references: 1,
         };
-    assert!(
-        end <= image.len(),
-        "block at {at} runs {} bytes past the image",
-        end - image.len()
-    );
-    let checksum = crate::fs::btrfs::crc32c(&image[at + 32..end]);
-    image[at..at + 4].copy_from_slice(&checksum.to_le_bytes());
+        self.trees.insert(tree, written);
+    }
+
+    /// Writes the nodes above `leaves`, of two children each, and returns the
+    /// uppermost.
+    fn write_nodes(&mut self, tree: u64, leaves: &[BtrfsLeaf]) -> BtrfsPointer {
+        let mut children: Vec<_> = leaves.iter().map(|leaf| (leaf.first, leaf.at)).collect();
+        for level in 1.. {
+            if children.len() == 1 {
+                break;
+            }
+            let pairs = children.chunks(2).map(|pair| {
+                let node = btrfs_node(level, pair);
+                (pair[0].0, self.write_block(tree, &node))
+            });
+            children = pairs.collect();
+        }
+        children[0].1
+    }
+
+    /// Makes `tree` a snapshot of another: it gets a root of its own, and what
+    /// that leads to is shared.
+    pub fn snapshot(&mut self, tree: u64, of: u64) {
+        let mut copy = self.trees[&of].clone();
+        let root = self.place(copy.root.0) + BTRFS_HEADER_REST;
+        let root = self.bytes[root..root + BTRFS_NODE - BTRFS_HEADER_REST].to_vec();
+        let root = self.write_block(tree, &root);
+        if let [leaf] = copy.leaves.as_mut_slice() {
+            leaf.at = root;
+        }
+        copy.root = root;
+        self.trees.insert(tree, copy);
+    }
+
+    /// Takes the references of `tree` away, which is how it begins to be
+    /// deleted.
+    pub fn release(&mut self, tree: u64) {
+        self.trees.get_mut(&tree).expect("a tree").references = 0;
+    }
+
+    /// Ends the deletion of `tree`.
+    pub fn remove(&mut self, tree: u64) {
+        self.trees.remove(&tree).expect("a tree");
+    }
+
+    /// Writes the trees again in a new chunk of `len` bytes at `at`, and gives
+    /// up the one they were in, as a balance does.
+    pub fn move_trees(&mut self, at: usize, len: usize) {
+        let is_theirs = |chunk: &&BtrfsChunk| chunk.kind & BTRFS_TREES != 0;
+        let before = self.chunks.iter().find(is_theirs).expect("a chunk");
+        self.remove_chunk(before.copies[0]);
+        self.add_chunk(BTRFS_TREES, at, len);
+        for (number, mut tree) in std::mem::take(&mut self.trees) {
+            for leaf in &mut tree.leaves {
+                leaf.at = self.write_block(number, &leaf.content);
+            }
+            tree.root = self.write_nodes(number, &tree.leaves);
+            self.trees.insert(number, tree);
+        }
+    }
+
+    /// Ends the generation, with the trees that say what all of it takes and
+    /// where the others are.
+    pub fn commit(&mut self) {
+        let all = self.trees.values().flat_map(|tree| &tree.extents);
+        let taken = all.filter(|extent| extent.address > 0);
+        let extents: BTreeMap<u64, &BtrfsExtent> =
+            taken.map(|extent| (extent.address, extent)).collect();
+        let extents = extents.into_values().map(|extent| {
+            let mut item = vec![0; 24];
+            put(&mut item, 0, &1_u64.to_le_bytes());
+            put(&mut item, 8, &extent.made.to_le_bytes());
+            put(&mut item, 16, &1_u64.to_le_bytes());
+            ((extent.address, 168, extent.skip + extent.len), item)
+        });
+        let extents = btrfs_leaf(&extents.collect::<Vec<_>>());
+        let extents = self.write_block(BTRFS_EXTENTS, &extents);
+
+        let mut roots = vec![(BTRFS_EXTENTS, extents, 1)];
+        let trees = self.trees.iter();
+        roots.extend(trees.map(|(&number, tree)| (number, tree.root, tree.references)));
+        let roots = roots
+            .into_iter()
+            .map(|(number, (address, made), references)| {
+                let mut item = vec![0; 439];
+                put(&mut item, 160, &made.to_le_bytes());
+                put(&mut item, 176, &address.to_le_bytes());
+                put(&mut item, 216, &u32::to_le_bytes(references));
+                ((number, 132, 0), item)
+            });
+        let roots = btrfs_leaf(&roots.collect::<Vec<_>>());
+        let root = self.write_block(BTRFS_ROOTS, &roots);
+        self.roots.push(root);
+
+        if self.chunk_root.is_none() {
+            let chunks: Vec<BtrfsItem> = self.chunks.iter().map(BtrfsChunk::item).collect();
+            let root = self.write_block(BTRFS_CHUNKS, &btrfs_leaf(&chunks));
+            self.chunk_root = Some(root);
+        }
+        self.generation += 1;
+    }
+
+    /// Writes a block of `tree`, given from the number of its entries on.
+    fn write_block(&mut self, tree: u64, content: &[u8]) -> BtrfsPointer {
+        let kind = if tree == BTRFS_CHUNKS {
+            BTRFS_SYSTEM
+        } else {
+            BTRFS_TREES
+        };
+        let mut chunks = self.chunks.iter_mut();
+        let chunk = chunks.rfind(|chunk| chunk.kind & kind != 0);
+        let chunk = chunk.expect("a chunk for trees");
+        let skip = self.over.take().map_or_else(
+            || {
+                chunk.blocks += 1;
+                (chunk.blocks - 1) * BTRFS_NODE
+            },
+            |at| at - chunk.copies[0],
+        );
+        assert!(skip + BTRFS_NODE <= chunk.len, "no room for more blocks");
+
+        let address = chunk.address + skip as u64;
+        let mut block = vec![0; BTRFS_HEADER_REST];
+        put(&mut block, 32, &BTRFS_ID);
+        put(&mut block, 48, &address.to_le_bytes());
+        put(&mut block, 80, &self.generation.to_le_bytes());
+        put(&mut block, 88, &tree.to_le_bytes());
+        block.extend(content);
+        let sum = crate::fs::btrfs::crc32c(&block[32..]);
+        put(&mut block, 0, &sum.to_le_bytes());
+        for &copy in &chunk.copies {
+            put(&mut self.bytes, copy + skip, &block);
+            self.blocks.push(copy + skip);
+        }
+        (address, self.generation)
+    }
+
+    /// Makes the next block take the place of the one at `at`.
+    pub fn write_over(&mut self, at: usize) {
+        self.over = Some(at);
+    }
+
+    /// Gives the volume another identity, which its blocks do not get.
+    pub fn rename(&mut self) {
+        self.id = Some([0x7E; 16]);
+    }
+
+    /// Where the first copy of an address lies.
+    fn place(&self, address: u64) -> usize {
+        let of = |chunk: &BtrfsChunk| {
+            let skip = usize::try_from(address.checked_sub(chunk.address)?).ok()?;
+            (skip < chunk.len).then(|| chunk.copies[0] + skip)
+        };
+        self.chunks
+            .iter()
+            .find_map(of)
+            .expect("a chunk that has it")
+    }
+
+    /// Where the leaves of `tree` lie.
+    #[must_use]
+    pub fn leaves(&self, tree: u64) -> Vec<usize> {
+        let leaves = self.trees[&tree].leaves.iter();
+        leaves.map(|leaf| self.place(leaf.at.0)).collect()
+    }
+
+    /// Where every tree block lies that was written, also the copies.
+    #[must_use]
+    pub fn blocks(&self) -> &[usize] {
+        &self.blocks
+    }
+
+    /// The volume as the last generation left it.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let mut block = vec![0; BTRFS_SECTOR];
+        let (root, generation) = self.roots[self.roots.len() - 1];
+        let (chunk_root, _) = self.chunk_root.expect("a chunk tree");
+        let len = self.bytes.len() as u64;
+        put(&mut block, 32, &self.id.unwrap_or(BTRFS_ID));
+        put(&mut block, 64, b"_BHRfS_M");
+        put(&mut block, 72, &generation.to_le_bytes());
+        put(&mut block, 80, &root.to_le_bytes());
+        put(&mut block, 88, &chunk_root.to_le_bytes());
+        put(&mut block, 112, &len.to_le_bytes());
+        put(&mut block, 144, &(BTRFS_SECTOR as u32).to_le_bytes());
+        put(&mut block, 148, &(BTRFS_NODE as u32).to_le_bytes());
+        if self.id.is_some() {
+            put(&mut block, 188, &0x400_u64.to_le_bytes());
+            put(&mut block, 571, &BTRFS_ID);
+        }
+        // This device: its number and its size.
+        put(&mut block, 201, &1_u64.to_le_bytes());
+        put(&mut block, 209, &len.to_le_bytes());
+
+        // The chunk that has the chunk tree, and no more.
+        let mut chunks = self.chunks.iter();
+        let system = chunks.rfind(|chunk| chunk.kind & BTRFS_SYSTEM != 0);
+        let ((first, kind, address), chunk) = system.expect("a chunk for it").item();
+        let system = [
+            &first.to_le_bytes(),
+            &[kind][..],
+            &address.to_le_bytes(),
+            &chunk,
+        ]
+        .concat();
+        put(&mut block, 160, &(system.len() as u32).to_le_bytes());
+        put(&mut block, 811, &system);
+        for (index, (root, generation)) in self.roots.iter().rev().take(4).enumerate() {
+            put(&mut block, 2859 + index * 168, &root.to_le_bytes());
+            put(&mut block, 2867 + index * 168, &generation.to_le_bytes());
+        }
+        for at in [BTRFS_SUPERBLOCK_AT, 64 << 20] {
+            if at + BTRFS_SECTOR <= self.bytes.len() {
+                put(&mut block, 48, &(at as u64).to_le_bytes());
+                put(&mut self.bytes, at, &block);
+                btrfs_reseal(&mut self.bytes, at);
+            }
+        }
+        self.bytes
+    }
 }
 
-/// Stamps a block's CRC-32C into its first four bytes.
-fn btrfs_seal(mut block: Vec<u8>) -> Vec<u8> {
-    let checksum = crate::fs::btrfs::crc32c(&block[32..]);
-    block[0..4].copy_from_slice(&checksum.to_le_bytes());
-    block
+/// A btrfs volume of `len` bytes whose last generation deleted `file`.
+#[must_use]
+pub fn btrfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
+    let mut volume = BtrfsVolume::new(len);
+    let file = volume.add(file);
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    volume.into_bytes()
+}
+
+/// Bytes of the header of a tree block before the number of its entries, and
+/// all of its bytes.
+const BTRFS_HEADER_REST: usize = 96;
+const BTRFS_HEADER: usize = 101;
+
+/// A leaf with `items`, from the number of these on. They grow from its front,
+/// and what they hold from its end.
+fn btrfs_leaf(items: &[BtrfsItem]) -> Vec<u8> {
+    let mut leaf = vec![0; BTRFS_NODE];
+    put(
+        &mut leaf,
+        BTRFS_HEADER_REST,
+        &(items.len() as u32).to_le_bytes(),
+    );
+    let mut end = BTRFS_NODE;
+    for (index, ((number, kind, offset), data)) in items.iter().enumerate() {
+        let at = BTRFS_HEADER + index * 25;
+        end -= data.len();
+        assert!(end >= at + 25, "{} items do not fit a leaf", items.len());
+        put(&mut leaf, at, &number.to_le_bytes());
+        leaf[at + 8] = *kind;
+        put(&mut leaf, at + 9, &offset.to_le_bytes());
+        put(
+            &mut leaf,
+            at + 17,
+            &((end - BTRFS_HEADER) as u32).to_le_bytes(),
+        );
+        put(&mut leaf, at + 21, &(data.len() as u32).to_le_bytes());
+        put(&mut leaf, end, data);
+    }
+    leaf.split_off(BTRFS_HEADER_REST)
+}
+
+/// A node of `level` above `children`, from the number of these on.
+fn btrfs_node(level: u8, children: &[(BtrfsKey, BtrfsPointer)]) -> Vec<u8> {
+    let mut node = vec![0; BTRFS_NODE];
+    put(
+        &mut node,
+        BTRFS_HEADER_REST,
+        &(children.len() as u32).to_le_bytes(),
+    );
+    node[BTRFS_HEADER - 1] = level;
+    for (index, ((number, kind, offset), (address, made))) in children.iter().enumerate() {
+        let at = BTRFS_HEADER + index * 33;
+        put(&mut node, at, &number.to_le_bytes());
+        node[at + 8] = *kind;
+        put(&mut node, at + 9, &offset.to_le_bytes());
+        put(&mut node, at + 17, &address.to_le_bytes());
+        put(&mut node, at + 25, &made.to_le_bytes());
+    }
+    node.split_off(BTRFS_HEADER_REST)
+}
+
+/// Makes the tree block at `at` in `image` a node that leads to itself.
+pub fn btrfs_cycle(image: &mut [u8], at: usize) {
+    let itself = |range: Range<usize>| -> [u8; 8] {
+        let field = &image[at + range.start..at + range.end];
+        field.try_into().expect("a field of eight bytes")
+    };
+    let pointer = (
+        u64::from_le_bytes(itself(48..56)),
+        u64::from_le_bytes(itself(80..88)),
+    );
+    let node = btrfs_node(1, &[((0, 0, 0), pointer)]);
+    put(image, at + BTRFS_HEADER_REST, &node);
+    btrfs_reseal(image, at);
+}
+
+/// Computes the checksum of the superblock or tree block at `at` in `image`
+/// again, so that an edited field reaches the reader.
+pub fn btrfs_reseal(image: &mut [u8], at: usize) {
+    let is_superblock = image[at + 64..at + 72] == *b"_BHRfS_M";
+    let len = if is_superblock {
+        BTRFS_SECTOR
+    } else {
+        BTRFS_NODE
+    };
+    let sum = crate::fs::btrfs::crc32c(&image[at + 32..at + len]);
+    put(image, at, &sum.to_le_bytes());
 }

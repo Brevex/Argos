@@ -12,19 +12,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Timestamps};
 use argos_engine::fixture::images::{Disk, photo_jpeg};
 use argos_engine::fixture::volumes::{
-    APFS_BLOCK, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SECTOR, BTRFS_SUPERBLOCK_AT, EXFAT_TABLE_AT,
-    EXT4_BITMAP, EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT, EXT4_FILE_WRITTEN_AT,
-    EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER, FAT32_TABLE_AT, FatFile,
-    FatVolume, FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT,
-    NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR,
-    apfs_container, apfs_cyclic_tree, btrfs_cyclic_tree, btrfs_node_logical, btrfs_node_offset,
-    btrfs_reseal, btrfs_superblock, btrfs_volume, btrfs_volume_compressed,
-    btrfs_volume_striped_data, exfat_checksum, ext4_directory, ext4_in_use, ext4_superblock,
-    ext4_volume, ext4_volume_with_journal, gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume,
-    truncated, usn_deletion, with_u16_le, with_u32_le, zero_filled,
+    APFS_BLOCK, BTRFS_CHUNK_TREE_AT, BTRFS_CREATED, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES,
+    BTRFS_MIRRORED, BTRFS_NODE, BTRFS_SECTOR, BTRFS_STRIPED, BTRFS_SUPERBLOCK_AT, BTRFS_SYSTEM,
+    BTRFS_TREES_AT, BTRFS_TWICE, BTRFS_WRITTEN, BtrfsExtent, BtrfsFile, BtrfsVolume,
+    EXFAT_TABLE_AT, EXT4_BITMAP, EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT,
+    EXT4_FILE_WRITTEN_AT, EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, FAT_CLUSTER,
+    FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, Image, NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED,
+    NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN, NtfsLayout, NtfsRecord,
+    NtfsVolume, SECTOR, apfs_container, apfs_cyclic_tree, btrfs_cycle, btrfs_reseal, btrfs_volume,
+    exfat_checksum, ext4_directory, ext4_in_use, ext4_superblock, ext4_volume,
+    ext4_volume_with_journal, gpt_image, mbr, ntfs_indx, ntfs_name, ntfs_volume, truncated,
+    usn_deletion, with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
-use argos_engine::fs::btrfs::Btrfs;
+use argos_engine::fs::btrfs::{Btrfs, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::Fat;
 use argos_engine::fs::ntfs::{self, LostFile, Ntfs};
@@ -75,6 +76,12 @@ fn ext4_files(image: &[u8]) -> Files {
     fs.recover_deleted(&mut src)
 }
 
+fn btrfs_files(image: &[u8]) -> Files {
+    let mut src = Cursor::new(image);
+    let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
+    fs.recover_deleted(&mut src)
+}
+
 /// What each reader finds deleted in the volume at the start of `image`.
 fn from_ntfs(image: &[u8]) -> Vec<DeletedFile> {
     ntfs_files(image).deleted
@@ -85,10 +92,7 @@ fn from_ext4(image: &[u8]) -> Vec<DeletedFile> {
 }
 
 fn from_btrfs(image: &[u8]) -> Vec<DeletedFile> {
-    let mut src = Cursor::new(image);
-    let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
-    let live = fs.live(&mut src);
-    fs.recover_deleted(&mut src, &live)
+    btrfs_files(image).deleted
 }
 
 /// The units of `unit` bytes, clusters or blocks, that `files` says are in use.
@@ -169,10 +173,10 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let from_ext4 = ext4.recover_deleted(&mut src).deleted;
 
     let image = btrfs_volume(BTRFS_VOLUME, &file);
-    let mut src = Damaged::at(&image, btrfs_node_offset(2));
+    // The block behind the leaf that has the file.
+    let mut src = Damaged::at(&image, BTRFS_TREES_AT + BTRFS_NODE);
     let btrfs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("btrfs");
-    let live = btrfs.live(&mut src);
-    let from_btrfs = btrfs.recover_deleted(&mut src, &live);
+    let from_btrfs = btrfs.recover_deleted(&mut src).deleted;
 
     for (system, found) in [
         ("NTFS", from_ntfs),
@@ -2486,229 +2490,643 @@ fn a_cyclic_apfs_tree_terminates_instead_of_looping() {
 
 // btrfs
 
-/// Size of the volume in every btrfs case: the metadata chunk, and room for
-/// content.
+/// Size of the volume in every btrfs case: the trees, and room for content.
 const BTRFS_VOLUME: usize = 1 << 20;
 
-#[test]
-fn btrfs_recovers_an_inode_present_in_an_older_backup_root() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, 3 * BTRFS_SECTOR);
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
+/// Bytes of each file of [`btrfs_with`].
+const BTRFS_FILE: usize = 2 * BTRFS_SECTOR;
 
-    let found = from_btrfs(&image);
+/// A btrfs volume in which the content of files of [`BTRFS_FILE`] bytes lies one
+/// after another. No tree has them yet.
+fn btrfs_with<const N: usize>(names: [&str; N]) -> (BtrfsVolume, [BtrfsFile; N]) {
+    let mut volume = BtrfsVolume::new(BTRFS_VOLUME);
+    let mut at = BTRFS_DATA_AT;
+    let files = names.map(|name| {
+        let file = volume.add(&FilePlan::new(name, at, BTRFS_FILE));
+        at += BTRFS_FILE;
+        file
+    });
+    (volume, files)
+}
 
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name.as_deref(), Some("shot.jpg"));
-    assert_eq!(found[0].confidence, Confidence::FsMetadata);
-    assert!(
-        found[0].timestamps.modified.is_some(),
-        "the inode item's times must be carried through"
-    );
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+/// The place that [`btrfs_with`] gives the file with this index.
+fn btrfs_place(index: usize) -> ByteRange {
+    let at = BTRFS_DATA_AT + index * BTRFS_FILE;
+    ByteRange::new(ByteOffset::new(at as u64), BTRFS_FILE as u64)
+}
+
+/// Asserts that `files` are all that is deleted in the volume of `image`: each
+/// by its name, its one extent and its tier.
+fn assert_deleted(image: &[u8], files: &[(&str, ByteRange, Confidence)], case: &str) {
+    let found = from_btrfs(image);
+    let found: Vec<_> = found
+        .iter()
+        .map(|file| (file.name.as_deref(), &*file.extents, file.confidence))
+        .collect();
+    let expected: Vec<_> = files
+        .iter()
+        .map(|(name, place, tier)| (Some(*name), slice::from_ref(place), *tier))
+        .collect();
+    assert_eq!(found, expected, "{case}");
 }
 
 #[test]
-fn btrfs_recovers_a_fragmented_file_in_extent_order() {
-    let file = FilePlan::fragmented(
-        "holiday.jpg",
-        &[
-            (BTRFS_DATA_AT + 4 * BTRFS_SECTOR, BTRFS_SECTOR),
-            (BTRFS_DATA_AT, 2 * BTRFS_SECTOR),
-            (BTRFS_DATA_AT + 8 * BTRFS_SECTOR, BTRFS_SECTOR),
-        ],
-    );
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
-
-    let found = from_btrfs(&image);
-
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].extents.len(), 3);
-    // In the order of the file, which is not that of the medium.
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+fn a_deleted_btrfs_file_has_its_name_its_times_and_its_place() {
+    let (sector, data) = (BTRFS_SECTOR, BTRFS_DATA_AT);
+    for file in [
+        FilePlan::new("shot.jpg", data, 3 * sector),
+        // In the order of the file, which is not that of the medium.
+        FilePlan::fragmented(
+            "holiday.jpg",
+            &[
+                (data + 4 * sector, sector),
+                (data, 2 * sector),
+                (data + 8 * sector, sector),
+            ],
+        ),
+        // Whole sectors are allotted, and the file ends inside the last.
+        FilePlan::fragmented(
+            "praia de março.jpg",
+            &[(data + 4 * sector, sector), (data, sector + 1234)],
+        ),
+    ] {
+        let image = btrfs_volume(BTRFS_VOLUME, &file);
+        let at = |seconds| Some(UNIX_EPOCH + Duration::from_secs(seconds));
+        let expected = DeletedFile {
+            name: Some(file.name.clone()),
+            timestamps: Timestamps {
+                created: at(BTRFS_CREATED),
+                modified: at(BTRFS_WRITTEN),
+                deleted: None,
+            },
+            size: file.content.len() as u64,
+            extents: expect_extents(&file),
+            confidence: Confidence::FsMetadata,
+            source_object: Some(257),
+        };
+        let found = from_btrfs(&image);
+        assert_eq!(found, [expected]);
+        assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+    }
 }
 
 #[test]
-fn a_btrfs_file_ends_where_its_size_says_and_not_with_its_last_sector() {
+fn a_btrfs_file_has_its_part_of_an_extent() {
+    let (mut volume, [mut file]) = btrfs_with(["shot.jpg"]);
+    let sector = BTRFS_SECTOR as u64;
+    (file.extents[0].skip, file.extents[0].len) = (sector, sector);
+    file.size = sector;
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+
+    let at = ByteOffset::new(BTRFS_DATA_AT as u64 + sector);
+    let part = ByteRange::new(at, sector);
+    let expected = ("shot.jpg", part, Confidence::FsMetadata);
+    assert_deleted(&volume.into_bytes(), &[expected], "the second half");
+}
+
+#[test]
+fn the_content_of_a_small_btrfs_file_is_in_its_leaf() {
+    let mut volume = BtrfsVolume::new(BTRFS_VOLUME);
+    let content = content(700, 3);
+    let file = volume.add_inline("icon.png", &content);
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    let leaf = volume.leaves(BTRFS_FILES)[0];
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    let image = volume.into_bytes();
+
+    let files = btrfs_files(&image);
+
+    let [file] = files.deleted.as_slice() else {
+        panic!("one file, not {:?}", files.deleted)
+    };
+    assert_eq!(held(&image, &file.extents), content);
+    let place = file.extents[0].start.get();
+    assert!((leaf as u64..(leaf + BTRFS_NODE) as u64).contains(&place));
+    assert!(!files.in_use.has(place), "no other file can have it");
+}
+
+#[test]
+fn a_btrfs_file_ends_before_what_the_medium_does_not_have() {
+    type Make = fn(&mut BtrfsExtent);
+    // The bytes of such an extent are not on the medium as they are in the file.
+    let gaps: [(&str, Make); 4] = [
+        ("compressed", |extent| extent.compression = 1),
+        ("encrypted", |extent| extent.encryption = 1),
+        // One that was split has a place in the hole, which is no address.
+        ("a hole", |extent| {
+            (extent.address, extent.skip) = (0, extent.address);
+        }),
+        ("not written", |extent| extent.is_unwritten = true),
+    ];
     let first = (BTRFS_DATA_AT + 4 * BTRFS_SECTOR, BTRFS_SECTOR);
-    let last = (BTRFS_DATA_AT, BTRFS_SECTOR + 1234);
-    let file = FilePlan::fragmented("shot.jpg", &[first, last]);
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
+    let plan = FilePlan::fragmented("shot.jpg", &[first, (BTRFS_DATA_AT, BTRFS_FILE)]);
+    for (gap, make) in gaps {
+        for index in [0, 1] {
+            let mut volume = BtrfsVolume::new(BTRFS_VOLUME);
+            // An older leaf has bytes there, which are not those of the file
+            // any more.
+            let mut file = volume.add(&plan);
+            volume.write(BTRFS_FILES, &[&[&file]]);
+            volume.commit();
+            make(&mut file.extents[index]);
+            volume.write(BTRFS_FILES, &[&[&file]]);
+            volume.commit();
+            volume.write(BTRFS_FILES, &[&[]]);
+            volume.commit();
+
+            let place = expect_extents(&plan)[0];
+            let expected = ("shot.jpg", place, Confidence::FsMetadata);
+            let expected = &[expected][..index];
+            assert_deleted(&volume.into_bytes(), expected, &format!("{gap} at {index}"));
+        }
+    }
+}
+
+#[test]
+fn a_btrfs_file_has_a_place_when_all_of_it_is_on_this_device() {
+    // Of a mirrored chunk each device has all. Of a striped one it has a part,
+    // and which one is not known.
+    let place = [("shot.jpg", btrfs_place(0), Confidence::FsMetadata)];
+    for (profile, expected) in [(BTRFS_MIRRORED, &place[..]), (BTRFS_STRIPED, &[])] {
+        let mut volume = BtrfsVolume::with_profiles(BTRFS_VOLUME, 0, profile);
+        let file = volume.add(&FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_FILE));
+        volume.write(BTRFS_FILES, &[&[&file]]);
+        volume.commit();
+        volume.write(BTRFS_FILES, &[&[]]);
+        volume.commit();
+
+        assert_deleted(&volume.into_bytes(), expected, &format!("{profile:#x}"));
+    }
+}
+
+#[test]
+fn a_btrfs_file_is_as_its_last_leaf_describes_it() {
+    let (mut volume, [file, other]) = btrfs_with(["IMG_0042.JPG", "other.jpg"]);
+    let half = BTRFS_FILE as u64 / 2;
+    let mut begun = file.clone();
+    (begun.size, begun.extents[0].len) = (half, half);
+    let renamed = BtrfsFile {
+        name: "beach.jpg".to_owned(),
+        ..begun.clone()
+    };
+    for version in [&begun, &renamed] {
+        volume.write(BTRFS_FILES, &[&[version, &other]]);
+        volume.commit();
+    }
+
+    // Its deletion takes the name first. What has it open can still write to it,
+    // and when nothing has it open any more it is emptied.
+    let open = BtrfsFile { links: 0, ..file };
+    let emptied = BtrfsFile {
+        size: 0,
+        extents: Vec::new(),
+        ..open.clone()
+    };
+    let steps: [(&str, &[&BtrfsFile]); 3] = [
+        ("open", &[&open, &other]),
+        ("emptied", &[&emptied, &other]),
+        ("gone", &[&other]),
+    ];
+    let expected = [("beach.jpg", btrfs_place(0), Confidence::FsMetadata)];
+    for (step, files) in steps {
+        volume.write(BTRFS_FILES, &[files]);
+        volume.commit();
+        assert_deleted(&volume.clone().into_bytes(), &expected, step);
+    }
+}
+
+#[test]
+fn a_btrfs_file_can_go_on_in_the_next_leaf() {
+    let mut volume = BtrfsVolume::new(BTRFS_VOLUME);
+    let plan = |name, at| {
+        let first = (BTRFS_DATA_AT + (at + 3) * BTRFS_SECTOR, BTRFS_SECTOR);
+        let second = (BTRFS_DATA_AT + at * BTRFS_SECTOR, BTRFS_SECTOR);
+        FilePlan::fragmented(name, &[first, second])
+    };
+    let [gone, kept] = [plan("gone.jpg", 0), plan("kept.jpg", 8)];
+    let parts = [&gone, &kept].map(|plan| volume.add(plan).split(1));
+    let [(gone_first, gone_rest), (first, rest)] = &parts;
+    let leaves: &[&[&BtrfsFile]] = &[&[gone_first], &[gone_rest, first], &[rest]];
+    // A subvolume that was deleted, of which there is a snapshot.
+    volume.write(256, leaves);
+    volume.snapshot(257, 256);
+    volume.write(BTRFS_FILES, leaves);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[first], &[rest]]);
+    volume.write(257, &[&[first], &[rest]]);
+    volume.remove(256);
+    volume.commit();
+    let image = volume.into_bytes();
 
     let found = from_btrfs(&image);
 
-    assert_eq!(found.len(), 1);
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+    // Two trees had it, so it is deleted twice.
+    assert_eq!(found.len(), 2);
+    for file in found {
+        assert_eq!(file.name.as_deref(), Some("gone.jpg"));
+        assert_recovers_the_planted_bytes(&image, &gone, &file.extents);
+    }
 }
 
 #[test]
-fn btrfs_resolves_extents_through_the_chunk_tree() {
-    let file = FilePlan::new("mapped.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
-
-    let found = from_btrfs(&image);
-
-    assert_eq!(found.len(), 1);
-    // The two addresses differ, so a reader that took one for the other would
-    // not have got here.
-    assert_ne!(
-        btrfs_node_logical(0),
-        btrfs_node_offset(0) as u64,
-        "the fixture must not let logical and physical coincide"
-    );
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+fn a_former_btrfs_leaf_is_read_long_after_its_generation() {
+    let (mut volume, [file]) = btrfs_with(["gone.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    for later in 1..6 {
+        volume.commit();
+        // The superblock names four generations, today's included.
+        let tier = if later < 4 {
+            Confidence::FsMetadata
+        } else {
+            Confidence::JournalResidue
+        };
+        let image = volume.clone().into_bytes();
+        let expected = ("gone.jpg", btrfs_place(0), tier);
+        assert_deleted(&image, &[expected], &format!("{later} generations later"));
+    }
 }
 
 #[test]
-fn a_stale_tree_block_no_root_reaches_still_names_its_file() {
-    let file = FilePlan::new("gone.jpg", BTRFS_DATA_AT, 2 * BTRFS_SECTOR);
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
+fn a_btrfs_file_that_exists_is_not_deleted_whatever_became_of_a_snapshot() {
+    type Leaves<'a> = &'a [&'a [&'a BtrfsFile]];
+    let names = ["1.jpg", "gone.jpg", "2.jpg", "3.jpg", "4.jpg"];
+    let (volume, [one, gone, two, three, four]) = btrfs_with(names);
+    // Each tree that had the file says so.
+    let deleted = |image: Vec<u8>| -> HashSet<_> {
+        let files = from_btrfs(&image).into_iter();
+        files.map(|file| (file.name, file.extents)).collect()
+    };
+    let expected = HashSet::from([(Some("gone.jpg".to_owned()), vec![btrfs_place(1)])]);
+    let cases: [(&str, Leaves<'_>, Leaves<'_>); 2] = [
+        (
+            "one leaf",
+            &[&[&one, &gone, &two, &three, &four]],
+            &[&[&one, &two, &three, &four]],
+        ),
+        (
+            "several leaves",
+            &[&[&one, &gone], &[&two], &[&three], &[&four]],
+            &[&[&one], &[&two], &[&three], &[&four]],
+        ),
+    ];
+    for (leaves, before, after) in cases {
+        // Made and deleted again.
+        let mut made = volume.clone();
+        made.write(BTRFS_FILES, before);
+        made.commit();
+        made.snapshot(256, BTRFS_FILES);
+        made.commit();
+        made.write(BTRFS_FILES, after);
+        made.remove(256);
+        made.commit();
+        assert_eq!(deleted(made.into_bytes()), expected, "{leaves}, made");
 
-    let mut src = Cursor::new(&image);
-    let fs = Btrfs::locate(&mut src, BTRFS_ANCHOR).expect("a btrfs volume");
-    let live = fs.live(&mut src);
-    let found = fs.orphan_scan(
-        &mut src,
-        &live,
-        ByteRange::new(ByteOffset::new(0), image.len() as u64),
-    );
-
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name.as_deref(), Some("gone.jpg"));
-    // No live tree reaches the leaf, so the extents may belong to another file
-    // by now.
-    assert_eq!(found[0].confidence, Confidence::JournalResidue);
-    assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
-}
-
-#[test]
-fn btrfs_rejects_a_block_whose_checksum_does_not_match() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // Corrupt a byte the seal covers, and leave the seal alone.
-    image[btrfs_node_offset(4) + 64] ^= 0xFF;
-
-    let found = from_btrfs(&image);
-
-    assert!(
-        found.is_empty(),
-        "a block failing its checksum must never be trusted"
-    );
-}
-
-#[test]
-fn a_superblock_whose_checksum_does_not_match_locates_no_volume() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    image[BTRFS_SUPERBLOCK_AT + 100] ^= 0xFF;
-
-    assert_eq!(Btrfs::locate(&mut Cursor::new(&image), BTRFS_ANCHOR), None);
-    assert_eq!(residue(&image).anchors, []);
-}
-
-#[test]
-fn a_cyclic_btrfs_tree_terminates_instead_of_looping() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // The tree of the past generation becomes a node that points back at
-    // itself.
-    let cyclic = btrfs_cyclic_tree(btrfs_node_logical(4));
-    let at = btrfs_node_offset(4);
-    image[at..at + BTRFS_NODE].copy_from_slice(&cyclic);
-
-    // The bounded walk must return; that this call ends is the assertion.
-    let found = from_btrfs(&image);
-    assert!(
-        found.is_empty(),
-        "a cyclic tree carries no recoverable records"
-    );
-}
-
-#[test]
-fn a_truncated_btrfs_superblock_is_never_misread() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let image = btrfs_volume(BTRFS_VOLUME, &file);
-    for keep in [0, 64, 100, BTRFS_SUPERBLOCK_AT, BTRFS_SUPERBLOCK_AT + 2048] {
-        let cut = truncated(&image, keep);
-        let opened = Btrfs::locate(&mut Cursor::new(&cut), BTRFS_ANCHOR);
-        assert!(
-            opened.is_none(),
-            "a superblock cut at {keep} must not yield a volume"
+        // It takes the place of what it is a snapshot of.
+        let mut back = volume.clone();
+        back.write(BTRFS_FILES, &[&[]]);
+        back.write(256, before);
+        back.commit();
+        back.snapshot(257, 256);
+        back.commit();
+        back.remove(256);
+        back.commit();
+        let image = back.clone().into_bytes();
+        assert_deleted(&image, &[], &format!("{leaves}, in its place"));
+        back.write(257, after);
+        back.commit();
+        assert_eq!(
+            deleted(back.into_bytes()),
+            expected,
+            "{leaves}, in its place"
         );
     }
 }
 
 #[test]
-fn an_overflowed_item_count_is_rejected_before_any_allocation() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    // The number of items, at byte 96, with the checksum made right again.
-    let at = btrfs_node_offset(4);
-    image[at + 96..at + 100].copy_from_slice(&u32::MAX.to_le_bytes());
-    btrfs_reseal(&mut image, at);
+fn a_btrfs_file_that_only_a_snapshot_has_is_deleted() {
+    let (mut volume, [kept, gone]) = btrfs_with(["kept.jpg", "gone.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&kept], &[&gone]]);
+    volume.snapshot(256, BTRFS_FILES);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[&kept]]);
+    for _ in 0..5 {
+        volume.commit();
+    }
+    let image = volume.into_bytes();
 
-    // It ends at what the block can hold.
-    let found = from_btrfs(&image);
-    assert!(
-        found.len() <= 1,
-        "an absurd item count must not multiply records"
-    );
+    // The leaf is that of a tree of today, so it is as good as any.
+    let expected = ("gone.jpg", btrfs_place(1), Confidence::FsMetadata);
+    assert_deleted(&image, &[expected], "in a snapshot");
+    // Its extent is in use, but by the same file.
+    let in_use = btrfs_files(&image).in_use;
+    assert!(!in_use.overlaps(btrfs_place(1)));
+    assert!(in_use.overlaps(btrfs_place(0)));
 }
 
 #[test]
-fn a_striped_chunk_yields_no_extents_rather_than_wrong_ones() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let image = btrfs_volume_striped_data(BTRFS_VOLUME, &file);
-
-    let found = from_btrfs(&image);
-
-    assert!(
-        found.is_empty(),
-        "a chunk whose stripes are partly on another device must not be resolved"
-    );
+fn the_files_of_a_btrfs_subvolume_are_deleted_with_it() {
+    let (mut volume, [file, other]) = btrfs_with(["trip.jpg", "kept.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&other]]);
+    volume.write(256, &[&[&file]]);
+    volume.commit();
+    let expected = [("trip.jpg", btrfs_place(0), Confidence::FsMetadata)];
+    // It loses its name first, and is taken apart later.
+    volume.release(256);
+    volume.commit();
+    assert_deleted(&volume.clone().into_bytes(), &expected, "released");
+    volume.remove(256);
+    volume.commit();
+    assert_deleted(&volume.into_bytes(), &expected, "removed");
 }
 
 #[test]
-fn a_compressed_extent_is_not_reported_as_the_file() {
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let image = btrfs_volume_compressed(BTRFS_VOLUME, &file);
+fn what_a_btrfs_volume_has_in_use_are_its_trees_and_its_extents() {
+    let (mut volume, [gone, kept]) = btrfs_with(["gone.jpg", "kept.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&gone, &kept]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    let blocks: Vec<usize> = volume.blocks().to_vec();
+    // The first half of the place goes to another file.
+    let first = FilePlan::new("now.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
+    let now = volume.add(&first);
+    let mut later = volume.clone();
+    later.write(BTRFS_FILES, &[&[&kept, &now]]);
+    later.commit();
 
-    let found = from_btrfs(&image);
-
-    assert!(
-        found.is_empty(),
-        "compressed bytes on the medium are not the file's bytes"
-    );
+    let sectors = |from: usize, len: usize| from / BTRFS_SECTOR..(from + len) / BTRFS_SECTOR;
+    for (volume, files) in [(volume, 1..2), (later, 0..2)] {
+        let has_now = files.start == 0;
+        let blocks = if has_now { volume.blocks() } else { &blocks };
+        let mut expected: Vec<usize> = blocks
+            .iter()
+            .filter(|at| **at >= BTRFS_TREES_AT)
+            .flat_map(|&at| sectors(at, BTRFS_NODE))
+            .chain(sectors(BTRFS_DATA_AT + BTRFS_FILE, BTRFS_FILE))
+            .chain(sectors(BTRFS_DATA_AT, BTRFS_SECTOR).filter(|_| has_now))
+            .collect();
+        expected.sort_unstable();
+        let image = volume.into_bytes();
+        let files = btrfs_files(&image);
+        assert_eq!(units_in_use(&files, BTRFS_SECTOR, &image), expected);
+        // What it lost since is for others to find out.
+        assert_eq!(files.deleted[0].extents, [btrfs_place(0)]);
+    }
 }
 
 #[test]
-fn a_btrfs_mirror_locates_the_volume_when_the_primary_is_gone() {
-    // The second superblock is 64 MiB into the volume. A copy says which one it
-    // is, and so where the volume begins.
-    const MIRROR_AT: usize = 64 << 20;
-    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
-    let mut image = btrfs_volume(BTRFS_VOLUME, &file);
-    let mirror = btrfs_superblock(
-        MIRROR_AT as u64,
-        image.len() as u64,
-        9,
-        btrfs_node_logical(1),
-        btrfs_node_logical(0),
-        &[(6, btrfs_node_logical(3)), (9, btrfs_node_logical(1))],
+fn a_btrfs_file_is_where_its_chunk_was() {
+    let (mut volume, [gone]) = btrfs_with(["gone.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&gone]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    volume.remove_chunk(BTRFS_DATA_AT);
+    volume.commit();
+    let old = ("gone.jpg", btrfs_place(0), Confidence::FsMetadata);
+    let image = volume.clone().into_bytes();
+    assert_deleted(&image, &[old], "the chunk was given up");
+
+    // Another chunk gets the same addresses, and lies elsewhere.
+    let at = BTRFS_DATA_AT + 32 * BTRFS_SECTOR;
+    volume.add_chunk(BTRFS_DATA, at, 32 * BTRFS_SECTOR);
+    let plan = FilePlan::new("later.jpg", at, BTRFS_FILE);
+    let later = volume.add(&plan);
+    assert_eq!(later.extents[0].address, gone.extents[0].address);
+    volume.write(BTRFS_FILES, &[&[&later]]);
+    volume.commit();
+    let image = volume.clone().into_bytes();
+    assert_deleted(&image, &[old], "the addresses are used again");
+    let in_use = btrfs_files(&image).in_use;
+    assert!(!in_use.overlaps(btrfs_place(0)));
+    assert!(in_use.overlaps(expect_extents(&plan)[0]));
+    // The chunk is still there when the chunk tree is written again.
+    volume.add_chunk(BTRFS_DATA, at + 32 * BTRFS_SECTOR, BTRFS_SECTOR);
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    let old = (old.0, old.1, Confidence::JournalResidue);
+    let new = (
+        "later.jpg",
+        expect_extents(&plan)[0],
+        Confidence::FsMetadata,
     );
-    image[BTRFS_SUPERBLOCK_AT..][..4096].fill(0);
-    image.resize(MIRROR_AT, 0);
-    image.extend(&*mirror);
+    assert_deleted(&volume.into_bytes(), &[old, new], "both are deleted");
+}
+
+#[test]
+fn a_btrfs_file_is_found_after_its_trees_were_moved() {
+    let mut volume = BtrfsVolume::new(2 * BTRFS_VOLUME);
+    let place = |index| FilePlan::new("", BTRFS_DATA_AT + index * BTRFS_FILE, BTRFS_FILE);
+    let [gone, kept] = [("gone.jpg", 0), ("kept.jpg", 1)].map(|(name, index)| BtrfsFile {
+        name: name.to_owned(),
+        ..volume.add(&place(index))
+    });
+    volume.write(BTRFS_FILES, &[&[&gone, &kept]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    volume.move_trees(3 * BTRFS_VOLUME / 2, BTRFS_VOLUME / 2);
+    let mut expected = ("gone.jpg", btrfs_place(0), Confidence::FsMetadata);
+    for generations in 1..6 {
+        volume.commit();
+        if generations > 2 {
+            expected.2 = Confidence::JournalResidue;
+        }
+        let image = volume.clone().into_bytes();
+        assert_deleted(&image, &[expected], &format!("{generations} generations"));
+    }
+
+    // The chunk tree is moved as well. Where the trees were is only in a leaf
+    // that lies where that tree was.
+    volume.add_chunk(BTRFS_SYSTEM, BTRFS_VOLUME, 8 * BTRFS_NODE);
+    volume.commit();
+    volume.remove_chunk(BTRFS_CHUNK_TREE_AT);
+    volume.commit();
+    assert_deleted(&volume.into_bytes(), &[expected], "the chunk tree is moved");
+}
+
+#[test]
+fn a_btrfs_block_is_read_from_its_other_copy() {
+    let mut volume = BtrfsVolume::with_profiles(BTRFS_VOLUME, BTRFS_TWICE, 0);
+    let file = volume.add(&FilePlan::new("gone.jpg", BTRFS_DATA_AT, BTRFS_FILE));
+    let kept = volume.add(&FilePlan::new(
+        "kept.jpg",
+        BTRFS_DATA_AT + BTRFS_FILE,
+        BTRFS_FILE,
+    ));
+    volume.write(BTRFS_FILES, &[&[&file, &kept]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    let image = volume.into_bytes();
+    let expected = [("gone.jpg", btrfs_place(0), Confidence::FsMetadata)];
+    let half = (BTRFS_DATA_AT - BTRFS_TREES_AT) / 2;
+    for lost in [0, half] {
+        let mut image = image.clone();
+        image[BTRFS_TREES_AT + lost..][..half].fill(0);
+        assert_deleted(&image, &expected, &format!("lost from {lost}"));
+    }
+}
+
+#[test]
+fn a_btrfs_address_that_was_written_again_is_not_followed() {
+    // An earlier generation leads to a leaf of the volume, which has become one
+    // of another tree. The files in it are those of that tree, and exist.
+    let (mut volume, [gone, a, b]) = btrfs_with(["gone.jpg", "a.jpg", "b.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&gone]]);
+    volume.write(256, &[&[&a]]);
+    let leaf = volume.leaves(BTRFS_FILES)[0];
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    volume.write_over(leaf);
+    volume.write(256, &[&[&a, &b]]);
+    volume.commit();
+
+    assert_deleted(&volume.into_bytes(), &[], "written again");
+}
+
+#[test]
+fn a_btrfs_volume_keeps_its_blocks_when_it_gets_another_identity() {
+    let (mut volume, [gone, kept]) = btrfs_with(["gone.jpg", "kept.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&gone, &kept]]);
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[&kept]]);
+    volume.commit();
+    volume.rename();
+
+    let expected = ("gone.jpg", btrfs_place(0), Confidence::FsMetadata);
+    assert_deleted(&volume.into_bytes(), &[expected], "another identity");
+}
+
+#[test]
+fn the_checksum_of_btrfs_is_crc_32c() {
+    // The vectors of RFC 3720, B.4, and the one every catalogue of CRCs has.
+    let counting: [u8; 32] = std::array::from_fn(|at| u8::try_from(at).expect("small"));
+    for (bytes, sum) in [
+        (&b"123456789"[..], 0xE306_9283),
+        (&[0; 32], 0x8A91_36AA),
+        (&[0xFF; 32], 0x62A8_AB43),
+        (&counting, 0x46DD_794E),
+    ] {
+        assert_eq!(crc32c(bytes), sum, "{bytes:02X?}");
+    }
+}
+
+/// A btrfs volume with a deleted file, and where the leaf lies that has it.
+fn btrfs_with_a_former_leaf() -> (Vec<u8>, usize) {
+    let (mut volume, [file]) = btrfs_with(["shot.jpg"]);
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    let leaf = volume.leaves(BTRFS_FILES)[0];
+    volume.commit();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    (volume.into_bytes(), leaf)
+}
+
+#[test]
+fn a_btrfs_block_that_is_damaged_says_nothing() {
+    let (image, leaf) = btrfs_with_a_former_leaf();
+    assert_eq!(from_btrfs(&image).len(), 1);
+
+    // A byte the checksum covers.
+    let mut flipped = image.clone();
+    flipped[leaf + BTRFS_NODE - 1] ^= 0xFF;
+    assert_deleted(&flipped, &[], "a flipped byte");
+
+    // The block of another volume, which a file can hold.
+    let mut foreign = image.clone();
+    foreign[leaf + 32] ^= 0xFF;
+    btrfs_reseal(&mut foreign, leaf);
+    assert_deleted(&foreign, &[], "another volume");
+}
+
+#[test]
+fn a_btrfs_node_that_leads_to_itself_has_an_end() {
+    let (image, leaf) = btrfs_with_a_former_leaf();
+    let blocks = (leaf..BTRFS_DATA_AT).step_by(BTRFS_NODE);
+    for at in blocks.filter(|&at| image[at + 32] != 0) {
+        let mut image = image.clone();
+        btrfs_cycle(&mut image, at);
+        // That this returns is what counts.
+        assert!(from_btrfs(&image).len() <= 1, "{at}");
+    }
+}
+
+#[test]
+fn a_btrfs_leaf_has_no_more_items_than_fit() {
+    let (mut image, leaf) = btrfs_with_a_former_leaf();
+    image[leaf + 96..leaf + 100].copy_from_slice(&u32::MAX.to_le_bytes());
+    btrfs_reseal(&mut image, leaf);
+
+    let expected = ("shot.jpg", btrfs_place(0), Confidence::FsMetadata);
+    assert_deleted(&image, &[expected], "4 billion items");
+}
+
+#[test]
+fn a_btrfs_superblock_that_is_not_all_there_locates_no_volume() {
+    let (image, _) = btrfs_with_a_former_leaf();
+    for keep in [0, 64, 100, BTRFS_SUPERBLOCK_AT, BTRFS_SUPERBLOCK_AT + 2048] {
+        let cut = truncated(&image, keep);
+        let volume = Btrfs::locate(&mut Cursor::new(&cut), BTRFS_ANCHOR);
+        assert_eq!(volume, None, "cut at {keep}");
+    }
+
+    let mut flipped = image;
+    flipped[BTRFS_SUPERBLOCK_AT + 100] ^= 0xFF;
+    let volume = Btrfs::locate(&mut Cursor::new(&flipped), BTRFS_ANCHOR);
+    assert_eq!(volume, None);
+    assert_eq!(residue(&flipped).anchors, []);
+}
+
+#[test]
+fn a_btrfs_volume_is_found_by_the_copy_of_its_superblock() {
+    // It is 64 MiB into the volume. A copy says which one it is, and so where
+    // the volume begins.
+    const COPY_AT: usize = 64 << 20;
+    let file = FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR);
+    let mut image = btrfs_volume(COPY_AT + BTRFS_SECTOR, &file);
+    image[BTRFS_SUPERBLOCK_AT..][..BTRFS_SECTOR].fill(0);
 
     let mut src = Cursor::new(&image);
-    let mirror = ByteOffset::new(MIRROR_AT as u64);
-    let fs = Btrfs::locate(&mut src, mirror).expect("a btrfs volume");
+    let copy = ByteOffset::new(COPY_AT as u64);
+    let fs = Btrfs::locate(&mut src, copy).expect("a btrfs volume");
     let volume = fs.volume();
     assert_eq!(volume.range.start, ByteOffset::new(0));
+    assert_eq!(volume.range.len, image.len() as u64);
     assert_eq!(volume.allocation_bytes, BTRFS_SECTOR as u64);
-    let live = fs.live(&mut src);
-    let found = fs.recover_deleted(&mut src, &live);
+    let found = fs.recover_deleted(&mut src).deleted;
     assert_eq!(found.len(), 1);
     assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
+}
+
+#[test]
+fn a_btrfs_volume_is_read_as_its_newest_superblock_has_it() {
+    const COPY_AT: usize = 64 << 20;
+    let mut volume = BtrfsVolume::new(COPY_AT + BTRFS_SECTOR);
+    let file = volume.add(&FilePlan::new("shot.jpg", BTRFS_DATA_AT, BTRFS_SECTOR));
+    volume.write(BTRFS_FILES, &[&[&file]]);
+    volume.commit();
+    let before = volume.clone().into_bytes();
+    volume.write(BTRFS_FILES, &[&[]]);
+    volume.commit();
+    let mut image = volume.into_bytes();
+    // The last write to one of them was lost, and that is the one found.
+    for lost in [BTRFS_SUPERBLOCK_AT, COPY_AT] {
+        let last = image[lost..][..BTRFS_SECTOR].to_vec();
+        image[lost..][..BTRFS_SECTOR].copy_from_slice(&before[lost..][..BTRFS_SECTOR]);
+        let mut src = Cursor::new(&image);
+        let fs = Btrfs::locate(&mut src, ByteOffset::new(lost as u64)).expect("a btrfs volume");
+        assert_eq!(fs.recover_deleted(&mut src).deleted.len(), 1, "{lost}");
+        image[lost..][..BTRFS_SECTOR].copy_from_slice(&last);
+    }
 }
 
 // residue sweep
