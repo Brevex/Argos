@@ -123,6 +123,24 @@ jobs:
       # here, in what it does with sixteen-bit samples.
       - run: cargo +nightly miri test -p argos_engine --test hostile a_sixteen_bit_png_decodes
 
+  real-volumes:
+    # The other lanes read volumes that a fixture builds. It follows the same
+    # descriptions of the formats as the readers, so it cannot tell what both
+    # have wrong. These volumes are written by `mkfs` and the kernel, in image
+    # files that only the administrator can mount.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Programs that make file systems
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs dosfstools exfatprogs ntfs-3g
+      - run: >
+          cargo test --config "target.'cfg(unix)'.runner='sudo'"
+          -p argos --test real_volumes -- --ignored
+
   triage-thresholds:
     runs-on: ubuntu-latest
     steps:

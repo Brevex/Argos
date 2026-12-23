@@ -76,8 +76,9 @@ Paths are inside `crates/`, and in the first five rows inside
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
 
 A reader of bytes from a disk also needs a builder in `src/fixture/` and a test
-in `tests/hostile.rs`, in the same change. Two files are written by a test and
-never by hand:
+in `tests/hostile.rs`, in the same change. A file system that Linux can write
+gets a row in `argos/tests/real_volumes.rs` as well. Two files are written by a
+test and never by hand:
 
 ```bash
 # after changing what the window and the engine say to each other
@@ -94,6 +95,7 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs` |
+| Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
 | It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |

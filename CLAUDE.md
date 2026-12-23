@@ -99,6 +99,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo +nightly miri test -p argos_device     # whenever unsafe changes
 
+# whenever a reader in `fs/` changes: volumes that Linux wrote, which only root can mount
+cargo test --config "target.'cfg(unix)'.runner='sudo'" -p argos --test real_volumes -- --ignored
+
 # the window, whose crate is not a member of the workspace
 cargo clippy --manifest-path crates/argos_ui/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path crates/argos_ui/Cargo.toml
