@@ -1452,9 +1452,14 @@ fn an_ext4_file_is_deleted_when_the_volume_has_it_no_more() {
     assert_eq!(from_ext4(&dirty), deleted);
 }
 
-/// The blocks that the ext4 volume in `image` says are in use.
+/// The blocks that the ext4 volume in `image` says are in use, each as a whole.
 fn ext4_blocks_in_use(image: &[u8]) -> Vec<usize> {
-    units_in_use(&ext4_files(image, Origin::Current), EXT4_BLOCK, image)
+    let files = ext4_files(image, Origin::Current);
+    let ends = (EXT4_BLOCK - 1..image.len()).step_by(EXT4_BLOCK);
+    let to_the_end = ends.map(|end| files.in_use.has(end as u64));
+    let used = units_in_use(&files, EXT4_BLOCK, image);
+    assert_eq!(to_the_end.filter(|is_used| *is_used).count(), used.len());
+    used
 }
 
 /// The block of the group descriptors.
@@ -1478,6 +1483,24 @@ fn an_ext4_volume_says_which_of_its_blocks_are_in_use() {
     let flags_at = EXT4_DESCRIPTORS * EXT4_BLOCK + 18;
     let unwritten = with_u16_le(&image, flags_at, 2);
     assert_eq!(ext4_blocks_in_use(&unwritten), none);
+}
+
+/// A format reserves the tables of every group and writes as much of them as it
+/// needs. The rest still has what was there before.
+#[test]
+fn the_part_of_an_ext4_table_that_nobody_wrote_is_not_in_use() {
+    let (mut image, _) = ext4_with_a_deleted_file();
+    ext4_in_use(&mut image, slice::from_ref(&(1..20)));
+    // Of the sixteen inodes, in the blocks from the third on, five were never
+    // given out.
+    let descriptor = EXT4_DESCRIPTORS * EXT4_BLOCK;
+    let image = with_u16_le(&image, descriptor + 28, 5);
+    let used: Vec<usize> = (1..6).chain(7..20).collect();
+    assert_eq!(ext4_blocks_in_use(&image), used);
+
+    // The first mount writes zeros there, and says so.
+    let zeroed = with_u16_le(&image, descriptor + 18, 4);
+    assert_eq!(ext4_blocks_in_use(&zeroed), (1..20).collect::<Vec<_>>());
 }
 
 #[test]

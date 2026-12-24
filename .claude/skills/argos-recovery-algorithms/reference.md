@@ -309,7 +309,10 @@ of the surface has already put it in the manifest.
 - **What is in use** is in the bitmap of each group. Of a volume of today all are read, and of a residual
   one those of the groups that deleted files lie in. The descriptor of a group has the number of its
   free blocks. When the bitmap has another, one of the two was written over or is older, and nothing is
-  taken from either. Both are read as a replay of the journal would leave them.
+  taken from either. Both are read as a replay of the journal would leave them. A format reserves the
+  inode tables of all groups and writes no more of them than it needs. Until the first mount zeroes the
+  rest, that has what was there before. So it is not in use, by the count of unused inodes in the
+  descriptor (`bg_itable_unused`), unless a flag there says that the table was zeroed.
 - **Times.** Creation is `i_crtime`, which only inodes of more than 128 bytes have, and never
   `i_ctime`, which any change sets. Two bits of the field beside each time carry it past 2038. A
   freed inode dates the deletion: `i_dtime`, or `i_ctime` while `i_dtime` still links the inodes whose

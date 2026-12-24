@@ -42,8 +42,10 @@ const INCOMPAT_64BIT: u32 = 0x80;
 const SUPERBLOCK_BYTES: usize = 1024;
 
 /// What a descriptor says of its group (`bg_flags`): that nobody has written its
-/// block bitmap yet, because all it could mark is the group's own tables.
+/// block bitmap yet, because all it could mark is the group's own tables, and
+/// that somebody has zeroed what it does not use of its inode table.
 const GROUP_BLOCK_UNINIT: u16 = 0x2;
+const GROUP_INODE_ZEROED: u16 = 0x4;
 
 /// Inode of the root directory, and the first that is none of those the system
 /// keeps for itself.
@@ -130,6 +132,19 @@ pub struct Ext4 {
     /// laid out as an inode.
     journal_inode: u32,
     journal_copy: [u8; 128],
+}
+
+/// The inode table of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Table {
+    /// Its first block.
+    block: u64,
+    group: u32,
+    /// How many of its inodes, from the first on, the volume has written. A
+    /// format reserves the tables of all groups and writes no more of them than
+    /// it needs, so the others hold what was there before, until the first mount
+    /// zeroes them.
+    written: u32,
 }
 
 impl Ext4 {
@@ -290,8 +305,8 @@ impl Ext4 {
         let tables = self.inode_tables(src);
         let step = tables.len().div_ceil(LOOKED_AT).max(1);
         let mut inodes = Vec::new();
-        tables.iter().step_by(step).any(|&(block, _)| {
-            let at = self.block_at(block);
+        tables.iter().step_by(step).any(|table| {
+            let at = self.block_at(table.block);
             at.is_some_and(|at| read_at(src, at.get(), LOOKED_AT_BYTES, &mut inodes))
                 && inodes
                     .chunks_exact(self.inode_bytes.into())
@@ -304,10 +319,10 @@ impl Ext4 {
         let index = number.checked_sub(1)?;
         let group = u64::from(index / self.inodes_per_group);
         let descriptor = self.descriptor(src, group, |block| self.block_at(block))?;
-        let table = self.table_of(&descriptor)?;
+        let table = self.table_of(index / self.inodes_per_group, &descriptor)?;
         let from_start =
             u64::from(index % self.inodes_per_group).checked_mul(u64::from(self.inode_bytes))?;
-        let at = self.block_at(table)?.checked_add(from_start)?;
+        let at = self.block_at(table.block)?.checked_add(from_start)?;
         let mut inode = Vec::new();
         read_at(src, at.get(), usize::from(self.inode_bytes), &mut inode).then_some(inode)
     }
@@ -318,10 +333,10 @@ impl Ext4 {
             .checked_add(block.checked_mul(self.block_bytes)?)
     }
 
-    /// First block of the inode table that `descriptor` states, when that is one
-    /// of a group: the table and the two bitmaps lie in the volume, each in
-    /// blocks of its own.
-    fn table_of(&self, descriptor: &[u8]) -> Option<u64> {
+    /// The inode table of `group` that `descriptor` states, when that is one of a
+    /// group: the table and the two bitmaps lie in the volume, each in blocks of
+    /// its own.
+    fn table_of(&self, group: u32, descriptor: &[u8]) -> Option<Table> {
         // Only a descriptor of 64 bytes has room for the high halves.
         let [blocks, inodes, table] = [0, 4, 8].map(|at| {
             let high = u32_le(descriptor, at + 32).unwrap_or(0);
@@ -334,7 +349,25 @@ impl Ext4 {
             (1..self.block_count).contains(&bitmap) && !(table..end).contains(&bitmap)
         };
         let is_one = is_apart(blocks) && is_apart(inodes) && blocks != inodes;
-        (is_one && table > 0 && end <= self.block_count).then_some(table)
+        let is_zeroed = u16_le(descriptor, 18)? & GROUP_INODE_ZEROED != 0;
+        let [low, high] = [28, 50].map(|at| u16_le(descriptor, at).unwrap_or(0));
+        let unwritten = u32::from(low) | (u32::from(high) << 16);
+        let unwritten = if is_zeroed { 0 } else { unwritten };
+        (is_one && table > 0 && end <= self.block_count).then_some(Table {
+            block: table,
+            group,
+            written: self.inodes_per_group.saturating_sub(unwritten),
+        })
+    }
+
+    /// The part of `table` that the volume never wrote.
+    fn unwritten(&self, table: &Table) -> Option<ByteRange> {
+        let [written, all] = [table.written, self.inodes_per_group].map(|inodes| {
+            let bytes = u64::from(inodes) * u64::from(self.inode_bytes);
+            bytes.next_multiple_of(self.block_bytes)
+        });
+        let start = self.block_at(table.block)?.checked_add(written)?;
+        Some(ByteRange::new(start, all - written))
     }
 
     /// The descriptor of group `group`. `place` says where to read a block.
@@ -388,13 +421,20 @@ impl Ext4 {
         (zeros.count() as u64 == free).then_some(bitmap)
     }
 
-    /// What is in use of the groups that `places` lie in.
-    fn in_use<R: Read + Seek>(&self, src: &mut R, journal: &Journal, places: &Spans) -> Spans {
+    /// What is in use of the groups that `places` lie in, but for what the volume
+    /// never wrote of its `tables`.
+    fn in_use<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        journal: &Journal,
+        tables: &[Table],
+        places: &Spans,
+    ) -> Spans {
         let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
         let group_bytes = u64::from(self.blocks_per_group) * self.block_bytes;
         let first = self.volume_offset.get() + self.first_block() * self.block_bytes;
 
-        let mut in_use = Spans::default();
+        let mut marked = Spans::default();
         let mut at = places.first_in(first);
         while at < medium_len {
             let group = (at - first) / group_bytes;
@@ -404,9 +444,18 @@ impl Ext4 {
             let start = first + group * group_bytes;
             let place = |block| journal.today(block, |block| self.block_at(block));
             if let Some(bitmap) = self.block_bitmap(src, group, place) {
-                in_use.add_marked(start, self.block_bytes, &bitmap);
+                marked.add_marked(start, self.block_bytes, &bitmap);
             }
             at = places.first_in(start + group_bytes);
+        }
+
+        let unwritten = tables.iter().filter_map(|table| self.unwritten(table));
+        let unwritten: Spans = unwritten.collect();
+        let mut in_use = Spans::default();
+        for run in marked.runs() {
+            for written in unwritten.outside(run) {
+                in_use.add(written);
+            }
         }
         in_use
     }
@@ -433,7 +482,7 @@ impl Ext4 {
             }
         };
         Files {
-            in_use: self.in_use(src, &journal, &places),
+            in_use: self.in_use(src, &journal, &tables, &places),
             deleted,
             lost,
         }
@@ -441,7 +490,7 @@ impl Ext4 {
 
     /// The files that `tables` still have, with the names that the directories
     /// have for them.
-    fn existing<R: Read + Seek>(&self, src: &mut R, tables: &[(u64, u32)]) -> Vec<DeletedFile> {
+    fn existing<R: Read + Seek>(&self, src: &mut R, tables: &[Table]) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
         let mut files: Vec<DeletedFile> = Vec::new();
         let mut folders: Vec<ByteOffset> = Vec::new();
@@ -485,7 +534,7 @@ impl Ext4 {
     fn each_inode<R: Read + Seek>(
         &self,
         src: &mut R,
-        tables: &[(u64, u32)],
+        tables: &[Table],
         mut take: impl FnMut(&mut R, u64, &[u8]) -> bool,
     ) {
         /// Read at once: a multiple of every size an inode has.
@@ -495,14 +544,15 @@ impl Ext4 {
         let table_bytes = u64::from(self.inodes_per_group) * u64::from(self.inode_bytes);
         let mut inodes = Vec::new();
         let mut read = 0;
-        for &(block, group) in tables {
+        for table in tables {
             // Tables do not overlap, so what a damaged volume has twice is read
             // once.
-            let Some(at) = self.block_at(block).filter(|at| at.get() >= read) else {
+            let at = self.block_at(table.block);
+            let Some(at) = at.filter(|at| at.get() >= read) else {
                 continue;
             };
             read = at.get().saturating_add(table_bytes).min(medium_len);
-            let mut number = u64::from(group) * u64::from(self.inodes_per_group);
+            let mut number = u64::from(table.group) * u64::from(self.inodes_per_group);
             let mut from = at.get();
             while from < read {
                 let len = PIECE_BYTES.min(read - from);
@@ -533,7 +583,7 @@ impl Ext4 {
         &self,
         src: &mut R,
         journal: &Journal,
-        tables: &[(u64, u32)],
+        tables: &[Table],
         budget: &mut usize,
     ) -> Vec<DeletedFile> {
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
@@ -627,13 +677,12 @@ impl Ext4 {
         blocks.filter_map(move |index| extent.start.checked_add(index * block_bytes))
     }
 
-    /// First block of every group's inode table, with the group, in ascending
-    /// order.
+    /// The inode table of every group, in the order they lie in.
     ///
     /// Several groups have a copy of the descriptors of all, as they do of the
     /// superblock. A table is where it was when the volume was made, so what one
     /// copy has lost another says.
-    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<(u64, u32)> {
+    fn inode_tables<R: Read + Seek>(&self, src: &mut R) -> Vec<Table> {
         let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
         let descriptor_bytes = u64::from(self.descriptor_bytes);
         let mut found = BTreeMap::new();
@@ -649,8 +698,8 @@ impl Ext4 {
             read_pieces(src, &[at], len, SECTOR, |skip, piece| {
                 let descriptors = piece.chunks_exact(self.descriptor_bytes.into());
                 for (group, descriptor) in (skip / descriptor_bytes..).zip(descriptors) {
-                    if let Some(table) = self.table_of(descriptor)
-                        && let Ok(group) = u32::try_from(group)
+                    if let Ok(group) = u32::try_from(group)
+                        && let Some(table) = self.table_of(group, descriptor)
                     {
                         found.entry(group).or_insert(table);
                     }
@@ -658,7 +707,7 @@ impl Ext4 {
                 true
             });
         }
-        let mut tables: Vec<(u64, u32)> = found.iter().map(|(&group, &at)| (at, group)).collect();
+        let mut tables: Vec<Table> = found.into_values().collect();
         tables.sort_unstable();
         tables
     }
@@ -679,12 +728,14 @@ impl Ext4 {
     }
 
     /// The number of the first inode in `block`, when one of `tables` holds it.
-    fn first_inode(&self, tables: &[(u64, u32)], block: u64) -> Option<u64> {
-        let (start, group) = *tables[..tables.partition_point(|table| table.0 <= block)].last()?;
-        let index = (block - start).checked_mul(self.block_bytes / u64::from(self.inode_bytes))?;
+    fn first_inode(&self, tables: &[Table], block: u64) -> Option<u64> {
+        let behind = tables.partition_point(|table| table.block <= block);
+        let table = tables[..behind].last()?;
+        let per_block = self.block_bytes / u64::from(self.inode_bytes);
+        let index = (block - table.block).checked_mul(per_block)?;
         let per_group = u64::from(self.inodes_per_group);
         // Numbers begin at one.
-        (index < per_group).then_some(u64::from(group) * per_group + index + 1)
+        (index < per_group).then_some(u64::from(table.group) * per_group + index + 1)
     }
 
     /// The file an inode describes, if it is one and has content. `place` says
