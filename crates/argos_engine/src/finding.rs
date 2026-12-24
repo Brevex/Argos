@@ -1301,30 +1301,28 @@ mod tests {
 
     #[test]
     fn merging_scales_with_the_findings_rather_than_their_square() {
+        // As many findings either way, on one medium or on several. Both take
+        // about as long, so a busy machine holds up one as much as the other.
+        const ALL: u64 = 32_000;
         let time = |count: u64| {
-            let findings = spanning_carve_over_named_files(count);
+            let media = (0..ALL / count).map(|_| spanning_carve_over_named_files(count));
+            let media: Vec<_> = media.collect();
             let at = Instant::now();
-            let merged = merged(findings);
-            assert_eq!(merged.len() as u64, count + 1);
+            for findings in media {
+                assert_eq!(merged(findings).len() as u64, count + 1);
+            }
             at.elapsed().as_secs_f64()
         };
+        let fastest = |count| (0..5).map(|_| time(count)).fold(f64::INFINITY, f64::min);
+        let apart = fastest(1_000).max(f64::MIN_POSITIVE);
+        let together = fastest(ALL);
 
-        // The fastest of five, because a busy machine slows down single runs.
-        let fastest = |count: u64| {
-            [(); 5]
-                .map(|()| time(count))
-                .into_iter()
-                .fold(f64::INFINITY, f64::min)
-        };
-        let small = fastest(1_000).max(f64::MIN_POSITIVE);
-        let large = fastest(32_000);
-
-        // 32 times the findings cost 32 times the work, or 1,024 times if each
-        // were compared with all the others.
-        let growth = large / small;
+        // Were each compared with all the others, there would be 32 times the
+        // work when they are together.
+        let growth = together / apart;
         assert!(
-            growth < 180.0,
-            "32 times the findings cost {growth:.0} times the work, which is the \
+            growth < 12.0,
+            "as many findings cost {growth:.0} times the work on one medium, which is the \
              shape of a quadratic search, not a linear one"
         );
     }
