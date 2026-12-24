@@ -70,7 +70,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragmentation: Vec<Broken>,
     /// Pictures and films that a file system had and lost, and that did not come
-    /// back under their names, folder by folder.
+    /// back under their names, folder by folder. No volume of today has one of
+    /// that name and size.
     ///
     /// They are no artifacts: no extent is claimed (`A-CONFIDENCE-HONEST`). What
     /// one of them held can be among the artifacts without a name. A manifest of
@@ -149,8 +150,8 @@ pub struct Coverage {
     #[serde(default)]
     pub attributed_residue: u64,
     /// Files with the name of an image that metadata describes and that are not
-    /// reported, because no image begins where it says they did, or because what
-    /// lies there is another file's.
+    /// reported, because it does not say where they lay, because no image begins
+    /// there, or because what lies there is another file's.
     #[serde(default)]
     pub metadata_unconfirmed: u64,
     /// What the leftover records held. Three files back from four records and

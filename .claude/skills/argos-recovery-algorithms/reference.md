@@ -88,7 +88,8 @@ and marks no file of that as deleted. What it left goes on saying which files th
   NTFS records below 24, and the ext4 inodes below 11.
 - **A volume of today has lost only what was deleted from it.** No file that it has may be called
   lost. So a volume is only read as residual when none of today is the same one, and a former copy of
-  the metadata of today's volume is none of another.
+  the metadata of today's volume is none of another. The files that it has are read as well: a picture
+  that is there today is not lost, whatever an earlier volume says of it.
 - **What was written since** is known of the volumes of today, and ends every file of an earlier one,
   except one that is proved by its length. What a residual volume had in the end lies over what it
   had deleted, and not over anything else that it had.
@@ -239,7 +240,7 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
 
 - **Which files are noted**: those with the name of a picture or a film and with content, of formats
   that this tool does not recover as well.
-  - What is gone of every volume, by the rules above.
+  - What is gone of every volume, by the rules above, also when nothing says where it lay.
   - The orphaned records of NTFS whose volume stays unknown.
   - What an NTFS index lists and no record that was read is of. A record is of the file when it has the
     number and the creation time that the entry states. An entry that lost its number is of a known file
@@ -255,10 +256,15 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
   it is not whole, is under the size floor, or has the content of another. Several names of one image
   come back as one, so those of whole ones are struck off before findings are merged. Those of broken
   ones wait, because the merge can say that the bytes there are another file's.
+- **What a volume of today has is not lost.** People put their photographs back after a format, and
+  every Windows brings the same pictures. So every picture and film that one lists is left out, by its
+  name and its size.
 - What one of them held can still be among the images without a name.
 - A run that was cancelled lists only the files that it had looked for.
-- **Not known**: whether a picture of that name and size exists today in another place.
-- **Bounds**: `MAX_NOTED` files. Of more than these the report says that some were left out.
+- **Not known**: whether a picture of that name and size exists on another disk, or in a volume of
+  today that nothing here reads.
+- **Bounds**: `MAX_NOTED` files, and as many that are there today. Of more than these the report says
+  that some were left out.
 
 ## Spec: NTFS deleted-file recovery
 
@@ -387,7 +393,7 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
 - **What is reported.** The copies of inode-table blocks are gone through from the newest
   transaction, and a file is reported once, as it was the last time it had content. Its inode number
   follows from the group and the place of the block in that group's table.
-- **What a residual volume had** is in the inode tables themselves: every inode with a link, its
+- **Which files the volume has** is in the inode tables themselves: every inode with a link, its
   extents, and in the blocks of the directories its name. A table lies where it was put when the volume
   was made, and each group with a copy of the superblock has the descriptors of all the groups behind
   it. So what one copy has lost, another says. A descriptor counts when its table and its two bitmaps
@@ -423,8 +429,9 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
   goes on at the first block of the log, so none is lost there either when the numbers say no more
   than that.
 - **Tier**: `JournalResidue` for extents from the journal, `FsMetadata` for those of an inode that a
-  table of a residual volume has.
-- **Not read**: the block maps in which ext2 and ext3 list the content of a file.
+  table has.
+- **Not read**: the block maps in which ext2 and ext3 list the content of a file. One that such a volume
+  has is known by its name, its size and its times, and not by its place.
 
 ## Spec: FAT/exFAT deleted-file recovery
 
@@ -571,14 +578,15 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
   has an inode of its number that was made at the same moment. The number alone does not tell,
   because every volume counts from the same one. A file that only a snapshot has is deleted. So is
   one without a name, which is there until nothing has it open.
-- **What a residual container had** is lost as well: the files with a name in the leaves that its
+- **Which files the container has**: those with a name in the leaves that its
   newest superblock leads to, in one that another was made in the place of too.
 - **What is reported.** The inode has the name, the times and the size, and the number that its
   extents are listed under. A copy of a file has that of the original. The extents can go on in the
   next leaf. A file is deleted in several transactions, which take its extents away from the front,
-  and its inode at last. So of several leaves, the last that has all of the file describes it, and
-  otherwise the last one. The next leaf is only believed when all of the extents come to what the
-  inode says was allotted. An extent that is a hole, encrypted, or not written yet is a gap.
+  and its inode at last. So of several leaves, the last that has all of the file describes it, or
+  else the last that says where any of it lies, or else the last one. The next leaf is only believed
+  when all of the extents come to what the inode says was allotted. An extent that is a hole,
+  encrypted, or not written yet is a gap.
 - **What is in use** are the extents of the files that exist, and every object, because it is the
   last that was written where it lies.
 - **A container inside another**, in a file or from before, counts its blocks from its own
@@ -658,7 +666,7 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
   files can be in a snapshot of it, where they have the same number and were made in the same
   generation. An inode without names is deleted as well, and is there until nothing has the file
   open.
-- **What a residual volume had** is lost as well: the files with a name in the leaves that its last
+- **Which files the volume has**: those with a name in the leaves that its last
   trees lead to.
 - **What is reported.** `INODE_ITEM` has the size, the mode and the times, `INODE_REF` the name, and
   `EXTENT_DATA` the extents. They can go on in the next leaf. Each is taken from the newest leaf

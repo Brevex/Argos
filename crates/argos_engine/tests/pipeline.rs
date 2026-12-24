@@ -815,6 +815,35 @@ fn what_came_back_is_not_called_lost() {
     }
 }
 
+/// Somebody put it back, or kept it in another place.
+#[test]
+fn a_picture_that_a_volume_of_today_has_is_not_called_lost() {
+    let file = |name, cluster: usize, len| {
+        volumes::FilePlan::new(name, volumes::BTRFS_DATA_AT + cluster * 4096, len)
+    };
+    let before = [
+        (true, file("back.CR2", 0, 9000)),
+        (true, file("gone.CR2", 4, 9000)),
+    ];
+    // A camera gives the same names again and again.
+    let today = [
+        (false, file("BACK.cr2", 0, 9000)),
+        (true, file("gone.CR2", 4, 9001)),
+    ];
+    let (_, before) = volumes_with(&before).swap_remove(0);
+    for (kind, today) in volumes_with(&today) {
+        let (_, report) = scan(&[today, before.clone()].concat());
+
+        let found = report.volumes.iter();
+        let found: Vec<_> = found.map(|volume| (volume.kind, volume.origin)).collect();
+        let expected = [(kind, Origin::Current), (FsKind::Ntfs, Origin::Residual)];
+        assert_eq!(found, expected);
+        let lost: Vec<_> = report.lost_files.iter().collect();
+        let lost: Vec<_> = lost.iter().map(|file| (&*file.name, file.size)).collect();
+        assert_eq!(lost, [("gone.CR2", 9000)], "{kind:?}");
+    }
+}
+
 /// Its first folder is gone, and there it reads as a file that was deleted.
 #[test]
 fn a_picture_that_was_moved_is_not_called_lost() {
@@ -1721,7 +1750,8 @@ fn a_picture_that_is_in_use_shows_no_earlier_volume() {
     assert_eq!(listed.collect::<Vec<_>>(), [Origin::Current]);
     assert_eq!(artifacts.len(), 3, "{artifacts:?}");
     assert!(artifacts.iter().all(|found| found.finding.name.is_none()));
-    assert_eq!(report.lost_files.len(), 3);
+    // There is a copy of each.
+    assert_eq!(report.lost_files, []);
 }
 
 /// What the volume of today has, and what it had until it was deleted, took the

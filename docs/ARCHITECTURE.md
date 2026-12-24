@@ -145,8 +145,8 @@ nothing reads what describes it. The pictures that it still has are reported as
 well, with their names.
 
 `argos report --lost` lists the pictures that file systems name and that did not
-come back. It does not know whether one of that name and size exists today in
-another place. And not every name is found. ext4 keeps names apart from the
-files, and one whose file is gone too is not listed. Nor are those of a btrfs
-volume without its map, and of a small NTFS folder, whose list lies in its own
-record.
+come back, but for those that a volume of today has. It does not know whether one
+of that name and size is on another disk. And not every name is found. ext4 keeps
+names apart from the files, and one whose file is gone too is not listed. Nor are
+those of a btrfs volume without its map, and of a small NTFS folder, whose list
+lies in its own record.

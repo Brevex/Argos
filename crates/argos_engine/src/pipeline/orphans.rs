@@ -26,7 +26,7 @@ use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 use crate::fs::fat::{self, Clue, Fat};
 use crate::fs::ntfs::{self, Census, Folders, Orphan};
 use crate::fs::volumes::Sweep;
-use crate::fs::{DeletedFile, FsKind, Layout, Volume};
+use crate::fs::{FsKind, KnownFile, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
 
 /// Most orphaned records that are held, or things that FAT folders say, and most
@@ -74,13 +74,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         }
         let mut folders = orphans.folders;
         let records = orphans.records.into_iter();
-        self.note_mentioned(
-            records.map(|(_, orphan)| orphan.into_deleted_file(None, &mut folders)),
-        );
+        self.note_mentioned(records.map(|(_, orphan)| orphan.into_file(None, &mut folders)));
         // A volume that is known has read the folders in it itself, and knows which
         // of these files it still had.
         let known: Spans = self.report.volumes.iter().filter_map(fat_range).collect();
-        let is_known = |file: &DeletedFile| file.source_object.is_some_and(|at| known.has(at));
+        let is_known = |file: &KnownFile| file.source_object.is_some_and(|at| known.has(at));
         self.note_mentioned(listed.into_iter().filter(|file| !is_known(file)));
     }
 
@@ -103,7 +101,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     /// What the FAT folders that the `sweep` found say of the clusters of their
     /// volumes, and the pictures that they list.
-    fn fat_folders(&mut self, sweep: &Sweep) -> (Vec<Clue>, Vec<DeletedFile>) {
+    fn fat_folders(&mut self, sweep: &Sweep) -> (Vec<Clue>, Vec<KnownFile>) {
         let view = &mut self.views[0];
         let (mut clues, mut listed) = (Vec::new(), Vec::new());
         for &region in &sweep.fat_folders {
@@ -377,7 +375,7 @@ impl<'a> Orphans<'a> {
     ) {
         let there = self.images(view, tried, &mut claims.images);
         let of_piece = self.volumes_of_pieces(tried, &there);
-        let mut files: Vec<Vec<DeletedFile>> = tried.iter().map(|_| Vec::new()).collect();
+        let mut files: Vec<Vec<KnownFile>> = tried.iter().map(|_| Vec::new()).collect();
         let records = mem::take(&mut self.records);
         for ((region, orphan), there) in records.into_iter().zip(there) {
             let exact = there.iter().find(|(_, is_exact)| *is_exact);
@@ -385,7 +383,7 @@ impl<'a> Orphans<'a> {
             if let Some(index) = exact.map(|(index, _)| *index).or_else(of_piece) {
                 self.regions[region].is_known = true;
                 let layout = tried[index].layout;
-                files[index].push(orphan.into_deleted_file(Some(layout), &mut self.folders));
+                files[index].push(orphan.into_file(Some(layout), &mut self.folders));
             } else if orphan.is_picture() {
                 self.records.push((region, orphan));
             }

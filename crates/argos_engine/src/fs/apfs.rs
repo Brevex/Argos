@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Origin,
-    Paths, Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
+    Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
+    Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_joined};
 
@@ -614,16 +614,11 @@ impl Apfs {
         existing
     }
 
-    /// The files that former leaves describe and no volume has any more, and
-    /// what the others have. Of a residual container, these are lost as well.
+    /// The files that former leaves describe and no volume has any more, and those
+    /// that one has.
     ///
     /// `objects` are the blocks in which a sweep of the medium found objects.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        objects: &[ByteRange],
-        origin: Origin,
-    ) -> Files {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, objects: &[ByteRange]) -> Files {
         let Some(mut nodes) = self.nodes(src) else {
             return Files::default();
         };
@@ -658,7 +653,7 @@ impl Apfs {
             }
         });
 
-        let mut deleted = Lost::default();
+        let mut deleted = Described::default();
         self.read(src, &former, |node, leaf| {
             let confidence = if nodes.known.contains_key(&node) {
                 Confidence::FsMetadata
@@ -672,17 +667,15 @@ impl Apfs {
                 });
             }
         });
-        let mut lost = Lost::default();
-        if origin == Origin::Residual {
-            self.read(src, &leaves, |_, leaf| {
-                lost.add(self, leaf, Confidence::FsMetadata, |inode| inode.links > 0);
-            });
-        }
+        let mut existing = Described::default();
+        self.read(src, &leaves, |_, leaf| {
+            existing.add(self, leaf, Confidence::FsMetadata, |inode| inode.links > 0);
+        });
         // Each object is the last that was written where it lies.
         in_use.extend(objects.iter().copied());
         Files {
             deleted: deleted.into_files(self, &mut folders),
-            lost: lost.into_files(self, &mut folders),
+            existing: existing.into_files(self, &mut folders),
             in_use,
         }
     }
@@ -832,15 +825,15 @@ impl Folders {
     }
 }
 
-/// What leaves say of files that are gone.
+/// What leaves say of files.
 ///
 /// A leaf that is changed is written again, so one file is described by several
-/// of them. Each file is as the last of them has it that has all of it, or as
-/// the last one has it.
+/// of them. Each file is as the last of them has it that has all of it, or else
+/// as the last that has any of it, or as the last one has it.
 #[derive(Default)]
-struct Lost {
+struct Described {
     /// By number and when they were made.
-    files: BTreeMap<(u64, u64), ((bool, u64), Gone)>,
+    files: BTreeMap<(u64, u64), ((Held, u64), Placed)>,
     /// Those whose leaf does not have all of their extents.
     open: Vec<Open>,
     /// The extents in a leaf that does not have the file, by stream, where they
@@ -848,9 +841,17 @@ struct Lost {
     extents: BTreeMap<(u64, u64, u64), Extent>,
 }
 
+/// How much is known of where the content of a file lies.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Nowhere,
+    Partly,
+    Wholly,
+}
+
 /// A file, and the number of the folder it is in.
-struct Gone {
-    file: DeletedFile,
+struct Placed {
+    file: KnownFile,
     within: u64,
 }
 
@@ -861,18 +862,18 @@ struct Open {
     stream: u64,
     allotted: u64,
     extents: Vec<Extent>,
-    gone: Gone,
+    placed: Placed,
 }
 
-impl Lost {
-    /// Adds what `leaf` says of the files that are gone, as `is_gone` tells by
+impl Described {
+    /// Adds what `leaf` says of the files that are wanted, as `is_wanted` tells by
     /// their inodes.
     fn add(
         &mut self,
         fs: &Apfs,
         leaf: &Object<'_>,
         confidence: Confidence,
-        is_gone: impl Fn(&Inode<'_>) -> bool,
+        is_wanted: impl Fn(&Inode<'_>) -> bool,
     ) {
         let transaction = leaf.transaction;
         let mut files: Vec<_> = leaf.inodes().map(|inode| (inode, Vec::new())).collect();
@@ -892,12 +893,12 @@ impl Lost {
         }
         for (inode, extents) in files {
             let key = (inode.number, inode.made);
-            if inode.size == 0 || !is_gone(&inode) {
+            if inode.size == 0 || !is_wanted(&inode) {
                 continue;
             }
             let content = content(fs, inode.size, &extents);
             let is_whole = content.is_whole();
-            let file = DeletedFile {
+            let file = KnownFile {
                 name: inode.name.map(str::to_owned),
                 folder: None,
                 timestamps: Timestamps {
@@ -911,9 +912,9 @@ impl Lost {
                 source_object: Some(inode.number),
             };
             let within = inode.within;
-            let gone = Gone { file, within };
+            let placed = Placed { file, within };
             if is_whole {
-                keep(&mut self.files, key, (true, transaction), gone);
+                keep(&mut self.files, key, (Held::Wholly, transaction), placed);
             } else if self.open.len() < MAX_LOST {
                 self.open.push(Open {
                     made: inode.made,
@@ -921,7 +922,7 @@ impl Lost {
                     stream: inode.stream,
                     allotted: inode.allotted,
                     extents,
-                    gone,
+                    placed,
                 });
             }
         }
@@ -952,26 +953,28 @@ impl Lost {
         (allotted == file.allotted).then_some(extents)
     }
 
-    /// The files that have any content, in the `folders` they were in.
-    fn into_files(mut self, fs: &Apfs, folders: &mut Folders) -> Vec<DeletedFile> {
+    /// The files, in the `folders` they are in.
+    fn into_files(mut self, fs: &Apfs, folders: &mut Folders) -> Vec<KnownFile> {
         for mut open in mem::take(&mut self.open) {
             let mut is_whole = false;
             let rest = self.rest(&open);
-            let file = &mut open.gone.file;
+            let file = &mut open.placed.file;
             if let Some(extents) = rest {
                 let content = content(fs, file.size, &extents);
                 is_whole = content.is_whole();
                 file.extents = content.extents;
             }
-            if !file.extents.is_empty() {
-                let key = (file.source_object.unwrap_or(0), open.made);
-                let age = (is_whole, open.transaction);
-                keep(&mut self.files, key, age, open.gone);
-            }
+            let held = match file.extents.as_slice() {
+                [] => Held::Nowhere,
+                _ if is_whole => Held::Wholly,
+                _ => Held::Partly,
+            };
+            let key = (file.source_object.unwrap_or(0), open.made);
+            keep(&mut self.files, key, (held, open.transaction), open.placed);
         }
-        let files = self.files.into_values().map(|(_, gone)| DeletedFile {
-            folder: folders.path(gone.within),
-            ..gone.file
+        let files = self.files.into_values().map(|(_, placed)| KnownFile {
+            folder: folders.path(placed.within),
+            ..placed.file
         });
         files.collect()
     }

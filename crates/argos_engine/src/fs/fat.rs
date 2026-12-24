@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, Files, FsKind, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
+    Files, FsKind, KnownFile, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
     read_at, read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps};
@@ -506,8 +506,8 @@ impl Fat {
         })
     }
 
-    /// The files of this volume that are gone, where the medium held them, and
-    /// what the others have. Of a residual one, these are lost as well.
+    /// The files of this volume that are gone and those that are not, and where
+    /// the medium held them.
     ///
     /// Where an entry does not say how its file went on, the content is looked
     /// for around the clusters of other files, deleted ones included. That takes
@@ -633,19 +633,18 @@ impl Fat {
                 folders.add(folder);
             }
         }
-        let deleted = found.into_iter().map(|(file, within)| DeletedFile {
+        let deleted = found.into_iter().map(|(file, within)| KnownFile {
             folder: within.and_then(|cluster| folders.path(cluster)),
             ..file
         });
         let deleted = deleted.collect();
-        let existing = existing.iter().filter(|_| origin == Origin::Residual);
-        let existing = existing.map(|file| DeletedFile {
+        let existing = existing.iter().map(|file| KnownFile {
             folder: file.within.and_then(|cluster| folders.path(cluster)),
             ..file.at(self.held(file, &clusters.table))
         });
         Files {
             deleted,
-            lost: existing.collect(),
+            existing: existing.collect(),
             in_use,
         }
     }
@@ -1328,9 +1327,9 @@ impl Listed {
 
     /// The deleted file this was, with its content at `place` when that is
     /// known.
-    fn at(&self, place: Option<Place>) -> DeletedFile {
+    fn at(&self, place: Option<Place>) -> KnownFile {
         let place = place.unwrap_or_default();
-        DeletedFile {
+        KnownFile {
             name: self.name.clone(),
             folder: None,
             timestamps: self.timestamps,
@@ -1568,7 +1567,7 @@ fn cluster_sizes(kind: FsKind) -> impl Iterator<Item = u64> {
 pub fn clues<R: Read + Seek>(
     src: &mut R,
     sectors: ByteRange,
-    listed: &mut Vec<DeletedFile>,
+    listed: &mut Vec<KnownFile>,
 ) -> Vec<Clue> {
     let mut raw = Vec::new();
     let len = sectors.len.min(MAX_FOLDER_BYTES);
@@ -1617,7 +1616,7 @@ pub fn clues<R: Read + Seek>(
         let was_moved = file.is_deleted && kept.contains(&(file.first, file.size));
         let is_one = !file.is_folder && !was_moved;
         if is_one && file.name.as_deref().is_some_and(is_picture) {
-            listed.push(DeletedFile {
+            listed.push(KnownFile {
                 source_object: Some(sectors.start.get()),
                 ..file.at(None)
             });

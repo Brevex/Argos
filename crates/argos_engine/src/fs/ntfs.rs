@@ -29,8 +29,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DeletedFile, Files, FsKind, Layout, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume,
-    append, array, each_once, is_picture, keep, read_at, u16_le, u32_le, u64_le, utf16le_name,
+    Files, FsKind, KnownFile, Layout, MAX_FILES, MAX_HELD, Paths, Pieces, SECTOR, Volume, append,
+    array, each_once, is_picture, keep, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, unix_seconds};
 
@@ -461,20 +461,18 @@ impl Ntfs {
         part == own || read().is_some_and(|part| record.absorb(part, own))
     }
 
-    /// The files that are gone, and what the others have.
+    /// The files that are gone and those that are not, but for what the system
+    /// keeps for itself.
     ///
-    /// The table marks those that were deleted. A residual volume lost the rest
-    /// as well, but for what the system keeps for itself. A file that one of
-    /// `deletions` is about, which are what [`Ntfs::change_journal`] returns,
-    /// says when it was deleted. Its folder is in the table too, or one of
-    /// `folders`, to which those of the table are added. These also name a file
-    /// whose record lost its name.
+    /// The table marks those that were deleted. One of `deletions`, which are
+    /// what [`Ntfs::change_journal`] returns, says when. The folder of a file is
+    /// in the table too, or one of `folders`, to which those of the table are
+    /// added. These also name a file whose record lost its name.
     pub fn recover_deleted<R: Read + Seek>(
         &mut self,
         src: &mut R,
         deletions: &[UsnDeletion],
         folders: &mut Folders<'_>,
-        origin: Origin,
     ) -> Files {
         // A record has one file after another, and describes the last of them.
         let of_record: HashMap<u64, &UsnDeletion> = deletions
@@ -483,7 +481,7 @@ impl Ntfs {
             .collect();
         let record_bytes = self.record_bytes as u64;
         let mut in_use = Spans::default();
-        let (mut deleted, mut lost) = (Vec::new(), Vec::new());
+        let (mut deleted, mut existing) = (Vec::new(), Vec::new());
         let mut own = HashMap::new();
         let mut made = Vec::new();
         self.each_file(src, CONTENT, |number, mut record| {
@@ -521,7 +519,7 @@ impl Ntfs {
             if record.is_deleted {
                 let deletion = of_record.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
-                let mut file = record.into_deleted_file(extents);
+                let mut file = record.into_file(extents);
                 if let Some(deletion) = deletion {
                     file.timestamps.deleted = deletion.timestamp;
                     if file.name.is_none() {
@@ -534,20 +532,20 @@ impl Ntfs {
                     }
                 }
                 deleted.push((file, within));
-            } else if origin == Origin::Residual && number >= FIRST_FILE {
-                lost.push((record.into_deleted_file(extents), within));
+            } else if number >= FIRST_FILE && existing.len() < MAX_FILES {
+                existing.push((record.into_file(extents), within));
             }
-            deleted.len() + lost.len() < MAX_FILES
+            deleted.len() < MAX_FILES
         });
         self.made = made;
 
-        let mut within_its_folder = |(file, within): (DeletedFile, Option<Within>)| DeletedFile {
+        let mut within_its_folder = |(file, within): (KnownFile, Option<Within>)| KnownFile {
             folder: within.and_then(|within| folders.path(&own, within)),
             ..file
         };
         let files = Files {
             deleted: deleted.into_iter().map(&mut within_its_folder).collect(),
-            lost: lost.into_iter().map(within_its_folder).collect(),
+            existing: existing.into_iter().map(within_its_folder).collect(),
             in_use,
         };
         folders.extend(own);
@@ -767,21 +765,17 @@ impl Orphan {
     /// The file, in one of `folders`. Where its content lies is only known when
     /// the `layout` of its volume is.
     #[must_use]
-    pub fn into_deleted_file(
-        self,
-        layout: Option<Layout>,
-        folders: &mut Folders<'_>,
-    ) -> DeletedFile {
+    pub fn into_file(self, layout: Option<Layout>, folders: &mut Folders<'_>) -> KnownFile {
         let within = self.record.within();
         let extents = layout.map(|layout| self.extents(layout));
-        DeletedFile {
+        KnownFile {
             folder: within.and_then(|within| folders.path(&HashMap::new(), within)),
-            ..self.record.into_deleted_file(extents.unwrap_or_default())
+            ..self.record.into_file(extents.unwrap_or_default())
         }
     }
 }
 
-/// Redacts the name, as [`DeletedFile`] does.
+/// Redacts the name, as [`KnownFile`] does.
 impl fmt::Debug for Orphan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Orphan")
@@ -1237,8 +1231,8 @@ impl Record {
     }
 
     /// The file it describes, with its content in `extents`.
-    fn into_deleted_file(self, extents: Vec<ByteRange>) -> DeletedFile {
-        DeletedFile {
+    fn into_file(self, extents: Vec<ByteRange>) -> KnownFile {
+        KnownFile {
             extents,
             size: self.size(),
             name: self.name.map(|name| name.name),
@@ -1435,7 +1429,7 @@ impl<'a> Folders<'a> {
     ///
     /// An entry that lost its number is of the same file as any other that states
     /// its creation time.
-    pub fn without_record(&mut self) -> Vec<DeletedFile> {
+    pub fn without_record(&mut self) -> Vec<KnownFile> {
         let of_numbers = self
             .listed
             .iter()
@@ -1448,7 +1442,7 @@ impl<'a> Folders<'a> {
         let left = of_numbers.chain(others).map(|(_, listed)| listed);
         let left = left.filter(|listed| !listed.has_record);
         let left: Vec<&IndexEntry> = left.map(|listed| listed.entry).collect();
-        let files = left.into_iter().map(|entry| DeletedFile {
+        let files = left.into_iter().map(|entry| KnownFile {
             name: Some(entry.name.name.clone()),
             folder: self.of(entry),
             timestamps: entry.name.timestamps,

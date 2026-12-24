@@ -26,7 +26,7 @@ use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
 use crate::fs::ntfs::{Folders, Ntfs};
 use crate::fs::volumes::{self, Anchor, Sweep};
-use crate::fs::{DeletedFile, Files, FsKind, Origin, Volume};
+use crate::fs::{Files, FsKind, KnownFile, Origin, Volume};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
@@ -89,7 +89,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// Notes `files` of which only what mentions them is known, and where on the
     /// medium that lies. Within a file of today it can be a part of the image of a
     /// disk, whose files are not lost.
-    pub(super) fn note_mentioned(&mut self, files: impl IntoIterator<Item = DeletedFile>) {
+    pub(super) fn note_mentioned(&mut self, files: impl IntoIterator<Item = KnownFile>) {
         for file in files {
             if !file.source_object.is_some_and(|at| self.in_use.has(at)) {
                 self.inventory.note(&file);
@@ -236,12 +236,12 @@ impl Located {
             Reader::Ntfs(fs) => {
                 let deletions = fs.change_journal(view);
                 *journaled += deletions.len() as u64;
-                fs.recover_deleted(view, &deletions, folders, origin)
+                fs.recover_deleted(view, &deletions, folders)
             }
             Reader::Ext4(fs) => fs.recover_deleted(view, origin),
             Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole, origin),
-            Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects, origin),
-            Reader::Btrfs(fs) => fs.recover_deleted(view, &sweep.btrfs_blocks, origin),
+            Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects),
+            Reader::Btrfs(fs) => fs.recover_deleted(view, &sweep.btrfs_blocks),
         }
     }
 }
@@ -381,8 +381,8 @@ impl<'a> Claims<'a> {
         }
     }
 
-    /// Adds the files that the volume `located` has lost, and notes what it still
-    /// has.
+    /// Adds the files that the volume `located` has lost. What one of today still
+    /// has is noted, by its place and by its name.
     pub(super) fn add_volume<V: Read + Seek>(
         &mut self,
         view: &mut V,
@@ -401,7 +401,7 @@ impl<'a> Claims<'a> {
         }
         // What was made last on a volume says how long it was in use, and for
         // that long it had the files it still had in the end.
-        let known = files.lost.iter().chain(&files.deleted);
+        let known = files.existing.iter().chain(&files.deleted);
         let last = known.filter_map(|file| file.timestamps.created).max();
         let cluster = located.volume.allocation_bytes;
         let fate = match located.anchor {
@@ -409,7 +409,13 @@ impl<'a> Claims<'a> {
             _ => Fate::Formatted(last),
         };
         self.add(view, files.deleted, cluster, Fate::Deleted(&located.in_use));
-        self.add(view, files.lost, cluster, fate);
+        if located.volume.origin == Origin::Residual {
+            self.add(view, files.existing, cluster, fate);
+            return;
+        }
+        for file in &files.existing {
+            self.inventory.note_today(file);
+        }
     }
 
     /// Ends each claim, unless it is exact, before the first byte that is in
@@ -431,7 +437,7 @@ impl<'a> Claims<'a> {
     pub(super) fn add<V: Read + Seek>(
         &mut self,
         view: &mut V,
-        mut files: Vec<DeletedFile>,
+        mut files: Vec<KnownFile>,
         cluster: u64,
         fate: Fate<'_>,
     ) {
@@ -467,14 +473,14 @@ impl<'a> Claims<'a> {
 }
 
 /// Whether the file has the name of an image that this tool recovers.
-fn is_named_image(file: &DeletedFile) -> bool {
+fn is_named_image(file: &KnownFile) -> bool {
     let name = file.name.as_deref();
     name.is_some_and(|name| Format::of_name(name).is_some())
 }
 
 /// A file that is gone and whose bytes begin with an image.
 pub(super) struct Claim {
-    file: DeletedFile,
+    file: KnownFile,
     image: Image,
     /// How long it had its place at least, when nobody deleted it.
     last: Option<SystemTime>,
@@ -675,7 +681,7 @@ impl<'a> Images<'a> {
     ///
     /// Where the sweep could not tell, only the name of a file can say that it
     /// is worth to go there. A system has hundreds of thousands of others.
-    fn of<V: Read + Seek>(&mut self, view: &mut V, file: &DeletedFile) -> Option<Image> {
+    fn of<V: Read + Seek>(&mut self, view: &mut V, file: &KnownFile) -> Option<Image> {
         let first = file.extents.first()?.start;
         let is_worth_it = file.name.is_none() || is_named_image(file) || self.starts.has(first);
         if is_worth_it {

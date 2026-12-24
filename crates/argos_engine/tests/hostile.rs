@@ -40,7 +40,7 @@ use argos_engine::fixture::volumes::{
 };
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::ntfs::Folders;
-use argos_engine::fs::{self, DeletedFile, Files, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::fs::{self, Files, KnownFile, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
@@ -49,26 +49,25 @@ const START: ByteOffset = ByteOffset::new(0);
 
 // Filesystems
 
-/// A volume is read in a different way when it is one of today.
+/// ext4, FAT and exFAT are read in a different way when a volume is one of today.
 const ORIGINS: [Origin; 2] = [Origin::Current, Origin::Residual];
 
-/// What holds of the files that any filesystem reader reports of a volume of
-/// `origin`: a medium has room for so many descriptions, and a file for so many
-/// pieces.
-fn check_files(files: &Files, origin: Origin, medium: &[u8]) {
+/// What holds of the files that any filesystem reader reports: a medium has room
+/// for so many descriptions, and a file for so many pieces.
+fn check_files(files: &Files, medium: &[u8]) {
     /// The shortest description of a file in any of these formats, which is a
     /// FAT directory entry, and the shortest run of bytes any of them allots.
     const ENTRY_BYTES: usize = 32;
     const SECTOR_BYTES: usize = 512;
 
-    let Files { deleted, lost, .. } = files;
-    let has_lost_any = origin == Origin::Residual;
-    assert!(lost.is_empty() || has_lost_any, "it still has its files");
-    let count = deleted.len() + lost.len();
+    let Files {
+        deleted, existing, ..
+    } = files;
+    let count = deleted.len() + existing.len();
     let room = medium.len() / ENTRY_BYTES;
     assert!(count <= room, "{count} files where {room} fit");
     let room = medium.len() / SECTOR_BYTES;
-    for file in deleted.iter().chain(lost) {
+    for file in deleted.iter().chain(existing) {
         let pieces = file.extents.len();
         assert!(pieces <= room, "a file of {pieces} pieces where {room} fit");
         check_folder(file.folder.as_deref());
@@ -77,7 +76,7 @@ fn check_files(files: &Files, origin: Origin, medium: &[u8]) {
 
 /// What holds of files of which only what mentions them is known: that does not
 /// say where they lay.
-fn check_mentioned(files: &[DeletedFile]) {
+fn check_mentioned(files: &[KnownFile]) {
     for file in files {
         assert!(file.name.is_some() && file.extents.is_empty(), "{file:?}");
         check_folder(file.folder.as_deref());
@@ -164,8 +163,7 @@ fn read_ntfs(medium: &[u8]) {
     for known in [Vec::new(), volume.iter().collect()] {
         let src = &mut Metered::new(medium);
         for mut volume in ntfs::Ntfs::from_tables(src, &places, &known) {
-            let files = volume.recover_deleted(src, &[], &mut folders, Origin::Residual);
-            check_files(&files, Origin::Residual, medium);
+            check_files(&volume.recover_deleted(src, &[], &mut folders), medium);
         }
     }
 
@@ -173,17 +171,15 @@ fn read_ntfs(medium: &[u8]) {
         return;
     };
     let deletions = volume.change_journal(src);
-    for origin in ORIGINS {
-        let files = volume.recover_deleted(src, &deletions, &mut folders, origin);
-        check_files(&files, origin, medium);
-        let files = || files.deleted.iter().chain(&files.lost);
-        let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
-        assert_eq!(records.len(), files().count(), "one record reported twice");
-    }
+    let files = volume.recover_deleted(src, &deletions, &mut folders);
+    check_files(&files, medium);
+    let files = || files.deleted.iter().chain(&files.existing);
+    let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
+    assert_eq!(records.len(), files().count(), "one record reported twice");
     let _ = volume.created(volumes::NTFS_FILE);
     volume.yield_to(&volume.clone());
-    let files = volume.recover_deleted(src, &deletions, &mut folders, Origin::Residual);
-    assert!(files.deleted.is_empty() && files.lost.is_empty());
+    let files = volume.recover_deleted(src, &deletions, &mut folders);
+    assert!(files.deleted.is_empty() && files.existing.is_empty());
     assert!(volume.records().count() <= 1, "more than the mirror");
 }
 
@@ -280,7 +276,7 @@ fn read_ext4(medium: &[u8]) {
         return;
     };
     for origin in ORIGINS {
-        check_files(&volume.recover_deleted(src, origin), origin, medium);
+        check_files(&volume.recover_deleted(src, origin), medium);
     }
 }
 
@@ -394,8 +390,8 @@ fn read_fat(medium: &[u8]) {
     let folders = [ByteRange::new(START, medium.len() as u64)];
     for origin in ORIGINS {
         let files = volume.recover_deleted(src, &folders, &images, &mut whole, origin);
-        check_files(&files, origin, medium);
-        for file in files.deleted.iter().chain(&files.lost) {
+        check_files(&files, medium);
+        for file in files.deleted.iter().chain(&files.existing) {
             let mut seen = Spans::default();
             let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.add(extent);
             assert!(
@@ -444,7 +440,7 @@ fn read_card(medium: &[u8]) {
         let mut none = |_: &mut Metered<_>, _: &[ByteRange]| None;
         let origin = Origin::Residual;
         let files = volume.recover_deleted(src, &[whole], &[], &mut none, origin);
-        check_files(&files, origin, medium);
+        check_files(&files, medium);
     }
 }
 
@@ -526,10 +522,7 @@ fn read_apfs(medium: &[u8]) {
     let located = apfs::Apfs::locate(src, START);
     let without = apfs::Apfs::from_objects(src, &objects, &Spans::default());
     for container in [located, without].into_iter().flatten() {
-        for origin in ORIGINS {
-            let files = container.recover_deleted(src, &objects, origin);
-            check_files(&files, origin, medium);
-        }
+        check_files(&container.recover_deleted(src, &objects), medium);
     }
 }
 
@@ -581,10 +574,7 @@ fn read_btrfs(medium: &[u8]) {
     let located = btrfs::Btrfs::locate(src, anchor, blocks);
     let without = btrfs::Btrfs::from_blocks(src, blocks, &[], &[]);
     for volume in located.into_iter().chain(without) {
-        for origin in ORIGINS {
-            let files = volume.recover_deleted(src, blocks, origin);
-            check_files(&files, origin, medium);
-        }
+        check_files(&volume.recover_deleted(src, blocks), medium);
     }
 }
 

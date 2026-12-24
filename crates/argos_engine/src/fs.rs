@@ -180,22 +180,20 @@ impl Layout {
 #[derive(Debug, Default)]
 pub struct Files {
     /// Those that were deleted.
-    pub deleted: Vec<DeletedFile>,
-    /// Those that a residual volume still had, and lost with that format. There
-    /// are none of a current one.
-    pub lost: Vec<DeletedFile>,
+    pub deleted: Vec<KnownFile>,
+    /// Those that the volume has. A residual one lost them with that format.
+    pub existing: Vec<KnownFile>,
     /// Bytes of the medium that the files have which are not deleted. Where a
     /// deleted one lay, one of these can have written since.
     pub in_use: Spans,
 }
 
-/// A file that is gone, as filesystem metadata describes it: it was deleted, or
-/// its volume was lost.
+/// A file as filesystem metadata describes it, whether or not it is still there.
 ///
 /// `Debug` redacts the name and the folder: names read off a medium are
 /// identifying content (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
-pub struct DeletedFile {
+pub struct KnownFile {
     /// File name, when one survived.
     pub name: Option<String>,
     /// The folder it was in, when that is known: a path from the root of its
@@ -205,8 +203,8 @@ pub struct DeletedFile {
     pub timestamps: Timestamps,
     /// File size in bytes the metadata claims.
     pub size: u64,
-    /// Content extents, absolute in the medium, in file order. Empty when only
-    /// the name survived.
+    /// Content extents, absolute in the medium, in file order. Empty when nothing
+    /// says where it lies.
     pub extents: Vec<ByteRange>,
     /// Evidence tier of this recovery.
     pub confidence: Confidence,
@@ -215,9 +213,9 @@ pub struct DeletedFile {
     pub source_object: Option<u64>,
 }
 
-impl fmt::Debug for DeletedFile {
+impl fmt::Debug for KnownFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeletedFile")
+        f.debug_struct("KnownFile")
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
             .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("timestamps", &self.timestamps)
@@ -233,14 +231,14 @@ impl fmt::Debug for DeletedFile {
 /// its name.
 ///
 /// It says that the file existed, and nothing about any bytes
-/// (`A-CONFIDENCE-HONEST`). `Debug` redacts what [`DeletedFile`] does.
+/// (`A-CONFIDENCE-HONEST`). `Debug` redacts what that of [`KnownFile`] does.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LostFile {
     /// File name. The first manifests that had such files left it out of one
     /// whose record had none, which is then empty here.
     #[serde(default)]
     pub name: String,
-    /// The folder it was in, as [`DeletedFile::folder`] says it.
+    /// The folder it was in, as [`KnownFile::folder`] says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Arc<str>>,
     /// File size in bytes.

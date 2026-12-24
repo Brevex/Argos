@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use super::volumes::WINDOW_OVERLAP_BYTES;
 use super::{
-    DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume, append,
+    Files, FsKind, KnownFile, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume, append,
     array, each_once, read_at, read_blocks, read_pieces, u16_le, u32_be, u32_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
@@ -498,11 +498,11 @@ impl Ext4 {
         in_use
     }
 
-    /// The files that are gone, and what the others have.
+    /// The files that are gone, which the journal describes, and those that are
+    /// not, which the tables have.
     ///
-    /// The journal describes deleted ones, whatever became of the volume. A
-    /// residual one lost those as well that its tables still have. Of its
-    /// bitmaps only those are read that say something of deleted files.
+    /// Of the bitmaps of a residual volume only those are read that say something
+    /// of deleted files.
     pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, origin: Origin) -> Files {
         let mut budget = MAX_TREE_ENTRIES;
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
@@ -512,25 +512,25 @@ impl Ext4 {
         let journal = journal.unwrap_or_default();
         let tables = self.inode_tables(src);
         let deleted = self.deleted(src, &journal, &tables, &mut budget);
-        let (lost, places) = match origin {
-            Origin::Current => (Vec::new(), Spans::from_iter([self.volume().range])),
+        let places = match origin {
+            Origin::Current => Spans::from_iter([self.volume().range]),
             Origin::Residual => {
                 let extents = deleted.iter().flat_map(|file| file.extents.clone());
-                (self.existing(src, &tables), extents.collect())
+                extents.collect()
             }
         };
         Files {
             in_use: self.in_use(src, &journal, &tables, &places),
+            existing: self.existing(src, &tables),
             deleted,
-            lost,
         }
     }
 
     /// The files that `tables` still have, with what the directories say of them:
     /// their names and the folders they are in.
-    fn existing<R: Read + Seek>(&self, src: &mut R, tables: &[Table]) -> Vec<DeletedFile> {
+    fn existing<R: Read + Seek>(&self, src: &mut R, tables: &[Table]) -> Vec<KnownFile> {
         let mut budget = MAX_TREE_ENTRIES;
-        let mut files: Vec<DeletedFile> = Vec::new();
+        let mut files: Vec<KnownFile> = Vec::new();
         // The blocks of the directories, each with the number of its own.
         let mut blocks: Vec<(ByteOffset, u64)> = Vec::new();
         self.each_inode(src, tables, |src, number, raw| {
@@ -544,8 +544,9 @@ impl Ext4 {
                 blocks.extend(places.map(|at| (at, number)));
             } else if number >= FIRST_FILE
                 && let Some(file) = self.file_of(src, number, raw, &mut budget, place)
+                && file.size > 0
             {
-                files.push(DeletedFile {
+                files.push(KnownFile {
                     confidence: Confidence::FsMetadata,
                     ..file
                 });
@@ -578,7 +579,7 @@ impl Ext4 {
                 let Ok(name) = str::from_utf8(entry.name) else {
                     continue;
                 };
-                let of_number = |file: &DeletedFile| file.source_object;
+                let of_number = |file: &KnownFile| file.source_object;
                 if let Ok(index) = files.binary_search_by_key(&Some(entry.number), of_number) {
                     if files[index].name.is_none() {
                         files[index].name = Some(name.to_owned());
@@ -661,7 +662,7 @@ impl Ext4 {
         journal: &Journal,
         tables: &[Table],
         budget: &mut usize,
-    ) -> Vec<DeletedFile> {
+    ) -> Vec<KnownFile> {
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         let inode_len = usize::from(self.inode_bytes);
 
@@ -697,7 +698,9 @@ impl Ext4 {
                     let then = journal.copy(block, state.transaction);
                     then.map(|copy| copy.at).or_else(|| self.block_at(block))
                 };
-                if let Some(mut deleted) = self.file_of(src, number, raw, budget, as_it_was) {
+                if let Some(mut deleted) = self.file_of(src, number, raw, budget, as_it_was)
+                    && !deleted.extents.is_empty()
+                {
                     deleted.timestamps.deleted = deletions.get(&file).copied().flatten();
                     known.insert(file);
                     let had = journal.reach(state);
@@ -814,8 +817,8 @@ impl Ext4 {
         (index < per_group).then_some(u64::from(table.group) * per_group + index + 1)
     }
 
-    /// The file an inode describes, if it is one and has content. `place` says
-    /// where to read a block of its extent tree.
+    /// The file an inode describes, if it is one. `place` says where to read a
+    /// block of its extent tree.
     fn file_of<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -823,15 +826,11 @@ impl Ext4 {
         raw: &[u8],
         budget: &mut usize,
         place: impl Fn(u64) -> Option<ByteOffset>,
-    ) -> Option<DeletedFile> {
+    ) -> Option<KnownFile> {
         if u16_le(raw, 0)? & MODE_FORMAT != MODE_FILE {
             return None;
         }
-        let extents = self.extents(src, raw, budget, place);
-        if extents.is_empty() {
-            return None;
-        }
-        Some(DeletedFile {
+        Some(KnownFile {
             name: None,
             folder: None,
             timestamps: Timestamps {
@@ -840,7 +839,7 @@ impl Ext4 {
                 deleted: None,
             },
             size: inode_size(raw)?,
-            extents,
+            extents: self.extents(src, raw, budget, place),
             confidence: Confidence::JournalResidue,
             source_object: Some(number),
         })
@@ -897,7 +896,7 @@ type Owners = BTreeMap<(u64, u32), (u32, usize)>;
 
 /// Names the files in `found` that `block` has an entry for, if it is a block of
 /// a directory. `transaction` left it like that.
-fn name_files(found: &mut [DeletedFile], owners: &Owners, block: &[u8], transaction: u32) {
+fn name_files(found: &mut [KnownFile], owners: &Owners, block: &[u8], transaction: u32) {
     for Named { number, name, .. } in directory_entries(block).unwrap_or_default() {
         let after = (
             Bound::Excluded((number, transaction)),

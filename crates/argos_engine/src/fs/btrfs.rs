@@ -35,9 +35,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Origin,
-    Paths, Pieces, Volume, append, array, keep, read_at, read_blocks, read_pieces, u16_le, u32_le,
-    u64_le, unix_time,
+    Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
+    Pieces, Volume, append, array, keep, read_at, read_blocks, read_pieces, u16_le, u32_le, u64_le,
+    unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -967,21 +967,16 @@ impl Btrfs {
         is_all.then_some(Generations { trees, known })
     }
 
-    /// The files that former leaves describe and their tree has no more, and
-    /// what the others have. Of a residual volume, these are lost as well.
+    /// The files that former leaves describe and their tree has no more, and those
+    /// that it has.
     ///
     /// The leaves are those in the chunks for trees, and those among `blocks`,
     /// which a sweep of the medium found, that lie anywhere else.
-    pub fn recover_deleted<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        blocks: &[TreeBlock],
-        origin: Origin,
-    ) -> Files {
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, blocks: &[TreeBlock]) -> Files {
         let Some(Generations { trees, known }) = self.generations(src) else {
             return Files::default();
         };
-        let mut existing = Existing::of(trees);
+        let mut todays = Existing::of(trees);
         let mut folders = Folders::default();
         let mut in_use = Spans::default();
         let mut former = Vec::new();
@@ -991,14 +986,14 @@ impl Btrfs {
         let mut visit = |block: &Block<'_>| {
             let is_first = read.len() < MAX_HELD && read.insert(block.pointer);
             let is_todays = match known.get(&block.pointer) {
-                Some(&Some(tree)) => tree == block.tree || !existing.trees.contains(&block.tree),
+                Some(&Some(tree)) => tree == block.tree || !todays.trees.contains(&block.tree),
                 _ => false,
             };
             let is_leaf = is_first && block.level == 0;
             if is_leaf && holds_files(block.tree) {
                 folders.add(block);
                 leaves.extend(is_todays.then_some(block.place.start));
-                if !is_todays || !existing.add(block) {
+                if !is_todays || !todays.add(block) {
                     former.push(block.place.start);
                     return;
                 }
@@ -1017,13 +1012,13 @@ impl Btrfs {
         let elsewhere = self.own(blocks, 0..=u64::MAX);
         let elsewhere = elsewhere.filter(|at| !swept.has(at.get()));
         self.read(src, elsewhere, &mut visit);
-        if read.len() >= MAX_HELD || existing.files.len() >= MAX_HELD {
+        if read.len() >= MAX_HELD || todays.files.len() >= MAX_HELD {
             return Files::default();
         }
-        existing.files.sort_unstable();
-        existing.made.sort_unstable();
+        todays.files.sort_unstable();
+        todays.made.sort_unstable();
 
-        let mut deleted = Lost::default();
+        let mut deleted = Described::default();
         self.read(src, former.into_iter(), |leaf| {
             let confidence = if known.contains_key(&leaf.pointer) {
                 Confidence::FsMetadata
@@ -1031,7 +1026,7 @@ impl Btrfs {
                 Confidence::JournalResidue
             };
             let holds_content = deleted.add(self, leaf, confidence, |number, inode| {
-                !existing.has(leaf.tree, number, inode.map(|inode| inode.made))
+                !todays.has(leaf.tree, number, inode.map(|inode| inode.made))
             });
             if !holds_content {
                 in_use.add(leaf.place);
@@ -1039,14 +1034,13 @@ impl Btrfs {
         });
         let (deleted, theirs) = deleted.into_files(&mut folders);
 
-        let mut lost = Lost::default();
-        let leaves = leaves.into_iter().filter(|_| origin == Origin::Residual);
-        self.read(src, leaves, |leaf| {
-            lost.add(self, leaf, Confidence::FsMetadata, |_, inode| {
+        let mut existing = Described::default();
+        self.read(src, leaves.into_iter(), |leaf| {
+            existing.add(self, leaf, Confidence::FsMetadata, |_, inode| {
                 inode.is_none_or(|inode| inode.links > 0)
             });
         });
-        let (lost, _) = lost.into_files(&mut folders);
+        let (existing, _) = existing.into_files(&mut folders);
 
         self.read(src, extents.into_iter(), |leaf| {
             for item in leaf.items().filter(|item| item.kind == KEY_EXTENT_ITEM) {
@@ -1061,7 +1055,7 @@ impl Btrfs {
         });
         Files {
             deleted,
-            lost,
+            existing,
             in_use,
         }
     }
@@ -1262,15 +1256,15 @@ struct Part {
     extent: Option<u64>,
 }
 
-/// What leaves say of files that are gone, by tree and number.
+/// What leaves say of files, by tree and number.
 ///
 /// A leaf that is changed is written again, so one file is described by several
 /// of them. Each fact is from the last that has it.
 #[derive(Default)]
-struct Lost {
+struct Described {
     /// A file is emptied while it is deleted, so an inode with a size goes
     /// before a later one without.
-    files: BTreeMap<(u64, u64), ((bool, u64), DeletedFile)>,
+    files: BTreeMap<(u64, u64), ((bool, u64), KnownFile)>,
     /// The name of each, and the number of the folder it is in.
     names: BTreeMap<(u64, u64), (u64, (String, u64))>,
     /// By where they begin in the file as well. A gap is kept, so that what an
@@ -1278,16 +1272,16 @@ struct Lost {
     parts: BTreeMap<(u64, u64, u64), (u64, Option<Part>)>,
 }
 
-impl Lost {
-    /// Adds what `leaf` says of the files that are gone, and says whether it
-    /// holds content of one. `is_gone` tells by the number of a file, and by its
+impl Described {
+    /// Adds what `leaf` says of the files that are wanted, and says whether it
+    /// holds content of one. `is_wanted` tells by the number of a file, and by its
     /// inode when the leaf has that.
     fn add(
         &mut self,
         fs: &Btrfs,
         leaf: &Block<'_>,
         confidence: Confidence,
-        is_gone: impl Fn(u64, Option<&Inode>) -> bool,
+        is_wanted: impl Fn(u64, Option<&Inode>) -> bool,
     ) -> bool {
         let generation = leaf.pointer.generation;
         let mut holds_content = false;
@@ -1296,10 +1290,10 @@ impl Lost {
             let file = (leaf.tree, item.number);
             if item.kind == KEY_INODE_ITEM {
                 let inode = Inode::read(item.data);
-                let inode = inode.filter(|inode| is_gone(item.number, Some(inode)));
+                let inode = inode.filter(|inode| is_wanted(item.number, Some(inode)));
                 last = Some((item.number, inode.is_some()));
                 if let Some(inode) = inode {
-                    let deleted = DeletedFile {
+                    let described = KnownFile {
                         name: None,
                         folder: None,
                         timestamps: inode.timestamps,
@@ -1309,7 +1303,7 @@ impl Lost {
                         source_object: Some(item.number),
                     };
                     let age = (inode.size > 0, generation);
-                    keep(&mut self.files, file, age, deleted);
+                    keep(&mut self.files, file, age, described);
                 }
                 continue;
             }
@@ -1317,7 +1311,7 @@ impl Lost {
             // in the leaf before it.
             let is_theirs = match last {
                 Some((number, is_theirs)) if number == item.number => is_theirs,
-                _ => is_gone(item.number, None),
+                _ => is_wanted(item.number, None),
             };
             last = Some((item.number, is_theirs));
             if !is_theirs {
@@ -1337,12 +1331,15 @@ impl Lost {
         holds_content
     }
 
-    /// The files that have any content, in the `folders` they were in, and the last
+    /// The files that are not empty, in the `folders` they are in, and the last
     /// generation that led to each of their extents.
-    fn into_files(mut self, folders: &mut Folders) -> (Vec<DeletedFile>, BTreeMap<u64, u64>) {
+    fn into_files(mut self, folders: &mut Folders) -> (Vec<KnownFile>, BTreeMap<u64, u64>) {
         let mut files = Vec::new();
         let mut extents = BTreeMap::new();
-        for ((tree, number), (_, mut file)) in self.files {
+        for ((tree, number), ((has_content, _), mut file)) in self.files {
+            if !has_content {
+                continue;
+            }
             let mut content = Pieces::of(file.size);
             let parts = (tree, number, 0)..=(tree, number, u64::MAX);
             for (&(.., at), (generation, part)) in self.parts.range(parts).take(MAX_PIECES) {
@@ -1353,14 +1350,12 @@ impl Lost {
                     *last = (*generation).max(*last);
                 }
             }
-            if !content.extents.is_empty() {
-                file.extents = content.extents;
-                if let Some((_, (name, within))) = self.names.remove(&(tree, number)) {
-                    file.name = Some(name);
-                    file.folder = folders.path(tree, within);
-                }
-                files.push(file);
+            file.extents = content.extents;
+            if let Some((_, (name, within))) = self.names.remove(&(tree, number)) {
+                file.name = Some(name);
+                file.folder = folders.path(tree, within);
             }
+            files.push(file);
         }
         (files, extents)
     }
