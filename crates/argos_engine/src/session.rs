@@ -793,7 +793,7 @@ pub struct ScanReport {
     /// Every image that breaks off and no file system could complete, in medium
     /// order: where [`ScanSession::reassemble`] can start from.
     pub fragmentation: Vec<Broken>,
-    /// Files a leftover `FILE` record names and whose content could not be
+    /// Pictures a leftover `FILE` record names and whose content could not be
     /// placed. They are no artifacts: nothing was read for them and no extent
     /// is claimed (`A-CONFIDENCE-HONEST`).
     pub lost_files: Vec<LostFile>,

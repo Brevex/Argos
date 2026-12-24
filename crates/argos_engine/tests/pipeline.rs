@@ -2,6 +2,7 @@
 //! received.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
-use argos_engine::manifest::{Balance, Ceiling};
+use argos_engine::manifest::{Balance, Ceiling, Coverage};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
     Stages, Unit,
@@ -452,7 +453,7 @@ fn photographs_deleted_from_a_card_come_back_whole_and_named() {
         // More than half a cluster number can tell apart, which is all that
         // Windows leaves in an entry of FAT32.
         card.write(root, "long.mov", &vec![0; 35 * 1024 * 1024]);
-        let older = card.write(root, "older.txt", &[0; 3000]);
+        let older = card.write(root, "older.jpg", &[0; 3000]);
         let first = card.write(root, "first.jpg", &photos[0]);
         card.delete(&older);
         let second = card.write(root, "second.jpg", &photos[1]);
@@ -491,7 +492,7 @@ fn a_photograph_from_a_deleted_folder_has_its_own_name() {
         let trip = card.folder(root, "trip", 1);
         // The photograph begins where this one was, whose entry a folder that
         // still exists has.
-        let older = card.write(root, "older.txt", &[0x11; 3000]);
+        let older = card.write(root, "older.jpg", &[0x11; 3000]);
         card.write(root, "still here.txt", &[0; 100]);
         card.delete(&older);
         let file = card.write(trip, "photo.jpg", &photo);
@@ -775,6 +776,218 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
             assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
         }
     }
+}
+
+/// Whatever system it was, a volume that another took the place of still says
+/// what its files were called. What came later wrote over some of them.
+#[test]
+fn a_file_of_a_lost_volume_ends_before_what_others_have_there() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let (before_at, kept) = (8 * CHUNK, 3);
+    let photos = [4, 5].map(|seed| images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0000 + seed));
+    let plan = |name, at: usize, content: &[u8]| {
+        volumes::FilePlan::new(name, at * cluster, content.len()).with_content(content.to_vec())
+    };
+    let one_cluster = vec![0xFF; cluster];
+    // One that it had in the end, and one that it had deleted, whose place it
+    // had given to another in part.
+    let mut before = volumes::NtfsVolume::new(7 * CHUNK);
+    for (record, file) in [
+        (
+            volumes::NtfsRecord::live("had.jpg"),
+            plan("", 40, &photos[0]),
+        ),
+        (
+            volumes::NtfsRecord::deleted("gone.jpg"),
+            plan("", 70, &photos[1]),
+        ),
+        (
+            volumes::NtfsRecord::live("heir"),
+            plan("", 70 + kept, &one_cluster),
+        ),
+    ] {
+        let record = before.hold(record, &file);
+        before.add(record);
+    }
+    let mut today = volumes::NtfsVolume::new(16 * CHUNK);
+    let at = before_at / cluster + 40 + kept;
+    let record = today.hold(
+        volumes::NtfsRecord::live("today"),
+        &plan("", at, &one_cluster),
+    );
+    today.add(record);
+    let mut image = today.into_bytes();
+    let of_today = image[at * cluster..][..cluster].to_vec();
+    image[before_at..][..7 * CHUNK].copy_from_slice(&before.into_bytes());
+    image[at * cluster..][..cluster].copy_from_slice(&of_today);
+
+    let (artifacts, report) = scan(&image);
+
+    let origins: Vec<_> = report.volumes.iter().map(|volume| volume.origin).collect();
+    assert_eq!(origins, [Origin::Current, Origin::Residual]);
+    assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+    for (name, photo) in ["had.jpg", "gone.jpg"].into_iter().zip(&photos) {
+        let named = |found: &&Collected| found.finding.name.as_deref() == Some(name);
+        let found = artifacts.iter().find(named).expect(name);
+        assert_eq!(found.bytes, photo[..kept * cluster], "{name}");
+        let confidence = found.finding.confidence;
+        assert_eq!(confidence, Confidence::PartialOrThumbnail, "{name}");
+    }
+}
+
+/// A volume that was made smaller leaves copies of its first sectors behind its
+/// new end, and those lead to the files that it still has.
+#[test]
+fn a_volume_that_has_another_size_now_has_lost_nothing() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let (cluster, block) = (volumes::NTFS_CLUSTER, volumes::EXT4_BLOCK);
+    let plan = |at| volumes::FilePlan::new("kept.jpg", at, picture.len());
+    let plan = |at| plan(at).with_content(picture.clone());
+
+    let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
+    let record = volume.hold(volumes::NtfsRecord::live("kept.jpg"), &plan(40 * cluster));
+    volume.add(record);
+    let mut ntfs = volume.into_bytes();
+    let counted = 16 * CHUNK - volumes::SECTOR;
+    let mut boot = ntfs[..volumes::SECTOR].to_vec();
+    boot[40..48].copy_from_slice(&((counted / volumes::SECTOR) as u64).to_le_bytes());
+    ntfs.resize(counted, 0);
+    ntfs.extend(boot);
+
+    let group = volumes::EXT4_GROUP * block;
+    let mut volume = volumes::Ext4Volume::new(2 * group);
+    volume.add(volumes::EXT4_ROOT, &plan(100 * block));
+    let mut ext4 = volume.into_bytes();
+    for superblock in [block, group + block] {
+        ext4[superblock + 104..][..16].fill(7);
+    }
+    // One group of sixteen inodes, and the block before it.
+    let ext4 = volumes::with_u32_le(&ext4, block, 16);
+    let blocks = u32::try_from(volumes::EXT4_GROUP + 1).expect("a small volume");
+    let ext4 = volumes::with_u32_le(&ext4, block + 4, blocks);
+
+    for (image, listed) in [(ntfs, 2), (ext4, 1)] {
+        let (artifacts, report) = scan(&image);
+
+        assert_eq!(report.volumes.len(), listed);
+        assert_eq!(report.volumes[0].origin, Origin::Current);
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(artifacts[0].finding.name, None, "nobody lost it");
+        assert_eq!(report.lost_files, []);
+        assert_eq!(report.coverage.metadata_unconfirmed, 0);
+    }
+}
+
+/// Windows XP began the first partition at sector 63, and every system since
+/// begins it at 2048. So the table of the volume that a disk had first lies in
+/// the one of today as well, by which its records say something else.
+#[test]
+fn the_pictures_say_which_volume_an_orphaned_record_was_in() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let (before_at, today_at) = (63 * volumes::SECTOR, 2048 * volumes::SECTOR);
+    let photo = |seed: u64| images::photo_jpeg(320, 240, 0x51ED_2A11_0000_0000 + seed);
+    let photos = [photo(1), photo(2), [&*photo(3), &[7; 900]].concat()];
+    let layout = volumes::NtfsLayout {
+        table: vec![(300, 8)],
+        ..volumes::NtfsLayout::default()
+    };
+    let disk_with = |photos: &[&Vec<u8>]| {
+        let mut before = volumes::NtfsVolume::laid_out(3 << 20, layout.clone());
+        for (index, photo) in photos.iter().enumerate() {
+            let name = format!("{index}.jpg");
+            let at = (400 + 40 * index) * cluster;
+            let file = volumes::FilePlan::new(&name, at, photo.len());
+            let file = file.with_content((*photo).clone());
+            let record = before.hold(volumes::NtfsRecord::live(&name), &file);
+            before.add(record);
+        }
+        let mut before = before.into_bytes();
+        // The records that say where the table is are gone, and another file
+        // has the first by now.
+        let table = 300 * cluster;
+        let other = table + 6 * volumes::NTFS_RECORD;
+        before.copy_within(other..other + volumes::NTFS_RECORD, table);
+        let mirror = before.len() - 2 * cluster;
+        before[mirror..mirror + cluster].fill(0);
+        let today = volumes::NtfsVolume::new(3 << 20).into_bytes();
+        let sectors = u32::try_from(today.len() / volumes::SECTOR).expect("a small disk");
+        // Nothing was written yet to most of the volume of today.
+        let mut image = volumes::Image::new(today_at + today.len())
+            .with(today_at, &today)
+            .with(before_at, &before)
+            .with(0, &volumes::mbr(2048, sectors, 0x07))
+            .into_bytes();
+        for (new, old) in image[today_at..]
+            .chunks_mut(cluster)
+            .zip(today.chunks(cluster))
+        {
+            if old.iter().any(|byte| *byte != 0) {
+                new.copy_from_slice(old);
+            }
+        }
+        image
+    };
+
+    for (kept, others) in [
+        // The last ends with something else, and so does not prove that it is
+        // the one that its record is about. Those before it do that.
+        (&photos[..], 0),
+        // Alone, it is where the volume says that the record lies in.
+        (&photos[2..], 0),
+        // Of three only one is where that says, and it proves nothing.
+        (&photos[2..], 2),
+    ] {
+        let missing = vec![0x5A; 5000];
+        let mut contents: Vec<&Vec<u8>> = kept.iter().collect();
+        contents.extend(iter::repeat_n(&missing, others));
+        let (artifacts, report) = scan(&disk_with(&contents));
+
+        let is_known = others == 0;
+        assert_eq!(artifacts.len(), kept.len(), "{artifacts:?}");
+        for (index, photo) in kept.iter().enumerate() {
+            let is_it = |found: &&Collected| photo.starts_with(&found.bytes);
+            let found = artifacts.iter().find(is_it).expect("the photograph");
+            let name = format!("{index}.jpg");
+            let expected = is_known.then_some(name.as_str());
+            assert_eq!(found.finding.name.as_deref(), expected);
+        }
+        let unattributed = report.coverage.unattributed_residue;
+        assert_eq!(unattributed, u64::from(!is_known));
+        let lost = report.lost_files.len();
+        assert_eq!(lost, if is_known { 0 } else { kept.len() + others });
+    }
+}
+
+/// Windows moves the table to defragment it, and leaves the records where they
+/// were.
+#[test]
+fn a_file_is_not_lost_when_a_former_copy_of_its_record_is_found() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let file = volumes::FilePlan::new("kept.jpg", 40 * cluster, picture.len());
+    let file = file.with_content(picture.clone());
+    let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
+    let record = volume.hold(volumes::NtfsRecord::live("kept.jpg"), &file);
+    let number = volume.add(record.clone());
+    let copy = record.into_bytes(number, volumes::NTFS_RECORD);
+    volume.write(80, &copy);
+
+    let (artifacts, report) = scan(&volume.into_bytes());
+
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    assert_eq!(artifacts[0].bytes, picture);
+    assert_eq!(artifacts[0].finding.name, None);
+    assert_eq!(report.lost_files, []);
+    // Its volume is known, and there is nothing to say of it.
+    let Coverage {
+        attributed_residue,
+        unattributed_residue,
+        metadata_unconfirmed,
+        ..
+    } = report.coverage;
+    assert_eq!((attributed_residue, unattributed_residue), (1, 0));
+    assert_eq!(metadata_unconfirmed, 0);
 }
 
 /// What a scan finds of a deleted file that lies in two pieces.
@@ -1595,9 +1808,11 @@ fn a_deleted_file_in_which_no_image_begins_is_not_read() {
     // On a hard disk each of these reads waits until the head is there, and a
     // volume can have a hundred thousand deleted files.
     let at = 2 * CHUNK;
-    let note = volumes::FilePlan::new("note.txt", at, 5_000);
-    let image = volumes::ntfs_volume(CHUNK * 6, &note);
-    let reads = |stages: Stages, swept: usize| {
+    let volume_with = |name| {
+        let file = volumes::FilePlan::new(name, at, 5_000);
+        volumes::ntfs_volume(CHUNK * 6, &file)
+    };
+    let reads = |image: &Vec<u8>, stages: Stages, swept: usize| {
         let recovery = During::new(Stage::Filesystem);
         let medium = Cursor::new(image.clone());
         let view = Damaged::when(Arc::clone(&recovery.now), medium, at..at + 512);
@@ -1611,19 +1826,30 @@ fn a_deleted_file_in_which_no_image_begins_is_not_read() {
         let medium = Medium::new(vec![view], image.len() as u64).expect("medium");
         let session = ScanSession::new(config);
         let report = session.start(medium, &mut Collector::new(), &recovery);
-        let coverage = report.expect("scan").coverage;
-        assert_eq!(coverage.metadata_unconfirmed, 1);
-        failed.load(Ordering::Acquire)
+        let unconfirmed = report.expect("scan").coverage.metadata_unconfirmed;
+        (failed.load(Ordering::Acquire), unconfirmed)
     };
-
-    assert_eq!(reads(Stages::default(), image.len()), 0, "the sweep saw it");
+    let all = Stages::default();
     let only_metadata = Stages {
         carving: false,
         reassembly: false,
-        ..Stages::default()
+        ..all
     };
-    assert_eq!(reads(only_metadata, image.len()), 1, "nobody looked");
-    assert_eq!(reads(Stages::default(), at), 1, "nobody looked there");
+
+    let image = volume_with("photo.jpg");
+    assert_eq!(reads(&image, all, image.len()), (0, 1), "the sweep saw it");
+    assert_eq!(
+        reads(&image, only_metadata, image.len()),
+        (1, 1),
+        "nobody looked"
+    );
+    assert_eq!(reads(&image, all, at), (1, 1), "nobody looked there");
+
+    // Nobody is told to look for an image in what is called a note.
+    let image = volume_with("note.txt");
+    for (stages, swept) in [(all, image.len()), (only_metadata, image.len()), (all, at)] {
+        assert_eq!(reads(&image, stages, swept), (0, 0), "{stages:?} {swept}");
+    }
 }
 
 #[test]

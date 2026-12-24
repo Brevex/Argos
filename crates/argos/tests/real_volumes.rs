@@ -14,9 +14,16 @@
 //!
 //! They need `btrfs-progs`, `dosfstools`, `exfatprogs` and `ntfs-3g`. There is no
 //! APFS here, because Linux cannot write it without a driver from elsewhere.
+//!
+//! The one about Windows mounts nothing, and so runs for anybody:
+//!
+//! ```sh
+//! cargo test -p argos --test real_volumes -- --ignored windows
+//! ```
 #![cfg(target_os = "linux")]
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -106,10 +113,15 @@ struct Volume(TempDir);
 
 impl Volume {
     fn of(system: &System) -> Self {
+        let volume = Self::blank(VOLUME_BYTES);
+        volume.format(system);
+        volume
+    }
+
+    fn blank(len: u64) -> Self {
         let volume = Self(tempfile::tempdir().expect("a temporary folder"));
         let image = File::create(volume.image()).expect("an image file");
-        image.set_len(VOLUME_BYTES).expect("room for a volume");
-        volume.format(system);
+        image.set_len(len).expect("room for a volume");
         volume
     }
 
@@ -118,10 +130,40 @@ impl Volume {
     }
 
     fn format(&self, system: &System) {
+        self.format_with(system, &[]);
+    }
+
+    fn format_with(&self, system: &System, more: &[&OsStr]) {
         let [program, options @ ..] = system.format else {
             panic!("{} has no program", system.kind)
         };
-        run(Command::new(program).args(options).arg(self.image()));
+        run(Command::new(program)
+            .args(options)
+            .args(more)
+            .arg(self.image()));
+    }
+
+    /// Formats the volume with the `photos` on it, which is not mounted for that.
+    fn format_holding<'a>(&self, system: &System, photos: impl Iterator<Item = &'a Photo>) {
+        let folder = tempfile::tempdir().expect("a folder for the photographs");
+        let photos: Vec<_> = photos.inspect(|photo| photo.write(folder.path())).collect();
+        let with_folder = |option: &str| {
+            self.format_with(system, &[OsStr::new(option), folder.path().as_os_str()]);
+        };
+        match system.kind {
+            "ext4" => with_folder("-d"),
+            "btrfs" => with_folder("--rootdir"),
+            "ntfs3" => {
+                self.format(system);
+                for photo in photos {
+                    // It makes no folders.
+                    let mut copy = Command::new("ntfscp");
+                    copy.env("LC_ALL", "C.UTF-8").arg("-q").arg(self.image());
+                    run(copy.arg(folder.path().join(photo.path)).arg(photo.name()));
+                }
+            }
+            kind => panic!("nothing here fills {kind}"),
+        }
     }
 
     /// Lets `act` use the volume. Afterwards everything is on it.
@@ -179,6 +221,7 @@ impl Volume {
             .map(|artifact| Artifact {
                 bytes: read(artifact["name"].as_str().expect("a file name")),
                 name: text(&artifact["recovered_name"]),
+                is_dated: artifact["modified_unix"].is_i64(),
                 is_from_metadata: artifact["stage"] == "filesystem",
                 is_whole: artifact["confidence"] != "partial-or-thumbnail",
             })
@@ -189,6 +232,7 @@ impl Volume {
 struct Artifact {
     bytes: Vec<u8>,
     name: Option<String>,
+    is_dated: bool,
     is_from_metadata: bool,
     is_whole: bool,
 }
@@ -200,10 +244,14 @@ struct Photo {
 }
 
 impl Photo {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(self.path)
+    }
+
     /// Whether it was called `name`. FAT writes the mark of a deleted file over
     /// the first letter of a name that has no more than eight and an extension.
     fn is_called(&self, name: &str) -> bool {
-        let own = self.path.rsplit('/').next().unwrap_or(self.path);
+        let own = self.name();
         let is_marked = own.len() == name.len() && name.starts_with('_') && own[1..] == name[1..];
         own == name || is_marked
     }
@@ -259,6 +307,14 @@ fn photos(batch: u64) -> Vec<Photo> {
             };
             Photo { path, bytes }
         })
+        .collect()
+}
+
+/// The first of a `batch`, with other paths.
+fn photos_at<const N: usize>(paths: [&'static str; N], batch: u64) -> Vec<Photo> {
+    let photos = photos(batch).into_iter().zip(paths);
+    photos
+        .map(|(photo, path)| Photo { path, ..photo })
         .collect()
 }
 
@@ -395,11 +451,7 @@ fn a_place_that_two_photographs_had_is_that_of_the_last() {
     ];
 
     let old = photos(3);
-    let new: Vec<_> = photos(4)
-        .into_iter()
-        .zip(PATHS)
-        .map(|(photo, path)| Photo { path, ..photo })
-        .collect();
+    let new = photos_at(PATHS, 4);
     for system in &SYSTEMS {
         let volume = Volume::of(system);
         volume.mounted(system, |root| {
@@ -492,4 +544,41 @@ fn btrfs_photographs_come_back_after_a_snapshot_and_a_balance() {
     assert_deleted(&artifacts, &volume.left(&photos), system);
     let kept = photos[0].found(&artifacts, system.kind);
     assert!(!kept.is_from_metadata, "it exists in a subvolume");
+}
+
+/// The format of Windows marks nothing as deleted, and writes over little.
+#[test]
+#[ignore = "needs the programs that make file systems"]
+fn windows_leaves_the_names_of_what_a_disk_had() {
+    // Those that come first are where the ones of today are, and so are the
+    // records that said so.
+    let first = photos_at(["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"], 7);
+    let old = photos(8);
+    let today = photos_at(["today.jpg", "and another.jpg"], 9);
+    let system = |kind| SYSTEMS.iter().find(|system| system.kind == kind);
+    let windows = system("ntfs3").expect("NTFS");
+    for before in ["ntfs3", "ext4", "btrfs"].map(|kind| system(kind).expect(kind)) {
+        // The mirror of an NTFS volume of half the size would be where btrfs
+        // has the only copy of its superblock.
+        let volume = Volume::blank(2 * VOLUME_BYTES);
+        volume.format_holding(before, first.iter().chain(&old));
+        volume.format_holding(windows, today.iter());
+
+        let artifacts = volume.scan(&[]);
+
+        let all = first.iter().chain(&old).chain(&today);
+        assert_true(&artifacts, all, before.kind);
+        let left = volume.left(&old);
+        let count = left.len();
+        assert!(count > 5, "{} left {count} of 10", before.kind);
+        for photo in left {
+            let found = photo.found(&artifacts, before.kind);
+            let case = format!("{} on {}", photo.path, before.kind);
+            assert!(found.name.is_some() && found.is_dated, "{case}");
+        }
+        for photo in &today {
+            let found = photo.found(&artifacts, before.kind);
+            assert_eq!(found.name, None, "it exists on {}", before.kind);
+        }
+    }
 }

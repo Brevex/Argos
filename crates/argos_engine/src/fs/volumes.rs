@@ -1,13 +1,15 @@
 //! Where the volumes are: partition tables, and what earlier formats left.
 //!
-//! [`partition_tables`] lists what the medium says it holds now. A quick format
-//! overwrites a small region and nothing else, so the anchors of the filesystem
-//! before it survive elsewhere. [`scan_window`] looks for them at every sector
-//! and judges each by **internal consistency**, never by position. The reader of
-//! its filesystem then says which volume an anchor belongs to, if any.
+//! [`partitions`] lists where the medium says that it holds something now. A
+//! quick format overwrites a small region and nothing else, so the anchors of
+//! the filesystem before it survive elsewhere. [`scan_window`] looks for them at
+//! every sector and judges each by **internal consistency**, never by position.
+//! The reader of its filesystem then says which volume an anchor belongs to, if
+//! any.
 //!
 //! Partition tables from the UEFI specification, chapter 5, which describes the
-//! older MBR as well.
+//! older MBR as well. Logical partitions as Linux reads them
+//! (`block/partitions/msdos.c`), since no standard describes those.
 
 use std::io::{Read, Seek};
 
@@ -22,31 +24,104 @@ use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 const MAX_GPT_ENTRIES: usize = 1024;
 const MAX_GPT_ENTRY_BYTES: usize = 512;
 
-/// The partitions a medium of `len` bytes lists: those of its GPT when its MBR
-/// says there is one, else the four an MBR has room for.
+/// Most logical partitions followed, which is where Linux stops as well. Each
+/// leads to the next, and a crafted one could lead back.
+const MAX_LOGICAL: usize = 100;
+
+/// The places of a medium of `len` bytes that can hold a volume of today.
+///
+/// These are the partitions of its GPT when its MBR says there is one, else
+/// those that the MBR lists and the logical ones in an extended partition. A
+/// medium that lists none is one place itself, as a card and the image of a
+/// partition are. The boot sector of a volume ends like an MBR, and has code
+/// where that has its table.
 ///
 /// When the GPT header after the MBR fails its checks, the copy in the last
 /// sector is read instead.
-pub fn partition_tables<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
+pub fn partitions<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
     /// Type of the one entry that covers a disk with a GPT.
     const PROTECTIVE: u8 = 0xEE;
 
+    let start = ByteOffset::new(0);
     let mut mbr = Vec::new();
-    if !read_at(src, 0, SECTOR, &mut mbr) || !mbr.ends_with(&[0x55, 0xAA]) {
-        return Vec::new();
-    }
-    let (entries, _) = mbr[446..510].as_chunks::<16>();
-    if entries.iter().any(|entry| entry[4] == PROTECTIVE) {
+    let has_table = read_at(src, 0, SECTOR, &mut mbr) && anchor_at(&mbr, start).is_none();
+    let entries = if has_table {
+        mbr_entries(&mbr)
+    } else {
+        Vec::new()
+    };
+    let mut partitions: Vec<ByteRange> = if entries.iter().any(|entry| entry.kind == PROTECTIVE) {
         let headers = [SECTOR as u64, len.saturating_sub(SECTOR as u64)];
         let table = headers.into_iter().find_map(|at| read_gpt(src, at, len));
-        return table.unwrap_or_default();
+        table.unwrap_or_default()
+    } else {
+        let extended = entries.iter().find(|entry| entry.is_extended());
+        let logical = extended.map(|entry| logical_partitions(src, entry.first));
+        let primary = entries.iter().filter_map(|entry| entry.partition(0));
+        primary.chain(logical.unwrap_or_default()).collect()
+    };
+    if partitions.is_empty() {
+        partitions.push(ByteRange::new(start, len));
     }
-    let used = entries.iter().filter(|entry| entry[4] != 0);
-    let partitions = used.filter_map(|entry| {
-        let (first, count) = (u32_le(entry, 8)?, u32_le(entry, 12)?);
-        sectors(first.into(), count.into())
+    partitions
+}
+
+/// An entry of an MBR, or of a table like it. It counts in sectors.
+struct MbrEntry {
+    kind: u8,
+    first: u64,
+    count: u64,
+}
+
+impl MbrEntry {
+    /// Whether it is no partition, but the space of the logical ones: as DOS
+    /// wrote it, as Windows does, and as Linux did.
+    const fn is_extended(&self) -> bool {
+        matches!(self.kind, 0x05 | 0x0F | 0x85)
+    }
+
+    /// The partition, unless this is the extended one. `table` is the sector
+    /// that the entry counts from.
+    fn partition(&self, table: u64) -> Option<ByteRange> {
+        sectors(table + self.first, self.count).filter(|_| !self.is_extended())
+    }
+}
+
+/// The entries in use of the table that `sector` ends with, if it has one.
+fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
+    if !sector.ends_with(&[0x55, 0xAA]) {
+        return Vec::new();
+    }
+    let (entries, _) = sector.get(446..510).unwrap_or_default().as_chunks::<16>();
+    let entries = entries.iter().filter_map(|entry| {
+        Some(MbrEntry {
+            kind: entry[4],
+            first: u32_le(entry, 8)?.into(),
+            count: u32_le(entry, 12)?.into(),
+        })
     });
-    partitions.collect()
+    entries.filter(|entry| entry.kind != 0).collect()
+}
+
+/// The logical partitions in the extended one that begins at sector `first`.
+///
+/// Each has a table before it, which says how far behind that it begins, and
+/// where in the extended partition the next table is.
+fn logical_partitions<R: Read + Seek>(src: &mut R, first: u64) -> Vec<ByteRange> {
+    let mut partitions = Vec::new();
+    let mut table = Vec::new();
+    let mut next = Some(first);
+    for _ in 0..MAX_LOGICAL {
+        let Some(at) = next else { break };
+        if !read_at(src, at * SECTOR as u64, SECTOR, &mut table) {
+            break;
+        }
+        let entries = mbr_entries(&table);
+        partitions.extend(entries.iter().filter_map(|entry| entry.partition(at)));
+        let link = entries.iter().find(|entry| entry.is_extended());
+        next = link.map(|link| first + link.first);
+    }
+    partitions
 }
 
 /// The partitions of the GPT whose header lies at `at`. `None` when a checksum
@@ -162,7 +237,7 @@ pub struct Anchor {
 pub struct Sweep {
     /// Anchors of volumes, current and residual.
     pub anchors: Vec<Anchor>,
-    /// Regions of NTFS file records, for [`Ntfs::orphan_scan`].
+    /// Regions of NTFS file records, for [`ntfs::orphans`].
     pub ntfs_records: Vec<ByteRange>,
     /// NTFS index buffers, whose slack names files a directory no longer lists.
     pub ntfs_indexes: Vec<ByteRange>,

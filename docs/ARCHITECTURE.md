@@ -28,9 +28,12 @@ other: the `argos` program joins them.
    ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)). They also note
    where it is blank and where it holds the data of a JPEG
    ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
-3. **File systems.** Each volume is asked for the files it has deleted
-   ([fs/](../crates/argos_engine/src/fs)). This is the best evidence there is:
-   it gives the name, the dates and every piece of the file.
+3. **File systems.** Each volume is asked for the files that are gone
+   ([fs/](../crates/argos_engine/src/fs)). Of one of today these are the files
+   it has deleted. Of one that a format took the place of, they are all it had.
+   This is the best evidence there is: it gives the name, the dates and every
+   piece of the file. What the volumes of today have in use is asked first,
+   since no earlier file can have those bytes any more.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
@@ -98,7 +101,8 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
-| No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs` |
+| No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
+| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
@@ -110,8 +114,14 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 
 ## What it cannot do
 
-A file whose bytes were written over is gone, and so is one on an SSD that has
-erased the blocks it was told are free (TRIM). An encrypted volume is noise,
-unless the unlocked device is what gets scanned. A photograph in pieces that no
-file system remembers comes back only when each piece lies within 64 MiB of the
-one before it.
+A file whose bytes were written over is gone. A full format by Windows writes
+over all of a volume. So is a file on an SSD that has erased the blocks it was
+told are free (TRIM). An encrypted volume is noise, unless the unlocked device
+is what gets scanned. A photograph in pieces that no file system remembers comes
+back only when each piece lies within 64 MiB of the one before it.
+
+A quick format takes few pictures and many names. ext4 empties the tables of an
+ext4 volume that was there before, so its pictures come back without one. So do
+those of an earlier volume of any system when nothing is left that says where it
+began. A logical volume of LVM looks like one that an earlier format left, so the
+pictures it still has are reported as well, with their names.

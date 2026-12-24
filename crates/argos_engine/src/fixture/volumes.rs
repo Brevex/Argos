@@ -160,12 +160,20 @@ fn utf16(text: &str) -> Vec<u8> {
 /// An MBR with one partition of `sectors` sectors starting at `start_lba`.
 #[must_use]
 pub fn mbr(start_lba: u32, sectors: u32, type_byte: u8) -> Vec<u8> {
-    let mut sector = vec![0_u8; SECTOR];
-    let base = 446;
-    sector[base + 4] = type_byte;
-    sector[base + 8..base + 12].copy_from_slice(&start_lba.to_le_bytes());
-    sector[base + 12..base + 16].copy_from_slice(&sectors.to_le_bytes());
-    sector[510..512].copy_from_slice(&0xAA55_u16.to_le_bytes());
+    mbr_with(&[(start_lba, sectors, type_byte)])
+}
+
+/// An MBR with these entries, at most four: where each begins, how many sectors
+/// it has, and its type. The table before a logical partition is one as well.
+#[must_use]
+pub fn mbr_with(entries: &[(u32, u32, u8)]) -> Vec<u8> {
+    let mut sector = vec![0; SECTOR];
+    for (at, (first, sectors, kind)) in (446..510).step_by(16).zip(entries) {
+        sector[at + 4] = *kind;
+        put(&mut sector, at + 8, &first.to_le_bytes());
+        put(&mut sector, at + 12, &sectors.to_le_bytes());
+    }
+    put(&mut sector, 510, &[0x55, 0xAA]);
     sector
 }
 
@@ -827,8 +835,10 @@ pub const EXT4_JOURNAL_BLOCKS: usize = 11;
 /// fixtures.
 pub const EXT4_LEAF: usize = 19;
 
-/// The block that [`ext4_in_use`] writes its bitmap to.
+/// The block that [`ext4_in_use`] writes its bitmap to, and the one behind it,
+/// which has the bitmap of the inodes. The fixtures mark none of these.
 pub const EXT4_BITMAP: usize = 40;
+const EXT4_INODE_BITMAP: usize = EXT4_BITMAP + 1;
 
 /// Where ext4 fixtures hold the inode of the deleted file: as it is today, and
 /// as the transaction that wrote the file and the one that deleted it left it.
@@ -848,13 +858,9 @@ const fn ext4_copied_at(block: usize) -> usize {
 
 /// An ext4 volume of `len` bytes where `file` was written and then deleted,
 /// with the journal `mke2fs` makes today.
-///
-/// Its second group, if it has one, begins with a copy of the superblock and of
-/// the block behind it.
 #[must_use]
 pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
-    // Revocations, block numbers of 64 bits, and checksums of version 3.
-    ext4_volume_with_journal(len, file, 0x13)
+    ext4_volume_with_journal(len, file, JBD2_FEATURES)
 }
 
 /// An ext4 volume of `len` bytes where one transaction wrote `file` and the
@@ -866,15 +872,6 @@ pub fn ext4_volume(len: usize, file: &FilePlan) -> Vec<u8> {
 /// parts, the block its extents are in.
 #[must_use]
 pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> Vec<u8> {
-    const REGULAR: u16 = 0o100_644;
-    const DIRECTORY: u16 = 0o040_755;
-    const ROOT: usize = 7;
-    assert!(
-        len > EXT4_LEAF * EXT4_BLOCK,
-        "ext4 fixture needs more than {} bytes, got {len}",
-        EXT4_LEAF * EXT4_BLOCK
-    );
-
     let parts: Vec<(usize, usize)> = file
         .parts
         .iter()
@@ -885,16 +882,13 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     let extents = ext4_extent_node(&parts);
     let index = ext4_index_node(EXT4_LEAF);
     let tree = if in_leaf { &index } else { &extents };
-    let written = ext4_inode(REGULAR, 1, file.content.len(), tree);
-    let mut deleted = ext4_inode(REGULAR, 0, 0, &ext4_extent_node(&[]));
+    let written = ext4_inode(EXT4_REGULAR, 1, file.content.len(), tree);
+    let mut deleted = ext4_inode(EXT4_REGULAR, 0, 0, &ext4_extent_node(&[]));
     for changed_at in [12, 20] {
         deleted[changed_at..][..4].copy_from_slice(&1_700_000_000_u32.to_le_bytes());
     }
 
-    let journal = ext4_journal_tree();
-    let journal = ext4_inode(REGULAR, 1, EXT4_JOURNAL_BLOCKS * EXT4_BLOCK, &journal);
-    let root = ext4_inode(DIRECTORY, 3, EXT4_BLOCK, &ext4_extent_node(&[(ROOT, 1)]));
-    let mut entries = vec![(2, "."), (2, ".."), (11, "lost+found")];
+    let mut entries = vec![(EXT4_ROOT, "."), (EXT4_ROOT, ".."), (11, "lost+found")];
     let without_file = ext4_directory(&entries);
     entries.push((EXT4_FILE, &file.name));
     let with_file = ext4_directory(&entries);
@@ -902,45 +896,21 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     let block_with = |at: usize, bytes: &[u8]| Image::new(EXT4_BLOCK).with(at, bytes).into_bytes();
     let table = EXT4_FILE_AT / EXT4_BLOCK;
     let in_table = |inode: &[u8]| (table, block_with(EXT4_FILE_AT % EXT4_BLOCK, inode));
-    let mut wrote = vec![in_table(&written), (ROOT, with_file)];
+    let mut wrote = vec![in_table(&written), (EXT4_ROOT_BLOCK, with_file)];
     if in_leaf {
         wrote.push((EXT4_LEAF, block_with(0, &extents)));
     }
-    let erased = vec![in_table(&deleted), (ROOT, without_file.clone())];
+    let erased = vec![in_table(&deleted), (EXT4_ROOT_BLOCK, without_file)];
 
-    // Both groups have their inode table at the same place.
-    let mut descriptors = vec![0_u8; EXT4_BLOCK];
-    for (group, descriptor) in descriptors.chunks_mut(64).take(2).enumerate() {
-        let table = group * EXT4_GROUP + EXT4_INODE_TABLE;
-        descriptor[8..12].copy_from_slice(&(table as u32).to_le_bytes());
+    let mut volume = Ext4Volume::new(len);
+    volume.set(EXT4_FILE, &deleted);
+    let journal = jbd2_journal(features, &[wrote, erased]);
+    put(&mut volume.bytes, EXT4_JOURNAL * EXT4_BLOCK, &journal);
+    if in_leaf {
+        put(&mut volume.bytes, EXT4_LEAF * EXT4_BLOCK, &extents);
     }
-    let mut superblock = ext4_superblock(len / EXT4_BLOCK);
-    let mut image = Image::new(len);
-    let second = (EXT4_GROUP + 1) * EXT4_BLOCK;
-    if second < len {
-        superblock[90] = 1; // the group a copy is in
-        image = image
-            .with(second, &superblock)
-            .with(second + EXT4_BLOCK, &descriptors);
-        superblock[90] = 0;
-    }
-    let image = image
-        .with(EXT4_BLOCK, &superblock)
-        .with(2 * EXT4_BLOCK, &descriptors)
-        .with(ext4_inode_at(2), &root)
-        .with(ext4_inode_at(8), &journal)
-        .with(EXT4_FILE_AT, &deleted)
-        .with(ROOT * EXT4_BLOCK, &without_file)
-        .with(
-            EXT4_JOURNAL * EXT4_BLOCK,
-            &jbd2_journal(features, &[wrote, erased]),
-        );
-    let image = if in_leaf {
-        image.with(EXT4_LEAF * EXT4_BLOCK, &extents)
-    } else {
-        image
-    };
-    file.place(image).into_bytes()
+    let data = volume.into_bytes();
+    file.place(Image { data }).into_bytes()
 }
 
 /// Makes `used` the blocks in use in the first group of `image`, an ext4
@@ -949,23 +919,238 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
 /// They are marked in the bitmap of the group. Its descriptor says where that
 /// is and how many blocks are free.
 pub fn ext4_in_use(image: &mut [u8], used: &[Range<usize>]) {
-    let end = image.len() / EXT4_BLOCK;
+    let used = used.iter().cloned().flatten().collect();
+    let (bitmap, free) = ext4_bitmap(0, image.len() / EXT4_BLOCK, &used);
+    put(image, EXT4_BITMAP * EXT4_BLOCK, &bitmap);
+    let descriptor = 2 * EXT4_BLOCK;
+    put(image, descriptor, &(EXT4_BITMAP as u32).to_le_bytes());
+    put(image, descriptor + 12, &free.to_le_bytes());
+}
+
+/// The bitmap of the blocks of `group` in a volume of `blocks`, of which these
+/// are `used`, and how many are free.
+fn ext4_bitmap(group: usize, blocks: usize, used: &BTreeSet<usize>) -> (Vec<u8>, u16) {
     let mut bitmap = vec![0_u8; EXT4_BLOCK];
-    let mut free = 0_u16;
-    // The group begins with block 1. What would lie past the end of the volume
-    // is marked as well.
+    let mut free = 0;
     for bit in 0..EXT4_GROUP {
-        let block = bit + 1;
-        if block >= end || used.iter().any(|run| run.contains(&block)) {
+        // The first group begins with block 1. What would lie past the end of
+        // the volume is marked as well.
+        let block = group * EXT4_GROUP + bit + 1;
+        if block >= blocks || used.contains(&block) {
             bitmap[bit / 8] |= 1 << (bit % 8);
         } else {
             free += 1;
         }
     }
-    put(image, EXT4_BITMAP * EXT4_BLOCK, &bitmap);
-    let descriptor = 2 * EXT4_BLOCK;
-    put(image, descriptor, &(EXT4_BITMAP as u32).to_le_bytes());
-    put(image, descriptor + 12, &free.to_le_bytes());
+    (bitmap, free)
+}
+
+/// Number of the root directory of an ext4 volume, and its block in the
+/// fixtures.
+pub const EXT4_ROOT: usize = 2;
+const EXT4_ROOT_BLOCK: usize = 7;
+
+/// The mode of a file that everyone may read.
+const EXT4_REGULAR: u16 = 0o100_644;
+
+/// What a journal has today: revocations, block numbers of 64 bits, and
+/// checksums of version 3.
+const JBD2_FEATURES: u32 = 0x13;
+
+/// First offset the content of a file of an [`Ext4Volume`] may have, and how
+/// much at the beginning of each further group it may not have either.
+pub const EXT4_DATA_AT: usize = 64 * EXT4_BLOCK;
+
+/// An ext4 volume with files that exist, and nothing in its journal.
+#[derive(Clone, Debug)]
+pub struct Ext4Volume {
+    bytes: Vec<u8>,
+    /// The numbers and the blocks that something has.
+    numbers: BTreeSet<usize>,
+    used: BTreeSet<usize>,
+    /// Every directory, with its block and what it lists.
+    folders: BTreeMap<usize, (usize, Vec<(usize, String)>)>,
+}
+
+impl Ext4Volume {
+    /// Block of a group, counted from its first, that its inode table begins
+    /// with.
+    const TABLE: usize = EXT4_INODE_TABLE - 1;
+
+    /// Blocks of the inode table of one group.
+    const TABLE_BLOCKS: usize = EXT4_INODES_PER_GROUP as usize * EXT4_INODE_BYTES / EXT4_BLOCK;
+
+    /// A volume of `len` bytes, without files.
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        let mut volume = Self {
+            bytes: vec![0; len],
+            // Those that the system keeps for itself.
+            numbers: (1..11).collect(),
+            used: BTreeSet::from([0]),
+            folders: BTreeMap::new(),
+        };
+        for group in 0..volume.groups() {
+            let first = group * EXT4_GROUP + 1;
+            // Copies of the superblock and of the descriptors, and the table.
+            volume
+                .used
+                .extend(first..first + Self::TABLE + Self::TABLE_BLOCKS);
+            let bitmaps = [EXT4_BITMAP, EXT4_INODE_BITMAP];
+            let bitmaps = bitmaps.map(|block| group * EXT4_GROUP + block);
+            volume.used.extend(bitmaps);
+        }
+        volume.add_folder(EXT4_ROOT, EXT4_ROOT, EXT4_ROOT_BLOCK);
+        volume.folder_in(0, EXT4_ROOT, "lost+found");
+
+        let journal = EXT4_JOURNAL..EXT4_JOURNAL + EXT4_JOURNAL_BLOCKS;
+        let inode = ext4_inode(
+            0o100_600,
+            1,
+            journal.len() * EXT4_BLOCK,
+            &ext4_journal_tree(),
+        );
+        volume.set(8, &inode);
+        let log = jbd2_journal(JBD2_FEATURES, &[]);
+        put(&mut volume.bytes, EXT4_JOURNAL * EXT4_BLOCK, &log);
+        volume.used.extend(journal);
+        volume
+    }
+
+    fn blocks(&self) -> usize {
+        self.bytes.len() / EXT4_BLOCK
+    }
+
+    fn groups(&self) -> usize {
+        (self.blocks() - 1).div_ceil(EXT4_GROUP)
+    }
+
+    /// Where the table holds inode `number`.
+    #[must_use]
+    pub fn offset_of(&self, number: usize) -> usize {
+        let per_group = EXT4_INODES_PER_GROUP as usize;
+        let (group, index) = ((number - 1) / per_group, (number - 1) % per_group);
+        assert!(group < self.groups(), "the volume has no inode {number}");
+        let table = group * EXT4_GROUP + EXT4_INODE_TABLE;
+        table * EXT4_BLOCK + index * EXT4_INODE_BYTES
+    }
+
+    fn set(&mut self, number: usize, inode: &[u8]) {
+        let at = self.offset_of(number);
+        put(&mut self.bytes, at, inode);
+    }
+
+    /// Takes the first number of `group` that is free, or of one behind it.
+    fn take_number(&mut self, group: usize) -> usize {
+        let per_group = EXT4_INODES_PER_GROUP as usize;
+        let mut numbers = group * per_group + 1..=self.groups() * per_group;
+        let free = numbers.find(|number| !self.numbers.contains(number));
+        let number = free.expect("a free inode");
+        self.numbers.insert(number);
+        number
+    }
+
+    /// Takes the first block of `group` that is free in front of the content.
+    fn take_block(&mut self, group: usize) -> usize {
+        let first = group * EXT4_GROUP;
+        let mut front = first + EXT4_INODE_BITMAP..first + EXT4_DATA_AT / EXT4_BLOCK;
+        let free = front.find(|block| !self.used.contains(block));
+        let block = free.expect("a free block");
+        self.used.insert(block);
+        block
+    }
+
+    fn add_folder(&mut self, number: usize, within: usize, block: usize) {
+        self.used.insert(block);
+        let listed = vec![(number, ".".to_owned()), (within, "..".to_owned())];
+        self.folders.insert(number, (block, listed));
+        let tree = ext4_extent_node(&[(block, 1)]);
+        self.set(number, &ext4_inode(0o040_755, 2, EXT4_BLOCK, &tree));
+    }
+
+    fn list(&mut self, folder: usize, number: usize, name: &str) {
+        let (_, listed) = self.folders.get_mut(&folder).expect("a folder");
+        listed.push((number, name.to_owned()));
+    }
+
+    /// Adds a folder to another, and returns its number. It lies in the last
+    /// group: Linux spreads the folders over all of them.
+    pub fn folder(&mut self, within: usize, name: &str) -> usize {
+        self.folder_in(self.groups() - 1, within, name)
+    }
+
+    fn folder_in(&mut self, group: usize, within: usize, name: &str) -> usize {
+        let (number, block) = (self.take_number(group), self.take_block(group));
+        self.add_folder(number, within, block);
+        self.list(within, number, name);
+        number
+    }
+
+    /// Writes the content of `plan` where it says, as a file in `folder`, and
+    /// returns its number.
+    pub fn add(&mut self, folder: usize, plan: &FilePlan) -> usize {
+        let mut content = plan.content.as_slice();
+        let mut parts = Vec::new();
+        for &(at, len) in &plan.parts {
+            let (part, rest) = content.split_at(len);
+            put(&mut self.bytes, at, part);
+            content = rest;
+            let (first, count) = (at / EXT4_BLOCK, len.div_ceil(EXT4_BLOCK));
+            self.used.extend(first..first + count);
+            parts.push((first, count));
+        }
+        let mut tree = ext4_extent_node(&parts);
+        // An inode has room for four extents, or for the block that holds more.
+        if parts.len() > 4 {
+            let leaf = self.take_block(0);
+            put(&mut self.bytes, leaf * EXT4_BLOCK, &tree);
+            tree = ext4_index_node(leaf);
+        }
+        let number = self.take_number(0);
+        self.set(
+            number,
+            &ext4_inode(EXT4_REGULAR, 1, plan.content.len(), &tree),
+        );
+        self.list(folder, number, &plan.name);
+        number
+    }
+
+    /// The volume, with what depends on all of its files.
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        for (block, listed) in self.folders.values() {
+            let listed: Vec<_> = listed
+                .iter()
+                .map(|(at, name)| (*at, name.as_str()))
+                .collect();
+            put(
+                &mut self.bytes,
+                block * EXT4_BLOCK,
+                &ext4_directory(&listed),
+            );
+        }
+        let mut descriptors = vec![0; EXT4_BLOCK];
+        for (group, descriptor) in descriptors.chunks_mut(64).take(self.groups()).enumerate() {
+            let first = group * EXT4_GROUP;
+            let (bitmap, free) = ext4_bitmap(group, self.blocks(), &self.used);
+            put(&mut self.bytes, (first + EXT4_BITMAP) * EXT4_BLOCK, &bitmap);
+            let places = [EXT4_BITMAP, EXT4_INODE_BITMAP, EXT4_INODE_TABLE];
+            for (at, block) in (0..).step_by(4).zip(places) {
+                put(descriptor, at, &((first + block) as u32).to_le_bytes());
+            }
+            put(descriptor, 12, &free.to_le_bytes());
+        }
+        // Groups 1, 3, 5, 7 and the powers of the last three have a copy.
+        let mut superblock = ext4_superblock(self.blocks());
+        let groups = self.groups();
+        for group in [0, 1, 3, 5, 7].into_iter().filter(|&group| group < groups) {
+            superblock[90] = group as u8;
+            let at = (group * EXT4_GROUP + 1) * EXT4_BLOCK;
+            put(&mut self.bytes, at, &superblock);
+            put(&mut self.bytes, at + EXT4_BLOCK, &descriptors);
+        }
+        self.bytes
+    }
 }
 
 /// The extent tree of the journal, which its inode has and the superblock

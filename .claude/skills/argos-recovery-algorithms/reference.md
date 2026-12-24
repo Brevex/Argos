@@ -47,12 +47,42 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **Invariants**: anchors are validated by internal consistency (checksums, sanity ranges), never
   by position. A volume is listed once, however many anchors it has. Volumes that overlap are all
   kept: one may be what a later format left of another.
-- **Output**: the volumes, `current` when the partition table has a partition that begins where they
-  do and `residual` otherwise, fed to stage C parsers, plus the regions that hold NTFS `FILE` records,
-  recognised by signature *and* a verifying update sequence. Those go to the NTFS orphan scan with the
-  geometry of the volume they belong to: run lists are volume-relative, so the wrong volume start yields
-  extents pointing at the wrong bytes. The sectors of FAT32 and exFAT folders are noted as well, and
-  every block that APFS keeps about itself, each for the reader of its filesystem.
+- **Which volumes are of today.** One can be at each of the partitions that the GPT lists, or else
+  the MBR with the logical ones in its extended partition, and at the start of a medium that lists
+  none. The one there is `current`, and every other volume is `residual`. Of those that begin at one
+  place it is the one whose first anchor is there, and of several the one whose anchor lies nearest
+  to the beginning. A format always writes that anchor, over whatever it finds, and leaves what lies
+  further on: NTFS writes 8 KiB, `mke2fs` blanks 1 KiB and puts its superblock behind it,
+  `mkfs.btrfs` blanks 2 MiB at both ends. A partition table lists what each of its places holds, but
+  what it says of the kind is often wrong, so that is not asked.
+- **A volume that has another size now** left a copy of its anchor where it ended before. It is one
+  volume, of which nothing is lost. So an ext4 volume with the beginning and the UUID of one of today
+  is dropped, and of two NTFS volumes whose table begins at one place the one of today has it.
+- **Output**: the volumes, those of today first, for the readers of stage C, plus the regions that hold
+  NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan.
+  The sectors of FAT32 and exFAT folders are noted as well, and every block that APFS keeps about
+  itself, each for the reader of its filesystem.
+
+## Spec: the files of a volume that is gone
+
+A quick format deletes nothing. It writes the metadata of an empty volume over a part of the old one,
+and marks no file of that as deleted. What it left goes on saying which files there were.
+
+- **A residual volume has lost every file.** Those that it had deleted come back as they do from a
+  volume of today. Those that it still had are read from where they are listed, with their names,
+  their times and all of their pieces. The files that a system keeps for itself are nobody's: the
+  NTFS records below 24, and the ext4 inodes below 11.
+- **A volume of today has lost only what was deleted from it.** No file that it has may be called
+  lost. So a volume is only read as residual when none of today is the same one, and a former copy of
+  the metadata of today's volume is none of another.
+- **What was written since** is known of the volumes of today, and ends every file of an earlier one,
+  except one that is proved by its length. What a residual volume had in the end lies over what it
+  had deleted, and not over anything else that it had.
+- **Of two files that begin at one byte** the one that was gone last has what is there. A file that was
+  lost with its volume was gone when the format came. That was after the last file was made there, so
+  the time of that one stands for it.
+- **A volume of LVM begins at no partition**, and its description is not read. It is residual by these
+  rules, and pictures that it still has are reported with their names.
 
 ## Spec: the balance of a medium
 
@@ -88,11 +118,11 @@ everywhere:
   is not on the medium as it is in the file, because it is compressed, encrypted or on another
   device. What follows a gap would move to where it never was in the file. What comes before it is
   reported, and the size says how much is missing.
-- **And before the first byte that another file wrote since.** The place of a deleted file goes to
-  the next one that needs room, and its metadata names it all the same. So a reader also says which
-  bytes the files that exist have. Of files that were deleted one after another, the place holds
-  what the last one wrote: of two that begin at one byte, only the one deleted last has what is
-  there, or the one made last where no deletion is dated.
+- **And before the first byte that another file wrote since.** The place of a file that is gone goes
+  to the next one that needs room, and its metadata names it all the same. So a reader also says which
+  bytes the files that exist have. Of files that were gone one after another, the place holds what the
+  last one wrote: of two that begin at one byte, only the one that was gone last has what is there, or
+  the one made last where nothing says when they were.
 - **And before the next image that begins on a cluster.** It is the first of a file whose own
   metadata is gone. An image counts from behind the one the file begins with, or from where that one
   breaks off. Cameras append previews and further views to their files, some of them at multiples of
@@ -107,15 +137,17 @@ everywhere:
 A file is reported when an image begins at its first byte. The sweep has looked for signatures at
 every byte, so its hits answer that, and a hard disk need not go to each file. The medium is only
 asked where the sweep cannot tell: outside the range that it was given, at a sector that did not
-read, and when it was not looking for images or found more than it keeps.
+read, and when it was not looking for images or found more than it keeps. Then it is asked of a file
+that has the name of an image, or none: a system has hundreds of thousands of others.
 
-A file with nothing left is counted and not reported. One whose image breaks off, or reaches past
-what is left, is a `PartialOrThumbnail`. Many cameras append to their pictures, so a file that lost
-only some of what follows the image keeps its tier, and the size says how much is missing.
+A file with nothing left is counted, when it has the name of an image, and not reported. One whose
+image breaks off, or reaches past what is left, is a `PartialOrThumbnail`. Many cameras append to
+their pictures, so a file that lost only some of what follows the image keeps its tier, and the size
+says how much is missing.
 
-Only the volume of a file is asked what is in use. One limit remains. An image shorter than the file
-proves nothing, for the same cameras: when the file that took the place from its first cluster on
-has left no metadata, its picture goes under the name of the older one.
+One limit remains. An image shorter than the file proves nothing, for the same cameras: when the file
+that took the place from its first cluster on has left no metadata, its picture goes under the name of
+the older one.
 
 A sector of the metadata that does not read costs the structures it held and no other. A disk that
 is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
@@ -134,9 +166,11 @@ of the surface has already put it in the manifest.
   MiB. The last two bytes of every 512 are in the update sequence, which has to verify before any
   field is trusted. The number a record states for itself is only there when the update sequence
   begins behind it: Linux, like the first versions of NTFS, has the sequence in its place.
-- **Which files are gone.** Those of the records not flagged in use. A folder is no file, a record
-  with neither name nor content says nothing of one, and a record with a base reference is a part of
-  what that other one describes.
+- **Which files are gone.** Those of the records not flagged in use, and of a residual volume the
+  others as well. A folder is no file, a record with neither name nor content says nothing of one, and
+  a record with a base reference is a part of what that other one describes. Nor does a record say
+  anything of this volume when it states another number than its place in the table has. It is one of
+  the table that a later format began there.
 - **Where the content lies.** In the `$DATA` that has no name. A small file is in the record itself,
   and is put together around the bytes the update sequence took. Any other is in runs of clusters,
   whose starts are signed distances from one another.
@@ -151,10 +185,27 @@ of the surface has already put it in the manifest.
   written. The rest of the `$MFT` is not, because the record of a deleted file can hold its content.
   `$Bitmap` lists the clusters as well, but a later format can have written over it, and noise in its
   place would cut files at random.
-- **Orphaned records** are those outside the `$MFT` and the mirror of the volume they lie in. After
-  a format the new `$MFT` is elsewhere and the old records stay where they were. They are resolved
-  against the volume that covers them. Where none does, they are reported as lost files, with their
-  runs and without extents.
+- **Orphaned records** are those outside the `$MFT` and the mirror of every volume. A format begins its
+  table where the one before began, or elsewhere, and gives it room as files come, so most of the old
+  records stay. Their files are gone, whether they are flagged in use or not. A record that a table
+  still has, with the same number and creation time, is a former copy of it and says nothing new:
+  Windows moves a table to defragment it, and keeps former blocks for the snapshots of a volume.
+- **Which volume an orphan was in.** Its clusters count from the start of that volume, which it does
+  not name.
+  - Records of a table lie as far apart as their numbers are. So where a record lies, less its number
+    times its size, is the same for all of one **piece** of a table, and a piece was in one volume.
+  - The images decide. By a start and a cluster size that are not its own, a file begins with an image
+    about six times in 10,000, and practically never with one of its very length. So each NTFS volume
+    that is known is tried on every record that names a picture, or that leads to an image by any of
+    them. One image of the very length settles the volume, for its file and for the whole piece. Of
+    several volumes, the piece goes to the one with most of these.
+  - Without one, the piece goes to a volume that it lies in, when at least half of its pictures begin
+    with an image there. An earlier volume can have had the same part of the medium as the one of
+    today and have begun elsewhere: Windows XP put the first partition at sector 63, and later ones put
+    it at 2,048. So all that it lies in are asked, and the one with most is taken.
+  - What a record holds itself is there by any volume, and proves none.
+  - A picture whose volume stays unknown is a lost file in the manifest, with its runs and without
+    extents.
 - **Names in directory indexes.** An entry is removed by moving those behind it over it, so the last
   ones stay behind the new end as they were, and the first of them has lost its header to the mark
   of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
@@ -180,6 +231,9 @@ of the surface has already put it in the manifest.
   after a later format wrote over its start. The inode of the journal was there as well, so the
   journal is read through what every superblock repeats of that inode (`s_jnl_blocks`). The root
   directory or the journal, where they should be, confirms the volume: a superblock alone does not.
+  Later formats may have written over both. Then a copy in another group is confirmed by the inode of
+  a file or a folder in the table of one of 16 groups, spread over the volume. A journal is full of
+  copies of the first superblock, which lead nowhere, so none of those is confirmed like that.
 - The groups are counted from the first data block, which is block 1 when a block has 1 KiB. Counts
   of blocks have 64 bits, and descriptors more than 32 bytes, only with the feature that says so.
 - A deleted inode in the table has an empty extent tree and size zero: it says that the file is gone
@@ -201,10 +255,18 @@ of the surface has already put it in the manifest.
 - **What is reported.** The copies of inode-table blocks are gone through from the newest
   transaction, and a file is reported once, as it was the last time it had content. Its inode number
   follows from the group and the place of the block in that group's table.
-- **What is in use** is in the bitmap of each group, and is read for the groups that deleted files lie
-  in. The descriptor of a group has the number of its free blocks. When the bitmap has another, one of
-  the two was written over or is older, and nothing is taken from either. Both are read as a replay of
-  the journal would leave them.
+- **What a residual volume had** is in the inode tables themselves: every inode with a link, its
+  extents, and in the blocks of the directories its name. A table lies where it was put when the volume
+  was made, and each group with a copy of the superblock has the descriptors of all the groups behind
+  it. So what one copy has lost, another says. A descriptor counts when its table and its two bitmaps
+  lie in the volume and apart from each other. All of the tables are read, which with the usual
+  settings is 16 GB of a terabyte, and then the directories in the order they lie in. Other systems
+  write over little of that. A format as ext4 leaves none of it, because the first mount blanks the
+  tables; the journal lies where the former one was, and is blanked as well.
+- **What is in use** is in the bitmap of each group. Of a volume of today all are read, and of a residual
+  one those of the groups that deleted files lie in. The descriptor of a group has the number of its
+  free blocks. When the bitmap has another, one of the two was written over or is older, and nothing is
+  taken from either. Both are read as a replay of the journal would leave them.
 - **Times.** Creation is `i_crtime`, which only inodes of more than 128 bytes have, and never
   `i_ctime`, which any change sets. Two bits of the field beside each time carry it past 2038. A
   freed inode dates the deletion: `i_dtime`, or `i_ctime` while `i_dtime` still links the inodes whose
@@ -224,8 +286,9 @@ of the surface has already put it in the manifest.
   the one right behind it. A mount leaves out one or two numbers and, with older versions of Linux,
   goes on at the first block of the log, so none is lost there either when the numbers say no more
   than that.
-- **Tier**: `JournalResidue` for journal-mined extents; `FsMetadata` only for extents from
-  currently valid metadata (e.g. snapshot-like cases).
+- **Tier**: `JournalResidue` for extents from the journal, `FsMetadata` for those of an inode that a
+  table of a residual volume has.
+- **Not read**: the block maps in which ext2 and ext3 list the content of a file.
 
 ## Spec: FAT32/exFAT deleted-file recovery
 
@@ -262,14 +325,17 @@ of the surface has already put it in the manifest.
   proved by its length, or when most of the pictures it lists, and more than one, have an image
   where it says that is not longer than the file and at least half as long. Until then only that
   proof gives one of its files a place, and what never gets one is reported without.
-- **Which files are gone.** An entry whose first cluster is that of an existing file or folder was
-  left by a move, or its place was given away. It is not reported, unless that number is only half
-  of one and an image completes it, as below.
+- **Which files are gone.** Those whose entries are marked, and of a residual volume the others as
+  well. A marked entry whose first cluster is that of an existing file or folder was left by a move, or
+  its place was given away. It is not reported, unless that number is only half of one and an image
+  completes it, as below.
 - **Where the content lies**, from the first cluster on:
   - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
     table. FAT32 clears the chain.
   - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
-    size takes from the first on. None of them is given to a deleted one. They are what is in use.
+    size takes from the first on. None of them is given to a deleted one. They are what is in use. A
+    residual volume has lost it with that very content. Where the table was written over since, the
+    file is taken to go on in the next cluster, as most do.
   - What is on record holds up to the first cluster that was given to another file, or up to where
     the chain comes back to a cluster of its own. When the first cluster itself is in use, the
     deletion was cut short if all of them are and no file that exists has any. Otherwise the entry
@@ -309,8 +375,9 @@ of the surface has already put it in the manifest.
   beginning. A container is there when most of them agree, among those that lie outside of every
   container that has a superblock. Two things look like one and are none. What lies behind a
   container and counts from its beginning is from before it was made smaller. And the parts of a
-  container that lies in pieces inside a file do not agree. All files of one that was found this way
-  are deleted. Its size is not known, so it is taken to reach up to the next container.
+  container that lies in pieces inside a file do not agree. Nothing leads to the files of one that was
+  found this way, and all of them are gone. Its size is not known, so it is taken to reach up to the
+  next container.
 - **Objects.** Every block that APFS keeps about itself begins with a checksum (Fletcher's, of 64
   bits), a number, the transaction that wrote it, and what it is. Nothing is taken from one whose
   checksum is wrong. An erased block of `0xFF` has a right one, so the bits that no type has are
@@ -328,9 +395,9 @@ of the surface has already put it in the manifest.
 - **Which files are deleted.** A file in a former leaf is deleted when no volume of the container
   has an inode of its number that was made at the same moment. The number alone does not tell,
   because every volume counts from the same one. A file that only a snapshot has is deleted. So is
-  one without a name, which is there until nothing has it open. The files of a container that
-  another was made in the place of are deleted as well, and come back through the reader of that
-  one.
+  one without a name, which is there until nothing has it open.
+- **What a residual container had** is lost as well: the files with a name in the leaves that its
+  newest superblock leads to, in one that another was made in the place of too.
 - **What is reported.** The inode has the name, the times and the size, and the number that its
   extents are listed under. A copy of a file has that of the original. The extents can go on in the
   next leaf. A file is deleted in several transactions, which take its extents away from the front,
@@ -393,6 +460,8 @@ of the surface has already put it in the manifest.
   files can be in a snapshot of it, where they have the same number and were made in the same
   generation. An inode without names is deleted as well, and is there until nothing has the file
   open.
+- **What a residual volume had** is lost as well: the files with a name in the leaves that its last
+  trees lead to.
 - **What is reported.** `INODE_ITEM` has the size, the mode and the times, `INODE_REF` the name, and
   `EXTENT_DATA` the extents. They can go on in the next leaf. Each is taken from the newest leaf
   that has it, but a size of zero does not go before another: a file is emptied while it is deleted.

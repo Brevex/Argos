@@ -769,7 +769,7 @@ impl ScanLog {
             census.runs
         ));
         self.line(format_args!(
-            "unconfirmed    {} metadata claims pointed at bytes that are not the file they name",
+            "unconfirmed    {} files with the name of an image are not where metadata says they were",
             coverage.metadata_unconfirmed
         ));
         for name in &coverage.ceilings {

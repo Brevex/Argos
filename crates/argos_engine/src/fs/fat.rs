@@ -1,4 +1,4 @@
-//! FAT32 and exFAT: deleted files, from the directories that listed them.
+//! FAT32 and exFAT: files that are gone, from the directories that listed them.
 //!
 //! Deleting a file marks its entries and frees its clusters. The entries still
 //! say when it was made, how long it was and in which cluster it began. Where it
@@ -14,6 +14,9 @@
 //! root, still lists its files. Nothing leads to it any more, so the sweep of
 //! the surface has to say where it lies ([`is_folder`]).
 //!
+//! What a residual volume still had is listed like the files of any other, and
+//! its table says where each went on.
+//!
 //! Layout from Microsoft's FAT32 File System Specification 1.03 and from its
 //! exFAT file system specification.
 
@@ -24,10 +27,10 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, Files, FsKind, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le, u32_le,
-    u64_le, unix_time, utf16le_name,
+    DeletedFile, Files, FsKind, Origin, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le,
+    u32_le, u64_le, unix_time, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -284,7 +287,7 @@ impl Fat {
     }
 
     /// The files of this volume that are gone, where the medium held them, and
-    /// what the others have.
+    /// what the others have. Of a residual one, these are lost as well.
     ///
     /// Where an entry does not say how its file went on, the content is looked
     /// for around the clusters of other files, deleted ones included. That takes
@@ -299,6 +302,7 @@ impl Fat {
         folders: &[ByteRange],
         images: &[ByteOffset],
         whole: &mut dyn FnMut(&mut R, &[ByteRange]) -> Option<u64>,
+        origin: Origin,
     ) -> Files {
         let mut clusters = Clusters {
             table: self.read_table(src),
@@ -307,11 +311,12 @@ impl Fat {
         };
         let Listing {
             mut lost,
+            existing,
             kept,
             bitmap,
         } = self.walk(src, &mut clusters);
-        let of_today = clusters.settled.runs();
-        let in_use = of_today.map(|run| self.extent(run)).collect();
+        let of_others = clusters.settled.runs();
+        let in_use = of_others.map(|run| self.extent(run)).collect();
         self.add_in_use(src, bitmap.as_ref(), &mut clusters);
         let mut is_ours = self.add_stray(src, folders, &mut clusters.taken, &mut lost);
 
@@ -396,10 +401,39 @@ impl Fat {
             let place = is_known.then(|| self.content(file, file.first, &clusters));
             file.at(place.flatten())
         }));
+        let existing = existing.iter().filter(|_| origin == Origin::Residual);
+        let existing = existing.map(|file| file.at(self.held(file, &clusters.table)));
         Files {
             deleted: found,
+            lost: existing.collect(),
             in_use,
         }
+    }
+
+    /// Where the content of a file lies that nobody deleted: where the `table`
+    /// says. Where that was written over, the file is taken to go on in the next
+    /// cluster, as most do.
+    fn held(&self, file: &Listed, table: &Table) -> Option<Place> {
+        if !self.numbers().contains(&file.first) {
+            return None;
+        }
+        let needed = file.written.div_ceil(self.cluster_bytes);
+        let mut content = Pieces::of(file.written);
+        let mut next = file.first;
+        for run in table.recorded(file, file.first, needed).take(MAX_PIECES) {
+            next = run.end;
+            content.push(content.len, self.extent(run));
+        }
+        let is_recorded = content.is_whole();
+        if !is_recorded {
+            let end = file.first.saturating_add(needed).max(next);
+            let rest = next..end.min(self.numbers().end);
+            content.push(content.len, self.extent(rest));
+        }
+        Some(Place {
+            extents: content.extents,
+            is_recorded,
+        })
     }
 
     /// Adds to `lost` the files in those of `folders` that nothing leads to any
@@ -645,7 +679,7 @@ impl Fat {
         let mut queue = VecDeque::from([root]);
         let mut folders = 0;
         while folders < MAX_FOLDERS
-            && listing.lost.len() + listing.kept.len() < MAX_HELD
+            && listing.lost.len() + listing.existing.len() + listing.kept.len() < MAX_HELD
             && let Some(folder) = queue.pop_front()
         {
             let entries = self.read_folder(src, &folder, &clusters.table, &mut read);
@@ -661,11 +695,18 @@ impl Fat {
             for listed in self.listed(&entries) {
                 if !listed.is_deleted {
                     self.keep(&listed, &mut listing, clusters);
-                    if listed.is_folder && queue.len() < MAX_FOLDERS {
+                }
+                let of_its_kind = match (listed.is_folder, listed.is_deleted) {
+                    (false, true) => &mut listing.lost,
+                    (false, false) => &mut listing.existing,
+                    (true, false) if queue.len() < MAX_FOLDERS => {
                         queue.push_back(listed);
+                        continue;
                     }
-                } else if !listed.is_folder && listed.size > 0 {
-                    listing.lost.push(listed);
+                    (true, _) => continue,
+                };
+                if listed.size > 0 {
+                    of_its_kind.push(listed);
                 }
             }
         }
@@ -767,8 +808,9 @@ struct Clusters {
 /// What the folders of a volume list.
 #[derive(Default)]
 struct Listing {
-    /// The files that were deleted.
+    /// The files that were deleted, and those that were not.
     lost: Vec<Listed>,
+    existing: Vec<Listed>,
     /// First clusters of the files and folders that still exist.
     kept: HashSet<u64>,
     /// What says which clusters are in use, in exFAT.
@@ -818,11 +860,8 @@ impl Listed {
 
     /// Whether its name is that of a picture.
     fn is_picture(&self) -> bool {
-        let name = self.name.as_deref().and_then(|name| name.rsplit_once('.'));
-        name.is_some_and(|(_, extension)| {
-            let mut formats = ["jpg", "jpeg", "png"].into_iter();
-            formats.any(|format| extension.eq_ignore_ascii_case(format))
-        })
+        let name = self.name.as_deref();
+        name.is_some_and(|name| Format::of_name(name).is_some())
     }
 
     /// What a FAT32 entry says, given those `before` it. `None` for one that is

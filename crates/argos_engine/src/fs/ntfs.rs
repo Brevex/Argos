@@ -1,11 +1,13 @@
-//! NTFS: deleted files from the `$MFT`, from orphaned records, from directory
-//! index slack and from the change journal.
+//! NTFS: files that are gone, from the `$MFT`, from orphaned records, from
+//! directory index slack and from the change journal.
 //!
 //! The `$MFT` of a volume that still describes itself yields every record
-//! marked deleted. A record outlives the volume it belonged to, so the surface
-//! of a re-formatted disk yields **orphaned** ones as well. A directory index
-//! keeps the names of entries it removed, and the change journal keeps when
-//! each file was deleted; neither says where any content lay.
+//! marked deleted. A format marks none: it writes a new table over the first
+//! records of the old one and leaves the rest. So what the table of a residual
+//! volume has is all lost, marked or not, and so is what **orphaned** records
+//! describe, which are in no table any more. A directory index keeps the names
+//! of entries it removed, and the change journal keeps when each file was
+//! deleted; neither says where any content lay.
 //!
 //! A compressed file comes back up to where the compression begins. A list of
 //! attributes that outgrew its own record is not read, so of a file in some
@@ -26,10 +28,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DeletedFile, Files, FsKind, Pieces, SECTOR, Volume, array, each_once, read_at, read_pieces,
-    u16_le, u32_le, u64_le, utf16le_name,
+    DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume, append, array,
+    each_once, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -56,8 +58,10 @@ const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
 /// Name of the stream that is a file's content.
 const CONTENT: &str = "";
 
-/// Number of the record of the `$MFT` itself.
+/// Number of the record of the `$MFT` itself, and of the first that is not one
+/// of the files the system keeps for itself.
 const TABLE_RECORD: u64 = 0;
+const FIRST_FILE: u64 = 24;
 
 /// The file whose stream [`JOURNAL_STREAM`] is the change journal.
 const JOURNAL_FILE: &str = "$UsnJrnl";
@@ -111,6 +115,8 @@ pub struct Ntfs {
     tables: [u64; 2],
     /// Where the `$MFT` lies.
     mft: Vec<ByteRange>,
+    /// When the file of each record was made, once the table was read.
+    made: Vec<Option<SystemTime>>,
 }
 
 impl Ntfs {
@@ -146,6 +152,7 @@ impl Ntfs {
             record_bytes: usize::try_from(record_bytes).ok()?,
             tables: [u64_le(sector, 48)?, u64_le(sector, 56)?],
             mft: Vec::new(),
+            made: Vec::new(),
         })
     }
 
@@ -237,10 +244,32 @@ impl Ntfs {
         None
     }
 
-    /// When the file that has the record numbered `number` was made.
-    pub fn created<R: Read + Seek>(&self, src: &mut R, number: u64) -> Option<SystemTime> {
-        let at = self.record_offset(number)?;
-        self.read_record(src, at, CONTENT)?.timestamps.created
+    /// When the file that has the record numbered `number` was made. Nothing is
+    /// known of it before [`Ntfs::recover_deleted`] has read the table.
+    #[must_use]
+    pub fn created(&self, number: u64) -> Option<SystemTime> {
+        let number = usize::try_from(number).ok()?;
+        self.made.get(number).copied().flatten()
+    }
+
+    /// Where the records of its table lie, and the copies in the mirror.
+    pub fn records(&self) -> impl Iterator<Item = ByteRange> {
+        // The mirror has the first four, in whole clusters.
+        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(self.cluster_bytes);
+        let mirror = self.cluster_at(self.tables[1]);
+        let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
+        self.mft.iter().copied().chain(mirror)
+    }
+
+    /// Leaves the table to `other` when that has it. A volume that was made
+    /// smaller or larger, and one that a format replaced with one of another
+    /// size, have left the copy of their boot sector where they ended. It leads
+    /// to the table of the volume that is there now.
+    pub fn yield_to(&mut self, other: &Self) {
+        let first = |volume: &Self| volume.mft.first().map(|extent| extent.start);
+        if first(self) == first(other) {
+            self.mft.clear();
+        }
     }
 
     /// The record at `at`, with the stream called `stream` as its content.
@@ -266,10 +295,18 @@ impl Ntfs {
         part == own || read().is_some_and(|part| record.absorb(part, own))
     }
 
-    /// Every file the `$MFT` marks deleted, and what the others have.
-    /// Those that one of `deletions` is about, which are what
-    /// [`Ntfs::change_journal`] returns, say when it was.
-    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, deletions: &[UsnDeletion]) -> Files {
+    /// The files that are gone, and what the others have.
+    ///
+    /// The table marks those that were deleted. A residual volume lost the rest
+    /// as well, but for what the system keeps for itself. A file that one of
+    /// `deletions` is about, which are what [`Ntfs::change_journal`] returns,
+    /// says when it was deleted.
+    pub fn recover_deleted<R: Read + Seek>(
+        &mut self,
+        src: &mut R,
+        deletions: &[UsnDeletion],
+        origin: Origin,
+    ) -> Files {
         // A record has one file after another, and describes the last of them.
         let last: HashMap<u64, &UsnDeletion> = deletions
             .iter()
@@ -277,7 +314,14 @@ impl Ntfs {
             .collect();
         let record_bytes = self.record_bytes as u64;
         let mut files = Files::default();
+        let mut made = Vec::new();
         self.each_file(src, CONTENT, |number, record| {
+            if let Ok(number) = usize::try_from(number)
+                && number < MAX_HELD
+            {
+                made.resize(number, None);
+                made.push(record.timestamps.created);
+            }
             // A record can hold the content of its file itself. So of the table
             // only the records of the others are in use.
             if !record.is_deleted {
@@ -290,7 +334,10 @@ impl Ntfs {
                     files.in_use.extend(held.map(|(_, piece)| piece));
                 }
             }
-            if record.is_deleted && record.is_of_a_file() {
+            if !record.is_of_a_file() {
+                return true;
+            }
+            if record.is_deleted {
                 let deletion = last.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
                 let mut file = record.into_deleted_file(self);
@@ -299,9 +346,12 @@ impl Ntfs {
                     file.name.get_or_insert_with(|| deletion.name.clone());
                 }
                 files.deleted.push(file);
+            } else if origin == Origin::Residual && number >= FIRST_FILE {
+                files.lost.push(record.into_deleted_file(self));
             }
-            true
+            files.deleted.len() + files.lost.len() < MAX_FILES
         });
+        self.made = made;
         files
     }
 
@@ -325,7 +375,9 @@ impl Ntfs {
             let Some(mut record) = Record::parse(raw, at, stream) else {
                 return true;
             };
-            if record.base.is_some() {
+            // Where a later volume has written its own table, its records lie,
+            // and those state other numbers.
+            if record.base.is_some() || ![0, own].contains(&record.number) {
                 return true;
             }
             // Without the rest of its run list, a file comes back cut short,
@@ -338,35 +390,6 @@ impl Ntfs {
             }
             take(own, record)
         });
-    }
-
-    /// The deleted files that the orphaned records in `range` describe, resolved
-    /// against this volume, which must be the one they belonged to.
-    ///
-    /// The records of its own `$MFT` and of the mirror are no orphans. `census`
-    /// accumulates what the pass saw, reported or not.
-    pub fn orphan_scan<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        range: ByteRange,
-        census: &mut Census,
-    ) -> Vec<DeletedFile> {
-        orphans(src, self.outside_table(range), census, |record| {
-            record.into_deleted_file(self)
-        })
-    }
-
-    /// The parts of `range` that neither the `$MFT` nor its mirror covers.
-    fn outside_table(&self, range: ByteRange) -> Vec<ByteRange> {
-        // The mirror has the first four records, in whole clusters.
-        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(self.cluster_bytes);
-        let mirror = self.cluster_at(self.tables[1]);
-        let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
-        let table: Spans = self.mft.iter().copied().chain(mirror).collect();
-        let outside = table.outside(range);
-        outside
-            .map(|part| ByteRange::new(ByteOffset::new(part.start), part.end - part.start))
-            .collect()
     }
 
     /// The deletions this volume's change journal recorded, the oldest first;
@@ -413,22 +436,6 @@ fn read_tail<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Vec<u8> {
     tail
 }
 
-/// Appends the `len` bytes at `at` to `buf`, with zeros for what does not read.
-fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
-    let start = buf.len();
-    buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
-    let new = &mut buf[start..];
-    read_pieces(src, &[at], len, SECTOR, |from, piece| {
-        let from = usize::try_from(from).unwrap_or(usize::MAX);
-        if let Some(rest) = new.get_mut(from..)
-            && let Some(place) = rest.get_mut(..piece.len())
-        {
-            place.copy_from_slice(piece);
-        }
-        true
-    });
-}
-
 /// Hands every record in `extents` to `take`, with where it lies, until `take`
 /// returns `false`.
 ///
@@ -465,49 +472,136 @@ fn each_record<R: Read + Seek>(
     }
 }
 
-/// Reads what every orphaned file record in `range` says about its file, with
-/// no volume to resolve it against.
+/// A file record that is in the table of no volume that is known.
 ///
-/// A re-format leaves records on the surface long after the boot sector that
-/// gave their volume its geometry is gone. A record's identity does not depend
-/// on that geometry, so what comes back names files and dates them, and locates
-/// nothing.
+/// It says as much of its file as any other. Only the clusters that the content
+/// is in mean nothing without the volume, because they count from where that
+/// began.
+pub struct Orphan {
+    record: Record,
+    /// Where record zero would lie, were its table in one piece.
+    piece: u64,
+}
+
+impl Orphan {
+    /// Which piece of a table it comes from. The records of one piece were in
+    /// one volume, and all of them say the same here.
+    #[must_use]
+    pub const fn piece(&self) -> u64 {
+        self.piece
+    }
+
+    /// Whether the table of `volume` has a record of the same file. Then this is
+    /// a former copy of that one: Windows moves a table to defragment it, and
+    /// keeps what the blocks of a volume held for its snapshots.
+    #[must_use]
+    pub fn is_copy_in(&self, volume: &Ntfs) -> bool {
+        let Record {
+            number, timestamps, ..
+        } = self.record;
+        let created = timestamps.created.filter(|_| number > 0);
+        created.is_some() && volume.created(number) == created
+    }
+
+    /// Whether its name is that of a picture.
+    #[must_use]
+    pub fn is_picture(&self) -> bool {
+        self.record.is_picture()
+    }
+
+    /// Whether the content is in clusters of the volume, and not in the record
+    /// itself.
+    #[must_use]
+    pub const fn is_in_clusters(&self) -> bool {
+        matches!(self.record.content, Content::Clusters(_))
+    }
+
+    /// Bytes of the content.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.record.size()
+    }
+
+    /// Where the content lies if the file was one of `volume`.
+    #[must_use]
+    pub fn extents(&self, volume: &Ntfs) -> Vec<ByteRange> {
+        self.record.extents(volume)
+    }
+
+    /// The file, as one of `volume`.
+    #[must_use]
+    pub fn into_deleted_file(self, volume: &Ntfs) -> DeletedFile {
+        self.record.into_deleted_file(volume)
+    }
+
+    /// What is left to say of the file when its volume is not known.
+    #[must_use]
+    pub fn into_lost_file(self) -> LostFile {
+        self.record.into_lost_file()
+    }
+}
+
+/// Redacts the name, as [`DeletedFile`] does.
+impl fmt::Debug for Orphan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Orphan")
+            .field("position", &self.record.position)
+            .field("number", &self.record.number)
+            .field("piece", &self.piece)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads the file records in `range`, which lies outside of every table, and
+/// hands `take` each that describes a file.
 ///
-/// `census` accumulates what the pass saw, reported or not.
-pub fn orphan_records<R: Read + Seek>(
+/// Whether a record is marked deleted makes no difference. It outlives its
+/// volume, and what that still had is as lost as what it had deleted. `census`
+/// accumulates what the pass saw, those that describe no file included.
+pub fn orphans<R: Read + Seek>(
     src: &mut R,
     range: ByteRange,
     census: &mut Census,
-) -> Vec<LostFile> {
-    orphans(src, vec![range], census, Record::into_lost_file)
-}
-
-/// Counts every file record in `ranges` and returns what `keep` makes of those
-/// of deleted files.
-///
-/// A record still marked in use is not a deleted file, whatever became of its
-/// volume, so it is counted and never reported.
-fn orphans<R: Read + Seek, T>(
-    src: &mut R,
-    ranges: Vec<ByteRange>,
-    census: &mut Census,
-    keep: impl Fn(Record) -> T,
-) -> Vec<T> {
-    let ranges = each_once(src, ranges);
-    let mut found = Vec::new();
-    each_record(src, &ranges, None, |_, at, raw| {
-        if raw.starts_with(FILE_MAGIC) {
-            census.seen += 1;
-            if let Some(record) = Record::parse(raw, at, CONTENT) {
-                census.observe(&record);
-                if record.is_deleted && record.is_of_a_file() {
-                    found.push(keep(record));
-                }
-            }
+    mut take: impl FnMut(Orphan),
+) {
+    // As in a table, no more are read as parts than there can be records.
+    let mut parts_left = range.len / SECTOR as u64;
+    each_record(src, &[range], None, |src, at, raw| {
+        if !raw.starts_with(FILE_MAGIC) {
+            return true;
         }
+        census.seen += 1;
+        let record_bytes = raw.len();
+        let Some(mut record) = Record::parse(raw, at, CONTENT) else {
+            return true;
+        };
+        census.observe(&record);
+        if !record.is_of_a_file() {
+            return true;
+        }
+        let before = |number: u64| number.wrapping_mul(record_bytes as u64);
+        let own = record.number;
+        let piece = at.wrapping_sub(before(own));
+        // The rest of its runs is in records that lie as far from this one as
+        // their numbers are apart, unless the table went on elsewhere.
+        for part in mem::take(&mut record.parts) {
+            if part == own {
+                continue;
+            }
+            let at = piece.wrapping_add(before(part));
+            let mut raw = Vec::new();
+            let goes_on = parts_left > 0
+                && read_at(src, at, record_bytes, &mut raw)
+                && Record::parse(&mut raw, at, CONTENT)
+                    .is_some_and(|other| other.number == part && record.absorb(other, own));
+            if !goes_on {
+                break;
+            }
+            parts_left -= 1;
+        }
+        take(Orphan { record, piece });
         true
     });
-    found
 }
 
 /// The length of the file record that `raw` begins with, when there is one and
@@ -542,26 +636,33 @@ pub struct Census {
     pub seen: u64,
     /// Of those, records that verified and parsed.
     pub valid: u64,
-    /// Valid records still marked in use, which are not reported.
+    /// Of those, the ones still marked in use: what their volume had when a
+    /// format took its place.
     pub in_use: u64,
-    /// Deleted records holding their content themselves, which needs no volume
+    /// Valid records holding their content themselves, which needs no volume
     /// geometry to reach.
     pub resident: u64,
-    /// Deleted records whose run list maps at least one run: what a candidate
+    /// Valid records whose run list maps at least one run: what a candidate
     /// geometry can be tested against.
     pub non_resident: u64,
-    /// Deleted records naming a file with an image extension.
+    /// Valid records naming a file with an image extension.
     pub image_named: u64,
     /// Runs per run list over [`Census::non_resident`], as 1, 2, 3, 4, 5–8,
     /// 9–16, 17–64, 65 or more.
     #[serde(deserialize_with = "read_buckets")]
     pub runs: [u64; RUN_BUCKETS],
-    /// Distinct creation instants among the records no volume claimed.
+    /// Distinct creation instants among the images no volume claimed.
     pub distinct_instants: u64,
-    /// Most of those records created within one minute: a batch of files
-    /// written in one action shows up here.
+    /// Most of those created within one minute: a batch of files written in one
+    /// action shows up here.
     pub largest_minute: u64,
 }
+
+/// File-name extensions counted as images. Wider than what this tool carves,
+/// because the census measures what the medium still names.
+const IMAGE_EXTENSIONS: [&str; 13] = [
+    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "cr2", "nef", "arw", "dng",
+];
 
 /// Buckets of [`Census::runs`].
 const RUN_BUCKETS: usize = 8;
@@ -570,12 +671,6 @@ const RUN_BUCKETS: usize = 8;
 /// [`Census::largest_minute`]: more than a copy of a folder of photographs takes
 /// to create its records, and less than the pause between two such copies.
 const BATCH_WINDOW_SECS: i64 = 60;
-
-/// File-name extensions counted as images. Wider than what this tool carves,
-/// because the census measures what the medium still names.
-const IMAGE_EXTENSIONS: [&str; 13] = [
-    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "cr2", "nef", "arw", "dng",
-];
 
 /// The buckets of a histogram, from a list that may be shorter: the export of
 /// a session older than the census holds an empty one.
@@ -588,10 +683,10 @@ fn read_buckets<'de, D: Deserializer<'de>>(from: D) -> Result<[u64; RUN_BUCKETS]
 }
 
 impl Census {
-    /// Counts the creation instants of `lost`, the records no volume claimed.
+    /// Counts the creation instants of `lost`, the images no volume claimed.
     ///
-    /// Both figures are about those records as one set, so they are taken once,
-    /// when every region has been read.
+    /// Both figures are about those as one set, so they are taken once, when
+    /// every region has been read.
     pub fn count_instants(&mut self, lost: &[LostFile]) {
         let mut instants: Vec<i64> = lost
             .iter()
@@ -615,10 +710,7 @@ impl Census {
     /// Counts one record that parsed.
     fn observe(&mut self, record: &Record) {
         self.valid += 1;
-        if !record.is_deleted {
-            self.in_use += 1;
-            return;
-        }
+        self.in_use += u64::from(!record.is_deleted);
         match &record.content {
             Content::Resident(_) => self.resident += 1,
             Content::Clusters(stream) if stream.runs.iter().any(|run| run.lcn.is_some()) => {
@@ -634,19 +726,12 @@ impl Census {
             }
             Content::None | Content::Clusters(_) => {}
         }
-        let name = record.name.as_ref().map(|name| name.name.as_str());
-        if let Some((_, extension)) = name.and_then(|name| name.rsplit_once('.'))
-            && IMAGE_EXTENSIONS
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        {
-            self.image_named += 1;
-        }
+        self.image_named += u64::from(record.is_picture());
     }
 }
 
-/// A deleted file an orphaned record still describes, whose content could not be
-/// placed because nothing says where its volume began.
+/// A file an orphaned record still describes, whose content could not be placed
+/// because nothing says where its volume began.
 ///
 /// Evidence that the file existed, and never a claim about any bytes
 /// (`A-CONFIDENCE-HONEST`). The run list is kept whole because it is what makes
@@ -892,6 +977,16 @@ impl Record {
     const fn is_of_a_file(&self) -> bool {
         let says_something = self.name.is_some() || !matches!(self.content, Content::None);
         says_something && !self.is_folder && self.base.is_none()
+    }
+
+    /// Whether the name is that of a picture.
+    fn is_picture(&self) -> bool {
+        let name = self.name.as_ref();
+        let extension = name.and_then(|name| name.name.rsplit_once('.'));
+        extension.is_some_and(|(_, extension)| {
+            let mut known = IMAGE_EXTENSIONS.iter();
+            known.any(|known| extension.eq_ignore_ascii_case(known))
+        })
     }
 
     /// Whether `deletion` is that of the file it describes: nothing changed the

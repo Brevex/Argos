@@ -69,7 +69,8 @@ pub struct Manifest {
     /// with more time or a lower floor, takes minutes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragmentation: Vec<Broken>,
-    /// Files a metadata record names and whose content the run could not place.
+    /// Pictures a metadata record names and whose content the run could not
+    /// place.
     ///
     /// They are no artifacts: nothing was read and no extent is claimed. A
     /// format destroys the boot sector that says where a volume began, and with
@@ -141,15 +142,16 @@ pub struct Coverage {
     pub reassembly_skipped_small: u64,
     /// Deletions read from change journals: names and times, never extents.
     pub journal_deletions: u64,
-    /// Regions of leftover `FILE` records that belong to no volume found. Their
-    /// run lists say where a deleted file lay, counted from the start of a
-    /// volume nobody knows.
+    /// Regions of leftover `FILE` records of which none is known to be of a
+    /// volume that was found. Their run lists say where a file lay, counted from
+    /// the start of a volume nobody knows.
     pub unattributed_residue: u64,
-    /// Regions of leftover `FILE` records whose volume was found.
+    /// Regions of leftover `FILE` records of which some are.
     #[serde(default)]
     pub attributed_residue: u64,
-    /// Metadata claims not reported, because no signature lies where they say
-    /// the file begins.
+    /// Files with the name of an image that metadata describes and that are not
+    /// reported, because no image begins where it says they did, or because what
+    /// lies there is another file's.
     #[serde(default)]
     pub metadata_unconfirmed: u64,
     /// What the leftover records held. Three files back from four records and

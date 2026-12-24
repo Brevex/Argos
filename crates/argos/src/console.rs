@@ -294,8 +294,7 @@ fn metadata(report: &ScanReport) {
         line(
             "records",
             format_args!(
-                "{} orphaned metadata records read, {} intact; of those {} still flagged in use \
-                 and not reported",
+                "{} orphaned metadata records read, {} intact, {} of these not marked as deleted",
                 census.seen, census.valid, census.in_use
             ),
         );
@@ -311,8 +310,8 @@ fn metadata(report: &ScanReport) {
     count(
         "stale",
         coverage.metadata_unconfirmed,
-        "metadata claims pointed at bytes that are not the file they name; nothing was reported \
-         for them",
+        "files with the name of an image are no longer where metadata says they were; nothing was \
+         reported for them",
     );
     // Apart from the artifacts, because not one byte of these was read. That
     // the medium still remembers them is worth saying: without it, a disk that
@@ -321,10 +320,9 @@ fn metadata(report: &ScanReport) {
         line(
             "lost",
             format_args!(
-                "{} deleted files are still named and dated by surviving metadata ({} with a \
-                 name); no bytes of them were recovered — see `lost_files` in the manifest",
-                lost.len(),
-                lost.iter().filter(|lost| lost.name.is_some()).count()
+                "{} pictures are named and dated by metadata of a volume that was not found, so \
+                 nothing says where they lay; see `lost_files` in the manifest",
+                lost.len()
             ),
         );
     }
@@ -639,17 +637,18 @@ fn coverage(coverage: &Coverage) {
         ),
         (
             census.non_resident,
-            "orphaned records carry a run list — the map of a deleted file's fragments, in the \
-             lost volume's own units",
+            "orphaned records carry a run list — the map of a file's fragments, in the units of \
+             the volume it was in",
         ),
         (
             census.in_use,
-            "orphaned records are still flagged in use, so the scan did not report them",
+            "orphaned records are not marked as deleted: a format took their volume with the files \
+             in it",
         ),
         (
             coverage.metadata_unconfirmed,
-            "metadata claims pointed at bytes that are not the file they name, and nothing was \
-             reported for them",
+            "files with the name of an image are no longer where metadata says they were, and \
+             nothing was reported for them",
         ),
         (
             coverage.omitted_assets,

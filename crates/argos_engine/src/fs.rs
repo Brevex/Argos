@@ -47,19 +47,32 @@ pub enum FsKind {
     Btrfs,
 }
 
+impl FsKind {
+    /// Bytes from the beginning of a volume to its first anchor, the one that
+    /// formatting always writes.
+    pub(crate) const fn anchor_offset(self) -> u64 {
+        match self {
+            Self::Ext4 => ext4::SUPERBLOCK_OFFSET,
+            Self::Btrfs => btrfs::MIRROR_OFFSETS[0],
+            Self::Ntfs | Self::Fat32 | Self::ExFat | Self::Apfs => 0,
+        }
+    }
+}
+
 impl fmt::Display for FsKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.serialize(f)
     }
 }
 
-/// How a volume was located.
+/// Whether a volume is one of today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
-    /// Listed in the current partition table.
+    /// The last that was written where a partition begins.
     Current,
-    /// Left behind by an earlier format, and found by reading the surface.
+    /// Left behind by an earlier format, and found by reading the surface. It
+    /// has lost every file it had.
     Residual,
 }
 
@@ -102,7 +115,7 @@ const fn starts_at_once(allocation_offset: &u64) -> bool {
 }
 
 impl Volume {
-    /// A volume that no partition table is known to list.
+    /// A volume that is not known to be the one of today where it lies.
     fn residual(kind: FsKind, start: ByteOffset, bytes: u64, allocation_bytes: u64) -> Self {
         Self {
             kind,
@@ -115,16 +128,22 @@ impl Volume {
 }
 
 /// What the metadata of a volume says about its files.
+///
+/// A residual volume is read as it was when a later format took its place.
 #[derive(Debug, Default)]
 pub struct Files {
-    /// Those that are deleted.
+    /// Those that were deleted.
     pub deleted: Vec<DeletedFile>,
-    /// Bytes of the medium that others have today. Where a deleted file lay, one
-    /// of these can have written since.
+    /// Those that a residual volume still had, and lost with that format. There
+    /// are none of a current one.
+    pub lost: Vec<DeletedFile>,
+    /// Bytes of the medium that the files have which are not deleted. Where a
+    /// deleted one lay, one of these can have written since.
     pub in_use: Spans,
 }
 
-/// A deleted file recovered from filesystem metadata.
+/// A file that is gone, as filesystem metadata describes it: it was deleted, or
+/// its volume was lost.
 ///
 /// `Debug` redacts the name: names read off a medium are identifying content
 /// (`A-NO-CONTENT-IN-LOGS`).
@@ -181,6 +200,10 @@ const MAX_WAITING: usize = 1 << 20;
 const MAX_LOST: usize = 1 << 20;
 const MAX_PIECES: usize = 4096;
 
+/// Most files that are held of one volume (`A-BOUNDED-ALLOC`). A system that was
+/// used for years has less than half of that.
+const MAX_FILES: usize = 1 << 22;
+
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`, and
 /// says whether it has them.
 ///
@@ -231,6 +254,53 @@ fn read_pieces<R: Read + Seek>(
                 return;
             }
         }
+    }
+}
+
+/// Appends the `len` bytes at `at` to `buf`, with zeros for what does not read.
+fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
+    let start = buf.len();
+    buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
+    let new = &mut buf[start..];
+    read_pieces(src, &[at], len, SECTOR, |from, piece| {
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        if let Some(rest) = new.get_mut(from..)
+            && let Some(place) = rest.get_mut(..piece.len())
+        {
+            place.copy_from_slice(piece);
+        }
+        true
+    });
+}
+
+/// Hands `take` the blocks of `len` bytes at `places`, which ascend. What does
+/// not read is zero.
+///
+/// Those that lie near one another are read at once: a hard disk takes as long
+/// to go to a block as to read on for a megabyte.
+fn read_blocks<R: Read + Seek>(
+    src: &mut R,
+    places: &[ByteOffset],
+    len: usize,
+    mut take: impl FnMut(&[u8]),
+) {
+    const NEAR_BYTES: u64 = 1024 * 1024;
+
+    let mut buf = Vec::new();
+    let mut left = places;
+    while let Some(first) = left.first() {
+        let is_near = |at: &ByteOffset| at.get() - first.get() < NEAR_BYTES;
+        let (near, after) = left.split_at(left.partition_point(is_near));
+        let last = near.last().unwrap_or(first).get();
+        buf.clear();
+        append(src, first.get(), last - first.get() + len as u64, &mut buf);
+        for &at in near {
+            let skip = usize::try_from(at.get() - first.get()).unwrap_or(usize::MAX);
+            if let Some(block) = buf.get(skip..).and_then(|rest| rest.get(..len)) {
+                take(block);
+            }
+        }
+        left = after;
     }
 }
 

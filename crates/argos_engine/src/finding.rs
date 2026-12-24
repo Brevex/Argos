@@ -372,6 +372,21 @@ impl Format {
             Self::Png => "png",
         }
     }
+
+    /// The format that a file called `name` should have, by its extension.
+    #[must_use]
+    pub fn of_name(name: &str) -> Option<Self> {
+        let (_, extension) = name.rsplit_once('.')?;
+        let known = [
+            ("jpg", Self::Jpeg),
+            ("jpeg", Self::Jpeg),
+            ("jpe", Self::Jpeg),
+            ("png", Self::Png),
+        ];
+        let mut known = known.into_iter();
+        let is_its = |(known, _): &(&str, Self)| extension.eq_ignore_ascii_case(known);
+        known.find(is_its).map(|(_, format)| format)
+    }
 }
 
 /// The name a manifest records it under, as every `Display` of this vocabulary.
