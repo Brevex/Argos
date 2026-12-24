@@ -8,7 +8,7 @@ use argos_engine::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
     Stage, Timestamps,
 };
-use argos_engine::fs::{FsKind, Origin, Volume};
+use argos_engine::fs::{FsKind, LostFile, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
 use argos_engine::store::{Folder, Store};
 use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
@@ -181,6 +181,59 @@ fn a_failed_scan_still_describes_what_it_had_stored() {
     assert_eq!(manifest.scan_state, "failed");
     assert_eq!(manifest.artifacts.len(), 1);
     assert!(manifest.coverage.is_none() && manifest.triage.is_none());
+}
+
+/// Sessions stay for years, and the medium that one is of may be gone.
+#[test]
+fn a_session_of_an_earlier_version_still_reads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let coverage = r#"
+        "bytes_swept": 4096, "duplicates": 0, "unrecoverable": 0, "dropped_unreadable": 0,
+        "omitted_assets": 0, "partial_prefixes": 0, "reassembly_attempted": 0, "reassembled": 0,
+        "reassembly_skipped_small": 0, "journal_deletions": 0, "unattributed_residue": 1,
+        "residue_census": {
+            "seen": 4, "valid": 3, "in_use": 2, "resident": 1, "non_resident": 2,
+            "image_named": 2, "runs": [2, 0, 0, 0, 0, 0, 0, 0],
+            "distinct_instants": 2, "largest_minute": 1
+        }"#;
+    let lost = r#"
+        {
+            "name": "carousel.jpg", "size": 40960, "record_at": 1536,
+            "created_unix": 1230076805, "record_number": 40, "first_cluster": 9,
+            "clusters": 10, "runs": [{ "lcn": 9, "clusters": 10 }]
+        },
+        { "size": 700, "record_at": 2560, "clusters": 0 }"#;
+    let manifest = format!(
+        r#"{{
+            "tool_version": "0.1.0", "source": "disk.img", "scan_state": "finished",
+            "rejected_candidates": 0, "unreadable": [], "coverage": {{{coverage}}},
+            "lost_files": [{lost}], "artifacts": []
+        }}"#
+    );
+    std::fs::write(dir.path().join("manifest.json"), manifest).expect("write a manifest");
+
+    let manifest = Manifest::read(dir.path()).expect("read it");
+
+    let census = manifest.coverage.expect("what it reached").residue_census;
+    assert_eq!((census.valid, census.in_use, census.runs[0]), (3, 2, 2));
+    let nameless = LostFile {
+        name: String::new(),
+        folder: None,
+        size: 700,
+        timestamps: Timestamps::default(),
+        source_object: Some(2560),
+    };
+    let named = LostFile {
+        name: "carousel.jpg".into(),
+        size: 40960,
+        timestamps: Timestamps {
+            created: Some(UNIX_EPOCH + Duration::from_secs(1_230_076_805)),
+            ..Timestamps::default()
+        },
+        source_object: Some(1536),
+        ..nameless.clone()
+    };
+    assert_eq!(manifest.lost_files, [named, nameless]);
 }
 
 #[test]

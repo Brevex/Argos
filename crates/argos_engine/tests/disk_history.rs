@@ -471,10 +471,7 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
     let recovered = artifacts
         .iter()
         .filter_map(|artifact| artifact.finding.name.as_deref());
-    let lost = report
-        .lost_files
-        .iter()
-        .filter_map(|file| file.name.as_deref());
+    let lost = report.lost_files.iter().map(|file| &*file.name);
     let is_of_today = |name: &&str| today.iter().any(|file| file.name == *name);
     let start = |artifact: &Collected| {
         let at = artifact.finding.start().get();

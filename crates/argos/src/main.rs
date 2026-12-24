@@ -140,12 +140,20 @@ enum Command {
     /// thumbnail cache has. A scan of a used disk records hundreds of
     /// thousands of artifacts, so only the head of that list is printed unless
     /// `--all` is given; the manifest holds every one of them either way.
+    ///
+    /// With `--lost` it prints instead what did not come back: the pictures and
+    /// films that a file system still names, by the folder they were in. The
+    /// folders with the most bytes come first, because photographs are large.
     Report {
         /// Session directory a previous scan wrote.
         session: PathBuf,
-        /// Print every artifact rather than the head of the list.
+        /// Print the whole list rather than the head of it, and with `--lost`
+        /// every file.
         #[arg(long)]
         all: bool,
+        /// Print the pictures and films that did not come back.
+        #[arg(long)]
+        lost: bool,
     },
     /// Search a previous scan's fragmentation points again, without reading
     /// the whole medium a second time.
@@ -363,8 +371,13 @@ fn main() -> anyhow::Result<()> {
             console::devices();
             Ok(())
         }
-        Command::Report { session, all } => {
-            console::manifest(&results::read(&session)?, all);
+        Command::Report { session, all, lost } => {
+            let manifest = results::read(&session)?;
+            if lost {
+                console::lost(&manifest, all);
+            } else {
+                console::manifest(&manifest, all);
+            }
             Ok(())
         }
         Command::Reassemble {

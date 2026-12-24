@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::time::SystemTime;
 
+use super::inventory::Inventory;
 use super::orphans::Orphans;
 use super::sweep::Swept;
 use super::{Counter, Run, read_exact_at};
@@ -32,7 +33,8 @@ use crate::session::{ScanEvent, Unit};
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Recovers the files that are gone from every volume the sweep located, and
     /// those of the NTFS records that a format left behind and that were in one
-    /// of these. Returns the records whose volume is not known.
+    /// of these. Returns the records whose volume is not known. The pictures that
+    /// all of these tell of are noted, whether or not they are found.
     pub(super) fn recover_filesystems<'s>(&mut self, swept: &'s Swept) -> Orphans<'s> {
         let sweep = &swept.residue;
         let starts = self.starts(swept);
@@ -53,7 +55,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             counter.tick();
             control.wait_while_paused(progress)
         };
-        let mut claims = Claims::new(Images::new(&starts, &goes_on));
+        let images = Images::new(&starts, &goes_on);
+        let mut claims = Claims::new(images, &mut self.inventory);
         let mut folders = Folders::from_entries(&sweep.ntfs_entries);
         let coverage = &mut self.report.coverage;
         for located in &mut volumes {
@@ -71,12 +74,27 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let (mut found, contradicted) = settle(claims.made);
         coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
         name_by_facts(&mut orphans.folders, &mut found);
+        // Any record can be that of a listed file until all have been read.
+        if goes_on() {
+            self.note_mentioned(orphans.folders.without_record());
+        }
         self.progress.emit(ScanEvent::StageFinished {
             stage: Stage::Filesystem,
             findings: found.len() as u64,
         });
         self.findings.extend(found);
         orphans
+    }
+
+    /// Notes `files` of which only what mentions them is known, and where on the
+    /// medium that lies. Within a file of today it can be a part of the image of a
+    /// disk, whose files are not lost.
+    pub(super) fn note_mentioned(&mut self, files: impl IntoIterator<Item = DeletedFile>) {
+        for file in files {
+            if !file.source_object.is_some_and(|at| self.in_use.has(at)) {
+                self.inventory.note(&file);
+            }
+        }
     }
 
     /// Where the images begin that were `swept`.
@@ -326,9 +344,25 @@ fn confirm_volumes<V: Read + Seek>(
     known
 }
 
+/// How files were lost that a volume had.
+#[derive(Clone, Copy)]
+pub(super) enum Fate<'a> {
+    /// Somebody deleted them. The volume may have given their place to one of
+    /// those that it had in the end, which have these bytes.
+    Deleted(&'a Spans),
+    /// Their volume was lost with them. They had their places until this time at
+    /// least.
+    Formatted(Option<SystemTime>),
+    /// They are not lost: a file of today has their volume in it, as the image of
+    /// a disk does. What is in there is found all the same.
+    Kept(Option<SystemTime>),
+}
+
 /// The files that volumes have lost, as far as the bytes bear them out.
 pub(super) struct Claims<'a> {
     pub(super) images: Images<'a>,
+    /// What each of them is noted in.
+    inventory: &'a mut Inventory,
     /// Bytes that files have today.
     pub(super) today: Spans,
     pub(super) made: Vec<Claim>,
@@ -337,9 +371,10 @@ pub(super) struct Claims<'a> {
 }
 
 impl<'a> Claims<'a> {
-    pub(super) fn new(images: Images<'a>) -> Self {
+    pub(super) fn new(images: Images<'a>, inventory: &'a mut Inventory) -> Self {
         Self {
             images,
+            inventory,
             today: Spans::default(),
             made: Vec::new(),
             unconfirmed: 0,
@@ -369,8 +404,12 @@ impl<'a> Claims<'a> {
         let known = files.lost.iter().chain(&files.deleted);
         let last = known.filter_map(|file| file.timestamps.created).max();
         let cluster = located.volume.allocation_bytes;
-        self.add(view, files.deleted, cluster, Some(&located.in_use), None);
-        self.add(view, files.lost, cluster, None, last);
+        let fate = match located.anchor {
+            Some(anchor) if self.today.has(anchor.get()) => Fate::Kept(last),
+            _ => Fate::Formatted(last),
+        };
+        self.add(view, files.deleted, cluster, Fate::Deleted(&located.in_use));
+        self.add(view, files.lost, cluster, fate);
     }
 
     /// Ends each claim, unless it is exact, before the first byte that is in
@@ -381,11 +420,9 @@ impl<'a> Claims<'a> {
         }
     }
 
-    /// Adds each of `files` that begins with an image, up to what others have
-    /// today or seem to have. `cluster` is the least that a file was given.
-    ///
-    /// The volume may have given the place of a deleted file to one of those it
-    /// had in the end, which have `in_use`. These had theirs until `last`.
+    /// Notes each of `files`, and adds those that begin with an image, up to what
+    /// others have today or seem to have. `cluster` is the least that a file was
+    /// given.
     ///
     /// Metadata that survives a format can point anywhere. So the signature must
     /// be there, and the assembled extents must pass the format's state machine,
@@ -396,16 +433,25 @@ impl<'a> Claims<'a> {
         view: &mut V,
         mut files: Vec<DeletedFile>,
         cluster: u64,
-        in_use: Option<&Spans>,
-        last: Option<SystemTime>,
+        fate: Fate<'_>,
     ) {
+        let (in_use, last) = match fate {
+            Fate::Deleted(in_use) => (Some(in_use), None),
+            Fate::Formatted(last) | Fate::Kept(last) => (None, last),
+        };
         // A hard disk reads them sooner in its own order.
         files.sort_by_key(|file| file.extents.first().copied());
         for file in files {
-            let Some(image) = self.images.of(view, &file) else {
-                // Nobody looked for it when the run was cancelled before.
-                let is_missing = is_named_image(&file) && self.images.goes_on();
-                self.unconfirmed += u64::from(is_missing);
+            let image = self.images.of(view, &file);
+            // Nobody looks for any more of them once the run was cancelled.
+            if image.is_none() && !self.images.goes_on() {
+                continue;
+            }
+            if !matches!(fate, Fate::Kept(_)) {
+                self.inventory.note(&file);
+            }
+            let Some(image) = image else {
+                self.unconfirmed += u64::from(is_named_image(&file));
                 continue;
             };
             let mut claim = Claim { file, image, last };

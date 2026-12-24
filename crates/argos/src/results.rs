@@ -1,5 +1,5 @@
-//! Reading a finished session back: which of its pictures come first, and
-//! copying the chosen ones out.
+//! Reading a finished session back: which of its pictures come first, which did
+//! not come back, and copying the chosen ones out.
 //!
 //! An export is where recovered evidence leaves the tool, so it verifies
 //! instead of trusting: each picture is hashed again while it is copied, and
@@ -8,7 +8,8 @@
 //! manifest is a file anybody can edit, and one naming `../x` must not make an
 //! export write outside its destination.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -16,6 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use argos_engine::finding::Digest;
+use argos_engine::fs::LostFile;
 use argos_engine::manifest::{ArtifactRecord, Manifest};
 use argos_engine::store::{Folder, PREVIEW_DIR};
 use argos_engine::triage::{self, Evidence, Standing};
@@ -166,8 +168,8 @@ pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exporte
     // What describes the run stays true of a part of it: whoever reads the
     // export still has to know that the scan left eleven thousand artifacts
     // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
-    // Fragmentation points and lost files are places on the medium and no file
-    // at all, so they stay with the session.
+    // Fragmentation points are places on the medium, and of a lost file nothing
+    // is here, so both stay with the session.
     Manifest {
         fragmentation: Vec::new(),
         lost_files: Vec::new(),
@@ -277,6 +279,38 @@ fn long_side(record: &ArtifactRecord) -> u32 {
     .flatten()
     .max()
     .unwrap_or(0)
+}
+
+/// A folder with files that did not come back.
+pub struct LostFolder<'a> {
+    /// What the manifest calls it, unless nothing says which one it was.
+    pub path: Option<&'a str>,
+    /// The files, in the order of the manifest.
+    pub files: Vec<&'a LostFile>,
+    /// Bytes of all of them.
+    pub bytes: u64,
+}
+
+/// The folders with files that did not come back, those with the most bytes
+/// first.
+pub fn lost_folders(manifest: &Manifest) -> Vec<LostFolder<'_>> {
+    let mut folders: BTreeMap<Option<&str>, Vec<&LostFile>> = BTreeMap::new();
+    for file in &manifest.lost_files {
+        folders
+            .entry(file.folder.as_deref())
+            .or_default()
+            .push(file);
+    }
+    let folders = folders.into_iter().map(|(path, files)| LostFolder {
+        path,
+        bytes: files
+            .iter()
+            .fold(0, |sum: u64, file| sum.saturating_add(file.size)),
+        files,
+    });
+    let mut folders: Vec<LostFolder<'_>> = folders.collect();
+    folders.sort_by_key(|folder| Reverse(folder.bytes));
+    folders
 }
 
 /// Every artifact of a session, the strongest evidence first: by standing, by

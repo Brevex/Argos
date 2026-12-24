@@ -17,7 +17,7 @@
 //! file records, update sequences, run lists, `INDX` buffers and
 //! `USN_RECORD_V2`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::iter;
@@ -126,6 +126,11 @@ const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Hundreds of nanoseconds from 1601-01-01, where NTFS counts from, to
 /// 1970-01-01.
 const UNIX_EPOCH_TICKS: i128 = 11_644_473_600 * 10_000_000;
+
+/// When a computer can have made a file, in seconds since 1970: from 1980, the
+/// first year that FAT can state, to 2100. Text and the marks of an index read as
+/// times from 1601 to 1710.
+const FILE_TIMES: Range<i64> = 315_532_800..4_102_444_800;
 
 /// An NTFS volume, as its boot sector and the first record of its `$MFT`
 /// describe it.
@@ -510,12 +515,13 @@ impl Ntfs {
             } else if !record.is_of_a_file() {
                 return true;
             }
-            folders.name(number, &mut record);
+            folders.meet(number, &mut record);
             let mut within = record.within();
+            let extents = record.extents(self.layout);
             if record.is_deleted {
                 let deletion = of_record.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
-                let mut file = record.into_deleted_file(self.layout);
+                let mut file = record.into_deleted_file(extents);
                 if let Some(deletion) = deletion {
                     file.timestamps.deleted = deletion.timestamp;
                     if file.name.is_none() {
@@ -529,7 +535,7 @@ impl Ntfs {
                 }
                 deleted.push((file, within));
             } else if origin == Origin::Residual && number >= FIRST_FILE {
-                lost.push((record.into_deleted_file(self.layout), within));
+                lost.push((record.into_deleted_file(extents), within));
             }
             deleted.len() + lost.len() < MAX_FILES
         });
@@ -758,20 +764,20 @@ impl Orphan {
         self.record.extents(layout)
     }
 
-    /// The file, as one of a volume with this `layout`, in one of `folders`.
+    /// The file, in one of `folders`. Where its content lies is only known when
+    /// the `layout` of its volume is.
     #[must_use]
-    pub fn into_deleted_file(self, layout: Layout, folders: &mut Folders<'_>) -> DeletedFile {
+    pub fn into_deleted_file(
+        self,
+        layout: Option<Layout>,
+        folders: &mut Folders<'_>,
+    ) -> DeletedFile {
         let within = self.record.within();
+        let extents = layout.map(|layout| self.extents(layout));
         DeletedFile {
             folder: within.and_then(|within| folders.path(&HashMap::new(), within)),
-            ..self.record.into_deleted_file(layout)
+            ..self.record.into_deleted_file(extents.unwrap_or_default())
         }
-    }
-
-    /// What is left to say of the file when its volume is not known.
-    #[must_use]
-    pub fn into_lost_file(self) -> LostFile {
-        self.record.into_lost_file()
     }
 }
 
@@ -820,7 +826,7 @@ pub fn orphans<R: Read + Seek>(
         }
         let before = |number: u64| number.wrapping_mul(record_bytes as u64);
         let own = record.number;
-        folders.name(own, &mut record);
+        folders.meet(own, &mut record);
         let piece = at.wrapping_sub(before(own));
         // The rest of its runs is in records that lie as far from this one as
         // their numbers are apart, unless the table went on elsewhere.
@@ -902,20 +908,10 @@ pub struct Census {
     /// 9–16, 17–64, 65 or more.
     #[serde(deserialize_with = "read_buckets")]
     pub runs: [u64; RUN_BUCKETS],
-    /// Distinct creation instants among the images no volume claimed.
-    pub distinct_instants: u64,
-    /// Most of those created within one minute: a batch of files written in one
-    /// action shows up here.
-    pub largest_minute: u64,
 }
 
 /// Buckets of [`Census::runs`].
 const RUN_BUCKETS: usize = 8;
-
-/// Seconds the creation instants of one batch may span, for
-/// [`Census::largest_minute`]: more than a copy of a folder of photographs takes
-/// to create its records, and less than the pause between two such copies.
-const BATCH_WINDOW_SECS: i64 = 60;
 
 /// The buckets of a histogram, from a list that may be shorter: the export of
 /// a session older than the census holds an empty one.
@@ -928,30 +924,6 @@ fn read_buckets<'de, D: Deserializer<'de>>(from: D) -> Result<[u64; RUN_BUCKETS]
 }
 
 impl Census {
-    /// Counts the creation instants of `lost`, the images no volume claimed.
-    ///
-    /// Both figures are about those as one set, so they are taken once, when
-    /// every region has been read.
-    pub fn count_instants(&mut self, lost: &[LostFile]) {
-        let mut instants: Vec<i64> = lost
-            .iter()
-            .filter_map(|file| file.timestamps.created)
-            .map(unix_seconds)
-            .collect();
-        instants.sort_unstable();
-        let mut widest = 0;
-        let mut low = 0;
-        for (high, &at) in instants.iter().enumerate() {
-            while at.saturating_sub(instants[low]) >= BATCH_WINDOW_SECS {
-                low += 1;
-            }
-            widest = widest.max(high - low + 1);
-        }
-        instants.dedup();
-        self.distinct_instants = instants.len() as u64;
-        self.largest_minute = widest as u64;
-    }
-
     /// Counts one record that parsed.
     fn observe(&mut self, record: &Record) {
         self.valid += 1;
@@ -972,57 +944,6 @@ impl Census {
             Content::None | Content::Clusters(_) => {}
         }
         self.image_named += u64::from(record.is_picture());
-    }
-}
-
-/// A file an orphaned record still describes, whose content could not be placed
-/// because nothing says where its volume began.
-///
-/// Evidence that the file existed, and never a claim about any bytes
-/// (`A-CONFIDENCE-HONEST`). The run list is kept whole because it is what makes
-/// a candidate geometry testable: a cluster size is right when the runs resolve
-/// to the file the record names.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LostFile {
-    /// File name, when one survived.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Content length in bytes the record claims.
-    pub size: u64,
-    /// Where the record itself lay on the medium.
-    pub record_at: u64,
-    /// Timestamps the record carries.
-    #[serde(flatten)]
-    pub timestamps: Timestamps,
-    /// The number the record states for itself. Consecutive ones give the stride
-    /// between records, and with it where the first record would have been.
-    #[serde(default)]
-    pub record_number: u64,
-    /// First cluster the run list maps, when it maps one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_cluster: Option<u64>,
-    /// Clusters the run list accounts for, sparse runs included.
-    pub clusters: u64,
-    /// The run list, in file order. Empty when the record held the content
-    /// itself or no run list survived.
-    #[serde(default, skip_serializing_if = "<[Run]>::is_empty")]
-    pub runs: Box<[Run]>,
-}
-
-/// Redacts the name, and renders the run list, which can hold thousands of
-/// runs, as its length.
-impl fmt::Debug for LostFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LostFile")
-            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
-            .field("size", &self.size)
-            .field("record_at", &self.record_at)
-            .field("timestamps", &self.timestamps)
-            .field("record_number", &self.record_number)
-            .field("first_cluster", &self.first_cluster)
-            .field("clusters", &self.clusters)
-            .field("runs", &self.runs.len())
-            .finish()
     }
 }
 
@@ -1074,14 +995,12 @@ struct Stream {
 }
 
 /// One entry of a run list, in the volume's own cluster units.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Run {
+struct Run {
     /// First cluster of the run; `None` for a sparse run, which maps no bytes of
     /// the medium but still covers bytes of the file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lcn: Option<u64>,
+    lcn: Option<u64>,
     /// Clusters the run covers.
-    pub clusters: u64,
+    clusters: u64,
 }
 
 impl Stream {
@@ -1317,35 +1236,16 @@ impl Record {
         Some(Folder { name, within })
     }
 
-    fn into_deleted_file(self, layout: Layout) -> DeletedFile {
+    /// The file it describes, with its content in `extents`.
+    fn into_deleted_file(self, extents: Vec<ByteRange>) -> DeletedFile {
         DeletedFile {
-            extents: self.extents(layout),
+            extents,
             size: self.size(),
             name: self.name.map(|name| name.name),
             folder: None,
             timestamps: self.timestamps,
             confidence: Confidence::FsMetadata,
             source_object: Some(self.position),
-        }
-    }
-
-    fn into_lost_file(self) -> LostFile {
-        let size = self.size();
-        let runs = match self.content {
-            Content::Clusters(stream) => stream.runs.into_boxed_slice(),
-            Content::None | Content::Resident(_) => Box::default(),
-        };
-        LostFile {
-            name: self.name.map(|name| name.name),
-            size,
-            record_at: self.position,
-            timestamps: self.timestamps,
-            record_number: self.number,
-            first_cluster: runs.iter().find_map(|run| run.lcn),
-            clusters: runs
-                .iter()
-                .fold(0, |sum: u64, run| sum.saturating_add(run.clusters)),
-            runs,
         }
     }
 }
@@ -1443,11 +1343,19 @@ pub struct Folders<'a> {
     known: BTreeMap<(Reference, Option<SystemTime>), (Option<SystemTime>, Folder)>,
     /// The files that indexes list, by the number of the record and when they
     /// were made.
-    listed: BTreeMap<(u64, SystemTime), &'a IndexEntry>,
+    listed: BTreeMap<(u64, SystemTime), Listed<'a>>,
     /// Those whose entry has lost the number, by when they were made and last
     /// written, and their size.
-    unnumbered: BTreeMap<(Option<SystemTime>, Option<SystemTime>, u64), &'a IndexEntry>,
+    unnumbered: BTreeMap<(SystemTime, Option<SystemTime>, u64), Listed<'a>>,
     paths: Paths,
+}
+
+/// A file that an index lists.
+struct Listed<'a> {
+    /// Of several entries for it, the one that names it best.
+    entry: &'a IndexEntry,
+    /// Whether a file record was read that is its own.
+    has_record: bool,
 }
 
 /// Prints how many there are: their names are identifying content.
@@ -1483,27 +1391,34 @@ impl<'a> Folders<'a> {
                 (Some(record), Some(created)) => {
                     list(&mut folders.listed, (record.number(), created), entry);
                 }
-                (None, _) => {
+                (None, Some(created)) => {
                     let facts = (created, modified, name.size);
                     list(&mut folders.unnumbered, facts, entry);
                 }
-                (Some(_), None) => {}
+                (_, None) => {}
             }
         }
         folders
     }
 
-    /// Names the file of `record`, which is numbered `number`, when that has no
-    /// name any more and an index has it.
+    /// Notes that the file of `record`, which is numbered `number`, has one, and
+    /// names it when that has no name any more and an index has it.
     ///
     /// A record has one file after another, so the entry has to say the same
     /// creation time.
-    fn name(&self, number: u64, record: &mut Record) {
-        if record.name.is_none()
-            && let Some(created) = record.timestamps.created
-        {
-            let entry = self.listed.get(&(number, created));
-            record.name = entry.map(|entry| entry.name.clone());
+    fn meet(&mut self, number: u64, record: &mut Record) {
+        let Some(created) = record.timestamps.created else {
+            return;
+        };
+        if let Some(listed) = self.listed.get_mut(&(number, created)) {
+            listed.has_record = true;
+            let name = &mut record.name;
+            name.get_or_insert_with(|| listed.entry.name.clone());
+        }
+        let of_time = self.unnumbered.range_mut((created, None, 0)..);
+        let of_time = of_time.take_while(|((at, ..), _)| *at == created);
+        for (_, listed) in of_time {
+            listed.has_record = true;
         }
     }
 
@@ -1511,8 +1426,38 @@ impl<'a> Folders<'a> {
     /// number of its record.
     #[must_use]
     pub fn unnumbered(&self, times: Timestamps, size: u64) -> Option<&'a IndexEntry> {
-        let facts = (times.created, times.modified, size);
-        self.unnumbered.get(&facts).copied()
+        let facts = (times.created?, times.modified, size);
+        self.unnumbered.get(&facts).map(|listed| listed.entry)
+    }
+
+    /// The files that indexes list and of which no file record is left among those
+    /// read so far, each in its folder. Nothing says where their content lay.
+    ///
+    /// An entry that lost its number is of the same file as any other that states
+    /// its creation time.
+    pub fn without_record(&mut self) -> Vec<DeletedFile> {
+        let of_numbers = self
+            .listed
+            .iter()
+            .map(|((_, created), listed)| (*created, listed));
+        let numbered: HashSet<SystemTime> = of_numbers.clone().map(|(at, _)| at).collect();
+        let others = self.unnumbered.iter();
+        let others = others.map(|((created, ..), listed)| (*created, listed));
+        // In the order of their times, so that the last one to be written stays.
+        let others: BTreeMap<_, _> = others.filter(|(at, _)| !numbered.contains(at)).collect();
+        let left = of_numbers.chain(others).map(|(_, listed)| listed);
+        let left = left.filter(|listed| !listed.has_record);
+        let left: Vec<&IndexEntry> = left.map(|listed| listed.entry).collect();
+        let files = left.into_iter().map(|entry| DeletedFile {
+            name: Some(entry.name.name.clone()),
+            folder: self.of(entry),
+            timestamps: entry.name.timestamps,
+            size: entry.name.size,
+            extents: Vec::new(),
+            confidence: Confidence::FsMetadata,
+            source_object: Some(entry.at.get()),
+        });
+        files.collect()
     }
 
     /// Adds the one that `record` describes, which is numbered `number`.
@@ -1583,10 +1528,13 @@ impl<'a> Folders<'a> {
 }
 
 /// Keeps `entry` for `key`, unless what is there names the file better.
-fn list<'a, K: Ord>(listed: &mut BTreeMap<K, &'a IndexEntry>, key: K, entry: &'a IndexEntry) {
-    let held = listed.entry(key).or_insert(entry);
-    if held.name.rank() < entry.name.rank() {
-        *held = entry;
+fn list<'a, K: Ord>(files: &mut BTreeMap<K, Listed<'a>>, key: K, entry: &'a IndexEntry) {
+    let held = files.entry(key).or_insert(Listed {
+        entry,
+        has_record: false,
+    });
+    if held.entry.name.rank() < entry.name.rank() {
+        held.entry = entry;
     }
 }
 
@@ -1834,8 +1782,9 @@ fn int_le(raw: &[u8]) -> i64 {
 /// stay as they were past the new end, whose mark took the header of the first
 /// of them, and a name is looked for wherever one could begin.
 ///
-/// What is left of older entries can read as a name that no file had. One is
-/// only a file's when its creation time is the file's own too.
+/// What is left of older entries can read as a name that no file had. So a name
+/// without the header of its entry counts only with a time at which a file can
+/// have been made.
 #[must_use]
 pub fn index_entries(raw: &[u8], at: ByteOffset) -> Vec<IndexEntry> {
     let len = verify_fixups(raw).map_or(0, |(_, sectors)| sectors * SECTOR);
@@ -1852,7 +1801,8 @@ pub fn index_entries(raw: &[u8], at: ByteOffset) -> Vec<IndexEntry> {
             entries.push(entry);
             step = len.max(step);
         } else if let Some(name) = FileName::parse(rest)
-            && name.timestamps.created.is_some()
+            && let Some(created) = name.timestamps.created
+            && FILE_TIMES.contains(&unix_seconds(created))
         {
             entries.push(IndexEntry {
                 at,

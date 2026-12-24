@@ -26,10 +26,10 @@ use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
 use crate::finding::{
-    self, Artifact, ArtifactSink, ByteRange, Capture, Digest, Finding, Format, PixelImage, Spans,
-    Stage, clears_floor, over_white,
+    self, Artifact, ArtifactSink, ByteRange, Capture, Confidence, Digest, Finding, Format,
+    PixelImage, Spans, Stage, clears_floor, over_white,
 };
-use crate::manifest::{Balance, TriageRun};
+use crate::manifest::{Balance, Ceiling, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 
@@ -49,8 +49,24 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// must not depend on how many workers the machine has.
     pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
         let mut findings = mem::take(&mut self.findings);
+        let mut inventory = mem::take(&mut self.inventory);
+        // Of several names for one image it keeps one, and all of them came back.
+        // The broken ones wait: what is there may be another file's.
+        for finding in &findings {
+            if finding.confidence > Confidence::PartialOrThumbnail {
+                inventory.strike(finding);
+            }
+        }
         self.report.coverage.dropped_unreadable +=
             finding::consolidate(&mut findings, &self.report.unreadable);
+        for finding in &findings {
+            inventory.strike(finding);
+        }
+        if inventory.is_full {
+            let ceilings = &mut self.report.coverage.ceilings;
+            ceilings.insert(Ceiling::Metadata);
+        }
+        self.report.lost_files = inventory.into_lost_files();
 
         // Cancelling means to stop searching and write what was found, which on
         // a large medium took hours. A second request, made while the writing

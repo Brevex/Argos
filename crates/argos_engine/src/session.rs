@@ -12,8 +12,7 @@ use std::{fmt, thread};
 
 use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, Stage};
-use crate::fs::Volume;
-use crate::fs::ntfs::LostFile;
+use crate::fs::{LostFile, Volume};
 use crate::manifest::{Coverage, TriageRun};
 use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
@@ -793,9 +792,9 @@ pub struct ScanReport {
     /// Every image that breaks off and no file system could complete, in medium
     /// order: where [`ScanSession::reassemble`] can start from.
     pub fragmentation: Vec<Broken>,
-    /// Pictures a leftover `FILE` record names and whose content could not be
-    /// placed. They are no artifacts: nothing was read for them and no extent
-    /// is claimed (`A-CONFIDENCE-HONEST`).
+    /// Pictures and films that a file system had and lost, and that did not come
+    /// back under their names. They are no artifacts: no extent is claimed
+    /// (`A-CONFIDENCE-HONEST`).
     pub lost_files: Vec<LostFile>,
     /// What was learned about each stored artifact, in the order they were
     /// stored. It can remove none of them (`A-TRIAGE-NOT-VERDICT`).

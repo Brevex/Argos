@@ -252,10 +252,8 @@
     },
     "reassembly_skipped_small": 0,
     "residue_census": {
-      "distinct_instants": 0,
       "image_named": 0,
       "in_use": 0,
-      "largest_minute": 0,
       "non_resident": 0,
       "resident": 0,
       "runs": [

@@ -20,8 +20,8 @@ use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
     Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, Stage, unix_seconds,
 };
-use crate::fs::Volume;
-use crate::fs::ntfs::{Census, LostFile};
+use crate::fs::ntfs::Census;
+use crate::fs::{LostFile, Volume};
 use crate::store::{Folder, ReportError};
 use crate::triage::{Annotation, Decision, Standing, TriageLabel};
 
@@ -69,13 +69,12 @@ pub struct Manifest {
     /// with more time or a lower floor, takes minutes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragmentation: Vec<Broken>,
-    /// Pictures a metadata record names and whose content the run could not
-    /// place.
+    /// Pictures and films that a file system had and lost, and that did not come
+    /// back under their names, folder by folder.
     ///
-    /// They are no artifacts: nothing was read and no extent is claimed. A
-    /// format destroys the boot sector that says where a volume began, and with
-    /// it the meaning of the clusters in a record. Its name, size and times
-    /// survive, and may be all that is left of a file (`A-CONFIDENCE-HONEST`).
+    /// They are no artifacts: no extent is claimed (`A-CONFIDENCE-HONEST`). What
+    /// one of them held can be among the artifacts without a name. A manifest of
+    /// an earlier version lists only those of NTFS whose volume was not found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost_files: Vec<LostFile>,
     /// Every artifact the run accounts for, those it did not write
@@ -203,8 +202,9 @@ pub enum Ceiling {
     /// The sweep met more signatures than it keeps candidates for.
     #[serde(rename = "detection cap")]
     Detection,
-    /// The sweep met more of what file systems keep about themselves than it has
-    /// room for. A file that only the rest names is not in the report.
+    /// The run met more of what file systems keep about themselves, or more files
+    /// that they name, than it has room for. What only the rest says is not in the
+    /// report.
     #[serde(rename = "metadata cap")]
     Metadata,
 }

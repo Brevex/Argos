@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, Files, FsKind, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, read_at,
-    read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
+    DeletedFile, Files, FsKind, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
+    read_at, read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps};
 
@@ -561,7 +561,7 @@ impl Fat {
 
         // Moving a file leaves an entry behind as well. Half a number does not say
         // whether that is what happened.
-        let was_moved = |file: &Listed| kept.contains(&file.first);
+        let was_moved = |file: &Listed| kept.contains(&(file.first, file.size));
         lost.retain(|file| is_half(file) || !was_moved(file));
         // When several entries state one place, the last to have it is the one
         // that the image there fits best.
@@ -580,7 +580,8 @@ impl Fat {
         for _ in 0..MAX_ROUNDS {
             let before = found.len();
             if proof == 3 {
-                judge_stray(&lost, &mut is_ours, |file| {
+                let free = lost.iter().filter(|file| !clusters.settled.has(file.first));
+                judge_stray(free, &mut is_ours, |file| {
                     let place = self.content(file, file.first, &clusters)?;
                     whole(src, &place.extents)
                 });
@@ -1052,7 +1053,7 @@ impl Fat {
     /// Notes a file or folder that the volume still has, and that the clusters it
     /// is in are no other's.
     fn keep(&self, file: &Listed, listing: &mut Listing, clusters: &mut Clusters) {
-        listing.kept.insert(file.first);
+        listing.kept.insert((file.first, file.size));
         // It may have more than its size takes, up to where its chain ends.
         let needed = if file.is_contiguous {
             file.size.div_ceil(self.cluster_bytes)
@@ -1171,8 +1172,10 @@ struct Listing {
     /// The files that were deleted, and those that were not.
     lost: Vec<Listed>,
     existing: Vec<Listed>,
-    /// First clusters of the files and folders that still exist.
-    kept: HashSet<u64>,
+    /// First cluster and size of the files and folders that still exist. A deleted
+    /// entry that states both was one of theirs, and with another size the cluster
+    /// was given to a later file.
+    kept: HashSet<(u64, u64)>,
     /// The folders that can be reached from the root, and those listed in one that
     /// nothing leads to.
     folders: Folders,
@@ -1485,13 +1488,16 @@ fn short_name(entry: &Entry) -> Option<String> {
 /// it lists among `lost`, and more than one, are where it says. `whole` tells how
 /// long the image there is. Otherwise a few may be there by chance, and would
 /// get the names of others.
-fn judge_stray(
-    lost: &[Listed],
+///
+/// A picture whose first cluster was given to another file is not there in
+/// either case, so `lost` has none of those.
+fn judge_stray<'a>(
+    lost: impl Iterator<Item = &'a Listed>,
     is_ours: &mut [bool],
     mut whole: impl FnMut(&Listed) -> Option<u64>,
 ) {
     let mut seen = vec![(0_usize, 0_usize); is_ours.len()];
-    for file in lost.iter().filter(|file| file.is_picture()) {
+    for file in lost.filter(|file| file.is_picture()) {
         let Some(folder) = file.stray.filter(|&folder| !is_ours[folder]) else {
             continue;
         };
@@ -1551,12 +1557,19 @@ fn cluster_sizes(kind: FsKind) -> impl Iterator<Item = u64> {
     sizes.take_while(move |bytes| *bytes <= largest)
 }
 
-/// What the folders in `sectors` say of the clusters of their volumes. A sweep
-/// found these sectors ([`is_folder`]).
+/// What the folders in `sectors` say of the clusters of their volumes.
 ///
-/// A deleted entry of FAT32 says nothing here. Windows clears half of its number,
-/// and files that were deleted together would all show the same wrong place.
-pub fn clues<R: Read + Seek>(src: &mut R, sectors: ByteRange) -> Vec<Clue> {
+/// A sweep found these sectors ([`is_folder`]). The pictures that they list go to
+/// `listed`, with where the sectors begin as the object that tells of them.
+///
+/// A deleted entry of FAT32 says nothing of clusters here. Windows clears half of
+/// its number, and files that were deleted together would all show the same wrong
+/// place.
+pub fn clues<R: Read + Seek>(
+    src: &mut R,
+    sectors: ByteRange,
+    listed: &mut Vec<DeletedFile>,
+) -> Vec<Clue> {
     let mut raw = Vec::new();
     let len = sectors.len.min(MAX_FOLDER_BYTES);
     append(src, sectors.start.get(), len, &mut raw);
@@ -1566,27 +1579,50 @@ pub fn clues<R: Read + Seek>(src: &mut R, sectors: ByteRange) -> Vec<Clue> {
         folder,
         size,
     };
-    let of_file = |kind, file: Listed| {
+    let of_file = |kind, file: &Listed| {
         let is_one = !file.is_folder && file.size > 0 && file.written == file.size;
         let says = is_one && !(kind == FsKind::Fat32 && file.is_deleted);
         says.then(|| clue(kind, file.first, sectors.start, Some(file.size)))
     };
     let mut clues = Vec::new();
-    let places = (sectors.start.get()..).step_by(SECTOR);
-    for (at, sector) in places.zip(raw.as_chunks::<SECTOR>().0) {
+    let entries: &[Entry] = raw.as_chunks().0;
+    let mut files = Vec::new();
+    for (index, sector) in raw.as_chunks::<SECTOR>().0.iter().enumerate() {
         if !holds_entries(FsKind::Fat32, sector) {
             continue;
         }
-        let entries = sector.as_chunks().0;
-        let itself = Listed::itself(&entries[0]);
-        clues.extend(itself.map(|cluster| clue(FsKind::Fat32, cluster, ByteOffset::new(at), None)));
-        let used = entries.iter().take_while(|entry| entry[0] != 0);
-        let files = used.filter_map(|entry| Listed::fat(&[], entry));
-        clues.extend(files.filter_map(|file| of_file(FsKind::Fat32, file)));
+        let at = ByteOffset::new(sectors.start.get() + (index * SECTOR) as u64);
+        let of_sector = SECTOR / size_of::<Entry>();
+        let first = index * of_sector;
+        let itself = Listed::itself(&entries[first]);
+        clues.extend(itself.map(|cluster| clue(FsKind::Fat32, cluster, at, None)));
+        for index in first..first + of_sector {
+            if entries[index][0] == 0 {
+                break;
+            }
+            // A long name can begin in the sector before.
+            let file = Listed::fat(&entries[..index], &entries[index]);
+            files.extend(file.map(|file| (FsKind::Fat32, file)));
+        }
     }
-    let files = exfat_sets(raw.as_chunks().0).filter_map(Listed::exfat);
-    clues.extend(files.filter_map(|file| of_file(FsKind::ExFat, file)));
+    let sets = exfat_sets(entries).filter_map(Listed::exfat);
+    files.extend(sets.map(|file| (FsKind::ExFat, file)));
+    clues.extend(files.iter().filter_map(|(kind, file)| of_file(*kind, file)));
     clues.retain(|clue| clue.cluster >= FIRST_CLUSTER);
+
+    // A file that was moved leaves an entry behind that reads as deleted.
+    let kept = files.iter().filter(|(_, file)| !file.is_deleted);
+    let kept: HashSet<(u64, u64)> = kept.map(|(_, file)| (file.first, file.size)).collect();
+    for (_, file) in files {
+        let was_moved = file.is_deleted && kept.contains(&(file.first, file.size));
+        let is_one = !file.is_folder && !was_moved;
+        if is_one && file.name.as_deref().is_some_and(is_picture) {
+            listed.push(DeletedFile {
+                source_object: Some(sectors.start.get()),
+                ..file.at(None)
+            });
+        }
+    }
     clues
 }
 

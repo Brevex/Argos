@@ -12,9 +12,9 @@ use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
     Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
 };
-use argos_engine::fixture::volumes::NtfsVolume;
+use argos_engine::fixture::volumes::{NtfsRecord, NtfsVolume};
 use argos_engine::triage::RULES_VERSION;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// A folder for one test, with the image of a medium in it.
@@ -252,7 +252,7 @@ fn a_scan_that_reaches_a_limit_says_which() {
     assert!(says_what, "{printed}");
     let manifest = manifest_of(&case.at("out"));
     let reached = &manifest["coverage"]["ceilings"];
-    assert_eq!(*reached, serde_json::json!(["metadata cap"]));
+    assert_eq!(*reached, json!(["metadata cap"]));
 }
 
 /// The writing of the manifest is the last stretch of a run of hours, and one
@@ -532,6 +532,128 @@ fn report_reads_back_every_artifact_the_scan_recorded() {
     ] {
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
+}
+
+/// A disk that was written over would pass for one that never held anything.
+#[test]
+fn what_did_not_come_back_is_reported_by_folder() {
+    let mut volume = NtfsVolume::new(1 << 20);
+    volume.add(NtfsRecord::deleted("party.jpg").stream("", &[(40, 3)], 9000));
+    let case = Case::of(Disk::filled(2 << 20).with(0, &volume.into_bytes()));
+
+    let (summed_up, _) = run(&mut case.scan("out"));
+    let session = case.at("out");
+    let (reported, _) = run(argos("report").arg(&session));
+    let (listed, _) = run(argos("report").arg(&session).arg("--lost"));
+    let (all, _) = run(argos("report").arg(&session).args(["--lost", "--all"]));
+
+    for (printed, says_how) in [
+        (&summed_up, "`argos report --lost`"),
+        (&reported, "`--lost`"),
+    ] {
+        let line = printed.lines().find(|line| line.starts_with("lost"));
+        let line = line.unwrap_or_else(|| panic!("nothing is lost in:\n{printed}"));
+        assert!(line.contains(" 1 pictures and films"), "{line}");
+        assert!(line.contains(says_how), "{line}");
+    }
+    let folder = "       1 file      8.7 KiB  2019-08-11                /";
+    assert!(listed.lines().any(|line| line == folder), "{listed}");
+    assert!(!listed.contains("party.jpg"), "{listed}");
+    assert!(all.lines().any(|line| line == folder), "{all}");
+    let file = "                   8.7 KiB  2019-08-11                  party.jpg";
+    assert!(all.lines().any(|line| line == file), "{all}");
+}
+
+#[test]
+fn what_did_not_come_back_is_listed_the_most_bytes_first() {
+    let (_case, session) = scanned(&[]);
+    let (printed, _) = run(argos("report").arg(&session).arg("--lost"));
+    assert!(
+        printed.contains("no file system that this run read"),
+        "{printed}"
+    );
+
+    // One folder more than are shown. The names are as a medium can have them.
+    let file = |folder: &str, name: &str, size: u64, modified: i64| json!({ "folder": folder, "name": name, "size": size, "modified_unix": modified });
+    let mut lost: Vec<Value> = (0..37)
+        .map(|index| file(&format!("/{index}"), "a.jpg", 1000 + index, 0))
+        .collect();
+    lost.extend([
+        file("/", "small.jpg", 1, 0),
+        file("2008/Natal", "a.jpg", 5 << 20, 1_230_076_800),
+        file("2008/Natal", "b.jpg", 5 << 20, 1_230_336_000),
+        file(
+            "/\u{1B}[2J",
+            "a\u{202E}gpj.exe",
+            u64::MAX,
+            i64::from(i32::MIN),
+        ),
+        json!({ "name": "c.jpg", "size": 1 << 20, "created_unix": 0, "deleted_unix": 86_400 }),
+        json!({ "size": 1 << 20, "record_at": 512 }),
+    ]);
+    let mut manifest = manifest_of(&session);
+    manifest["lost_files"] = lost.into();
+    manifest["coverage"]["ceilings"] = json!(["metadata cap", "detection cap"]);
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+    let listed = |settings: &[&str]| {
+        let (printed, _) = run(argos("report").arg(&session).arg("--lost").args(settings));
+        assert!(printed.contains("metadata cap reached"), "{printed}");
+        assert!(!printed.contains("detection cap"), "{printed}");
+        let is_shown = |letter: char| letter == '\n' || !letter.is_control();
+        assert!(printed.chars().all(is_shown), "{printed:?}");
+        let lines = printed.lines().map(str::trim_start);
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let printed = listed(&[]);
+    let ceiling = printed.iter().position(|line| line.starts_with("ceiling"));
+    let first = ceiling.expect("the limit is said first") + 1;
+    let end = printed.len() - 2;
+    let folders = &printed[first..end];
+    assert_eq!(folders.len(), 40);
+    assert_eq!(
+        folders[..4],
+        [
+            "1 file   16777215.9 TiB  1901-12-13                /\u{FFFD}[2J",
+            "2 files    10.0 MiB  2008-12-24 to 2008-12-27  …/2008/Natal",
+            "2 files     2.0 MiB  1970-01-01                (folder unknown)",
+            "1 file      1.0 KiB  1970-01-01                /36",
+        ]
+    );
+    assert_eq!(printed[end], "… and 1 more in 1 other folders");
+
+    let printed = listed(&["--all"]);
+    for line in [
+        "5.0 MiB  2008-12-27                  b.jpg",
+        "16777215.9 TiB  1901-12-13                  a\u{FFFD}gpj.exe",
+        "1.0 MiB  1970-01-01                  c.jpg  deleted 1970-01-02",
+        "1.0 MiB  undated                     (name unknown)",
+        "1 bytes  1970-01-01                  small.jpg",
+    ] {
+        assert!(
+            printed.iter().any(|one| one == line),
+            "no {line:?} in {printed:#?}"
+        );
+    }
+}
+
+/// A photograph is told by the folder it was in and the day it went, long before
+/// anybody opens it.
+#[test]
+fn report_says_what_a_file_was_called_and_when_it_was_deleted() {
+    let (_case, session) = scanned(&[]);
+    let mut manifest = manifest_of(&session);
+    let record = &mut manifest["artifacts"][0];
+    record["recovered_folder"] = "/Trips/2008".into();
+    record["recovered_name"] = "beach\u{7}.jpg".into();
+    record["deleted_unix"] = 1_230_076_800.into();
+    record["taken"] = "2008\u{1B}".into();
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+
+    let (printed, _) = run(argos("report").arg(&session));
+
+    let expected = "taken 2008\u{FFFD}  was /Trips/2008/beach\u{FFFD}.jpg  deleted 2008-12-24";
+    assert!(printed.contains(expected), "{printed}");
 }
 
 #[test]

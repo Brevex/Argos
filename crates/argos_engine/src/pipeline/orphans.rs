@@ -19,7 +19,7 @@ use std::mem;
 use std::slice;
 
 use super::election::{MAX_LAYOUTS, Vote, elect};
-use super::filesystem::{Claims, Images, Located, Reader, all_ntfs, settle};
+use super::filesystem::{Claims, Fate, Images, Located, Reader, all_ntfs, settle};
 use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
@@ -42,13 +42,14 @@ const MAX_ALIKE: usize = 8;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Recovers the files of the volumes that nothing but these show: those of
-    /// `orphans`, and those in FAT folders that were `swept`. The orphans that are
-    /// left are reported as lost. The images are those that were validated, so
-    /// it comes after that.
+    /// `orphans`, and those in FAT folders that were `swept`. The pictures among
+    /// what is left are noted. The images are those that were validated, so it
+    /// comes after that.
     pub(super) fn place_orphans(&mut self, swept: &Swept, mut orphans: Orphans<'_>) {
         let images = self.images_by_length();
         let volumes = orphans.volumes(&images);
-        let mut cards = self.fat_volumes(&swept.residue, &images);
+        let (clues, listed) = self.fat_folders(&swept.residue);
+        let mut cards = self.fat_volumes(&clues, &images);
         if !volumes.is_empty() || !cards.is_empty() {
             let found = self.recover_from(swept, &volumes, &mut cards, &mut orphans);
             let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
@@ -67,12 +68,20 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             coverage.attributed_residue += u64::from(region.is_known);
             coverage.unattributed_residue += u64::from(region.has_orphans && !region.is_known);
         }
-        let lost = orphans.records.into_iter();
-        let lost = lost.map(|(_, orphan)| orphan.into_lost_file());
-        self.report.lost_files.extend(lost);
-        coverage
-            .residue_census
-            .count_instants(&self.report.lost_files);
+        // Of what a cancelled run did not look for, none is known to be lost.
+        if !self.control.wait_while_paused(self.progress) {
+            return;
+        }
+        let mut folders = orphans.folders;
+        let records = orphans.records.into_iter();
+        self.note_mentioned(
+            records.map(|(_, orphan)| orphan.into_deleted_file(None, &mut folders)),
+        );
+        // A volume that is known has read the folders in it itself, and knows which
+        // of these files it still had.
+        let known: Spans = self.report.volumes.iter().filter_map(fat_range).collect();
+        let is_known = |file: &DeletedFile| file.source_object.is_some_and(|at| known.has(at));
+        self.note_mentioned(listed.into_iter().filter(|file| !is_known(file)));
     }
 
     /// Where the images begin that were carved whole and that nothing of today
@@ -92,27 +101,35 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         images
     }
 
-    /// The FAT volumes that have lost both copies of their boot sector, by what
-    /// the folders say that the `sweep` found: which cluster they are in, and in
-    /// which a file begins. `images` says where those of each length are.
-    fn fat_volumes(
-        &mut self,
-        sweep: &Sweep,
-        images: &HashMap<u64, Vec<ByteOffset>>,
-    ) -> Vec<Located> {
+    /// What the FAT folders that the `sweep` found say of the clusters of their
+    /// volumes, and the pictures that they list.
+    fn fat_folders(&mut self, sweep: &Sweep) -> (Vec<Clue>, Vec<DeletedFile>) {
         let view = &mut self.views[0];
-        let mut clues: Vec<Clue> = Vec::new();
+        let (mut clues, mut listed) = (Vec::new(), Vec::new());
         for &region in &sweep.fat_folders {
-            if clues.len() >= MAX_ORPHANS || !self.control.wait_while_paused(self.progress) {
+            let is_full = clues.len().max(listed.len()) >= MAX_ORPHANS;
+            if is_full || !self.control.wait_while_paused(self.progress) {
                 break;
             }
             // A file of today can be the image of a card.
             for free in self.in_use.outside(region) {
                 let len = free.end - free.start;
                 let free = ByteRange::new(ByteOffset::new(free.start), len);
-                clues.extend(fat::clues(view, free));
+                clues.extend(fat::clues(view, free, &mut listed));
             }
         }
+        (clues, listed)
+    }
+
+    /// The FAT volumes that have lost both copies of their boot sector, by the
+    /// `clues` that their folders give: which cluster these are in, and in which a
+    /// file begins. `images` says where those of each length are.
+    fn fat_volumes(
+        &mut self,
+        clues: &[Clue],
+        images: &HashMap<u64, Vec<ByteOffset>>,
+    ) -> Vec<Located> {
+        let view = &mut self.views[0];
         let known = self.report.volumes.iter().map(Volume::layout);
         let known: HashSet<Layout> = known.collect();
         let mut found = Vec::new();
@@ -177,7 +194,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             }
         }
         images.know(carved);
-        let mut claims = Claims::new(images);
+        let mut claims = Claims::new(images, &mut self.inventory);
         claims.today = mem::take(&mut self.in_use);
 
         let none = Spans::default();
@@ -218,6 +235,15 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         });
         found
     }
+}
+
+/// What `volume` covers, if it is one of FAT or exFAT.
+fn fat_range(volume: &Volume) -> Option<ByteRange> {
+    let is_fat = matches!(
+        volume.kind,
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat
+    );
+    is_fat.then_some(volume.range)
 }
 
 /// Where the images of `size` bytes are, if one of them can be a file of that
@@ -342,7 +368,7 @@ impl<'a> Orphans<'a> {
 
     /// Gives `claims` the file of each record that was in a volume with one of
     /// the layouts in `tried`, and keeps the pictures for which that is not
-    /// known. Of those that nobody looked for, none is known to be lost.
+    /// known.
     fn place<V: Read + Seek>(
         &mut self,
         view: &mut V,
@@ -359,17 +385,14 @@ impl<'a> Orphans<'a> {
             if let Some(index) = exact.map(|(index, _)| *index).or_else(of_piece) {
                 self.regions[region].is_known = true;
                 let layout = tried[index].layout;
-                files[index].push(orphan.into_deleted_file(layout, &mut self.folders));
+                files[index].push(orphan.into_deleted_file(Some(layout), &mut self.folders));
             } else if orphan.is_picture() {
                 self.records.push((region, orphan));
             }
         }
         for (files, tried) in files.into_iter().zip(tried) {
             let cluster = tried.layout.cluster_bytes;
-            claims.add(view, files, cluster, Some(tried.in_use), None);
-        }
-        if !claims.images.goes_on() {
-            self.records.clear();
+            claims.add(view, files, cluster, Fate::Deleted(tried.in_use));
         }
     }
 

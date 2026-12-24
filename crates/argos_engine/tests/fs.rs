@@ -31,9 +31,9 @@ use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Clue, Fat};
-use argos_engine::fs::ntfs::{self, Folders, LostFile, Ntfs, Orphan, Reference};
+use argos_engine::fs::ntfs::{self, Folders, Ntfs, Orphan, Reference};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
-use argos_engine::fs::{DeletedFile, Files, FsKind, Layout, Origin, Volume};
+use argos_engine::fs::{DeletedFile, Files, FsKind, Layout, LostFile, Origin, Volume};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -752,7 +752,7 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let (found, _) = orphans(&image, NTFS_FILE_AT..image.len());
     let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(layout, &mut Folders::default()))
+        .map(|orphan| orphan.into_deleted_file(Some(layout), &mut Folders::default()))
         .collect();
     assert_eq!(found, [expected]);
 }
@@ -949,7 +949,7 @@ fn a_record_of_no_deleted_file_is_not_reported() {
     let (found, census) = orphans(&image, NTFS_FILE_AT..mirror);
     let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(layout, &mut Folders::default()))
+        .map(|orphan| orphan.into_deleted_file(Some(layout), &mut Folders::default()))
         .collect();
     let existed = ntfs_file("live.jpg", NTFS_FILE_AT, 4096, expected.extents.clone());
     assert_eq!(found, [existed, expected]);
@@ -1153,6 +1153,26 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
     assert_eq!(records, [None, Some(27), Some(28)]);
 }
 
+#[test]
+fn a_name_without_a_record_has_to_state_a_time_that_can_be_true() {
+    // Text reads as names of files as well, and as times of long ago.
+    const DAY: u64 = 24 * 60 * 60 * 10_000_000;
+    let (year_1980, year_2100) = (138_426 * DAY, 182_256 * DAY);
+    for (created, is_one) in [
+        (year_1980 - 1, false),
+        (year_1980, true),
+        (year_2100 - 1, true),
+        (year_2100, false),
+    ] {
+        let entries = [(26, ntfs_name("a.jpg", created, 9000))];
+        for (removed, expected) in [(&[][..], true), (&[26], is_one)] {
+            let index = ntfs_indx(&entries, removed);
+            let found = ntfs::index_entries(&index, ByteOffset::new(0));
+            assert_eq!(found.len(), usize::from(expected), "{created}, {removed:?}");
+        }
+    }
+}
+
 /// A record with a cluster of content.
 fn with_content(record: NtfsRecord) -> NtfsRecord {
     record.stream("", &[(40, 1)], NTFS_CLUSTER as u64)
@@ -1303,7 +1323,7 @@ fn orphan_folder(folders: &mut Folders<'_>, hours: Range<u64>) -> Option<String>
         start: ByteOffset::new(0),
         cluster_bytes: NTFS_CLUSTER as u64,
     };
-    let file = found.remove(0).into_deleted_file(layout, folders);
+    let file = found.remove(0).into_deleted_file(Some(layout), folders);
     file.folder.as_deref().map(str::to_owned)
 }
 
@@ -1461,9 +1481,13 @@ fn orphans(image: &[u8], range: Range<usize>) -> (Vec<Orphan>, ntfs::Census) {
 
 /// What the records in `image` say of their files, with no volume to resolve
 /// them against.
-fn lost_files(image: &[u8]) -> Vec<LostFile> {
+fn without_a_volume(image: &[u8]) -> Vec<DeletedFile> {
     let (found, _) = orphans(image, 0..image.len());
-    found.into_iter().map(Orphan::into_lost_file).collect()
+    let folders = &mut Folders::default();
+    let found = found.into_iter();
+    found
+        .map(|orphan| orphan.into_deleted_file(None, folders))
+        .collect()
 }
 
 #[test]
@@ -1487,7 +1511,7 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     assert_eq!(held(&image, &extents), file.content);
     let found = found.pop().expect("the record");
     assert_eq!(
-        found.into_deleted_file(fs.volume().layout(), &mut Folders::default()),
+        found.into_deleted_file(Some(fs.volume().layout()), &mut Folders::default()),
         ntfs_file(&file.name, record_at, 9000, extents)
     );
     assert_eq!(census.seen, 1);
@@ -1526,40 +1550,22 @@ fn an_orphan_lies_nowhere_by_a_volume_with_other_clusters() {
 #[test]
 fn an_orphaned_record_says_what_it_can_without_a_volume() {
     // A format left the record, and nothing that says where its volume began.
-    // The record still names the file, and has the runs that a guess at the
-    // geometry can be tested against.
-    let runs = [(4, 2), (64, 3), (9, 1)];
     let size = 6 * NTFS_CLUSTER as u64;
     let record = || {
         // So long that the update sequence has something of it.
         let record = NtfsRecord::deleted("split.jpg").attribute(0x50, &[7; 500]);
-        record.stream("", &runs, size)
+        record.stream("", &[(4, 2), (64, 3), (9, 1)], size)
     };
-    for (record, record_number) in [
-        (record().into_bytes(77, NTFS_RECORD), 77),
-        (record().into_bytes(77, 4 * NTFS_RECORD), 77),
-        (record().unnumbered().into_bytes(77, NTFS_RECORD), 0),
+    for record in [
+        record().into_bytes(77, NTFS_RECORD),
+        record().into_bytes(77, 4 * NTFS_RECORD),
+        record().unnumbered().into_bytes(77, NTFS_RECORD),
     ] {
         let record_at = 5 * SECTOR;
         let image = Image::new(64 * 1024).with(record_at, &record).into_bytes();
 
-        let found = lost_files(&image);
-
-        let runs = runs.map(|(first, clusters)| ntfs::Run {
-            lcn: Some(first),
-            clusters,
-        });
-        let expected = LostFile {
-            name: Some("split.jpg".to_owned()),
-            size,
-            record_at: record_at as u64,
-            timestamps: ntfs_file("", 0, 0, Vec::new()).timestamps,
-            record_number,
-            first_cluster: Some(4),
-            clusters: 6,
-            runs: runs.into(),
-        };
-        assert_eq!(found, [expected]);
+        let expected = ntfs_file("split.jpg", record_at, size, Vec::new());
+        assert_eq!(without_a_volume(&image), [expected]);
     }
 }
 
@@ -1567,18 +1573,18 @@ fn an_orphaned_record_says_what_it_can_without_a_volume() {
 fn a_record_that_is_not_all_there_is_void() {
     let record = NtfsRecord::deleted("photo.jpg").stream("", &[(4, 1)], 4096);
     let record = record.into_bytes(24, NTFS_RECORD);
-    assert_eq!(lost_files(&record).len(), 1);
+    assert_eq!(without_a_volume(&record).len(), 1);
 
     // Written over from somewhere in it on.
     for keep in (0..NTFS_RECORD - 1).step_by(7) {
         let mut cut = truncated(&record, keep);
         cut.resize(NTFS_RECORD, 0);
-        assert_eq!(lost_files(&cut), [], "{keep} bytes are left");
+        assert_eq!(without_a_volume(&cut), [], "{keep} bytes are left");
     }
     // Its first attribute says that it is longer than the record.
     let first = usize::from(u16::from_le_bytes([record[20], record[21]]));
     let too_long = with_u32_le(&record, first + 4, 0xFFFF);
-    assert_eq!(lost_files(&too_long), []);
+    assert_eq!(without_a_volume(&too_long), []);
 }
 
 #[test]
@@ -1616,7 +1622,6 @@ fn a_file_that_was_not_deleted_is_lost_with_its_volume() {
             non_resident: 3 * pass,
             image_named: 2 * pass,
             runs: [2 * pass, pass, 0, 0, 0, 0, 0, 0],
-            ..ntfs::Census::default()
         };
         assert_eq!(census, expected);
     }
@@ -1630,13 +1635,20 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
     let index = ntfs_indx(&[(1, ntfs_name(name, NTFS_CREATED, 1))], &[]);
     let journal = usn_deletion(name, 1, NTFS_DELETED);
     let (orphans, _) = orphans(&image, 0..image.len());
+    let lost = LostFile {
+        name: name.to_owned(),
+        folder: Some(name.into()),
+        size: 2048,
+        timestamps: Timestamps::default(),
+        source_object: None,
+    };
 
     // An orphan says where its record lay, and not even that it has a name.
     let orphan = format!("{:?}", orphans[0]);
     assert!(!orphan.contains("private-photo"), "{orphan}");
     let rendered = [
         format!("{:?}", from_ntfs(&image)[0]),
-        format!("{:?}", lost_files(&image)[0]),
+        format!("{lost:?}"),
         format!("{:?}", ntfs::index_entries(&index, ByteOffset::new(0))[0]),
         format!("{:?}", ntfs::usn_deletions(&journal)[0]),
         format!("{:?}", from_btrfs(&btrfs_volume(BTRFS_VOLUME, &planted))[0]),
@@ -2758,8 +2770,7 @@ fn a_fat_file_gets_nothing_of_the_one_that_took_its_place() {
         let found = fat_files(&image, &[]);
 
         assert_placed(&found, &[]);
-        // The second is known to have existed.
-        assert_eq!(found.len(), 1, "{kind:?}");
+        assert_eq!(found.len(), 2, "{kind:?}: they are known to have existed");
     }
 }
 
@@ -2784,7 +2795,7 @@ fn a_fat_file_gets_nothing_of_a_folder_that_grew_over_it() {
         let found = fat_files(&volume.into_bytes(), &[]);
 
         assert_placed(&found, &[]);
-        assert_eq!(found.len(), 1, "the second is known to have existed");
+        assert_eq!(found.len(), 2, "they are known to have existed");
     }
 }
 
@@ -3056,7 +3067,21 @@ fn a_fat_folder_says_which_clusters_its_files_are_in() {
         }
         let sectors = ByteRange::new(folder, FAT_CLUSTER as u64);
 
-        let clues = fat::clues(&mut Cursor::new(&image), sectors);
+        let mut listed = Vec::new();
+        let clues = fat::clues(&mut Cursor::new(&image), sectors, &mut listed);
+
+        let pictures = [&kept, &gone, &reserved].map(|file| {
+            let size = file.plan.content.len() as u64;
+            (Some(&*file.plan.name), size, Some(folder.get()))
+        });
+        let named = listed
+            .iter()
+            .map(|file| (file.name.as_deref(), file.size, file.source_object));
+        assert_eq!(named.collect::<Vec<_>>(), pictures, "{kind:?}");
+        for file in &listed {
+            assert_eq!((&file.folder, &*file.extents), (&None, &[][..]));
+            assert!(file.timestamps.modified.is_some());
+        }
 
         let of = |file: &FatFile| (Some(file.plan.content.len()), file.plan.offset() as u64);
         // Windows clears half of the number of what it deletes from FAT32. There
@@ -3088,6 +3113,28 @@ fn a_fat_folder_says_which_clusters_its_files_are_in() {
             let is_behind = |bytes: u64| !layouts.iter().any(|one| one.cluster_bytes == bytes);
             assert_eq!(is_behind(SECTOR as u64), at > folder.get(), "{clue:?}");
         }
+    }
+}
+
+#[test]
+fn a_fat_folder_lists_a_name_that_two_sectors_have() {
+    let name = "a photograph with a long name.jpg";
+    for (kind, mut card) in fat_volumes(64) {
+        let camera = card.folder(FatVolume::ROOT, "DCIM", 1);
+        let files = [1, 2, 3, 4].map(|size| card.write(camera, name, &content(size, 1)));
+        let is_split = |file: &FatFile| {
+            let sectors: HashSet<usize> = file.entries.iter().map(|at| at / SECTOR).collect();
+            sectors.len() > 1
+        };
+        assert!(files.iter().any(is_split), "{kind:?}");
+        let folder = ByteOffset::new(card.offset_of(camera) as u64);
+        let sectors = ByteRange::new(folder, FAT_CLUSTER as u64);
+
+        let mut listed = Vec::new();
+        fat::clues(&mut Cursor::new(card.into_bytes()), sectors, &mut listed);
+
+        let names: Vec<_> = listed.iter().map(|file| file.name.as_deref()).collect();
+        assert_eq!(names, [Some(name); 4], "{kind:?}");
     }
 }
 
@@ -3766,6 +3813,31 @@ fn a_folder_nothing_leads_to_is_believed_when_its_pictures_are_there() {
         assert_eq!(is_placed, is_believed, "{case}");
         assert_placed(&found, if is_believed { &folder } else { &[] });
     }
+}
+
+#[test]
+fn a_picture_whose_place_was_given_away_says_nothing_of_its_folder() {
+    let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, SECTOR);
+    let gap = volume.write(FatVolume::ROOT, "gap.txt", &content(5000, 0));
+    let folder = volume.folder(FatVolume::ROOT, "DCIM", 2);
+    volume.delete(&gap);
+    let photos = [1, 2, 3, 4];
+    let photos = photos.map(|mark| volume.write(folder, "photo.jpg", &content(5000, mark)));
+    let mut volume = volume.formatted(SECTOR);
+    let later = volume.write(FatVolume::ROOT, "later.mov", &content(4000, 5));
+    let [first, second, third, _] = &photos;
+    assert_eq!(later.plan.offset(), first.plan.offset());
+    let image = volume.into_bytes();
+
+    // Two are half of what the folder lists, and most of what can be there.
+    let pictures = [second, third].map(|file| Picture::first(4000, file));
+    let found = from_fat(&mut Cursor::new(&image), &image, 0, &pictures);
+
+    let placed = photos[1..]
+        .iter()
+        .map(|file| (file, Confidence::FsMetadata));
+    assert_placed(&found, &placed.collect::<Vec<_>>());
+    assert_eq!(found.len(), photos.len());
 }
 
 #[test]

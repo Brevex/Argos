@@ -29,10 +29,13 @@ use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanR
 
 mod election;
 mod filesystem;
+mod inventory;
 mod orphans;
 mod output;
 mod reassembly;
 mod sweep;
+
+use inventory::Inventory;
 
 /// Bytes of a sector, and the smallest allocation unit of any file system.
 const SECTOR: u64 = 512;
@@ -52,6 +55,8 @@ struct Run<'a, V> {
     surface: Option<Surface>,
     /// Bytes that the files of the volumes of today have.
     in_use: Spans,
+    /// The pictures that are known to have been there.
+    inventory: Inventory,
     report: ScanReport,
     findings: Vec<Finding>,
 }
@@ -89,6 +94,7 @@ where
         views: medium.views,
         surface: None,
         in_use: Spans::default(),
+        inventory: Inventory::default(),
         report: ScanReport::default(),
         findings: Vec::new(),
     };

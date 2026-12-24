@@ -40,7 +40,7 @@ use argos_engine::fixture::volumes::{
 };
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::ntfs::Folders;
-use argos_engine::fs::{self, Files, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::fs::{self, DeletedFile, Files, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
@@ -71,6 +71,15 @@ fn check_files(files: &Files, origin: Origin, medium: &[u8]) {
     for file in deleted.iter().chain(lost) {
         let pieces = file.extents.len();
         assert!(pieces <= room, "a file of {pieces} pieces where {room} fit");
+        check_folder(file.folder.as_deref());
+    }
+}
+
+/// What holds of files of which only what mentions them is known: that does not
+/// say where they lay.
+fn check_mentioned(files: &[DeletedFile]) {
+    for file in files {
+        assert!(file.name.is_some() && file.extents.is_empty(), "{file:?}");
         check_folder(file.folder.as_deref());
     }
 }
@@ -119,6 +128,9 @@ fn read_ntfs(medium: &[u8]) {
     for entry in &entries {
         check_folder(folders.of(entry).as_deref());
     }
+    let listed = folders.without_record();
+    assert!(listed.len() <= entries.len(), "two files of one entry");
+    check_mentioned(&listed);
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
     let (mut census, mut described) = (ntfs::Census::default(), 0);
@@ -398,10 +410,13 @@ fn read_fat(medium: &[u8]) {
 /// boot sectors is.
 fn read_card(medium: &[u8]) {
     let whole = ByteRange::new(START, medium.len() as u64);
-    let clues = fat::clues(&mut Metered::new(medium), whole);
+    let mut listed = Vec::new();
+    let clues = fat::clues(&mut Metered::new(medium), whole, &mut listed);
     // An entry says one thing, and can be one of either family.
     let room = medium.len() / 32 * 2;
     assert!(clues.len() <= room, "{} clues", clues.len());
+    assert!(listed.len() <= room, "{} files", listed.len());
+    check_mentioned(&listed);
     for clue in &clues {
         for at in [START, clue.folder, whole.end_saturating()] {
             let is_there = |layout: Layout| layout.start <= clue.folder;

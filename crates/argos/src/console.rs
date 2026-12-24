@@ -15,14 +15,14 @@ use std::io::{self, IsTerminal};
 use std::mem;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use argos_device::acquire::{Progress, Report};
 use argos_device::disks::{self, NodeKind};
 use argos_device::{SectorRange, TrimState};
 use argos_engine::carve::graft::Grafted;
-use argos_engine::finding::ByteRange;
-use argos_engine::fs::{FsKind, Origin, Volume};
+use argos_engine::finding::{ByteRange, unix_seconds};
+use argos_engine::fs::{FsKind, LostFile, Origin, Volume};
 use argos_engine::manifest::{Balance, Ceiling, Coverage, Manifest, TriageStatus};
 use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
@@ -32,7 +32,7 @@ use crate::jobs::{Finished, Grafts, Scan};
 use crate::lock;
 use crate::results::{self, Exported};
 
-/// Artifacts and volumes listed before `--all` is needed.
+/// Artifacts, volumes and folders listed before `--all` is needed.
 ///
 /// A scan of a used disk records hundreds of thousands, and nobody reads a list
 /// that long. The head of it, strongest evidence first, answers "did my
@@ -264,7 +264,6 @@ fn summary(report: &ScanReport) {
 fn metadata(report: &ScanReport) {
     let coverage = &report.coverage;
     let census = &coverage.residue_census;
-    let lost = &report.lost_files;
     if !report.volumes.is_empty() {
         line(
             "volumes",
@@ -313,19 +312,14 @@ fn metadata(report: &ScanReport) {
         "files with the name of an image are no longer where metadata says they were; nothing was \
          reported for them",
     );
-    // Apart from the artifacts, because not one byte of these was read. That
-    // the medium still remembers them is worth saying: without it, a disk that
-    // was formatted again would pass for one that never held anything.
-    if !lost.is_empty() {
-        line(
-            "lost",
-            format_args!(
-                "{} pictures are named and dated by metadata of a volume that was not found, so \
-                 nothing says where they lay; see `lost_files` in the manifest",
-                lost.len()
-            ),
-        );
-    }
+    // Without it, a disk that was written over would pass for one that never
+    // held anything.
+    count(
+        "lost",
+        report.lost_files.len() as u64,
+        "pictures and films that file systems name did not come back under their names; \
+         `argos report --lost` lists them by folder",
+    );
 }
 
 /// Prints what kept the scan from finding, or from writing, more.
@@ -355,7 +349,7 @@ fn shortfalls(report: &ScanReport) {
             "findings whose bytes could not be read back",
         ),
         (
-            "lost",
+            "cut",
             coverage.dropped_unreadable,
             "findings run into a damaged region, and at most what lies before it was recovered",
         ),
@@ -529,14 +523,16 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         volumes(&manifest.volumes);
         coverage(found);
     }
+    count(
+        "lost",
+        manifest.lost_files.len() as u64,
+        "pictures and films that file systems name did not come back under their names; `--lost` \
+         lists them by folder",
+    );
 
-    let listed = results::ordered(manifest);
-    let shown = if all {
-        listed.len()
-    } else {
-        listed.len().min(LISTED_BY_DEFAULT)
-    };
-    for record in &listed[..shown] {
+    let records = results::ordered(manifest);
+    let (shown, left) = records.split_at(listed(records.len(), all));
+    for record in shown {
         print!(
             "  {:<12} {:>12} bytes  {:<16} at {}  {}",
             record.name.as_deref().unwrap_or("(not written)"),
@@ -549,10 +545,13 @@ pub fn manifest(manifest: &Manifest, all: bool) {
             print!("  {width}x{height}");
         }
         if let Some(taken) = &record.taken {
-            print!("  taken {taken}");
+            print!("  taken {}", printable(taken));
+        }
+        if let Some(name) = &record.recovered_name {
+            print!("  was {}", path(record.recovered_folder.as_deref(), name));
         }
         if let Some(deleted) = record.deleted_unix {
-            print!("  deleted {deleted}");
+            print!("  deleted {}", day(deleted));
         }
         if let Some(label) = record.triage_label {
             print!("  {label}");
@@ -562,13 +561,174 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         }
         println!();
     }
-    if shown < listed.len() {
+    if !left.is_empty() {
         println!(
             "  … and {} more, weaker evidence first onwards; `--all` lists them, and the \
              manifest records every one either way",
-            listed.len() - shown
+            left.len()
         );
     }
+}
+
+/// Prints the pictures and films that a session names and that did not come back,
+/// folder by folder.
+///
+/// A folder and the days that its files are from tell people which ones these
+/// were, long before the name that a camera gave to each does.
+pub fn lost(manifest: &Manifest, all: bool) {
+    line("source", &manifest.source);
+    line("state", &manifest.scan_state);
+    let folders = results::lost_folders(manifest);
+    if folders.is_empty() {
+        line(
+            "lost",
+            "no file system that this run read names a picture that did not come back",
+        );
+    } else {
+        let bytes = folders
+            .iter()
+            .fold(0, |sum: u64, folder| sum.saturating_add(folder.bytes));
+        line(
+            "lost",
+            format_args!(
+                "{} pictures and films did not come back under their names: {} in {} folders",
+                manifest.lost_files.len(),
+                size(bytes),
+                folders.len()
+            ),
+        );
+        line(
+            "",
+            "what one of them held can be among the artifacts that have no name",
+        );
+    }
+    let reached = manifest.coverage.iter().flat_map(|found| &found.ceilings);
+    for &reached in reached.filter(|reached| **reached == Ceiling::Metadata) {
+        ceiling(reached);
+    }
+
+    let (shown, left) = folders.split_at(listed(folders.len(), all));
+    for folder in shown {
+        println!(
+            "  {:>6} {:<5}  {:>10}  {:<24}  {}",
+            folder.files.len(),
+            if folder.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            size(folder.bytes),
+            days(folder.files.iter().filter_map(|file| written(file))),
+            folder
+                .path
+                .map_or_else(|| "(folder unknown)".to_owned(), folder_path),
+        );
+        for file in folder.files.iter().filter(|_| all) {
+            print!(
+                "  {:>24}  {:<24}    {}",
+                size(file.size),
+                days(written(file).into_iter()),
+                match file.name.as_str() {
+                    "" => "(name unknown)".to_owned(),
+                    name => printable(name),
+                }
+            );
+            if let Some(deleted) = file.timestamps.deleted {
+                print!("  deleted {}", day(unix_seconds(deleted)));
+            }
+            println!();
+        }
+    }
+    if !left.is_empty() {
+        let files: usize = left.iter().map(|folder| folder.files.len()).sum();
+        println!("  … and {files} more in {} other folders", left.len());
+    }
+    if !all && !folders.is_empty() {
+        println!("  `--all` lists every folder and every file");
+    }
+}
+
+/// How many of `len` things a list has, `all` of them or the first ones.
+fn listed(len: usize, all: bool) -> usize {
+    if all { len } else { len.min(LISTED_BY_DEFAULT) }
+}
+
+/// When `file` was last written, or else made: a copy keeps the first, and that
+/// is when a photograph was taken.
+fn written(file: &LostFile) -> Option<SystemTime> {
+    file.timestamps.modified.or(file.timestamps.created)
+}
+
+/// The days that `times` go from and to, or the one that all are in.
+fn days(times: impl Iterator<Item = SystemTime> + Clone) -> String {
+    let Some((first, last)) = times.clone().min().zip(times.max()) else {
+        return "undated".to_owned();
+    };
+    let [first, last] = [first, last].map(|time| day(unix_seconds(time)));
+    if first == last {
+        first
+    } else {
+        format!("{first} to {last}")
+    }
+}
+
+/// The day that is `seconds` after 1970 began, or before it, in UTC.
+///
+/// The time can be anything that a medium or a manifest states, so it takes no
+/// loop over years. It is `civil_from_days` of Howard Hinnant's
+/// *chrono-Compatible Low-Level Date Algorithms*: a year begins in March, which
+/// puts the leap day at its end, and 400 of them have the same days each time.
+fn day(seconds: i64) -> String {
+    /// Days in 400 years, and those from the first of March of year 0 to 1970.
+    const ERA: i64 = 146_097;
+    const TO_1970: i64 = 719_468;
+    let days = seconds.div_euclid(86_400) + TO_1970;
+    let (era, day) = (days.div_euclid(ERA), days.rem_euclid(ERA));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    format!("{:04}-{month:02}-{day:02}", 400 * era + year + next)
+}
+
+/// The path of a file from what is known of its folder on.
+fn path(folder: Option<&str>, name: &str) -> String {
+    let folder = folder.map(folder_path).unwrap_or_default();
+    let between = if folder.is_empty() || folder.ends_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    format!("{folder}{between}{}", printable(name))
+}
+
+/// The path of a folder, with a mark in front when it does not begin at the root.
+fn folder_path(path: &str) -> String {
+    let before = if path.starts_with('/') { "" } else { "…/" };
+    format!("{before}{}", printable(path))
+}
+
+/// `text` of the medium without what would do something to the terminal, or
+/// show the letters of the line in another order.
+fn printable(text: &str) -> String {
+    let is_safe = |letter: char| {
+        let is_order = matches!(letter,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        !letter.is_control() && !is_order
+    };
+    let letters = text.chars().map(|letter| {
+        if is_safe(letter) {
+            letter
+        } else {
+            char::REPLACEMENT_CHARACTER
+        }
+    });
+    letters.collect()
 }
 
 /// Prints the volumes a run located: how many of each family, then the first
@@ -690,15 +850,20 @@ fn coverage(coverage: &Coverage) {
             coverage.reassembled, coverage.reassembly_attempted
         );
     }
-    for ceiling in &coverage.ceilings {
-        line(
-            "ceiling",
-            format_args!("{ceiling} reached; the run looked at less than it set out to"),
-        );
+    for &reached in &coverage.ceilings {
+        ceiling(reached);
     }
     if let Some(found) = &coverage.balance {
         balance(found);
     }
+}
+
+/// Prints that a run reached a limit.
+fn ceiling(reached: Ceiling) {
+    line(
+        "ceiling",
+        format_args!("{reached} reached; the run looked at less than it set out to"),
+    );
 }
 
 /// Shortest time between two drawings of the status line. Ten a second read as
@@ -897,7 +1062,7 @@ pub fn on_key(act: impl Fn(&str) + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, size};
+    use super::{clock, day, path, printable, size};
 
     /// A budget and what is gone of it are read side by side, so both take the
     /// same form.
@@ -924,5 +1089,70 @@ mod tests {
         assert_eq!(size((10 << 20) - 1), "9.9 MiB");
         assert_eq!(size(1_000_204_886_016), "931.5 GiB");
         assert_eq!(size(u64::MAX), "16777215.9 TiB");
+    }
+
+    #[test]
+    fn a_day_is_right_in_every_year_that_a_medium_can_state() {
+        for (seconds, expected) in [
+            (0, "1970-01-01"),
+            (-1, "1969-12-31"),
+            (86_399, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_230_076_800, "2008-12-24"),
+            // Of the years that end a century, one in four has a leap day.
+            (-2_203_977_600, "1900-02-28"),
+            (-2_203_891_200, "1900-03-01"),
+            (4_107_456_000, "2100-02-28"),
+            (4_107_542_400, "2100-03-01"),
+            // Where the times of NTFS begin.
+            (-11_644_473_600, "1601-01-01"),
+        ] {
+            assert_eq!(day(seconds), expected);
+        }
+        // Each day of 400 years is the one behind the last.
+        let mut before = (1969, 12, 31);
+        for days in 0..146_097 {
+            let text = day(days * 86_400);
+            let mut parts = text.split('-').map(|part| part.parse().expect("a number"));
+            let next = [(); 3].map(|()| parts.next().expect("three parts"));
+            let (year, month, last) = before;
+            let expected = [
+                [year, month, last + 1],
+                [year, month + 1, 1],
+                [year + 1, 1, 1],
+            ];
+            let step = expected.iter().position(|day| *day == next);
+            let step = step.unwrap_or_else(|| panic!("{next:?} is not behind {before:?}"));
+            assert!(
+                step == 0 || last >= 28,
+                "{before:?} was the last of its month"
+            );
+            before = next.into();
+        }
+        assert_eq!(before, (2369, 12, 31));
+        for seconds in [i64::MIN, i64::MAX] {
+            assert!(!day(seconds).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_name_of_the_medium_does_nothing_to_the_terminal() {
+        assert_eq!(printable("Ação à beira-mar.jpg"), "Ação à beira-mar.jpg");
+        assert_eq!(printable("a\u{1B}[2J\n.jpg"), "a\u{FFFD}[2J\u{FFFD}.jpg");
+        // Shown from the right to the left it would end in `.jpg`.
+        assert_eq!(printable("a\u{202E}gpj.exe"), "a\u{FFFD}gpj.exe");
+    }
+
+    #[test]
+    fn a_path_says_whether_it_begins_at_the_root() {
+        for (folder, expected) in [
+            (Some("/"), "/a.jpg"),
+            (Some("/Trips/2008"), "/Trips/2008/a.jpg"),
+            (Some("2008"), "…/2008/a.jpg"),
+            (None, "a.jpg"),
+        ] {
+            assert_eq!(path(folder, "a.jpg"), expected);
+        }
     }
 }

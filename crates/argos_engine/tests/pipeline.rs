@@ -13,7 +13,7 @@ use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
-use argos_engine::fs::{FsKind, Origin};
+use argos_engine::fs::{FsKind, LostFile, Origin};
 use argos_engine::manifest::{Balance, Ceiling, Coverage};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
@@ -74,6 +74,11 @@ fn sum(balance: &Balance) -> u64 {
 
 fn scan(image: &[u8]) -> (Vec<Collected>, ScanReport) {
     scan_with(image, config(4))
+}
+
+/// The names of `files`, in their order.
+fn names_of(files: &[LostFile]) -> Vec<&str> {
+    files.iter().map(|file| &*file.name).collect()
 }
 
 /// A disk with `count` different JPEGs and one PNG, far enough apart to cross
@@ -562,21 +567,18 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     let named = report
         .lost_files
         .iter()
-        .find(|lost| lost.name.as_deref() == Some("holiday.jpg"))
+        .find(|lost| lost.name == "holiday.jpg")
         .expect("a record no volume covers must still name its file");
     assert_eq!(named.size, file.content.len() as u64);
     assert!(
         !named.timestamps.is_empty(),
         "the record carries the times the file was made and last written"
     );
+    assert_eq!(named.folder.as_deref(), Some("/"));
     assert_eq!(
-        named.record_at,
-        volumes::NTFS_FILE_AT as u64,
+        named.source_object,
+        Some(volumes::NTFS_FILE_AT as u64),
         "where the record lay is where the lost $MFT lay"
-    );
-    assert!(
-        !named.runs.is_empty(),
-        "the map of the file's fragments survives with the record that carried it"
     );
 
     // Says how much there was to place, or a disk that was formatted again
@@ -621,13 +623,385 @@ fn a_metadata_claim_the_medium_contradicts_is_counted_rather_than_reported() {
     assert_eq!(after.coverage.metadata_unconfirmed, 1);
     // The records of a volume's own `$MFT` are not residue as well.
     assert_eq!(after.coverage.attributed_residue, 0);
-    assert!(
-        !after
-            .lost_files
-            .iter()
-            .any(|lost| lost.name.as_deref() == Some("gone.jpg")),
-        "a counted claim is not also reported as a recovery"
-    );
+    // It was there, and that is all there is to say of it.
+    assert_eq!(names_of(&before.lost_files), [""; 0]);
+    assert_eq!(names_of(&after.lost_files), ["gone.jpg"]);
+}
+
+/// A volume of each system with a folder `Photos` in its root and `files`, each of
+/// which says whether it is in that folder. A card puts them where it has room.
+fn volumes_with(files: &[(bool, volumes::FilePlan)]) -> Vec<(FsKind, Vec<u8>)> {
+    const LEN: usize = 16 * CHUNK;
+    const ROOT: u64 = 5;
+    let mut ntfs = volumes::NtfsVolume::new(LEN);
+    let photos = ntfs.add(volumes::NtfsRecord::live("Photos").folder());
+    for (is_within, file) in files {
+        let folder = if *is_within { photos } else { ROOT };
+        let record = volumes::NtfsRecord::live(&file.name);
+        let record = record.within(volumes::ntfs_reference(folder, 1));
+        let record = ntfs.hold(record, file);
+        ntfs.add(record);
+    }
+
+    let mut ext4 = volumes::Ext4Volume::new(LEN);
+    let photos = ext4.folder(volumes::EXT4_ROOT, "Photos");
+    for (is_within, file) in files {
+        ext4.add(
+            if *is_within {
+                photos
+            } else {
+                volumes::EXT4_ROOT
+            },
+            file,
+        );
+    }
+
+    let mut btrfs = volumes::BtrfsVolume::new(LEN);
+    let photos = btrfs.folder("Photos");
+    let mut held = vec![photos.clone()];
+    for (is_within, file) in files {
+        let mut file = btrfs.add(file);
+        if *is_within {
+            file.within = photos.number;
+        }
+        held.push(file);
+    }
+    btrfs.write(volumes::BTRFS_FILES, &[&held.iter().collect::<Vec<_>>()]);
+    btrfs.commit();
+
+    let mut apfs = volumes::ApfsContainer::new(LEN);
+    let photos = apfs.folder("Photos");
+    let mut held = vec![photos.clone()];
+    for (is_within, file) in files {
+        let mut file = apfs.add(file);
+        if *is_within {
+            file.within = photos.number;
+        }
+        held.push(file);
+    }
+    apfs.write(volumes::APFS_VOLUME, &[&held.iter().collect::<Vec<_>>()]);
+    apfs.commit();
+
+    let mut all = vec![
+        (FsKind::Ntfs, ntfs.into_bytes()),
+        (FsKind::Ext4, ext4.into_bytes()),
+        (FsKind::Btrfs, btrfs.into_bytes()),
+        (FsKind::Apfs, apfs.into_bytes()),
+    ];
+    let short = (FsKind::Fat12, volumes::FatVolume::fat16(4 << 20, 4096));
+    for (kind, mut card) in cards().into_iter().chain([short]) {
+        let root = volumes::FatVolume::ROOT;
+        let photos = card.folder(root, "Photos", 1);
+        for (is_within, file) in files {
+            let folder = if *is_within { photos } else { root };
+            card.write(folder, &file.name, &file.content);
+        }
+        all.push((kind, card.into_bytes()));
+    }
+    all
+}
+
+/// A disk that gives nothing back would pass for one that had nothing.
+#[test]
+fn what_a_lost_volume_had_and_did_not_come_back_is_listed() {
+    const AT: usize = 1 << 20;
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    // Each lies where every system here can have a file, and only the first of
+    // them is what its name says.
+    let file = |name, cluster: usize, len| {
+        volumes::FilePlan::new(name, volumes::BTRFS_DATA_AT + cluster * 4096, len)
+    };
+    let kept = file("kept.jpg", 0, picture.len()).with_content(picture);
+    let files = [
+        (true, kept),
+        (true, file("gone.CR2", 4, 9000)),
+        (true, file("notes.txt", 8, 3000)),
+        (false, file("party.avi", 12, 20_000)),
+    ];
+    for (kind, volume) in volumes_with(&files) {
+        let image = volumes::Image::new(AT + volume.len()).with(AT, &volume);
+
+        let (artifacts, report) = scan(&image.into_bytes());
+
+        let found = report.volumes.iter();
+        let found: Vec<_> = found.map(|volume| (volume.kind, volume.origin)).collect();
+        assert_eq!(found, [(kind, Origin::Residual)]);
+        let names = artifacts.iter().map(|one| one.finding.name.as_deref());
+        assert_eq!(names.collect::<Vec<_>>(), [Some("kept.jpg")], "{kind:?}");
+        let listed = report.lost_files.iter();
+        let listed: Vec<_> = listed
+            .map(|file| (file.folder.as_deref(), &*file.name, file.size))
+            .collect();
+        let expected = [
+            (Some("/"), "party.avi", 20_000),
+            (Some("/Photos"), "gone.CR2", 9000),
+        ];
+        assert_eq!(listed, expected, "{kind:?}");
+        for file in &report.lost_files {
+            assert!(file.timestamps.modified.is_some(), "{kind:?}");
+            assert!(file.source_object.is_some(), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn what_came_back_is_not_called_lost() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let picture = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0004);
+    let clusters = picture.len().div_ceil(cluster) as u64;
+    let [mut half, blank] = [picture.clone(), vec![0x5A; picture.len()]];
+    half[picture.len() / 2..].fill(0x5A);
+    let deleted = |name, clusters, size: usize| {
+        volumes::NtfsRecord::deleted(name).stream("", &[(40, clusters)], size as u64)
+    };
+    let whole = |name| deleted(name, clusters, picture.len());
+    let photos = volumes::ntfs_reference(volumes::NTFS_FILE, 1);
+    let copy = || whole("copy.jpg").within(photos);
+    let folder = || volumes::NtfsRecord::live("Photos").folder();
+    for (content, records, back, lost) in [
+        (&picture, vec![whole("one.jpg")], &["one.jpg"][..], &[][..]),
+        // Of several names for one picture the report keeps one.
+        (
+            &picture,
+            vec![whole("one.jpg"), whole("other.jpg")],
+            &["one.jpg"],
+            &[],
+        ),
+        // Some of it is still there.
+        (&half, vec![whole("one.jpg")], &["one.jpg"], &[]),
+        // A camera gives the same names again and again.
+        (
+            &picture,
+            vec![whole("one.jpg"), deleted("one.jpg", 1, 3000)],
+            &["one.jpg"],
+            &["one.jpg"],
+        ),
+        // What is there is longer, and so of a later file.
+        (
+            &picture,
+            vec![deleted("small.jpg", 1, 3000)],
+            &[""],
+            &["small.jpg"],
+        ),
+        (&blank, vec![whole("one.jpg")], &[], &["one.jpg"]),
+        // It never had any content.
+        (&blank, vec![deleted("empty.jpg", 1, 0)], &[], &[]),
+        // A photograph that somebody kept in two folders.
+        (
+            &blank,
+            vec![folder(), whole("copy.jpg"), copy()],
+            &[],
+            &["copy.jpg"],
+        ),
+    ] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+        volume.write(40, content);
+        for record in &records {
+            volume.add(record.clone());
+        }
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        let names = artifacts.iter();
+        let names: Vec<&str> = names
+            .map(|one| one.finding.name.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(names, back, "{records:?}");
+        assert_eq!(names_of(&report.lost_files), lost, "{records:?}");
+        // Of two folders the one that says more.
+        let folders = report.lost_files.iter().map(|file| file.folder.as_deref());
+        let expected = if records.len() == 3 { "/Photos" } else { "/" };
+        assert!(folders.eq(lost.iter().map(|_| Some(expected))));
+    }
+}
+
+/// Its first folder is gone, and there it reads as a file that was deleted.
+#[test]
+fn a_picture_that_was_moved_is_not_called_lost() {
+    let root = volumes::FatVolume::ROOT;
+    for (kind, mut card) in cards() {
+        let [before, now] = ["before", "now"].map(|name| card.folder(root, name, 1));
+        let photo = card.write(before, "photo.jpg", &[1; 9000]);
+        let film = card.write(before, "film.avi", &[2; 9000]);
+        card.rename(&photo, now, "photo.jpg");
+        card.delete(&film);
+        card.delete_folder(before);
+
+        let (_, report) = scan(&card.into_bytes());
+
+        assert_eq!(names_of(&report.lost_files), ["film.avi"], "{kind:?}");
+    }
+}
+
+/// Recorded and not written, it still came back.
+#[test]
+fn a_picture_under_the_size_floor_is_not_called_lost() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let at = 40 * volumes::NTFS_CLUSTER;
+    let file = volumes::FilePlan::new("small.jpg", at, picture.len()).with_content(picture);
+    let config = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(9000);
+
+    let image = volumes::ntfs_volume(CHUNK * 6, &file);
+    let (_, report) = scan_with(&image, config.build().expect("a valid configuration"));
+
+    assert_eq!(report.coverage.omitted_assets, 1);
+    assert_eq!(report.lost_files, []);
+}
+
+/// The record of a file goes to the next one, and its clusters as well. The index
+/// of its folder can still list it.
+#[test]
+fn a_picture_that_only_an_index_lists_is_listed_too() {
+    // Later than those of the system.
+    const MADE: u64 = volumes::NTFS_CREATED + 100;
+    let own = volumes::NTFS_FILE;
+    let name = |name, made, size| volumes::ntfs_name(name, made, size);
+    let then = || vec![(own, name("then.jpg", MADE, 9000))];
+    // The same file as it was while it was written.
+    let earlier = |size| {
+        let mut earlier = name("then.jpg", MADE, size);
+        earlier[16..24].copy_from_slice(&(MADE + 1).to_le_bytes());
+        vec![(own, earlier)]
+    };
+    let folder = || {
+        vec![
+            (own, name("beach.jpg", MADE, 9000)),
+            (own + 1, name("notes.txt", MADE + 1, 9000)),
+            (own + 2, name("party.avi", MADE + 2, 9000)),
+        ]
+    };
+    let live = |name, made| {
+        let record = volumes::NtfsRecord::live(name).created(made);
+        vec![record.stream("", &[(40, 1)], 4096)]
+    };
+    // The records of a volume, and its indexes with the numbers of what was taken
+    // out of them. An entry that was the last lost its own number to that.
+    for (records, indexes, lost) in [
+        (
+            vec![],
+            vec![(folder(), None)],
+            &["beach.jpg", "party.avi"][..],
+        ),
+        (
+            vec![],
+            vec![(folder(), Some(own + 2))],
+            &["beach.jpg", "party.avi"],
+        ),
+        // One file, whether or not its older entry lost the number.
+        (
+            vec![],
+            vec![(then(), None), (earlier(5000), None)],
+            &["then.jpg"],
+        ),
+        (
+            vec![],
+            vec![(earlier(5000), Some(own)), (then(), None)],
+            &["then.jpg"],
+        ),
+        (
+            vec![],
+            vec![(then(), Some(own)), (earlier(5000), Some(own))],
+            &["then.jpg"],
+        ),
+        // It has another name today.
+        (live("now.jpg", MADE), vec![(then(), None)], &[]),
+        (live("now.jpg", MADE), vec![(then(), Some(own))], &[]),
+        // And here another file has its record.
+        (
+            live("later.jpg", MADE + 9),
+            vec![(then(), None)],
+            &["then.jpg"],
+        ),
+    ] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+        for record in &records {
+            volume.add(record.clone());
+        }
+        for (cluster, (entries, removed)) in (20..).zip(&indexes) {
+            let index = volumes::ntfs_indx(entries, removed.as_slice());
+            volume.write(cluster, &index);
+        }
+
+        let (artifacts, report) = scan(&volume.into_bytes());
+
+        let case = format!("{records:?}, {} indexes", indexes.len());
+        assert_eq!(artifacts.len(), 0, "{case}");
+        assert_eq!(names_of(&report.lost_files), lost, "{case}");
+        let cluster = volumes::NTFS_CLUSTER as u64;
+        let place = 20 * cluster..22 * cluster;
+        for file in &report.lost_files {
+            assert_eq!((file.folder.as_deref(), file.size), (Some("/"), 9000));
+            assert!(!file.timestamps.is_empty());
+            // Where the entry lies is what it is known from.
+            assert!(file.source_object.is_some_and(|at| place.contains(&at)));
+        }
+    }
+}
+
+/// Of a card on which nothing but one folder is left, nobody can say where its
+/// clusters were.
+#[test]
+fn what_a_folder_without_a_card_lists_is_listed() {
+    let root = volumes::FatVolume::ROOT;
+    for (kind, mut card) in cards() {
+        let camera = card.folder(root, "DCIM", 1);
+        card.write(camera, "a photograph.jpg", &[1; 9000]);
+        card.write(camera, "notes.txt", &[2; 100]);
+        let film = card.write(camera, "party.avi", &[3; 5000]);
+        card.delete(&film);
+        // What is left of its first name reads as a file that was deleted.
+        let draft = card.write(camera, "draft.jpg", &[4; 3000]);
+        card.rename(&draft, camera, "final.jpg");
+        let folder = CARD_AT + card.offset_of(camera);
+        let begins = card.offset_of(root);
+        let mut held = without_boot_sectors(kind, card);
+        held[begins..begins + 4096].fill(0);
+
+        let (artifacts, report) = scan(&disk_with_card(&held));
+
+        assert_eq!((artifacts.len(), &*report.volumes), (0, &[][..]));
+        let expected = ["a photograph.jpg", "final.jpg", "party.avi"];
+        assert_eq!(names_of(&report.lost_files), expected, "{kind:?}");
+        for file in &report.lost_files {
+            assert_eq!(file.folder, None);
+            assert_eq!(file.source_object, Some(folder as u64));
+        }
+    }
+}
+
+/// Somebody kept the image of a disk. What it has in it is there, and not lost but
+/// for what had been deleted from it.
+#[test]
+fn what_a_file_of_today_has_in_it_is_not_called_lost() {
+    let root = volumes::FatVolume::ROOT;
+    let listed = volumes::ntfs_name("listed.jpg", volumes::NTFS_CREATED, 9000);
+    let index = volumes::ntfs_indx(&[(40, listed)], &[]);
+    let record = volumes::NtfsRecord::live("recorded.jpg").stream("", &[(9, 1)], 3000);
+    let record = record.into_bytes(41, volumes::NTFS_RECORD);
+    for (_, mut card) in cards() {
+        card.write(root, "kept.jpg", &[1; 9000]);
+        let gone = card.write(root, "gone.jpg", &[2; 5000]);
+        card.delete(&gone);
+        let held = [&card.into_bytes()[..1 << 20], &index, &record].concat();
+        let at = 400 * volumes::NTFS_CLUSTER;
+        let copy = volumes::FilePlan::new("disk.img", at, held.len()).with_content(held);
+        let all = ["gone.jpg", "kept.jpg", "listed.jpg", "recorded.jpg"];
+        for (record, expected) in [
+            (volumes::NtfsRecord::live(&copy.name), &all[..1]),
+            (volumes::NtfsRecord::deleted(&copy.name), &all[..]),
+        ] {
+            let mut today = volumes::NtfsVolume::new(8 << 20);
+            let record = today.hold(record, &copy);
+            today.add(record);
+
+            let (artifacts, report) = scan(&today.into_bytes());
+
+            assert_eq!((artifacts.len(), report.volumes.len()), (0, 2));
+            let mut names = names_of(&report.lost_files);
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
 }
 
 /// What a deleted file had goes to the next one that needs room. The picture
@@ -1225,6 +1599,12 @@ fn an_index_names_the_records_that_no_table_has() {
         // Only what is a picture by its name says where a volume began.
         let is_known = expected[0].is_some();
         assert_eq!(report.volumes.len(), usize::from(is_known));
+        let lost = if is_known {
+            &[][..]
+        } else {
+            &["0.jpg", "1.jpg", "2.jpg"]
+        };
+        assert_eq!(names_of(&report.lost_files), lost);
     }
 }
 
@@ -1280,7 +1660,7 @@ fn one_picture_does_not_say_where_a_volume_began() {
         assert_eq!(artifacts.len(), 1, "{artifacts:?}");
         assert_eq!(artifacts[0].finding.name, None);
         assert_eq!(report.volumes, []);
-        assert_eq!(report.lost_files.len(), records);
+        assert_eq!(names_of(&report.lost_files), ["0.jpg"]);
     }
 }
 
@@ -2671,6 +3051,59 @@ impl Seek for CancelOnRead {
     }
 }
 
+/// A scan of `image` that is cancelled when a file system leads it to the byte at
+/// `at`.
+fn scan_cancelled_at(at: usize, image: Vec<u8>) -> (Vec<Collected>, ScanReport) {
+    let session = ScanSession::new(config(1));
+    let reading = During::new(Stage::Filesystem);
+    let len = image.len() as u64;
+    let view = CancelOnRead {
+        inner: Cursor::new(image),
+        at: at as u64,
+        session: session.clone(),
+        stage: Arc::clone(&reading.now),
+    };
+    let medium = Medium::new(vec![view], len).expect("medium");
+    let mut sink = Collector::new();
+    let report = session.start(medium, &mut sink, &reading).expect("scan");
+    assert_eq!(report.state, RunState::Cancelled);
+    (sink.artifacts().to_vec(), report)
+}
+
+#[test]
+fn a_cancelled_run_calls_nothing_lost_that_it_did_not_look_for() {
+    let photo = images::photo_jpeg(320, 240, 1);
+    let at = 40 * volumes::NTFS_CLUSTER;
+    let photo = volumes::FilePlan::new("photo.jpg", at, photo.len()).with_content(photo);
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
+    let record = volume.hold(volumes::NtfsRecord::deleted("photo.jpg"), &photo);
+    volume.add(record);
+    let listed = volumes::ntfs_name("listed.jpg", volumes::NTFS_CREATED + 100, 9000);
+    volume.write(20, &volumes::ntfs_indx(&[(900, listed)], &[]));
+    let record = volumes::NtfsRecord::live("recorded.jpg").stream("", &[(9, 1)], 3000);
+    volume.write(22, &record.into_bytes(901, volumes::NTFS_RECORD));
+    let image = volume.into_bytes();
+
+    let (_, whole) = scan(&image);
+    // All records have been read here, and no volume was looked for in which this
+    // one can have been.
+    let session = ScanSession::new(config(1));
+    let progress = CancelOnStage {
+        session: session.clone(),
+        stage: Stage::Validation,
+    };
+    let medium = Medium::new(views(&image, 1), image.len() as u64).expect("medium");
+    let later = session.start(medium, &mut Collector::new(), &progress);
+    let later = later.expect("scan");
+    let (_, sooner) = scan_cancelled_at(at, image);
+
+    let lost = names_of(&whole.lost_files);
+    assert_eq!(lost, ["listed.jpg", "recorded.jpg"]);
+    assert_eq!(later.state, RunState::Cancelled);
+    assert_eq!(names_of(&later.lost_files), ["listed.jpg"]);
+    assert_eq!(sooner.lost_files, []);
+}
+
 #[test]
 fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
     let root = volumes::FatVolume::ROOT;
@@ -2683,25 +3116,14 @@ fn cancelling_in_the_middle_of_a_volume_keeps_the_files_found_before() {
         card.delete(file);
     }
 
-    let session = ScanSession::new(config(1));
-    let reading = During::new(Stage::Filesystem);
-    let view = CancelOnRead {
-        inner: Cursor::new(card.into_bytes()),
-        at: files[1].plan.offset() as u64,
-        session: session.clone(),
-        stage: Arc::clone(&reading.now),
-    };
-    let medium = Medium::new(vec![view], 1024 * 1024).expect("medium");
-    let mut sink = Collector::new();
-    let report = session.start(medium, &mut sink, &reading);
+    let (artifacts, report) = scan_cancelled_at(files[1].plan.offset(), card.into_bytes());
 
     // The smallest is looked at first, and the largest not at all.
-    let report = report.expect("scan");
-    assert_eq!(report.state, RunState::Cancelled);
-    let artifacts = sink.artifacts().iter();
-    let names: Vec<_> = artifacts.map(|file| file.finding.name.as_deref()).collect();
+    let names = artifacts.iter().map(|file| file.finding.name.as_deref());
+    let names: Vec<_> = names.collect();
     assert_eq!(names, [Some("photo 1.jpg"), Some("photo 2.jpg")]);
     assert_eq!(report.coverage.metadata_unconfirmed, 0);
+    assert_eq!(report.lost_files, [], "nobody looked for the last one");
 }
 
 #[test]

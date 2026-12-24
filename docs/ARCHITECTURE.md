@@ -53,13 +53,17 @@ other: the `argos` program joins them.
    in `manifest.json`
    ([manifest.rs](../crates/argos_engine/src/manifest.rs)). A balance there says
    what every byte of the disk is. The JPEG data in it that belongs to nothing
-   is what can be left of pictures that did not come back.
+   is what can be left of pictures that did not come back. An inventory lists
+   which ones these are, by the folder they were in: file systems name far more
+   files than they left the bytes of
+   ([inventory.rs](../crates/argos_engine/src/pipeline/inventory.rs)).
 
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. Their code is beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
 in `sweep.rs`, the file systems in `filesystem.rs`, `orphans.rs` and
-`election.rs`, and the others in `reassembly.rs` and `output.rs`.
+`election.rs`, and the others in `reassembly.rs`, `output.rs` and
+`inventory.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
@@ -139,3 +143,10 @@ container number their folders alike, and a number that two gave names neither.
 A logical volume of LVM looks like one that an earlier format left, because
 nothing reads what describes it. The pictures that it still has are reported as
 well, with their names.
+
+`argos report --lost` lists the pictures that file systems name and that did not
+come back. It does not know whether one of that name and size exists today in
+another place. And not every name is found. ext4 keeps names apart from the
+files, and one whose file is gone too is not listed. Nor are those of a btrfs
+volume without its map, and of a small NTFS folder, whose list lies in its own
+record.

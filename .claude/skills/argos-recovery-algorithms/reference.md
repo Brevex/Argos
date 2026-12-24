@@ -231,6 +231,35 @@ a person from the thousands of pictures that come with a system.
   this volume. One of exFAT does not state where it lies, and lists no picture to prove it when all it
   has is folders. So after a quick format the path begins below it.
 
+## Spec: the pictures that did not come back
+
+File systems remember far more files than they left the bytes of. The manifest lists the pictures and
+films among them, folder by folder, with their size and times. It says which ones to look for
+elsewhere, and that a disk that gave nothing back had something. It claims no extent for any of them.
+
+- **Which files are noted**: those with the name of a picture or a film and with content, of formats
+  that this tool does not recover as well.
+  - What is gone of every volume, by the rules above.
+  - The orphaned records of NTFS whose volume stays unknown.
+  - What an NTFS index lists and no record that was read is of. A record is of the file when it has the
+    number and the creation time that the entry states. An entry that lost its number is of a known file
+    when a record, or another entry, has its creation time. All records are read before that is asked.
+  - What the FAT and exFAT folders list that lie in no volume that was found.
+- **A file of today can hold the image of a disk**, whose files are not lost. When the anchor of a
+  volume lies in one, only what was deleted from that volume is noted. A record, an index or a folder
+  in there says nothing.
+- **A name and a size are one file**, whatever its folder and the case of its letters. Several places
+  tell of the same file, and people keep a photograph in several folders. The longest path from a root
+  says most, then the longest of the others, then the latest times.
+- **What came back is struck off** by its name and its size: each file that a finding is of, also when
+  it is not whole, is under the size floor, or has the content of another. Several names of one image
+  come back as one, so those of whole ones are struck off before findings are merged. Those of broken
+  ones wait, because the merge can say that the bytes there are another file's.
+- What one of them held can still be among the images without a name.
+- A run that was cancelled lists only the files that it had looked for.
+- **Not known**: whether a picture of that name and size exists today in another place.
+- **Bounds**: `MAX_NOTED` files. Of more than these the report says that some were left out.
+
 ## Spec: NTFS deleted-file recovery
 
 - **Finding the volume.** The boot sector has a copy behind the last sector the volume counts, and
@@ -301,8 +330,7 @@ a person from the thousands of pictures that come with a system.
     it at 2,048. So all that it lies in are asked, and the one with most is taken.
   - A record that says what size its clusters have was in no volume with others.
   - What a record holds itself is there by any volume, and proves none.
-  - A picture whose volume stays unknown is a lost file in the manifest, with its runs and without
-    extents.
+  - One whose volume stays unknown gives no extents. Its picture is among those that did not come back.
 - **Where a volume began of which only orphans are left** is told by their votes, as above. The space
   that a file was allotted, by the number of its clusters, says how large these are, and only a file in
   one run has a vote. The orphans that are left are then tried in that volume as in any other.
@@ -312,8 +340,10 @@ a person from the thousands of pictures that come with a system.
   out of the record. An entry names the file whose record it numbers, when both have the same
   creation time: a record has one file after another. An orphaned record gets its name like any other,
   and with it can show where a volume began. An entry whose number is gone names the one file that
-  came back without a name and has its times and its size, and no file when there are two. A file that
-  has a name keeps it. The one that gets a name gets the folder of that index with it.
+  came back without a name and has its times and its size, and no file when there are two. It counts
+  only when it was made between 1980 and 2100: other bytes read as a name too, and then as a time of
+  long ago. A file that has a name keeps it. The one that gets a name gets the folder of that index
+  with it.
 - **The change journal**, the stream `$J` of `$Extend\$UsnJrnl`, is the only place where NTFS
   records when a file was deleted. Its front is a hole, because Windows trims it, and its end is
   read. The newest deletion of a record is that of the file it describes when nothing changed the
@@ -463,12 +493,13 @@ a person from the thousands of pictures that come with a system.
   another way, and its entries would give their names to the files of others. A FAT folder is of
   this volume when it states the cluster that it lies in. Any other is when one of its files is
   proved by its length, or when most of the pictures it lists, and more than one, have an image
-  where it says that is not longer than the file and at least half as long. Until then only that
-  proof gives one of its files a place, and what never gets one is reported without.
+  where it says that is not longer than the file and at least half as long. Pictures whose first
+  cluster was given to another file do not count for that. Until then only that proof gives one of its
+  files a place, and what never gets one is reported without.
 - **Which files are gone.** Those whose entries are marked, and of a residual volume the others as
-  well. A marked entry whose first cluster is that of an existing file or folder was left by a move, or
-  its place was given away. It is not reported, unless that number is only half of one and an image
-  completes it, as below.
+  well. A marked entry with the first cluster and the size of a file that exists was left by a move. It
+  is not reported, unless that number is only half of one and an image completes it, as below. With
+  another size its place was given away: it is reported, and has none.
 - **Where the content lies**, from the first cluster on:
   - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
     table. FAT clears the chain.
