@@ -12,6 +12,7 @@
 //! its label, from bytes the sink has already taken. They come back as an
 //! [`Annotation`], and no decision here reads one (`A-TRIAGE-NOT-VERDICT`).
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek};
 use std::ops::Range;
@@ -42,11 +43,13 @@ const KEEP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Merges the findings, hashes them in medium order and hands them to
-    /// `sink`.
+    /// Merges the findings, hashes them and hands them to `sink`.
     ///
     /// One after the other, because this is the order of the manifest, and it
-    /// must not depend on how many workers the machine has.
+    /// must not depend on how many workers the machine has. Of several with the
+    /// same bytes the first is kept. So those come first that a file system
+    /// names, then those with the most evidence, and those with as much in medium
+    /// order.
     pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
         let mut findings = mem::take(&mut self.findings);
         let mut inventory = mem::take(&mut self.inventory);
@@ -62,6 +65,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         for finding in &findings {
             inventory.strike(finding);
         }
+        findings.sort_by_key(|finding| {
+            let evidence = Reverse(finding.confidence);
+            (finding.name.is_none(), evidence, finding.start())
+        });
         if inventory.is_full {
             let ceilings = &mut self.report.coverage.ceilings;
             ceilings.insert(Ceiling::Metadata);
@@ -337,8 +344,12 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
                 self.take_in(described);
             }
         }
-        triage::count_neighbours(&mut self.evidence);
-        for (row, (_, evidence)) in self.report.annotations.iter_mut().zip(&self.evidence) {
+        let rows = self.report.annotations.iter_mut().zip(self.evidence);
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_by_key(|(_, (at, _))| *at);
+        let (rows, mut evidence): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        triage::count_neighbours(&mut evidence);
+        for (row, (_, evidence)) in rows.into_iter().zip(&evidence) {
             row.same_size_neighbours = evidence.same_size_neighbours;
             row.standing = triage::standing(evidence);
         }

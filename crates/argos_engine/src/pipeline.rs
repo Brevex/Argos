@@ -10,8 +10,8 @@
 //!    the files of these come back as well.
 //! 4. **Reassembly.** What broke in validation is searched for its missing
 //!    pieces, region by region, from memory.
-//! 5. **Report.** Findings are merged, hashed in medium order and handed to the
-//!    sink, one by one, so that two runs write the same manifest.
+//! 5. **Report.** Findings are merged, hashed and handed to the sink one by one,
+//!    in an order that is theirs, so that two runs write the same manifest.
 //!
 //! One thread reads because a disk that has to seek between several is slower
 //! than any processor here.

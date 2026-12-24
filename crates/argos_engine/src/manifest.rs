@@ -120,7 +120,8 @@ impl Manifest {
 pub struct Coverage {
     /// Bytes of the medium the sweep covered.
     pub bytes_swept: u64,
-    /// Findings dropped because an identical content hash was already stored.
+    /// Findings dropped because the same bytes were found with more evidence, or
+    /// under a name.
     pub duplicates: u64,
     /// Findings whose bytes could not be read back, and so were not reported.
     pub unrecoverable: u64,

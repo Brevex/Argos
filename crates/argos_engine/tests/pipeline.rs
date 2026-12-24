@@ -223,6 +223,85 @@ fn an_image_stored_twice_is_reported_once_with_the_earlier_extent() {
 }
 
 #[test]
+fn of_several_copies_of_a_picture_the_one_with_a_name_is_kept() {
+    let jpeg = images::Jpeg::new().build();
+    let file = volumes::FilePlan::new("holiday.jpg", 4 * CHUNK, jpeg.len());
+    let file = file.with_content(jpeg.clone());
+    let disk = volumes::ntfs_volume(CHUNK * 8, &file);
+    // All that is known of a file deleted from a card is where it began, which
+    // is no more evidence than its bytes in a row are.
+    let mut card = volumes::FatVolume::fat32(4 * 1024 * 1024, 4096);
+    let photo = card.write(volumes::FatVolume::ROOT, "holiday.jpg", &jpeg);
+    card.delete(&photo);
+    let card = [vec![0; 16 * CHUNK], card.into_bytes()].concat();
+    let on_card = 16 * CHUNK + photo.plan.parts[0].0;
+
+    for (mut image, at, confidence) in [
+        (disk, 4 * CHUNK, Confidence::FsMetadata),
+        (card, on_card, Confidence::ContiguousCarve),
+    ] {
+        for copy in [2 * CHUNK, at + 2 * CHUNK] {
+            image[copy..][..jpeg.len()].copy_from_slice(&jpeg);
+        }
+
+        let (artifacts, report) = scan(&image);
+
+        let [artifact] = artifacts.as_slice() else {
+            panic!("one picture, not {artifacts:?}");
+        };
+        assert_eq!(artifact.finding.name.as_deref(), Some("holiday.jpg"));
+        assert_eq!(artifact.finding.confidence, confidence);
+        assert_eq!(artifact.finding.start().get(), at as u64);
+        assert_eq!(report.coverage.duplicates, 2);
+        assert_eq!(report.lost_files, []);
+    }
+}
+
+#[test]
+fn of_several_copies_without_a_name_the_one_with_the_most_evidence_is_kept() {
+    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let photo = images::photo_jpeg(320, 240, 0xC0FF_EE01);
+    let image = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0002)
+        .with(8 * block, &photo[..block])
+        .with(14 * block, &photo[block..])
+        .with(60 * block, &photo)
+        .into_bytes();
+
+    let (artifacts, report) = scan(&image);
+
+    let [artifact] = artifacts.as_slice() else {
+        panic!("one picture, not {artifacts:?}");
+    };
+    assert_eq!(report.coverage.reassembled, 1, "the pieces were joined too");
+    assert_eq!(report.coverage.duplicates, 1);
+    assert_eq!(artifact.finding.confidence, Confidence::ContiguousCarve);
+    assert_eq!(artifact.finding.start().get(), 60 * block as u64);
+}
+
+#[test]
+fn a_named_picture_far_behind_a_cache_is_no_entry_of_it() {
+    // The one with a name is written first, wherever it lies.
+    let picture = |seed: usize| images::photo_jpeg(64, 48, seed as u64);
+    let own = picture(8);
+    let file = volumes::FilePlan::new("holiday.jpg", 80 * CHUNK, own.len()).with_content(own);
+    let mut image = volumes::ntfs_volume(96 * CHUNK, &file);
+    for index in 0..8 {
+        let entry = picture(index);
+        image[2 * CHUNK + index * 4096..][..entry.len()].copy_from_slice(&entry);
+    }
+
+    let (artifacts, report) = scan(&image);
+
+    let rows = artifacts.iter().zip(&report.annotations);
+    let around: Vec<_> = rows
+        .map(|(artifact, row)| (artifact.finding.name.is_some(), row.same_size_neighbours))
+        .collect();
+    let mut expected = vec![(false, Some(8)); 9];
+    expected[0] = (true, None);
+    assert_eq!(around, expected);
+}
+
+#[test]
 fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
     let jpeg = images::Jpeg::new().build();
     let file =

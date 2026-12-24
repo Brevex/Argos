@@ -1157,6 +1157,9 @@ proves that join by itself, so the pieces are found one after the other and noth
 - Where a file system gave an image back whole, carving reports no other from the same start: what
   lies behind the first piece of a fragmented file is another file, and may decode to an end by
   chance.
+- A picture that lies on the medium several times is reported once. The copy that a file system names
+  is kept, or its name, its folder and its dates would be lost with it. Of several with a name, or of
+  several without, it is the one of the highest tier, and of those the first on the medium.
 - **A finding ends before the first byte of it, in the order of the file, that the medium refused.**
   What lies in front of that is the beginning of the picture. Its tier is `PartialOrThumbnail`, and
   it states how long the whole is when that is known. Damage is recorded in spans of
