@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
-    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, Stage, unix_seconds,
+    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Stage, unix_seconds,
 };
+use crate::fs::Volume;
 use crate::fs::ntfs::Census;
-use crate::fs::{LostFile, Volume};
 use crate::store::{Folder, ReportError};
 use crate::triage::{Annotation, Decision, Standing, TriageLabel};
 
@@ -365,6 +365,14 @@ pub struct ArtifactRecord {
     /// cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_object: Option<u64>,
+    /// The file that this probably was, when no file system names it: one that did
+    /// not come back, as long as this to the byte, and last written when this says
+    /// that it was taken or changed.
+    ///
+    /// It is a deduction. No metadata leads from that file to these bytes, so
+    /// nothing of it is in the fields above (`A-CONFIDENCE-HONEST`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probable_file: Option<LostFile>,
     /// For embedded thumbnails, the source offset of the parent candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_offset: Option<u64>,
@@ -422,6 +430,7 @@ impl ArtifactRecord {
             sha256,
             pixels,
             capture,
+            probable_file,
         } = *artifact;
         let (width, height) = pixels.unzip();
         let (declared_width, declared_height) = capture.pixels.unzip();
@@ -450,6 +459,7 @@ impl ArtifactRecord {
             recovered_name: finding.name.as_deref().map(str::to_owned),
             recovered_folder: finding.folder.as_deref().map(str::to_owned),
             source_object: finding.source_object,
+            probable_file: probable_file.cloned(),
             parent_offset: finding.parent.map(ByteOffset::get),
             sha256,
             triage_label: None,

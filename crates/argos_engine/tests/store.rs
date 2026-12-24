@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    Stage, Timestamps,
+    LostFile, Stage, Timestamps,
 };
-use argos_engine::fs::{FsKind, LostFile, Origin, Volume};
+use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
 use argos_engine::store::{Folder, Store};
 use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
@@ -41,6 +41,7 @@ fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
         sha256,
         pixels: None,
         capture: &NO_CAPTURE,
+        probable_file: None,
     }
 }
 
@@ -162,6 +163,52 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["artifacts"][0]["extents"][0]["offset"], 99);
     assert_eq!(json["artifacts"][0]["extents"][1]["offset"], 512);
     assert_eq!(json["artifacts"][0]["extents"][1]["length"], 2);
+}
+
+#[test]
+fn the_file_that_an_artifact_probably_was_is_told_from_the_one_it_is() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_in(dir.path());
+    let found = finding(&[(1234, 3)]);
+    let file = LostFile {
+        name: "beach.jpg".into(),
+        folder: Some("/Trips/2008".into()),
+        size: 3,
+        timestamps: Timestamps {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(1_215_876_800)),
+            ..Timestamps::default()
+        },
+        source_object: Some(81_920),
+    };
+    let deduced = Artifact {
+        probable_file: Some(&file),
+        ..artifact(&found, digest(b"abc"))
+    };
+    for (artifact, bytes) in [
+        (deduced, b"abc"),
+        (artifact(&found, digest(b"xyz")), b"xyz"),
+    ] {
+        let mut bytes = Cursor::new(bytes.to_vec());
+        store.accept(&artifact, &mut bytes).expect("save artifact");
+    }
+    store
+        .finish("9.9.9", "fixture.img", None)
+        .expect("manifest");
+
+    let text = std::fs::read(dir.path().join("manifest.json")).expect("manifest file");
+    let json: serde_json::Value = serde_json::from_slice(&text).expect("valid json");
+    let [with, without] = [0, 1].map(|index| &json["artifacts"][index]);
+    let expected = serde_json::json!({
+        "name": "beach.jpg", "folder": "/Trips/2008", "size": 3,
+        "modified_unix": 1_215_876_800, "source_object": 81_920
+    });
+    assert_eq!(with["probable_file"], expected);
+    for field in ["recovered_name", "recovered_folder", "modified_unix"] {
+        assert_eq!(with.get(field), None, "{field}");
+    }
+    assert_eq!(without.get("probable_file"), None);
+    let manifest = Manifest::read(dir.path()).expect("read it");
+    assert_eq!(manifest.artifacts[0].probable_file, Some(file));
 }
 
 #[test]

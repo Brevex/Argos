@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::ScanError;
 use crate::carve::blocks::Surface;
 use crate::carve::reassemble::Broken;
-use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
+use crate::finding::{ArtifactSink, ByteRange, Finding, LostFile, Spans, Stage};
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
 mod election;
@@ -70,14 +70,14 @@ impl<V> Run<'_, V> {
 
 /// Runs every configured stage over `medium`.
 ///
-/// Given `broken`, the fragmentation points an earlier run located, the stages
-/// that locate them are skipped. A scan of a large medium spends hours on
-/// those.
+/// Given what an `earlier` run left, the fragmentation points it located and the
+/// files that did not come back, the stages that find these are skipped. A scan of
+/// a large medium spends hours on them.
 pub(crate) fn run<V, S>(
     config: &ScanConfig,
     control: &Control,
     medium: Medium<V>,
-    broken: Option<&[Broken]>,
+    earlier: Option<(&[Broken], &[LostFile])>,
     sink: &mut S,
     progress: &dyn ProgressSink,
 ) -> Result<ScanReport, ScanError>
@@ -98,8 +98,9 @@ where
         report: ScanReport::default(),
         findings: Vec::new(),
     };
-    if let Some(broken) = broken {
+    if let Some((broken, lost)) = earlier {
         run.report.fragmentation = broken.to_vec();
+        run.inventory = Inventory::of(lost);
     } else {
         let swept = run.sweep();
         let stages = config.stages;

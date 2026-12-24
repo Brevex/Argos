@@ -9,7 +9,7 @@ use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding};
+use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile};
 use crate::session::{ProgressSink, ScanEvent};
 
 /// One artifact as a [`Collector`] received it: provenance plus the bytes.
@@ -21,6 +21,8 @@ pub struct Collected {
     pub sha256: Digest,
     /// What the picture records about itself and its camera.
     pub capture: Capture,
+    /// The file that it probably was.
+    pub probable_file: Option<LostFile>,
     /// The bytes the sink was handed.
     pub bytes: Vec<u8>,
 }
@@ -33,6 +35,7 @@ impl std::fmt::Debug for Collected {
             .field("finding", &self.finding)
             .field("sha256", &self.sha256)
             .field("capture", &self.capture)
+            .field("probable_file", &self.probable_file)
             .field("bytes", &format_args!("{} bytes", self.bytes.len()))
             .finish()
     }
@@ -82,6 +85,7 @@ impl ArtifactSink for Collector {
             finding: artifact.finding.clone(),
             sha256: artifact.sha256,
             capture: artifact.capture.clone(),
+            probable_file: artifact.probable_file.cloned(),
             bytes: collected,
         });
         Ok(())

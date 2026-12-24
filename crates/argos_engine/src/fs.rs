@@ -236,43 +236,6 @@ impl fmt::Debug for KnownFile {
     }
 }
 
-/// A picture or a film that was on the medium and that nothing brought back under
-/// its name.
-///
-/// It says that the file existed, and nothing about any bytes
-/// (`A-CONFIDENCE-HONEST`). `Debug` redacts what that of [`KnownFile`] does.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LostFile {
-    /// File name. The first manifests that had such files left it out of one
-    /// whose record had none, which is then empty here.
-    #[serde(default)]
-    pub name: String,
-    /// The folder it was in, as [`KnownFile::folder`] says it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder: Option<Arc<str>>,
-    /// File size in bytes.
-    pub size: u64,
-    /// When it was made, last written and deleted.
-    #[serde(flatten)]
-    pub timestamps: Timestamps,
-    /// What it is known from: where its MFT record, its entry in an index or the
-    /// folder that listed it lay, its inode number or its first cluster.
-    #[serde(default, alias = "record_at", skip_serializing_if = "Option::is_none")]
-    pub source_object: Option<u64>,
-}
-
-impl fmt::Debug for LostFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LostFile")
-            .field("name", &"<redacted>")
-            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
-            .field("size", &self.size)
-            .field("timestamps", &self.timestamps)
-            .field("source_object", &self.source_object)
-            .finish()
-    }
-}
-
 /// How the names of pictures end, and in the last row those of films. It is more
 /// than this tool brings back: that a picture was there is worth knowing even when
 /// its bytes are not found.

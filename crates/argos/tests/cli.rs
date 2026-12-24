@@ -10,9 +10,9 @@ use std::process::{Command, Output, Stdio};
 
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
-    Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
+    Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
 };
-use argos_engine::fixture::volumes::{NtfsRecord, NtfsVolume};
+use argos_engine::fixture::volumes::{NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_indx, ntfs_name};
 use argos_engine::triage::RULES_VERSION;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -495,6 +495,53 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     let record = &artifacts(&manifest)[0];
     assert_eq!(record["confidence"], "reassembled");
     assert_eq!(record["extents"].as_array().map(Vec::len), Some(2));
+}
+
+/// The scan knew the name of the photograph and had none for these pieces, and
+/// the search that puts them together reads no file system.
+#[test]
+fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
+    // An index has it as written at 12:26:40 in UTC.
+    let photograph = Camera::COMPACT.picture(640, 480, "2019:08:11 09:26:35", 0x5E56);
+    let listed = ntfs_name("beach.jpg", NTFS_CREATED, photograph.len() as u64);
+    let pieces = [8 * BLOCK, 60 * BLOCK];
+    let layout = fragmented(512 * BLOCK, &photograph, &pieces, BLOCK);
+    let case = Case::of(
+        Disk::filled(layout.disk.len())
+            .with(0, &layout.disk)
+            .with(200 * BLOCK, &ntfs_indx(&[(900, listed)], &[])),
+    );
+
+    run(&mut case.scan_above("4000", "first"));
+    let first = manifest_of(&case.at("first"));
+    let lost = first["lost_files"].as_array().expect("a list");
+    assert_eq!(lost.len(), 1);
+    assert!(
+        artifacts(&first)
+            .iter()
+            .all(|found| found.get("probable_file").is_none())
+    );
+
+    let mut again = argos("reassemble");
+    again.arg("--from").arg(case.at("first")).arg(case.image());
+    again.arg("--out").arg(case.at("second"));
+    run(again.args(["--min-long-side", "0"]));
+
+    let second = manifest_of(&case.at("second"));
+    let [found] = artifacts(&second) else {
+        panic!("one photograph, not {second}");
+    };
+    assert_eq!(found["probable_file"], lost[0]);
+    assert_eq!(found["probable_file"]["name"], "beach.jpg");
+    assert_eq!(
+        found.get("recovered_name"),
+        None,
+        "nothing says so for sure"
+    );
+    assert_eq!(second.get("lost_files"), None);
+
+    let (printed, _) = run(argos("report").arg(case.at("second")));
+    assert!(printed.contains("  probably /beach.jpg"), "{printed}");
 }
 
 /// During a scan or without one, and never among the files the medium held.

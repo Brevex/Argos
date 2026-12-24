@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::slice;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, LostFile, Spans, Timestamps};
 use argos_engine::fixture::images::{Disk, photo_jpeg};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, APFS_CREATED, APFS_DATA_AT, APFS_VOLUME, APFS_WRITTEN, ApfsContainer, ApfsExtent,
@@ -33,7 +33,7 @@ use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Clue, Fat};
 use argos_engine::fs::ntfs::{self, Folders, Ntfs, Orphan, Reference};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
-use argos_engine::fs::{Files, FsKind, KnownFile, Layout, LostFile, Origin, Volume};
+use argos_engine::fs::{Files, FsKind, KnownFile, Layout, Origin, Volume};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {

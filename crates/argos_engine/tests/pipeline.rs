@@ -12,9 +12,11 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+use argos_engine::finding::{
+    ByteOffset, ByteRange, Confidence, Finding, Format, LostFile, Spans, Stage,
+};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
-use argos_engine::fs::{FsKind, LostFile, Origin};
+use argos_engine::fs::{FsKind, Origin};
 use argos_engine::manifest::{Balance, Ceiling, Coverage};
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
@@ -955,6 +957,50 @@ fn a_picture_under_the_size_floor_is_not_called_lost() {
 
     assert_eq!(report.coverage.omitted_assets, 1);
     assert_eq!(report.lost_files, []);
+}
+
+/// An index keeps the name, the size and the times of a file, and not its place.
+/// The image that it was comes back by its signature.
+#[test]
+fn a_picture_without_a_name_is_probably_the_file_of_its_size_and_date() {
+    // The index says that all were written at 12:26:40 in UTC. Where the camera
+    // was it was three hours earlier, and it took five seconds.
+    let photo = |taken, seed| images::Camera::COMPACT.picture(320, 240, taken, seed);
+    let photos = [
+        ("beach.jpg", photo("2019:08:11 09:26:35", 1)),
+        ("other day.jpg", photo("2019:08:10 09:31:35", 2)),
+        ("undated.jpg", images::photo_jpeg(320, 240, 3)),
+    ];
+    let mut volume = volumes::NtfsVolume::new(CHUNK * 16);
+    let entries = (900..).zip(&photos).map(|(record, (name, photo))| {
+        let size = photo.len() as u64;
+        (
+            record,
+            volumes::ntfs_name(name, volumes::NTFS_CREATED + 1, size),
+        )
+    });
+    volume.write(20, &volumes::ntfs_indx(&entries.collect::<Vec<_>>(), &[]));
+    for ((_, photo), cluster) in photos.iter().zip([40, 80, 120]) {
+        volume.write(cluster, photo);
+    }
+
+    let (artifacts, report) = scan(&volume.into_bytes());
+
+    for (name, photo) in &photos {
+        let is_it = |artifact: &&Collected| artifact.bytes == *photo;
+        let artifact = artifacts.iter().find(is_it).expect(name);
+        // Nothing leads from the entry to these bytes, and none of it is taken
+        // for what is known of them.
+        assert_eq!(artifact.finding.name, None);
+        assert!(artifact.finding.timestamps.is_empty());
+        let file = artifact.probable_file.as_ref();
+        let file = file.map(|file| (&*file.name, file.folder.as_deref(), file.size));
+        let is_its = *name == "beach.jpg";
+        let expected = is_its.then_some((*name, Some("/"), photo.len() as u64));
+        assert_eq!(file, expected, "{name}");
+    }
+    let lost = names_of(&report.lost_files);
+    assert_eq!(lost, ["other day.jpg", "undated.jpg"]);
 }
 
 /// The record of a file goes to the next one, and its clusters as well. The index

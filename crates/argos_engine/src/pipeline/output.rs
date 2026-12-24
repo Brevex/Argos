@@ -22,6 +22,7 @@ use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
 use super::Run;
+use super::inventory::Inventory;
 use crate::ScanError;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
@@ -73,7 +74,6 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let ceilings = &mut self.report.coverage.ceilings;
             ceilings.insert(Ceiling::Metadata);
         }
-        self.report.lost_files = inventory.into_lost_files();
 
         // Cancelling means to stop searching and write what was found, which on
         // a large medium took hours. A second request, made while the writing
@@ -105,6 +105,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 sink,
                 progress: self.progress,
                 report: &mut self.report,
+                inventory: &mut inventory,
                 min_long_side: config.min_long_side,
                 jobs: wanted.then_some(jobs),
                 described,
@@ -134,6 +135,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             Ok::<_, ScanError>(writer.finish())
         })?;
         self.report.coverage.balance = self.balance(&recovered);
+        self.report.lost_files = inventory.into_lost_files();
 
         if config.triage {
             let rows = &self.report.annotations;
@@ -191,6 +193,8 @@ struct Writer<'a, V, S> {
     sink: &'a mut S,
     progress: &'a dyn ProgressSink,
     report: &'a mut ScanReport,
+    /// What says which file an image without a name was.
+    inventory: &'a mut Inventory,
     min_long_side: u32,
     /// Stored artifacts on their way to be described, if anybody asked for
     /// that.
@@ -251,11 +255,13 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         } else {
             (None, Capture::default())
         };
+        let probable_file = self.inventory.probable(finding, &capture);
         let artifact = Artifact {
             finding,
             sha256,
             pixels,
             capture: &capture,
+            probable_file: probable_file.as_ref(),
         };
         // Settled before anything is written. What is left out is recorded with
         // its extents, and a scan with a lower floor finds the same bytes.

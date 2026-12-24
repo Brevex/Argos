@@ -30,7 +30,7 @@ use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::{DeviceClass, Source};
 use argos_engine::carve::graft::{self, Grafted, Reference};
 use argos_engine::carve::reassemble::Broken;
-use argos_engine::finding::{ByteRange, Stage};
+use argos_engine::finding::{ByteRange, LostFile, Stage};
 use argos_engine::fs::Origin;
 use argos_engine::store::{self, Folder, Owner, ReportError, Store};
 use argos_engine::{
@@ -51,9 +51,19 @@ pub struct Request {
     /// A photograph from the same batch as what is missing, whose header is
     /// lent to fragments that have none once the scan is done.
     pub reference: Option<PathBuf>,
-    /// Fragmentation points an earlier scan recorded, to search again without
-    /// sweeping the medium: locating them is what a scan spends its hours on.
-    pub resume_from: Option<Vec<Broken>>,
+    /// What an earlier scan recorded, to search again without sweeping the
+    /// medium: finding that is what a scan spends its hours on.
+    pub resume_from: Option<Earlier>,
+}
+
+/// What a scan leaves for a later search to go on from.
+#[derive(Debug)]
+pub struct Earlier {
+    /// Where images break off.
+    pub broken: Vec<Broken>,
+    /// The files that did not come back, which an image that is put together
+    /// later can be.
+    pub lost_files: Vec<LostFile>,
 }
 
 /// How long reassembly may search, from the seconds a person chose. Zero is no
@@ -76,7 +86,7 @@ pub struct Scan {
     store: Store,
     log: ScanLog,
     graft: Option<Graft>,
-    resume_from: Option<Vec<Broken>>,
+    resume_from: Option<Earlier>,
 }
 
 /// What became of a scan.
@@ -178,7 +188,9 @@ impl Scan {
             log: &log,
         };
         let outcome = match &resume_from {
-            Some(broken) => session.reassemble(medium, broken, &mut store, progress),
+            Some(Earlier { broken, lost_files }) => {
+                session.reassemble(medium, broken, lost_files, &mut store, progress)
+            }
             None => session.start(medium, &mut store, progress),
         };
         let manifest = write_manifest(store, outcome.as_ref().ok(), &description, progress)?;

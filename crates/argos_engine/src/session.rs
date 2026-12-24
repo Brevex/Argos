@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
 use crate::carve::reassemble::Broken;
-use crate::finding::{ArtifactSink, ByteOffset, ByteRange, Stage};
-use crate::fs::{LostFile, Volume};
+use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
+use crate::fs::Volume;
 use crate::manifest::{Coverage, TriageRun};
 use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
@@ -439,6 +439,9 @@ impl ScanSession {
     /// medium is still read: every extent reported is fetched and hashed, so
     /// the wrong disk gives nothing.
     ///
+    /// `lost_files` are those that the earlier run listed. An image that is put
+    /// together now can be one of them.
+    ///
     /// # Errors
     ///
     /// Fails on the same terms as [`ScanSession::start`].
@@ -446,6 +449,7 @@ impl ScanSession {
         &self,
         medium: Medium<V>,
         broken: &[Broken],
+        lost_files: &[LostFile],
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -453,13 +457,13 @@ impl ScanSession {
         V: Read + Seek + Send,
         S: ArtifactSink,
     {
-        self.run(medium, Some(broken), sink, progress)
+        self.run(medium, Some((broken, lost_files)), sink, progress)
     }
 
     fn run<V, S>(
         &self,
         medium: Medium<V>,
-        broken: Option<&[Broken]>,
+        earlier: Option<(&[Broken], &[LostFile])>,
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -472,7 +476,7 @@ impl ScanSession {
         progress.emit(ScanEvent::StateChanged {
             state: RunState::Running,
         });
-        let outcome = pipeline::run(config, control, medium, broken, sink, progress);
+        let outcome = pipeline::run(config, control, medium, earlier, sink, progress);
         let state = control.end();
         // A run that failed neither finished nor was cancelled. The error says
         // so.

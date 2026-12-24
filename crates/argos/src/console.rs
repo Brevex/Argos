@@ -21,8 +21,8 @@ use argos_device::acquire::{Progress, Report};
 use argos_device::disks::{self, NodeKind};
 use argos_device::{SectorRange, TrimState};
 use argos_engine::carve::graft::Grafted;
-use argos_engine::finding::{ByteRange, unix_seconds};
-use argos_engine::fs::{FsKind, LostFile, Origin, Volume};
+use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
+use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Balance, Ceiling, Coverage, Manifest, TriageStatus};
 use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
@@ -549,6 +549,9 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         }
         if let Some(name) = &record.recovered_name {
             print!("  was {}", path(record.recovered_folder.as_deref(), name));
+        }
+        if let Some(file) = &record.probable_file {
+            print!("  probably {}", path(file.folder.as_deref(), &file.name));
         }
         if let Some(deleted) = record.deleted_unix {
             print!("  deleted {}", day(deleted));

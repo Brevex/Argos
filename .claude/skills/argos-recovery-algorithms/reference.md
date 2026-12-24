@@ -265,12 +265,44 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
 - **What a volume of today has is not lost.** People put their photographs back after a format, and
   every Windows brings the same pictures. So every picture and film that one lists is left out, by its
   name and its size.
-- What one of them held can still be among the images without a name.
+- What one of them held can still be among the images without a name. When one of these agrees with it
+  in size and date, it is probably that file, as the next part says, and the file is not listed.
 - A run that was cancelled lists only the files that it had looked for.
 - **Not known**: whether a picture of that name and size exists on another disk, or in a volume of
   today that nothing here reads.
 - **Bounds**: `MAX_NOTED` files, and as many that are there today. Of more than these the report says
   that some were left out.
+
+## Spec: the file that an image without a name was
+
+An image that is found by its signature has no name. A list of a file system can still have the file
+that it was, and nothing that leads from there to the bytes. The manifest then gives the file beside
+the image, as the one that it probably was, and the report says so.
+
+- **Which images**: the whole ones without a name, put together from pieces or not. A part has not the
+  length of its file, and an embedded thumbnail is none.
+- **Which files**: the pictures that were noted, as above, with a name of the format of the image. One
+  that a volume of today has, or that came back under its name, can be copied elsewhere and counts.
+- **What has to agree**:
+  - The size, to the byte.
+  - The time at which the file was last written, with the one at which the image says that it was taken
+    (`DateTimeOriginal`) or changed (`DateTime`). An inode or a record that has lost its name states a
+    time of its own, which serves as well.
+- **Two clocks.** A camera states the time of its clock and not in which zone that is, and so does FAT.
+  So the times may be a whole number of quarters of an hour apart, up to `FARTHEST_ZONE`. Beyond that
+  the file can be up to `TO_WRITE` later, because a camera has not written it yet when it takes the
+  picture, or up to `CLOCK_STEP` earlier, because FAT keeps one second in two.
+- **How often it is wrong.** Of photographs of 1.5 to 4.5 MB, two in ten million pairs have the same
+  size. With ten thousand images without a name, and as many files of others that did not come back,
+  that makes some twenty wrong pairs on a disk. The time leaves one wrong pair on eighty such disks,
+  when they were taken on three hundred days of ten years. So the size alone is not enough, and an
+  image that states no date gets no file.
+- **Several files that agree** have one size and one time, so they are copies of each other. The one
+  whose folder says most is given, and none of them is listed as lost.
+- **It is a deduction and stays one** (`A-CONFIDENCE-HONEST`). It is no name of the image, its times are
+  not those of the image, and neither its tier nor which of several copies is kept depends on it.
+- **A search that goes on from an earlier run** reads no file system. It takes the files that this run
+  listed as lost, and an image that it puts together can be one of them.
 
 ## Spec: NTFS deleted-file recovery
 

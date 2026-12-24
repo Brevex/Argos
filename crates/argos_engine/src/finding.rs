@@ -1,10 +1,11 @@
 //! What a recovered image is, where it lies on the medium, and how it is told.
 //!
 //! The vocabulary of the engine: positions in bytes, formats, evidence tiers,
-//! digests, and the two records made of them. A [`Finding`] is a claim about
+//! digests, and the three records made of them. A [`Finding`] is a claim about
 //! bytes on the medium, by whichever stage found it. An [`Artifact`] is that
 //! claim once the bytes were read back and hashed, on its way to an
-//! [`ArtifactSink`].
+//! [`ArtifactSink`]. A [`LostFile`] is one that was there, and of which nobody
+//! knows the bytes.
 //!
 //! This module uses nothing else of the engine, so that the readers of
 //! filesystems, the carvers and the triage share it without knowing one
@@ -513,6 +514,26 @@ pub fn unix_seconds(at: SystemTime) -> i64 {
     }
 }
 
+/// Days from the beginning of 1970 to one of the Gregorian calendar. `None` for
+/// one before that, and for a month or a day that no calendar has.
+///
+/// It is `days_from_civil` of Howard Hinnant's *chrono-Compatible Low-Level Date
+/// Algorithms*: a year begins in March, so that a leap day comes last.
+pub(crate) fn days_to(year: u16, month: u16, day: u16) -> Option<u64> {
+    /// Days in 400 years, and those from the first of March of year 0 to 1970.
+    const ERA: u64 = 146_097;
+    const TO_1970: u64 = 719_468;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (year, month, day) = (u64::from(year), u64::from(month), u64::from(day));
+    let year = year.checked_sub(u64::from(month <= 2))?;
+    let (era, year_of_era) = (year / 400, year % 400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    (era * ERA + day_of_era).checked_sub(TO_1970)
+}
+
 /// A recorded time as [`unix_seconds`] states it.
 pub(crate) mod unix {
     use std::time::{Duration, SystemTime};
@@ -871,6 +892,44 @@ impl fmt::Debug for Finding {
     }
 }
 
+/// A picture or a film that was on the medium and that nothing brought back under
+/// its name.
+///
+/// It says that the file existed, and nothing about any bytes
+/// (`A-CONFIDENCE-HONEST`). `Debug` hides its name and its folder
+/// (`A-NO-CONTENT-IN-LOGS`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostFile {
+    /// File name. The first manifests that had such files left it out of one
+    /// whose record had none, which is then empty here.
+    #[serde(default)]
+    pub name: String,
+    /// The folder it was in, as [`Finding::folder`] says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Arc<str>>,
+    /// File size in bytes.
+    pub size: u64,
+    /// When it was made, last written and deleted.
+    #[serde(flatten)]
+    pub timestamps: Timestamps,
+    /// What it is known from: where its MFT record, its entry in an index or the
+    /// folder that listed it lay, its inode number or its first cluster.
+    #[serde(default, alias = "record_at", skip_serializing_if = "Option::is_none")]
+    pub source_object: Option<u64>,
+}
+
+impl fmt::Debug for LostFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LostFile")
+            .field("name", &"<redacted>")
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
+            .field("size", &self.size)
+            .field("timestamps", &self.timestamps)
+            .field("source_object", &self.source_object)
+            .finish()
+    }
+}
+
 /// Whether a picture of `pixels` is at least `floor` on its long side. One of
 /// unknown size is not known to be small and clears every floor.
 pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
@@ -891,6 +950,10 @@ pub struct Artifact<'a> {
     pub pixels: Option<(u32, u32)>,
     /// What the picture records about itself and the camera that made it.
     pub capture: &'a Capture,
+    /// The file that this probably was, when no file system names it. A
+    /// deduction from its size and its dates, and no evidence of what the bytes
+    /// are (`A-CONFIDENCE-HONEST`).
+    pub probable_file: Option<&'a LostFile>,
 }
 
 /// Receives validated artifacts and decides where their bytes land.
@@ -1073,8 +1136,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate, join_runs,
-        push_joined,
+        ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate, days_to,
+        join_runs, push_joined,
     };
 
     /// Merges findings the way a scan does.
@@ -1090,6 +1153,38 @@ mod tests {
             .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
             .collect();
         Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
+    }
+
+    #[test]
+    fn a_day_of_the_calendar_is_counted_from_1970() {
+        let mut days = 0;
+        // After four hundred years the same days come again.
+        for year in 1970_u16..2370 {
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let february = if is_leap { 29 } else { 28 };
+            let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (month, length) in (1..).zip(lengths) {
+                for day in 1..=length {
+                    assert_eq!(
+                        days_to(year, month, day),
+                        Some(days),
+                        "{year}-{month}-{day}"
+                    );
+                    days += 1;
+                }
+            }
+        }
+        let none = [
+            (1969, 12, 31),
+            (0, 1, 1),
+            (2008, 0, 1),
+            (2008, 13, 1),
+            (2008, 1, 0),
+            (2008, 1, 32),
+        ];
+        for (year, month, day) in none {
+            assert_eq!(days_to(year, month, day), None, "{year}-{month}-{day}");
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ use super::{
     Files, FsKind, KnownFile, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
     read_at, read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, days_to};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -1817,17 +1817,7 @@ fn is_set(entries: &[Entry]) -> bool {
 /// its top bit is set. exFAT states it. FAT does not, and its times are taken as
 /// UTC.
 fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime> {
-    let (month, day) = (u64::from((date >> 5) & 0x0F), u64::from(date & 0x1F));
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days in the proleptic Gregorian calendar, by years that begin in March so
-    // that a leap day comes last.
-    let year = 1980 + u64::from(date >> 9) - u64::from(month <= 2);
-    let (era, year_of_era) = (year / 400, year % 400);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era;
+    let days = days_to(1980 + (date >> 9), (date >> 5) & 0x0F, date & 0x1F)?;
     let seconds = u64::from(time >> 11) * 3600
         + u64::from((time >> 5) & 0x3F) * 60
         + u64::from(time & 0x1F) * 2;
@@ -1836,7 +1826,6 @@ fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime
         0 => 0,
         _ => i64::from((zone << 1).cast_signed() >> 1) * 15 * 60,
     };
-    // 719,468 days lie between 0000-03-01 and 1970-01-01.
-    let since_epoch = ((days - 719_468) * 86_400 + seconds).checked_add_signed(-ahead)?;
+    let since_epoch = (days * 86_400 + seconds).checked_add_signed(-ahead)?;
     unix_time(Duration::from_secs(since_epoch) + Duration::from_millis(10) * u32::from(hundredths))
 }
