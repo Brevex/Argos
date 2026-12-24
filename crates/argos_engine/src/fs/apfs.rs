@@ -21,11 +21,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::mem;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
     DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Origin,
-    Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
+    Paths, Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_joined};
 
@@ -63,6 +64,13 @@ const MAX_STARTS: usize = 1 << 16;
 /// Kinds of record in a tree of files.
 const INODE: u64 = 3;
 const EXTENT: u64 = 8;
+
+/// What the mode of an inode says of a folder, and the bits that say it.
+const MODE_FORMAT: u16 = 0xF000;
+const MODE_FOLDER: u16 = 0x4000;
+
+/// The number of the uppermost folder of every volume.
+const ROOT_FOLDER: u64 = 2;
 
 /// The checksum an object carries of what follows it: Fletcher's of 64 bits,
 /// over words of 32. It is the two words that bring both of its sums to zero.
@@ -548,8 +556,13 @@ impl Apfs {
         }
     }
 
-    /// What the trees of today have.
-    fn existing<R: Read + Seek>(&self, src: &mut R, nodes: &mut Nodes) -> Existing {
+    /// What the trees of today have. The `folders` they name are added.
+    fn existing<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        nodes: &mut Nodes,
+        folders: &mut Folders,
+    ) -> Existing {
         let mut existing = Existing::default();
         // A number is followed once, so a cycle ends (`A-UNTRUSTED-ONDISK`).
         let roots = mem::take(&mut nodes.roots).into_iter();
@@ -574,6 +587,7 @@ impl Apfs {
                     next.extend(children.filter_map(|child| nodes.todays.remove(&child)));
                     return;
                 }
+                folders.add(object);
                 // A file without a name is deleted, and there until nothing has
                 // it open.
                 let (named, unnamed): (Vec<_>, Vec<_>) =
@@ -613,11 +627,12 @@ impl Apfs {
         let Some(mut nodes) = self.nodes(src) else {
             return Files::default();
         };
+        let mut folders = Folders::default();
         let Existing {
             files,
             mut in_use,
             leaves,
-        } = self.existing(src, &mut nodes);
+        } = self.existing(src, &mut nodes, &mut folders);
         if files.len() >= MAX_HELD {
             return Files::default();
         }
@@ -651,6 +666,7 @@ impl Apfs {
                 Confidence::JournalResidue
             };
             if !elsewhere.contains(&node.block) {
+                folders.add(leaf);
                 deleted.add(self, leaf, confidence, |inode| {
                     files.binary_search(&(inode.number, inode.made)).is_err()
                 });
@@ -665,8 +681,8 @@ impl Apfs {
         // Each object is the last that was written where it lies.
         in_use.extend(objects.iter().copied());
         Files {
-            deleted: deleted.into_files(self),
-            lost: lost.into_files(self),
+            deleted: deleted.into_files(self, &mut folders),
+            lost: lost.into_files(self, &mut folders),
             in_use,
         }
     }
@@ -687,6 +703,9 @@ struct Existing {
 /// What an inode says. That of a folder has no stream, and so no content.
 struct Inode<'a> {
     number: u64,
+    /// The number of the folder it is in.
+    within: u64,
+    is_folder: bool,
     /// When it was made, in nanoseconds.
     made: u64,
     modified: u64,
@@ -712,6 +731,8 @@ impl<'a> Inode<'a> {
         let name = field(raw, NAME).and_then(|name| str::from_utf8(name.strip_suffix(&[0])?).ok());
         Some(Self {
             number,
+            within: u64_le(raw, 0)?,
+            is_folder: u16_le(raw, 80)? & MODE_FORMAT == MODE_FOLDER,
             made: u64_le(raw, 16)?,
             modified: u64_le(raw, 24)?,
             links: u32_le(raw, 56)?,
@@ -773,6 +794,44 @@ impl Extent {
     }
 }
 
+/// What leaves say of the folders of a container, as the last that has it: what
+/// each is called and which one it is in, by its number and when it was made.
+///
+/// A volume gives no number twice, but another has the same ones, and no leaf
+/// says of which it is. So a number that two folders have says nothing.
+#[derive(Default)]
+struct Folders {
+    known: BTreeMap<(u64, u64), (u64, (String, u64))>,
+    paths: Paths,
+}
+
+impl Folders {
+    /// Adds the folders that `leaf` has.
+    fn add(&mut self, leaf: &Object<'_>) {
+        for inode in leaf.inodes().filter(|inode| inode.is_folder) {
+            if let Some(name) = inode.name {
+                let folder = (inode.number, inode.made);
+                let named = (name.to_owned(), inode.within);
+                keep(&mut self.known, folder, leaf.transaction, named);
+            }
+        }
+    }
+
+    /// The path of the folder that has this number.
+    fn path(&mut self, number: u64) -> Option<Arc<str>> {
+        let known = &self.known;
+        self.paths.of(&number, |&number| {
+            if number == ROOT_FOLDER {
+                return Some(("", number));
+            }
+            let mut of_number = known.range((number, 0)..=(number, u64::MAX));
+            let (_, (_, (name, within))) = of_number.next()?;
+            let is_only = of_number.next().is_none();
+            is_only.then_some((name.as_str(), *within))
+        })
+    }
+}
+
 /// What leaves say of files that are gone.
 ///
 /// A leaf that is changed is written again, so one file is described by several
@@ -781,7 +840,7 @@ impl Extent {
 #[derive(Default)]
 struct Lost {
     /// By number and when they were made.
-    files: BTreeMap<(u64, u64), ((bool, u64), DeletedFile)>,
+    files: BTreeMap<(u64, u64), ((bool, u64), Gone)>,
     /// Those whose leaf does not have all of their extents.
     open: Vec<Open>,
     /// The extents in a leaf that does not have the file, by stream, where they
@@ -789,14 +848,20 @@ struct Lost {
     extents: BTreeMap<(u64, u64, u64), Extent>,
 }
 
-/// A file as one leaf has it, which goes on in another.
+/// A file, and the number of the folder it is in.
+struct Gone {
+    file: DeletedFile,
+    within: u64,
+}
+
+/// One as a leaf has it that goes on in another.
 struct Open {
     made: u64,
     transaction: u64,
     stream: u64,
     allotted: u64,
     extents: Vec<Extent>,
-    file: DeletedFile,
+    gone: Gone,
 }
 
 impl Lost {
@@ -834,6 +899,7 @@ impl Lost {
             let is_whole = content.is_whole();
             let file = DeletedFile {
                 name: inode.name.map(str::to_owned),
+                folder: None,
                 timestamps: Timestamps {
                     created: time(inode.made),
                     modified: time(inode.modified),
@@ -844,8 +910,10 @@ impl Lost {
                 confidence,
                 source_object: Some(inode.number),
             };
+            let within = inode.within;
+            let gone = Gone { file, within };
             if is_whole {
-                keep(&mut self.files, key, (true, transaction), file);
+                keep(&mut self.files, key, (true, transaction), gone);
             } else if self.open.len() < MAX_LOST {
                 self.open.push(Open {
                     made: inode.made,
@@ -853,7 +921,7 @@ impl Lost {
                     stream: inode.stream,
                     allotted: inode.allotted,
                     extents,
-                    file,
+                    gone,
                 });
             }
         }
@@ -884,26 +952,28 @@ impl Lost {
         (allotted == file.allotted).then_some(extents)
     }
 
-    /// The files that have any content.
-    fn into_files(mut self, fs: &Apfs) -> Vec<DeletedFile> {
+    /// The files that have any content, in the `folders` they were in.
+    fn into_files(mut self, fs: &Apfs, folders: &mut Folders) -> Vec<DeletedFile> {
         for mut open in mem::take(&mut self.open) {
             let mut is_whole = false;
-            if let Some(extents) = self.rest(&open) {
-                let content = content(fs, open.file.size, &extents);
+            let rest = self.rest(&open);
+            let file = &mut open.gone.file;
+            if let Some(extents) = rest {
+                let content = content(fs, file.size, &extents);
                 is_whole = content.is_whole();
-                open.file.extents = content.extents;
+                file.extents = content.extents;
             }
-            if !open.file.extents.is_empty() {
-                let key = (open.file.source_object.unwrap_or(0), open.made);
-                keep(
-                    &mut self.files,
-                    key,
-                    (is_whole, open.transaction),
-                    open.file,
-                );
+            if !file.extents.is_empty() {
+                let key = (file.source_object.unwrap_or(0), open.made);
+                let age = (is_whole, open.transaction);
+                keep(&mut self.files, key, age, open.gone);
             }
         }
-        self.files.into_values().map(|(_, file)| file).collect()
+        let files = self.files.into_values().map(|(_, gone)| DeletedFile {
+            folder: folders.path(gone.within),
+            ..gone.file
+        });
+        files.collect()
     }
 }
 

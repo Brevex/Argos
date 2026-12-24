@@ -24,7 +24,7 @@ use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 use crate::fs::fat::{self, Clue, Fat};
-use crate::fs::ntfs::{self, Census, Orphan};
+use crate::fs::ntfs::{self, Census, Folders, Orphan};
 use crate::fs::volumes::Sweep;
 use crate::fs::{DeletedFile, FsKind, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
@@ -202,6 +202,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 view,
                 located,
                 &swept.residue,
+                &mut orphans.folders,
                 &mut coverage.journal_deletions,
             );
             counter.step();
@@ -233,6 +234,8 @@ pub(super) struct Orphans {
     /// the region that it is in.
     records: Vec<(usize, Orphan)>,
     regions: Vec<Region>,
+    /// The folders that these and all others may have been in.
+    pub(super) folders: Folders,
 }
 
 /// A region of records that the sweep found.
@@ -283,11 +286,12 @@ impl<'a> Tried<'a> {
 impl Orphans {
     /// Reads those in the regions that the `sweep` found, but for the copies of
     /// records that a table still has, and gives `claims` the files of those
-    /// that were in one of `volumes`.
+    /// that were in one of `volumes`. What they say of folders joins `folders`.
     pub(super) fn read<V: Read + Seek>(
         view: &mut V,
         sweep: &Sweep,
         volumes: &[Located],
+        mut folders: Folders,
         claims: &mut Claims<'_>,
         census: &mut Census,
     ) -> Self {
@@ -308,7 +312,7 @@ impl Orphans {
                 }
                 let len = outside.end - outside.start;
                 let outside = ByteRange::new(ByteOffset::new(outside.start), len);
-                ntfs::orphans(view, outside, census, |orphan| {
+                ntfs::orphans(view, outside, census, &mut folders, |orphan| {
                     region.has_orphans = true;
                     if all_ntfs(volumes).any(|(_, fs)| orphan.is_copy_in(fs)) {
                         region.is_known = true;
@@ -327,7 +331,11 @@ impl Orphans {
             }
             regions.push(region);
         }
-        let mut orphans = Self { records, regions };
+        let mut orphans = Self {
+            records,
+            regions,
+            folders,
+        };
         orphans.place(view, &tried, claims);
         orphans
     }
@@ -350,7 +358,8 @@ impl Orphans {
             let of_piece = || of_piece.get(&orphan.piece()).copied();
             if let Some(index) = exact.map(|(index, _)| *index).or_else(of_piece) {
                 self.regions[region].is_known = true;
-                files[index].push(orphan.into_deleted_file(tried[index].layout));
+                let layout = tried[index].layout;
+                files[index].push(orphan.into_deleted_file(layout, &mut self.folders));
             } else if orphan.is_picture() {
                 self.records.push((region, orphan));
             }
@@ -428,10 +437,10 @@ impl Orphans {
                 there: vec![0; tried.len()],
                 exact: vec![0; tried.len()],
             });
-            let is_picture = usize::from(orphan.is_picture());
-            piece.images += is_picture;
+            let is_image = usize::from(orphan.format().is_some());
+            piece.images += is_image;
             for &(index, is_exact) in there {
-                piece.there[index] += is_picture;
+                piece.there[index] += is_image;
                 piece.exact[index] += usize::from(is_exact);
             }
         }

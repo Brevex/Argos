@@ -73,7 +73,9 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan,
   and those of them that are the first record of an `$MFT`.
   The sectors of FAT and exFAT folders are noted as well, every block that APFS keeps about itself,
-  and every block of a btrfs tree, each for the reader of its filesystem.
+  and every block of a btrfs tree, each for the reader of its filesystem. Of the directory indexes of
+  NTFS the entries are kept that name a picture, a film or a folder, and not the millions that a
+  system has of others.
 
 ## Spec: the files of a volume that is gone
 
@@ -190,6 +192,45 @@ A sector of the metadata that does not read costs the structures it held and no 
 is failing is where the rest of them matter most, so a reader passes over it and goes on; the sweep
 of the surface has already put it in the manifest.
 
+## Spec: the folder that a file was in
+
+A file comes back with the path of its folder, as far up as that is known. It tells the photographs of
+a person from the thousands of pictures that come with a system.
+
+- **A path that begins with a slash begins at the root of the volume.** Any other begins at the first
+  folder that is known, and what led there from the root is gone. There is none when the folder of the
+  file itself is unknown, and none of more than `MAX_DEPTH` folders or `MAX_PATH_BYTES`: crafted
+  folders can be in each other.
+- **A name and its folder come from one place.** What gives a file the name that it lost says which
+  folder it was in as well, and neither goes to a finding without the other.
+- **NTFS.** A file states which record its folder has, and how many had that one before it. The two
+  together are one folder of a table. But every volume gives the same ones. So a folder that is known
+  from somewhere else, an orphaned record or an index, counts only when it was there while the file
+  was: it was made no later than the file last changed, and is known to have been there no earlier
+  than the file was made. When another by that reference was there too, with another name or in
+  another folder, none counts.
+  - An index is written a buffer at a time. So all that the list of one has was there when the last of
+    it changed, also a folder that had not changed for years. What was removed from it was there as
+    late as its own entry says.
+  - Windows counts a file when it deletes it, and Linux not before another has the record. So a folder
+    that was deleted counts as the last that had its record, and as the one before.
+  - The 8.3 name of a folder that has a longer one does not count.
+- **ext4.** An entry says of what it names whether that is a directory. The first block of a directory
+  begins with an entry for itself (`.`). When that states another number than the inode that leads
+  there, the block is of another directory by now, and names nothing. This is known of what a residual
+  volume still had. A file that was deleted has its name from the journal, which does not have the
+  folders above it, and comes back without a path.
+- **btrfs and APFS** number a file and a folder once and never again, so a former leaf speaks of the
+  same folder as one of today, and the newest one that has it is right. Every tree of btrfs numbers
+  its own, and a path there begins at the root of the subvolume. The volumes of one APFS container
+  have the same numbers, and no leaf says which of them it is of. So a number says nothing when two
+  folders have it that were made at different moments.
+- **FAT and exFAT** state the cluster that a folder begins in, and a file is in the folder that lists
+  it. The name of a deleted folder does not count, because another can have begun in its cluster since,
+  and Windows clears half of that number in FAT32. A folder that nothing leads to counts when it is of
+  this volume. One of exFAT does not state where it lies, and lists no picture to prove it when all it
+  has is folders. So after a quick format the path begins below it.
+
 ## Spec: NTFS deleted-file recovery
 
 - **Finding the volume.** The boot sector has a copy behind the last sector the volume counts, and
@@ -271,11 +312,12 @@ of the surface has already put it in the manifest.
   out of the record. An entry names the file whose record it numbers, when both have the same
   creation time: a record has one file after another. An entry whose number is gone names the one
   file without a name that has its times and its size, and no file when there are two. A finding
-  that has a name keeps it.
+  that has a name keeps it. The one that gets a name gets the folder of that index with it.
 - **The change journal**, the stream `$J` of `$Extend\$UsnJrnl`, is the only place where NTFS
   records when a file was deleted. Its front is a hole, because Windows trims it, and its end is
   read. The newest deletion of a record is that of the file it describes when nothing changed the
-  record later and the names agree. A record without a name takes that of the deletion.
+  record later and the names agree. A record without a name takes that of the deletion, with its
+  folder.
 - On a live Windows system, list the Volume Shadow Copies as further media to read.
 - **Tier**: `FsMetadata`. A name from an index or from the journal is added to a finding and never
   makes an extent.
@@ -1054,10 +1096,10 @@ proves that join by itself, so the pieces are found one after the other and noth
   file. The pixels are evidence and the container is not, and no tier above the floor can say that.
 - Merge: findings of all stages are compared by the bytes of the medium they hold, then by content
   hash. Of two over the same extents the higher tier stays, with the metadata only the other had (a
-  carved artifact gains the filename from an `$I30` hit). One of which every byte lies in the extents
-  of another is part of that one, and goes when the other's tier is at least as high; an embedded
-  thumbnail stays. What lies between two extents of a file is not part of it: that is where another
-  file was.
+  carved artifact gains the name and the folder that a file system has). One of which every byte lies
+  in the extents of another is part of that one, and goes when the other's tier is at least as high; an
+  embedded thumbnail stays. What lies between two extents of a file is not part of it: that is where
+  another file was.
 - No two images begin at one byte. Of the findings that do, the one of the highest tier stays, with
   the name, the times, the object and the size that only another had: an image put together from its
   pieces gets those of the file whose first piece it is. One longer than that file gets none of them,

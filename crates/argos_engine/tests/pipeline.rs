@@ -5,12 +5,13 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
 use argos_engine::manifest::{Balance, Ceiling, Coverage};
@@ -3456,14 +3457,15 @@ fn a_recovered_photograph_carries_its_camera_and_date_into_the_report() {
     );
 }
 
-/// The names that deleted files come back with from a volume that has `records`,
-/// with the same picture in each, and an index with `names` for them, given as
-/// record and entry, of which those of the `removed` records were taken out.
+/// The names that deleted files come back with, each behind its folder, from a
+/// volume that has `records`, with the same picture in each, and an index with
+/// `names` for them, given as record and entry, of which those of the `removed`
+/// records were taken out.
 fn named_by_an_index(
     records: &[volumes::NtfsRecord],
     names: &[(u64, Vec<u8>)],
     removed: &[u64],
-) -> Vec<Option<String>> {
+) -> Vec<(Option<String>, Option<String>)> {
     let jpeg = images::Jpeg::new().build();
     let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
     for (record, at) in records.iter().zip((CHUNK * 2..).step_by(CHUNK / 2)) {
@@ -3476,8 +3478,12 @@ fn named_by_an_index(
     let of_records = artifacts
         .iter()
         .filter(|artifact| artifact.finding.stage == Stage::Filesystem);
+    let text = |text: Option<&str>| text.map(str::to_owned);
     of_records
-        .map(|artifact| artifact.finding.name.as_deref().map(str::to_owned))
+        .map(|artifact| {
+            let Finding { folder, name, .. } = &artifact.finding;
+            (text(folder.as_deref()), text(name.as_deref()))
+        })
         .collect()
 }
 
@@ -3573,8 +3579,52 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
     ] {
         let found = named_by_an_index(&records, &names, &removed);
 
-        // Two with the same content are one artifact.
-        assert_eq!(found, [expected.map(str::to_owned)], "{names:?}");
+        // Two with the same content are one artifact. All are in the root.
+        let folder = expected.map(|_| "/".to_owned());
+        let expected = expected.map(str::to_owned);
+        assert_eq!(found, [(folder, expected)], "{names:?}");
+    }
+}
+
+#[test]
+fn a_file_that_an_index_names_is_in_the_folder_that_had_the_index() {
+    // The records of both folders are gone, but not the index of the root, which
+    // names the outer one, and that of the outer one, which names the inner one.
+    const MADE: u64 = volumes::NTFS_CREATED;
+    let jpeg = images::Jpeg::new().build();
+    let [root, photos, year] = [5, 40, 41].map(|number| volumes::ntfs_reference(number, 1));
+    let mut photo = volumes::ntfs_name("childhood.jpg", MADE, jpeg.len() as u64);
+    photo[..8].copy_from_slice(&year.to_le_bytes());
+    photo[24..32].copy_from_slice(&(MADE + 1).to_le_bytes());
+    let photo = (volumes::NTFS_FILE, photo);
+    let outer = (40, volumes::ntfs_folder(root, "Photos", MADE - 9..MADE + 9));
+    let inner = (41, volumes::ntfs_folder(photos, "2008", MADE - 5..MADE + 5));
+    // An index of a volume that was gone before the picture was made.
+    let before = (
+        41,
+        volumes::ntfs_folder(root, "Windows", MADE - 90..MADE - 50),
+    );
+    for (indexes, expected) in [
+        (vec![&photo, &before, &inner, &outer], Some("/Photos/2008")),
+        (vec![&photo, &before, &inner], Some("2008")),
+        (vec![&photo, &before], None),
+    ] {
+        let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
+        let file = volumes::FilePlan::new("", CHUNK * 2, jpeg.len());
+        let file = file.with_content(jpeg.clone());
+        let record = volume.hold(volumes::NtfsRecord::deleted(""), &file);
+        volume.add(record);
+        for (cluster, entry) in (20..).zip(indexes) {
+            volume.write(cluster, &volumes::ntfs_indx(slice::from_ref(entry), &[]));
+        }
+
+        let (artifacts, _) = scan(&volume.into_bytes());
+
+        let [only] = artifacts.as_slice() else {
+            panic!("one picture, got {}", artifacts.len());
+        };
+        assert_eq!(only.finding.name.as_deref(), Some("childhood.jpg"));
+        assert_eq!(only.finding.folder.as_deref(), expected);
     }
 }
 

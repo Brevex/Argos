@@ -31,9 +31,9 @@ other: the `argos` program joins them.
 3. **File systems.** Each volume is asked for the files that are gone
    ([fs/](../crates/argos_engine/src/fs)). Of one of today these are the files
    it has deleted. Of one that a format took the place of, they are all it had.
-   This is the best evidence there is: it gives the name, the dates and every
-   piece of the file. What the volumes of today have in use is asked first,
-   since no earlier file can have those bytes any more.
+   This is the best evidence there is: it gives the name, the folder, the dates
+   and every piece of the file. What the volumes of today have in use is asked
+   first, since no earlier file can have those bytes any more.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
@@ -129,6 +129,12 @@ ext4 volume that was there before, so its pictures come back without one. So do
 those of an earlier volume when nothing is left that says where it began. Of NTFS,
 FAT and exFAT a few pictures that are whole say it, when their records or their
 folders are left. Of btrfs only a block of the two trees that map it does.
+
+A picture comes back with the path of its folder, as far up as the file system
+says it. A file that was deleted from ext4 has none, because the journal keeps
+names and not the folders above them. In FAT and exFAT a deleted folder has lost
+its name, and the path of what it held begins below it. The volumes of one APFS
+container number their folders alike, and a number that two gave names neither.
 
 A logical volume of LVM looks like one that an earlier format left, because
 nothing reads what describes it. The pictures that it still has are reported as

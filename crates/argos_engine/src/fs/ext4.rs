@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime};
 
 use super::volumes::WINDOW_OVERLAP_BYTES;
 use super::{
-    DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume, append, array,
-    each_once, read_at, read_blocks, read_pieces, u16_le, u32_be, u32_le, unix_time,
+    DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume, append,
+    array, each_once, read_at, read_blocks, read_pieces, u16_le, u32_be, u32_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -58,6 +58,9 @@ const FIRST_FILE: u64 = 11;
 const MODE_FORMAT: u16 = 0xF000;
 const MODE_DIRECTORY: u16 = 0x4000;
 const MODE_FILE: u16 = 0x8000;
+
+/// What an entry of a directory says of another directory.
+const ENTRY_DIRECTORY: u8 = 2;
 
 /// Extent tree node header magic. Source: ext4 `ext4_extent_header`.
 const EXTENT_MAGIC: u16 = 0xF30A;
@@ -515,12 +518,13 @@ impl Ext4 {
         }
     }
 
-    /// The files that `tables` still have, with the names that the directories
-    /// have for them.
+    /// The files that `tables` still have, with what the directories say of them:
+    /// their names and the folders they are in.
     fn existing<R: Read + Seek>(&self, src: &mut R, tables: &[Table]) -> Vec<DeletedFile> {
         let mut budget = MAX_TREE_ENTRIES;
         let mut files: Vec<DeletedFile> = Vec::new();
-        let mut folders: Vec<ByteOffset> = Vec::new();
+        // The blocks of the directories, each with the number of its own.
+        let mut blocks: Vec<(ByteOffset, u64)> = Vec::new();
         self.each_inode(src, tables, |src, number, raw| {
             if links(raw) == 0 {
                 return true;
@@ -528,7 +532,8 @@ impl Ext4 {
             let place = |block| self.block_at(block);
             if u16_le(raw, 0).is_some_and(|mode| mode & MODE_FORMAT == MODE_DIRECTORY) {
                 let extents = self.extents(src, raw, &mut budget, place);
-                folders.extend(extents.iter().flat_map(|extent| self.blocks_of(*extent)));
+                let places = extents.iter().flat_map(|extent| self.blocks_of(*extent));
+                blocks.extend(places.map(|at| (at, number)));
             } else if number >= FIRST_FILE
                 && let Some(file) = self.file_of(src, number, raw, &mut budget, place)
             {
@@ -537,22 +542,58 @@ impl Ext4 {
                     ..file
                 });
             }
-            files.len() < MAX_FILES && folders.len() < MAX_HELD
+            files.len() < MAX_FILES && blocks.len() < MAX_HELD
         });
 
         files.sort_unstable_by_key(|file| file.source_object);
-        folders.sort_unstable();
-        folders.dedup();
+        blocks.sort_unstable();
+        blocks.dedup_by_key(|(at, _)| *at);
+        let places: Vec<ByteOffset> = blocks.iter().map(|(at, _)| *at).collect();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
-        read_blocks(src, &folders, block_len, |_, block| {
-            for (number, name) in directory_entries(block).unwrap_or_default() {
+        // What each directory is called and which one it is in, and which one each
+        // of the files is in.
+        let root = u64::from(ROOT_INODE);
+        let mut folders = BTreeMap::from([(root, (String::new(), root))]);
+        let mut within = vec![None; files.len()];
+        read_blocks(src, &places, block_len, |at, block| {
+            let Ok(index) = blocks.binary_search_by_key(&at, |(at, _)| *at) else {
+                return;
+            };
+            let folder = blocks[index].1;
+            let entries = directory_entries(block).unwrap_or_default();
+            // Another directory was written there since, as it states itself.
+            let itself = entries.first().filter(|entry| entry.name == b".");
+            if itself.is_some_and(|itself| itself.number != folder) {
+                return;
+            }
+            for entry in entries {
+                let Ok(name) = str::from_utf8(entry.name) else {
+                    continue;
+                };
                 let of_number = |file: &DeletedFile| file.source_object;
-                if let Ok(index) = files.binary_search_by_key(&Some(number), of_number) {
-                    let name = || str::from_utf8(name).ok().map(str::to_owned);
-                    files[index].name = files[index].name.take().or_else(name);
+                if let Ok(index) = files.binary_search_by_key(&Some(entry.number), of_number) {
+                    if files[index].name.is_none() {
+                        files[index].name = Some(name.to_owned());
+                        within[index] = Some(folder);
+                    }
+                } else if entry.is_directory
+                    && !matches!(name, "." | "..")
+                    && folders.len() < MAX_FILES
+                {
+                    let named = || (name.to_owned(), folder);
+                    folders.entry(entry.number).or_insert_with(named);
                 }
             }
         });
+        let mut paths = Paths::default();
+        for (file, folder) in files.iter_mut().zip(within) {
+            file.folder = folder.and_then(|folder| {
+                paths.of(&folder, |number| {
+                    let (name, within) = folders.get(number)?;
+                    Some((name.as_str(), *within))
+                })
+            });
+        }
         files
     }
 
@@ -784,6 +825,7 @@ impl Ext4 {
         }
         Some(DeletedFile {
             name: None,
+            folder: None,
             timestamps: Timestamps {
                 created: time(raw, 144, 148),
                 modified: time(raw, 16, 136),
@@ -848,7 +890,7 @@ type Owners = BTreeMap<(u64, u32), (u32, usize)>;
 /// Names the files in `found` that `block` has an entry for, if it is a block of
 /// a directory. `transaction` left it like that.
 fn name_files(found: &mut [DeletedFile], owners: &Owners, block: &[u8], transaction: u32) {
-    for (number, name) in directory_entries(block).unwrap_or_default() {
+    for Named { number, name, .. } in directory_entries(block).unwrap_or_default() {
         let after = (
             Bound::Excluded((number, transaction)),
             Bound::Included((number, TODAY)),
@@ -862,10 +904,17 @@ fn name_files(found: &mut [DeletedFile], owners: &Owners, block: &[u8], transact
     }
 }
 
-/// The entries of a directory block, each the number of an inode and its name.
-/// They cover the block, one right behind the other, which no other block in a
-/// journal does.
-fn directory_entries(block: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+/// An entry of a directory.
+struct Named<'a> {
+    /// The number of the inode that it names.
+    number: u64,
+    name: &'a [u8],
+    is_directory: bool,
+}
+
+/// The entries of a directory block. They cover it, one right behind the other,
+/// which no other block in a journal does.
+fn directory_entries(block: &[u8]) -> Option<Vec<Named<'_>>> {
     let mut entries = Vec::new();
     let mut rest = block;
     while !rest.is_empty() {
@@ -874,7 +923,11 @@ fn directory_entries(block: &[u8]) -> Option<Vec<(u64, &[u8])>> {
         if entry_len % 4 != 0 || entry_len < name_end {
             return None;
         }
-        entries.push((u32_le(rest, 0)?.into(), rest.get(8..name_end)?));
+        entries.push(Named {
+            number: u32_le(rest, 0)?.into(),
+            name: rest.get(8..name_end)?,
+            is_directory: *rest.get(7)? == ENTRY_DIRECTORY,
+        });
         rest = rest.get(entry_len..)?;
     }
     Some(entries)

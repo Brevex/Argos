@@ -20,6 +20,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::iter;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -381,6 +382,7 @@ impl Format {
             ("jpg", Self::Jpeg),
             ("jpeg", Self::Jpeg),
             ("jpe", Self::Jpeg),
+            ("jfif", Self::Jpeg),
             ("png", Self::Png),
         ];
         let mut known = known.into_iter();
@@ -749,7 +751,8 @@ impl fmt::Debug for PixelImage {
 /// One image located by some stage: these extents, in this order, are an image
 /// of this format, with this much evidence behind it.
 ///
-/// `Debug` hides [`Finding::name`] (`A-NO-CONTENT-IN-LOGS`).
+/// `Debug` hides [`Finding::name`] and [`Finding::folder`]
+/// (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Finding {
     /// Image format.
@@ -768,6 +771,9 @@ pub struct Finding {
     /// Name from filesystem metadata, when one survived: that of
     /// [`Finding::source_object`].
     pub name: Option<Box<str>>,
+    /// The folder that had the file of that name: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    pub folder: Option<Arc<str>>,
     /// Filesystem object the metadata came from: MFT record, inode or first
     /// cluster.
     pub source_object: Option<u64>,
@@ -792,6 +798,7 @@ impl Finding {
             declared_size: None,
             timestamps: Timestamps::default(),
             name: None,
+            folder: None,
             source_object: None,
             parent: None,
         }
@@ -857,6 +864,7 @@ impl fmt::Debug for Finding {
             .field("declared_size", &self.declared_size)
             .field("timestamps", &self.timestamps)
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("source_object", &self.source_object)
             .field("parent", &self.parent)
             .finish()
@@ -987,10 +995,10 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
         // A name goes with the object it was read from. On another it would
         // claim what stands nowhere on the medium (`A-PROVENANCE`).
         if kept.name.is_none() && kept.source_object.is_none() {
-            kept.name = dropped.name.take();
+            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
             kept.source_object = dropped.source_object;
         } else if kept.name.is_none() && kept.source_object == dropped.source_object {
-            kept.name = dropped.name.take();
+            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
         } else if kept.source_object.is_none() && dropped.name.is_none() {
             kept.source_object = dropped.source_object;
         }
@@ -1217,6 +1225,30 @@ mod tests {
              name on object {:?}",
             only.source_object
         );
+    }
+
+    #[test]
+    fn a_name_comes_with_the_folder_that_had_it() {
+        let named = Finding {
+            name: Some("IMG_4471.JPG".into()),
+            folder: Some("/DCIM/100CANON".into()),
+            source_object: Some(100),
+            ..finding(Confidence::Reassembled, &[(4096, 16)])
+        };
+        // The one that stays was carved, or read from the same object.
+        for source_object in [None, Some(100)] {
+            let nameless = Finding {
+                source_object,
+                ..finding(Confidence::ContiguousCarve, &[(4096, 16)])
+            };
+            let merged = merged(vec![named.clone(), nameless]);
+            let [only] = merged.as_slice() else {
+                panic!("identical extents collapse to one finding");
+            };
+            assert_eq!(only.confidence, Confidence::ContiguousCarve);
+            assert_eq!(only.name, named.name);
+            assert_eq!(only.folder, named.folder);
+        }
     }
 
     #[test]

@@ -355,6 +355,10 @@ pub struct ArtifactRecord {
     /// File name recovered from filesystem metadata, when one survived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_name: Option<String>,
+    /// The folder that had the file of that name: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_folder: Option<String>,
     /// Filesystem object the metadata came from: MFT record, inode or first
     /// cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +446,7 @@ impl ArtifactRecord {
             modified_unix: finding.timestamps.modified.map(unix_seconds),
             deleted_unix: finding.timestamps.deleted.map(unix_seconds),
             recovered_name: finding.name.as_deref().map(str::to_owned),
+            recovered_folder: finding.folder.as_deref().map(str::to_owned),
             source_object: finding.source_object,
             parent_offset: finding.parent.map(ByteOffset::get),
             sha256,

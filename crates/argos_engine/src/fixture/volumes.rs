@@ -503,6 +503,8 @@ pub fn ntfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
 pub struct NtfsRecord {
     /// Bit 0 for a file that exists, and bit 1 for a folder.
     flags: u16,
+    /// How many files have had the record.
+    count: u16,
     base: Option<u64>,
     sequence_at: usize,
     attributes: Vec<u8>,
@@ -514,6 +516,10 @@ pub struct NtfsRecord {
 }
 
 impl NtfsRecord {
+    /// Where the name of the file is among the attributes: the value of the
+    /// second, behind a first that has its times.
+    const NAME: usize = 24 + 48 + 24;
+
     /// The record of a file that exists.
     #[must_use]
     pub fn live(name: &str) -> Self {
@@ -546,6 +552,7 @@ impl NtfsRecord {
     pub fn extension(base: u64) -> Self {
         Self {
             flags: 0,
+            count: 1,
             base: Some(base),
             sequence_at: 48,
             attributes: Vec::new(),
@@ -566,6 +573,34 @@ impl NtfsRecord {
     #[must_use]
     pub fn folder(mut self) -> Self {
         self.flags |= 2;
+        put(&mut self.attributes, Self::NAME + 56, &NTFS_FOLDER);
+        self
+    }
+
+    /// Puts its file in the folder that `reference` is of
+    /// ([`ntfs_reference`]).
+    #[must_use]
+    pub fn within(mut self, reference: u64) -> Self {
+        put(&mut self.attributes, Self::NAME, &reference.to_le_bytes());
+        self
+    }
+
+    /// Makes its file one that was made when `times` start, and changed for the
+    /// last time when they end.
+    #[must_use]
+    pub fn lasting(mut self, times: Range<u64>) -> Self {
+        for (at, time) in [(0, times.start), (16, times.end)] {
+            put(&mut self.attributes, 24 + at, &time.to_le_bytes());
+            let at = Self::NAME + 8 + at;
+            put(&mut self.attributes, at, &time.to_le_bytes());
+        }
+        self
+    }
+
+    /// Makes `count` files have had the record, this one the last.
+    #[must_use]
+    pub fn counted(mut self, count: u16) -> Self {
+        self.count = count;
         self
     }
 
@@ -663,7 +698,7 @@ impl NtfsRecord {
             entry[6] = (name.len() / 2) as u8;
             entry[7] = 26;
             put(&mut entry, 8, &first.to_le_bytes());
-            put(&mut entry, 16, &ntfs_reference(record).to_le_bytes());
+            put(&mut entry, 16, &ntfs_reference(record, 1).to_le_bytes());
             put(&mut entry, 26, &name);
             entry
         };
@@ -700,12 +735,12 @@ impl NtfsRecord {
         put(&mut raw, 0, b"FILE");
         put(&mut raw, 4, &(sequence_at as u16).to_le_bytes());
         put(&mut raw, 6, &(sectors as u16 + 1).to_le_bytes());
-        put(&mut raw, 16, &1_u16.to_le_bytes());
+        put(&mut raw, 16, &self.count.to_le_bytes());
         put(&mut raw, 20, &(attributes_at as u16).to_le_bytes());
         put(&mut raw, 22, &self.flags.to_le_bytes());
         put(&mut raw, 24, &(end as u32 + 8).to_le_bytes());
         put(&mut raw, 28, &(len as u32).to_le_bytes());
-        let base = self.base.map_or(0, ntfs_reference);
+        let base = self.base.map_or(0, |base| ntfs_reference(base, 1));
         put(&mut raw, 32, &base.to_le_bytes());
         if sequence_at > 44 {
             put(&mut raw, 44, &(number as u32).to_le_bytes());
@@ -719,22 +754,39 @@ impl NtfsRecord {
 
 /// A reference to a record: its number, and in the top bits how many files it
 /// has had.
-const fn ntfs_reference(number: u64) -> u64 {
-    number | 1 << 48
+#[must_use]
+pub const fn ntfs_reference(number: u64, count: u16) -> u64 {
+    number | (count as u64) << 48
 }
 
-/// The value of a `$FILE_NAME` attribute, which directory indexes copy.
+/// The attribute of a folder in a [`ntfs_name`].
+const NTFS_FOLDER: [u8; 4] = 0x1000_0000_u32.to_le_bytes();
+
+/// The value of a `$FILE_NAME` attribute, which directory indexes copy. It is
+/// that of a file in the root.
 #[must_use]
 pub fn ntfs_name(name: &str, created: u64, size: u64) -> Vec<u8> {
     let units = utf16(name);
     let mut value = vec![0; 66];
-    put(&mut value, 0, &ntfs_reference(5).to_le_bytes());
+    put(&mut value, 0, &ntfs_reference(5, 1).to_le_bytes());
     put(&mut value, 8, &created.to_le_bytes());
     put(&mut value, 16, &NTFS_WRITTEN.to_le_bytes());
     put(&mut value, 48, &size.to_le_bytes());
     value[64] = (units.len() / 2) as u8;
     value[65] = 1;
     value.extend(units);
+    value
+}
+
+/// The same of a folder that is in the one that `reference` is of
+/// ([`ntfs_reference`]), was made when `times` start and changed for the last
+/// time when they end.
+#[must_use]
+pub fn ntfs_folder(reference: u64, name: &str, times: Range<u64>) -> Vec<u8> {
+    let mut value = ntfs_name(name, times.start, 0);
+    put(&mut value, 0, &reference.to_le_bytes());
+    put(&mut value, 24, &times.end.to_le_bytes());
+    put(&mut value, 56, &NTFS_FOLDER);
     value
 }
 
@@ -793,7 +845,7 @@ pub fn ntfs_indx(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
     let mut places = Vec::new();
     for (record, key) in entries {
         let len = (16 + key.len()).next_multiple_of(8);
-        put(&mut buffer, end, &ntfs_reference(*record).to_le_bytes());
+        put(&mut buffer, end, &ntfs_reference(*record, 1).to_le_bytes());
         put(&mut buffer, end + 8, &(len as u16).to_le_bytes());
         put(&mut buffer, end + 10, &(key.len() as u16).to_le_bytes());
         put(&mut buffer, end + 16, key);
@@ -825,7 +877,8 @@ pub fn ntfs_indx(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
     buffer
 }
 
-/// The entry of a change journal that says that a file was deleted at `time`.
+/// The entry of a change journal that says that a file of the root was deleted at
+/// `time`.
 #[must_use]
 pub fn usn_deletion(name: &str, record: u64, time: u64) -> Vec<u8> {
     let name = utf16(name);
@@ -833,7 +886,8 @@ pub fn usn_deletion(name: &str, record: u64, time: u64) -> Vec<u8> {
     let len = entry.len() as u32;
     put(&mut entry, 0, &len.to_le_bytes());
     put(&mut entry, 4, &2_u16.to_le_bytes());
-    put(&mut entry, 8, &ntfs_reference(record).to_le_bytes());
+    put(&mut entry, 8, &ntfs_reference(record, 1).to_le_bytes());
+    put(&mut entry, 16, &ntfs_reference(5, 1).to_le_bytes());
     put(&mut entry, 32, &time.to_le_bytes());
     put(&mut entry, 40, &0x8000_0200_u32.to_le_bytes());
     put(&mut entry, 56, &(name.len() as u16).to_le_bytes());
@@ -927,9 +981,9 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     }
 
     let mut entries = vec![(EXT4_ROOT, "."), (EXT4_ROOT, ".."), (11, "lost+found")];
-    let without_file = ext4_directory(&entries);
+    let without_file = ext4_directory(&entries, |_| false);
     entries.push((EXT4_FILE, &file.name));
-    let with_file = ext4_directory(&entries);
+    let with_file = ext4_directory(&entries, |_| false);
 
     let block_with = |at: usize, bytes: &[u8]| Image::new(EXT4_BLOCK).with(at, bytes).into_bytes();
     let table = EXT4_FILE_AT / EXT4_BLOCK;
@@ -1161,10 +1215,11 @@ impl Ext4Volume {
                 .iter()
                 .map(|(at, name)| (*at, name.as_str()))
                 .collect();
+            let is_folder = |number| self.folders.contains_key(&number);
             put(
                 &mut self.bytes,
                 block * EXT4_BLOCK,
-                &ext4_directory(&listed),
+                &ext4_directory(&listed, is_folder),
             );
         }
         let mut descriptors = vec![0; EXT4_BLOCK];
@@ -1272,9 +1327,9 @@ fn ext4_node_header(entries: usize, depth: u16) -> Vec<u8> {
 }
 
 /// A directory block of these `entries`, each an inode and its name, and the
-/// checksum that ends it.
+/// checksum that ends it. `is_folder` says which inodes are those of folders.
 #[must_use]
-pub fn ext4_directory(entries: &[(usize, &str)]) -> Vec<u8> {
+pub fn ext4_directory(entries: &[(usize, &str)], is_folder: impl Fn(usize) -> bool) -> Vec<u8> {
     const TAIL_BYTES: usize = 12;
     let mut block = Vec::with_capacity(EXT4_BLOCK);
     for (index, (inode, name)) in entries.iter().enumerate() {
@@ -1287,7 +1342,8 @@ pub fn ext4_directory(entries: &[(usize, &str)]) -> Vec<u8> {
         let next = block.len() + len;
         block.extend((*inode as u32).to_le_bytes());
         block.extend((len as u16).to_le_bytes());
-        block.extend([name.len() as u8, 1]);
+        let is_folder = matches!(*name, "." | "..") || is_folder(*inode);
+        block.extend([name.len() as u8, 1 + u8::from(is_folder)]);
         block.extend(name.as_bytes());
         block.resize(next, 0);
     }
@@ -2029,8 +2085,9 @@ type ApfsRecord = (Vec<u8>, Vec<u8>);
 /// A file, as a leaf of an APFS volume describes it.
 #[derive(Clone, Debug)]
 pub struct ApfsFile {
-    /// Number of its inode.
+    /// Number of its inode, and of the folder it is in.
     pub number: u64,
+    pub within: u64,
     /// When it was made.
     pub made: u64,
     pub name: String,
@@ -2042,6 +2099,8 @@ pub struct ApfsFile {
     /// The number its extents are listed under. A copy can share them.
     pub stream: u64,
     pub extents: Vec<ApfsExtent>,
+    /// Whether it is a folder, which has no content.
+    pub is_folder: bool,
     /// Whether these are only extents, whose inode is in another leaf.
     pub is_rest: bool,
 }
@@ -2059,8 +2118,16 @@ impl ApfsFile {
 
     fn records(&self) -> Vec<ApfsRecord> {
         let mut records = Vec::new();
-        if !self.is_rest {
+        if self.is_folder {
+            let mut inode = apfs_inode(&self.name, 0o040_755, self.links);
+            put(&mut inode, 0, &self.within.to_le_bytes());
+            put(&mut inode, 16, &self.made.to_le_bytes());
+            // One extended field less moves the name to where the second would be.
+            inode.drain(100..104);
+            records.push((apfs_key(3, self.number), inode));
+        } else if !self.is_rest {
             let mut inode = apfs_inode(&self.name, 0o100_644, self.links);
+            put(&mut inode, 0, &self.within.to_le_bytes());
             put(&mut inode, 8, &self.stream.to_le_bytes());
             put(&mut inode, 16, &self.made.to_le_bytes());
             put(&mut inode, 24, &APFS_WRITTEN.to_le_bytes());
@@ -2230,6 +2297,19 @@ impl ApfsContainer {
         }
     }
 
+    /// A folder made now. No volume has it yet.
+    pub fn folder(&mut self, name: &str) -> ApfsFile {
+        let folder = self.add(&FilePlan {
+            name: name.to_owned(),
+            content: Vec::new(),
+            parts: Vec::new(),
+        });
+        ApfsFile {
+            is_folder: true,
+            ..folder
+        }
+    }
+
     /// Writes the content of `plan` where it says, as a file made now. No volume
     /// has it yet.
     pub fn add(&mut self, plan: &FilePlan) -> ApfsFile {
@@ -2252,6 +2332,7 @@ impl ApfsContainer {
         self.next += 1;
         ApfsFile {
             number: self.next - 1,
+            within: 2,
             made: APFS_CREATED,
             name: plan.name.clone(),
             size: plan.content.len() as u64,
@@ -2259,6 +2340,7 @@ impl ApfsContainer {
             links: 1,
             stream: self.next - 1,
             extents,
+            is_folder: false,
             is_rest: false,
         }
     }
@@ -2696,8 +2778,9 @@ const BTRFS_ID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
 /// A file, as a leaf of a btrfs tree describes it.
 #[derive(Clone, Debug)]
 pub struct BtrfsFile {
-    /// Number of its inode.
+    /// Number of its inode, and of the folder it is in.
     pub number: u64,
+    pub within: u64,
     /// The generation that made it.
     pub made: u64,
     pub name: String,
@@ -2707,7 +2790,10 @@ pub struct BtrfsFile {
     pub extents: Vec<BtrfsExtent>,
     /// Its content, when that is held in the leaf.
     pub inline: Vec<u8>,
-    /// Whether these are only extents, whose inode is in the leaf before.
+    /// Whether it is a folder, which has no content.
+    pub is_folder: bool,
+    /// Whether the inode is in the leaf before. That has the name of a file as
+    /// well, but not that of a folder.
     pub is_rest: bool,
 }
 
@@ -2729,16 +2815,17 @@ impl BtrfsFile {
             put(&mut inode, 0, &self.made.to_le_bytes());
             put(&mut inode, 16, &self.size.to_le_bytes());
             put(&mut inode, 40, &self.links.to_le_bytes());
-            put(&mut inode, 52, &0o100_644_u32.to_le_bytes());
+            let mode: u32 = if self.is_folder { 0o040_755 } else { 0o100_644 };
+            put(&mut inode, 52, &mode.to_le_bytes());
             put(&mut inode, 136, &BTRFS_WRITTEN.to_le_bytes());
             put(&mut inode, 148, &BTRFS_CREATED.to_le_bytes());
             items.push(((self.number, 1, 0), inode));
         }
-        if !self.is_rest && self.links > 0 {
+        if self.links > 0 && (self.is_folder || !self.is_rest) {
             let mut name = vec![0; 8];
             name.extend((self.name.len() as u16).to_le_bytes());
             name.extend(self.name.as_bytes());
-            items.push(((self.number, 12, 256), name));
+            items.push(((self.number, 12, self.within), name));
         }
         if !self.inline.is_empty() {
             let mut extent = vec![0; 21];
@@ -3003,6 +3090,15 @@ impl BtrfsVolume {
         self.file(name, content.len(), Vec::new(), content)
     }
 
+    /// A folder of the running generation. No tree has it yet.
+    pub fn folder(&mut self, name: &str) -> BtrfsFile {
+        let folder = self.file(name, 0, Vec::new(), &[]);
+        BtrfsFile {
+            is_folder: true,
+            ..folder
+        }
+    }
+
     fn file(
         &mut self,
         name: &str,
@@ -3013,12 +3109,14 @@ impl BtrfsVolume {
         self.next += 1;
         BtrfsFile {
             number: self.next - 1,
+            within: 256,
             made: self.generation,
             name: name.to_owned(),
             size: size as u64,
             links: 1,
             extents,
             inline: inline.to_vec(),
+            is_folder: false,
             is_rest: false,
         }
     }

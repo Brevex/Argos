@@ -16,9 +16,11 @@
 //! is missing, and nothing more. The sweep of the surface lists it in the
 //! manifest.
 
+use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -190,12 +192,15 @@ pub struct Files {
 /// A file that is gone, as filesystem metadata describes it: it was deleted, or
 /// its volume was lost.
 ///
-/// `Debug` redacts the name: names read off a medium are identifying content
-/// (`A-NO-CONTENT-IN-LOGS`).
+/// `Debug` redacts the name and the folder: names read off a medium are
+/// identifying content (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeletedFile {
     /// File name, when one survived.
     pub name: Option<String>,
+    /// The folder it was in, when that is known: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    pub folder: Option<Arc<str>>,
     /// Timestamps the metadata carries.
     pub timestamps: Timestamps,
     /// File size in bytes the metadata claims.
@@ -214,6 +219,7 @@ impl fmt::Debug for DeletedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeletedFile")
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("timestamps", &self.timestamps)
             .field("size", &self.size)
             .field("extents", &self.extents)
@@ -221,6 +227,25 @@ impl fmt::Debug for DeletedFile {
             .field("source_object", &self.source_object)
             .finish()
     }
+}
+
+/// How the names of pictures end, and in the last row those of films. It is more
+/// than this tool brings back: that a picture was there is worth knowing even when
+/// its bytes are not found.
+const PICTURES: [&str; 35] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", //
+    "heic", "heif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", //
+    "orf", "raf", "rw2", "pef", "srw", //
+    "avi", "mov", "mp4", "m4v", "mpg", "mpeg", "wmv", "3gp", "3g2", "m2ts",
+];
+
+/// Whether `name` is that of a picture or a film.
+pub(crate) fn is_picture(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        let mut known = PICTURES.iter();
+        known.any(|known| extension.eq_ignore_ascii_case(known))
+    })
 }
 
 /// The finest step a structure can begin at, and the least that a medium reads.
@@ -248,6 +273,53 @@ const MAX_PIECES: usize = 4096;
 /// Most files that are held of one volume (`A-BOUNDED-ALLOC`). A system that was
 /// used for years has less than half of that.
 const MAX_FILES: usize = 1 << 22;
+
+/// Most folders that one can be in, and longest path of one in bytes
+/// (`A-BOUNDED-ALLOC`). Nearly every program for Windows ends at 260 characters.
+const MAX_DEPTH: usize = 64;
+const MAX_PATH_BYTES: usize = 1024;
+
+/// The paths of folders, each held once however many files are in it.
+#[derive(Default)]
+struct Paths(HashSet<Arc<str>>);
+
+impl Paths {
+    /// The path of `folder`. `up` says what a folder is called and which one it is
+    /// in, if that is known. A root is called nothing.
+    ///
+    /// A path that begins at a root has a slash in front, and any other begins at
+    /// the first folder that is known. There is none when nothing is known of
+    /// `folder` itself, and none that goes on for ever (`A-UNTRUSTED-ONDISK`).
+    fn of<'a, K>(
+        &mut self,
+        folder: &K,
+        up: impl Fn(&K) -> Option<(&'a str, K)>,
+    ) -> Option<Arc<str>> {
+        let mut names = Vec::new();
+        let mut bytes = 0;
+        let mut next = up(folder);
+        while let Some((name, within)) = next {
+            names.push(name);
+            bytes += name.len() + 1;
+            if names.len() > MAX_DEPTH || bytes > MAX_PATH_BYTES {
+                return None;
+            }
+            next = up(&within).filter(|_| !name.is_empty());
+        }
+        names.reverse();
+        let path = match names.as_slice() {
+            [] => return None,
+            [""] => "/".to_owned(),
+            names => names.join("/"),
+        };
+        if let Some(held) = self.0.get(path.as_str()) {
+            return Some(Arc::clone(held));
+        }
+        let path: Arc<str> = path.into();
+        self.0.insert(Arc::clone(&path));
+        Some(path)
+    }
+}
 
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`, and
 /// says whether it has them.
@@ -483,9 +555,65 @@ fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Arc;
 
-    use super::{Pieces, each_once};
+    use super::{MAX_DEPTH, MAX_PATH_BYTES, Paths, Pieces, each_once};
     use crate::finding::{ByteOffset, ByteRange};
+
+    /// The path of `folder` among `known` ones, each a number, a name and the
+    /// number of the folder it is in.
+    fn path(paths: &mut Paths, known: &[(usize, &str, usize)], folder: usize) -> Option<Arc<str>> {
+        paths.of(&folder, |number| {
+            let mut known = known.iter();
+            let (_, name, within) = known.find(|(known, ..)| known == number)?;
+            Some((*name, *within))
+        })
+    }
+
+    #[test]
+    fn a_path_begins_at_the_root_or_at_the_first_folder_that_is_known() {
+        let known = [
+            (1, "", 1),
+            (2, "Photos", 1),
+            (3, "2008", 2),
+            (5, "Beach", 4),
+            (6, "Morning", 5),
+        ];
+        let paths = &mut Paths::default();
+        for (folder, expected) in [
+            (1, Some("/")),
+            (2, Some("/Photos")),
+            (3, Some("/Photos/2008")),
+            (4, None),
+            (5, Some("Beach")),
+            (6, Some("Beach/Morning")),
+        ] {
+            assert_eq!(path(paths, &known, folder).as_deref(), expected);
+        }
+
+        // However many files are in one, its path is held once.
+        let [one, other] = [3, 3].map(|folder| path(paths, &known, folder).expect("a path"));
+        assert!(Arc::ptr_eq(&one, &other));
+    }
+
+    #[test]
+    fn folders_that_are_in_each_other_have_no_path() {
+        let paths = &mut Paths::default();
+        assert_eq!(path(paths, &[(1, "itself", 1)], 1), None);
+        assert_eq!(path(paths, &[(1, "one", 2), (2, "other", 1)], 1), None);
+        // Nor have more of them, or longer names, than there can be.
+        let deep = |folders| {
+            let known: Vec<_> = (0..folders)
+                .map(|folder| (folder, "a", folder + 1))
+                .collect();
+            path(&mut Paths::default(), &known, 0)
+        };
+        assert!(deep(MAX_DEPTH).is_some());
+        assert_eq!(deep(MAX_DEPTH + 1), None);
+        let long = "a".repeat(MAX_PATH_BYTES);
+        assert!(path(paths, &[(1, &long[1..], 2)], 1).is_some());
+        assert_eq!(path(paths, &[(1, &long, 2)], 1), None);
+    }
 
     #[test]
     fn a_file_ends_before_its_first_gap_and_at_its_size() {

@@ -39,6 +39,7 @@ use argos_engine::fixture::volumes::{
     NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
+use argos_engine::fs::ntfs::Folders;
 use argos_engine::fs::{self, Files, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
@@ -70,7 +71,14 @@ fn check_files(files: &Files, origin: Origin, medium: &[u8]) {
     for file in deleted.iter().chain(lost) {
         let pieces = file.extents.len();
         assert!(pieces <= room, "a file of {pieces} pieces where {room} fit");
+        check_folder(file.folder.as_deref());
     }
+}
+
+/// A path has an end, also where folders are in each other.
+fn check_folder(folder: Option<&str>) {
+    let names = folder.map_or(0, |folder| folder.split('/').count());
+    assert!(names <= 65, "a folder {names} deep");
 }
 
 fn read_partitions(medium: &[u8]) {
@@ -105,11 +113,16 @@ fn read_ntfs(medium: &[u8]) {
     let src = &mut Metered::new(medium);
     let whole = ByteRange::new(START, medium.len() as u64);
     assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
-    assert!(ntfs::indx_names(medium).len() <= medium.len() / 8);
+    let entries = ntfs::index_entries(medium, START);
+    assert!(entries.len() <= medium.len() / 8);
+    let mut folders = Folders::from_entries(&entries);
+    for entry in &entries {
+        check_folder(folders.of(entry).as_deref());
+    }
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
     let (mut census, mut described) = (ntfs::Census::default(), 0);
-    ntfs::orphans(src, whole, &mut census, |orphan| {
+    ntfs::orphans(src, whole, &mut census, &mut folders, |orphan| {
         described += 1;
         // A run takes three bytes of a record at least.
         let layout = Layout {
@@ -139,7 +152,7 @@ fn read_ntfs(medium: &[u8]) {
     for known in [Vec::new(), volume.iter().collect()] {
         let src = &mut Metered::new(medium);
         for mut volume in ntfs::Ntfs::from_tables(src, &places, &known) {
-            let files = volume.recover_deleted(src, &[], Origin::Residual);
+            let files = volume.recover_deleted(src, &[], &mut folders, Origin::Residual);
             check_files(&files, Origin::Residual, medium);
         }
     }
@@ -149,7 +162,7 @@ fn read_ntfs(medium: &[u8]) {
     };
     let deletions = volume.change_journal(src);
     for origin in ORIGINS {
-        let files = volume.recover_deleted(src, &deletions, origin);
+        let files = volume.recover_deleted(src, &deletions, &mut folders, origin);
         check_files(&files, origin, medium);
         let files = || files.deleted.iter().chain(&files.lost);
         let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
@@ -157,15 +170,26 @@ fn read_ntfs(medium: &[u8]) {
     }
     let _ = volume.created(volumes::NTFS_FILE);
     volume.yield_to(&volume.clone());
-    let files = volume.recover_deleted(src, &deletions, Origin::Residual);
+    let files = volume.recover_deleted(src, &deletions, &mut folders, Origin::Residual);
     assert!(files.deleted.is_empty() && files.lost.is_empty());
     assert!(volume.records().count() <= 1, "more than the mirror");
 }
 
-/// Two names in a directory index, the second of which was taken out.
+/// Two names in a directory index, the second of which was taken out, and those of
+/// two folders that are in each other.
 fn ntfs_index() -> Vec<u8> {
     let name = |name| volumes::ntfs_name(name, volumes::NTFS_CREATED, 8192);
-    volumes::ntfs_indx(&[(24, name("seed.jpg")), (25, name("other.jpg"))], &[25])
+    let folder = |within, name| {
+        let times = volumes::NTFS_CREATED..volumes::NTFS_WRITTEN;
+        volumes::ntfs_folder(volumes::ntfs_reference(within, 1), name, times)
+    };
+    let entries = [
+        (40, folder(41, "one")),
+        (41, folder(40, "other")),
+        (24, name("seed.jpg")),
+        (25, name("other.jpg")),
+    ];
+    volumes::ntfs_indx(&entries, &[25])
 }
 
 /// Two deletions in a change journal.
@@ -175,8 +199,9 @@ fn ntfs_journal() -> Vec<u8> {
 }
 
 /// An NTFS volume with a deleted file split across two records, one held in its
-/// record, one that exists and has a cluster of the first, a change journal, a
-/// directory index, and a table in four pieces.
+/// record, one that exists and has a cluster of the first, a folder that is in
+/// itself and has the last two, a change journal, a directory index, and a table in
+/// four pieces.
 fn ntfs_volume() -> Vec<u8> {
     let layout = NtfsLayout {
         table: vec![(4, 3), (8, 2), (7, 1), (10, 2)],
@@ -186,12 +211,17 @@ fn ntfs_volume() -> Vec<u8> {
     let first = NtfsRecord::deleted("seed.jpg").list("", &[(0, 24), (1, 25)]);
     volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
     volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
-    volume.add(NtfsRecord::deleted("small.png").attribute(0x80, &[7; 600]));
-    volume.add(NtfsRecord::live("kept.jpg").stream("", &[(13, 1), (3, 1)], 8000));
+    let folder = volumes::ntfs_reference(29, 1);
+    let small = NtfsRecord::deleted("small.png").within(folder);
+    volume.add(small.attribute(0x80, &[7; 600]));
+    let kept = NtfsRecord::live("kept.jpg").within(folder);
+    volume.add(kept.stream("", &[(13, 1), (3, 1)], 8000));
     let journal = ntfs_journal();
     let runs = [(volumes::NTFS_HOLE, 3), volume.write(1, &journal)];
     let size = 3 * volumes::NTFS_CLUSTER + journal.len();
     volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
+    let folder = NtfsRecord::live("folder").folder().within(folder);
+    assert_eq!(volume.add(folder), 29);
     volume.write(2, &ntfs_index());
     volume.into_bytes()
 }
@@ -295,6 +325,30 @@ fn ext4_files() -> Vec<u8> {
     volume.into_bytes()
 }
 
+/// The same with the file in two folders that are in each other. Nothing leads to
+/// them from the root.
+fn ext4_looping_folders() -> Vec<u8> {
+    const BLOCK: usize = volumes::EXT4_BLOCK;
+    let mut volume = Ext4Volume::new(volumes::EXT4_DATA_AT + BLOCK);
+    let one = volume.folder(volumes::EXT4_ROOT, "one");
+    let other = volume.folder(one, "other");
+    volume.add(other, &blank(&[(volumes::EXT4_DATA_AT, BLOCK)]));
+    let mut bytes = volume.into_bytes();
+    let directory = |own: usize| {
+        let begin = [u32::try_from(own).expect("a small number"), 0x0201_000C];
+        let begin: Vec<u8> = begin.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let mut blocks = bytes.as_chunks::<BLOCK>().0.iter();
+        let block = blocks.position(|block| block.starts_with(&begin));
+        block.expect("a directory") * BLOCK
+    };
+    let [root, other] = [volumes::EXT4_ROOT, other].map(directory);
+    bytes[root..root + BLOCK].fill(0);
+    // Behind the entry of itself comes that of the one it is in.
+    assert_eq!(&bytes[other + 12 + 8..][..2], b"..");
+    put(&mut bytes, other + 12 + 8, b"up");
+    bytes
+}
+
 #[test]
 fn ext4_volumes() {
     const BLOCK: usize = volumes::EXT4_BLOCK;
@@ -307,11 +361,9 @@ fn ext4_volumes() {
     });
     withstands(read_ext4, 1, inputs);
     withstands(read_ext4, 1, [ext4_files().into()]);
-    withstands(
-        read_ext4,
-        0,
-        [0, 1].map(|blocks| ext4_shared_tree(blocks).into()),
-    );
+    let [none, one] = [0, 1].map(ext4_shared_tree);
+    let crafted = [none, one, ext4_looping_folders()];
+    withstands(read_ext4, 0, crafted.map(Input::from));
 }
 
 fn read_fat(medium: &[u8]) {
@@ -416,12 +468,27 @@ fn fat_looping_directory() -> Vec<u8> {
     volume
 }
 
+/// A FAT32 volume with a deleted file in two folders that are in each other.
+/// Nothing leads to them since a quick format.
+fn fat_looping_folders() -> Vec<u8> {
+    let mut volume = FatVolume::fat32(96 * 1024, volumes::FAT_CLUSTER);
+    let one = volume.folder(FatVolume::ROOT, "one", 1);
+    let other = volume.folder(one, "other", 1);
+    volume.write(other, "seed.jpg", &[0; 9000]);
+    let up = volume.offset_of(other) + 32;
+    let mut bytes = volume.formatted(volumes::FAT_CLUSTER).into_bytes();
+    assert_eq!(&bytes[up..up + 3], b".. ");
+    put(&mut bytes, up, b"UP ");
+    bytes
+}
+
 #[test]
 fn fat_and_exfat_volumes() {
     let families = [FatVolume::fat16, FatVolume::fat32, FatVolume::exfat];
     let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
     withstands(read_fat, 1, inputs);
-    withstands(read_fat, 0, [fat_looping_directory().into()]);
+    let crafted = [fat_looping_directory(), fat_looping_folders()];
+    withstands(read_fat, 0, crafted.map(Input::from));
     // With so many clusters it is one of FAT16, all but the first of which the
     // medium has lost.
     let mut long = fat_volume(FatVolume::fat16(4500 * 512, 512), &[0; 1500]);
@@ -452,15 +519,19 @@ fn read_apfs(medium: &[u8]) {
 }
 
 /// An APFS container with a snapshot and a second volume, from which a file in
-/// two leaves is deleted. And where its objects lie.
+/// two leaves is deleted. It was in two folders that are in each other. And where
+/// its objects lie.
 fn apfs_container() -> (Vec<u8>, Vec<usize>) {
     const BLOCK: usize = volumes::APFS_BLOCK;
     let at = volumes::APFS_DATA_AT;
     let mut container = ApfsContainer::new(at + 8 * BLOCK);
-    let gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
+    let mut gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
     let kept = container.add(&blank(&[(at + BLOCK, BLOCK)]));
+    let [mut one, mut other] = ["one", "other"].map(|name| container.folder(name));
+    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
     let (first, rest) = gone.split(1);
-    container.write(volumes::APFS_VOLUME, &[&[&first], &[&rest, &kept]]);
+    let leaf = [&rest, &kept, &one, &other];
+    container.write(volumes::APFS_VOLUME, &[&[&first], &leaf]);
     container.write(volumes::APFS_VOLUME + 1, &[&[&kept]]);
     container.snapshot(volumes::APFS_VOLUME);
     container.commit();
@@ -502,14 +573,16 @@ fn read_btrfs(medium: &[u8]) {
     }
 }
 
-/// A btrfs volume with a snapshot, from which a file in two pieces is deleted.
-/// And where its tree blocks lie.
+/// A btrfs volume with a snapshot, from which a file in two pieces is deleted. It
+/// was in two folders that are in each other. And where its tree blocks lie.
 fn btrfs_volume() -> (Vec<u8>, Vec<usize>) {
     let at = volumes::BTRFS_DATA_AT;
     let mut volume = BtrfsVolume::new(at + 32 * 1024);
-    let gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
+    let mut gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
     let kept = volume.add(&blank(&[(at + 4096, 4096)]));
-    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept]]);
+    let [mut one, mut other] = ["one", "other"].map(|name| volume.folder(name));
+    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
+    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept, &one, &other]]);
     volume.snapshot(256, volumes::BTRFS_FILES);
     volume.commit();
     volume.write(volumes::BTRFS_FILES, &[&[&kept]]);
@@ -541,8 +614,8 @@ fn read_residue(medium: &[u8]) {
     fs::volumes::scan_window(medium, START, &mut found);
     found.normalize();
     let sectors = medium.len() / 512;
-    assert!(found.anchors.len() <= sectors && found.ntfs_indexes.len() <= sectors);
-    assert!(found.ntfs_tables.len() <= sectors);
+    assert!(found.anchors.len() <= sectors && found.ntfs_tables.len() <= sectors);
+    assert!(found.ntfs_entries.len() <= medium.len() / 8);
 }
 
 #[test]

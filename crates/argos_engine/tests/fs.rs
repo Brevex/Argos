@@ -23,14 +23,15 @@ use argos_engine::fixture::volumes::{
     NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN,
     NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container, apfs_cycle, apfs_reseal,
     btrfs_cycle, btrfs_reseal, btrfs_volume, exfat_checksum, ext4_directory, ext4_in_use,
-    ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, mbr_with, ntfs_indx,
-    ntfs_name, ntfs_volume, truncated, usn_deletion, with_u16_le, with_u32_le, zero_filled,
+    ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, mbr_with, ntfs_folder,
+    ntfs_indx, ntfs_name, ntfs_reference, ntfs_volume, truncated, usn_deletion, with_u16_le,
+    with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Clue, Fat};
-use argos_engine::fs::ntfs::{self, LostFile, Ntfs, Orphan};
+use argos_engine::fs::ntfs::{self, Folders, LostFile, Ntfs, Orphan, Reference};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
 use argos_engine::fs::{DeletedFile, Files, FsKind, Layout, Origin, Volume};
 
@@ -70,7 +71,7 @@ fn ntfs_files(image: &[u8], origin: Origin) -> Files {
     let mut src = Cursor::new(image);
     let mut fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
     let deletions = fs.change_journal(&mut src);
-    fs.recover_deleted(&mut src, &deletions, origin)
+    fs.recover_deleted(&mut src, &deletions, &mut Folders::default(), origin)
 }
 
 fn ext4_files(image: &[u8], origin: Origin) -> Files {
@@ -160,6 +161,17 @@ fn assert_deleted(found: &[DeletedFile], files: &[(&str, ByteRange, Confidence)]
     assert_eq!(found, expected, "{case}");
 }
 
+/// The folder of the one of `files` that has this name.
+fn folder_of<'a>(files: &'a [DeletedFile], name: &str) -> Option<&'a str> {
+    let mut files = files
+        .iter()
+        .filter(|file| file.name.as_deref() == Some(name));
+    let file = files
+        .next()
+        .unwrap_or_else(|| panic!("no file is called {name}"));
+    file.folder.as_deref()
+}
+
 /// Where a volume at the start of a medium has its first superblock.
 const EXT4_ANCHOR: ByteOffset = ByteOffset::new(1024);
 const BTRFS_ANCHOR: ByteOffset = ByteOffset::new(BTRFS_SUPERBLOCK_AT as u64);
@@ -229,7 +241,8 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let image = ntfs_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, NTFS_FILE_AT - NTFS_RECORD);
     let mut ntfs = Ntfs::locate(&mut src, start).expect("NTFS");
-    let from_ntfs = ntfs.recover_deleted(&mut src, &[], today).deleted;
+    let folders = &mut Folders::default();
+    let from_ntfs = ntfs.recover_deleted(&mut src, &[], folders, today).deleted;
 
     let image = ext4_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, 11 * EXT4_BLOCK);
@@ -442,8 +455,10 @@ fn windows_time(ticks: u64) -> SystemTime {
 /// What a deleted file called `name` comes back as, when its record lies at
 /// `record_at` and says that its `size` bytes are in `extents`.
 fn ntfs_file(name: &str, record_at: usize, size: u64, extents: Vec<ByteRange>) -> DeletedFile {
+    let name = Some(name.to_owned()).filter(|name| !name.is_empty());
     DeletedFile {
-        name: Some(name.to_owned()).filter(|name| !name.is_empty()),
+        folder: name.as_ref().map(|_| "/".into()),
+        name,
         timestamps: Timestamps {
             created: Some(windows_time(NTFS_CREATED)),
             modified: Some(windows_time(NTFS_WRITTEN)),
@@ -532,7 +547,8 @@ fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
             assert_eq!(fs.volume().allocation_bytes, layout.cluster as u64);
             let expected = on_medium(&file, record_at);
             assert_eq!(held(&image, &expected.extents), file.content);
-            let found = fs.recover_deleted(&mut src, &[], Origin::Current);
+            let folders = &mut Folders::default();
+            let found = fs.recover_deleted(&mut src, &[], folders, Origin::Current);
             assert_eq!(found.deleted, [expected]);
         }
     }
@@ -566,8 +582,8 @@ fn a_volume_that_lost_both_boot_sectors_is_found_by_its_table() {
             let start = ByteOffset::new(place.start as u64);
             assert_eq!(volume.range, ByteRange::new(start, place.len() as u64));
             assert_eq!(volume.allocation_bytes, layout.cluster as u64);
-            let src = &mut Cursor::new(&image);
-            let files = found[0].recover_deleted(src, &[], Origin::Residual);
+            let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
+            let files = found[0].recover_deleted(src, &[], folders, Origin::Residual);
             assert_eq!(files.deleted, [on_medium(&file, record_at)]);
         }
     }
@@ -600,7 +616,8 @@ fn the_size_of_a_cluster_is_known_where_the_table_does_not_say_it() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].volume().allocation_bytes, NTFS_CLUSTER as u64);
-    let lost = found[0].recover_deleted(&mut Cursor::new(&image), &[], Origin::Residual);
+    let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
+    let lost = found[0].recover_deleted(src, &[], folders, Origin::Residual);
     let extents = vec![from_cluster(40, NTFS_CLUSTER as u64)];
     let record_at = usize::try_from(number).expect("a small number") * NTFS_RECORD;
     let record_at = 40 * NTFS_CLUSTER + record_at - 4 * NTFS_CLUSTER;
@@ -679,8 +696,10 @@ fn a_table_that_was_moved_is_of_one_volume_with_the_former() {
     let mut found = by_tables(&image, &[]);
 
     assert_eq!(starts(&found), [0]);
-    let files = found[0].recover_deleted(src, &[], Origin::Residual).lost;
-    let names: Vec<_> = files.iter().map(|file| file.name.as_deref()).collect();
+    let folders = &mut Folders::default();
+    let files = found[0].recover_deleted(src, &[], folders, Origin::Residual);
+    let names = files.lost.iter().map(|file| file.name.as_deref());
+    let names: Vec<_> = names.collect();
     assert_eq!(names, [Some("photo.jpg"), Some("later.jpg")]);
 }
 
@@ -731,9 +750,9 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let start = ByteOffset::new(0);
     let fs = Ntfs::locate(&mut Cursor::new(&image), start).expect("an NTFS volume");
     let (found, _) = orphans(&image, NTFS_FILE_AT..image.len());
-    let found = found.into_iter();
+    let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(fs.volume().layout()))
+        .map(|orphan| orphan.into_deleted_file(layout, &mut Folders::default()))
         .collect();
     assert_eq!(found, [expected]);
 }
@@ -928,9 +947,9 @@ fn a_record_of_no_deleted_file_is_not_reported() {
     let fs = Ntfs::from_boot_sector(&boot, ByteOffset::new(0)).expect("a boot sector");
     let mirror = image.len() - 2 * NTFS_CLUSTER;
     let (found, census) = orphans(&image, NTFS_FILE_AT..mirror);
-    let found = found.into_iter();
+    let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(fs.volume().layout()))
+        .map(|orphan| orphan.into_deleted_file(layout, &mut Folders::default()))
         .collect();
     let existed = ntfs_file("live.jpg", NTFS_FILE_AT, 4096, expected.extents.clone());
     assert_eq!(found, [existed, expected]);
@@ -1008,6 +1027,7 @@ fn a_change_journal_is_read_wherever_it_lies() {
     let found = ntfs::usn_deletions(&journal[96 * journal.len() / 100 + 8..]);
     let expected = [97, 98, 99].map(|record| ntfs::UsnDeletion {
         name: name(record),
+        folder: Reference::new(5, 1),
         record,
         timestamp: Some(windows_time(NTFS_DELETED)),
     });
@@ -1067,6 +1087,7 @@ fn a_deletion_is_that_of_the_last_file_a_record_had() {
 fn an_index_still_has_the_names_that_were_taken_out_of_it() {
     let entries = ["a.jpg", "b.jpg", "c.jpg"].map(|name| ntfs_name(name, NTFS_CREATED, 9000));
     let entries: Vec<_> = (26..).zip(entries).collect();
+    let at = ByteOffset::new(1 << 20);
     for (removed, expected) in [
         (
             &[][..],
@@ -1091,16 +1112,33 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
             &[("c.jpg", Some(28)), ("c.jpg", None), ("c.jpg", None)],
         ),
     ] {
-        let names = ntfs::indx_names(&ntfs_indx(&entries, removed));
+        let index = ntfs_indx(&entries, removed);
+        let found = ntfs::index_entries(&index, at);
 
-        let found: Vec<_> = names
+        let names: Vec<_> = found
             .iter()
-            .map(|name| (name.name.as_str(), name.record))
+            .map(|entry| {
+                (
+                    entry.name.name.as_str(),
+                    entry.record.map(Reference::number),
+                )
+            })
             .collect();
-        assert_eq!(found, expected, "{removed:?} removed");
-        let facts = |name: &ntfs::FileName| (name.timestamps.created, name.size, name.is_alias);
-        let expected = (Some(windows_time(NTFS_CREATED)), 9000, false);
-        assert!(names.iter().all(|name| facts(name) == expected));
+        assert_eq!(names, expected, "{removed:?} removed");
+        for entry in &found {
+            let name = &entry.name;
+            assert_eq!(name.timestamps.created, Some(windows_time(NTFS_CREATED)));
+            assert_eq!(
+                (name.size, name.is_alias, name.is_folder),
+                (9000, false, false)
+            );
+            // The header is 16 bytes, unless it is not of this entry any more.
+            let header = if entry.record.is_some() { 16 } else { 0 };
+            let skip = usize::try_from(entry.at.get() - at.get()).expect("within the buffer");
+            let units = &index[skip + header + 66..];
+            let first = u16::from_le_bytes([units[0], units[1]]);
+            assert_eq!(char::from_u32(first.into()), name.name.chars().next());
+        }
     }
 
     // Lengths that do not fit its name are something else's, and so is the
@@ -1108,8 +1146,10 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
     let first = 64;
     let index = with_u16_le(&ntfs_indx(&entries, &[]), first + 8, 400);
     let index = with_u16_le(&index, first + 10, 300);
-    let names = ntfs::indx_names(&index);
-    let records: Vec<_> = names.iter().map(|name| name.record).collect();
+    let found = ntfs::index_entries(&index, at).into_iter();
+    let records: Vec<_> = found
+        .map(|entry| entry.record.map(Reference::number))
+        .collect();
     assert_eq!(records, [None, Some(27), Some(28)]);
 }
 
@@ -1160,12 +1200,13 @@ fn a_volume_that_was_made_smaller_has_its_files_still() {
     });
     let layout = before.volume();
     assert_eq!(layout.range.len, counted as u64);
-    let lost = before.recover_deleted(src, &[], Origin::Residual).lost;
-    assert_eq!(lost.len(), 1);
+    let folders = &mut Folders::default();
+    let files = before.recover_deleted(src, &[], folders, Origin::Residual);
+    assert_eq!(files.lost.len(), 1);
 
     before.yield_to(&now);
 
-    let files = before.recover_deleted(src, &[], Origin::Residual);
+    let files = before.recover_deleted(src, &[], folders, Origin::Residual);
     assert_eq!((files.lost, files.deleted), (Vec::new(), Vec::new()));
     // Records of before can still be resolved by it.
     assert_eq!(before.volume(), layout);
@@ -1178,7 +1219,7 @@ fn a_former_copy_of_a_record_is_told_from_an_orphan() {
     let image = volume.into_bytes();
     let src = &mut Cursor::new(&image);
     let mut fs = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
-    fs.recover_deleted(src, &[], Origin::Current);
+    fs.recover_deleted(src, &[], &mut Folders::default(), Origin::Current);
     let is_copy = |record: NtfsRecord, number| {
         let record = record.into_bytes(number, NTFS_RECORD);
         let (found, _) = orphans(&record, 0..NTFS_RECORD);
@@ -1193,14 +1234,227 @@ fn a_former_copy_of_a_record_is_told_from_an_orphan() {
     assert!(!is_copy(photo().unnumbered(), number));
 }
 
+#[test]
+fn an_ntfs_file_is_in_the_folder_that_its_reference_is_of() {
+    let after = NTFS_DELETED..NTFS_DELETED + 1;
+    for (folder, count, expected) in [
+        (NtfsRecord::live("there"), 1, Some("/there")),
+        // Windows counts a file when it is deleted, and one driver of Linux when
+        // another gets the record.
+        (NtfsRecord::deleted("by Windows"), 2, Some("/by Windows")),
+        (NtfsRecord::deleted("by Linux"), 1, Some("/by Linux")),
+        // Another folder has had the record since.
+        (NtfsRecord::live("later"), 2, None),
+        (NtfsRecord::deleted("later"), 3, None),
+        (NtfsRecord::deleted("later").lasting(after), 2, None),
+    ] {
+        let mut volume = NtfsVolume::new(NTFS_VOLUME);
+        let number = volume.add(folder.folder().counted(count));
+        let file = NtfsRecord::deleted("photo.jpg").within(ntfs_reference(number, 1));
+        volume.add(with_content(file));
+        let found = from_ntfs(&volume.into_bytes());
+        assert_eq!(folder_of(&found, "photo.jpg"), expected, "{count} files");
+    }
+}
+
+#[test]
+fn the_table_that_has_an_ntfs_file_knows_its_folder_best() {
+    let mut volume = NtfsVolume::new(NTFS_VOLUME);
+    volume.set(30, NtfsRecord::live("there").folder());
+    let photo = NtfsRecord::deleted("photo.jpg").within(ntfs_reference(30, 1));
+    volume.add(with_content(photo));
+    let image = volume.into_bytes();
+    let src = &mut Cursor::new(&image);
+    let mut fs = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
+    let times = NTFS_CREATED + 1..NTFS_DELETED;
+    let other = ntfs_folder(ntfs_reference(5, 1), "elsewhere", times);
+    let mut folders = Folders::from_entries(&index_of(&[(30, other)], &[]));
+
+    let files = fs.recover_deleted(src, &[], &mut folders, Origin::Current);
+
+    assert_eq!(folder_of(&files.deleted, "photo.jpg"), Some("/there"));
+    // A file outside of the table can have been in it as well. Now there are two
+    // that it can have been in.
+    assert_eq!(orphan_folder(&mut folders, 1..2), None);
+    let folders = &mut Folders::default();
+    fs.recover_deleted(src, &[], folders, Origin::Current);
+    assert_eq!(orphan_folder(folders, 1..2).as_deref(), Some("/there"));
+}
+
+/// The entries of a directory index with these records and names.
+fn index_of(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<ntfs::IndexEntry> {
+    ntfs::index_entries(&ntfs_indx(entries, removed), ByteOffset::new(0))
+}
+
+/// `hours` after the files of the NTFS fixtures were made.
+const fn ntfs_hour(hours: u64) -> u64 {
+    NTFS_CREATED + hours * 36_000_000_000
+}
+
+/// Which of `folders` had a file that was in the first with the record 30, and was
+/// there at these hours.
+fn orphan_folder(folders: &mut Folders, hours: Range<u64>) -> Option<String> {
+    let times = ntfs_hour(hours.start)..ntfs_hour(hours.end);
+    let record = NtfsRecord::live("photo.jpg").within(ntfs_reference(30, 1));
+    let record = with_content(record.lasting(times)).into_bytes(40, NTFS_RECORD);
+    let (mut found, _) = orphans(&record, 0..NTFS_RECORD);
+    let layout = Layout {
+        start: ByteOffset::new(0),
+        cluster_bytes: NTFS_CLUSTER as u64,
+    };
+    let file = found.remove(0).into_deleted_file(layout, folders);
+    file.folder.as_deref().map(str::to_owned)
+}
+
+#[test]
+fn a_sweep_keeps_the_folders_and_the_pictures_that_an_index_names() {
+    let file = |name| ntfs_name(name, NTFS_CREATED, 9);
+    let folder = ntfs_folder(
+        ntfs_reference(5, 1),
+        "Pictures.old",
+        NTFS_CREATED..NTFS_WRITTEN,
+    );
+    let entries = [
+        (30, file("beach.JPG")),
+        (31, file("notes.txt")),
+        (32, folder),
+        (33, file("jpg")),
+        (34, file("party.avi")),
+    ];
+    let found = residue(&ntfs_indx(&entries, &[])).ntfs_entries;
+    let names = found.iter().map(|entry| entry.name.name.as_str());
+    let expected = ["beach.JPG", "Pictures.old", "party.avi"];
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_folder_known_from_elsewhere_was_there_when_the_file_was() {
+    // Every volume that a disk had gave the same references. Here two of them had
+    // one after the other, and each a folder with the same.
+    let folder = |within, name: &str, hours: Range<u64>| {
+        let times = ntfs_hour(hours.start)..ntfs_hour(hours.end);
+        ntfs_folder(ntfs_reference(within, 1), name, times)
+    };
+    let known = |second| {
+        let volumes = [folder(5, "Album", 0..10), second];
+        let entries = volumes.map(|folder| index_of(&[(30, folder)], &[]));
+        Folders::from_entries(&entries.concat())
+    };
+    for (hours, expected) in [
+        (1..2, Some("/Album")),
+        (20..21, Some("/Cache")),
+        // A file can be moved there long after it was made, but not from one
+        // volume to another.
+        (12..25, Some("/Cache")),
+        (5..25, None),
+        // Neither was there.
+        (12..15, None),
+        (31..40, None),
+    ] {
+        let folders = &mut known(folder(5, "Cache", 20..30));
+        let found = orphan_folder(folders, hours.clone());
+        assert_eq!(found.as_deref(), expected, "{hours:?}");
+    }
+    // The same folder, which a backup brought back, and one that only has the
+    // same name.
+    for (within, expected) in [(5, Some("/Album")), (28, None)] {
+        let folders = &mut known(folder(within, "Album", 20..30));
+        let found = orphan_folder(folders, 5..25);
+        assert_eq!(found.as_deref(), expected, "in {within}");
+    }
+}
+
+#[test]
+fn what_an_index_lists_was_there_when_anything_in_it_changed() {
+    // An index has the times of a folder from the last time that they were
+    // written there.
+    let entry = |number, name: &str, hours: u64| {
+        let times = ntfs_hour(0)..ntfs_hour(hours);
+        (number, ntfs_folder(ntfs_reference(5, 1), name, times))
+    };
+    let long = "a".repeat(70);
+    let entries = [
+        entry(29, &long, 0),
+        entry(31, "2009", 20),
+        entry(30, "2008", 1),
+    ];
+    for (removed, expected) in [
+        (&[][..], Some("/2008")),
+        // What moves over a long name leaves whole entries behind it.
+        (&[29], Some("/2008")),
+        (&[29, 30], None),
+    ] {
+        let entries = index_of(&entries, removed);
+        let numbered = entries.iter().filter(|entry| {
+            entry.record == Some(Reference::new(30, 1)) && entry.name.name == "2008"
+        });
+        assert_eq!(numbered.count(), 1 + usize::from(removed.len() == 1));
+        let mut folders = Folders::from_entries(&entries);
+        let found = orphan_folder(&mut folders, 5..6);
+        assert_eq!(found.as_deref(), expected, "{removed:?} removed");
+        // By its own times alone.
+        let found = orphan_folder(&mut folders, 1..1);
+        assert_eq!(found.as_deref(), Some("/2008"), "{removed:?} removed");
+    }
+}
+
+#[test]
+fn a_folder_is_called_by_its_long_name_and_as_it_was_last() {
+    let entry = |name, hours: u64| {
+        let times = ntfs_hour(0)..ntfs_hour(hours);
+        ntfs_folder(ntfs_reference(5, 1), name, times)
+    };
+    let mut alias = entry("PHOTOS~1", 9);
+    alias[65] = 2;
+    let index = |name| index_of(&[(30, name)], &[]);
+    let names = [entry("Photos", 1), alias, entry("Photos of 2008", 5)];
+    let mut names = names.map(index);
+    for _ in 0..names.len() {
+        names.rotate_left(1);
+        let folders = &mut Folders::from_entries(&names.concat());
+        let found = orphan_folder(folders, 0..1);
+        assert_eq!(found.as_deref(), Some("/Photos of 2008"));
+    }
+}
+
+#[test]
+fn the_folders_above_a_file_are_known_from_wherever_they_are_named() {
+    // Its folder is in an index, and the one of that in a record that no table
+    // has. That one is in the root, or in another of which nothing is left.
+    let year = ntfs_folder(ntfs_reference(28, 1), "2008", NTFS_CREATED..NTFS_WRITTEN);
+    let year = index_of(&[(30, year)], &[]);
+    let photos = |within, count| {
+        let record = NtfsRecord::live("Photos").within(ntfs_reference(within, 1));
+        record.folder().counted(count).into_bytes(28, NTFS_RECORD)
+    };
+    for (record, expected) in [
+        (photos(5, 1), "/Photos/2008"),
+        (photos(27, 1), "Photos/2008"),
+        (vec![0; NTFS_RECORD], "2008"),
+        // The next folder with that record.
+        (photos(5, 2), "2008"),
+    ] {
+        let mut folders = Folders::from_entries(&year);
+        let all = ByteRange::new(ByteOffset::new(0), record.len() as u64);
+        let census = &mut ntfs::Census::default();
+        ntfs::orphans(&mut Cursor::new(record), all, census, &mut folders, |_| {
+            panic!("a folder is no file")
+        });
+        let found = orphan_folder(&mut folders, 1..2);
+        assert_eq!(found.as_deref(), Some(expected));
+    }
+}
+
 /// The records in `range` of `image` that describe a file, read as if no table
 /// had them, and what the pass counted.
 fn orphans(image: &[u8], range: Range<usize>) -> (Vec<Orphan>, ntfs::Census) {
     let start = ByteOffset::new(range.start as u64);
     let range = ByteRange::new(start, range.len() as u64);
     let (mut found, mut census) = (Vec::new(), ntfs::Census::default());
-    let src = &mut Cursor::new(image);
-    ntfs::orphans(src, range, &mut census, |orphan| found.push(orphan));
+    let (src, folders) = (&mut Cursor::new(image), &mut Folders::default());
+    ntfs::orphans(src, range, &mut census, folders, |orphan| {
+        found.push(orphan);
+    });
     (found, census)
 }
 
@@ -1232,7 +1486,7 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     assert_eq!(held(&image, &extents), file.content);
     let found = found.pop().expect("the record");
     assert_eq!(
-        found.into_deleted_file(fs.volume().layout()),
+        found.into_deleted_file(fs.volume().layout(), &mut Folders::default()),
         ntfs_file(&file.name, record_at, 9000, extents)
     );
     assert_eq!(census.seen, 1);
@@ -1346,8 +1600,10 @@ fn a_file_that_was_not_deleted_is_lost_with_its_volume() {
     // The counts of a second region add to those of the first.
     for pass in 1..=2 {
         let mut found = Vec::new();
-        let src = &mut Cursor::new(&image);
-        ntfs::orphans(src, whole, &mut census, |orphan| found.push(orphan));
+        let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
+        ntfs::orphans(src, whole, &mut census, folders, |orphan| {
+            found.push(orphan);
+        });
 
         let named = found.iter().map(ntfs::Orphan::is_picture);
         assert_eq!(named.collect::<Vec<_>>(), [true, true, false, false]);
@@ -1380,7 +1636,7 @@ fn no_debug_impl_ever_renders_a_name_read_off_the_medium() {
     let rendered = [
         format!("{:?}", from_ntfs(&image)[0]),
         format!("{:?}", lost_files(&image)[0]),
-        format!("{:?}", ntfs::indx_names(&index)[0]),
+        format!("{:?}", ntfs::index_entries(&index, ByteOffset::new(0))[0]),
         format!("{:?}", ntfs::usn_deletions(&journal)[0]),
         format!("{:?}", from_btrfs(&btrfs_volume(BTRFS_VOLUME, &planted))[0]),
     ];
@@ -1614,7 +1870,7 @@ const EXT4_DIRECTORY_AT: [usize; 2] = [
 /// `name`.
 fn with_ext4_name(image: &[u8], at: usize, name: &str) -> Vec<u8> {
     let mut image = image.to_vec();
-    let directory = ext4_directory(&[(2, "."), (2, ".."), (EXT4_FILE, name)]);
+    let directory = ext4_directory(&[(2, "."), (2, ".."), (EXT4_FILE, name)], |_| false);
     image[at..at + EXT4_BLOCK].copy_from_slice(&directory);
     image
 }
@@ -1839,6 +2095,45 @@ fn a_superblock_whose_counts_disagree_is_not_an_anchor() {
             None,
             "a superblock with {what} is not a superblock"
         );
+    }
+}
+
+/// Where the ext4 volume `image` has the directory that calls something `name`.
+fn ext4_directory_with(image: &[u8], name: &str) -> usize {
+    let mut blocks = image.as_chunks::<EXT4_BLOCK>().0.iter();
+    let block = blocks.position(|block| {
+        let mut parts = block.windows(name.len());
+        parts.any(|part| part == name.as_bytes())
+    });
+    block.expect("a directory with the name") * EXT4_BLOCK
+}
+
+#[test]
+fn the_folders_above_an_ext4_file_are_those_its_directories_still_name() {
+    let mut volume = Ext4Volume::new(1 << 20);
+    let photos = volume.folder(EXT4_ROOT, "Photos");
+    let year = volume.folder(photos, "2008");
+    volume.add(year, &FilePlan::new("beach.jpg", 64 * EXT4_BLOCK, 3000));
+    let whole = volume.into_bytes();
+    let beach = Some("beach.jpg");
+    for (lost, name, folder) in [
+        ("lost+found", beach, Some("2008")),
+        ("2008", beach, None),
+        ("beach.jpg", None, None),
+    ] {
+        let at = ext4_directory_with(&whole, lost);
+        let mut erased = whole.clone();
+        erased[at..at + EXT4_BLOCK].fill(0);
+        // Another directory was written there since, and says which one it is.
+        let entries = [(3, "."), (2, ".."), (photos, "Music"), (12, "song.mp3")];
+        let mut another = whole.clone();
+        let directory = ext4_directory(&entries, |number| number == photos);
+        another[at..at + EXT4_BLOCK].copy_from_slice(&directory);
+        for image in [erased, another] {
+            let found = ext4_files(&image, Origin::Residual).lost.remove(0);
+            assert_eq!(found.name.as_deref(), name, "without {lost}");
+            assert_eq!(found.folder.as_deref(), folder, "without {lost}");
+        }
     }
 }
 
@@ -3322,6 +3617,83 @@ fn a_quick_format_leaves_the_names_of_what_was_in_a_folder() {
 }
 
 #[test]
+fn a_fat_file_is_in_the_folder_that_lists_it() {
+    let names = ["photo.jpg", "in the root.jpg"];
+    for (kind, mut volume) in fat_volumes(64) {
+        // The inner folder and its picture are in front of the outer one.
+        let gaps = [1, 5000].map(|len| volume.write(FatVolume::ROOT, "gap", &vec![0; len]));
+        let camera = volume.folder(FatVolume::ROOT, "DCIM", 1);
+        for gap in &gaps {
+            volume.delete(gap);
+        }
+        let trip = volume.folder(camera, "holidays in Olinda", 1);
+        let photo = volume.write(trip, names[0], &content(5000, 1));
+        let other = volume.write(FatVolume::ROOT, names[1], &content(5000, 2));
+        let beside = volume.write(camera, "beside.jpg", &content(5000, 3));
+
+        // Both files are deleted, and then the folder as well. Another can have
+        // been where it was.
+        let mut deleted = volume.clone();
+        for file in [&photo, &other] {
+            deleted.delete(file);
+        }
+        let found = fat_files(&deleted.clone().into_bytes(), &[]);
+        let folders = names.map(|name| folder_of(&found, name));
+        let expected = [Some("/DCIM/holidays in Olinda"), Some("/")];
+        assert_eq!(folders, expected, "{kind:?}");
+        deleted.delete_folder(trip);
+        let after = deleted.clone().formatted(FAT_CLUSTER);
+        for (volume, shown) in [(deleted, &[][..]), (after, &[&photo, &beside])] {
+            let found = fat_files(&volume.into_bytes(), shown);
+            assert_eq!(folder_of(&found, names[0]), None, "{kind:?}");
+        }
+
+        // A quick format took the name of the outer folder, and what the root
+        // listed. One of exFAT does not state where it lies, so only a picture
+        // shows that it is of a volume laid out like this one.
+        let inner = volume.offset_of(trip);
+        let mut volume = volume.formatted(FAT_CLUSTER);
+        let image = volume.clone().into_bytes();
+        let shown = fat_files(&image, &[&photo, &beside]);
+        assert_eq!(folder_of(&shown, names[0]), Some("holidays in Olinda"));
+        let shown = fat_files(&image, &[&beside]);
+        assert_eq!(folder_of(&shown, names[0]), Some("holidays in Olinda"));
+        let found = fat_files(&image, &[&photo]);
+        let expected = (kind != FsKind::ExFat).then_some("holidays in Olinda");
+        assert_eq!(folder_of(&found, names[0]), expected, "{kind:?}");
+
+        // A folder of today is where the inner one was. The outer one, to which
+        // nothing leads, still has a name for that place.
+        let music = volume.folder(FatVolume::ROOT, "Music", 1);
+        assert_eq!(volume.offset_of(music), inner);
+        let song = volume.write(music, "cover.jpg", &content(5000, 4));
+        assert_eq!(song.plan.parts, photo.plan.parts);
+        volume.delete(&song);
+        let found = fat_files(&volume.into_bytes(), &[&song, &beside]);
+        assert_eq!(folder_of(&found, "cover.jpg"), Some("/Music"), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_folder_that_lost_its_first_sector_still_has_its_name() {
+    for (kind, mut volume) in fat_volumes(64) {
+        let camera = volume.folder(FatVolume::ROOT, "DCIM", 1);
+        let trip = volume.folder(camera, "trip", 1);
+        for _ in 0..16 {
+            volume.write(trip, "OTHER.TXT", &[1]);
+        }
+        let photo = volume.write(trip, "photo.jpg", &content(5000, 1));
+        let beside = volume.write(camera, "beside.jpg", &content(5000, 2));
+        let at = volume.offset_of(trip);
+        assert!(photo.entries.iter().all(|&entry| entry >= at + SECTOR));
+        let mut image = volume.formatted(FAT_CLUSTER).into_bytes();
+        image[at..at + SECTOR].fill(0);
+        let found = fat_files(&image, &[&photo, &beside]);
+        assert_eq!(folder_of(&found, "photo.jpg"), Some("trip"), "{kind:?}");
+    }
+}
+
+#[test]
 fn a_long_name_that_lost_its_end_gives_way_to_the_short_one() {
     // A cluster has 16 entries, and the first one of the folder is lost. The
     // last part of a name comes first, and the short name behind all of them.
@@ -3680,6 +4052,7 @@ fn a_deleted_apfs_file_has_its_name_its_times_and_its_place() {
         let at = |nanoseconds| Some(UNIX_EPOCH + Duration::from_nanos(nanoseconds));
         let expected = DeletedFile {
             name: Some(file.name.clone()),
+            folder: Some("/".into()),
             timestamps: Timestamps {
                 created: at(APFS_CREATED),
                 modified: at(APFS_WRITTEN),
@@ -3908,6 +4281,36 @@ fn an_apfs_file_does_not_go_on_in_another_volume() {
         .map(|file| (file.name.as_deref(), file.extents.len()))
         .collect();
     assert_eq!(blocks, [(Some("long.jpg"), 1), (Some("short.jpg"), 2)]);
+}
+
+#[test]
+fn a_deleted_apfs_file_is_in_the_folders_as_they_were_last() {
+    let (mut container, [mut gone]) = apfs_with(["gone.jpg"]);
+    let (photos, mut year) = (container.folder("Photos"), container.folder("2008"));
+    (year.within, gone.within) = (photos.number, year.number);
+    let renamed = ApfsFile {
+        name: "Photos of us".to_owned(),
+        ..photos.clone()
+    };
+    let before = [&gone, &photos, &year];
+    apfs_write(&mut container, &[&[&before], &[&[&renamed, &year]]]);
+    let folder = Some("/Photos of us/2008");
+    let found = from_apfs(&container.clone().into_bytes());
+    assert_eq!(folder_of(&found, "gone.jpg"), folder, "they are there");
+    apfs_write(&mut container, &[&[&[]]]);
+    let found = from_apfs(&container.clone().into_bytes());
+    assert_eq!(folder_of(&found, "gone.jpg"), folder, "they are gone too");
+
+    // Another volume has a folder with the same number, and nothing says which
+    // of them a leaf is of.
+    let theirs = ApfsFile {
+        made: year.made + 1,
+        ..year
+    };
+    container.write(APFS_VOLUME + 1, &[&[&theirs]]);
+    container.commit();
+    let found = from_apfs(&container.into_bytes());
+    assert_eq!(folder_of(&found, "gone.jpg"), None);
 }
 
 #[test]
@@ -4475,6 +4878,7 @@ fn a_deleted_btrfs_file_has_its_name_its_times_and_its_place() {
         let at = |seconds| Some(UNIX_EPOCH + Duration::from_secs(seconds));
         let expected = DeletedFile {
             name: Some(file.name.clone()),
+            folder: Some("/".into()),
             timestamps: Timestamps {
                 created: at(BTRFS_CREATED),
                 modified: at(BTRFS_WRITTEN),
@@ -4785,6 +5189,58 @@ fn the_files_of_a_btrfs_subvolume_are_deleted_with_it() {
     volume.remove(256);
     volume.commit();
     assert_deleted(&from_btrfs(&volume.into_bytes()), &expected, "removed");
+}
+
+#[test]
+fn a_deleted_btrfs_file_is_in_the_folders_as_they_were_last() {
+    let (mut volume, [mut gone]) = btrfs_with(["gone.jpg"]);
+    let (photos, mut year) = (volume.folder("Photos"), volume.folder("2008"));
+    (year.within, gone.within) = (photos.number, year.number);
+    let renamed = BtrfsFile {
+        name: "Photos of us".to_owned(),
+        ..photos.clone()
+    };
+    // A subvolume counts from the same number on.
+    let theirs = BtrfsFile {
+        name: "Music".to_owned(),
+        ..year.clone()
+    };
+    let song = BtrfsFile {
+        name: "song.jpg".to_owned(),
+        ..gone.clone()
+    };
+    // The name of a folder can be the first thing in a leaf.
+    let rest = BtrfsFile {
+        name: "Photos of 2008".to_owned(),
+        is_rest: true,
+        ..photos.clone()
+    };
+    let before = [&gone, &photos, &year];
+    volume.write(BTRFS_FILES, &[&before]);
+    volume.write(256, &[&[&song, &theirs]]);
+    volume.commit();
+    assert_eq!(from_btrfs(&volume.clone().into_bytes()), []);
+    for (leaves, expected, case) in [
+        (
+            &[&[&renamed, &year][..]][..],
+            "/Photos of us/2008",
+            "the folders are there",
+        ),
+        (
+            &[&[], &[&rest, &year]],
+            "/Photos of 2008/2008",
+            "the name begins a leaf",
+        ),
+        (&[&[]], "/Photos of 2008/2008", "all are gone"),
+    ] {
+        volume.write(BTRFS_FILES, leaves);
+        volume.write(256, &[&[&theirs]]);
+        volume.commit();
+        let found = from_btrfs(&volume.clone().into_bytes());
+        let folders = ["gone.jpg", "song.jpg"].map(|name| folder_of(&found, name));
+        // Nothing says what the one above is called in the subvolume.
+        assert_eq!(folders, [Some(expected), Some("Music")], "{case}");
+    }
 }
 
 #[test]
@@ -5568,8 +6024,9 @@ fn an_entry_that_no_file_can_have_is_none_of_a_folder() {
 }
 
 /// Asserts that a volume which is none of today has lost `files`, each with its
-/// name, its times and its place, and that one of today still has them. What it
-/// had deleted before is the same for both.
+/// name, its times and its place, the first in the folder `/Photos/2008` and the
+/// other in the root, and that one of today still has them. What it had deleted
+/// before is the same for both.
 fn assert_lost(read: impl Fn(Origin) -> Files, image: &[u8], files: &[FilePlan], case: &str) {
     let (today, before) = (read(Origin::Current), read(Origin::Residual));
     assert_eq!(today.lost, [], "{case}");
@@ -5579,6 +6036,8 @@ fn assert_lost(read: impl Fn(Origin) -> Files, image: &[u8], files: &[FilePlan],
     let names: Vec<_> = lost.iter().map(|file| file.name.as_deref()).collect();
     let expected: Vec<_> = files.iter().map(|file| Some(file.name.as_str())).collect();
     assert_eq!(names, expected, "{case}");
+    let folders: Vec<_> = lost.iter().map(|file| file.folder.as_deref()).collect();
+    assert_eq!(folders, [Some("/Photos/2008"), Some("/")], "{case}");
     for (found, file) in lost.iter().zip(files) {
         assert_eq!(found.confidence, Confidence::FsMetadata, "{case}");
         assert_eq!(found.size, file.content.len() as u64, "{case}");
@@ -5600,8 +6059,12 @@ fn a_volume_has_lost_the_files_it_had_when_another_took_its_place() {
     let gone = FilePlan::new("gone.jpg", at(20), 4096);
 
     let mut ntfs = NtfsVolume::new(NTFS_VOLUME);
-    for file in &files {
-        let record = ntfs.hold(NtfsRecord::live(&file.name), file);
+    let photos = ntfs.add(NtfsRecord::live("Photos").folder());
+    let year = NtfsRecord::live("2008").folder();
+    let year = ntfs.add(year.within(ntfs_reference(photos, 1)));
+    for (file, folder) in files.iter().zip([year, 5]) {
+        let record = NtfsRecord::live(&file.name).within(ntfs_reference(folder, 1));
+        let record = ntfs.hold(record, file);
         ntfs.add(record);
     }
     let record = ntfs.hold(NtfsRecord::deleted(&gone.name), &gone);
@@ -5612,18 +6075,23 @@ fn a_volume_has_lost_the_files_it_had_when_another_took_its_place() {
     assert_lost(read, &image, &files, "NTFS");
 
     let mut ext4 = Ext4Volume::new(1 << 20);
-    let folder = ext4.folder(EXT4_ROOT, "Pictures");
-    for file in &files {
+    let photos = ext4.folder(EXT4_ROOT, "Photos");
+    let year = ext4.folder(photos, "2008");
+    for (file, folder) in files.iter().zip([year, EXT4_ROOT]) {
         ext4.add(folder, file);
     }
     let image = ext4.into_bytes();
     assert_lost(|origin| ext4_files(&image, origin), &image, &files, "ext4");
 
     let mut btrfs = BtrfsVolume::new(BTRFS_VOLUME);
-    let [first, second, third] = [&files[0], &files[1], &gone].map(|file| btrfs.add(file));
-    btrfs.write(BTRFS_FILES, &[&[&first, &second, &third]]);
+    let (photos, mut year) = (btrfs.folder("Photos"), btrfs.folder("2008"));
+    year.within = photos.number;
+    let [mut first, second, third] = [&files[0], &files[1], &gone].map(|file| btrfs.add(file));
+    first.within = year.number;
+    let folders = [&photos, &year];
+    btrfs.write(BTRFS_FILES, &[&folders, &[&first, &second, &third]]);
     btrfs.commit();
-    btrfs.write(BTRFS_FILES, &[&[&first, &second]]);
+    btrfs.write(BTRFS_FILES, &[&folders, &[&first, &second]]);
     btrfs.commit();
     let image = btrfs.into_bytes();
     let read = |origin| btrfs_files(&image, origin);
@@ -5631,24 +6099,27 @@ fn a_volume_has_lost_the_files_it_had_when_another_took_its_place() {
     assert_lost(read, &image, &files, "btrfs");
 
     let mut apfs = ApfsContainer::new(APFS_CONTAINER);
-    let [first, second, third] = [&files[0], &files[1], &gone].map(|file| apfs.add(file));
-    apfs_write(
-        &mut apfs,
-        &[&[&[&first, &second, &third]], &[&[&first, &second]]],
-    );
+    let (photos, mut year) = (apfs.folder("Photos"), apfs.folder("2008"));
+    year.within = photos.number;
+    let [mut first, second, third] = [&files[0], &files[1], &gone].map(|file| apfs.add(file));
+    first.within = year.number;
+    let folders = [&photos, &year];
+    let before = [&folders[..], &[&first, &second, &third]];
+    apfs_write(&mut apfs, &[&before, &[&folders, &[&first, &second]]]);
     let image = apfs.into_bytes();
     let read = |origin| apfs_files(&image, origin);
     assert_eq!(read(Origin::Residual).deleted.len(), 1);
     assert_lost(read, &image, &files, "APFS");
 
     for (kind, mut card) in fat_volumes(64) {
-        let camera = card.folder(FatVolume::ROOT, "DCIM", 1);
-        let first = card.write(camera, "harbour.jpg", &content(9000, 1));
+        let photos = card.folder(FatVolume::ROOT, "Photos", 1);
+        let year = card.folder(photos, "2008", 1);
+        let first = card.write(year, "harbour.jpg", &content(9000, 1));
         // It goes around the first.
-        let gone = card.write(camera, "gone.jpg", &content(FAT_CLUSTER, 2));
-        card.write(camera, "kept.txt", &content(FAT_CLUSTER, 3));
+        let gone = card.write(year, "gone.jpg", &content(FAT_CLUSTER, 2));
+        card.write(year, "kept.txt", &content(FAT_CLUSTER, 3));
         card.delete(&gone);
-        let second = card.write(camera, "lighthouse.jpg", &content(9000, 4));
+        let second = card.write(FatVolume::ROOT, "lighthouse.jpg", &content(9000, 4));
         assert_eq!(second.plan.parts.len(), 2);
         let image = card.into_bytes();
         let read = |origin| {
@@ -5759,7 +6230,7 @@ fn windows_scanned_in_any_order_give_one_sweep() {
 
     let whole = residue(&image);
     assert!(
-        whole.ntfs_indexes.len() > 4,
+        whole.ntfs_entries.len() > 4,
         "the case needs several buffers"
     );
     assert_eq!(whole.fat_folders.len(), 1, "it lies in two windows");
@@ -5774,7 +6245,7 @@ fn lengths(sweep: &Sweep) -> [usize; 7] {
         sweep.anchors.len(),
         sweep.ntfs_records.len(),
         sweep.ntfs_tables.len(),
-        sweep.ntfs_indexes.len(),
+        sweep.ntfs_entries.len(),
         sweep.fat_folders.len(),
         sweep.apfs_objects.len(),
         sweep.btrfs_blocks.len(),
@@ -5791,7 +6262,9 @@ fn a_list_of_the_sweep_that_is_full_ends_no_other() {
     let volume = NtfsVolume::new(256 * 1024).into_bytes();
     let table = &volume[NTFS_FILE_AT - 24 * NTFS_RECORD..][..NTFS_RECORD];
     let record = NtfsRecord::deleted("photo.jpg").into_bytes(NTFS_FILE, NTFS_RECORD);
-    let index = ntfs_indx(&[(42, ntfs_name("old-name.jpg", NTFS_CREATED, 1))], &[]);
+    // As many names as such a buffer has room for.
+    let entry = |record| (record, ntfs_name("old-name.jpg", NTFS_CREATED, 1));
+    let index = ntfs_indx(&(24..59).map(entry).collect::<Vec<_>>(), &[]);
     let mut card = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
     let entry = card.write(FatVolume::ROOT, "OTHER.TXT", &[1]).entries[0];
     let folder = card.into_bytes()[entry..entry + 32].repeat(SECTOR / 32);
@@ -5801,13 +6274,12 @@ fn a_list_of_the_sweep_that_is_full_ends_no_other() {
     let object = usize::try_from(object).expect("a small number");
     let file = FilePlan::new("photo.jpg", BTRFS_DATA_AT, 1);
     let trees = btrfs_volume(BTRFS_DATA_AT + BTRFS_SECTOR, &file);
-    // In the order of the lists. What an index or a tree block is, its first
-    // sector says.
+    // In the order of the lists. What a tree block is, its first sector says.
     let kinds = [
         volume[..SECTOR].to_vec(),
         apart(&record),
         apart(table),
-        index[..SECTOR].to_vec(),
+        index,
         apart(&folder),
         apart(&container[object..object + APFS_BLOCK]),
         trees[BTRFS_CHUNK_TREE_AT..][..SECTOR].to_vec(),
@@ -5816,7 +6288,7 @@ fn a_list_of_the_sweep_that_is_full_ends_no_other() {
     let alone = lengths(&residue(&all));
     assert_eq!(
         alone,
-        [1, 2, 1, 1, 1, 1, 1],
+        [1, 2, 1, 35, 1, 1, 1],
         "the first record is one as well"
     );
 
@@ -5863,7 +6335,7 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
     let file = FilePlan::new("a.jpg", 64 * EXT4_BLOCK, 1);
     let volume = ext4_volume(256 * EXT4_BLOCK, &file);
     let block = |index: usize| volume[index * EXT4_BLOCK..][..EXT4_BLOCK].to_vec();
-    let folder = ext4_directory(&[(2, "."), (2, ".."), (11, "lost+found")]);
+    let folder = ext4_directory(&[(2, "."), (2, ".."), (11, "lost+found")], |_| true);
     let others = [
         ("an inode table", block(3)),
         ("a bitmap", block(EXT4_BITMAP)),

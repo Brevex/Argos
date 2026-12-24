@@ -30,10 +30,11 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, Files, FsKind, Layout, Origin, Pieces, SECTOR, Volume, append, read_at,
+    DeletedFile, Files, FsKind, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, read_at,
     read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps};
@@ -528,16 +529,19 @@ impl Fat {
             taken: Spans::default(),
             settled: Spans::default(),
         };
+        let mut listing = self.walk(src, &mut clusters);
+        let of_others = clusters.settled.runs();
+        let in_use = of_others.map(|run| self.extent(run)).collect();
+        self.add_in_use(src, listing.bitmap.as_ref(), &mut clusters);
+        let mut is_ours = self.add_stray(src, folders, origin, &mut clusters, &mut listing);
         let Listing {
             mut lost,
             existing,
             kept,
-            bitmap,
-        } = self.walk(src, &mut clusters);
-        let of_others = clusters.settled.runs();
-        let in_use = of_others.map(|run| self.extent(run)).collect();
-        self.add_in_use(src, bitmap.as_ref(), &mut clusters);
-        let mut is_ours = self.add_stray(src, folders, origin, &mut clusters, &mut lost);
+            mut folders,
+            stray,
+            ..
+        } = listing;
 
         // Windows clears the upper half of the cluster number when it deletes a
         // file from FAT32. It did here when images lie past the clusters that a
@@ -601,7 +605,7 @@ impl Fat {
                     clusters.taken.add(self.run_of(extent));
                     clusters.settled.add(self.run_of(extent));
                 }
-                found.push(file.at(Some(place)));
+                found.push((file.at(Some(place)), file.within));
                 false
             });
             if found.len() == before {
@@ -618,12 +622,28 @@ impl Fat {
         found.extend(lost.iter().map(|file| {
             let is_known = is_known(file, &is_ours);
             let place = is_known.then(|| self.content(file, file.first, &clusters));
-            file.at(place.flatten())
+            (file.at(place.flatten()), file.within)
         }));
+
+        // A stray folder of the volume before numbers the clusters as that did, and
+        // says nothing of the folders here.
+        for folder in &stray {
+            if folder.stray.is_none_or(|index| is_ours[index]) {
+                folders.add(folder);
+            }
+        }
+        let deleted = found.into_iter().map(|(file, within)| DeletedFile {
+            folder: within.and_then(|cluster| folders.path(cluster)),
+            ..file
+        });
+        let deleted = deleted.collect();
         let existing = existing.iter().filter(|_| origin == Origin::Residual);
-        let existing = existing.map(|file| file.at(self.held(file, &clusters.table)));
+        let existing = existing.map(|file| DeletedFile {
+            folder: file.within.and_then(|cluster| folders.path(cluster)),
+            ..file.at(self.held(file, &clusters.table))
+        });
         Files {
-            deleted: found,
+            deleted,
             lost: existing.collect(),
             in_use,
         }
@@ -655,7 +675,7 @@ impl Fat {
         })
     }
 
-    /// Adds to `lost` the files in those of `folders` that nothing leads to any
+    /// Adds to the `listing` what those of `folders` list that nothing leads to any
     /// more, and says of each whether it is one of this volume.
     ///
     /// They lie in `clusters` that are free. In a residual volume, they can also
@@ -673,7 +693,7 @@ impl Fat {
         folders: &[ByteRange],
         origin: Origin,
         clusters: &mut Clusters,
-        lost: &mut Vec<Listed>,
+        listing: &mut Listing,
     ) -> Vec<bool> {
         let of_others = match origin {
             Origin::Current => &clusters.taken,
@@ -689,17 +709,26 @@ impl Fat {
             while !left.is_empty() {
                 let part = left.start..left.end.min(left.start + MAX_FOLDER_BYTES);
                 left.start = part.end;
-                for (is_proven, entries) in self.folders_in(src, part, of_others) {
+                for folder in self.folders_in(src, part, of_others) {
                     let stray = Some(is_ours.len());
-                    is_ours.push(is_proven);
+                    is_ours.push(folder.is_proven);
                     let entries = match self.kind {
-                        FsKind::ExFat => &entries,
-                        _ => past_cut_name(&entries),
+                        FsKind::ExFat => folder.entries.as_slice(),
+                        _ => past_cut_name(&folder.entries),
                     };
-                    let files = self.listed(entries).into_iter();
-                    let files = files.filter(|listed| !listed.is_folder && listed.size > 0);
-                    let left = MAX_HELD.saturating_sub(lost.len());
-                    lost.extend(files.take(left).map(|file| Listed { stray, ..file }));
+                    let left = MAX_HELD.saturating_sub(listing.lost.len() + listing.stray.len());
+                    for listed in self.listed(entries).into_iter().take(left) {
+                        let listed = Listed {
+                            stray,
+                            within: Some(folder.cluster),
+                            ..listed
+                        };
+                        if listed.is_folder {
+                            listing.stray.push(listed);
+                        } else if listed.size > 0 {
+                            listing.lost.push(listed);
+                        }
+                    }
                 }
             }
         }
@@ -714,15 +743,14 @@ impl Fat {
         is_ours
     }
 
-    /// The entries of each folder in `sectors`, and whether it states that it
-    /// lies where it does. The clusters `of_others` are left out.
+    /// The folders in `sectors`. The clusters `of_others` are left out.
     fn folders_in<R: Read + Seek>(
         &self,
         src: &mut R,
         sectors: Range<u64>,
         of_others: &Spans,
-    ) -> Vec<(bool, Vec<Entry>)> {
-        let mut found: Vec<(bool, Vec<Entry>)> = Vec::new();
+    ) -> Vec<Stray> {
+        let mut found: Vec<Stray> = Vec::new();
         // Whether the last folder goes on in the next sector.
         let mut goes_on = false;
         let mut from = sectors.start;
@@ -744,13 +772,16 @@ impl Fat {
                     }
                     let itself = self.itself(&entries[0]);
                     if !goes_on || itself.is_some() {
-                        let is_itself = at == start && itself == Some(cluster);
-                        found.push((is_itself, Vec::new()));
+                        found.push(Stray {
+                            cluster,
+                            is_proven: at == start && itself == Some(cluster),
+                            entries: Vec::new(),
+                        });
                     }
                     let used = entries.iter().take_while(|entry| entry[0] != 0);
                     goes_on = used.clone().count() == entries.len();
-                    if let Some((_, held)) = found.last_mut() {
-                        held.extend(used);
+                    if let Some(folder) = found.last_mut() {
+                        folder.entries.extend(used);
                     }
                 }
                 true
@@ -959,19 +990,22 @@ impl Fat {
     fn walk<R: Read + Seek>(&self, src: &mut R, clusters: &mut Clusters) -> Listing {
         let mut listing = Listing::default();
         let mut read = Spans::default();
-        let mut entries = match self.root {
+        let (mut within, mut entries) = match self.root {
             Some(Root::Cluster(first)) => {
                 let root = Listed::system(first, MAX_FOLDER_BYTES);
                 self.keep(&root, &mut listing, clusters);
-                self.read_folder(src, &root, &clusters.table, &mut read)
+                let entries = self.read_folder(src, &root, &clusters.table, &mut read);
+                (first, entries)
             }
             Some(Root::Area(area)) => {
                 let mut entries = Vec::new();
                 append_entries(src, area, &mut entries);
-                entries
+                (0, entries)
             }
             None => return listing,
         };
+        let root = (String::new(), within);
+        listing.folders.known.insert(within, root);
         // Breadth first, so a tree that reaches the limit still yields what lies
         // nearest the root, where a person's own folders are.
         let mut queue = VecDeque::new();
@@ -985,6 +1019,10 @@ impl Fat {
                 });
             }
             for listed in self.listed(&entries) {
+                let listed = Listed {
+                    within: Some(within),
+                    ..listed
+                };
                 if !listed.is_deleted {
                     self.keep(&listed, &mut listing, clusters);
                 }
@@ -992,6 +1030,7 @@ impl Fat {
                     (false, true) => &mut listing.lost,
                     (false, false) => &mut listing.existing,
                     (true, false) if queue.len() < MAX_FOLDERS => {
+                        listing.folders.add(&listed);
                         queue.push_back(listed);
                         continue;
                     }
@@ -1004,6 +1043,7 @@ impl Fat {
             let held = listing.lost.len() + listing.existing.len() + listing.kept.len();
             let next = queue.pop_front().filter(|_| held < MAX_HELD);
             let Some(folder) = next else { break };
+            within = folder.first;
             entries = self.read_folder(src, &folder, &clusters.table, &mut read);
         }
         listing
@@ -1133,8 +1173,54 @@ struct Listing {
     existing: Vec<Listed>,
     /// First clusters of the files and folders that still exist.
     kept: HashSet<u64>,
+    /// The folders that can be reached from the root, and those listed in one that
+    /// nothing leads to.
+    folders: Folders,
+    stray: Vec<Listed>,
     /// What says which clusters are in use, in exFAT.
     bitmap: Option<Listed>,
+}
+
+/// What the folders of a volume are called and which one each is in, by their
+/// first clusters. The root of FAT12 and FAT16 has none, and counts as zero.
+#[derive(Default)]
+struct Folders {
+    known: HashMap<u64, (String, u64)>,
+    paths: Paths,
+}
+
+impl Folders {
+    /// Adds a folder, unless another is known to begin where it does.
+    ///
+    /// Where a deleted one began another folder may have been since, and Windows
+    /// clears half of that number in FAT32. So it is not added.
+    fn add(&mut self, folder: &Listed) {
+        if let (Some(name), Some(within)) = (&folder.name, folder.within)
+            && !folder.is_deleted
+        {
+            let named = || (name.clone(), within);
+            self.known.entry(folder.first).or_insert_with(named);
+        }
+    }
+
+    /// The path of the folder that begins in this cluster.
+    fn path(&mut self, first: u64) -> Option<Arc<str>> {
+        let known = &self.known;
+        self.paths.of(&first, |first| {
+            let (name, within) = known.get(first)?;
+            Some((name.as_str(), *within))
+        })
+    }
+}
+
+/// What is left of a folder that nothing leads to.
+struct Stray {
+    /// The cluster it was found in. That is of one folder alone: when one is known
+    /// to begin there it is this one, even without its first sector.
+    cluster: u64,
+    /// Whether it states that it lies where it does.
+    is_proven: bool,
+    entries: Vec<Entry>,
 }
 
 /// A file or folder, as its entries describe it.
@@ -1151,6 +1237,8 @@ struct Listed {
     is_contiguous: bool,
     is_folder: bool,
     is_deleted: bool,
+    /// The first cluster of the folder that lists it, when that is known.
+    within: Option<u64>,
     /// Which of the folders that nothing leads to lists it, if one does.
     stray: Option<usize>,
 }
@@ -1167,6 +1255,7 @@ impl Listed {
             is_contiguous: false,
             is_folder: false,
             is_deleted: false,
+            within: None,
             stray: None,
         }
     }
@@ -1240,6 +1329,7 @@ impl Listed {
         let place = place.unwrap_or_default();
         DeletedFile {
             name: self.name.clone(),
+            folder: None,
             timestamps: self.timestamps,
             size: self.size,
             confidence: match place.extents.len() {

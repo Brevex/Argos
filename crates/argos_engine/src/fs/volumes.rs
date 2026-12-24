@@ -16,8 +16,8 @@ use std::io::{Read, Seek};
 use super::btrfs::TreeBlock;
 use super::ext4::Ext4;
 use super::fat::{self, Fat};
-use super::ntfs::{self, Ntfs};
-use super::{FsKind, SECTOR, apfs, append, btrfs, read_at, u32_le, u64_le};
+use super::ntfs::{self, IndexEntry, Ntfs};
+use super::{FsKind, SECTOR, apfs, append, btrfs, is_picture, read_at, u32_le, u64_le};
 use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
 /// Most entries a GPT may state, and the largest each may be. The specification
@@ -222,21 +222,17 @@ fn sectors(first: u64, count: u64) -> Option<ByteRange> {
 /// whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
-/// Bytes of an `INDX` buffer read for its slack: the default size of one, and
-/// the first part, where the entries are, of a larger one.
-const INDEX_BUFFER_BYTES: u64 = 4096;
-
 /// Most that each list of a [`Sweep`] keeps, in the order it has them.
 ///
 /// A disk has a handful of anchors and tables, and a crafted one has one in
 /// every sector (`A-BOUNDED-ALLOC`). The others are for a disk of terabytes:
-/// each Windows on it left tens of thousands of index buffers, and each table
-/// that another format wrote over is in as many pieces. Full lists take some
-/// 50 MiB in every worker.
+/// the indexes of each Windows on it name a hundred thousand pictures and
+/// folders, and each table that another format wrote over is in tens of
+/// thousands of pieces. Full lists take some 130 MiB in every worker.
 const MAX_ANCHORS: usize = 4096;
 const MAX_RECORDS: usize = 1 << 18;
 const MAX_TABLES: usize = 4096;
-const MAX_INDEXES: usize = 1 << 19;
+const MAX_ENTRIES: usize = 1 << 19;
 const MAX_FOLDERS: usize = 1 << 18;
 const MAX_OBJECTS: usize = 1 << 20;
 const MAX_BLOCKS: usize = 1 << 19;
@@ -261,8 +257,9 @@ pub struct Sweep {
     /// Those of them that are the first of an `$MFT` or a copy of it, for
     /// [`Ntfs::from_tables`].
     pub ntfs_tables: Vec<ByteOffset>,
-    /// NTFS index buffers, whose slack names files a directory no longer lists.
-    pub ntfs_indexes: Vec<ByteRange>,
+    /// What the directory indexes of NTFS name that is a picture or a folder,
+    /// also where a directory no longer lists it.
+    pub ntfs_entries: Vec<IndexEntry>,
     /// Sectors of FAT and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
     /// Blocks of APFS trees and of what else a container keeps about itself but
@@ -280,22 +277,21 @@ impl Sweep {
         self.anchors.extend(other.anchors);
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_tables.extend(other.ntfs_tables);
-        self.ntfs_indexes.extend(other.ntfs_indexes);
+        self.ntfs_entries.extend(other.ntfs_entries);
         self.fat_folders.extend(other.fat_folders);
         self.apfs_objects.extend(other.apfs_objects);
         self.btrfs_blocks.extend(other.btrfs_blocks);
     }
 
     /// Orders every list, so that windows scanned in any order give one result,
-    /// drops what two windows both saw, and joins the regions that touch. Only
-    /// index buffers stay apart.
+    /// drops what two windows both saw, and joins the regions that touch.
     pub fn normalize(&mut self) {
         self.anchors.sort_unstable();
         self.anchors.dedup();
         self.ntfs_tables.sort_unstable();
         self.ntfs_tables.dedup();
-        self.ntfs_indexes.sort_unstable();
-        self.ntfs_indexes.dedup();
+        self.ntfs_entries.sort_unstable_by_key(|entry| entry.at);
+        self.ntfs_entries.dedup_by_key(|entry| entry.at);
         self.btrfs_blocks.sort_unstable();
         self.btrfs_blocks.dedup();
         for regions in [
@@ -332,8 +328,10 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
                 out.ntfs_tables.push(place);
             }
         } else if ntfs::is_index(raw) {
-            let buffer = ByteRange::new(place, INDEX_BUFFER_BYTES);
-            out.ntfs_indexes.push(buffer);
+            let entries = ntfs::index_entries(raw, place).into_iter();
+            let entries =
+                entries.filter(|IndexEntry { name, .. }| name.is_folder || is_picture(&name.name));
+            out.ntfs_entries.extend(entries);
         } else if let Some(block) = TreeBlock::parse(raw, place) {
             out.btrfs_blocks.push(block);
         } else if apfs::is_object(raw) {
@@ -346,7 +344,7 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         cut(&mut out.anchors, MAX_ANCHORS),
         cut(&mut out.ntfs_records, MAX_RECORDS),
         cut(&mut out.ntfs_tables, MAX_TABLES),
-        cut(&mut out.ntfs_indexes, MAX_INDEXES),
+        cut(&mut out.ntfs_entries, MAX_ENTRIES),
         cut(&mut out.fat_folders, MAX_FOLDERS),
         cut(&mut out.apfs_objects, MAX_OBJECTS),
         cut(&mut out.btrfs_blocks, MAX_BLOCKS),

@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
-use std::mem;
 use std::time::SystemTime;
 
 use super::orphans::Orphans;
@@ -24,7 +23,7 @@ use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
-use crate::fs::ntfs::{self, Ntfs};
+use crate::fs::ntfs::{Folders, IndexEntry, Ntfs, Reference};
 use crate::fs::volumes::{self, Anchor, Sweep};
 use crate::fs::{DeletedFile, Files, FsKind, Origin, Volume};
 use crate::manifest::Ceiling;
@@ -55,21 +54,24 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             control.wait_while_paused(progress)
         };
         let mut claims = Claims::new(Images::new(&starts, &goes_on));
+        let mut folders = Folders::from_entries(&sweep.ntfs_entries);
         let coverage = &mut self.report.coverage;
         for located in &mut volumes {
             if !goes_on() {
                 break;
             }
-            claims.add_volume(view, located, sweep, &mut coverage.journal_deletions);
+            let journaled = &mut coverage.journal_deletions;
+            claims.add_volume(view, located, sweep, &mut folders, journaled);
             counter.step();
         }
         let census = &mut coverage.residue_census;
-        let orphans = Orphans::read(view, sweep, &volumes, &mut claims, census);
+        let mut orphans = Orphans::read(view, sweep, &volumes, folders, &mut claims, census);
 
         self.in_use = claims.today;
         let (mut found, contradicted) = settle(claims.made);
         coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
-        self.name_from_index_slack(sweep, &volumes, &mut found);
+        let entries = &sweep.ntfs_entries;
+        name_from_indexes(entries, &volumes, &mut orphans.folders, &mut found);
         self.progress.emit(ScanEvent::StageFinished {
             stage: Stage::Filesystem,
             findings: found.len() as u64,
@@ -87,74 +89,78 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             damage: self.damage(),
         }
     }
+}
 
-    /// Names findings from the entries that directory indexes still have.
-    ///
-    /// An entry that was removed stays in the slack of the index buffer, so a
-    /// name can survive when the record lost its own, which it does when Linux
-    /// deletes the file. The name is that of the file whose record it numbers,
-    /// when both say the same creation time: a record has one file after
-    /// another. In the slack the number can be gone, or be something else by
-    /// now. Then the times and the size have to agree, and with one finding
-    /// only.
-    ///
-    /// A finding that has a name keeps it, because its own record is the better
-    /// evidence, and nothing here creates an extent (`A-CONFIDENCE-HONEST`).
-    fn name_from_index_slack(&mut self, sweep: &Sweep, volumes: &[Located], found: &mut [Finding]) {
-        let mut by_record = HashMap::new();
-        let mut by_facts = HashMap::new();
-        for (index, finding) in found.iter().enumerate() {
-            let times = finding.timestamps;
-            if finding.name.is_none() && times.created.is_some() {
-                by_record.insert((finding.source_object, times.created), index);
-                by_facts
-                    .entry((times.created, times.modified, finding.declared_size))
-                    .and_modify(|only| *only = None)
-                    .or_insert(Some(index));
-            }
+/// Names what was `found` from the `entries` of directory indexes, and says which
+/// of `folders` had it.
+///
+/// An entry that was removed stays in the slack of the index buffer, so a name
+/// can survive when the record lost its own, which it does when Linux deletes
+/// the file. The name is that of the file whose record it numbers, when both say
+/// the same creation time: a record has one file after another. In the slack the
+/// number can be gone, or be something else by now. Then the times and the size
+/// have to agree, and with one finding only.
+///
+/// A finding that has a name keeps it, because its own record is the better
+/// evidence, and nothing here creates an extent (`A-CONFIDENCE-HONEST`).
+fn name_from_indexes(
+    entries: &[IndexEntry],
+    volumes: &[Located],
+    folders: &mut Folders,
+    found: &mut [Finding],
+) {
+    let mut by_record = HashMap::new();
+    let mut by_facts = HashMap::new();
+    for (index, finding) in found.iter().enumerate() {
+        let times = finding.timestamps;
+        if finding.name.is_none() && times.created.is_some() {
+            by_record.insert((finding.source_object, times.created), index);
+            by_facts
+                .entry((times.created, times.modified, finding.declared_size))
+                .and_modify(|only| *only = None)
+                .or_insert(Some(index));
         }
-        if by_record.is_empty() {
-            return;
-        }
+    }
+    if by_record.is_empty() {
+        return;
+    }
 
-        // Of several names, one with a number goes before one without, one that
-        // is no alias before one that is, and the last the file got before the
-        // ones it had.
-        let mut names: HashMap<usize, (bool, bool, Option<SystemTime>, String)> = HashMap::new();
-        let view = &mut self.views[0];
-        let mut buf = Vec::new();
-        for &region in &sweep.ntfs_indexes {
-            if !self.control.wait_while_paused(self.progress) {
-                break;
-            }
-            buf.clear();
-            buf.resize(usize::try_from(region.len).unwrap_or(0), 0);
-            if read_exact_at(view, region.start.get(), &mut buf).is_err() {
-                continue;
-            }
-            let volume = ntfs_over(volumes, region).map(|(_, volume)| volume);
-            for entry in ntfs::indx_names(&buf) {
-                let times = entry.timestamps;
-                let numbered = volume.zip(entry.record);
-                let record = numbered.and_then(|(volume, number)| volume.record_offset(number));
-                let own = record.and_then(|_| by_record.get(&(record, times.created)));
-                let mut alike = || {
-                    let facts = (times.created, times.modified, Some(entry.size));
-                    let index = by_facts.get(&facts).copied().flatten()?;
-                    // The number may lead to another file made at that moment.
-                    let created = numbered.and_then(|(volume, number)| volume.created(number));
-                    (created != times.created).then_some(index)
-                };
-                if let Some(index) = own.copied().or_else(&mut alike) {
-                    let name = (own.is_some(), !entry.is_alias, entry.changed, entry.name);
-                    let held = names.entry(index).or_default();
-                    *held = mem::take(held).max(name);
-                }
+    // Of several names, one with a number goes before one without, one that is
+    // no alias before one that is, and the last the file got before the ones it
+    // had.
+    let rank = |(is_numbered, IndexEntry { name, .. }): &(bool, &IndexEntry)| {
+        (
+            *is_numbered,
+            !name.is_alias,
+            name.changed,
+            name.name.clone(),
+        )
+    };
+    let mut names: HashMap<usize, (bool, &IndexEntry)> = HashMap::new();
+    for entry in entries.iter().filter(|entry| !entry.name.is_folder) {
+        let (name, times) = (&entry.name, entry.name.timestamps);
+        let number = entry.record.map(Reference::number);
+        let numbered = ntfs_at(volumes, entry.at).zip(number);
+        let record = numbered.and_then(|(volume, number)| volume.record_offset(number));
+        let own = record.and_then(|_| by_record.get(&(record, times.created)));
+        let alike = || {
+            let facts = (times.created, times.modified, Some(name.size));
+            let index = by_facts.get(&facts).copied().flatten()?;
+            // The number may lead to another file made at that moment.
+            let created = numbered.and_then(|(volume, number)| volume.created(number));
+            (created != times.created).then_some(index)
+        };
+        if let Some(index) = own.copied().or_else(alike) {
+            let entry = (own.is_some(), entry);
+            let held = names.entry(index).or_insert(entry);
+            if rank(held) < rank(&entry) {
+                *held = entry;
             }
         }
-        for (index, (.., name)) in names {
-            found[index].name = Some(name.into_boxed_str());
-        }
+    }
+    for (index, (_, entry)) in names {
+        found[index].name = Some(entry.name.name.as_str().into());
+        found[index].folder = folders.of(entry);
     }
 }
 
@@ -244,14 +250,16 @@ impl Located {
     /// FAT does not say where a file went on, so its reader needs to know where
     /// images begin and which extents are `whole`, and leaves out what others
     /// have itself. Of folders that nothing leads to any more, it learns from
-    /// the `sweep`, as the one of APFS does of former blocks. NTFS keeps a
-    /// journal, whose deletions are added to `journaled`.
+    /// the `sweep`, as the one of APFS does of former blocks. The one of NTFS
+    /// looks for a folder that its table does not have among `folders`. NTFS
+    /// keeps a journal as well, whose deletions are added to `journaled`.
     fn recover_deleted<V: Read + Seek>(
         &mut self,
         view: &mut V,
         sweep: &Sweep,
         starts: &[ByteOffset],
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
+        folders: &mut Folders,
         journaled: &mut u64,
     ) -> Files {
         let origin = self.volume.origin;
@@ -259,7 +267,7 @@ impl Located {
             Reader::Ntfs(fs) => {
                 let deletions = fs.change_journal(view);
                 *journaled += deletions.len() as u64;
-                fs.recover_deleted(view, &deletions, origin)
+                fs.recover_deleted(view, &deletions, folders, origin)
             }
             Reader::Ext4(fs) => fs.recover_deleted(view, origin),
             Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole, origin),
@@ -285,9 +293,11 @@ fn all_btrfs(volumes: &[Located]) -> impl Iterator<Item = &Btrfs> {
     })
 }
 
-/// The first NTFS volume that `region` lies in, if any.
-fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Located, &Ntfs)> {
-    all_ntfs(volumes).find(|(located, _)| located.volume.range.contains(region))
+/// The first NTFS volume that has the byte at `at`, if any.
+fn ntfs_at(volumes: &[Located], at: ByteOffset) -> Option<&Ntfs> {
+    let byte = ByteRange::new(at, 1);
+    let mut over = all_ntfs(volumes).filter(|(located, _)| located.volume.range.contains(byte));
+    over.next().map(|(_, volume)| volume)
 }
 
 /// The volumes that the anchors of a `sweep` belong to, each once, with what
@@ -399,12 +409,13 @@ impl<'a> Claims<'a> {
         view: &mut V,
         located: &mut Located,
         sweep: &Sweep,
+        folders: &mut Folders,
         journaled: &mut u64,
     ) {
         let images = &mut self.images;
         let starts = &images.starts.found;
         let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
-        let files = located.recover_deleted(view, sweep, starts, &mut whole, journaled);
+        let files = located.recover_deleted(view, sweep, starts, &mut whole, folders, journaled);
         match located.volume.origin {
             Origin::Current => self.today.unite(files.in_use),
             Origin::Residual => located.in_use = files.in_use,
@@ -518,6 +529,7 @@ impl Claim {
             declared_size: Some(file.size),
             timestamps: file.timestamps,
             name: file.name.map(String::into_boxed_str),
+            folder: file.folder,
             source_object: file.source_object,
             ..Finding::new(
                 image.format,

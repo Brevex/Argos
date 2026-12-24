@@ -184,7 +184,7 @@ impl Volume {
                     // It makes no folders.
                     let mut copy = Command::new("ntfscp");
                     copy.env("LC_ALL", "C.UTF-8").arg("-q").arg(self.image());
-                    run(copy.arg(folder.path().join(photo.path)).arg(photo.name()));
+                    run(copy.arg(folder.path().join(photo.path)).arg(photo.path));
                 }
             }
             kind => panic!("nothing here fills {kind}"),
@@ -246,6 +246,7 @@ impl Volume {
             .map(|artifact| Artifact {
                 bytes: read(artifact["name"].as_str().expect("a file name")),
                 name: text(&artifact["recovered_name"]),
+                folder: text(&artifact["recovered_folder"]),
                 is_dated: artifact["modified_unix"].is_i64(),
                 is_from_metadata: artifact["stage"] == "filesystem",
                 is_whole: artifact["confidence"] != "partial-or-thumbnail",
@@ -257,6 +258,7 @@ impl Volume {
 struct Artifact {
     bytes: Vec<u8>,
     name: Option<String>,
+    folder: Option<String>,
     is_dated: bool,
     is_from_metadata: bool,
     is_whole: bool,
@@ -269,8 +271,14 @@ struct Photo {
 }
 
 impl Photo {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         self.path.rsplit('/').next().unwrap_or(self.path)
+    }
+
+    /// The same in no folder.
+    fn in_the_root(self) -> Self {
+        let path = self.name();
+        Self { path, ..self }
     }
 
     /// Whether it was called `name`. FAT writes the mark of a deleted file over
@@ -279,6 +287,15 @@ impl Photo {
         let own = self.name();
         let is_marked = own.len() == name.len() && name.starts_with('_') && own[1..] == name[1..];
         own == name || is_marked
+    }
+
+    /// Whether it was in `folder`, a path that begins with a slash when all of it
+    /// is known.
+    fn is_in(&self, folder: &str) -> bool {
+        let own = self.path.rsplit_once('/').map_or("", |(own, _)| own);
+        let own = format!("/{own}");
+        let is_end = || own.ends_with(&format!("/{folder}"));
+        own == folder || !folder.starts_with('/') && is_end()
     }
 
     fn write(&self, root: &Path) {
@@ -344,7 +361,7 @@ fn photos_at<const N: usize>(paths: [&'static str; N], batch: u64) -> Vec<Photo>
 }
 
 /// Asserts that every artifact is one of the `photos`, or the beginning of one,
-/// and that none has the name of another.
+/// and that none has the name or the folder of another.
 fn assert_true<'a>(
     artifacts: &[Artifact],
     photos: impl IntoIterator<Item = &'a Photo>,
@@ -352,7 +369,12 @@ fn assert_true<'a>(
 ) {
     let photos: Vec<_> = photos.into_iter().collect();
     for artifact in artifacts {
-        let Artifact { bytes, name, .. } = artifact;
+        let Artifact {
+            bytes,
+            name,
+            folder,
+            ..
+        } = artifact;
         // Where a beginning ends is where it no longer decodes, which is not
         // right behind the last byte that is its own.
         let photo = photos.iter().find(|photo| {
@@ -365,6 +387,8 @@ fn assert_true<'a>(
         });
         let is_right = name.as_deref().is_none_or(|name| photo.is_called(name));
         assert!(is_right, "{case}: {} is called {name:?}", photo.path);
+        let is_there = folder.as_deref().is_none_or(|folder| photo.is_in(folder));
+        assert!(is_there, "{case}: {} is in {folder:?}", photo.path);
     }
 }
 
@@ -581,10 +605,14 @@ fn windows_leaves_the_names_of_what_a_disk_had() {
     // Those that come first are where the ones of today are, and so are the
     // records that said so.
     let first = photos_at(["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"], 7);
-    let old = photos(8);
     let today = photos_at(["today.jpg", "and another.jpg"], 9);
     let windows = System::of("ntfs3");
     for before in ["ntfs3", "ext4", "btrfs"].map(System::of) {
+        let old = photos(8).into_iter();
+        let old: Vec<_> = match before.kind {
+            "ntfs3" => old.map(Photo::in_the_root).collect(),
+            _ => old.collect(),
+        };
         // The mirror of an NTFS volume of half the size would be where btrfs
         // has the only copy of its superblock.
         let volume = Volume::blank(2 * VOLUME_BYTES);
@@ -602,6 +630,11 @@ fn windows_leaves_the_names_of_what_a_disk_had() {
             let found = photo.found(&artifacts, before.kind);
             let case = format!("{} on {}", photo.path, before.kind);
             assert!(found.name.is_some() && found.is_dated, "{case}");
+            let folder = found.folder.as_deref();
+            assert!(
+                folder.is_some_and(|folder| folder.starts_with('/')),
+                "{case}"
+            );
         }
         for photo in &today {
             let found = photo.found(&artifacts, before.kind);

@@ -83,6 +83,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     png.format = Format::Png;
     png.parent = Some(ByteOffset::new(42));
     png.name = Some("holiday.png".into());
+    png.folder = Some("/Trips/2008".into());
     png.source_object = Some(77);
     png.declared_size = Some(6);
     png.timestamps = Timestamps {
@@ -135,6 +136,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["artifacts"][0]["parent_offset"], 42);
     assert_eq!(json["artifacts"][0]["length"], 4);
     assert_eq!(json["artifacts"][0]["recovered_name"], "holiday.png");
+    assert_eq!(json["artifacts"][0]["recovered_folder"], "/Trips/2008");
     assert_eq!(json["artifacts"][0]["source_object"], 77);
     assert_eq!(json["scan_state"], "finished");
     // The run's reach, so a reader can tell a medium that held nothing from a

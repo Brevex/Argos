@@ -31,12 +31,13 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
     DeletedFile, Files, FsKind, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Origin,
-    Pieces, Volume, append, array, keep, read_at, read_blocks, read_pieces, u16_le, u32_le, u64_le,
-    unix_time,
+    Paths, Pieces, Volume, append, array, keep, read_at, read_blocks, read_pieces, u16_le, u32_le,
+    u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -131,7 +132,11 @@ const GENERATIONS: usize = 4;
 
 /// The file-type bits of a mode, and the value for a regular file.
 const MODE_FORMAT: u32 = 0xF000;
+const MODE_DIRECTORY: u32 = 0x4000;
 const MODE_REGULAR: u32 = 0x8000;
+
+/// The number of the uppermost folder of every tree of files.
+const ROOT_FOLDER: u64 = 256;
 
 /// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
@@ -977,6 +982,7 @@ impl Btrfs {
             return Files::default();
         };
         let mut existing = Existing::of(trees);
+        let mut folders = Folders::default();
         let mut in_use = Spans::default();
         let mut former = Vec::new();
         let mut leaves = Vec::new();
@@ -990,6 +996,7 @@ impl Btrfs {
             };
             let is_leaf = is_first && block.level == 0;
             if is_leaf && holds_files(block.tree) {
+                folders.add(block);
                 leaves.extend(is_todays.then_some(block.place.start));
                 if !is_todays || !existing.add(block) {
                     former.push(block.place.start);
@@ -1030,7 +1037,7 @@ impl Btrfs {
                 in_use.add(leaf.place);
             }
         });
-        let (deleted, theirs) = deleted.into_files();
+        let (deleted, theirs) = deleted.into_files(&mut folders);
 
         let mut lost = Lost::default();
         let leaves = leaves.into_iter().filter(|_| origin == Origin::Residual);
@@ -1039,7 +1046,7 @@ impl Btrfs {
                 inode.is_none_or(|inode| inode.links > 0)
             });
         });
-        let (lost, _) = lost.into_files();
+        let (lost, _) = lost.into_files(&mut folders);
 
         self.read(src, extents.into_iter(), |leaf| {
             for item in leaf.items().filter(|item| item.kind == KEY_EXTENT_ITEM) {
@@ -1202,6 +1209,51 @@ impl Inode {
     }
 }
 
+/// What leaves say of the folders of a volume, by tree and number: what each is
+/// called and which one it is in. A tree gives no number twice, so what a former
+/// leaf says of one is of the same folder.
+#[derive(Default)]
+struct Folders {
+    known: BTreeMap<(u64, u64), (u64, (String, u64))>,
+    paths: Paths,
+}
+
+impl Folders {
+    /// Adds the folders that `leaf` names.
+    fn add(&mut self, leaf: &Block<'_>) {
+        let mut last = None;
+        for item in leaf.items() {
+            if item.kind == KEY_INODE_ITEM {
+                let mode = u32_le(item.data, 52).map(|mode| mode & MODE_FORMAT);
+                last = Some((item.number, mode == Some(MODE_DIRECTORY)));
+            }
+            // A name can be the first thing in a leaf, with the inode in the one
+            // before it. Nothing is in a file, so that of one does no harm.
+            let is_folder = last.is_none_or(|(number, is_one)| is_one || number != item.number);
+            if item.kind == KEY_INODE_REF
+                && is_folder
+                && let Some(name) = inode_ref_name(item.data)
+            {
+                let folder = (leaf.tree, item.number);
+                let named = (name, item.offset);
+                keep(&mut self.known, folder, leaf.pointer.generation, named);
+            }
+        }
+    }
+
+    /// The path of the folder that has this number in `tree`.
+    fn path(&mut self, tree: u64, number: u64) -> Option<Arc<str>> {
+        let known = &self.known;
+        self.paths.of(&number, |&number| {
+            if number == ROOT_FOLDER {
+                return Some(("", number));
+            }
+            let (_, (name, within)) = known.get(&(tree, number))?;
+            Some((name.as_str(), *within))
+        })
+    }
+}
+
 /// Where one extent of a file lies.
 struct Part {
     place: ByteRange,
@@ -1219,7 +1271,8 @@ struct Lost {
     /// A file is emptied while it is deleted, so an inode with a size goes
     /// before a later one without.
     files: BTreeMap<(u64, u64), ((bool, u64), DeletedFile)>,
-    names: BTreeMap<(u64, u64), (u64, String)>,
+    /// The name of each, and the number of the folder it is in.
+    names: BTreeMap<(u64, u64), (u64, (String, u64))>,
     /// By where they begin in the file as well. A gap is kept, so that what an
     /// older leaf had there does not fill it.
     parts: BTreeMap<(u64, u64, u64), (u64, Option<Part>)>,
@@ -1248,6 +1301,7 @@ impl Lost {
                 if let Some(inode) = inode {
                     let deleted = DeletedFile {
                         name: None,
+                        folder: None,
                         timestamps: inode.timestamps,
                         size: inode.size,
                         extents: Vec::new(),
@@ -1272,7 +1326,7 @@ impl Lost {
             if item.kind == KEY_INODE_REF
                 && let Some(name) = inode_ref_name(item.data)
             {
-                keep(&mut self.names, file, generation, name);
+                keep(&mut self.names, file, generation, (name, item.offset));
             } else if item.kind == KEY_EXTENT_DATA {
                 let part = fs.part(leaf, &item);
                 holds_content |= part.as_ref().is_some_and(|part| part.extent.is_none());
@@ -1283,9 +1337,9 @@ impl Lost {
         holds_content
     }
 
-    /// The files that have any content, and the last generation that led to each
-    /// of their extents.
-    fn into_files(mut self) -> (Vec<DeletedFile>, BTreeMap<u64, u64>) {
+    /// The files that have any content, in the `folders` they were in, and the last
+    /// generation that led to each of their extents.
+    fn into_files(mut self, folders: &mut Folders) -> (Vec<DeletedFile>, BTreeMap<u64, u64>) {
         let mut files = Vec::new();
         let mut extents = BTreeMap::new();
         for ((tree, number), (_, mut file)) in self.files {
@@ -1301,7 +1355,10 @@ impl Lost {
             }
             if !content.extents.is_empty() {
                 file.extents = content.extents;
-                file.name = self.names.remove(&(tree, number)).map(|(_, name)| name);
+                if let Some((_, (name, within))) = self.names.remove(&(tree, number)) {
+                    file.name = Some(name);
+                    file.folder = folders.path(tree, within);
+                }
                 files.push(file);
             }
         }
