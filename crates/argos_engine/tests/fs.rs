@@ -1781,6 +1781,11 @@ fn an_ext4_volume_says_which_of_its_blocks_are_in_use() {
     let flags_at = EXT4_DESCRIPTORS * EXT4_BLOCK + 18;
     let unwritten = with_u16_le(&image, flags_at, 2);
     assert_eq!(ext4_blocks_in_use(&unwritten), none);
+
+    // The bitmap has room for a whole group, and marks the blocks behind the end
+    // of the volume. They are another's.
+    image.resize(2 * image.len(), 0);
+    assert_eq!(ext4_blocks_in_use(&image), used);
 }
 
 /// A format reserves the tables of every group and writes as much of them as it

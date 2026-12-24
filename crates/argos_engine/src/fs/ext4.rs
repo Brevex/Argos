@@ -415,12 +415,13 @@ impl Ext4 {
         read_at(src, at.get(), len, &mut descriptor).then_some(descriptor)
     }
 
-    /// The bitmap of the blocks of group `group`, when there is one and it is
-    /// the volume's own.
+    /// The bitmap of the blocks that the volume has in group `group`, when there
+    /// is one and it is the volume's own.
     ///
     /// The descriptor has the number of the free ones, and both change
     /// together. A bitmap with another number was written over, or the
-    /// descriptor is a copy from the day the volume was made.
+    /// descriptor is a copy from the day the volume was made. That of the last
+    /// group marks the blocks behind the end of the volume as well.
     fn block_bitmap<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -448,7 +449,14 @@ impl Ext4 {
             .iter()
             .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1));
         let zeros = (0..blocks).zip(bits).filter(|(_, bit)| *bit == 0);
-        (zeros.count() as u64 == free).then_some(bitmap)
+        if zeros.count() as u64 != free {
+            return None;
+        }
+        bitmap.truncate(usize::try_from(blocks.div_ceil(8)).ok()?);
+        if let Some(last) = bitmap.last_mut().filter(|_| blocks % 8 != 0) {
+            *last &= (1 << (blocks % 8)) - 1;
+        }
+        Some(bitmap)
     }
 
     /// What is in use of the groups that `places` lie in, but for what the volume

@@ -396,7 +396,8 @@ elsewhere, and that a disk that gave nothing back had something. It claims no ex
   write over little of that. A format as ext4 leaves none of it, because the first mount blanks the
   tables; the journal lies where the former one was, and is blanked as well.
 - **What is in use** is in the bitmap of each group. Of a volume of today all are read, and of a residual
-  one those of the groups that deleted files lie in. The descriptor of a group has the number of its
+  one those of the groups that deleted files lie in. The bitmap of the last group marks what lies behind
+  the end of the volume as well, which is another's. The descriptor of a group has the number of its
   free blocks. When the bitmap has another, one of the two was written over or is older, and nothing is
   taken from either. Both are read as a replay of the journal would leave them. A format reserves the
   inode tables of all groups and writes no more of them than it needs. Until the first mount zeroes the
