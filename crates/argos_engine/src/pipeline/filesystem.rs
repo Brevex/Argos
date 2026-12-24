@@ -12,6 +12,7 @@ use std::io::{Read, Seek};
 use std::mem;
 use std::time::SystemTime;
 
+use super::orphans::Orphans;
 use super::sweep::Swept;
 use super::{Counter, Run, read_exact_at};
 use crate::carve::reassemble::Assembled;
@@ -23,47 +24,19 @@ use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
-use crate::fs::ntfs::{self, Census, LostFile, Ntfs, Orphan};
+use crate::fs::ntfs::{self, Ntfs};
 use crate::fs::volumes::{self, Anchor, Sweep};
 use crate::fs::{DeletedFile, Files, FsKind, Origin, Volume};
-use crate::manifest::Coverage;
 use crate::session::{ScanEvent, Unit};
-
-/// Most orphaned records that are held, most layouts of a volume each is tried
-/// in, and most places that are looked at for all of them (`A-BOUNDED-ALLOC`). A
-/// disk that was in use for years has had few volumes, and less than a million
-/// pictures.
-const MAX_ORPHANS: usize = 1 << 20;
-const MAX_LAYOUTS: usize = 64;
-const MAX_PLACES: usize = 1 << 22;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Recovers the files that are gone from every volume the sweep located, and
-    /// those of the NTFS records that a format left without a volume.
-    pub(super) fn recover_filesystems(&mut self, swept: &Swept) {
-        let found = self.recover_gone(swept);
-        self.report
-            .coverage
-            .residue_census
-            .count_instants(&self.report.lost_files);
-        self.progress.emit(ScanEvent::StageFinished {
-            stage: Stage::Filesystem,
-            findings: found.len() as u64,
-        });
-        self.findings.extend(found);
-    }
-
-    fn recover_gone(&mut self, swept: &Swept) -> Vec<Finding> {
+    /// those of the NTFS records that a format left behind and that were in one
+    /// of these. Returns the records whose volume is not known.
+    pub(super) fn recover_filesystems(&mut self, swept: &Swept) -> Orphans {
         let sweep = &swept.residue;
-        let has_all = self.config.stages.carving && !swept.truncated;
-        let starts = Starts {
-            found: swept.candidates.iter().map(|image| image.offset).collect(),
-            searched: has_all.then_some(self.range),
-            damage: self.damage(),
-        };
+        let starts = self.starts(swept);
         let (control, progress) = (self.control, self.progress);
-        let goes_on = || control.wait_while_paused(progress);
-
         let view = &mut self.views[0];
         let mut volumes = confirm_volumes(view, sweep, self.medium_len, self.range);
         self.report.volumes = volumes.iter().map(|located| located.volume).collect();
@@ -76,6 +49,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             volumes.len() as u64,
             Unit::Items,
         );
+        let goes_on = || {
+            counter.tick();
+            control.wait_while_paused(progress)
+        };
         let mut claims = Claims::new(Images::new(&starts, &goes_on));
         let coverage = &mut self.report.coverage;
         for located in &mut volumes {
@@ -100,16 +77,28 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             counter.step();
         }
         let census = &mut coverage.residue_census;
-        let orphans = Orphans::read(view, sweep, &volumes, &claims.images, census);
-        let lost = orphans.place(view, &mut claims, coverage);
-        self.report.lost_files.extend(lost);
+        let orphans = Orphans::read(view, sweep, &volumes, &mut claims, census);
 
-        coverage.metadata_unconfirmed += claims.unconfirmed;
         self.in_use = claims.today;
         let (mut found, contradicted) = settle(claims.made);
-        coverage.metadata_unconfirmed += contradicted;
+        coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
         self.name_from_index_slack(sweep, &volumes, &mut found);
-        found
+        self.progress.emit(ScanEvent::StageFinished {
+            stage: Stage::Filesystem,
+            findings: found.len() as u64,
+        });
+        self.findings.extend(found);
+        orphans
+    }
+
+    /// Where the images begin that were `swept`.
+    pub(super) fn starts(&self, swept: &Swept) -> Starts {
+        let has_all = self.config.stages.carving && !swept.truncated;
+        Starts {
+            found: swept.candidates.iter().map(|image| image.offset).collect(),
+            searched: has_all.then_some(self.range),
+            damage: self.damage(),
+        }
     }
 
     /// Names findings from the entries that directory indexes still have.
@@ -183,15 +172,15 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 }
 
 /// A volume the sweep located.
-struct Located {
+pub(super) struct Located {
     /// The first of the anchors that lead to it. None does when it was put
     /// together from the rest of what it wrote.
     anchor: Option<ByteOffset>,
-    volume: Volume,
+    pub(super) volume: Volume,
     reader: Reader,
     /// Bytes that the files of a residual volume have which it had in the end.
     /// Empty until it has been read.
-    in_use: Spans,
+    pub(super) in_use: Spans,
 }
 
 /// What reads a volume.
@@ -253,12 +242,6 @@ impl Located {
         }
     }
 
-    /// Where the volume begins and the bytes of its clusters, which say where
-    /// each of these is.
-    fn layout(&self) -> (ByteOffset, u64) {
-        (self.volume.range.start, self.volume.allocation_bytes)
-    }
-
     /// Whether the first anchor of the volume is there, which a later format
     /// writes over.
     fn has_first_anchor(&self) -> bool {
@@ -297,7 +280,7 @@ impl Located {
 }
 
 /// The NTFS volumes among `volumes`, with what reads them.
-fn all_ntfs(volumes: &[Located]) -> impl Iterator<Item = (&Located, &Ntfs)> {
+pub(super) fn all_ntfs(volumes: &[Located]) -> impl Iterator<Item = (&Located, &Ntfs)> {
     volumes.iter().filter_map(|located| match &located.reader {
         Reader::Ntfs(fs) => Some((located, fs)),
         _ => None,
@@ -388,17 +371,17 @@ fn confirm_volumes<V: Read + Seek>(
 }
 
 /// The files that volumes have lost, as far as the bytes bear them out.
-struct Claims<'a> {
-    images: Images<'a>,
+pub(super) struct Claims<'a> {
+    pub(super) images: Images<'a>,
     /// Bytes that files have today.
-    today: Spans,
-    made: Vec<Claim>,
+    pub(super) today: Spans,
+    pub(super) made: Vec<Claim>,
     /// Files with the name of an image that none begins where they are said to.
-    unconfirmed: u64,
+    pub(super) unconfirmed: u64,
 }
 
 impl<'a> Claims<'a> {
-    fn new(images: Images<'a>) -> Self {
+    pub(super) fn new(images: Images<'a>) -> Self {
         Self {
             images,
             today: Spans::default(),
@@ -417,7 +400,7 @@ impl<'a> Claims<'a> {
     /// be there, and the assembled extents must pass the format's state machine,
     /// as a carved candidate must: the strongest tier cannot be the least
     /// checked one (`A-CONFIDENCE-HONEST`).
-    fn add<V: Read + Seek>(
+    pub(super) fn add<V: Read + Seek>(
         &mut self,
         view: &mut V,
         mut files: Vec<DeletedFile>,
@@ -430,7 +413,7 @@ impl<'a> Claims<'a> {
         for file in files {
             let Some(image) = self.images.of(view, &file) else {
                 // Nobody looked for it when the run was cancelled before.
-                let is_missing = is_named_image(&file) && (self.images.goes_on)();
+                let is_missing = is_named_image(&file) && self.images.goes_on();
                 self.unconfirmed += u64::from(is_missing);
                 continue;
             };
@@ -452,215 +435,8 @@ fn is_named_image(file: &DeletedFile) -> bool {
     name.is_some_and(|name| Format::of_name(name).is_some())
 }
 
-/// The file records that lie outside of every table.
-///
-/// Such a record counts clusters from the start of its volume, and does not say
-/// which that was. The images do. By the layout of a volume that it was not in,
-/// a file begins with an image once in some thousands, and never with one of its
-/// own length. So a file with an image of its length settles it for the whole
-/// piece of a table that its record is in.
-///
-/// A piece without one is taken to be of a volume that it lies in, when half of
-/// its images are where that says.
-struct Orphans<'a> {
-    /// The volumes that they are tried in: one for each start and cluster size,
-    /// which is all that they need to know of it.
-    layouts: Vec<(&'a Located, &'a Ntfs)>,
-    /// Those that can lead to a picture, each with the region that it is in.
-    records: Vec<(usize, Orphan)>,
-    regions: Vec<Region>,
-}
-
-/// A region of records that the sweep found.
-#[derive(Default)]
-struct Region {
-    /// The layouts of the volumes that it lies in. An earlier one can have had
-    /// the same part of the medium as that of today, and have begun elsewhere.
-    over: Vec<usize>,
-    /// Whether any record is outside of every table, and whether it is known
-    /// which volume one of these was in.
-    has_orphans: bool,
-    is_known: bool,
-}
-
-impl<'a> Orphans<'a> {
-    /// Reads those in the regions that the `sweep` found, but for the copies of
-    /// records that a table still has.
-    fn read<V: Read + Seek>(
-        view: &mut V,
-        sweep: &Sweep,
-        volumes: &'a [Located],
-        images: &Images<'_>,
-        census: &mut Census,
-    ) -> Self {
-        let tables: Spans = all_ntfs(volumes).flat_map(|(_, fs)| fs.records()).collect();
-        let mut seen = HashSet::new();
-        let layouts = all_ntfs(volumes).filter(|(located, _)| seen.insert(located.layout()));
-        let layouts: Vec<_> = layouts.take(MAX_LAYOUTS).collect();
-        let mut records = Vec::new();
-        let mut regions = Vec::with_capacity(sweep.ntfs_records.len());
-        for &region in &sweep.ntfs_records {
-            let over = all_ntfs(volumes).map(|(located, _)| located);
-            let over = over.filter(|located| located.volume.range.contains(region));
-            let over: HashSet<_> = over.map(Located::layout).collect();
-            let is_over = |layout: &usize| over.contains(&layouts[*layout].0.layout());
-            let mut found = Region {
-                over: (0..layouts.len()).filter(is_over).collect(),
-                ..Region::default()
-            };
-            for range in tables.outside(region) {
-                if !(images.goes_on)() {
-                    break;
-                }
-                let range = ByteRange::new(ByteOffset::new(range.start), range.end - range.start);
-                ntfs::orphans(view, range, census, |orphan| {
-                    found.has_orphans = true;
-                    if all_ntfs(volumes).any(|(_, fs)| orphan.is_copy_in(fs)) {
-                        found.is_known = true;
-                        return;
-                    }
-                    let begins_in = |(_, fs): &(_, &Ntfs)| {
-                        let extents = orphan.extents(fs);
-                        extents
-                            .first()
-                            .is_some_and(|first| images.starts.has(first.start))
-                    };
-                    let is_picture = orphan.is_picture() || layouts.iter().any(begins_in);
-                    if is_picture && records.len() < MAX_ORPHANS {
-                        records.push((regions.len(), orphan));
-                    }
-                });
-            }
-            regions.push(found);
-        }
-        Self {
-            layouts,
-            records,
-            regions,
-        }
-    }
-
-    /// Adds the files to `claims`, each as one of the volume that it was in, and
-    /// returns the pictures for which that is not known.
-    fn place<V: Read + Seek>(
-        mut self,
-        view: &mut V,
-        claims: &mut Claims<'_>,
-        coverage: &mut Coverage,
-    ) -> Vec<LostFile> {
-        let there = self.images(view, &mut claims.images);
-        let of_piece = self.volumes_of_pieces(&there);
-        let mut files: Vec<Vec<DeletedFile>> = self.layouts.iter().map(|_| Vec::new()).collect();
-        let mut lost = Vec::new();
-        for ((region, orphan), there) in self.records.into_iter().zip(there) {
-            let exact = there.iter().find(|(_, is_exact)| *is_exact);
-            let of_piece = || of_piece.get(&orphan.piece()).copied();
-            if let Some(layout) = exact.map(|(layout, _)| *layout).or_else(of_piece) {
-                self.regions[region].is_known = true;
-                files[layout].push(orphan.into_deleted_file(self.layouts[layout].1));
-            } else if orphan.is_picture() {
-                lost.push(orphan.into_lost_file());
-            }
-        }
-        for (files, (located, _)) in files.into_iter().zip(self.layouts) {
-            let cluster = located.volume.allocation_bytes;
-            claims.add(view, files, cluster, Some(&located.in_use), None);
-        }
-        for region in self.regions {
-            coverage.attributed_residue += u64::from(region.is_known);
-            coverage.unattributed_residue += u64::from(region.has_orphans && !region.is_known);
-        }
-        // Of those that nobody looked for, none is known to be lost.
-        if !(claims.images.goes_on)() {
-            lost.clear();
-        }
-        lost
-    }
-
-    /// Of each record, the layouts by which its file begins with an image, and
-    /// whether that is one of its length.
-    fn images<V: Read + Seek>(
-        &self,
-        view: &mut V,
-        images: &mut Images<'_>,
-    ) -> Vec<Vec<(usize, bool)>> {
-        let starts = images.starts;
-        let records = self.records.iter().enumerate();
-        let places = records.flat_map(|(index, (_, orphan))| {
-            let layouts = self.layouts.iter().enumerate();
-            layouts.filter_map(move |(layout, (_, fs))| {
-                let extents = orphan.extents(fs);
-                let first = extents.first()?.start;
-                starts.can_be_at(first).then_some((extents, index, layout))
-            })
-        });
-        let mut places: Vec<_> = places.take(MAX_PLACES).collect();
-        // A hard disk reads them sooner in its own order.
-        places.sort_unstable();
-        let mut there = vec![Vec::new(); self.records.len()];
-        for (extents, index, layout) in places {
-            if let Some(image) = images.at(view, &extents) {
-                let is_exact = image.whole == Some(self.records[index].1.size());
-                there[index].push((layout, is_exact));
-            }
-        }
-        there
-    }
-
-    /// The layout of the volume that each piece of a table was in, as far as the
-    /// images say. `there` is what [`Orphans::images`] found.
-    fn volumes_of_pieces(&self, there: &[Vec<(usize, bool)>]) -> HashMap<u64, usize> {
-        /// The images of a piece: how many there are, and by each layout how
-        /// many of them are where it says, and how many have the length of their
-        /// file.
-        struct Piece<'a> {
-            over: &'a [usize],
-            images: usize,
-            there: Vec<usize>,
-            exact: Vec<usize>,
-        }
-
-        let none = vec![0; self.layouts.len()];
-        let mut pieces: HashMap<u64, Piece<'_>> = HashMap::new();
-        for ((region, orphan), there) in self.records.iter().zip(there) {
-            // What a record holds itself is there by every layout.
-            if !orphan.is_in_clusters() {
-                continue;
-            }
-            let piece = pieces.entry(orphan.piece()).or_insert_with(|| Piece {
-                over: &self.regions[*region].over,
-                images: 0,
-                there: none.clone(),
-                exact: none.clone(),
-            });
-            let is_picture = usize::from(orphan.is_picture());
-            piece.images += is_picture;
-            for &(layout, is_exact) in there {
-                piece.there[layout] += is_picture;
-                piece.exact[layout] += usize::from(is_exact);
-            }
-        }
-        let of_piece = |piece: &Piece<'_>| {
-            let exact = (0..none.len()).max_by_key(|layout| piece.exact[*layout]);
-            let over = piece.over.iter().copied();
-            let over = over.max_by_key(|layout| piece.there[*layout]);
-            let is_there = |layout: &usize| {
-                let there = piece.there[*layout];
-                there > 0 && there * 2 >= piece.images
-            };
-            exact
-                .filter(|layout| piece.exact[*layout] > 0)
-                .or_else(|| over.filter(is_there))
-        };
-        let pieces = pieces.iter();
-        pieces
-            .filter_map(|(at, piece)| Some((*at, of_piece(piece)?)))
-            .collect()
-    }
-}
-
 /// A file that is gone and whose bytes begin with an image.
-struct Claim {
+pub(super) struct Claim {
     file: DeletedFile,
     image: Image,
     /// How long it had its place at least, when nobody deleted it.
@@ -724,7 +500,7 @@ impl Claim {
 /// holds what the last of them wrote. An exact one has its bytes, so any other
 /// ends before those. Of the others that begin at one byte only the last has
 /// what is there.
-fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
+pub(super) fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
     let exact = claims.iter().filter(|claim| claim.is_exact());
     let theirs: Spans = exact.flat_map(|claim| claim.file.extents.clone()).collect();
     let mut last = HashMap::new();
@@ -746,7 +522,7 @@ fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
 }
 
 /// Where the images of the medium begin.
-struct Starts {
+pub(super) struct Starts {
     /// Those that the sweep found, ascending.
     found: Vec<ByteOffset>,
     /// Where it looked and kept all it found, but for the damage.
@@ -775,7 +551,7 @@ impl Starts {
 ///
 /// It keeps the answers, so that a file its reader asked about is not decoded
 /// again to be confirmed.
-struct Images<'a> {
+pub(super) struct Images<'a> {
     starts: &'a Starts,
     /// Waits while the run is paused, and says whether it goes on.
     goes_on: &'a dyn Fn() -> bool,
@@ -785,7 +561,7 @@ struct Images<'a> {
 
 /// The image that some extents begin with.
 #[derive(Clone)]
-struct Image {
+pub(super) struct Image {
     format: Format,
     /// Its length, when all of it is there.
     len: Option<u64>,
@@ -795,17 +571,47 @@ struct Image {
     listed: Vec<u64>,
     /// Where the last of these ends, or it does itself when that is not all
     /// there. `None` when it is not either.
-    whole: Option<u64>,
+    pub(super) whole: Option<u64>,
 }
 
 impl<'a> Images<'a> {
-    fn new(starts: &'a Starts, goes_on: &'a dyn Fn() -> bool) -> Self {
+    pub(super) fn new(starts: &'a Starts, goes_on: &'a dyn Fn() -> bool) -> Self {
         Self {
             starts,
             goes_on,
             known: HashMap::new(),
             scratch: Scratch::new(),
         }
+    }
+
+    /// Waits while the run is paused, and says whether it goes on.
+    pub(super) fn goes_on(&self) -> bool {
+        (self.goes_on)()
+    }
+
+    /// Takes in images that were `carved` whole, so that none is read again.
+    pub(super) fn know(&mut self, carved: Vec<&Finding>) {
+        for finding in carved {
+            let len = finding.length();
+            let image = Image {
+                format: finding.format,
+                len: Some(len),
+                end: len,
+                listed: Vec::new(),
+                whole: Some(len),
+            };
+            self.known.insert(finding.extents.to_vec(), Some(image));
+        }
+    }
+
+    /// Whether the sweep found an image at `at`.
+    pub(super) fn are_known_at(&self, at: ByteOffset) -> bool {
+        self.starts.has(at)
+    }
+
+    /// Whether an image can begin at `at`.
+    pub(super) fn can_be_at(&self, at: ByteOffset) -> bool {
+        self.starts.can_be_at(at)
     }
 
     /// The image that `file` begins with, if it does with one.
@@ -850,7 +656,11 @@ impl<'a> Images<'a> {
 
     /// The image that `extents` begin with, if they do with one. A run that was
     /// cancelled looks no further than what it knows.
-    fn at<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
+    pub(super) fn at<V: Read + Seek>(
+        &mut self,
+        view: &mut V,
+        extents: &[ByteRange],
+    ) -> Option<Image> {
         // Most files are no picture, and there can be hundreds of thousands of
         // them. A hard disk needs about ten milliseconds to go to each.
         if !self.starts.can_be_at(extents.first()?.start) {
@@ -859,7 +669,7 @@ impl<'a> Images<'a> {
         if let Some(image) = self.known.get(extents) {
             return image.clone();
         }
-        if !(self.goes_on)() {
+        if !self.goes_on() {
             return None;
         }
         let image = self.look(view, extents);

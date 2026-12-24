@@ -6,6 +6,8 @@
 //!    current and residual.
 //! 3. **Validation.** Every signature hit goes through its format's state
 //!    machine, in parallel, each worker with a view of the medium of its own.
+//!    The lengths of the images then show volumes that nothing else does, and
+//!    the files of these come back as well.
 //! 4. **Reassembly.** What broke in validation is searched for its missing
 //!    pieces, region by region, from memory.
 //! 5. **Report.** Findings are merged, hashed in medium order and handed to the
@@ -26,9 +28,13 @@ use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
 mod filesystem;
+mod orphans;
 mod output;
 mod reassembly;
 mod sweep;
+
+/// Bytes of a sector, and the smallest allocation unit of any file system.
+const SECTOR: u64 = 512;
 
 /// One scan under way: what it was asked for, what it reads, and what it has
 /// found. Each stage is a method on it, in the file named for it.
@@ -89,11 +95,13 @@ where
         run.report.fragmentation = broken.to_vec();
     } else {
         let swept = run.sweep();
-        if config.stages.filesystem {
-            run.recover_filesystems(&swept);
-        }
-        if config.stages.carving {
+        let stages = config.stages;
+        let orphans = stages.filesystem.then(|| run.recover_filesystems(&swept));
+        if stages.carving {
             run.validate(&swept.candidates);
+        }
+        if let Some(orphans) = orphans {
+            run.place_orphans(&swept, orphans);
         }
         run.surface = Some(swept.surface);
     }

@@ -25,7 +25,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,11 +102,6 @@ fn partition_tables() {
 }
 
 fn read_ntfs(medium: &[u8]) {
-    // A volume so large that its own records are not on this medium.
-    static LARGE: LazyLock<ntfs::Ntfs> = LazyLock::new(|| {
-        let boot = NtfsVolume::new(1 << 20).into_bytes();
-        ntfs::Ntfs::from_boot_sector(&boot, START).expect("a boot sector")
-    });
     let src = &mut Metered::new(medium);
     let whole = ByteRange::new(START, medium.len() as u64);
     assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
@@ -117,8 +112,19 @@ fn read_ntfs(medium: &[u8]) {
     ntfs::orphans(src, whole, &mut census, |orphan| {
         described += 1;
         // A run takes three bytes of a record at least.
-        let pieces = orphan.extents(&LARGE).len();
-        assert!(3 * pieces <= medium.len(), "a file of {pieces} pieces");
+        let layout = ntfs::Layout {
+            start: START,
+            cluster_bytes: 4096,
+        };
+        let pieces = orphan.extents(layout);
+        let count = pieces.len();
+        assert!(3 * count <= medium.len(), "a file of {count} pieces");
+        // Where it begins by a layout says that it is that layout.
+        let first = pieces.first().map(|first| orphan.layout_from(first.start));
+        let same = first.flatten();
+        assert!(same.is_none_or(|same| same == layout), "{same:?}");
+        let last = orphan.layout_from(ByteOffset::new(u64::MAX));
+        assert_eq!(last, None, "a volume has its records in it");
     });
     assert!(census.valid >= census.in_use.max(described));
     assert!(census.seen >= census.valid);

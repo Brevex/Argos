@@ -114,16 +114,42 @@ const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 /// 1970-01-01.
 const UNIX_EPOCH_TICKS: i128 = 11_644_473_600 * 10_000_000;
 
+/// Where a volume begins and how large its clusters are. A file says which
+/// clusters it has, and this says where on the medium they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Layout {
+    /// Where the volume begins on the medium.
+    pub start: ByteOffset,
+    /// Bytes of a cluster.
+    pub cluster_bytes: u64,
+}
+
+impl Layout {
+    /// That of the volume with clusters of `cluster_bytes` in which `cluster`
+    /// lies at `at`.
+    fn of_cluster(cluster: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
+        let before = cluster.checked_mul(cluster_bytes)?;
+        Some(Self {
+            start: ByteOffset::new(at.get().checked_sub(before)?),
+            cluster_bytes,
+        })
+    }
+
+    /// Where `cluster` begins on the medium.
+    fn cluster_at(self, cluster: u64) -> Option<ByteOffset> {
+        let before = cluster.checked_mul(self.cluster_bytes)?;
+        self.start.checked_add(before)
+    }
+}
+
 /// An NTFS volume, as its boot sector and the first record of its `$MFT`
 /// describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ntfs {
-    /// Where the volume begins on the medium.
-    start: ByteOffset,
+    layout: Layout,
     /// Bytes of the sectors it counts, which the copy of its boot sector is
     /// not one of.
     bytes: u64,
-    cluster_bytes: u64,
     record_bytes: usize,
     /// First cluster of the `$MFT` and of `$MFTMirr`, which has a copy of its
     /// first records.
@@ -161,9 +187,11 @@ impl Ntfs {
             return None;
         }
         Some(Self {
-            start,
+            layout: Layout {
+                start,
+                cluster_bytes,
+            },
             bytes: u64_le(sector, 40)?.checked_mul(sector_bytes)?,
-            cluster_bytes,
             record_bytes: usize::try_from(record_bytes).ok()?,
             tables: [u64_le(sector, 48)?, u64_le(sector, 56)?],
             mft: Vec::new(),
@@ -190,7 +218,10 @@ impl Ntfs {
         let first = Self::from_boot_sector(&sector, anchor)?;
         let start = anchor.get().checked_sub(first.bytes);
         let copy = start.map(|start| Self {
-            start: ByteOffset::new(start),
+            layout: Layout {
+                start: ByteOffset::new(start),
+                ..first.layout
+            },
             ..first.clone()
         });
         iter::once(first)
@@ -218,18 +249,22 @@ impl Ntfs {
         let mut found: Vec<(usize, Self)> = Vec::new();
         let mut left = MAX_TRIED;
         for &at in places.iter().filter(|at| !tables.has(at.get())) {
-            let Some(layout) = Self::from_first_records(src, at) else {
+            let Some(first) = Self::from_first_records(src, at) else {
                 continue;
             };
-            if known.iter().any(|known| layout.is_of_format(known)) {
+            if known.iter().any(|known| first.is_of_format(known)) {
                 continue;
             }
-            for table in layout.tables {
-                let volume = layout.with_cluster_at(table, at);
-                let Some(volume) = volume.filter(|_| left > 0) else {
+            for table in first.tables {
+                let layout = Layout::of_cluster(table, first.layout.cluster_bytes, at);
+                let Some(layout) = layout.filter(|_| left > 0) else {
                     continue;
                 };
                 left -= 1;
+                let volume = Self {
+                    layout,
+                    ..first.clone()
+                };
                 let Some(volume) = volume.with_table(src) else {
                     continue;
                 };
@@ -266,9 +301,11 @@ impl Ntfs {
         let table = first.first_cluster()?;
         let mirror = second.as_ref().and_then(Record::first_cluster);
         Some(Self {
-            start: at,
+            layout: Layout {
+                start: at,
+                cluster_bytes: stated.or_else(|| second.as_ref()?.cluster_bytes())?,
+            },
             bytes: 0,
-            cluster_bytes: stated.or_else(|| second.as_ref()?.cluster_bytes())?,
             record_bytes,
             tables: [table, mirror.unwrap_or(table)],
             mft: Vec::new(),
@@ -280,7 +317,17 @@ impl Ntfs {
     /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
-        Volume::residual(FsKind::Ntfs, self.start, self.bytes, self.cluster_bytes)
+        let Layout {
+            start,
+            cluster_bytes,
+        } = self.layout;
+        Volume::residual(FsKind::Ntfs, start, self.bytes, cluster_bytes)
+    }
+
+    /// Where it begins and how large its clusters are.
+    #[must_use]
+    pub const fn layout(&self) -> Layout {
+        self.layout
     }
 
     /// The volume with the place of its `$MFT`; `None` when no file record is
@@ -289,10 +336,10 @@ impl Ntfs {
     /// The place stays empty when neither says it. What the volume is laid out
     /// like is known all the same, and orphaned records can be resolved.
     fn with_table<R: Read + Seek>(mut self, src: &mut R) -> Option<Self> {
-        let first = self.cluster_at(self.tables[0])?;
+        let first = self.layout.cluster_at(self.tables[0])?;
         let mut is_there = false;
         for table in self.tables {
-            let Some(at) = self.cluster_at(table) else {
+            let Some(at) = self.layout.cluster_at(table) else {
                 continue;
             };
             let Some(mut mft) = self.read_record(src, at.get(), CONTENT) else {
@@ -303,12 +350,12 @@ impl Ntfs {
             // The run list of a table in many pieces goes on in records that
             // its first pieces hold.
             let parts = mem::take(&mut mft.parts);
-            self.mft = mft.extents(&self);
+            self.mft = mft.extents(self.layout);
             for part in parts {
                 if !self.go_on(src, &mut mft, TABLE_RECORD, part, CONTENT) {
                     break;
                 }
-                self.mft = mft.extents(&self);
+                self.mft = mft.extents(self.layout);
             }
             if self.mft.first().is_some_and(|extent| extent.start == first) {
                 self.mft = each_once(src, mem::take(&mut self.mft));
@@ -323,7 +370,7 @@ impl Ntfs {
     /// Whether one format made both, by the time of it. Where the table lies says
     /// nothing: whoever resizes a volume can move it, and leaves the former one.
     fn is_of_format(&self, other: &Self) -> bool {
-        let made = |volume: &Self| (volume.formatted, volume.cluster_bytes);
+        let made = |volume: &Self| (volume.formatted, volume.layout.cluster_bytes);
         self.formatted.is_some() && made(self) == made(other)
     }
 
@@ -355,24 +402,12 @@ impl Ntfs {
             _ => 0,
         };
         let table = self.mft.iter().map(|extent| extent.end_saturating());
-        let table = table.max().unwrap_or(self.start).get() - self.start.get();
-        clusters.saturating_mul(self.cluster_bytes).max(table)
-    }
-
-    /// The volume where it begins so that `cluster` lies at `at`.
-    fn with_cluster_at(&self, cluster: u64, at: ByteOffset) -> Option<Self> {
-        let before = cluster.checked_mul(self.cluster_bytes)?;
-        let start = ByteOffset::new(at.get().checked_sub(before)?);
-        Some(Self {
+        let Layout {
             start,
-            ..self.clone()
-        })
-    }
-
-    /// Where `cluster` begins on the medium.
-    fn cluster_at(&self, cluster: u64) -> Option<ByteOffset> {
-        self.start
-            .checked_add(cluster.checked_mul(self.cluster_bytes)?)
+            cluster_bytes,
+        } = self.layout;
+        let table = table.max().unwrap_or(start).get() - start.get();
+        clusters.saturating_mul(cluster_bytes).max(table)
     }
 
     /// Where the record numbered `number` lies on the medium, which is what a
@@ -401,8 +436,9 @@ impl Ntfs {
     /// Where the records of its table lie, and the copies in the mirror.
     pub fn records(&self) -> impl Iterator<Item = ByteRange> {
         // The mirror has the first four, in whole clusters.
-        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(self.cluster_bytes);
-        let mirror = self.cluster_at(self.tables[1]);
+        let cluster_bytes = self.layout.cluster_bytes;
+        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(cluster_bytes);
+        let mirror = self.layout.cluster_at(self.tables[1]);
         let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
         self.mft.iter().copied().chain(mirror)
     }
@@ -476,7 +512,7 @@ impl Ntfs {
                 if number != TABLE_RECORD
                     && let Content::Clusters(stream) = &record.content
                 {
-                    let held = stream.pieces(self, stream.written).into_iter();
+                    let held = stream.pieces(self.layout, stream.written).into_iter();
                     files.in_use.extend(held.map(|(_, piece)| piece));
                 }
             }
@@ -486,14 +522,14 @@ impl Ntfs {
             if record.is_deleted {
                 let deletion = last.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
-                let mut file = record.into_deleted_file(self);
+                let mut file = record.into_deleted_file(self.layout);
                 if let Some(deletion) = deletion {
                     file.timestamps.deleted = deletion.timestamp;
                     file.name.get_or_insert_with(|| deletion.name.clone());
                 }
                 files.deleted.push(file);
             } else if origin == Origin::Residual && number >= FIRST_FILE {
-                files.lost.push(record.into_deleted_file(self));
+                files.lost.push(record.into_deleted_file(self.layout));
             }
             files.deleted.len() + files.lost.len() < MAX_FILES
         });
@@ -551,7 +587,8 @@ impl Ntfs {
             let is_journal = record.is_called(JOURNAL_FILE);
             if is_journal && let Content::Clusters(stream) = record.content {
                 // Its front is a hole, because Windows trims the oldest events.
-                let pieces = stream.pieces(self, stream.readable(self)).into_iter();
+                let end = stream.readable(self.layout);
+                let pieces = stream.pieces(self.layout, end).into_iter();
                 journal = pieces.map(|(_, piece)| piece).collect();
             }
             !is_journal
@@ -681,21 +718,32 @@ impl Orphan {
         self.record.size()
     }
 
-    /// Where the content lies if the file was one of `volume`: nowhere when the
-    /// record says that its clusters have another size.
+    /// How its volume was laid out if the content begins at `at`. Nothing says
+    /// it when the content is not in clusters, or the record does not say how
+    /// large these are. A volume has its records in it, so none began behind
+    /// this one.
     #[must_use]
-    pub fn extents(&self, volume: &Ntfs) -> Vec<ByteRange> {
-        let stated = self.record.cluster_bytes();
-        if stated.is_some_and(|bytes| bytes != volume.cluster_bytes) {
-            return Vec::new();
-        }
-        self.record.extents(volume)
+    pub fn layout_from(&self, at: ByteOffset) -> Option<Layout> {
+        let cluster = self.record.first_cluster()?;
+        let layout = Layout::of_cluster(cluster, self.record.cluster_bytes()?, at);
+        layout.filter(|layout| layout.start.get() <= self.record.position)
     }
 
-    /// The file, as one of `volume`.
+    /// Where the content lies if its volume had this `layout`: nowhere when the
+    /// record says that the clusters have another size.
     #[must_use]
-    pub fn into_deleted_file(self, volume: &Ntfs) -> DeletedFile {
-        self.record.into_deleted_file(volume)
+    pub fn extents(&self, layout: Layout) -> Vec<ByteRange> {
+        let stated = self.record.cluster_bytes();
+        if stated.is_some_and(|bytes| bytes != layout.cluster_bytes) {
+            return Vec::new();
+        }
+        self.record.extents(layout)
+    }
+
+    /// The file, as one of a volume with this `layout`.
+    #[must_use]
+    pub fn into_deleted_file(self, layout: Layout) -> DeletedFile {
+        self.record.into_deleted_file(layout)
     }
 
     /// What is left to say of the file when its volume is not known.
@@ -1014,22 +1062,22 @@ pub struct Run {
 
 impl Stream {
     /// Bytes of the value that the medium holds as they are, from its start.
-    fn readable(&self, volume: &Ntfs) -> u64 {
-        let plain = self.plain().saturating_mul(volume.cluster_bytes);
+    fn readable(&self, layout: Layout) -> u64 {
+        let plain = self.plain().saturating_mul(layout.cluster_bytes);
         self.size.min(self.written).min(plain)
     }
 
     /// Where the value lies on the medium up to `end`, holes left out, each
     /// piece with where it begins in the value.
-    fn pieces(&self, volume: &Ntfs, end: u64) -> Vec<(u64, ByteRange)> {
+    fn pieces(&self, layout: Layout, end: u64) -> Vec<(u64, ByteRange)> {
         let mut pieces = Vec::with_capacity(self.runs.len());
         let mut cluster = self.covers.start;
         for run in &self.runs {
-            let at = cluster.saturating_mul(volume.cluster_bytes);
-            let len = run.clusters.saturating_mul(volume.cluster_bytes);
+            let at = cluster.saturating_mul(layout.cluster_bytes);
+            let len = run.clusters.saturating_mul(layout.cluster_bytes);
             let len = len.min(end.saturating_sub(at));
             if len > 0
-                && let Some(start) = run.lcn.and_then(|lcn| volume.cluster_at(lcn))
+                && let Some(start) = run.lcn.and_then(|lcn| layout.cluster_at(lcn))
             {
                 pieces.push((at, ByteRange::new(start, len)));
             }
@@ -1218,13 +1266,13 @@ impl Record {
     }
 
     /// Where the content lies on the medium, as far as the record says.
-    fn extents(&self, volume: &Ntfs) -> Vec<ByteRange> {
+    fn extents(&self, layout: Layout) -> Vec<ByteRange> {
         match &self.content {
             Content::None => Vec::new(),
             Content::Resident(pieces) => pieces.clone(),
             Content::Clusters(stream) => {
                 let mut content = Pieces::of(stream.size);
-                for (at, piece) in stream.pieces(volume, stream.readable(volume)) {
+                for (at, piece) in stream.pieces(layout, stream.readable(layout)) {
                     content.push(at, piece);
                 }
                 content.extents
@@ -1232,9 +1280,9 @@ impl Record {
         }
     }
 
-    fn into_deleted_file(self, volume: &Ntfs) -> DeletedFile {
+    fn into_deleted_file(self, layout: Layout) -> DeletedFile {
         DeletedFile {
-            extents: self.extents(volume),
+            extents: self.extents(layout),
             size: self.size(),
             name: self.name.map(|name| name.name),
             timestamps: self.timestamps,

@@ -29,7 +29,7 @@ use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::Fat;
-use argos_engine::fs::ntfs::{self, LostFile, Ntfs, Orphan};
+use argos_engine::fs::ntfs::{self, Layout, LostFile, Ntfs, Orphan};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
 use argos_engine::fs::{DeletedFile, Files, FsKind, Origin};
 
@@ -703,7 +703,9 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let fs = Ntfs::locate(&mut Cursor::new(&image), start).expect("an NTFS volume");
     let (found, _) = orphans(&image, NTFS_FILE_AT..image.len());
     let found = found.into_iter();
-    let found: Vec<_> = found.map(|orphan| orphan.into_deleted_file(&fs)).collect();
+    let found: Vec<_> = found
+        .map(|orphan| orphan.into_deleted_file(fs.layout()))
+        .collect();
     assert_eq!(found, [expected]);
 }
 
@@ -898,7 +900,9 @@ fn a_record_of_no_deleted_file_is_not_reported() {
     let mirror = image.len() - 2 * NTFS_CLUSTER;
     let (found, census) = orphans(&image, NTFS_FILE_AT..mirror);
     let found = found.into_iter();
-    let found: Vec<_> = found.map(|orphan| orphan.into_deleted_file(&fs)).collect();
+    let found: Vec<_> = found
+        .map(|orphan| orphan.into_deleted_file(fs.layout()))
+        .collect();
     let existed = ntfs_file("live.jpg", NTFS_FILE_AT, 4096, expected.extents.clone());
     assert_eq!(found, [existed, expected]);
     assert_eq!((census.valid, census.in_use), (6, 1));
@@ -1199,7 +1203,7 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     assert_eq!(held(&image, &extents), file.content);
     let found = found.pop().expect("the record");
     assert_eq!(
-        found.into_deleted_file(&fs),
+        found.into_deleted_file(fs.layout()),
         ntfs_file(&file.name, record_at, 9000, extents)
     );
     assert_eq!(census.seen, 1);
@@ -1215,28 +1219,24 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
 
 #[test]
 fn an_orphan_lies_nowhere_by_a_volume_with_other_clusters() {
-    let volumes = [NTFS_CLUSTER, 2 * NTFS_CLUSTER].map(|cluster| {
-        let layout = NtfsLayout {
-            cluster,
-            ..NtfsLayout::default()
-        };
-        let image = NtfsVolume::laid_out(64 * cluster, layout).into_bytes();
-        let src = &mut Cursor::new(&image);
-        Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume")
-    });
-    let extents = |record: NtfsRecord| {
+    let pieces = |record: NtfsRecord| {
         let record = record.into_bytes(77, NTFS_RECORD);
         let (found, _) = orphans(&record, 0..NTFS_RECORD);
-        let [own, other] = &volumes;
-        (found[0].extents(own).len(), found[0].extents(other).len())
+        [NTFS_CLUSTER, 2 * NTFS_CLUSTER].map(|cluster| {
+            let layout = Layout {
+                start: ByteOffset::new(0),
+                cluster_bytes: cluster as u64,
+            };
+            found[0].extents(layout).len()
+        })
     };
     let runs = [(40, 2), (50, 2)];
     let photo = || NtfsRecord::live("photo.jpg");
 
-    assert_eq!(extents(photo().stream("", &runs, 16000)), (2, 0));
+    assert_eq!(pieces(photo().stream("", &runs, 16000)), [2, 0]);
     // The bytes of all clusters are no such size for those of the first part.
     let listed = photo().list("", &[(0, 77), (4, 78)]);
-    assert_eq!(extents(listed.part("", 0, &runs, 32000, 32000)), (2, 2));
+    assert_eq!(pieces(listed.part("", 0, &runs, 32000, 32000)), [2, 2]);
 }
 
 #[test]

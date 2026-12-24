@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crossbeam_channel::RecvTimeoutError;
 
-use super::{Counter, Run, read_exact_at, share_out};
+use super::{Counter, Run, SECTOR, read_exact_at, share_out};
 use crate::carve::reassemble::{self, Attempt, Broken, Free, Limits, Reassembly};
 use crate::carve::{Scratch, blocks};
 use crate::finding::{
@@ -52,9 +52,6 @@ const TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// Less than this is a few rows at the top and grey below. The candidate is in
 /// the manifest either way.
 const MIN_PARTIAL_PROGRESS: f64 = 0.05;
-
-/// Bytes of a sector, and the smallest allocation unit of any file system.
-const SECTOR: u64 = 512;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Searches for the missing pieces of every image that broke, and reports

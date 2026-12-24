@@ -37,7 +37,10 @@ other: the `argos` program joins them.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
-   [png.rs](../crates/argos_engine/src/carve/png.rs)).
+   [png.rs](../crates/argos_engine/src/carve/png.rs)). Of some volumes only the
+   records of files are left, and nothing that says where they began. Once the
+   length of every image is known, the files that have these lengths say it
+   ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
 5. **Reassembly.** The medium is searched for the missing pieces of each broken
    image ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)). An
    assembly counts only if it decodes to the end and shows no seam. When none
@@ -54,8 +57,8 @@ other: the `argos` program joins them.
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. Their code is beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
-in `sweep.rs`, and the others in `filesystem.rs`, `reassembly.rs` and
-`output.rs`.
+in `sweep.rs`, the file systems in `filesystem.rs` and `orphans.rs`, and the
+others in `reassembly.rs` and `output.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
@@ -122,6 +125,7 @@ back only when each piece lies within 64 MiB of the one before it.
 
 A quick format takes few pictures and many names. ext4 empties the tables of an
 ext4 volume that was there before, so its pictures come back without one. So do
-those of an earlier volume of any system when nothing is left that says where it
-began. A logical volume of LVM looks like one that an earlier format left, so the
-pictures it still has are reported as well, with their names.
+those of an earlier volume when nothing is left that says where it began, unless
+it was NTFS and has the records of a few pictures that are whole. A logical volume
+of LVM looks like one that an earlier format left, so the pictures it still has
+are reported as well, with their names.

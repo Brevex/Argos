@@ -116,7 +116,12 @@ const fn starts_at_once(allocation_offset: &u64) -> bool {
 
 impl Volume {
     /// A volume that is not known to be the one of today where it lies.
-    fn residual(kind: FsKind, start: ByteOffset, bytes: u64, allocation_bytes: u64) -> Self {
+    pub(crate) fn residual(
+        kind: FsKind,
+        start: ByteOffset,
+        bytes: u64,
+        allocation_bytes: u64,
+    ) -> Self {
         Self {
             kind,
             origin: Origin::Residual,

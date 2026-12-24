@@ -40,9 +40,11 @@ const CLUSTER: usize = 4096;
 /// Where files lie in a volume: between what the systems write at its two ends.
 const FILES: Range<usize> = 3 * MIB..VOLUME - 2 * MIB;
 
-/// Where the table of an NTFS volume begins. Two formats of one size put it at
-/// the same place, and so does Windows.
+/// Where the table of an NTFS volume begins that Windows formatted: two formats
+/// of one size put it at the same place. Linux puts it at the front, where most
+/// formats write.
 const NTFS_TABLE: usize = 2 * MIB;
+const MKNTFS_TABLE: usize = 4 * CLUSTER;
 
 /// What ext4 has at the start of every group.
 const GROUP: usize = EXT4_GROUP * EXT4_BLOCK;
@@ -193,6 +195,8 @@ fn pieces(index: usize) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum System {
     Ntfs,
+    /// NTFS that Linux formatted.
+    Mkntfs,
     Ext4,
     Fat32,
     Btrfs,
@@ -204,12 +208,17 @@ impl System {
     /// first.
     fn holding(self, files: &[FilePlan], before: usize) -> Vec<u8> {
         match self {
-            Self::Ntfs => {
+            Self::Ntfs | Self::Mkntfs => {
                 let own = usize::try_from(NTFS_FILE).expect("a small number");
                 let records = own + before + files.len();
                 let clusters = (records * NTFS_RECORD).div_ceil(CLUSTER) as u64;
+                let table = if self == Self::Ntfs {
+                    NTFS_TABLE
+                } else {
+                    MKNTFS_TABLE
+                };
                 let layout = NtfsLayout {
-                    table: vec![((NTFS_TABLE / CLUSTER) as u64, clusters)],
+                    table: vec![((table / CLUSTER) as u64, clusters)],
                     ..NtfsLayout::default()
                 };
                 let mut volume = NtfsVolume::laid_out(VOLUME, layout);
@@ -290,7 +299,7 @@ impl System {
     fn blanked(self) -> Vec<(usize, usize)> {
         let at_both_ends = |len| vec![(0, len), (VOLUME - len, len)];
         match self {
-            Self::Ntfs => vec![(0, 8 * 1024)],
+            Self::Ntfs | Self::Mkntfs => vec![(0, 8 * 1024)],
             // What the tables do not use is blanked by the first mount.
             Self::Ext4 => (0..VOLUME)
                 .step_by(GROUP)
@@ -513,7 +522,7 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
 
 #[test]
 fn what_is_left_of_an_album_after_a_format() {
-    use System::{Apfs, Btrfs, Ext4, Fat32, Ntfs};
+    use System::{Apfs, Btrfs, Ext4, Fat32, Mkntfs, Ntfs};
     let history = |name, first, second, written, floors| History {
         name,
         first,
@@ -527,6 +536,7 @@ fn what_is_left_of_an_album_after_a_format() {
         history("NTFS, then NTFS", Ntfs, Ntfs, (0, MIB), [16, 16, 100]),
         history("NTFS, then ext4", Ntfs, Ext4, (0, MIB), [16, 16, 100]),
         history("NTFS, then btrfs", Ntfs, Btrfs, (0, MIB), [16, 16, 100]),
+        history("mkntfs, then ext4", Mkntfs, Ext4, (0, MIB), [16, 16, 100]),
         history("ext4, then NTFS", Ext4, Ntfs, (0, MIB), [16, 16, 100]),
         history("ext4, then ext4", Ext4, Ext4, (0, MIB), [16, 0, 100]),
         history("btrfs, then ext4", Btrfs, Ext4, (0, MIB), [16, 16, 100]),

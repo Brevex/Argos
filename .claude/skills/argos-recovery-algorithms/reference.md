@@ -228,6 +228,27 @@ of the surface has already put it in the manifest.
   - What a record holds itself is there by any volume, and proves none.
   - A picture whose volume stays unknown is a lost file in the manifest, with its runs and without
     extents.
+- **Where a volume began of which only orphans are left.** The lengths of the images say it, so it is
+  asked after validation.
+  - A record **votes** with each image that was carved whole, begins on a sector, has the very length
+    of its file, and is in nothing of today. If that image is the file, the volume began as many
+    clusters before it as the record says. The files of one volume all vote for the same place.
+  - Only a file in one run has a vote: of any other, the image is not there in one piece. Nor has one
+    that a camera appended something to, because its image is shorter. And no volume began behind one
+    of its own records.
+  - A file can share its length with the image of another, and then votes for a place anywhere. Where
+    `n` places got votes and `d` of them come to a cluster, about `n·d^(v-1)` have `v` votes by
+    chance. As many have to agree as make that less than one in 1,000 media: two on a terabyte with
+    some hundred such votes, and six where 100,000 lie close. Small images lie together, and copies
+    at equal distances, so `d` is taken from the 16 places on either side of the one in question.
+  - The place with most votes comes first, and the records that voted for it have no other vote. A
+    folder that was copied would otherwise show a second volume, as far from its own as the copies
+    are from the originals.
+  - A length that more than eight images have gives no vote. It is that of an icon, and thousands of
+    records with it would each be held against thousands of images.
+  - Such a volume is residual, and reaches as far as is known of its files and records. The orphans
+    that are left are tried in it as in any other, and a file that comes back whole is not searched
+    for in pieces.
 - **Names in directory indexes.** An entry is removed by moving those behind it over it, so the last
   ones stay behind the new end as they were, and the first of them has lost its header to the mark
   of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
