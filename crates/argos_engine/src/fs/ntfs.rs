@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume, append, array,
-    each_once, read_at, u16_le, u32_le, u64_le, utf16le_name,
+    DeletedFile, Files, FsKind, Layout, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume,
+    append, array, each_once, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
 
@@ -113,34 +113,6 @@ const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Hundreds of nanoseconds from 1601-01-01, where NTFS counts from, to
 /// 1970-01-01.
 const UNIX_EPOCH_TICKS: i128 = 11_644_473_600 * 10_000_000;
-
-/// Where a volume begins and how large its clusters are. A file says which
-/// clusters it has, and this says where on the medium they are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Layout {
-    /// Where the volume begins on the medium.
-    pub start: ByteOffset,
-    /// Bytes of a cluster.
-    pub cluster_bytes: u64,
-}
-
-impl Layout {
-    /// That of the volume with clusters of `cluster_bytes` in which `cluster`
-    /// lies at `at`.
-    fn of_cluster(cluster: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
-        let before = cluster.checked_mul(cluster_bytes)?;
-        Some(Self {
-            start: ByteOffset::new(at.get().checked_sub(before)?),
-            cluster_bytes,
-        })
-    }
-
-    /// Where `cluster` begins on the medium.
-    fn cluster_at(self, cluster: u64) -> Option<ByteOffset> {
-        let before = cluster.checked_mul(self.cluster_bytes)?;
-        self.start.checked_add(before)
-    }
-}
 
 /// An NTFS volume, as its boot sector and the first record of its `$MFT`
 /// describe it.
@@ -322,12 +294,6 @@ impl Ntfs {
             cluster_bytes,
         } = self.layout;
         Volume::residual(FsKind::Ntfs, start, self.bytes, cluster_bytes)
-    }
-
-    /// Where it begins and how large its clusters are.
-    #[must_use]
-    pub const fn layout(&self) -> Layout {
-        self.layout
     }
 
     /// The volume with the place of its `$MFT`; `None` when no file record is

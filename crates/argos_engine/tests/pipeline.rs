@@ -1267,6 +1267,190 @@ fn a_file_of_a_volume_that_pictures_showed_ends_before_later_ones() {
     }
 }
 
+/// An empty card of either family, with clusters of 4 KiB.
+fn cards() -> [(FsKind, volumes::FatVolume); 2] {
+    let (len, cluster) = (4 << 20, 4096);
+    [
+        (FsKind::Fat32, volumes::FatVolume::fat32(len, cluster)),
+        (FsKind::ExFat, volumes::FatVolume::exfat(len, cluster)),
+    ]
+}
+
+/// What a card holds that lost both of its boot sectors.
+fn without_boot_sectors(kind: FsKind, card: volumes::FatVolume) -> Vec<u8> {
+    let table = match kind {
+        FsKind::Fat32 => volumes::FAT32_TABLE_AT,
+        _ => volumes::EXFAT_TABLE_AT,
+    };
+    let mut held = card.into_bytes();
+    held[..table].fill(0);
+    held
+}
+
+/// Where a card lies on a disk of 8 MiB: at sector 63, as all did for long.
+const CARD_AT: usize = 63 * volumes::SECTOR;
+
+fn disk_with_card(held: &[u8]) -> Vec<u8> {
+    let disk = volumes::Image::new(8 << 20).with(CARD_AT, held);
+    disk.into_bytes()
+}
+
+/// A camera makes a folder in a folder, and nothing but these and the pictures
+/// says where the volume was once both boot sectors are gone.
+#[test]
+fn the_folders_of_a_card_say_where_it_was() {
+    let root = volumes::FatVolume::ROOT;
+    for (kind, mut card) in cards() {
+        // An allocation table shows where it begins by two clusters in a row that
+        // lead to the next, so the picture around the folders has three first.
+        let gap = card.write(root, "gap", &[1; 3 * 4096]);
+        let above = card.folder(root, "DCIM", 1);
+        let camera = card.folder(above, "100ARGOS", 1);
+        card.delete(&gap);
+        let files = [0, 1, 2, 3].map(|index| {
+            let name = format!("a photograph {index}.jpg");
+            card.write(camera, &name, &numbered(index, 0).content)
+        });
+        assert_eq!(files[0].plan.parts.len(), 2);
+        let whole = card.clone().into_bytes();
+
+        for held in [whole, without_boot_sectors(kind, card)] {
+            let (artifacts, report) = scan(&disk_with_card(&held));
+
+            assert_eq!(artifacts.len(), files.len(), "{artifacts:?}");
+            for file in &files {
+                let name = Some(file.plan.name.as_str());
+                let named = |found: &&Collected| found.finding.name.as_deref() == name;
+                let found = artifacts.iter().find(named).expect("the picture");
+                assert_eq!(found.bytes, file.plan.content, "{kind:?}");
+                assert_eq!(found.finding.confidence, Confidence::FsMetadata);
+                assert!(found.finding.timestamps.modified.is_some());
+            }
+            // There is one volume, whichever way it was found.
+            let [volume] = report.volumes[..] else {
+                panic!("{:?}", report.volumes)
+            };
+            assert_eq!((volume.kind, volume.origin), (kind, Origin::Residual));
+            assert_eq!(volume.allocation_bytes, 4096);
+            assert_eq!(report.fragmentation, []);
+            assert_eq!(report.coverage.reassembly_attempted, 0);
+        }
+    }
+}
+
+/// What is there once can be anything's. FAT32 has more to say than exFAT, in
+/// which a folder does not state its own cluster, and less of what was deleted.
+#[test]
+fn one_folder_or_one_picture_does_not_say_where_a_card_was() {
+    let root = volumes::FatVolume::ROOT;
+    // How many folders and pictures there are, and whether the pictures were
+    // deleted. Then whether they show a volume of FAT32, and one of exFAT.
+    for (folders, pictures, is_deleted, shown) in [
+        (1, 0, false, [false, false]),
+        (2, 0, false, [true, false]),
+        (1, 1, false, [true, false]),
+        (1, 1, true, [false, false]),
+        (1, 2, false, [true, true]),
+        (1, 2, true, [false, true]),
+    ] {
+        for ((kind, mut card), is_shown) in cards().into_iter().zip(shown) {
+            let within: Vec<_> = (0..folders)
+                .map(|index| card.folder(root, &format!("folder {index}"), 1))
+                .collect();
+            let files: Vec<_> = (0..pictures)
+                .map(|index| {
+                    let photo = numbered(index, 0).content;
+                    card.write(within[0], &format!("photo {index}.jpg"), &photo)
+                })
+                .collect();
+            for file in files.iter().filter(|_| is_deleted) {
+                card.delete(file);
+            }
+            let mut held = without_boot_sectors(kind, card.clone());
+            held[card.offset_of(root)..][..4096].fill(0);
+
+            let (artifacts, report) = scan(&disk_with_card(&held));
+
+            let case = format!("{kind:?}, {folders} and {pictures}, deleted: {is_deleted}");
+            assert_eq!(report.volumes.len(), usize::from(is_shown), "{case}");
+            assert_eq!(artifacts.len(), pictures, "{case}");
+            let named = artifacts.iter().filter(|one| one.finding.name.is_some());
+            let expected = if is_shown { pictures } else { 0 };
+            assert_eq!(named.count(), expected, "{case}");
+            // The volume goes as far as its pictures at least.
+            let mut held = artifacts.iter().flat_map(|one| &one.finding.extents);
+            let is_in = |extent: &ByteRange| {
+                let mut volumes = report.volumes.iter();
+                volumes.all(|volume| volume.range.contains(*extent))
+            };
+            assert!(held.all(is_in), "{case}");
+        }
+    }
+}
+
+/// Somebody kept the image of a card.
+#[test]
+fn a_card_in_a_file_of_today_is_no_volume_that_is_gone() {
+    let root = volumes::FatVolume::ROOT;
+    for (kind, mut card) in cards() {
+        let above = card.folder(root, "DCIM", 1);
+        let camera = card.folder(above, "100ARGOS", 1);
+        for index in 0..3 {
+            let photo = numbered(index, 0).content;
+            card.write(camera, &format!("photo {index}.jpg"), &photo);
+        }
+        let held = without_boot_sectors(kind, card);
+        let held = &held[..1 << 20];
+        let at = 400 * volumes::NTFS_CLUSTER;
+        let copy = volumes::FilePlan::new("card.img", at, held.len()).with_content(held.to_vec());
+        for is_deleted in [false, true] {
+            let mut today = volumes::NtfsVolume::new(8 << 20);
+            let record = if is_deleted {
+                volumes::NtfsRecord::deleted(&copy.name)
+            } else {
+                volumes::NtfsRecord::live(&copy.name)
+            };
+            let record = today.hold(record, &copy);
+            today.add(record);
+
+            let (artifacts, report) = scan(&today.into_bytes());
+
+            assert_eq!(artifacts.len(), 3, "{kind:?}");
+            let named = artifacts.iter().filter(|one| one.finding.name.is_some());
+            let (shown, volumes) = if is_deleted { (3, 2) } else { (0, 1) };
+            assert_eq!((named.count(), report.volumes.len()), (shown, volumes));
+        }
+    }
+}
+
+/// FAT32 does not say where a deleted file went on. It is taken to have the next
+/// clusters that are free, and a file was in between of which nothing is left.
+#[test]
+fn a_picture_that_did_not_go_on_as_assumed_is_put_together() {
+    let root = volumes::FatVolume::ROOT;
+    let mut card = volumes::FatVolume::fat32(4 << 20, 4096);
+    let gap = card.write(root, "GAP", &[1; 3 * 4096]);
+    let between = card.write(root, "BETWEEN", &[2; 4 * 4096]);
+    card.delete(&gap);
+    let photo = card.write(root, "a photograph.jpg", &images::photo_jpeg(640, 480, 5));
+    assert_eq!(photo.plan.parts.len(), 2);
+    card.delete(&between);
+    card.delete(&photo);
+    let mut image = card.into_bytes();
+    // Its entry was given out again.
+    let [other, lost] = [&gap, &between].map(|file| file.entries[0]);
+    image.copy_within(other..other + 32, lost);
+
+    let (artifacts, _) = scan(&image);
+
+    let [found] = &*artifacts else {
+        panic!("{artifacts:?}")
+    };
+    assert_eq!(found.bytes, photo.plan.content);
+    assert_eq!(found.finding.confidence, Confidence::Reassembled);
+    assert_eq!(found.finding.name.as_deref(), Some("a photograph.jpg"));
+}
+
 /// Windows moves the table to defragment it, and leaves the records where they
 /// were.
 #[test]

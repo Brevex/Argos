@@ -1,34 +1,38 @@
-//! Finding the volume that each orphaned NTFS file record was in.
+//! Finding the volumes of which only files are left.
 //!
-//! A record that lies outside of every table counts clusters from the start of
-//! its volume, and does not say which that was. The images do. By the layout of
-//! a volume that it was not in, a file begins with an image once in some
-//! thousands, and never with one of its own length. So a file with an image of
-//! its length settles it for the whole piece of a table that its record is in.
+//! An NTFS file record that lies outside of every table counts clusters from the
+//! start of its volume, and does not say which that was. The images do. By the
+//! layout of a volume that it was not in, a file begins with an image once in
+//! some thousands, and never with one of its own length. So a file with an image
+//! of its length settles it for the whole piece of a table that its record is
+//! in.
 //!
 //! The volumes that are known are tried first. Once the length of every image
 //! is known, the records that are left show where others began: the files of one
-//! volume, each with an image of its length, all count from the same place.
+//! volume, each with an image of its length, all count from the same place. So do
+//! the files in a FAT folder. One of FAT32 also says which cluster it lies in
+//! itself.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::mem;
+use std::slice;
 
-use super::filesystem::{Claims, Images, Located, all_ntfs, settle};
+use super::election::{MAX_LAYOUTS, Vote, elect};
+use super::filesystem::{Claims, Images, Located, Reader, all_ntfs, settle};
 use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
-use crate::fs::ntfs::{self, Census, Layout, Orphan};
+use crate::fs::fat::{self, Clue, Fat};
+use crate::fs::ntfs::{self, Census, Orphan};
 use crate::fs::volumes::Sweep;
-use crate::fs::{DeletedFile, FsKind, Volume};
+use crate::fs::{DeletedFile, FsKind, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
 
-/// Most orphaned records that are held, most layouts of a volume each is tried
-/// in, and most places that are looked at for all of them (`A-BOUNDED-ALLOC`). A
-/// disk that was in use for years has had few volumes, and less than a million
-/// pictures.
+/// Most orphaned records that are held, or things that FAT folders say, and most
+/// places that are looked at for all of them (`A-BOUNDED-ALLOC`). A disk that was
+/// in use for years has less than a million pictures.
 const MAX_ORPHANS: usize = 1 << 20;
-const MAX_LAYOUTS: usize = 64;
 const MAX_PLACES: usize = 1 << 22;
 
 /// Most images of one length that a file is held against. A photograph is there
@@ -36,22 +40,17 @@ const MAX_PLACES: usize = 1 << 22;
 /// and says nothing about where a volume began.
 const MAX_ALIKE: usize = 8;
 
-/// One in how many media chance may show a volume that never was.
-const ONE_IN: u128 = 1000;
-
-/// How many of the beginnings on either side of one tell how close to each other
-/// chance has put them there. Fewer would tell it less well, and more would take
-/// in places where they lie further apart.
-const MAX_NEAR: usize = 16;
-
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Gives the files of `orphans` to the volumes that their images show, and
-    /// reports those that are left as lost. The images are those that were
-    /// validated, so it comes after that.
+    /// Recovers the files of the volumes that nothing but these show: those of
+    /// `orphans`, and those in FAT folders that were `swept`. The orphans that are
+    /// left are reported as lost. The images are those that were validated, so
+    /// it comes after that.
     pub(super) fn place_orphans(&mut self, swept: &Swept, mut orphans: Orphans) {
-        let volumes = orphans.volumes(&self.images_by_length());
-        if !volumes.is_empty() {
-            let found = self.recover_from(swept, &volumes, &mut orphans);
+        let images = self.images_by_length();
+        let volumes = orphans.volumes(&images);
+        let mut cards = self.fat_volumes(&swept.residue, &images);
+        if !volumes.is_empty() || !cards.is_empty() {
+            let found = self.recover_from(swept, &volumes, &mut cards, &mut orphans);
             let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
             let whole = found.iter().filter(is_whole).map(Finding::start);
             let whole: HashSet<ByteOffset> = whole.collect();
@@ -59,6 +58,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             broken.retain(|broken| !whole.contains(&broken.header));
             self.findings.extend(found);
             self.report.volumes.extend(volumes);
+            let cards = cards.iter().map(|located| located.volume);
+            self.report.volumes.extend(cards);
         }
 
         let coverage = &mut self.report.coverage;
@@ -91,16 +92,74 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         images
     }
 
+    /// The FAT volumes that have lost both copies of their boot sector, by what
+    /// the folders say that the `sweep` found: which cluster they are in, and in
+    /// which a file begins. `images` says where those of each length are.
+    fn fat_volumes(
+        &mut self,
+        sweep: &Sweep,
+        images: &HashMap<u64, Vec<ByteOffset>>,
+    ) -> Vec<Located> {
+        let view = &mut self.views[0];
+        let mut clues: Vec<Clue> = Vec::new();
+        for &region in &sweep.fat_folders {
+            if clues.len() >= MAX_ORPHANS || !self.control.wait_while_paused(self.progress) {
+                break;
+            }
+            // A file of today can be the image of a card.
+            for free in self.in_use.outside(region) {
+                let len = free.end - free.start;
+                let free = ByteRange::new(ByteOffset::new(free.start), len);
+                clues.extend(fat::clues(view, free));
+            }
+        }
+        let known = self.report.volumes.iter().map(Volume::layout);
+        let known: HashSet<Layout> = known.collect();
+        let mut found = Vec::new();
+        for kind in [FsKind::Fat32, FsKind::ExFat] {
+            let mut votes = Vec::new();
+            for (witness, clue) in clues.iter().enumerate() {
+                let places = match clue.size {
+                    _ if clue.kind != kind || votes.len() >= MAX_PLACES => &[],
+                    None => slice::from_ref(&clue.folder),
+                    Some(size) => places_of(images, size),
+                };
+                votes.extend(places.iter().flat_map(|&at| {
+                    clue.layouts(at).map(move |layout| Vote {
+                        layout,
+                        at,
+                        witness,
+                    })
+                }));
+            }
+            for votes in elect(votes) {
+                let layout = votes[0].layout;
+                let ends = votes.iter().map(|vote| {
+                    let len = clues[vote.witness].size.unwrap_or(SECTOR);
+                    ByteRange::new(vote.at, len).end_saturating()
+                });
+                let end = ends.max().unwrap_or(layout.start);
+                if !known.contains(&layout)
+                    && let Some(fat) = Fat::from_layout(view, kind, layout, end)
+                {
+                    found.push(Located::new(None, Reader::Fat(fat), self.medium_len));
+                }
+            }
+        }
+        found
+    }
+
     /// The files of `orphans` that were in one of `volumes`, which no longer has
-    /// a table.
+    /// a table, and those of the `cards`.
     fn recover_from(
         &mut self,
         swept: &Swept,
         volumes: &[Volume],
+        cards: &mut [Located],
         orphans: &mut Orphans,
     ) -> Vec<Finding> {
         let (control, progress) = (self.control, self.progress);
-        let count = volumes.len() as u64;
+        let count = (volumes.len() + cards.len()) as u64;
         let counter = Counter::start(control, progress, Stage::Filesystem, count, Unit::Items);
         let goes_on = || {
             counter.tick();
@@ -121,33 +180,51 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let mut claims = Claims::new(images);
         claims.today = mem::take(&mut self.in_use);
 
+        let none = Spans::default();
         let tried = volumes.iter().map(|volume| {
             let start = volume.range.start;
             // Nothing says where it ended.
             let left = self.medium_len.saturating_sub(start.get());
             Tried {
-                layout: Layout {
-                    start,
-                    cluster_bytes: volume.allocation_bytes,
-                },
+                layout: volume.layout(),
                 ranges: vec![ByteRange::new(start, left)],
-                in_use: &recovered,
+                in_use: &none,
             }
         });
-        orphans.place(&mut self.views[0], &tried.collect::<Vec<_>>(), &mut claims);
+        let view = &mut self.views[0];
+        orphans.place(view, &tried.collect::<Vec<_>>(), &mut claims);
         for _ in volumes {
             counter.step();
         }
+        let coverage = &mut self.report.coverage;
+        for located in cards {
+            claims.add_volume(
+                view,
+                located,
+                &swept.residue,
+                &mut coverage.journal_deletions,
+            );
+            counter.step();
+        }
+        claims.end_before(&recovered);
 
         self.in_use = claims.today;
         let (found, contradicted) = settle(claims.made);
-        self.report.coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
+        coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
         progress.emit(ScanEvent::StageFinished {
             stage: Stage::Filesystem,
             findings: found.len() as u64,
         });
         found
     }
+}
+
+/// Where the images of `size` bytes are, if one of them can be a file of that
+/// size.
+fn places_of(images: &HashMap<u64, Vec<ByteOffset>>, size: u64) -> &[ByteOffset] {
+    let alike = images.get(&size).map(Vec::as_slice);
+    let alike = alike.filter(|alike| alike.len() <= MAX_ALIKE);
+    alike.unwrap_or_default()
 }
 
 /// The file records that lie outside of every table.
@@ -181,15 +258,16 @@ impl<'a> Tried<'a> {
     /// The layouts of the NTFS volumes among `volumes`, each once.
     fn known(volumes: &'a [Located]) -> Vec<Self> {
         let mut tried: Vec<Self> = Vec::new();
-        for (located, fs) in all_ntfs(volumes) {
-            let (layout, range) = (fs.layout(), located.volume.range);
+        for (located, _) in all_ntfs(volumes) {
+            let Located { volume, in_use, .. } = located;
+            let (layout, range) = (volume.layout(), volume.range);
             if let Some(same) = tried.iter_mut().find(|tried| tried.layout == layout) {
                 same.ranges.push(range);
             } else if tried.len() < MAX_LAYOUTS {
                 tried.push(Self {
                     layout,
                     ranges: vec![range],
-                    in_use: &located.in_use,
+                    in_use,
                 });
             }
         }
@@ -384,16 +462,14 @@ impl Orphans {
     fn volumes(&self, images: &HashMap<u64, Vec<ByteOffset>>) -> Vec<Volume> {
         let mut votes = Vec::new();
         for (record, (_, orphan)) in self.records.iter().enumerate() {
-            let alike = images.get(&orphan.size()).map(Vec::as_slice);
-            let alike = alike.filter(|alike| alike.len() <= MAX_ALIKE);
-            for &image in alike.unwrap_or_default() {
+            for &image in places_of(images, orphan.size()) {
                 if let Some(layout) = orphan.layout_from(image)
                     && orphan.extents(layout) == [ByteRange::new(image, orphan.size())]
                 {
                     votes.push(Vote {
                         layout,
-                        image,
-                        record,
+                        at: image,
+                        witness: record,
                     });
                 }
             }
@@ -408,8 +484,8 @@ impl Orphans {
             } = votes[0].layout;
             // It went as far as its files and their records at least.
             let ends = votes.iter().map(|vote| {
-                let (region, orphan) = &self.records[vote.record];
-                let file = ByteRange::new(vote.image, orphan.size());
+                let (region, orphan) = &self.records[vote.witness];
+                let file = ByteRange::new(vote.at, orphan.size());
                 let records = self.regions[*region].range;
                 file.end_saturating().max(records.end_saturating())
             });
@@ -417,174 +493,5 @@ impl Orphans {
             Volume::residual(FsKind::Ntfs, start, bytes, cluster_bytes)
         };
         elect(votes).into_iter().map(volume).collect()
-    }
-}
-
-/// A record and the image that is its file, if its volume had this layout.
-#[derive(Clone, Copy, Debug)]
-struct Vote {
-    layout: Layout,
-    image: ByteOffset,
-    record: usize,
-}
-
-/// The layouts that more of `votes` agree on than chance would have it, each
-/// with its votes, and the one with most first.
-fn elect(mut votes: Vec<Vote>) -> Vec<Vec<Vote>> {
-    votes.sort_unstable_by_key(|vote| {
-        let Layout {
-            start,
-            cluster_bytes,
-        } = vote.layout;
-        (cluster_bytes, start, vote.image, vote.record)
-    });
-    // Of two copies of a record only one counts.
-    votes.dedup_by_key(|vote| (vote.layout, vote.image));
-    let mut elected = Vec::new();
-    while elected.len() < MAX_LAYOUTS
-        && let Some(most) = most_agreed(&votes)
-    {
-        // A file was in one volume. A folder that was copied agrees with itself
-        // on others as well, as far from this one as the copy was.
-        let records: HashSet<usize> = most.iter().map(|vote| vote.record).collect();
-        votes.retain(|vote| !records.contains(&vote.record));
-        elected.push(most);
-    }
-    elected
-}
-
-/// The votes for the layout with most of them, of those that chance does not
-/// explain. `votes` are in the order of [`elect`].
-fn most_agreed(votes: &[Vote]) -> Option<Vec<Vote>> {
-    let is_of_size = |one: &Vote, other: &Vote| {
-        let size = |vote: &Vote| vote.layout.cluster_bytes;
-        size(one) == size(other)
-    };
-    let mut most: Option<&[Vote]> = None;
-    for votes in votes.chunk_by(is_of_size) {
-        let agreed = votes.chunk_by(|one, other| one.layout == other.layout);
-        let agreed: Vec<&[Vote]> = agreed.collect();
-        for (index, votes) in agreed.iter().enumerate() {
-            if most.is_none_or(|most| votes.len() > most.len()) && !is_chance(&agreed, index) {
-                most = Some(votes);
-            }
-        }
-    }
-    most.map(<[Vote]>::to_vec)
-}
-
-/// Whether chance can have made the votes at `index` agree, on one of [`ONE_IN`]
-/// media. `agreed` are the votes for each layout with clusters of one size, by
-/// where the volume began.
-///
-/// A file shares its length with the image of another now and then, and the two
-/// show a beginning anywhere. One that has some votes by chance has one more as
-/// often as there are such beginnings to a cluster. They are not everywhere as
-/// close to each other: small images lie together, and copies of one picture at
-/// equal distances. So what counts is how close they are around this one.
-fn is_chance(agreed: &[&[Vote]], index: usize) -> bool {
-    let layout = |index: usize| agreed[index][0].layout;
-    let first = index.saturating_sub(MAX_NEAR);
-    let last = (index + MAX_NEAR).min(agreed.len() - 1);
-    let beginnings = (last - first) as u128;
-    let bytes = layout(last).start.get() - layout(first).start.get();
-    let clusters = u128::from(bytes / layout(index).cluster_bytes).max(1);
-    // Each vote more at least halves the number, or none would say anything.
-    if beginnings * 2 > clusters {
-        return true;
-    }
-    let mut by_chance = agreed.len() as u128 * ONE_IN;
-    for _ in 1..agreed[index].len() {
-        by_chance = by_chance * beginnings / clusters;
-        if by_chance == 0 {
-            break;
-        }
-    }
-    by_chance > 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Layout, Vote, elect};
-    use crate::finding::ByteOffset;
-    use crate::fixture::images::Noise;
-
-    const CLUSTER: u64 = 4096;
-
-    /// The vote of a file for the volume that began at a cluster of the medium.
-    /// Every file has an image of its own.
-    fn vote(began_at: usize, record: usize) -> Vote {
-        Vote {
-            layout: Layout {
-                start: ByteOffset::new(began_at as u64 * CLUSTER),
-                cluster_bytes: CLUSTER,
-            },
-            image: ByteOffset::new(record as u64 * CLUSTER),
-            record,
-        }
-    }
-
-    /// Votes that say nothing: the small images of a browser. Nine in ten lie
-    /// together, so that what they show does as well, and the others anywhere on
-    /// a terabyte.
-    fn chance(noise: &mut Noise, count: usize) -> Vec<Vote> {
-        (0..count)
-            .map(|record| {
-                let within = if record % 10 == 0 { 1 << 28 } else { 2_500_000 };
-                vote(noise.below(within), record)
-            })
-            .collect()
-    }
-
-    fn began_at(elected: &[Vec<Vote>]) -> Vec<(u64, usize)> {
-        let at = |votes: &Vec<Vote>| votes[0].layout.start.get() / CLUSTER;
-        elected
-            .iter()
-            .map(|votes| (at(votes), votes.len()))
-            .collect()
-    }
-
-    #[test]
-    fn chance_elects_nothing_however_close_it_puts_its_votes() {
-        let mut noise = Noise::new(0x51ED_2A11);
-        for count in [2, 30, 1000, 20_000, 300_000] {
-            for _ in 0..10 {
-                let elected = elect(chance(&mut noise, count));
-                assert_eq!(began_at(&elected), [], "{count} votes");
-            }
-        }
-    }
-
-    /// The first partition of Windows XP and of later systems, each with the
-    /// files of a folder or two.
-    #[test]
-    fn volumes_are_told_from_chance_and_from_each_other() {
-        let mut votes = chance(&mut Noise::new(7), 20_000);
-        for (began_at, files) in [(8, 40), (256, 25)] {
-            votes.extend((0..files).map(|file| vote(began_at, 100_000 * began_at + file)));
-        }
-
-        let elected = elect(votes);
-
-        assert_eq!(began_at(&elected), [(8, 40), (256, 25)]);
-    }
-
-    /// Two files that say the same are enough where nothing says otherwise.
-    #[test]
-    fn as_many_have_to_agree_as_there_are_that_do_not() {
-        let needed = |others: usize| {
-            let agreed = |files: &usize| {
-                let mut votes: Vec<_> = (0..others)
-                    .map(|other| vote(1000 + 37 * other, other))
-                    .collect();
-                votes.extend((0..*files).map(|file| vote(8, others + file)));
-                !elect(votes).is_empty()
-            };
-            (1..100).find(agreed)
-        };
-
-        assert_eq!(needed(0), Some(2));
-        assert_eq!(needed(100), Some(4));
-        assert_eq!(needed(100_000), Some(6));
     }
 }

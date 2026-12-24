@@ -59,21 +59,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             if !goes_on() {
                 break;
             }
-            let images = &mut claims.images;
-            let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
-            let journaled = &mut coverage.journal_deletions;
-            let files = located.recover_deleted(view, sweep, &starts.found, &mut whole, journaled);
-            match located.volume.origin {
-                Origin::Current => claims.today.unite(files.in_use),
-                Origin::Residual => located.in_use = files.in_use,
-            }
-            // What was made last on a volume says how long it was in use, and
-            // for that long it had the files it still had in the end.
-            let known = files.lost.iter().chain(&files.deleted);
-            let last = known.filter_map(|file| file.timestamps.created).max();
-            let cluster = located.volume.allocation_bytes;
-            claims.add(view, files.deleted, cluster, Some(&located.in_use), None);
-            claims.add(view, files.lost, cluster, None, last);
+            claims.add_volume(view, located, sweep, &mut coverage.journal_deletions);
             counter.step();
         }
         let census = &mut coverage.residue_census;
@@ -184,7 +170,7 @@ pub(super) struct Located {
 }
 
 /// What reads a volume.
-enum Reader {
+pub(super) enum Reader {
     Ntfs(Ntfs),
     Ext4(Ext4),
     Fat(Fat),
@@ -230,7 +216,7 @@ impl Reader {
 }
 
 impl Located {
-    fn new(anchor: Option<ByteOffset>, reader: Reader, medium_len: u64) -> Self {
+    pub(super) fn new(anchor: Option<ByteOffset>, reader: Reader, medium_len: u64) -> Self {
         let mut volume = reader.volume();
         let left = medium_len.saturating_sub(volume.range.start.get());
         volume.range.len = volume.range.len.min(left);
@@ -390,6 +376,40 @@ impl<'a> Claims<'a> {
         }
     }
 
+    /// Adds the files that the volume `located` has lost, and notes what it still
+    /// has.
+    pub(super) fn add_volume<V: Read + Seek>(
+        &mut self,
+        view: &mut V,
+        located: &mut Located,
+        sweep: &Sweep,
+        journaled: &mut u64,
+    ) {
+        let images = &mut self.images;
+        let starts = &images.starts.found;
+        let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
+        let files = located.recover_deleted(view, sweep, starts, &mut whole, journaled);
+        match located.volume.origin {
+            Origin::Current => self.today.unite(files.in_use),
+            Origin::Residual => located.in_use = files.in_use,
+        }
+        // What was made last on a volume says how long it was in use, and for
+        // that long it had the files it still had in the end.
+        let known = files.lost.iter().chain(&files.deleted);
+        let last = known.filter_map(|file| file.timestamps.created).max();
+        let cluster = located.volume.allocation_bytes;
+        self.add(view, files.deleted, cluster, Some(&located.in_use), None);
+        self.add(view, files.lost, cluster, None, last);
+    }
+
+    /// Ends each claim, unless it is exact, before the first byte that is in
+    /// `others`.
+    pub(super) fn end_before(&mut self, others: &Spans) {
+        for claim in &mut self.made {
+            claim.end_before(others);
+        }
+    }
+
     /// Adds each of `files` that begins with an image, up to what others have
     /// today or seem to have. `cluster` is the least that a file was given.
     ///
@@ -473,6 +493,9 @@ impl Claim {
     /// files, so what follows the image is no fault. Nor is it one that some of
     /// that is gone, which the size says. A file whose bytes are there and whose
     /// structure breaks is the partial recovery it is.
+    ///
+    /// Where the volume does not say how a file went on, the break shows that it
+    /// did not go on like that. So what lies behind is left out.
     fn into_finding(self) -> Finding {
         let Self { file, image, .. } = self;
         let mut finding = Finding {
@@ -488,10 +511,26 @@ impl Claim {
             )
         };
         if image.len.is_none_or(|len| len > finding.length()) {
+            if finding.confidence < Confidence::JournalResidue {
+                finding.extents = beginning(&finding.extents, image.end).into();
+            }
             finding.confidence = Confidence::PartialOrThumbnail;
         }
         finding
     }
+}
+
+/// The first `len` bytes of what `extents` hold.
+fn beginning(extents: &[ByteRange], mut len: u64) -> Vec<ByteRange> {
+    let mut kept = Vec::with_capacity(extents.len());
+    for extent in extents {
+        let part = ByteRange::new(extent.start, extent.len.min(len));
+        len -= part.len;
+        if part.len > 0 {
+            kept.push(part);
+        }
+    }
+    kept
 }
 
 /// The findings that `claims` come to, and how many come to none.

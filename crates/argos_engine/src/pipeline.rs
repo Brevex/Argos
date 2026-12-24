@@ -27,6 +27,7 @@ use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
+mod election;
 mod filesystem;
 mod orphans;
 mod output;

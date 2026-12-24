@@ -87,6 +87,31 @@ and marks no file of that as deleted. What it left goes on saying which files th
 - **A volume of LVM begins at no partition**, and its description is not read. It is residual by these
   rules, and pictures that it still has are reported with their names.
 
+## Spec: where a volume began that shows it no more
+
+A record or a folder numbers the clusters of its files from where the volume began, and does not say
+where that was. The lengths of the images say it, so it is asked after validation.
+
+- **A vote.** A file votes with each image that was carved whole, begins on a sector, has the very
+  length of the file, and is in nothing of today. If that image is the file, the volume began as many
+  clusters before it as the number says. The files of one volume all vote for the same place.
+- No volume began behind one of its own records or folders. Nor has a file a vote whose image is not
+  there in one piece of that length: one that was in several, or that a camera appended something to.
+- **How many have to agree.** A file can share its length with the image of another, and then votes for
+  a place anywhere. Where `n` places got votes and `d` of them come to a cluster, about `n·d^(v-1)` have
+  `v` votes by chance. As many have to agree as make that less than one in 1,000 media: two on a
+  terabyte with some hundred such votes, and six where 100,000 lie close. Small images lie together, and
+  copies at equal distances, so `d` is taken from the 16 places on either side of the one in question.
+  Where nothing states the size of a cluster, there is a place for each size that it can have. Then `n`
+  counts them all, and `d` those of one size.
+- **The place with most votes comes first**, and who voted for it has no other vote. A folder that was
+  copied would otherwise show a second volume, as far from its own as the copies are from the
+  originals.
+- A length that more than eight images have gives no vote. It is that of an icon, and thousands of files
+  with it would each be held against thousands of images.
+- **Such a volume is residual**, and reaches as far as is known of its files. Of those that come back
+  whole, no pieces are searched for.
+
 ## Spec: the balance of a medium
 
 Says how much a medium can still hold of the photographs that a scan did not bring back.
@@ -228,27 +253,9 @@ of the surface has already put it in the manifest.
   - What a record holds itself is there by any volume, and proves none.
   - A picture whose volume stays unknown is a lost file in the manifest, with its runs and without
     extents.
-- **Where a volume began of which only orphans are left.** The lengths of the images say it, so it is
-  asked after validation.
-  - A record **votes** with each image that was carved whole, begins on a sector, has the very length
-    of its file, and is in nothing of today. If that image is the file, the volume began as many
-    clusters before it as the record says. The files of one volume all vote for the same place.
-  - Only a file in one run has a vote: of any other, the image is not there in one piece. Nor has one
-    that a camera appended something to, because its image is shorter. And no volume began behind one
-    of its own records.
-  - A file can share its length with the image of another, and then votes for a place anywhere. Where
-    `n` places got votes and `d` of them come to a cluster, about `n·d^(v-1)` have `v` votes by
-    chance. As many have to agree as make that less than one in 1,000 media: two on a terabyte with
-    some hundred such votes, and six where 100,000 lie close. Small images lie together, and copies
-    at equal distances, so `d` is taken from the 16 places on either side of the one in question.
-  - The place with most votes comes first, and the records that voted for it have no other vote. A
-    folder that was copied would otherwise show a second volume, as far from its own as the copies
-    are from the originals.
-  - A length that more than eight images have gives no vote. It is that of an icon, and thousands of
-    records with it would each be held against thousands of images.
-  - Such a volume is residual, and reaches as far as is known of its files and records. The orphans
-    that are left are tried in it as in any other, and a file that comes back whole is not searched
-    for in pieces.
+- **Where a volume began of which only orphans are left** is told by their votes, as above. The space
+  that a file was allotted, by the number of its clusters, says how large these are, and only a file in
+  one run has a vote. The orphans that are left are then tried in that volume as in any other.
 - **Names in directory indexes.** An entry is removed by moving those behind it over it, so the last
   ones stay behind the new end as they were, and the first of them has lost its header to the mark
   of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
@@ -342,9 +349,33 @@ of the surface has already put it in the manifest.
   usually 6 sectors behind it, and exFAT 12. Nothing in either says which of the two it is. It is the
   copy when the same sector lies that far before it, or when an allocation table begins where the
   volume would then have one.
-- **What is read.** The allocation table once, from whichever of its copies reads, and in exFAT the
-  bitmap of the clusters in use. Then every folder that exists, from the root on and breadth first, up
-  to its first empty entry. A cluster is read once, so a chain that loops ends.
+- **Without a boot sector.** A format as NTFS or btrfs writes over both copies, and one as ext4 over
+  those of exFAT. The folders still tell where the first cluster lay, by the votes described above. The
+  sweep notes all of their sectors, as below, and each entry of a file states a cluster and a size.
+  - Nothing states the size of a cluster. A file votes for one place for each that the format allows:
+    512 bytes to 512 KiB in FAT32, and to 32 MiB in exFAT.
+  - A FAT32 folder states the cluster that it lies in itself, and votes with its own place.
+  - A deleted entry of FAT32 has no vote. Windows clears half of its number, and files that were
+    deleted together would all vote for one wrong place. Nor has a file of which less was written than
+    its size.
+  - A folder in a file of today says nothing, because that file is the image of a card.
+- **What else the boot sector stated** is looked for around the first cluster.
+  - The allocation table lies before it. Most clusters lead to the one behind them, so most entries
+    have the number of the next one. That says which entry it is, and so where the table begins. Two in a
+    row have to say the same, because other bytes do so only by chance. The table is the one that most
+    entries speak for, among those with room for every cluster that is known of. FAT32 has two, one
+    right behind the other, which gives the length of each.
+  - The root of FAT32 is in the first cluster, unless the folder there says which one it lies in: the
+    root does not. That of exFAT comes behind the bitmap and the table of upper case letters, and has an
+    entry for the bitmap, which no other folder has.
+  - Two tables tell how many clusters there are, and so does the bitmap. Without them, the volume
+    reaches as far as is known of its files.
+- **What is read.** The allocation table, and in exFAT the bitmap of the clusters in use. Then every
+  folder that exists, from the root on and breadth first, up to its first empty entry. A cluster is read
+  once, so a chain that loops ends. Of a volume of today the table is read from whichever of its copies
+  reads. Of a residual one, a later format can have written over a part of either. So each sector is
+  read from the last copy that can have it: each of its entries is free, ends a chain or has the number
+  of a cluster, and not all of them are free. Formats write to the front, and so to the first copy.
 - **FAT32 entries.** A deleted one begins with `0xE5`, and so may each part of its long name, which
   takes their order away. They lie right before the entry, the first part nearest, and all repeat a
   checksum of the short name. The checksum also gives back the character that the mark replaced: a
@@ -357,9 +388,11 @@ of the surface has already put it in the manifest.
   to, and after a quick format so has everything that was in a folder: a format clears the root and
   the tables. The sweep therefore notes each sector that holds entries of files and nothing else.
   Every entry has to have values that the format allows, which are zeros where it reserves bytes.
-  Behind the first empty one there may only be empty ones, as in every folder. Of these sectors the
-  reader takes those in clusters that are free. A new folder begins behind a gap, behind an empty
-  entry, and in FAT32 with an entry that names the folder itself (`.`).
+  Behind the first empty one there may only be empty ones, as in every folder. A new folder begins
+  behind a gap, behind an empty entry, and in FAT32 with an entry that names the folder itself (`.`).
+  - In a volume of today the reader takes those in clusters that are free: any other exists, and was
+    only not come to. In a residual volume it takes all that nothing led to, because what did can be
+    gone while the table still has them.
   - No file has a cluster that begins with entries, or its content would be there. So files are laid
     out around these folders too.
   - A long name at the start of such a folder may have begun before it. Its last part comes first
@@ -401,9 +434,12 @@ of the surface has already put it in the manifest.
   proves nothing. A folder that nothing leads to is judged by its own entries. One that was never
   marked as deleted has the whole number.
 - What was not settled is reported as laid out, except where a settled file lies. The validator
-  judges it like any other claim.
+  judges it like any other claim. When its image breaks, the file did not go on as it was laid out, and
+  it ends at the break. The search for pieces goes on from there.
 - **Tier**: `FsMetadata` when the volume records all of the content. `ContiguousCarve` when it was
   laid out and is in one piece, `Reassembled` when it is in several.
+- **Not read**: the boot sectors and the tables of FAT12 and FAT16. Their folders look the same, so by
+  these a volume of either is found as a residual one of FAT32.
 - **Bounds**: `MAX_FOLDERS`, `MAX_FOLDER_BYTES`, `MAX_HELD`, `MAX_PIECES` and `MAX_ROUNDS`. No extent
   reaches past the volume or the medium, whatever size is stated.
 - Sources: Microsoft's *FAT32 File System Specification* 1.03 and *exFAT file system specification*.

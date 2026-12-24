@@ -115,6 +115,16 @@ const fn starts_at_once(allocation_offset: &u64) -> bool {
 }
 
 impl Volume {
+    /// Where its clusters lie.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        let start = self.range.start.get();
+        Layout {
+            start: ByteOffset::new(start.saturating_add(self.allocation_offset)),
+            cluster_bytes: self.allocation_bytes,
+        }
+    }
+
     /// A volume that is not known to be the one of today where it lies.
     pub(crate) fn residual(
         kind: FsKind,
@@ -129,6 +139,34 @@ impl Volume {
             allocation_bytes,
             allocation_offset: 0,
         }
+    }
+}
+
+/// Where the first cluster of a volume lies and how large they are. A file says
+/// which clusters it has, and this says where on the medium they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Layout {
+    /// Where the first cluster begins on the medium.
+    pub start: ByteOffset,
+    /// Bytes of a cluster.
+    pub cluster_bytes: u64,
+}
+
+impl Layout {
+    /// That of the volume with clusters of `cluster_bytes` in which the one that
+    /// has `before` others in front of it lies at `at`.
+    fn of_cluster(before: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
+        let before = before.checked_mul(cluster_bytes)?;
+        Some(Self {
+            start: ByteOffset::new(at.get().checked_sub(before)?),
+            cluster_bytes,
+        })
+    }
+
+    /// Where the cluster begins that has `before` others in front of it.
+    fn cluster_at(self, before: u64) -> Option<ByteOffset> {
+        let before = before.checked_mul(self.cluster_bytes)?;
+        self.start.checked_add(before)
     }
 }
 

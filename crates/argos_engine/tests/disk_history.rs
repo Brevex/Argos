@@ -199,6 +199,7 @@ enum System {
     Mkntfs,
     Ext4,
     Fat32,
+    ExFat,
     Btrfs,
     Apfs,
 }
@@ -256,15 +257,17 @@ impl System {
                 container.commit();
                 container.into_bytes()
             }
-            Self::Fat32 => panic!("a card is written by `card`"),
+            Self::Fat32 | Self::ExFat => panic!("a card is written by `card`"),
         }
     }
 
     /// The first life of a disk: a volume with `album` in it, and where each
     /// picture lies.
     fn first(self, album: &[Photo]) -> (Vec<u8>, Vec<FilePlan>) {
-        if self == Self::Fat32 {
-            return card(album);
+        match self {
+            Self::Fat32 => return card(FatVolume::fat32(VOLUME, CLUSTER), album),
+            Self::ExFat => return card(FatVolume::exfat(VOLUME, CLUSTER), album),
+            _ => {}
         }
         let mut free = FILES.start;
         let mut take = |len: usize| {
@@ -307,7 +310,7 @@ impl System {
                 .chain([(VOLUME - 64 * 1024, 64 * 1024)])
                 .collect(),
             Self::Btrfs => at_both_ends(2 * MIB),
-            Self::Fat32 | Self::Apfs => Vec::new(),
+            Self::Fat32 | Self::ExFat | Self::Apfs => Vec::new(),
         }
     }
 
@@ -328,11 +331,10 @@ impl System {
     }
 }
 
-/// The first life of a card: a FAT32 volume, whose files take the first clusters
-/// that are free.
-fn card(album: &[Photo]) -> (Vec<u8>, Vec<FilePlan>) {
+/// The first life of a card: a FAT32 or exFAT `volume`, whose files take the
+/// first clusters that are free.
+fn card(mut volume: FatVolume, album: &[Photo]) -> (Vec<u8>, Vec<FilePlan>) {
     const ROOT: usize = FatVolume::ROOT;
-    let mut volume = FatVolume::fat32(VOLUME, CLUSTER);
     volume.write(ROOT, "FIRST.DAT", &noise(FILES.start, 1));
     let folder = volume.folder(ROOT, "DCIM", 2);
     let write = |(index, photo): (usize, &Photo)| {
@@ -522,7 +524,7 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
 
 #[test]
 fn what_is_left_of_an_album_after_a_format() {
-    use System::{Apfs, Btrfs, Ext4, Fat32, Mkntfs, Ntfs};
+    use System::{Apfs, Btrfs, ExFat, Ext4, Fat32, Mkntfs, Ntfs};
     let history = |name, first, second, written, floors| History {
         name,
         first,
@@ -530,8 +532,8 @@ fn what_is_left_of_an_album_after_a_format() {
         written,
         floors,
     };
-    // A format of ext4 empties the tables that said what its files were, and one
-    // of any system the only place where FAT32 says how it is laid out.
+    // A format as ext4 takes the names from an ext4 volume that was there, and one
+    // picture from the card.
     let histories = [
         history("NTFS, then NTFS", Ntfs, Ntfs, (0, MIB), [16, 16, 100]),
         history("NTFS, then ext4", Ntfs, Ext4, (0, MIB), [16, 16, 100]),
@@ -541,7 +543,8 @@ fn what_is_left_of_an_album_after_a_format() {
         history("ext4, then ext4", Ext4, Ext4, (0, MIB), [16, 0, 100]),
         history("btrfs, then ext4", Btrfs, Ext4, (0, MIB), [16, 16, 100]),
         history("APFS, then NTFS", Apfs, Ntfs, (0, MIB), [16, 16, 100]),
-        history("FAT32, then NTFS", Fat32, Ntfs, (0, MIB), [13, 0, 93]),
+        history("FAT32, then NTFS", Fat32, Ntfs, (0, MIB), [16, 16, 100]),
+        history("exFAT, then ext4", ExFat, Ext4, (0, MIB), [15, 15, 98]),
         history("NTFS twice, 25% written", Ntfs, Ntfs, (25, MIB), [8, 8, 99]),
         history("ext4, NTFS, 50% written", Ext4, Ntfs, (50, MIB), [3, 3, 90]),
     ];

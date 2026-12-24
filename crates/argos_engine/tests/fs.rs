@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::iter;
 use std::ops::Range;
 use std::slice;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,10 +29,10 @@ use argos_engine::fixture::volumes::{
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, crc32c};
 use argos_engine::fs::ext4::Ext4;
-use argos_engine::fs::fat::Fat;
-use argos_engine::fs::ntfs::{self, Layout, LostFile, Ntfs, Orphan};
+use argos_engine::fs::fat::{self, Clue, Fat};
+use argos_engine::fs::ntfs::{self, LostFile, Ntfs, Orphan};
 use argos_engine::fs::volumes::{self, Anchor, Sweep};
-use argos_engine::fs::{DeletedFile, Files, FsKind, Origin};
+use argos_engine::fs::{DeletedFile, Files, FsKind, Layout, Origin};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -704,7 +705,7 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let (found, _) = orphans(&image, NTFS_FILE_AT..image.len());
     let found = found.into_iter();
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(fs.layout()))
+        .map(|orphan| orphan.into_deleted_file(fs.volume().layout()))
         .collect();
     assert_eq!(found, [expected]);
 }
@@ -901,7 +902,7 @@ fn a_record_of_no_deleted_file_is_not_reported() {
     let (found, census) = orphans(&image, NTFS_FILE_AT..mirror);
     let found = found.into_iter();
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_deleted_file(fs.layout()))
+        .map(|orphan| orphan.into_deleted_file(fs.volume().layout()))
         .collect();
     let existed = ntfs_file("live.jpg", NTFS_FILE_AT, 4096, expected.extents.clone());
     assert_eq!(found, [existed, expected]);
@@ -1203,7 +1204,7 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     assert_eq!(held(&image, &extents), file.content);
     let found = found.pop().expect("the record");
     assert_eq!(
-        found.into_deleted_file(fs.layout()),
+        found.into_deleted_file(fs.volume().layout()),
         ntfs_file(&file.name, record_at, 9000, extents)
     );
     assert_eq!(census.seen, 1);
@@ -2547,6 +2548,435 @@ fn a_fat_volume_is_found_by_either_copy_of_its_boot_sector() {
                 volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None, Origin::Current);
             let place = ByteOffset::new((at + file.plan.offset()) as u64);
             assert_eq!(files.deleted[0].extents, [ByteRange::new(place, 9000)]);
+        }
+    }
+}
+
+/// The volume of a card, as its own boot sector describes it.
+fn fat_volume(image: &[u8]) -> Fat {
+    let start = ByteOffset::new(0);
+    Fat::locate(&mut Cursor::new(image), start).expect("a FAT volume")
+}
+
+#[test]
+fn a_fat_folder_says_which_clusters_its_files_are_in() {
+    for (kind, mut card) in fat_volumes(64) {
+        card.write(FatVolume::ROOT, "first.txt", &content(9000, 1));
+        let camera = card.folder(FatVolume::ROOT, "DCIM", 1);
+        card.folder(camera, "a folder has no size", 1);
+        let kept = card.write(camera, "a photograph.jpg", &content(9000, 2));
+        let gone = card.write(camera, "deleted.jpg", &content(5000, 3));
+        let reserved = card.write(camera, "cut short.jpg", &content(7000, 4));
+        card.delete(&gone);
+        let folder = ByteOffset::new(card.offset_of(camera) as u64);
+        let mut image = card.into_bytes();
+        if kind == FsKind::ExFat {
+            // Of this one, less was written than it has room for.
+            image[reserved.entries[1] + 8..][..4].copy_from_slice(&6000_u32.to_le_bytes());
+            reseal_exfat(&mut image, &reserved.entries);
+        }
+        let sectors = ByteRange::new(folder, FAT_CLUSTER as u64);
+
+        let clues = fat::clues(&mut Cursor::new(&image), sectors);
+
+        let of = |file: &FatFile| (Some(file.plan.content.len()), file.plan.offset() as u64);
+        // Windows clears half of the number of what it deletes from FAT32. There
+        // a folder says which cluster it is in itself.
+        let expected = match kind {
+            FsKind::Fat32 => [(None, folder.get()), of(&kept), of(&reserved)].to_vec(),
+            _ => [of(&kept), of(&gone)].to_vec(),
+        };
+        let said = |clue: &Clue| (clue.kind, clue.folder, clue.size);
+        let of_size = |size: Option<usize>| (kind, folder, size.map(|size| size as u64));
+        assert_eq!(
+            clues.iter().map(said).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(size, _)| of_size(*size))
+                .collect::<Vec<_>>(),
+        );
+        let layout = fat_volume(&image).volume().layout();
+        for (clue, (_, at)) in clues.iter().zip(expected) {
+            let layouts: Vec<Layout> = clue.layouts(ByteOffset::new(at)).collect();
+            assert!(layouts.contains(&layout), "{kind:?} {clue:?}");
+            assert!(layouts.iter().all(|layout| layout.start <= folder));
+            // With clusters so small that the first lies behind the folder, the
+            // folder would not be in the volume.
+            let is_behind = |bytes: u64| !layouts.iter().any(|one| one.cluster_bytes == bytes);
+            assert_eq!(is_behind(SECTOR as u64), at > folder.get(), "{clue:?}");
+        }
+    }
+}
+
+/// A card with a photograph in one piece and one in two in its folder, notes in
+/// its root, and a photograph that was deleted.
+struct Card {
+    kind: FsKind,
+    /// The medium, which goes on behind the card.
+    image: Vec<u8>,
+    whole: FatFile,
+    split: FatFile,
+    notes: FatFile,
+    /// Where the allocation tables lie, and the first cluster of the root.
+    tables: Vec<Range<usize>>,
+    root: Range<usize>,
+}
+
+impl Card {
+    /// One of each family. The clusters are so small that a table has several
+    /// sectors, and those of the photograph in two pieces are in two of them.
+    fn of_each_family() -> [Self; 2] {
+        let len = 2048 * SECTOR;
+        let volumes = [
+            (FsKind::Fat32, FatVolume::fat32(len, SECTOR)),
+            (FsKind::ExFat, FatVolume::exfat(len, SECTOR)),
+        ];
+        volumes.map(|(kind, mut card)| {
+            let camera = card.folder(FatVolume::ROOT, "DCIM", 1);
+            let gap = card.write(FatVolume::ROOT, "gap", &content(10 * SECTOR, 1));
+            card.write(FatVolume::ROOT, "large", &content(900 * SECTOR, 2));
+            card.delete(&gap);
+            let split = card.write(camera, "split.jpg", &content(9000, 3));
+            assert_eq!(split.plan.parts.len(), 2);
+            let whole = card.write(camera, "whole.jpg", &content(9000, 4));
+            let notes = card.write(FatVolume::ROOT, "notes.txt", &content(9000, 5));
+            let gone = card.write(camera, "gone.jpg", &content(9000, 6));
+            card.delete(&gone);
+            let root = card.offset_of(FatVolume::ROOT);
+            let mut image = card.into_bytes();
+            image.resize(len + 256 * SECTOR, 0xAA);
+            let data = fat_volume(&image).volume().layout().start.get();
+            let data = usize::try_from(data).expect("a small volume");
+            let tables = match kind {
+                FsKind::Fat32 => {
+                    let second = FAT32_TABLE_AT + (data - FAT32_TABLE_AT) / 2;
+                    vec![FAT32_TABLE_AT..second, second..data]
+                }
+                _ => vec![EXFAT_TABLE_AT..data; 1],
+            };
+            Self {
+                kind,
+                image,
+                whole,
+                split,
+                notes,
+                tables,
+                root: root..root + SECTOR,
+            }
+        })
+    }
+
+    /// The card with something else in the place of its boot sectors and of
+    /// `gone`.
+    fn without(&self, gone: impl IntoIterator<Item = Range<usize>>) -> Vec<u8> {
+        let mut image = self.image.clone();
+        let boot = 0..self.tables[0].start;
+        for gone in iter::once(boot).chain(gone) {
+            image[gone].fill(0xAA);
+        }
+        image
+    }
+
+    /// Where `volume` begins, and how many clusters it has.
+    fn size_of(volume: &Fat) -> (u64, u64) {
+        let volume = volume.volume();
+        let data = volume.range.end_saturating().get() - volume.layout().start.get();
+        (volume.range.start.get(), data / volume.allocation_bytes)
+    }
+
+    /// The same of the volume of this card, as far as anything but its boot
+    /// sectors says it. A table has whole sectors, and a bitmap whole bytes.
+    fn size(&self) -> (u64, u64) {
+        let (_, clusters) = Self::size_of(&fat_volume(&self.image));
+        let table = &self.tables[0];
+        let clusters = match self.kind {
+            FsKind::Fat32 => (table.len() / 4 - 2) as u64,
+            _ => clusters.next_multiple_of(8),
+        };
+        (table.start as u64, clusters)
+    }
+
+    /// The sectors of both tables that have the clusters of the photograph in
+    /// two pieces: those of the first, and those of the second.
+    fn links_of_split(&self) -> [Vec<Range<usize>>; 2] {
+        let data = self.tables.last().expect("a table").end;
+        let mut pieces = self.split.plan.parts.iter().map(|&(at, _)| {
+            let sector = ((at - data) / SECTOR + 2) * 4 / SECTOR * SECTOR;
+            let tables = self.tables.iter();
+            let sectors = tables.map(|table| table.start + sector..table.start + sector + SECTOR);
+            sectors.collect()
+        });
+        [pieces.next(), pieces.next()].map(|piece| piece.expect("two pieces"))
+    }
+
+    /// What `volume`, a residual one, says of the files in `image`, by name.
+    fn files_in(&self, image: &[u8], volume: Option<Fat>) -> Vec<DeletedFile> {
+        let volume = volume.expect("a volume");
+        let folders = residue(image).fat_folders;
+        let there = [&self.whole, &self.split].map(|file| file.plan.content.as_slice());
+        let mut whole = |_: &mut Cursor<&[u8]>, extents: &[ByteRange]| {
+            let held = held(image, extents);
+            let whole = there.iter().find(|bytes| held.starts_with(bytes))?;
+            Some(whole.len() as u64)
+        };
+        let starts = [&self.whole, &self.split].map(|file| file.plan.offset() as u64);
+        let starts = starts.map(ByteOffset::new);
+        let src = &mut Cursor::new(image);
+        let origin = Origin::Residual;
+        let files = volume.recover_deleted(src, &folders, &starts, &mut whole, origin);
+        let mut files = [files.deleted, files.lost].concat();
+        files.sort_by_key(|file| file.name.clone());
+        files
+    }
+
+    /// The volume in `image` as it is put together from its layout, when it is
+    /// known to go as far as the photograph in one piece.
+    fn by_layout(&self, image: &[u8]) -> Option<Fat> {
+        let layout = fat_volume(&self.image).volume().layout();
+        let [last] = expect_extents(&self.whole.plan)[..] else {
+            panic!("the photograph is in one piece")
+        };
+        let end = last.end_saturating();
+        Fat::from_layout(&mut Cursor::new(image), self.kind, layout, end)
+    }
+}
+
+#[test]
+fn a_fat_volume_that_lost_its_boot_sectors_still_has_all_of_its_files() {
+    for card in Card::of_each_family() {
+        let kind = card.kind;
+        let expected = card.files_in(&card.image, Some(fat_volume(&card.image)));
+        let names = expected.iter().filter_map(|file| file.name.as_deref());
+        let names: Vec<_> = names.collect();
+        let there = ["gone.jpg", "large", "notes.txt", "split.jpg", "whole.jpg"];
+        assert!(there.iter().all(|name| names.contains(name)), "{names:?}");
+        let split = expected
+            .iter()
+            .find(|file| file.size == 9000 && file.extents.len() == 2);
+        assert_eq!(
+            split.expect("a file in pieces").confidence,
+            Confidence::FsMetadata
+        );
+
+        let image = card.without([]);
+        let volume = card.by_layout(&image);
+
+        assert_eq!(card.files_in(&image, volume), expected, "{kind:?}");
+        // It goes as far as it has clusters, from the first table on.
+        let stated = fat_volume(&card.image).volume();
+        let found = volume.expect("a volume");
+        assert_eq!(found.volume().layout(), stated.layout(), "{kind:?}");
+        assert_eq!(Card::size_of(&found), card.size(), "{kind:?}");
+    }
+}
+
+/// What a later format writes to the front of a volume falls on the first table,
+/// and what lies behind it on either.
+#[test]
+fn two_fat32_tables_are_as_good_as_what_is_left_of_both() {
+    let [card, _] = Card::of_each_family();
+    let expected = card.files_in(&card.image, Some(fat_volume(&card.image)));
+    let [begin, end] = card.links_of_split();
+    assert_ne!(begin, end, "each piece has a sector of its own");
+    let blank = |mut image: Vec<u8>, gone: &Range<usize>| {
+        image[gone.clone()].fill(0);
+        image
+    };
+
+    let whole = |table: usize| card.without([card.tables[table].clone()]);
+    let parts = |begin_in: usize, end_in: usize| {
+        card.without([begin[begin_in].clone(), end[end_in].clone()])
+    };
+    // The table of a later volume, in which each cluster leads to the next.
+    let mut later = card.without([]);
+    let entries = later[begin[0].clone()].as_chunks_mut().0;
+    for (next, entry) in (1_u32..).zip(entries).skip(2) {
+        *entry = next.to_le_bytes();
+    }
+    for (case, image, of_both) in [
+        ("the first is gone", whole(0), false),
+        ("the second is gone", whole(1), false),
+        ("a part of the first is", parts(0, 0), true),
+        ("a part of the second is", parts(1, 1), true),
+        ("a part of each is", parts(0, 1), true),
+        (
+            "a blank one says nothing",
+            blank(whole(0), &card.tables[0]),
+            false,
+        ),
+        ("nor does a blank part", blank(parts(0, 1), &end[1]), true),
+        ("a later one was in the place of the first", later, true),
+    ] {
+        let volume = card.by_layout(&image);
+        assert_eq!(card.files_in(&image, volume), expected, "{case}");
+        if of_both {
+            // How far one lies from the other is what each takes.
+            let size = volume.as_ref().map(Card::size_of);
+            assert_eq!(size, Some(card.size()), "{case}");
+        }
+        // The same goes for a volume that the copy of its boot sector shows.
+        let mut image = image;
+        let copy = 6 * SECTOR..7 * SECTOR;
+        image[copy.clone()].copy_from_slice(&card.image[copy.clone()]);
+        let anchor = ByteOffset::new(copy.start as u64);
+        let volume = Fat::locate(&mut Cursor::new(&image), anchor);
+        assert_eq!(card.files_in(&image, volume), expected, "{case}");
+    }
+}
+
+/// What lies before the first cluster can look like other tables as well: bytes
+/// that mean something else, and the table of a volume that began further on.
+#[test]
+fn the_table_of_a_fat_volume_is_the_one_that_most_of_its_entries_speak_for() {
+    for card in Card::of_each_family() {
+        let [first, second] = card.links_of_split();
+        let (table, data) = (&card.tables[0], card.tables.last().expect("a table").end);
+        let kept = [&first[0], &second[0]];
+        let gone = (table.start..data).step_by(SECTOR);
+        let gone = gone.map(|at| at..at + SECTOR);
+        let gone: Vec<_> = gone.filter(|sector| !kept.contains(&sector)).collect();
+        let mut image = card.without(gone.clone());
+        let (near, far) = gone.split_at(gone.len() - 4);
+        // Leads the cluster of the entry at `at` to the next, by a table that
+        // begins elsewhere.
+        let mut link = |at: usize, table: usize| {
+            let next = u32::try_from((at + 4 - table) / 4).expect("a small number");
+            image[at..at + 4].copy_from_slice(&next.to_le_bytes());
+        };
+        // Where the first of these begins, there would be no room for an entry of
+        // each cluster.
+        let behind = far[0].start;
+        for at in (behind + 8..data).step_by(4) {
+            link(at, behind);
+        }
+        for sector in &near[1..] {
+            for at in sector.clone().step_by(8) {
+                link(at, table.start + 2 * SECTOR - 16 * SECTOR);
+            }
+        }
+        for at in [near[0].start, near[0].start + 4] {
+            link(at, table.start - SECTOR);
+        }
+
+        let found = card.files_in(&image, card.by_layout(&image));
+
+        for file in [&card.split, &card.whole] {
+            let name = Some(file.plan.name.as_str());
+            let mut files = found.iter().filter(|file| file.name.as_deref() == name);
+            let one = files.find(|file| file.confidence == Confidence::FsMetadata);
+            let one = one.expect("the file, by the table");
+            assert_eq!(one.extents, expect_extents(&file.plan), "{:?}", card.kind);
+        }
+    }
+}
+
+#[test]
+fn a_fat_volume_without_its_tables_or_its_root_has_the_files_of_its_folders() {
+    for card in Card::of_each_family() {
+        let kind = card.kind;
+        let expected = card.files_in(&card.image, Some(fat_volume(&card.image)));
+        let of = |files: &[DeletedFile], name: &str| {
+            let mut found = files
+                .iter()
+                .filter(|file| file.name.as_deref() == Some(name));
+            (found.next().cloned(), found.count())
+        };
+
+        // The files of the root are gone with it.
+        let image = card.without([card.root.clone()]);
+        let found = card.files_in(&image, card.by_layout(&image));
+        for file in [&card.whole, &card.split] {
+            let name = &file.plan.name;
+            let (one, others) = of(&found, name);
+            let one = one.expect("a file of the folder");
+            assert_eq!(
+                (one.extents, others),
+                (expect_extents(&file.plan), 0),
+                "{name}"
+            );
+        }
+        assert_eq!(of(&found, &card.notes.plan.name), (None, 0), "{kind:?}");
+
+        // Without a table, a file is taken to be in one piece.
+        let image = card.without(card.tables.clone());
+        let found = card.files_in(&image, card.by_layout(&image));
+        for file in [&card.whole, &card.notes] {
+            let name = &file.plan.name;
+            let of_name = |files| of(files, name).0.expect("the file").extents;
+            assert_eq!(of_name(&found), of_name(&expected), "{name} {kind:?}");
+        }
+        let (split, _) = of(&found, "split.jpg");
+        let split = split.expect("the file");
+        assert_eq!(split.confidence, Confidence::ContiguousCarve);
+        let start = ByteOffset::new(card.split.plan.offset() as u64);
+        assert_eq!(split.extents, [ByteRange::new(start, 9000)], "{kind:?}");
+    }
+}
+
+/// The first cluster of a FAT32 volume can have a folder of the one behind it.
+/// That says which cluster it lay in itself, and the root does not.
+#[test]
+fn a_folder_that_lies_where_the_root_was_is_not_the_root() {
+    let [card, _] = Card::of_each_family();
+    let mut later = FatVolume::fat32(card.image.len(), SECTOR);
+    let camera = later.folder(FatVolume::ROOT, "DCIM", 1);
+    let photo = later.write(camera, "later.jpg", &content(7000, 7));
+    let at = later.offset_of(camera);
+    let mut image = card.without([]);
+    image[card.root.clone()].copy_from_slice(&later.into_bytes()[at..at + SECTOR]);
+
+    let found = card.files_in(&image, card.by_layout(&image));
+
+    let name = Some(photo.plan.name.as_str());
+    let later = found.iter().filter(|file| file.name.as_deref() == name);
+    let places: Vec<_> = later.map(|file| file.extents.as_slice()).collect();
+    let nowhere: &[ByteRange] = &[];
+    assert_eq!(places, [nowhere]);
+}
+
+/// The table still has the clusters of a folder that nothing leads to when
+/// something was written over the one above it.
+#[test]
+fn a_folder_that_only_the_table_has_is_lost_with_its_volume_and_not_before() {
+    for (kind, mut card) in fat_volumes(64) {
+        let above = card.folder(FatVolume::ROOT, "DCIM", 1);
+        let camera = card.folder(above, "100ARGOS", 1);
+        let photo = card.write(camera, "photo.jpg", &content(9000, 1));
+        let gone = card.offset_of(above);
+        let mut image = card.into_bytes();
+        image[gone..gone + FAT_CLUSTER].fill(0xAA);
+        let found = |origin| {
+            let src = &mut Cursor::new(&image);
+            fat_volume_files(src, &image, 0, &[Picture::of(&photo)], origin).deleted
+        };
+
+        assert_eq!(found(Origin::Current), [], "{kind:?}");
+        let tier = Confidence::FsMetadata;
+        assert_placed(&found(Origin::Residual), &[(&photo, tier)]);
+    }
+}
+
+#[test]
+fn no_fat_volume_has_clusters_of_any_other_size() {
+    let image = vec![0; 4 << 20];
+    let is_one = |kind, start: u64, cluster_bytes| {
+        let start = ByteOffset::new(start);
+        let layout = Layout {
+            start,
+            cluster_bytes,
+        };
+        Fat::from_layout(&mut Cursor::new(&image), kind, layout, start).is_some()
+    };
+    let largest = [(FsKind::Fat32, 512 << 10), (FsKind::ExFat, 32 << 20)];
+    for (kind, largest) in largest {
+        for bytes in [512, 4096, largest] {
+            assert!(is_one(kind, 1 << 20, bytes), "{kind:?} {bytes}");
+        }
+        for bytes in [0, 1, 256, 3000, 2 * largest, u64::MAX] {
+            assert!(!is_one(kind, 1 << 20, bytes), "{kind:?} {bytes}");
+        }
+        for start in [(4 << 20) + 1, u64::MAX] {
+            assert!(!is_one(kind, start, 4096), "behind the medium");
         }
     }
 }

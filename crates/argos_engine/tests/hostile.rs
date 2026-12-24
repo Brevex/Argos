@@ -39,7 +39,7 @@ use argos_engine::fixture::volumes::{
     NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
-use argos_engine::fs::{self, Files, Origin, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::fs::{self, Files, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
@@ -112,7 +112,7 @@ fn read_ntfs(medium: &[u8]) {
     ntfs::orphans(src, whole, &mut census, |orphan| {
         described += 1;
         // A run takes three bytes of a record at least.
-        let layout = ntfs::Layout {
+        let layout = Layout {
             start: START,
             cluster_bytes: 4096,
         };
@@ -342,6 +342,45 @@ fn read_fat(medium: &[u8]) {
     }
 }
 
+/// Reads a volume of either family by its layout alone, as one that lost its
+/// boot sectors is.
+fn read_card(medium: &[u8]) {
+    let whole = ByteRange::new(START, medium.len() as u64);
+    let clues = fat::clues(&mut Metered::new(medium), whole);
+    // An entry says one thing, and can be one of either family.
+    let room = medium.len() / 32 * 2;
+    assert!(clues.len() <= room, "{} clues", clues.len());
+    for clue in &clues {
+        for at in [START, clue.folder, whole.end_saturating()] {
+            let is_there = |layout: Layout| layout.start <= clue.folder;
+            assert!(clue.layouts(at).all(is_there), "the folder was in it");
+        }
+    }
+
+    // Where the clusters begin in a [`fat_volume`] of FAT32, and in one of exFAT.
+    let sector = volumes::SECTOR;
+    let begins = [
+        volumes::FAT32_TABLE_AT + 2 * sector,
+        volumes::EXFAT_TABLE_AT + sector,
+    ];
+    for (kind, start) in [fs::FsKind::Fat32, fs::FsKind::ExFat].iter().zip(begins) {
+        let layout = Layout {
+            start: ByteOffset::new(start as u64),
+            cluster_bytes: volumes::FAT_CLUSTER as u64,
+        };
+        let src = &mut Metered::new(medium);
+        let Some(volume) = fat::Fat::from_layout(src, *kind, layout, layout.start) else {
+            continue;
+        };
+        let range = volume.volume().range;
+        assert!(range.end_saturating() <= whole.end_saturating(), "{range}");
+        let mut none = |_: &mut Metered<_>, _: &[ByteRange]| None;
+        let origin = Origin::Residual;
+        let files = volume.recover_deleted(src, &[whole], &[], &mut none, origin);
+        check_files(&files, origin, medium);
+    }
+}
+
 /// A FAT32 or exFAT volume of `len` bytes with one deleted file of `content`,
 /// in two pieces and in a folder.
 fn fat_volume(mut volume: FatVolume, content: &[u8]) -> Vec<u8> {
@@ -383,6 +422,14 @@ fn fat_and_exfat_volumes() {
     let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
     withstands(read_fat, 1, inputs);
     withstands(read_fat, 0, [fat_looping_directory().into()]);
+}
+
+#[test]
+fn fat_and_exfat_volumes_without_a_boot_sector() {
+    let families = [FatVolume::fat32, FatVolume::exfat];
+    let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 13_000]).into());
+    withstands(read_card, 1, inputs);
+    withstands(read_card, 0, [fat_looping_directory().into()]);
 }
 
 fn read_apfs(medium: &[u8]) {
