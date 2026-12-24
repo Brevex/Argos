@@ -2458,6 +2458,7 @@ fn a_deleted_file_in_which_no_image_begins_is_not_read() {
         let view = Damaged::when(Arc::clone(&recovery.now), medium, at..at + 512);
         let failed = Arc::clone(&view.failed);
         let config = ScanConfig::builder()
+            .workers(NonZeroUsize::MIN)
             .chunk_bytes(CHUNK)
             .stages(stages)
             .range(..ByteOffset::new(swept as u64))
@@ -2484,6 +2485,9 @@ fn a_deleted_file_in_which_no_image_begins_is_not_read() {
         "nobody looked"
     );
     assert_eq!(reads(&image, all, at), (1, 1), "nobody looked there");
+    let more = [image, many_anchors()].concat();
+    let missed = "what is missing of the anchors is no image";
+    assert_eq!(reads(&more, all, more.len()), (0, 1), "{missed}");
 
     // Nobody is told to look for an image in what is called a note.
     let image = volume_with("note.txt");
@@ -2506,6 +2510,37 @@ fn a_deleted_picture_is_found_behind_more_signatures_than_are_kept() {
 
     assert_eq!(report.coverage.ceilings, [Ceiling::Detection].into());
     assert!(!report.is_complete(), "not all of it was searched");
+    let [found] = artifacts.as_slice() else {
+        panic!("{} artifacts and not one", artifacts.len());
+    };
+    assert_eq!(found.finding.name.as_deref(), Some("beach.jpg"));
+    assert_eq!(found.bytes, photo);
+}
+
+/// More copies of a boot sector than a worker keeps anchors, which is four
+/// thousand. None has a volume behind it.
+fn many_anchors() -> Vec<u8> {
+    volumes::NtfsVolume::new(4 * CHUNK).into_bytes()[..512].repeat(5_000)
+}
+
+#[test]
+fn a_lost_picture_is_found_behind_more_anchors_than_are_kept() {
+    let photo = images::photo_jpeg(320, 240, 0x5EED_0BAD_5EC7_000C);
+    let front = many_anchors();
+    let at = front.len().next_multiple_of(CHUNK);
+    let mut volume = volumes::NtfsVolume::new(6 * CHUNK);
+    let file = volumes::FilePlan::new("beach.jpg", 3 * CHUNK, photo.len());
+    let record = volumes::NtfsRecord::live("beach.jpg");
+    let record = volume.hold(record, &file.with_content(photo.clone()));
+    volume.add(record);
+    let volume = volume.into_bytes();
+    let image = volumes::Image::new(at + volume.len());
+    let image = image.with(0, &front).with(at, &volume).into_bytes();
+
+    let (artifacts, report) = scan_with(&image, config(1));
+
+    assert_eq!(report.coverage.ceilings, [Ceiling::Metadata].into());
+    assert!(!report.is_complete(), "something was left out");
     let [found] = artifacts.as_slice() else {
         panic!("{} artifacts and not one", artifacts.len());
     };

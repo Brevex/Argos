@@ -47,6 +47,15 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **Invariants**: anchors are validated by internal consistency (checksums, sanity ranges), never
   by position. A volume is listed once, however many anchors it has. Volumes that overlap are all
   kept: one may be what a later format left of another.
+- **Copies of the first ext4 superblock.** Older versions of Linux change it with every file that they
+  delete, so the journal of a volume has thousands of copies, and none of them says where the volume
+  begins. Behind the first one itself are the descriptors of the groups, and behind a copy is what else
+  its transaction changed. So one that states group 0 is an anchor only with the descriptor of a group
+  where that should be, or when blocks are so large that no window has it.
+- **Every kind of structure has a limit of its own**, so that a medium full of one does not exhaust the
+  memory. A list that is full goes without the rest of its kind and ends no other: what else is on the
+  medium is found all the same. The report says that something was left out, and apart from that
+  whether all images were seen, because the search for lost files relies on it.
 - **Which volumes are of today.** One can be at each of the partitions that the GPT lists, or else
   the MBR with the logical ones in its extended partition, and at the start of a medium that lists
   none. The one there is `current`, and every other volume is `residual`. Of those that begin at one

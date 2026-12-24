@@ -12,6 +12,7 @@ use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
     Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
 };
+use argos_engine::fixture::volumes::NtfsVolume;
 use argos_engine::triage::RULES_VERSION;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -234,6 +235,24 @@ fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
     assert!(reason.contains("000000.jpg"), "{reason}");
     assert_eq!(manifest_of(&case.at("out"))["scan_state"], "failed");
     assert!(!case.at("out/000000.jpg").exists(), "a part of a picture");
+}
+
+/// Whoever reads that no picture came back would give up a disk that still has
+/// one.
+#[test]
+fn a_scan_that_reaches_a_limit_says_which() {
+    // A worker keeps four thousand of them.
+    let anchors = NtfsVolume::new(1 << 20).into_bytes()[..512].repeat(5_000);
+    let case = Case::of(Disk::filled(4 << 20).with(0, &anchors));
+
+    let (printed, _) = run(case.scan("out").args(["--jobs", "1"]));
+
+    let capped = printed.lines().find(|line| line.starts_with("capped"));
+    let says_what = capped.is_some_and(|line| line.contains("records of file systems"));
+    assert!(says_what, "{printed}");
+    let manifest = manifest_of(&case.at("out"));
+    let reached = &manifest["coverage"]["ceilings"];
+    assert_eq!(*reached, serde_json::json!(["metadata cap"]));
 }
 
 /// The writing of the manifest is the last stretch of a run of hours, and one

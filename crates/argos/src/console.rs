@@ -335,12 +335,18 @@ fn shortfalls(report: &ScanReport) {
         &report.unreadable,
         "; their contents are unknown and nothing was recovered from them",
     );
-    if coverage.ceilings.contains(&Ceiling::Detection) {
-        line(
-            "capped",
-            "the surface held more signature or anchor matches than one scan reports; results are \
-             incomplete",
-        );
+    for (ceiling, held) in [
+        (Ceiling::Detection, "signatures of images"),
+        (Ceiling::Metadata, "records of file systems"),
+    ] {
+        if coverage.ceilings.contains(&ceiling) {
+            line(
+                "capped",
+                format_args!(
+                    "the surface held more {held} than one scan keeps; results are incomplete"
+                ),
+            );
+        }
     }
     for (label, number, text) in [
         (

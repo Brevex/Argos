@@ -27,6 +27,7 @@ use crate::fs::fat::Fat;
 use crate::fs::ntfs::{self, Ntfs};
 use crate::fs::volumes::{self, Anchor, Sweep};
 use crate::fs::{DeletedFile, Files, FsKind, Origin, Volume};
+use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
 impl<V: Read + Seek + Send> Run<'_, V> {
@@ -79,7 +80,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     /// Where the images begin that were `swept`.
     pub(super) fn starts(&self, swept: &Swept) -> Starts {
-        let has_all = self.config.stages.carving && !swept.truncated;
+        let has_all = self.config.stages.carving && !swept.ceilings.contains(&Ceiling::Detection);
         Starts {
             found: swept.candidates.iter().map(|image| image.offset).collect(),
             searched: has_all.then_some(self.range),

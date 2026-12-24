@@ -5768,6 +5768,146 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     assert_eq!(joined(windows.into_iter().rev().collect()), whole);
 }
 
+/// How long the lists of a sweep are, in the order [`Sweep`] has them.
+fn lengths(sweep: &Sweep) -> [usize; 7] {
+    [
+        sweep.anchors.len(),
+        sweep.ntfs_records.len(),
+        sweep.ntfs_tables.len(),
+        sweep.ntfs_indexes.len(),
+        sweep.fat_folders.len(),
+        sweep.apfs_objects.len(),
+        sweep.btrfs_blocks.len(),
+    ]
+}
+
+#[test]
+fn a_list_of_the_sweep_that_is_full_ends_no_other() {
+    // Copies of one superblock filled a list, and from there to the end of a
+    // disk nobody looked for the records of a file system.
+    const WINDOW: usize = 1 << 20;
+    // Regions that touch are one, so each has a sector behind it.
+    let apart = |bytes: &[u8]| [bytes, &[0; SECTOR]].concat();
+    let volume = NtfsVolume::new(256 * 1024).into_bytes();
+    let table = &volume[NTFS_FILE_AT - 24 * NTFS_RECORD..][..NTFS_RECORD];
+    let record = NtfsRecord::deleted("photo.jpg").into_bytes(NTFS_FILE, NTFS_RECORD);
+    let index = ntfs_indx(&[(42, ntfs_name("old-name.jpg", NTFS_CREATED, 1))], &[]);
+    let mut card = FatVolume::fat32(64 * FAT_CLUSTER, FAT_CLUSTER);
+    let entry = card.write(FatVolume::ROOT, "OTHER.TXT", &[1]).entries[0];
+    let folder = card.into_bytes()[entry..entry + 32].repeat(SECTOR / 32);
+    let file = FilePlan::new("shot.jpg", APFS_DATA_AT, 1);
+    let container = apfs_container(APFS_CONTAINER, &file);
+    let object = residue(&container).apfs_objects[0].start.get();
+    let object = usize::try_from(object).expect("a small number");
+    let file = FilePlan::new("photo.jpg", BTRFS_DATA_AT, 1);
+    let trees = btrfs_volume(BTRFS_DATA_AT + BTRFS_SECTOR, &file);
+    // In the order of the lists. What an index or a tree block is, its first
+    // sector says.
+    let kinds = [
+        volume[..SECTOR].to_vec(),
+        apart(&record),
+        apart(table),
+        index[..SECTOR].to_vec(),
+        apart(&folder),
+        apart(&container[object..object + APFS_BLOCK]),
+        trees[BTRFS_CHUNK_TREE_AT..][..SECTOR].to_vec(),
+    ];
+    let all: Vec<u8> = kinds.iter().flat_map(|bytes| apart(bytes)).collect();
+    let alone = lengths(&residue(&all));
+    assert_eq!(
+        alone,
+        [1, 2, 1, 1, 1, 1, 1],
+        "the first record is one as well"
+    );
+
+    for (full, bytes) in kinds.iter().enumerate() {
+        let window = bytes.repeat(WINDOW / bytes.len());
+        let mut found = Sweep::default();
+        let mut at = 0;
+        let mut scan = |window: &[u8], found: &mut Sweep| {
+            at += 2 * WINDOW as u64;
+            assert!(at < 1 << 36, "there is no end to list {full}");
+            volumes::scan_window(window, ByteOffset::new(at), found)
+        };
+        while scan(&window, &mut found) {}
+
+        let before = lengths(&found);
+        assert!(!scan(&all, &mut found), "list {full} has one more");
+
+        let mut expected = std::array::from_fn(|list| before[list] + alone[list]);
+        expected[full] = before[full];
+        assert_eq!(lengths(&found), expected, "list {full} is full");
+    }
+}
+
+/// A superblock of a volume in blocks of `4096 << larger` bytes, as `mke2fs`
+/// makes them.
+fn superblock_of(larger: u32) -> Vec<u8> {
+    let fields = [
+        (0, 2 * 8192),
+        (4, 2 * 32_768),
+        (20, 0),
+        (24, 2 + larger),
+        (32, 32_768),
+        (40, 8192),
+    ];
+    let set = |raw: Vec<u8>, &(at, value): &(usize, u32)| with_u32_le(&raw, at, value);
+    fields.iter().fold(ext4_superblock(256), set)
+}
+
+#[test]
+fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
+    // Older versions of Linux changed the first superblock with every file that
+    // was deleted. So the journal of a volume has thousands of copies of it,
+    // each with the next block that changed behind it.
+    let file = FilePlan::new("a.jpg", 64 * EXT4_BLOCK, 1);
+    let volume = ext4_volume(256 * EXT4_BLOCK, &file);
+    let block = |index: usize| volume[index * EXT4_BLOCK..][..EXT4_BLOCK].to_vec();
+    let folder = ext4_directory(&[(2, "."), (2, ".."), (11, "lost+found")]);
+    let others = [
+        ("an inode table", block(3)),
+        ("a bitmap", block(EXT4_BITMAP)),
+        ("a folder", folder),
+        ("a block of the journal", block(EXT4_JOURNAL)),
+        ("a block of zeros", vec![0; EXT4_BLOCK]),
+        ("an erased block", vec![0xFF; EXT4_BLOCK]),
+    ];
+    // In blocks of 4 KiB, the superblock is the second quarter of one.
+    let small = |next: &[u8]| [&[0; 1024], block(1).as_slice(), next].concat();
+    let front = [&[0; 1024], superblock_of(0).as_slice(), &[0; 2048]].concat();
+    let large = |next: &[u8]| [&front, next].concat();
+    let anchors = |medium: &[u8]| {
+        // A window goes on behind that.
+        let window = [medium, &[0; volumes::WINDOW_OVERLAP_BYTES]].concat();
+        residue(&window).anchors.len()
+    };
+
+    for (what, other) in &others {
+        assert_eq!(anchors(&small(other)), 0, "{what} is behind it");
+        assert_eq!(anchors(&large(other)), 0, "{what} is behind it, in 4 KiB");
+    }
+
+    // The bitmaps and the table of the first group, as `mke2fs` places them.
+    let places = [(0, 1025), (4, 1041), (8, 1057)].into_iter();
+    let descriptors = places.fold(vec![0; EXT4_BLOCK], |raw, (at, block)| {
+        with_u32_le(&raw, at, block)
+    });
+    let own = small(&block(EXT4_DESCRIPTORS));
+    assert_eq!(anchors(&own), 1);
+    assert_eq!(anchors(&large(&descriptors)), 1);
+    let cut = residue(&own[..2 * EXT4_BLOCK]);
+    assert_eq!(cut.anchors, [], "the next window has all of it");
+    // No window has the descriptors of one in larger blocks.
+    let larger = [&[0; 1024], superblock_of(1).as_slice()].concat();
+    assert_eq!(anchors(&larger), 1);
+    // One of another group is in no journal, and what descriptors it lost other
+    // copies have.
+    let mut copy = block(1);
+    copy[90] = 1;
+    let front = vec![0; (EXT4_GROUP + 1) * EXT4_BLOCK];
+    assert_eq!(anchors(&[front, copy].concat()), 1);
+}
+
 #[test]
 fn what_no_file_system_wrote_leaves_no_residue() {
     let zeros = zero_filled(512 * 1024);

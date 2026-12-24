@@ -9,7 +9,7 @@
 //! A signature is not a recovery. Every candidate goes through its format's
 //! state machine, and only one that validates to its end becomes a finding.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Seek};
 use std::panic;
 use std::thread;
@@ -60,20 +60,20 @@ pub(super) struct Swept {
     pub(super) candidates: Vec<Candidate>,
     pub(super) residue: volumes::Sweep,
     pub(super) surface: Surface,
-    /// Whether a detector hit its cap and stopped collecting.
-    pub(super) truncated: bool,
+    /// The limits it reached, each of which left out something of what it says.
+    pub(super) ceilings: BTreeSet<Ceiling>,
 }
 
 impl Swept {
     /// Adds what `part` of the medium, which begins at `start`, shows of what
     /// the `stages` of the run need.
     fn look_at(&mut self, part: &[u8], start: ByteOffset, detector: &Detector, stages: Stages) {
-        if stages.carving {
-            let candidates = &mut self.candidates;
-            self.truncated |= !detector.hits_in(part, start, MAX_CANDIDATES_PER_WORKER, candidates);
+        let (images, residue) = (&mut self.candidates, &mut self.residue);
+        if stages.carving && !detector.hits_in(part, start, MAX_CANDIDATES_PER_WORKER, images) {
+            self.ceilings.insert(Ceiling::Detection);
         }
-        if stages.filesystem {
-            self.truncated |= !volumes::scan_window(part, start, &mut self.residue);
+        if stages.filesystem && !volumes::scan_window(part, start, residue) {
+            self.ceilings.insert(Ceiling::Metadata);
         }
         self.surface.scan(part, start);
     }
@@ -140,7 +140,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 all.candidates.extend(found.candidates);
                 all.residue.merge(found.residue);
                 all.surface.merge(found.surface);
-                all.truncated |= found.truncated;
+                all.ceilings.extend(found.ceilings);
             }
             all
         });
@@ -149,9 +149,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         swept.candidates.dedup();
         swept.residue.normalize();
         swept.surface.normalize();
-        if swept.truncated {
-            self.report.coverage.ceilings.insert(Ceiling::Detection);
-        }
+        self.report.coverage.ceilings.extend(&swept.ceilings);
         self.progress.emit(ScanEvent::StageFinished {
             stage: Stage::Carve,
             findings: swept.candidates.len() as u64,

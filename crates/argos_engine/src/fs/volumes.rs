@@ -226,17 +226,17 @@ pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 /// the first part, where the entries are, of a larger one.
 const INDEX_BUFFER_BYTES: u64 = 4096;
 
-/// Most anchors, and most regions of each NTFS kind, one sweep reports. A disk
-/// has a handful and a crafted one an anchor in every sector
-/// (`A-BOUNDED-ALLOC`).
+/// Most that each list of a [`Sweep`] keeps, in the order it has them.
+///
+/// A disk has a handful of anchors and tables, and a crafted one has one in
+/// every sector (`A-BOUNDED-ALLOC`). The others are for a disk of terabytes:
+/// each Windows on it left tens of thousands of index buffers, and each table
+/// that another format wrote over is in as many pieces. Full lists take some
+/// 50 MiB in every worker.
 const MAX_ANCHORS: usize = 4096;
-const MAX_REGIONS: usize = 65_536;
-
-/// Most first records of NTFS tables, most regions of FAT folders and of APFS
-/// objects, and most blocks of btrfs trees one sweep keeps. A large disk can have
-/// more, and then goes without what the rest says: it is no reason to end the
-/// sweep.
+const MAX_RECORDS: usize = 1 << 18;
 const MAX_TABLES: usize = 4096;
+const MAX_INDEXES: usize = 1 << 19;
 const MAX_FOLDERS: usize = 1 << 18;
 const MAX_OBJECTS: usize = 1 << 20;
 const MAX_BLOCKS: usize = 1 << 19;
@@ -308,46 +308,58 @@ impl Sweep {
     }
 }
 
-/// Looks for anchors at every sector of `window`, and adds them to `out`.
+/// Looks at every sector of `window` for what file systems write, and adds it to
+/// `out`.
 ///
 /// `start` is where the window begins on the medium. Consecutive windows must
 /// share [`WINDOW_OVERLAP_BYTES`].
 ///
-/// Returns `false` once `out` is full, which means the sweep is incomplete.
+/// Returns whether `out` had room for all of it. A list that has none goes
+/// without the rest of its kind, and the others go on.
 pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
     for end in (SECTOR..=window.len()).step_by(SECTOR) {
-        if out.anchors.len() >= MAX_ANCHORS
-            || out.ntfs_records.len() >= MAX_REGIONS
-            || out.ntfs_indexes.len() >= MAX_REGIONS
-        {
-            return false;
-        }
         let sector = end - SECTOR;
         let raw = &window[sector..];
         let at = start.get().saturating_add(sector as u64);
-        if let Some(anchor) = anchor_at(raw, ByteOffset::new(at)) {
-            out.anchors.push(anchor);
+        let place = ByteOffset::new(at);
+        if let Some(anchor) = anchor_at(raw, place) {
+            if anchor.kind != FsKind::Ext4 || !Ext4::is_journal_copy(raw, place) {
+                out.anchors.push(anchor);
+            }
         } else if let Some(len) = ntfs::record_len(raw) {
             push_joined(&mut out.ntfs_records, at, len as u64);
-            if out.ntfs_tables.len() < MAX_TABLES && ntfs::is_table(&raw[..len]) {
-                out.ntfs_tables.push(ByteOffset::new(at));
+            if ntfs::is_table(&raw[..len]) {
+                out.ntfs_tables.push(place);
             }
         } else if ntfs::is_index(raw) {
-            let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
+            let buffer = ByteRange::new(place, INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);
-        } else if let Some(block) = TreeBlock::parse(raw, ByteOffset::new(at)) {
-            if out.btrfs_blocks.len() < MAX_BLOCKS {
-                out.btrfs_blocks.push(block);
-            }
+        } else if let Some(block) = TreeBlock::parse(raw, place) {
+            out.btrfs_blocks.push(block);
         } else if apfs::is_object(raw) {
-            if out.apfs_objects.len() < MAX_OBJECTS {
-                push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
-            }
-        } else if fat::is_folder(raw) && out.fat_folders.len() < MAX_FOLDERS {
+            push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
+        } else if fat::is_folder(raw) {
             push_joined(&mut out.fat_folders, at, SECTOR as u64);
         }
     }
-    true
+    [
+        cut(&mut out.anchors, MAX_ANCHORS),
+        cut(&mut out.ntfs_records, MAX_RECORDS),
+        cut(&mut out.ntfs_tables, MAX_TABLES),
+        cut(&mut out.ntfs_indexes, MAX_INDEXES),
+        cut(&mut out.fat_folders, MAX_FOLDERS),
+        cut(&mut out.apfs_objects, MAX_OBJECTS),
+        cut(&mut out.btrfs_blocks, MAX_BLOCKS),
+    ]
+    .iter()
+    .all(|fits| *fits)
+}
+
+/// Leaves no more than `most` in `list`, and returns whether it had no more.
+fn cut<T>(list: &mut Vec<T>, most: usize) -> bool {
+    let fits = list.len() <= most;
+    list.truncate(most);
+    fits
 }
 
 /// The anchor that `raw`, which lies at `at`, begins with.

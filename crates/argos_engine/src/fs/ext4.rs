@@ -21,6 +21,7 @@ use std::iter;
 use std::ops::{Bound, Range};
 use std::time::{Duration, SystemTime};
 
+use super::volumes::WINDOW_OVERLAP_BYTES;
 use super::{
     DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume, append, array,
     each_once, read_at, read_blocks, read_pieces, u16_le, u32_be, u32_le, unix_time,
@@ -234,27 +235,53 @@ impl Ext4 {
         (inodes > 0 && inodes == u64::from(u32_le(raw, 0)?)).then_some(volume)
     }
 
+    /// Whether `raw`, which lies at `at`, is a copy of the first superblock that a
+    /// journal has.
+    ///
+    /// Older versions of Linux change the first superblock with every file they
+    /// delete, so a journal has thousands of copies of it, and none says where
+    /// the volume begins. Behind the first superblock are the descriptors of the
+    /// groups, and behind a copy is what else its transaction changed.
+    ///
+    /// `raw` is what a sweep has from there on. A superblock at the end of a
+    /// window is seen again in the next.
+    pub(super) fn is_journal_copy(raw: &[u8], at: ByteOffset) -> bool {
+        let first = Self::from_superblock(raw, at).filter(Self::is_first);
+        first.is_some_and(|volume| {
+            let descriptors = volume.block_at(volume.descriptors).unwrap_or(at);
+            let behind = descriptors.get().saturating_sub(at.get());
+            let start = usize::try_from(behind).unwrap_or(usize::MAX);
+            let end = start.saturating_add(volume.descriptor_bytes.into());
+            let descriptor = raw.get(start..end);
+            let is_there = descriptor.is_some_and(|raw| volume.table_of(0, raw).is_some());
+            end <= WINDOW_OVERLAP_BYTES && !is_there
+        })
+    }
+
     /// The volume the superblock at `anchor` belongs to, or nothing.
     ///
     /// That its fields agree does not mean that the volume is there. What
     /// settles it is its root directory or its journal, where they should be
     /// (`A-CONFIDENCE-HONEST`). Later formats may have written over both, and
-    /// then the inodes of other groups do.
-    ///
-    /// A journal has a copy of the first superblock for each transaction that
-    /// changed it, and those lead nowhere. None is one of another group.
+    /// then the inodes of other groups do. That is not enough for the first
+    /// superblock, of which a journal has copies.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
         if !read_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
             return None;
         }
         let volume = Self::from_superblock(&raw, anchor)?;
-        let is_first = volume.descriptors == volume.first_block() + 1;
         let mut budget = MAX_TREE_ENTRIES;
         let is_there = volume.has_root_directory(src)
             || volume.journal_blocks(src, &mut budget).is_some()
-            || !is_first && volume.has_inodes(src);
+            || !volume.is_first() && volume.has_inodes(src);
         is_there.then_some(volume)
+    }
+
+    /// Whether it was read from the first superblock, and not from the copy of
+    /// another group.
+    fn is_first(&self) -> bool {
+        self.descriptors == self.first_block() + 1
     }
 
     /// Whether `other` is this volume when it had another size. One that was

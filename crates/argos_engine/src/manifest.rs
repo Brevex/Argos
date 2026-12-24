@@ -203,6 +203,10 @@ pub enum Ceiling {
     /// The sweep met more signatures than it keeps candidates for.
     #[serde(rename = "detection cap")]
     Detection,
+    /// The sweep met more of what file systems keep about themselves than it has
+    /// room for. A file that only the rest names is not in the report.
+    #[serde(rename = "metadata cap")]
+    Metadata,
 }
 
 impl fmt::Display for Ceiling {
