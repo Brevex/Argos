@@ -10,7 +10,7 @@
 //! The volumes that are known are tried first. Once the length of every image
 //! is known, the records that are left show where others began: the files of one
 //! volume, each with an image of its length, all count from the same place. So do
-//! the files in a FAT folder. One of FAT32 also says which cluster it lies in
+//! those in a folder of FAT or exFAT, and one of FAT says which cluster it lies in
 //! itself.
 
 use std::collections::{HashMap, HashSet};

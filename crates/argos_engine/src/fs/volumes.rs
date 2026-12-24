@@ -260,7 +260,7 @@ pub struct Sweep {
     pub ntfs_tables: Vec<ByteOffset>,
     /// NTFS index buffers, whose slack names files a directory no longer lists.
     pub ntfs_indexes: Vec<ByteRange>,
-    /// Sectors of FAT32 and exFAT folders, for [`Fat::recover_deleted`].
+    /// Sectors of FAT and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
     /// Blocks of APFS trees and of what else a container keeps about itself but
     /// for its superblocks, of today and former ones, for

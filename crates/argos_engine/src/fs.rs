@@ -41,6 +41,8 @@ pub mod volumes;
 pub enum FsKind {
     Ntfs,
     Ext4,
+    Fat12,
+    Fat16,
     Fat32,
     ExFat,
     Apfs,
@@ -54,7 +56,7 @@ impl FsKind {
         match self {
             Self::Ext4 => ext4::SUPERBLOCK_OFFSET,
             Self::Btrfs => btrfs::MIRROR_OFFSETS[0],
-            Self::Ntfs | Self::Fat32 | Self::ExFat | Self::Apfs => 0,
+            Self::Ntfs | Self::Fat12 | Self::Fat16 | Self::Fat32 | Self::ExFat | Self::Apfs => 0,
         }
     }
 }
@@ -98,8 +100,8 @@ pub struct Volume {
     /// The fragments of a file begin and end where such a unit does, so a
     /// search for them need not look elsewhere.
     pub allocation_bytes: u64,
-    /// Bytes from the volume's start to its first unit. Only FAT32 and exFAT
-    /// have any: they count clusters from behind their tables.
+    /// Bytes from the volume's start to its first unit. Only FAT and exFAT have
+    /// any: they count clusters from behind their tables.
     #[serde(default, skip_serializing_if = "starts_at_once")]
     pub allocation_offset: u64,
 }

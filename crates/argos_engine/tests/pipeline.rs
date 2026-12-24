@@ -446,6 +446,7 @@ fn photographs_deleted_from_a_card_come_back_whole_and_named() {
     let photos = [5, 6].map(|seed| images::photo_jpeg(320, 240, seed));
     let (len, cluster) = (40 * 1024 * 1024, 512);
     for (is_fat32, mut card) in [
+        (false, volumes::FatVolume::fat16(len, 1024)),
         (true, volumes::FatVolume::fat32(len, cluster)),
         (false, volumes::FatVolume::exfat(len, cluster)),
     ] {
@@ -486,6 +487,7 @@ fn a_photograph_from_a_deleted_folder_has_its_own_name() {
     let photo = images::photo_jpeg(640, 480, 5);
     let (len, cluster, root) = (4 * 1024 * 1024, 4096, volumes::FatVolume::ROOT);
     for mut card in [
+        volumes::FatVolume::fat16(len, cluster),
         volumes::FatVolume::fat32(len, cluster),
         volumes::FatVolume::exfat(len, cluster),
     ] {
@@ -1335,6 +1337,81 @@ fn the_folders_of_a_card_say_where_it_was() {
             assert_eq!(report.fragmentation, []);
             assert_eq!(report.coverage.reassembly_attempted, 0);
         }
+    }
+}
+
+/// The folders of a volume say how it was laid out, whichever kind it is, and
+/// one that is still there would be found twice, and as one that is gone.
+#[test]
+fn a_card_of_today_has_lost_only_what_was_deleted() {
+    let (len, root) = (4 << 20, volumes::FatVolume::ROOT);
+    let [fat32, exfat] = cards();
+    for (kind, mut card) in [
+        (FsKind::Fat12, volumes::FatVolume::fat16(len, 4096)),
+        (FsKind::Fat16, volumes::FatVolume::fat16(len, 512)),
+        fat32,
+        exfat,
+    ] {
+        let above = card.folder(root, "DCIM", 1);
+        let camera = card.folder(above, "100ARGOS", 1);
+        let files = [0, 1, 2, 3].map(|index| {
+            let name = format!("a photograph {index}.jpg");
+            card.write(camera, &name, &numbered(index, 0).content)
+        });
+        card.delete(&files[3]);
+
+        let (artifacts, report) = scan(&card.into_bytes());
+
+        assert_eq!(artifacts.len(), files.len(), "{kind:?}");
+        let names = artifacts
+            .iter()
+            .filter_map(|one| one.finding.name.as_deref());
+        assert_eq!(names.collect::<Vec<_>>(), [&*files[3].plan.name]);
+        let volumes = report.volumes.iter();
+        let volumes: Vec<_> = volumes.map(|one| (one.kind, one.origin)).collect();
+        assert_eq!(volumes, [(kind, Origin::Current)]);
+        assert_eq!(report.lost_files, []);
+    }
+}
+
+/// The boot sector of FAT16 has no copy. Without it, what its folders say makes
+/// it one of FAT32, and only its bytes say where a file in pieces went on.
+#[test]
+fn a_fat16_card_that_is_gone_still_names_its_files() {
+    let root = volumes::FatVolume::ROOT;
+    let mut card = volumes::FatVolume::fat16(4 << 20, 512);
+    let gap = card.write(root, "gap", &[1; 4096]);
+    let above = card.folder(root, "DCIM", 1);
+    let camera = card.folder(above, "100ARGOS", 1);
+    card.delete(&gap);
+    let files = [0, 1, 2, 3].map(|index| {
+        let name = format!("a photograph {index}.jpg");
+        card.write(camera, &name, &numbered(index, 0).content)
+    });
+    assert_eq!(files[0].plan.parts.len(), 2);
+    let whole = card.into_bytes();
+    let mut without = whole.clone();
+    without[..volumes::SECTOR].fill(0);
+
+    for (held, kind, tier) in [
+        (whole, FsKind::Fat16, Confidence::FsMetadata),
+        (without, FsKind::Fat32, Confidence::Reassembled),
+    ] {
+        let (artifacts, report) = scan(&disk_with_card(&held));
+
+        assert_eq!(artifacts.len(), files.len(), "{kind:?}");
+        for file in &files {
+            let name = Some(&*file.plan.name);
+            let named = |found: &&Collected| found.finding.name.as_deref() == name;
+            let found = artifacts.iter().find(named).expect("the picture");
+            assert_eq!(found.bytes, file.plan.content, "{kind:?}");
+            if file.plan.parts.len() == 2 {
+                assert_eq!(found.finding.confidence, tier, "{kind:?}");
+            }
+        }
+        let volumes = report.volumes.iter();
+        let volumes: Vec<_> = volumes.map(|one| (one.kind, one.origin)).collect();
+        assert_eq!(volumes, [(kind, Origin::Residual)]);
     }
 }
 

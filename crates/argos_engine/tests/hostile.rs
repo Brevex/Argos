@@ -381,8 +381,8 @@ fn read_card(medium: &[u8]) {
     }
 }
 
-/// A FAT32 or exFAT volume of `len` bytes with one deleted file of `content`,
-/// in two pieces and in a folder.
+/// An empty `volume` of FAT or exFAT, and one deleted file of `content` in two
+/// pieces and in a folder.
 fn fat_volume(mut volume: FatVolume, content: &[u8]) -> Vec<u8> {
     let folder = volume.folder(FatVolume::ROOT, "DCIM", 1);
     let gap = volume.write(folder, "gap.txt", &[0]);
@@ -418,10 +418,15 @@ fn fat_looping_directory() -> Vec<u8> {
 
 #[test]
 fn fat_and_exfat_volumes() {
-    let families = [FatVolume::fat32, FatVolume::exfat];
+    let families = [FatVolume::fat16, FatVolume::fat32, FatVolume::exfat];
     let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
     withstands(read_fat, 1, inputs);
     withstands(read_fat, 0, [fat_looping_directory().into()]);
+    // With so many clusters it is one of FAT16, all but the first of which the
+    // medium has lost.
+    let mut long = fat_volume(FatVolume::fat16(4500 * 512, 512), &[0; 1500]);
+    long.truncate(48 * 1024);
+    withstands(read_fat, 3, [long.into()]);
 }
 
 #[test]
@@ -539,6 +544,7 @@ fn residue_of_earlier_formats() {
     let file = blank(&[(80 * 1024, 4096)]);
     let inputs = [
         volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat16(128 * 1024, 4096), &[0; 4096]),
         fat_volume(FatVolume::fat32(128 * 1024, 4096), &[0; 4096]),
         fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
         ntfs_volume(),
@@ -922,6 +928,7 @@ fn whole_scans() {
     let inputs = [
         volumes::ntfs_volume(128 * 1024, &file),
         volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat16(128 * 1024, 512), &photo),
         fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
         volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),

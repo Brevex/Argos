@@ -56,7 +56,7 @@ struct System {
     keeps_names: bool,
 }
 
-const SYSTEMS: [System; 6] = [
+const SYSTEMS: [System; 8] = [
     System {
         kind: "ext4",
         options: "loop",
@@ -82,6 +82,18 @@ const SYSTEMS: [System; 6] = [
         keeps_names: true,
     },
     System {
+        kind: "vfat",
+        options: "loop,utf8",
+        format: &["mkfs.vfat", "-F", "16"],
+        keeps_names: true,
+    },
+    System {
+        kind: "vfat",
+        options: "loop,utf8",
+        format: &["mkfs.vfat", "-F", "12"],
+        keeps_names: true,
+    },
+    System {
         kind: "exfat",
         options: "loop",
         format: &["mkfs.exfat"],
@@ -94,6 +106,19 @@ const SYSTEMS: [System; 6] = [
         keeps_names: true,
     },
 ];
+
+impl System {
+    /// The first of those that `mount` calls `kind`.
+    fn of(kind: &str) -> &'static Self {
+        let mut systems = SYSTEMS.iter();
+        systems.find(|system| system.kind == kind).expect(kind)
+    }
+
+    /// What tells it from the others in a message.
+    fn name(&self) -> String {
+        format!("{} by {}", self.kind, self.format.join(" "))
+    }
+}
 
 /// Runs what has to succeed.
 fn run(program: &mut Command) {
@@ -346,10 +371,11 @@ fn assert_true<'a>(
 /// Asserts that all of the `photos` that were deleted and are `left` were found
 /// by what the volume says of them, and that they are most.
 fn assert_deleted(artifacts: &[Artifact], left: &[&Photo], system: &System) {
-    assert!(left.len() > 7, "{} left {} of 10", system.kind, left.len());
+    let name = system.name();
+    assert!(left.len() > 7, "{name} left {} of 10", left.len());
     for photo in left.iter().filter(|photo| photo.path != KEPT) {
-        let found = photo.found(artifacts, system.kind);
-        let case = format!("{} on {}", photo.path, system.kind);
+        let found = photo.found(artifacts, &name);
+        let case = format!("{} on {name}", photo.path);
         assert!(found.is_from_metadata, "{case}");
         assert!(found.name.is_some() || !system.keeps_names, "{case}");
     }
@@ -400,10 +426,11 @@ fn deleted_photographs_come_back_with_their_names() {
 
         let artifacts = volume.scan(&[]);
 
-        assert_true(&artifacts, &photos, system.kind);
+        let case = system.name();
+        assert_true(&artifacts, &photos, &case);
         assert_deleted(&artifacts, &volume.left(&photos), system);
-        let kept = photos[0].found(&artifacts, system.kind);
-        assert!(!kept.is_from_metadata, "it exists on {}", system.kind);
+        let kept = photos[0].found(&artifacts, &case);
+        assert!(!kept.is_from_metadata, "it exists on {case}");
     }
 }
 
@@ -429,7 +456,7 @@ fn photographs_that_lay_in_pieces_come_back_whole() {
 
         let artifacts = volume.scan(&[]);
 
-        assert_true(&artifacts, &photos, system.kind);
+        assert_true(&artifacts, &photos, &system.name());
         assert_deleted(&artifacts, &volume.left(&photos), system);
     }
 }
@@ -473,11 +500,12 @@ fn a_place_that_two_photographs_had_is_that_of_the_last() {
 
         let artifacts = volume.scan(&["--no-reassemble"]);
 
-        assert_true(&artifacts, old.iter().chain(&new), system.kind);
+        let case = system.name();
+        assert_true(&artifacts, old.iter().chain(&new), &case);
         let left = volume.left(&new);
-        assert!(!left.is_empty(), "{} left none", system.kind);
+        assert!(!left.is_empty(), "{case} left none");
         for photo in left {
-            photo.found(&artifacts, system.kind);
+            photo.found(&artifacts, &case);
         }
     }
 }
@@ -502,7 +530,7 @@ fn photographs_come_back_after_another_system_was_formatted_over_them() {
 
             let artifacts = volume.scan(&["--no-reassemble"]);
 
-            let case = format!("{} under {}", system.kind, other.kind);
+            let case = format!("{} under {}", system.name(), other.name());
             assert_true(&artifacts, &photos, &case);
             let left = volume.left(&photos);
             assert!(left.len() > 5, "{case} left {} of 10", left.len());
@@ -516,7 +544,7 @@ fn photographs_come_back_after_another_system_was_formatted_over_them() {
 #[test]
 #[ignore = "mounts image files, which only the administrator can"]
 fn btrfs_photographs_come_back_after_a_snapshot_and_a_balance() {
-    let system = &SYSTEMS[5];
+    let system = System::of("btrfs");
     let btrfs = |command: &[&str], path: &Path| {
         run(Command::new("btrfs").args(command).arg(path));
     };
@@ -555,9 +583,8 @@ fn windows_leaves_the_names_of_what_a_disk_had() {
     let first = photos_at(["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"], 7);
     let old = photos(8);
     let today = photos_at(["today.jpg", "and another.jpg"], 9);
-    let system = |kind| SYSTEMS.iter().find(|system| system.kind == kind);
-    let windows = system("ntfs3").expect("NTFS");
-    for before in ["ntfs3", "ext4", "btrfs"].map(|kind| system(kind).expect(kind)) {
+    let windows = System::of("ntfs3");
+    for before in ["ntfs3", "ext4", "btrfs"].map(System::of) {
         // The mirror of an NTFS volume of half the size would be where btrfs
         // has the only copy of its superblock.
         let volume = Volume::blank(2 * VOLUME_BYTES);

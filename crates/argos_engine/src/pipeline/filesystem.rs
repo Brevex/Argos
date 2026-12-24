@@ -184,7 +184,9 @@ impl Reader {
         match anchor.kind {
             FsKind::Ntfs => Ntfs::locate(view, anchor.at).map(Self::Ntfs),
             FsKind::Ext4 => Ext4::locate(view, anchor.at).map(Self::Ext4),
-            FsKind::Fat32 | FsKind::ExFat => Fat::locate(view, anchor.at).map(Self::Fat),
+            FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat => {
+                Fat::locate(view, anchor.at).map(Self::Fat)
+            }
             FsKind::Apfs => Apfs::locate(view, anchor.at).map(Self::Apfs),
             FsKind::Btrfs => Btrfs::locate(view, anchor.at).map(Self::Btrfs),
         }

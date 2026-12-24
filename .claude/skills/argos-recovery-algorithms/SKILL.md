@@ -24,7 +24,7 @@ exists only in code drifts, and two agents will implement it two ways.
 | Which volumes are of today, and the files that a format took with the others | B, C |
 | NTFS deleted and orphaned MFT records, `$I30` slack, change journal | C |
 | ext4 backup superblocks, inode tables, jbd2 journal inode mining | C |
-| FAT32/exFAT deleted dirents + contiguity assumption | C |
+| FAT/exFAT deleted dirents + contiguity assumption | C |
 | APFS former tree blocks, object maps, containers without a superblock | C |
 | btrfs backup roots, chunk map, stale copy-on-write tree blocks | C |
 | JPEG validation state machine (+ EXIF thumbnails) | D |

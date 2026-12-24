@@ -7,7 +7,7 @@ Argos opens the storage medium read-only and never writes to it. Every recovered
 It supports:
 
 * JPEG and PNG carving directly from the raw storage surface
-* Recovery from NTFS, ext2/3/4, FAT32, exFAT, APFS and btrfs metadata
+* Recovery from NTFS, ext2/3/4, FAT12/16/32, exFAT, APFS and btrfs metadata
 * Reassembly of photographs stored in fragmented pieces
 
 ![Argos](docs/images/argos.png)

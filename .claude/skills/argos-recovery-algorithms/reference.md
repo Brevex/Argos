@@ -63,7 +63,7 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **Output**: the volumes, those of today first, for the readers of stage C, plus the regions that hold
   NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan,
   and those of them that are the first record of an `$MFT`.
-  The sectors of FAT32 and exFAT folders are noted as well, and every block that APFS keeps about
+  The sectors of FAT and exFAT folders are noted as well, and every block that APFS keeps about
   itself, each for the reader of its filesystem.
 
 ## Spec: the files of a volume that is gone
@@ -343,18 +343,26 @@ of the surface has already put it in the manifest.
   table of a residual volume has.
 - **Not read**: the block maps in which ext2 and ext3 list the content of a file.
 
-## Spec: FAT32/exFAT deleted-file recovery
+## Spec: FAT/exFAT deleted-file recovery
 
-- **Finding the volume.** Both families keep a copy of the boot sector: FAT32 where the sector says,
-  usually 6 sectors behind it, and exFAT 12. Nothing in either says which of the two it is. It is the
-  copy when the same sector lies that far before it, or when an allocation table begins where the
-  volume would then have one.
+- **Which of the three FAT is.** A boot sector that sets no entries aside for the root is one of FAT32.
+  The two older ones are told apart by the number of clusters: up to 4,084 it is FAT12, and up to
+  65,524 FAT16. A sector that states more of them is no boot sector.
+  - An entry of the table has 12, 16 or 32 bits, of which FAT32 uses 28.
+  - The root of FAT12 and FAT16 has a place of its own, between the tables and the first cluster, that
+    never grows. That of the others begins in a cluster, like any folder.
+  - Where FAT32 has the upper half of a cluster number, the systems before it had something else. In
+    FAT12 and FAT16 it is left out.
+- **Finding the volume.** FAT32 keeps a copy of the boot sector where the sector says, usually 6
+  sectors behind it, and exFAT 12. Nothing in either says which of the two it is. It is the copy when
+  the same sector lies that far before it, or when an allocation table begins where the volume would
+  then have one. FAT12 and FAT16 keep none.
 - **Without a boot sector.** A format as NTFS or btrfs writes over both copies, and one as ext4 over
   those of exFAT. The folders still tell where the first cluster lay, by the votes described above. The
   sweep notes all of their sectors, as below, and each entry of a file states a cluster and a size.
   - Nothing states the size of a cluster. A file votes for one place for each that the format allows:
     512 bytes to 512 KiB in FAT32, and to 32 MiB in exFAT.
-  - A FAT32 folder states the cluster that it lies in itself, and votes with its own place.
+  - A FAT folder states the cluster that it lies in itself, and votes with its own place.
   - A deleted entry of FAT32 has no vote. Windows clears half of its number, and files that were
     deleted together would all vote for one wrong place. Nor has a file of which less was written than
     its size.
@@ -375,8 +383,9 @@ of the surface has already put it in the manifest.
   once, so a chain that loops ends. Of a volume of today the table is read from whichever of its copies
   reads. Of a residual one, a later format can have written over a part of either. So each sector is
   read from the last copy that can have it: each of its entries is free, ends a chain or has the number
-  of a cluster, and not all of them are free. Formats write to the front, and so to the first copy.
-- **FAT32 entries.** A deleted one begins with `0xE5`, and so may each part of its long name, which
+  of a cluster, and not all of them are free. Formats write to the front, and so to the first copy. An
+  entry of FAT12 can lie in two sectors, so three of these count as one.
+- **FAT entries.** A deleted one begins with `0xE5`, and so may each part of its long name, which
   takes their order away. They lie right before the entry, the first part nearest, and all repeat a
   checksum of the short name. The checksum also gives back the character that the mark replaced: a
   long name that does not begin with it belongs to another file. Where there is no long name, `_`
@@ -389,7 +398,7 @@ of the surface has already put it in the manifest.
   the tables. The sweep therefore notes each sector that holds entries of files and nothing else.
   Every entry has to have values that the format allows, which are zeros where it reserves bytes.
   Behind the first empty one there may only be empty ones, as in every folder. A new folder begins
-  behind a gap, behind an empty entry, and in FAT32 with an entry that names the folder itself (`.`).
+  behind a gap, behind an empty entry, and in FAT with an entry that names the folder itself (`.`).
   - In a volume of today the reader takes those in clusters that are free: any other exists, and was
     only not come to. In a residual volume it takes all that nothing led to, because what did can be
     gone while the table still has them.
@@ -399,7 +408,7 @@ of the surface has already put it in the manifest.
     and says that it is the last, until the file is deleted; then the name counts as whole when it
     does not fill that part. Otherwise the short name is given.
 - **Whether such a folder is of this volume.** One from before a format may number the clusters in
-  another way, and its entries would give their names to the files of others. A FAT32 folder is of
+  another way, and its entries would give their names to the files of others. A FAT folder is of
   this volume when it states the cluster that it lies in. Any other is when one of its files is
   proved by its length, or when most of the pictures it lists, and more than one, have an image
   where it says that is not longer than the file and at least half as long. Until then only that
@@ -410,7 +419,7 @@ of the surface has already put it in the manifest.
   completes it, as below.
 - **Where the content lies**, from the first cluster on:
   - exFAT says of most files that they are in one piece. Of the others it leaves the chain in the
-    table. FAT32 clears the chain.
+    table. FAT clears the chain.
   - A file that exists has the clusters that its chain goes through, or in exFAT the ones that its
     size takes from the first on. None of them is given to a deleted one. They are what is in use. A
     residual volume has lost it with that very content. Where the table was written over since, the
@@ -438,8 +447,8 @@ of the surface has already put it in the manifest.
   it ends at the break. The search for pieces goes on from there.
 - **Tier**: `FsMetadata` when the volume records all of the content. `ContiguousCarve` when it was
   laid out and is in one piece, `Reassembled` when it is in several.
-- **Not read**: the boot sectors and the tables of FAT12 and FAT16. Their folders look the same, so by
-  these a volume of either is found as a residual one of FAT32.
+- **Not read**: the tables and the root of a FAT12 or FAT16 volume that lost its boot sector. Its
+  folders look like those of FAT32, so by these it is found as one of FAT32 that has lost both.
 - **Bounds**: `MAX_FOLDERS`, `MAX_FOLDER_BYTES`, `MAX_HELD`, `MAX_PIECES` and `MAX_ROUNDS`. No extent
   reaches past the volume or the medium, whatever size is stated.
 - Sources: Microsoft's *FAT32 File System Specification* 1.03 and *exFAT file system specification*.
@@ -627,7 +636,7 @@ of the surface has already put it in the manifest.
 
 A fragment begins where an allocator put it: on one of the units its file system allocates in, and
 those need not lie on multiples of their size. A volume can begin at any sector (sector 63, on disks
-partitioned before 2007), and FAT32 and exFAT count clusters from behind their tables.
+partitioned before 2007), and FAT and exFAT count clusters from behind their tables.
 
 - Each located volume states its range, its unit, and where the first unit lies. A header is searched
   on the grid of the volume it lies in, so headers of one region may be searched on different ones.

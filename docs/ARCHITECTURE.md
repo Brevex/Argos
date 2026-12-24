@@ -127,9 +127,9 @@ back only when each piece lies within 64 MiB of the one before it.
 A quick format takes few pictures and many names. ext4 empties the tables of an
 ext4 volume that was there before, so its pictures come back without one. So do
 those of an earlier volume when nothing is left that says where it began. Of NTFS,
-FAT32 and exFAT a few pictures that are whole say it, when their records or their
+FAT and exFAT a few pictures that are whole say it, when their records or their
 folders are left.
 
-Some volumes of today look like one that an earlier format left, because nothing
-reads what describes them: a logical volume of LVM, and FAT12 and FAT16. The
-pictures they still have are reported as well, with their names.
+A logical volume of LVM looks like one that an earlier format left, because
+nothing reads what describes it. The pictures that it still has are reported as
+well, with their names.
