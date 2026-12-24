@@ -811,6 +811,71 @@ fn a_volume_without_a_boot_sector_has_lost_its_files() {
     assert_eq!(report.lost_files, []);
 }
 
+/// A format puts its superblocks where those of the volume before were, and
+/// blanks what follows them. The tree of devices is among the other trees, and
+/// each block of these says which volume it is of.
+#[test]
+fn a_btrfs_volume_without_a_superblock_has_lost_its_files() {
+    const AT: usize = 1 << 20;
+    const LEN: usize = 32 * CHUNK;
+    // The second copy of the trees begins here.
+    const COPY_AT: usize = usize::midpoint(volumes::BTRFS_TREES_AT, volumes::BTRFS_DATA_AT);
+    let sector = volumes::BTRFS_SECTOR;
+    let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0009);
+    let half = (photo.len() / 2).next_multiple_of(sector);
+    let data = volumes::BTRFS_DATA_AT;
+    let parts = [(data + 80 * sector, half), (data, photo.len() - half)];
+    let file = volumes::FilePlan::fragmented("holiday.jpg", &parts).with_content(photo.clone());
+    let volume = |identity, profile, files: &[&volumes::FilePlan]| {
+        let volume = volumes::BtrfsVolume::with_profiles(LEN, profile, 0);
+        let mut volume = volume.with_identity([identity; 16]);
+        let files: Vec<_> = files.iter().map(|file| volume.add(file)).collect();
+        volume.write(volumes::BTRFS_FILES, &[&files.iter().collect::<Vec<_>>()]);
+        volume.commit();
+        volume.into_bytes()
+    };
+    let before = volume(1, volumes::BTRFS_TWICE, &[&file]);
+    let mut formatted = before.clone();
+    formatted[..COPY_AT].copy_from_slice(&volume(2, 0, &[])[..COPY_AT]);
+    // By the first copy alone it could also begin before the partition does.
+    let mut damaged = before.clone();
+    damaged[..volumes::BTRFS_TREES_AT].fill(0);
+    damaged[COPY_AT..data].fill(0);
+    // This one has a superblock, and is where no partition begins any more.
+    let mut unmapped = before;
+    unmapped[volumes::BTRFS_CHUNK_TREE_AT..volumes::BTRFS_TREES_AT].fill(0);
+
+    let sectors = |len: usize| u32::try_from(len / volumes::SECTOR).expect("a small disk");
+    let whole = ByteRange::new(ByteOffset::new(AT as u64), LEN as u64);
+    for (volume, partition_at, origins) in [
+        (formatted, AT, &[Origin::Current, Origin::Residual][..]),
+        (damaged, AT, &[Origin::Residual]),
+        (unmapped, AT / 2, &[Origin::Residual]),
+    ] {
+        let image = volumes::Image::new(AT + LEN)
+            .with(0, &volumes::mbr(sectors(partition_at), sectors(LEN), 0x83))
+            .with(AT, &volume)
+            .into_bytes();
+
+        let (artifacts, report) = scan(&image);
+
+        let listed = report.volumes.iter();
+        let listed: Vec<_> = listed
+            .map(|volume| (volume.kind, volume.origin, volume.range))
+            .collect();
+        let expected: Vec<_> = origins
+            .iter()
+            .map(|origin| (FsKind::Btrfs, *origin, whole))
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].finding.name.as_deref(), Some("holiday.jpg"));
+        assert_eq!(artifacts[0].finding.confidence, Confidence::FsMetadata);
+        assert_eq!(artifacts[0].bytes, photo);
+        assert_eq!(report.lost_files, []);
+    }
+}
+
 /// The range of a scan can have the copy of a boot sector or of a superblock,
 /// and not the first one, which is what says that a volume is of today.
 #[test]
@@ -829,12 +894,18 @@ fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
     let mut ext4 = volumes::Ext4Volume::new(2 * group);
     ext4.add(volumes::EXT4_ROOT, &plan(group + group / 2));
     let ext4 = ext4.into_bytes();
+    let mut btrfs = volumes::BtrfsVolume::new(32 * CHUNK);
+    let kept = btrfs.add(&plan(volumes::BTRFS_DATA_AT));
+    btrfs.write(volumes::BTRFS_FILES, &[&[&kept]]);
+    btrfs.commit();
+    let btrfs = btrfs.into_bytes();
 
     for (image, range) in [
         // Without either boot sector, and with the second.
         (&ntfs, volumes::SECTOR..ntfs.len() - volumes::SECTOR),
         (&ntfs, 40 * cluster..ntfs.len()),
         (&ext4, group..ext4.len()),
+        (&btrfs, volumes::BTRFS_TREES_AT..btrfs.len()),
     ] {
         let [start, end] = [range.start, range.end].map(|at| ByteOffset::new(at as u64));
         let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);

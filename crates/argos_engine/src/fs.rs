@@ -318,8 +318,8 @@ fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
     });
 }
 
-/// Hands `take` the blocks of `len` bytes at `places`, which ascend. What does
-/// not read is zero.
+/// Hands `take` the blocks of `len` bytes at `places`, which ascend, each with
+/// where it lies. What does not read is zero.
 ///
 /// Those that lie near one another are read at once: a hard disk takes as long
 /// to go to a block as to read on for a megabyte.
@@ -327,7 +327,7 @@ fn read_blocks<R: Read + Seek>(
     src: &mut R,
     places: &[ByteOffset],
     len: usize,
-    mut take: impl FnMut(&[u8]),
+    mut take: impl FnMut(ByteOffset, &[u8]),
 ) {
     const NEAR_BYTES: u64 = 1024 * 1024;
 
@@ -342,7 +342,7 @@ fn read_blocks<R: Read + Seek>(
         for &at in near {
             let skip = usize::try_from(at.get() - first.get()).unwrap_or(usize::MAX);
             if let Some(block) = buf.get(skip..).and_then(|rest| rest.get(..len)) {
-                take(block);
+                take(at, block);
             }
         }
         left = after;

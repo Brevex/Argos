@@ -179,8 +179,9 @@ pub(super) enum Reader {
 }
 
 impl Reader {
-    /// The volume an anchor belongs to, if there is one.
-    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor) -> Option<Self> {
+    /// The volume an anchor belongs to, if there is one. `sweep` is what else the
+    /// medium has.
+    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor, sweep: &Sweep) -> Option<Self> {
         match anchor.kind {
             FsKind::Ntfs => Ntfs::locate(view, anchor.at).map(Self::Ntfs),
             FsKind::Ext4 => Ext4::locate(view, anchor.at).map(Self::Ext4),
@@ -188,7 +189,7 @@ impl Reader {
                 Fat::locate(view, anchor.at).map(Self::Fat)
             }
             FsKind::Apfs => Apfs::locate(view, anchor.at).map(Self::Apfs),
-            FsKind::Btrfs => Btrfs::locate(view, anchor.at).map(Self::Btrfs),
+            FsKind::Btrfs => Btrfs::locate(view, anchor.at, &sweep.btrfs_blocks).map(Self::Btrfs),
         }
     }
 
@@ -262,7 +263,7 @@ impl Located {
             Reader::Ext4(fs) => fs.recover_deleted(view, origin),
             Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole, origin),
             Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects, origin),
-            Reader::Btrfs(fs) => fs.recover_deleted(view, origin),
+            Reader::Btrfs(fs) => fs.recover_deleted(view, &sweep.btrfs_blocks, origin),
         }
     }
 }
@@ -271,6 +272,14 @@ impl Located {
 pub(super) fn all_ntfs(volumes: &[Located]) -> impl Iterator<Item = (&Located, &Ntfs)> {
     volumes.iter().filter_map(|located| match &located.reader {
         Reader::Ntfs(fs) => Some((located, fs)),
+        _ => None,
+    })
+}
+
+/// What reads each btrfs volume among `volumes`.
+fn all_btrfs(volumes: &[Located]) -> impl Iterator<Item = &Btrfs> {
+    volumes.iter().filter_map(|located| match &located.reader {
+        Reader::Btrfs(fs) => Some(fs),
         _ => None,
     })
 }
@@ -320,7 +329,7 @@ fn confirm_volumes<V: Read + Seek>(
     let mut volumes: Vec<Located> = anchors
         .into_iter()
         .filter_map(|anchor| {
-            let reader = Reader::locate(view, anchor)?;
+            let reader = Reader::locate(view, anchor, sweep)?;
             Some(Located::new(Some(anchor.at), reader, medium_len))
         })
         .collect();
@@ -334,8 +343,12 @@ fn confirm_volumes<V: Read + Seek>(
     let container = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
     let known: Vec<_> = all_ntfs(&volumes).map(|(_, fs)| fs).collect();
     let tables = Ntfs::from_tables(view, &sweep.ntfs_tables, &known).into_iter();
+    let known: Vec<_> = all_btrfs(&volumes).collect();
+    let starts: Vec<_> = places.iter().map(|place| place.start).collect();
+    let pools = Btrfs::from_blocks(view, &sweep.btrfs_blocks, &known, &starts).into_iter();
     let without = container.map(Reader::Apfs).into_iter();
     let without = without.chain(tables.map(Reader::Ntfs));
+    let without = without.chain(pools.map(Reader::Btrfs));
     volumes.extend(without.map(|reader| Located::new(None, reader, medium_len)));
     volumes.sort_by_key(|located| (located.volume.range, located.anchor));
 

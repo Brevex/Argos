@@ -63,8 +63,8 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **Output**: the volumes, those of today first, for the readers of stage C, plus the regions that hold
   NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan,
   and those of them that are the first record of an `$MFT`.
-  The sectors of FAT and exFAT folders are noted as well, and every block that APFS keeps about
-  itself, each for the reader of its filesystem.
+  The sectors of FAT and exFAT folders are noted as well, every block that APFS keeps about itself,
+  and every block of a btrfs tree, each for the reader of its filesystem.
 
 ## Spec: the files of a volume that is gone
 
@@ -530,6 +530,9 @@ of the surface has already put it in the manifest.
   generation known to have it, and an address that was written in one generation is looked up in the
   chunk that had it then. A balance moves every tree and gives up the chunks they were in, so what
   was deleted before it is only found this way.
+- **The tree of devices** says the same from the other side: which address each extent of a device has.
+  It lies among the other trees, and so do its former leaves. An extent does not say whether it is a
+  copy of its chunk or a stripe, so it counts only in a volume of one device.
 - **One device.** A chunk counts when one of its stripes is on the device of this superblock. `DUP`
   has two there, and a tree block is read from either. `RAID1`, `RAID1C3` and `RAID1C4` have one
   whole copy. `RAID0`, `RAID10`, `RAID5` and `RAID6` have only part of the content, so an extent in
@@ -539,11 +542,31 @@ of the surface has already put it in the manifest.
   volume that was given another identity keeps the former one in its blocks, and its superblock has
   both (`METADATA_UUID`). A pointer names an address and a generation, and leads to no block that
   states others.
+- **What tells a tree block in the sweep** is its header. The flags are the same in every one, but for
+  the bit of those that a balance moved: written, and with references as they are kept since 2009. Of
+  the 32 bytes that there are for a checksum, `crc32c` leaves 28 empty. The checksum itself is
+  verified when the block is read, because how much it covers is for the volume to say.
+- **Without a superblock.** Every format writes over the first, and `mkfs.btrfs` over the chunk tree as
+  well, which is right behind it. The blocks that the sweep noted say the rest. Those of one identity
+  are one volume, unless a superblock leads to it.
+  - Its addresses are in the leaves of the chunk tree and of the tree of devices, wherever these are.
+    Of a volume that has lost them all nothing is read.
+  - A tree block lies somewhere, and states an address that a chunk puts at a distance from the
+    beginning. So each shows a beginning, and the volume has the one that most of them show. When a
+    chunk has two copies, its blocks show a second one, as far from the first as the copies are from
+    each other. The two are equals only when all of one copy is gone. Then it is the one where a
+    partition begins, or else the first.
+  - A tree block is as large as its checksum is right for. The volume is as large as the chunk tree
+    says that the device is, or else reaches as far as its chunks do.
+  - The trees it had in the end are those of the newest tree of roots that is left. The root of that is
+    written in every generation, and is its uppermost block.
+- **A copy of the volume** states the same identity. A block says something of this one only when it
+  lies where a chunk has its address, or when no chunk is known to have it.
 - **Former blocks.** btrfs writes no block in place. What changes is written elsewhere, and the
   block it replaces stays until its place is given away. The trees of today are followed from the
   superblock down to the pointers to their leaves, and so are those of the generations before, which
-  the superblock names in `super_roots`. Then the chunks for metadata are read whole, once. A leaf
-  in them is one of today, or a former one.
+  the superblock names in `super_roots`. Then the chunks for metadata are read whole, once, and the
+  blocks that the sweep noted anywhere else. A leaf among them is one of today, or a former one.
 - **Which files are deleted.** A leaf describes files of the tree it was written for. A file in a
   former leaf is deleted when that tree has no inode of its number any more: btrfs gives no number
   twice in a tree. A snapshot shares the leaves of its source, and these go on naming the source. So

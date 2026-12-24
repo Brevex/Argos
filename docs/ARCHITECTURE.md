@@ -128,7 +128,7 @@ A quick format takes few pictures and many names. ext4 empties the tables of an
 ext4 volume that was there before, so its pictures come back without one. So do
 those of an earlier volume when nothing is left that says where it began. Of NTFS,
 FAT and exFAT a few pictures that are whole say it, when their records or their
-folders are left.
+folders are left. Of btrfs only a block of the two trees that map it does.
 
 A logical volume of LVM looks like one that an earlier format left, because
 nothing reads what describes it. The pictures that it still has are reported as

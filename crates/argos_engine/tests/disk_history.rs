@@ -20,9 +20,9 @@ use argos_engine::carve::entropy::{MAX_SEAMS, scan_watching};
 use argos_engine::finding::{ByteOffset, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{
-    APFS_VOLUME, ApfsContainer, BTRFS_FILES, BtrfsVolume, EXT4_BLOCK, EXT4_DATA_AT, EXT4_GROUP,
-    EXT4_ROOT, Ext4Volume, FatVolume, FilePlan, NTFS_FILE, NTFS_RECORD, NtfsLayout, NtfsRecord,
-    NtfsVolume, SECTOR, mbr,
+    APFS_VOLUME, ApfsContainer, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES, BTRFS_TREES,
+    BTRFS_TREES_AT, BtrfsVolume, EXT4_BLOCK, EXT4_DATA_AT, EXT4_GROUP, EXT4_ROOT, Ext4Volume,
+    FatVolume, FilePlan, NTFS_FILE, NTFS_RECORD, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, mbr,
 };
 use argos_engine::fixture::{Collected, Collector};
 use argos_engine::{Discard, Medium, ScanConfig, ScanReport, ScanSession};
@@ -205,8 +205,8 @@ enum System {
 }
 
 impl System {
-    /// A volume that holds `files`, and on NTFS `before` others that came to it
-    /// first.
+    /// A volume that holds `files`, and on NTFS and btrfs `before` others that
+    /// came to it first.
     fn holding(self, files: &[FilePlan], before: usize) -> Vec<u8> {
         match self {
             Self::Ntfs | Self::Mkntfs => {
@@ -242,9 +242,20 @@ impl System {
                 volume.into_bytes()
             }
             Self::Btrfs => {
-                let mut volume = BtrfsVolume::new(VOLUME);
-                let files: Vec<_> = files.iter().map(|file| volume.add(file)).collect();
-                let files: Vec<_> = files.iter().collect();
+                // Every format gives another identity. The trees lie behind what
+                // the next one blanks.
+                let identity = [u8::from(before > 0); 16];
+                let mut volume = BtrfsVolume::new(VOLUME).with_identity(identity);
+                volume.remove_chunk(BTRFS_TREES_AT);
+                volume.remove_chunk(BTRFS_DATA_AT);
+                volume.add_chunk(BTRFS_TREES, FILES.start - 3 * MIB / 4, 3 * MIB / 4);
+                volume.add_chunk(BTRFS_DATA, FILES.start, VOLUME - FILES.start);
+                let mut held = Vec::new();
+                for number in 0..before {
+                    held.push(volume.add_inline(&format!("note-{number}.txt"), b"a few words"));
+                }
+                held.extend(files.iter().map(|file| volume.add(file)));
+                let files: Vec<_> = held.iter().collect();
                 volume.write(BTRFS_FILES, &files.chunks(8).collect::<Vec<_>>());
                 volume.commit();
                 volume.into_bytes()
@@ -542,6 +553,7 @@ fn what_is_left_of_an_album_after_a_format() {
         history("ext4, then NTFS", Ext4, Ntfs, (0, MIB), [16, 16, 100]),
         history("ext4, then ext4", Ext4, Ext4, (0, MIB), [16, 0, 100]),
         history("btrfs, then ext4", Btrfs, Ext4, (0, MIB), [16, 16, 100]),
+        history("btrfs, then btrfs", Btrfs, Btrfs, (0, MIB), [16, 16, 100]),
         history("APFS, then NTFS", Apfs, Ntfs, (0, MIB), [16, 16, 100]),
         history("FAT32, then NTFS", Fat32, Ntfs, (0, MIB), [16, 16, 100]),
         history("exFAT, then ext4", ExFat, Ext4, (0, MIB), [15, 15, 98]),

@@ -486,13 +486,19 @@ fn apfs_containers() {
 }
 
 fn read_btrfs(medium: &[u8]) {
+    let mut found = fs::volumes::Sweep::default();
+    fs::volumes::scan_window(medium, START, &mut found);
+    found.normalize();
+    let blocks = &found.btrfs_blocks;
     let src = &mut Metered::new(medium);
     let anchor = ByteOffset::new(volumes::BTRFS_SUPERBLOCK_AT as u64);
-    let Some(volume) = btrfs::Btrfs::locate(src, anchor) else {
-        return;
-    };
-    for origin in ORIGINS {
-        check_files(&volume.recover_deleted(src, origin), origin, medium);
+    let located = btrfs::Btrfs::locate(src, anchor, blocks);
+    let without = btrfs::Btrfs::from_blocks(src, blocks, &[], &[]);
+    for volume in located.into_iter().chain(without) {
+        for origin in ORIGINS {
+            let files = volume.recover_deleted(src, blocks, origin);
+            check_files(&files, origin, medium);
+        }
     }
 }
 

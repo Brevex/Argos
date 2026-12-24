@@ -2688,8 +2688,9 @@ pub const BTRFS_TWICE: u64 = 1 << 5;
 const BTRFS_ROOTS: u64 = 1;
 const BTRFS_EXTENTS: u64 = 2;
 const BTRFS_CHUNKS: u64 = 3;
+const BTRFS_DEVICES: u64 = 4;
 
-/// The identity that the blocks of a fixture volume carry.
+/// The identity that the blocks of a volume carry when it is given no other.
 const BTRFS_ID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
 
 /// A file, as a leaf of a btrfs tree describes it.
@@ -2808,16 +2809,36 @@ struct BtrfsChunk {
 }
 
 impl BtrfsChunk {
-    /// The `btrfs_chunk`, on device 1. A striped one goes on on device 2, and a
-    /// mirrored one is there first, elsewhere.
-    fn item(&self) -> BtrfsItem {
+    /// Where it lies, by device. That is device 1. A striped one goes on on
+    /// device 2, and a mirrored one is there first, further on.
+    fn stripes(&self) -> Vec<(u64, usize)> {
         let mut stripes: Vec<(u64, usize)> = self.copies.iter().map(|&at| (1, at)).collect();
         if self.kind & BTRFS_STRIPED != 0 {
             stripes.push((2, self.copies[0]));
         }
         if self.kind & BTRFS_MIRRORED != 0 {
-            stripes.insert(0, (2, 0));
+            stripes.insert(0, (2, self.copies[0] + self.len));
         }
+        stripes
+    }
+
+    /// The `btrfs_dev_extent` of each of its stripes.
+    fn extents(&self) -> impl Iterator<Item = BtrfsItem> {
+        let is_striped = self.kind & BTRFS_STRIPED != 0;
+        let len = if is_striped { self.len / 2 } else { self.len };
+        self.stripes().into_iter().map(move |(device, at)| {
+            let mut item = vec![0; 48];
+            put(&mut item, 0, &BTRFS_CHUNKS.to_le_bytes());
+            put(&mut item, 8, &256_u64.to_le_bytes());
+            put(&mut item, 16, &self.address.to_le_bytes());
+            put(&mut item, 24, &(len as u64).to_le_bytes());
+            ((device, 204, at as u64), item)
+        })
+    }
+
+    /// The `btrfs_chunk`.
+    fn item(&self) -> BtrfsItem {
+        let stripes = self.stripes();
         let mut item = vec![0; 48];
         put(&mut item, 0, &(self.len as u64).to_le_bytes());
         put(&mut item, 24, &self.kind.to_le_bytes());
@@ -2861,8 +2882,9 @@ pub struct BtrfsVolume {
     /// Number of the next inode.
     next: u64,
     chunks: Vec<BtrfsChunk>,
-    /// The chunk tree, unless a chunk came or went since it was written.
-    chunk_root: Option<BtrfsPointer>,
+    /// The tree of chunks and the one of devices, unless a chunk came or went
+    /// since they were written.
+    map: Option<[BtrfsPointer; 2]>,
     trees: BTreeMap<u64, BtrfsTree>,
     /// The tree of roots of every generation.
     roots: Vec<BtrfsPointer>,
@@ -2870,7 +2892,8 @@ pub struct BtrfsVolume {
     blocks: Vec<usize>,
     /// Where the next block goes instead of a free place.
     over: Option<usize>,
-    /// The identity the volume was given since.
+    /// The identity that its blocks state, and the one it was given since.
+    identity: [u8; 16],
     id: Option<[u8; 16]>,
 }
 
@@ -2889,11 +2912,12 @@ impl BtrfsVolume {
             generation: 5,
             next: 257,
             chunks: Vec::new(),
-            chunk_root: None,
+            map: None,
             trees: BTreeMap::new(),
             roots: Vec::new(),
             blocks: Vec::new(),
             over: None,
+            identity: BTRFS_ID,
             id: None,
         };
         let (system, metadata) = (BTRFS_CHUNK_TREE_AT, BTRFS_TREES_AT);
@@ -2901,6 +2925,13 @@ impl BtrfsVolume {
         volume.add_chunk(BTRFS_TREES | trees, metadata, BTRFS_DATA_AT - metadata);
         volume.add_chunk(BTRFS_DATA | data, BTRFS_DATA_AT, len - BTRFS_DATA_AT);
         volume
+    }
+
+    /// The same, with an identity of its own. Every format gives another one.
+    #[must_use]
+    pub fn with_identity(mut self, identity: [u8; 16]) -> Self {
+        self.identity = identity;
+        self
     }
 
     /// Adds a chunk of `len` bytes at `at`, which the trees it is for are written
@@ -2927,13 +2958,13 @@ impl BtrfsVolume {
             copies,
             blocks: 0,
         });
-        self.chunk_root = None;
+        self.map = None;
     }
 
     /// Gives up the chunk that begins at `at`.
     pub fn remove_chunk(&mut self, at: usize) {
         self.chunks.retain(|chunk| chunk.copies[0] != at);
-        self.chunk_root = None;
+        self.map = None;
     }
 
     /// Writes the content of `plan` where it says, as a file of the running
@@ -3084,6 +3115,9 @@ impl BtrfsVolume {
     /// Ends the generation, with the trees that say what all of it takes and
     /// where the others are.
     pub fn commit(&mut self) {
+        /// Trees that a leaf of the tree of roots tells of.
+        const ROOTS: usize = 8;
+
         let all = self.trees.values().flat_map(|tree| &tree.extents);
         let taken = all.filter(|extent| extent.address > 0);
         let extents: BTreeMap<u64, &BtrfsExtent> =
@@ -3097,8 +3131,8 @@ impl BtrfsVolume {
         });
         let extents = btrfs_leaf(&extents.collect::<Vec<_>>());
         let extents = self.write_block(BTRFS_EXTENTS, &extents);
-
-        let mut roots = vec![(BTRFS_EXTENTS, extents, 1)];
+        let [_, devices] = self.map.unwrap_or_else(|| self.write_map());
+        let mut roots = vec![(BTRFS_EXTENTS, extents, 1), (BTRFS_DEVICES, devices, 1)];
         let trees = self.trees.iter();
         roots.extend(trees.map(|(&number, tree)| (number, tree.root, tree.references)));
         let roots = roots
@@ -3110,16 +3144,47 @@ impl BtrfsVolume {
                 put(&mut item, 216, &u32::to_le_bytes(references));
                 ((number, 132, 0), item)
             });
-        let roots = btrfs_leaf(&roots.collect::<Vec<_>>());
-        let root = self.write_block(BTRFS_ROOTS, &roots);
+        let roots: Vec<BtrfsItem> = roots.collect();
+        let leaves: Vec<BtrfsLeaf> = roots
+            .chunks(ROOTS)
+            .map(|items| {
+                let content = btrfs_leaf(items);
+                BtrfsLeaf {
+                    first: items[0].0,
+                    at: self.write_block(BTRFS_ROOTS, &content),
+                    content,
+                }
+            })
+            .collect();
+        let root = self.write_nodes(BTRFS_ROOTS, &leaves);
         self.roots.push(root);
-
-        if self.chunk_root.is_none() {
-            let chunks: Vec<BtrfsItem> = self.chunks.iter().map(BtrfsChunk::item).collect();
-            let root = self.write_block(BTRFS_CHUNKS, &btrfs_leaf(&chunks));
-            self.chunk_root = Some(root);
-        }
         self.generation += 1;
+    }
+
+    /// How many devices the volume has.
+    fn devices(&self) -> u64 {
+        let stripes = self.chunks.iter().flat_map(BtrfsChunk::stripes);
+        stripes.map(|(device, _)| device).max().unwrap_or(1)
+    }
+
+    /// Writes the tree of chunks and the one of devices, which say where the
+    /// addresses lie.
+    fn write_map(&mut self) -> [BtrfsPointer; 2] {
+        let mut chunks: Vec<BtrfsItem> = Vec::new();
+        for device in 1..=self.devices() {
+            let mut item = vec![0; 98];
+            put(&mut item, 0, &device.to_le_bytes());
+            put(&mut item, 8, &(self.bytes.len() as u64).to_le_bytes());
+            chunks.push(((1, 216, device), item));
+        }
+        chunks.extend(self.chunks.iter().map(BtrfsChunk::item));
+        let mut extents: Vec<BtrfsItem> = Vec::new();
+        extents.extend(self.chunks.iter().flat_map(BtrfsChunk::extents));
+        extents.sort_unstable();
+        let map = [(BTRFS_CHUNKS, chunks), (BTRFS_DEVICES, extents)];
+        let map = map.map(|(tree, items)| self.write_block(tree, &btrfs_leaf(&items)));
+        self.map = Some(map);
+        map
     }
 
     /// Writes a block of `tree`, given from the number of its entries on.
@@ -3143,8 +3208,9 @@ impl BtrfsVolume {
 
         let address = chunk.address + skip as u64;
         let mut block = vec![0; BTRFS_HEADER_REST];
-        put(&mut block, 32, &BTRFS_ID);
+        put(&mut block, 32, &self.identity);
         put(&mut block, 48, &address.to_le_bytes());
+        put(&mut block, 56, &(1_u64 << 56 | 1).to_le_bytes());
         put(&mut block, 80, &self.generation.to_le_bytes());
         put(&mut block, 88, &tree.to_le_bytes());
         block.extend(content);
@@ -3197,19 +3263,20 @@ impl BtrfsVolume {
     pub fn into_bytes(mut self) -> Vec<u8> {
         let mut block = vec![0; BTRFS_SECTOR];
         let (root, generation) = self.roots[self.roots.len() - 1];
-        let (chunk_root, _) = self.chunk_root.expect("a chunk tree");
+        let [(chunk_root, _), _] = self.map.expect("a chunk tree");
         let len = self.bytes.len() as u64;
-        put(&mut block, 32, &self.id.unwrap_or(BTRFS_ID));
+        put(&mut block, 32, &self.id.unwrap_or(self.identity));
         put(&mut block, 64, b"_BHRfS_M");
         put(&mut block, 72, &generation.to_le_bytes());
         put(&mut block, 80, &root.to_le_bytes());
         put(&mut block, 88, &chunk_root.to_le_bytes());
         put(&mut block, 112, &len.to_le_bytes());
+        put(&mut block, 136, &self.devices().to_le_bytes());
         put(&mut block, 144, &(BTRFS_SECTOR as u32).to_le_bytes());
         put(&mut block, 148, &(BTRFS_NODE as u32).to_le_bytes());
         if self.id.is_some() {
             put(&mut block, 188, &0x400_u64.to_le_bytes());
-            put(&mut block, 571, &BTRFS_ID);
+            put(&mut block, 571, &self.identity);
         }
         // This device: its number and its size.
         put(&mut block, 201, &1_u64.to_le_bytes());

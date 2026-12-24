@@ -517,7 +517,7 @@ impl Ext4 {
         folders.sort_unstable();
         folders.dedup();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
-        read_blocks(src, &folders, block_len, |block| {
+        read_blocks(src, &folders, block_len, |_, block| {
             for (number, name) in directory_entries(block).unwrap_or_default() {
                 let of_number = |file: &DeletedFile| file.source_object;
                 if let Ok(index) = files.binary_search_by_key(&Some(number), of_number) {

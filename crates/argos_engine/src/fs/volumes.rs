@@ -13,6 +13,7 @@
 
 use std::io::{Read, Seek};
 
+use super::btrfs::TreeBlock;
 use super::ext4::Ext4;
 use super::fat::{self, Fat};
 use super::ntfs::{self, Ntfs};
@@ -231,12 +232,14 @@ const INDEX_BUFFER_BYTES: u64 = 4096;
 const MAX_ANCHORS: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
 
-/// Most first records of NTFS tables, and most regions of FAT folders and of APFS
-/// objects one sweep keeps. A large disk can have more, and then goes without
-/// what the rest says: it is no reason to end the sweep.
+/// Most first records of NTFS tables, most regions of FAT folders and of APFS
+/// objects, and most blocks of btrfs trees one sweep keeps. A large disk can have
+/// more, and then goes without what the rest says: it is no reason to end the
+/// sweep.
 const MAX_TABLES: usize = 4096;
 const MAX_FOLDERS: usize = 1 << 18;
 const MAX_OBJECTS: usize = 1 << 20;
+const MAX_BLOCKS: usize = 1 << 19;
 
 /// What reads as the boot sector or a superblock of a volume, or as a copy of
 /// one.
@@ -266,6 +269,9 @@ pub struct Sweep {
     /// for its superblocks, of today and former ones, for
     /// [`apfs::Apfs::recover_deleted`].
     pub apfs_objects: Vec<ByteRange>,
+    /// Blocks of btrfs trees, of today and former ones, for the readers in
+    /// [`btrfs::Btrfs`].
+    pub btrfs_blocks: Vec<TreeBlock>,
 }
 
 impl Sweep {
@@ -277,6 +283,7 @@ impl Sweep {
         self.ntfs_indexes.extend(other.ntfs_indexes);
         self.fat_folders.extend(other.fat_folders);
         self.apfs_objects.extend(other.apfs_objects);
+        self.btrfs_blocks.extend(other.btrfs_blocks);
     }
 
     /// Orders every list, so that windows scanned in any order give one result,
@@ -289,6 +296,8 @@ impl Sweep {
         self.ntfs_tables.dedup();
         self.ntfs_indexes.sort_unstable();
         self.ntfs_indexes.dedup();
+        self.btrfs_blocks.sort_unstable();
+        self.btrfs_blocks.dedup();
         for regions in [
             &mut self.ntfs_records,
             &mut self.fat_folders,
@@ -326,6 +335,10 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         } else if ntfs::is_index(raw) {
             let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);
+        } else if let Some(block) = TreeBlock::parse(raw, ByteOffset::new(at)) {
+            if out.btrfs_blocks.len() < MAX_BLOCKS {
+                out.btrfs_blocks.push(block);
+            }
         } else if apfs::is_object(raw) {
             if out.apfs_objects.len() < MAX_OBJECTS {
                 push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
