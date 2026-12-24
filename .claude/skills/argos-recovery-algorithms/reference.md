@@ -310,14 +310,15 @@ a person from the thousands of pictures that come with a system.
   ones stay behind the new end as they were, and the first of them has lost its header to the mark
   of that end. It is the only name left of a file that Linux deleted, because Linux takes the name
   out of the record. An entry names the file whose record it numbers, when both have the same
-  creation time: a record has one file after another. An entry whose number is gone names the one
-  file without a name that has its times and its size, and no file when there are two. A finding
-  that has a name keeps it. The one that gets a name gets the folder of that index with it.
+  creation time: a record has one file after another. An orphaned record gets its name like any other,
+  and with it can show where a volume began. An entry whose number is gone names the one file that
+  came back without a name and has its times and its size, and no file when there are two. A file that
+  has a name keeps it. The one that gets a name gets the folder of that index with it.
 - **The change journal**, the stream `$J` of `$Extend\$UsnJrnl`, is the only place where NTFS
   records when a file was deleted. Its front is a hole, because Windows trims it, and its end is
   read. The newest deletion of a record is that of the file it describes when nothing changed the
-  record later and the names agree. A record without a name takes that of the deletion, with its
-  folder.
+  record later and the names agree. A record that has no name, not even from an index, takes that of
+  the deletion, with its folder.
 - On a live Windows system, list the Volume Shadow Copies as further media to read.
 - **Tier**: `FsMetadata`. A name from an index or from the journal is added to a finding and never
   makes an extent.

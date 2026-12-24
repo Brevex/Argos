@@ -45,7 +45,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// `orphans`, and those in FAT folders that were `swept`. The orphans that are
     /// left are reported as lost. The images are those that were validated, so
     /// it comes after that.
-    pub(super) fn place_orphans(&mut self, swept: &Swept, mut orphans: Orphans) {
+    pub(super) fn place_orphans(&mut self, swept: &Swept, mut orphans: Orphans<'_>) {
         let images = self.images_by_length();
         let volumes = orphans.volumes(&images);
         let mut cards = self.fat_volumes(&swept.residue, &images);
@@ -156,7 +156,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         swept: &Swept,
         volumes: &[Volume],
         cards: &mut [Located],
-        orphans: &mut Orphans,
+        orphans: &mut Orphans<'_>,
     ) -> Vec<Finding> {
         let (control, progress) = (self.control, self.progress);
         let count = (volumes.len() + cards.len()) as u64;
@@ -229,13 +229,13 @@ fn places_of(images: &HashMap<u64, Vec<ByteOffset>>, size: u64) -> &[ByteOffset]
 }
 
 /// The file records that lie outside of every table.
-pub(super) struct Orphans {
+pub(super) struct Orphans<'a> {
     /// Those that can lead to a picture and whose volume is not known, each with
     /// the region that it is in.
     records: Vec<(usize, Orphan)>,
     regions: Vec<Region>,
     /// The folders that these and all others may have been in.
-    pub(super) folders: Folders,
+    pub(super) folders: Folders<'a>,
 }
 
 /// A region of records that the sweep found.
@@ -283,7 +283,7 @@ impl<'a> Tried<'a> {
     }
 }
 
-impl Orphans {
+impl<'a> Orphans<'a> {
     /// Reads those in the regions that the `sweep` found, but for the copies of
     /// records that a table still has, and gives `claims` the files of those
     /// that were in one of `volumes`. What they say of folders joins `folders`.
@@ -291,7 +291,7 @@ impl Orphans {
         view: &mut V,
         sweep: &Sweep,
         volumes: &[Located],
-        mut folders: Folders,
+        mut folders: Folders<'a>,
         claims: &mut Claims<'_>,
         census: &mut Census,
     ) -> Self {

@@ -1268,7 +1268,8 @@ fn the_table_that_has_an_ntfs_file_knows_its_folder_best() {
     let mut fs = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
     let times = NTFS_CREATED + 1..NTFS_DELETED;
     let other = ntfs_folder(ntfs_reference(5, 1), "elsewhere", times);
-    let mut folders = Folders::from_entries(&index_of(&[(30, other)], &[]));
+    let entries = index_of(&[(30, other)], &[]);
+    let mut folders = Folders::from_entries(&entries);
 
     let files = fs.recover_deleted(src, &[], &mut folders, Origin::Current);
 
@@ -1293,7 +1294,7 @@ const fn ntfs_hour(hours: u64) -> u64 {
 
 /// Which of `folders` had a file that was in the first with the record 30, and was
 /// there at these hours.
-fn orphan_folder(folders: &mut Folders, hours: Range<u64>) -> Option<String> {
+fn orphan_folder(folders: &mut Folders<'_>, hours: Range<u64>) -> Option<String> {
     let times = ntfs_hour(hours.start)..ntfs_hour(hours.end);
     let record = NtfsRecord::live("photo.jpg").within(ntfs_reference(30, 1));
     let record = with_content(record.lasting(times)).into_bytes(40, NTFS_RECORD);
@@ -1335,10 +1336,10 @@ fn a_folder_known_from_elsewhere_was_there_when_the_file_was() {
         let times = ntfs_hour(hours.start)..ntfs_hour(hours.end);
         ntfs_folder(ntfs_reference(within, 1), name, times)
     };
-    let known = |second| {
+    let entries = |second| {
         let volumes = [folder(5, "Album", 0..10), second];
         let entries = volumes.map(|folder| index_of(&[(30, folder)], &[]));
-        Folders::from_entries(&entries.concat())
+        entries.concat()
     };
     for (hours, expected) in [
         (1..2, Some("/Album")),
@@ -1351,15 +1352,15 @@ fn a_folder_known_from_elsewhere_was_there_when_the_file_was() {
         (12..15, None),
         (31..40, None),
     ] {
-        let folders = &mut known(folder(5, "Cache", 20..30));
-        let found = orphan_folder(folders, hours.clone());
+        let entries = entries(folder(5, "Cache", 20..30));
+        let found = orphan_folder(&mut Folders::from_entries(&entries), hours.clone());
         assert_eq!(found.as_deref(), expected, "{hours:?}");
     }
     // The same folder, which a backup brought back, and one that only has the
     // same name.
     for (within, expected) in [(5, Some("/Album")), (28, None)] {
-        let folders = &mut known(folder(within, "Album", 20..30));
-        let found = orphan_folder(folders, 5..25);
+        let entries = entries(folder(within, "Album", 20..30));
+        let found = orphan_folder(&mut Folders::from_entries(&entries), 5..25);
         assert_eq!(found.as_deref(), expected, "in {within}");
     }
 }
@@ -1411,8 +1412,8 @@ fn a_folder_is_called_by_its_long_name_and_as_it_was_last() {
     let mut names = names.map(index);
     for _ in 0..names.len() {
         names.rotate_left(1);
-        let folders = &mut Folders::from_entries(&names.concat());
-        let found = orphan_folder(folders, 0..1);
+        let entries = names.concat();
+        let found = orphan_folder(&mut Folders::from_entries(&entries), 0..1);
         assert_eq!(found.as_deref(), Some("/Photos of 2008"));
     }
 }

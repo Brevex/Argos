@@ -462,12 +462,13 @@ impl Ntfs {
     /// as well, but for what the system keeps for itself. A file that one of
     /// `deletions` is about, which are what [`Ntfs::change_journal`] returns,
     /// says when it was deleted. Its folder is in the table too, or one of
-    /// `folders`, to which those of the table are added.
+    /// `folders`, to which those of the table are added. These also name a file
+    /// whose record lost its name.
     pub fn recover_deleted<R: Read + Seek>(
         &mut self,
         src: &mut R,
         deletions: &[UsnDeletion],
-        folders: &mut Folders,
+        folders: &mut Folders<'_>,
         origin: Origin,
     ) -> Files {
         // A record has one file after another, and describes the last of them.
@@ -480,7 +481,7 @@ impl Ntfs {
         let (mut deleted, mut lost) = (Vec::new(), Vec::new());
         let mut own = HashMap::new();
         let mut made = Vec::new();
-        self.each_file(src, CONTENT, |number, record| {
+        self.each_file(src, CONTENT, |number, mut record| {
             if let Ok(number) = usize::try_from(number)
                 && number < MAX_HELD
             {
@@ -509,6 +510,7 @@ impl Ntfs {
             } else if !record.is_of_a_file() {
                 return true;
             }
+            folders.name(number, &mut record);
             let mut within = record.within();
             if record.is_deleted {
                 let deletion = of_record.get(&number);
@@ -758,7 +760,7 @@ impl Orphan {
 
     /// The file, as one of a volume with this `layout`, in one of `folders`.
     #[must_use]
-    pub fn into_deleted_file(self, layout: Layout, folders: &mut Folders) -> DeletedFile {
+    pub fn into_deleted_file(self, layout: Layout, folders: &mut Folders<'_>) -> DeletedFile {
         let within = self.record.within();
         DeletedFile {
             folder: within.and_then(|within| folders.path(&HashMap::new(), within)),
@@ -785,7 +787,8 @@ impl fmt::Debug for Orphan {
 }
 
 /// Reads the file records in `range`, which lies outside of every table, and
-/// hands `take` each that describes a file. Those of folders go to `folders`.
+/// hands `take` each that describes a file. Those of folders go to `folders`,
+/// which name a file whose record lost its name.
 ///
 /// Whether a record is marked deleted makes no difference. It outlives its
 /// volume, and what that still had is as lost as what it had deleted. `census`
@@ -794,7 +797,7 @@ pub fn orphans<R: Read + Seek>(
     src: &mut R,
     range: ByteRange,
     census: &mut Census,
-    folders: &mut Folders,
+    folders: &mut Folders<'_>,
     mut take: impl FnMut(Orphan),
 ) {
     // As in a table, no more are read as parts than there can be records.
@@ -817,6 +820,7 @@ pub fn orphans<R: Read + Seek>(
         }
         let before = |number: u64| number.wrapping_mul(record_bytes as u64);
         let own = record.number;
+        folders.name(own, &mut record);
         let piece = at.wrapping_sub(before(own));
         // The rest of its runs is in records that lie as far from this one as
         // their numbers are apart, unless the table went on elsewhere.
@@ -1426,46 +1430,89 @@ struct Folder {
     within: Within,
 }
 
-/// The folders of NTFS volumes, as file records and directory indexes describe
-/// them.
+/// The folders of NTFS volumes and what is in them, as file records and directory
+/// indexes describe them.
 ///
 /// A file says which record its folder has, and so does each folder. All volumes
 /// give the same references, and a later Windows gives those of an earlier one
 /// again. So outside of the table that has the file, a folder counts when no
 /// other with its reference was there while the file was.
 #[derive(Default)]
-pub struct Folders {
+pub struct Folders<'a> {
     /// By reference and when they were made, as they were when last known.
     known: BTreeMap<(Reference, Option<SystemTime>), (Option<SystemTime>, Folder)>,
+    /// The files that indexes list, by the number of the record and when they
+    /// were made.
+    listed: BTreeMap<(u64, SystemTime), &'a IndexEntry>,
+    /// Those whose entry has lost the number, by when they were made and last
+    /// written, and their size.
+    unnumbered: BTreeMap<(Option<SystemTime>, Option<SystemTime>, u64), &'a IndexEntry>,
     paths: Paths,
 }
 
 /// Prints how many there are: their names are identifying content.
-impl fmt::Debug for Folders {
+impl fmt::Debug for Folders<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Folders")
             .field("known", &self.known.len())
+            .field("listed", &self.listed.len())
+            .field("unnumbered", &self.unnumbered.len())
             .finish_non_exhaustive()
     }
 }
 
-impl Folders {
-    /// Those that directory indexes name.
+impl<'a> Folders<'a> {
+    /// Those that directory indexes name, and the files that these list.
     #[must_use]
-    pub fn from_entries(entries: &[IndexEntry]) -> Self {
+    pub fn from_entries(entries: &'a [IndexEntry]) -> Self {
         let mut folders = Self::default();
-        let named = entries.iter().filter(|entry| {
-            let IndexEntry { name, .. } = entry;
-            name.is_folder && !name.is_alias
-        });
-        folders.extend(named.filter_map(|entry| {
-            let folder = Folder {
-                name: entry.name.name.clone(),
-                within: entry.within(),
-            };
-            Some((entry.record?, folder))
-        }));
+        for entry in entries {
+            let IndexEntry { record, name, .. } = entry;
+            let Timestamps {
+                created, modified, ..
+            } = name.timestamps;
+            match (record, created) {
+                (Some(record), _) if name.is_folder && !name.is_alias => {
+                    let folder = Folder {
+                        name: name.name.clone(),
+                        within: entry.within(),
+                    };
+                    folders.extend([(*record, folder)]);
+                }
+                _ if name.is_folder => {}
+                (Some(record), Some(created)) => {
+                    list(&mut folders.listed, (record.number(), created), entry);
+                }
+                (None, _) => {
+                    let facts = (created, modified, name.size);
+                    list(&mut folders.unnumbered, facts, entry);
+                }
+                (Some(_), None) => {}
+            }
+        }
         folders
+    }
+
+    /// Names the file of `record`, which is numbered `number`, when that has no
+    /// name any more and an index has it.
+    ///
+    /// A record has one file after another, so the entry has to say the same
+    /// creation time.
+    fn name(&self, number: u64, record: &mut Record) {
+        if record.name.is_none()
+            && let Some(created) = record.timestamps.created
+        {
+            let entry = self.listed.get(&(number, created));
+            record.name = entry.map(|entry| entry.name.clone());
+        }
+    }
+
+    /// The entry of a file with these `times` and this `size` that has lost the
+    /// number of its record.
+    #[must_use]
+    pub fn unnumbered(&self, times: Timestamps, size: u64) -> Option<&'a IndexEntry> {
+        let facts = (times.created, times.modified, size);
+        self.unnumbered.get(&facts).copied()
     }
 
     /// Adds the one that `record` describes, which is numbered `number`.
@@ -1532,6 +1579,14 @@ impl Folders {
             let folder = own.get(&within.folder).or_else(|| elsewhere(within))?;
             Some((folder.name.as_str(), folder.within))
         })
+    }
+}
+
+/// Keeps `entry` for `key`, unless what is there names the file better.
+fn list<'a, K: Ord>(listed: &mut BTreeMap<K, &'a IndexEntry>, key: K, entry: &'a IndexEntry) {
+    let held = listed.entry(key).or_insert(entry);
+    if held.name.rank() < entry.name.rank() {
+        *held = entry;
     }
 }
 
@@ -1635,6 +1690,12 @@ impl FileName {
             changed: u64_le(value, 24).and_then(filetime),
             size: u64_le(value, 48)?,
         })
+    }
+
+    /// Of several names that a file had, the greatest is the one to call it by:
+    /// no alias, and of the others the last that it got.
+    fn rank(&self) -> (bool, Option<SystemTime>, &str) {
+        (!self.is_alias, self.changed, &self.name)
     }
 
     /// The folder it is in, as far as it says itself.

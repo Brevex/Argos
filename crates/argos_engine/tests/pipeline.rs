@@ -1189,6 +1189,45 @@ fn the_lengths_of_the_pictures_say_where_a_volume_began() {
     assert_eq!((attributed_residue, unattributed_residue), (2, 0));
 }
 
+/// Linux took the names out of the records when it deleted the files. No table
+/// has these any more, but the index of the folder says which record each of its
+/// files had.
+#[test]
+fn an_index_names_the_records_that_no_table_has() {
+    let files = [0, 1, 2].map(|index| volumes::FilePlan {
+        name: String::new(),
+        ..numbered(index, 400 + 40 * index)
+    });
+    let disk = without_a_beginning(&files);
+    for (made, expected) in [
+        (
+            volumes::NTFS_CREATED,
+            ["0.jpg", "1.jpg", "2.jpg"].map(|name| Some(("/", name))),
+        ),
+        // Of the files that had the records before.
+        (volumes::NTFS_CREATED - 1, [None; 3]),
+    ] {
+        let entries = files.iter().enumerate().map(|(index, file)| {
+            let size = file.content.len() as u64;
+            let name = volumes::ntfs_name(&format!("{index}.jpg"), made, size);
+            (volumes::NTFS_FILE + index as u64, name)
+        });
+        let index = volumes::ntfs_indx(&entries.collect::<Vec<_>>(), &[]);
+        let image = volumes::Image::new(disk.len()).with(0, &disk);
+
+        let (artifacts, report) = scan(&image.with(7 << 20, &index).into_bytes());
+
+        let names = artifacts.iter().map(|found| {
+            let Finding { folder, name, .. } = &found.finding;
+            folder.as_deref().zip(name.as_deref())
+        });
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+        // Only what is a picture by its name says where a volume began.
+        let is_known = expected[0].is_some();
+        assert_eq!(report.volumes.len(), usize::from(is_known));
+    }
+}
+
 /// Every record here has the length of a picture that is there. What the
 /// pictures say of the volume has to be the same, and something that can be.
 #[test]
@@ -3508,8 +3547,8 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
     };
 
     for (records, names, removed, expected) in [
-        // By the number of the record. By the times and the size when the entry
-        // lost its number, or has one that leads to no such file.
+        // By the number of the record, or by the times and the size when the entry
+        // has lost its number.
         (
             vec![nameless()],
             vec![(own, photo())],
@@ -3522,13 +3561,9 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
             vec![own],
             Some("childhood.jpg"),
         ),
-        (
-            vec![nameless()],
-            vec![(own + 5, photo())],
-            vec![],
-            Some("childhood.jpg"),
-        ),
-        // Of a file that had the record before, or of another size.
+        // Of a file with another record, of one that had it before, or of another
+        // size.
+        (vec![nameless()], vec![(own + 5, photo())], vec![], None),
         (
             vec![nameless()],
             vec![(own, name("older.jpg", MADE - 1, size))],
@@ -3541,7 +3576,7 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
             vec![own],
             None,
         ),
-        // Of a file made at the same moment, that is still there.
+        // Of a file made at the same moment.
         (
             vec![nameless(), volumes::NtfsRecord::live("copy.jpg")],
             vec![(own + 1, name("copy.jpg", MADE, size))],
