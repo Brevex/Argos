@@ -117,6 +117,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
             range: ByteRange::new(ByteOffset::new(1_048_576), 1 << 30),
             allocation_bytes: 4096,
             allocation_offset: 0,
+            formatted: Some(UNIX_EPOCH + Duration::from_secs(1_230_076_805)),
         }],
         state: RunState::Finished,
         ..ScanReport::default()
@@ -151,6 +152,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["volumes"][0]["kind"], "ntfs");
     assert_eq!(json["volumes"][0]["origin"], "residual");
     assert_eq!(json["volumes"][0]["offset"], 1_048_576);
+    assert_eq!(json["volumes"][0]["formatted_unix"], 1_230_076_805);
     // A short recovery states what is missing rather than reading as whole.
     assert_eq!(json["artifacts"][0]["expected_length"], 6);
     assert_eq!(json["artifacts"][0]["missing_bytes"], 2);

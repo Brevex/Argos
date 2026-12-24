@@ -311,7 +311,10 @@ impl Ntfs {
             start,
             cluster_bytes,
         } = self.layout;
-        Volume::residual(FsKind::Ntfs, start, self.bytes, cluster_bytes)
+        Volume {
+            formatted: self.formatted,
+            ..Volume::residual(FsKind::Ntfs, start, self.bytes, cluster_bytes)
+        }
     }
 
     /// The volume with the place of its `$MFT`; `None` when no file record is

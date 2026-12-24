@@ -28,6 +28,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
 use serde_json::Value;
@@ -239,6 +240,7 @@ impl Volume {
 
         let read = |name: &str| fs::read(session.path().join(name)).expect("a file of the session");
         let manifest: Value = serde_json::from_slice(&read("manifest.json")).expect("JSON");
+        assert_formatted(manifest["volumes"].as_array().expect("a list"));
         let artifacts = manifest["artifacts"].as_array().expect("a list");
         let text = |value: &Value| value.as_str().map(str::to_owned);
         artifacts
@@ -402,6 +404,21 @@ fn assert_deleted(artifacts: &[Artifact], left: &[&Photo], system: &System) {
         let case = format!("{} on {name}", photo.path);
         assert!(found.is_from_metadata, "{case}");
         assert!(found.name.is_some() || !system.keeps_names, "{case}");
+    }
+}
+
+/// Asserts that no volume says that it was formatted at any time but in this test,
+/// and that those of today say it when their system records it.
+fn assert_formatted(volumes: &[Value]) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.expect("a clock").as_secs();
+    for volume in volumes {
+        let formatted = volume["formatted_unix"].as_u64();
+        let records_it =
+            ["ntfs", "ext4", "btrfs"].contains(&volume["kind"].as_str().expect("a kind"));
+        let says_it = records_it && volume["origin"] == "current";
+        let is_right = formatted.map_or(!says_it, |at| (now - 3600..=now).contains(&at));
+        assert!(is_right, "at {now}: {volume}");
     }
 }
 

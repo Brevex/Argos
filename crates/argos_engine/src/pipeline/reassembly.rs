@@ -661,6 +661,7 @@ mod tests {
             range: ByteRange::new(ByteOffset::new(first * 512), 64 << 20),
             allocation_bytes: unit,
             allocation_offset: behind,
+            formatted: None,
         }
     }
 

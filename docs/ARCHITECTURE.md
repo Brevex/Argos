@@ -56,7 +56,9 @@ other: the `argos` program joins them.
    is what can be left of pictures that did not come back. An inventory lists
    which ones these are, by the folder they were in: file systems name far more
    files than they left the bytes of
-   ([inventory.rs](../crates/argos_engine/src/pipeline/inventory.rs)).
+   ([inventory.rs](../crates/argos_engine/src/pipeline/inventory.rs)). The volumes
+   that were found are there with the days they were formatted, as far as they
+   say it, which is the history of the disk.
 
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. Their code is beside it in

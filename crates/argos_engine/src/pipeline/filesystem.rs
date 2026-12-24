@@ -308,7 +308,15 @@ fn confirm_volumes<V: Read + Seek>(
         .collect();
     volumes.sort_by_key(|located| (located.volume.range, located.anchor));
     let mut seen = HashSet::new();
-    volumes.retain(|located| seen.insert(located.volume));
+    volumes.retain(|located| {
+        // An anchor that an earlier format of this size left says of all that is
+        // there today that it is that volume's.
+        let formatted = None;
+        seen.insert(Volume {
+            formatted,
+            ..located.volume
+        })
+    });
 
     let containers = volumes.iter().map(|located| located.volume);
     let containers = containers.filter(|volume| volume.kind == FsKind::Apfs);

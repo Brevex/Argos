@@ -69,6 +69,12 @@ Recovers the geometry of filesystems destroyed by re-formatting.
 - **A volume that has another size now** left a copy of its anchor where it ended before. It is one
   volume, of which nothing is lost. So an ext4 volume with the beginning and the UUID of one of today
   is dropped, and of two NTFS volumes whose table begins at one place the one of today has it.
+- **When each was formatted** tells the history of the medium, and between which two formats a picture
+  was lost. It is what the clock of that computer said. NTFS has it as the time when `$MFT` was made,
+  ext4 in every copy of its superblock (`s_mkfs_time`), and btrfs in the inode of the one folder in its
+  tree of roots, which nothing writes again. FAT and exFAT do not record it, and APFS states it for the
+  volumes in a container and not for that, which is not read. A volume without the structure that has it
+  has no date.
 - **Output**: the volumes, those of today first, for the readers of stage C, plus the regions that hold
   NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan,
   and those of them that are the first record of an `$MFT`.

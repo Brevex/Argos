@@ -129,6 +129,7 @@ pub struct Ext4 {
     inode_bytes: u16,
     /// What tells it from every other volume, whatever its size is by now.
     uuid: [u8; 16],
+    formatted: Option<SystemTime>,
     /// First block of the descriptors of the groups, and the bytes of each.
     descriptors: u64,
     descriptor_bytes: u16,
@@ -216,6 +217,9 @@ impl Ext4 {
             group_block * block_bytes
         };
 
+        // Of the seconds, 32 bits come first and eight more far behind them.
+        let formatted = u64::from(u32_le(raw, 264)?) | u64::from(*raw.get(630)?) << 32;
+
         let mut journal_copy = [0; 128];
         journal_copy[40..100].copy_from_slice(raw.get(268..328)?);
         journal_copy[108..112].copy_from_slice(raw.get(328..332)?);
@@ -229,6 +233,7 @@ impl Ext4 {
             inodes_per_group,
             inode_bytes,
             uuid: array(raw, 104)?,
+            formatted: unix_time(Duration::from_secs(formatted)),
             descriptors: group_block + 1,
             descriptor_bytes,
             journal_inode: u32_le(raw, 224).filter(|&inode| inode != 0).unwrap_or(8),
@@ -299,7 +304,10 @@ impl Ext4 {
     #[must_use]
     pub fn volume(&self) -> Volume {
         let bytes = self.block_count * self.block_bytes;
-        Volume::residual(FsKind::Ext4, self.volume_offset, bytes, self.block_bytes)
+        Volume {
+            formatted: self.formatted,
+            ..Volume::residual(FsKind::Ext4, self.volume_offset, bytes, self.block_bytes)
+        }
     }
 
     /// The block that group 0 begins with. In blocks of 1 KiB, the boot code has

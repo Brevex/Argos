@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to, unix};
 
 pub mod apfs;
 pub mod btrfs;
@@ -106,6 +106,14 @@ pub struct Volume {
     /// any: they count clusters from behind their tables.
     #[serde(default, skip_serializing_if = "starts_at_once")]
     pub allocation_offset: u64,
+    /// When it was formatted, when it says so. NTFS, ext4 and btrfs do.
+    #[serde(
+        rename = "formatted_unix",
+        with = "unix",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub formatted: Option<SystemTime>,
 }
 
 /// Whether the units of a volume are counted from its start, which a manifest
@@ -142,6 +150,7 @@ impl Volume {
             range: ByteRange::new(start, bytes),
             allocation_bytes,
             allocation_offset: 0,
+            formatted: None,
         }
     }
 }

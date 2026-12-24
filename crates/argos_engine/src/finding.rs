@@ -514,21 +514,21 @@ pub fn unix_seconds(at: SystemTime) -> i64 {
 }
 
 /// A recorded time as [`unix_seconds`] states it.
-mod unix {
+pub(crate) mod unix {
     use std::time::{Duration, SystemTime};
 
     use serde::de::Error;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[expect(clippy::ref_option, reason = "the signature serde calls")]
-    pub(super) fn serialize<S: Serializer>(
+    pub(crate) fn serialize<S: Serializer>(
         at: &Option<SystemTime>,
         out: S,
     ) -> Result<S::Ok, S::Error> {
         at.map(crate::finding::unix_seconds).serialize(out)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         from: D,
     ) -> Result<Option<SystemTime>, D::Error> {
         let Some(seconds) = Option::<i64>::deserialize(from)? else {

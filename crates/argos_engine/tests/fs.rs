@@ -15,17 +15,17 @@ use argos_engine::fixture::images::{Disk, photo_jpeg};
 use argos_engine::fixture::volumes::{
     APFS_BLOCK, APFS_CREATED, APFS_DATA_AT, APFS_VOLUME, APFS_WRITTEN, ApfsContainer, ApfsExtent,
     ApfsFile, BTRFS_CHUNK_TREE_AT, BTRFS_CREATED, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES,
-    BTRFS_MIRRORED, BTRFS_NODE, BTRFS_SECTOR, BTRFS_STRIPED, BTRFS_SUPERBLOCK_AT, BTRFS_SYSTEM,
-    BTRFS_TREES_AT, BTRFS_TWICE, BTRFS_WRITTEN, BtrfsExtent, BtrfsFile, BtrfsVolume,
+    BTRFS_FORMATTED, BTRFS_MIRRORED, BTRFS_NODE, BTRFS_SECTOR, BTRFS_STRIPED, BTRFS_SUPERBLOCK_AT,
+    BTRFS_SYSTEM, BTRFS_TREES_AT, BTRFS_TWICE, BTRFS_WRITTEN, BtrfsExtent, BtrfsFile, BtrfsVolume,
     EXFAT_TABLE_AT, EXT4_BITMAP, EXT4_BLOCK, EXT4_FILE, EXT4_FILE_AT, EXT4_FILE_DELETED_AT,
-    EXT4_FILE_WRITTEN_AT, EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF, EXT4_ROOT,
-    Ext4Volume, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, Image, NTFS_CLUSTER,
-    NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE, NTFS_RECORD, NTFS_WRITTEN,
-    NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container, apfs_cycle, apfs_reseal,
-    btrfs_cycle, btrfs_reseal, btrfs_volume, exfat_checksum, ext4_directory, ext4_in_use,
-    ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, mbr_with, ntfs_folder,
-    ntfs_indx, ntfs_name, ntfs_reference, ntfs_volume, truncated, usn_deletion, with_u16_le,
-    with_u32_le, zero_filled,
+    EXT4_FILE_WRITTEN_AT, EXT4_FORMATTED, EXT4_GROUP, EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS, EXT4_LEAF,
+    EXT4_ROOT, Ext4Volume, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, Image,
+    NTFS_CLUSTER, NTFS_CREATED, NTFS_DELETED, NTFS_FILE, NTFS_FILE_AT, NTFS_HOLE, NTFS_RECORD,
+    NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container, apfs_cycle,
+    apfs_reseal, btrfs_cycle, btrfs_reseal, btrfs_volume, exfat_checksum, ext4_directory,
+    ext4_in_use, ext4_superblock, ext4_volume, ext4_volume_with_journal, gpt_image, mbr, mbr_with,
+    ntfs_folder, ntfs_indx, ntfs_name, ntfs_reference, ntfs_volume, truncated, usn_deletion,
+    with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
@@ -5835,6 +5835,7 @@ fn a_btrfs_volume_without_a_superblock_is_put_together_from_its_tree_blocks() {
             range: ByteRange::new(start, bytes as u64),
             allocation_bytes: BTRFS_SECTOR as u64,
             allocation_offset: 0,
+            formatted: Some(UNIX_EPOCH + Duration::from_secs(BTRFS_FORMATTED)),
         };
         assert_eq!(*volume, expected, "without {lost:?}");
         let deleted = ("gone.jpg", place(0), Confidence::FsMetadata);
@@ -6200,6 +6201,50 @@ fn assert_existing(mut found: Vec<KnownFile>, image: &[u8], files: &[FilePlan], 
 }
 
 /// When another took its place, these are the files that it lost.
+#[test]
+fn a_volume_says_when_it_was_formatted() {
+    let at = |seconds| Some(UNIX_EPOCH + Duration::from_secs(seconds));
+
+    let image = NtfsVolume::new(NTFS_VOLUME).into_bytes();
+    let ntfs = Ntfs::locate(&mut Cursor::new(&image), ByteOffset::new(0));
+    // NTFS counts from 1601.
+    let made = NTFS_CREATED / 10_000_000 - 11_644_473_600;
+    assert_eq!(ntfs.expect("an NTFS volume").volume().formatted, at(made));
+
+    // Every copy of a superblock of ext4 says it. The bits from the 33rd on are
+    // in a field of their own, and none is set before 2106.
+    let formatted = EXT4_FORMATTED.into();
+    for (high, expected) in [(0, at(formatted)), (1, at(formatted + (1 << 32)))] {
+        let mut superblock = ext4_superblock(256);
+        superblock[630] = high;
+        let ext4 = Ext4::from_superblock(&superblock, EXT4_ANCHOR);
+        assert_eq!(ext4.expect("a superblock").volume().formatted, expected);
+    }
+    // Older programs left the field empty.
+    let superblock = with_u32_le(&ext4_superblock(256), 264, 0);
+    let ext4 = Ext4::from_superblock(&superblock, EXT4_ANCHOR);
+    assert_eq!(ext4.expect("a superblock").volume().formatted, None);
+
+    // The tree of roots has more than one leaf.
+    let (mut volume, [file]) = btrfs_with(["shot.jpg"]);
+    for tree in iter::once(BTRFS_FILES).chain(256..267) {
+        volume.write(tree, &[&[&file]]);
+    }
+    volume.commit();
+    volume.commit();
+    let last = *volume.blocks().last().expect("the last tree of roots");
+    let mut image = volume.into_bytes();
+    let formatted = |image: &[u8]| {
+        let fs = Btrfs::locate(&mut Cursor::new(image), BTRFS_ANCHOR, &[]);
+        fs.expect("a btrfs volume").volume().formatted
+    };
+    assert_eq!(formatted(&image), at(BTRFS_FORMATTED));
+    image[last..last + BTRFS_NODE].fill(0);
+    assert_eq!(formatted(&image), at(BTRFS_FORMATTED), "by the one before");
+    image[BTRFS_TREES_AT..BTRFS_DATA_AT].fill(0);
+    assert_eq!(formatted(&image), None, "no tree of roots is left");
+}
+
 #[test]
 fn a_volume_names_the_files_it_has_and_says_where_they_lie() {
     // Each lies where every system here can have a file. That of the second is

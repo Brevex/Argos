@@ -32,7 +32,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::{
     Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
@@ -93,6 +93,11 @@ const CHUNK_TREE: u64 = 3;
 const DEVICE_TREE: u64 = 4;
 const FS_TREE: u64 = 5;
 const SUBVOLUMES: RangeInclusive<u64> = 256..=u64::MAX - 255;
+
+/// The folder in the tree of roots, whose only entry is the tree that is mounted.
+/// It is made with the volume, and nothing writes its inode again
+/// (`BTRFS_ROOT_TREE_DIR_OBJECTID`).
+const ROOT_TREE_FOLDER: u64 = 6;
 
 /// The kinds of file extent that hold content. The third is space allotted and
 /// not written yet.
@@ -553,6 +558,7 @@ pub struct Btrfs {
     /// By address, each with the first generation known to have it. Those that
     /// were given up are among them.
     chunks: Vec<(Chunk, u64)>,
+    formatted: Option<SystemTime>,
 }
 
 impl Btrfs {
@@ -598,6 +604,7 @@ impl Btrfs {
             device: head.device,
             roots: iter::once(head.root).chain(head.backups).collect(),
             chunks: Vec::new(),
+            formatted: None,
         };
         let mut map = Map::default();
         let mut waiting = head.chunks;
@@ -615,6 +622,7 @@ impl Btrfs {
             map.add(leaf);
         });
         volume.chunks = map.into_chunks(head.devices);
+        volume.formatted = volume.made(src);
         Some(volume)
     }
 
@@ -657,6 +665,7 @@ impl Btrfs {
             device: 0,
             roots: Vec::new(),
             chunks: Vec::new(),
+            formatted: None,
         };
         let mut map = Map::default();
         let maps = volume.own(blocks, CHUNK_TREE..=DEVICE_TREE);
@@ -674,7 +683,24 @@ impl Btrfs {
         let stated = devices.get(&device).map(|(_, bytes)| *bytes);
         volume.range = ByteRange::new(start, stated.or(ends.max()).unwrap_or(0));
         volume.roots = volume.last_roots(src, blocks);
+        volume.formatted = volume.made(src);
         Some(volume)
+    }
+
+    /// When the volume was formatted, by the last tree of roots that says it.
+    fn made<R: Read + Seek>(&self, src: &mut R) -> Option<SystemTime> {
+        let mut seen = BTreeSet::new();
+        self.roots.iter().find_map(|root| {
+            let mut made = None;
+            self.follow(src, *root, &mut seen, |block, waiting| {
+                waiting.extend(block.children());
+                let folder = block
+                    .items()
+                    .find(|item| (item.number, item.kind) == (ROOT_TREE_FOLDER, KEY_INODE_ITEM));
+                made = made.or_else(|| u64_le(folder?.data, 136));
+            });
+            made.and_then(|made| unix_time(Duration::from_secs(made)))
+        })
     }
 
     /// The device that `blocks` lie on, and where the volume begins there: so that
@@ -779,7 +805,10 @@ impl Btrfs {
     #[must_use]
     pub fn volume(&self) -> Volume {
         let ByteRange { start, len } = self.range;
-        Volume::residual(FsKind::Btrfs, start, len, self.sector_bytes)
+        Volume {
+            formatted: self.formatted,
+            ..Volume::residual(FsKind::Btrfs, start, len, self.sector_bytes)
+        }
     }
 
     /// The chunks that had the `len` bytes at `address`, each with the first

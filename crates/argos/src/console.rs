@@ -758,15 +758,18 @@ fn volumes(volumes: &[Volume]) {
         line("", format_args!("{count} {kind}"));
     }
     for volume in volumes.iter().take(LISTED_BY_DEFAULT) {
+        let formatted = volume.formatted.map(unix_seconds).map(day);
+        let formatted = formatted.map(|day| format!(", formatted {day}"));
         line(
             "",
             format_args!(
-                "{:<6} {:<8} at {}, {} bytes, {} per allocation unit",
+                "{:<6} {:<8} at {}, {} bytes, {} per allocation unit{}",
                 volume.kind,
                 volume.origin,
                 volume.range.start,
                 volume.range.len,
-                volume.allocation_bytes
+                volume.allocation_bytes,
+                formatted.unwrap_or_default()
             ),
         );
     }
@@ -774,7 +777,7 @@ fn volumes(volumes: &[Volume]) {
         line(
             "",
             format_args!(
-                "… and {} more anchors, all in the manifest",
+                "… and {} more, all in the manifest",
                 volumes.len() - LISTED_BY_DEFAULT
             ),
         );

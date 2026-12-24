@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
 use argos_engine::carve::{self, Scratch, Verdict};
@@ -1323,6 +1324,33 @@ fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
         assert_eq!(artifacts[0].finding.name, None, "nobody lost it");
         assert_eq!(report.lost_files, []);
     }
+}
+
+/// By an old copy of a superblock everything lay where the volume of today has it.
+/// Read as another volume, it would have lost the files of that one.
+#[test]
+fn what_is_left_of_a_format_of_the_same_size_is_no_volume_of_its_own() {
+    let block = volumes::EXT4_BLOCK;
+    let group = volumes::EXT4_GROUP * block;
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let file = volumes::FilePlan::new("kept.jpg", 100 * block, picture.len());
+    let mut volume = volumes::Ext4Volume::new(2 * group);
+    volume.add(volumes::EXT4_ROOT, &file.with_content(picture.clone()));
+    let copy = group + block;
+    let mut image = volumes::with_u32_le(&volume.into_bytes(), copy + 264, 1_230_076_800);
+    image[copy + 104..][..16].fill(7);
+
+    let (artifacts, report) = scan(&image);
+
+    let [volume] = &*report.volumes else {
+        panic!("one volume, not {:?}", report.volumes)
+    };
+    let formatted = Duration::from_secs(volumes::EXT4_FORMATTED.into());
+    assert_eq!(volume.formatted, Some(UNIX_EPOCH + formatted));
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    assert_eq!(artifacts[0].bytes, picture);
+    assert_eq!(artifacts[0].finding.name, None, "nobody lost it");
+    assert_eq!(report.lost_files, []);
 }
 
 /// Whatever system it was, a volume that another took the place of still says

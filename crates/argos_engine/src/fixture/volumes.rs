@@ -1252,6 +1252,9 @@ fn ext4_journal_tree() -> Vec<u8> {
     ext4_extent_node(&[(EXT4_JOURNAL, EXT4_JOURNAL_BLOCKS)])
 }
 
+/// When the volumes of ext4 fixtures were formatted, in Unix seconds.
+pub const EXT4_FORMATTED: u32 = 1_590_000_000;
+
 /// An ext4 superblock describing a `blocks`-block filesystem.
 #[must_use]
 pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
@@ -1271,6 +1274,7 @@ pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
     sb[96..100].copy_from_slice(&0x80_u32.to_le_bytes()); // counts of 64 bits
     sb[224..228].copy_from_slice(&8_u32.to_le_bytes()); // journal inode
     sb[254..256].copy_from_slice(&64_u16.to_le_bytes()); // bytes per descriptor
+    sb[264..268].copy_from_slice(&EXT4_FORMATTED.to_le_bytes());
     let journal = ext4_journal_tree();
     sb[268..268 + journal.len()].copy_from_slice(&journal);
     let journal_bytes = (EXT4_JOURNAL_BLOCKS * EXT4_BLOCK) as u32;
@@ -2749,7 +2753,9 @@ pub const BTRFS_CHUNK_TREE_AT: usize = 0x2_0000;
 /// First offset the content of a file may have.
 pub const BTRFS_DATA_AT: usize = 0xC_0000;
 
-/// When the files of the fixtures were made and written, in Unix seconds.
+/// When the volumes of the fixtures were formatted, and their files made and
+/// written, in Unix seconds.
+pub const BTRFS_FORMATTED: u64 = 1_699_999_000;
 pub const BTRFS_CREATED: u64 = 1_700_000_000;
 pub const BTRFS_WRITTEN: u64 = 1_700_000_500;
 
@@ -3242,7 +3248,12 @@ impl BtrfsVolume {
                 put(&mut item, 216, &u32::to_le_bytes(references));
                 ((number, 132, 0), item)
             });
-        let roots: Vec<BtrfsItem> = roots.collect();
+        let mut roots: Vec<BtrfsItem> = roots.collect();
+        // The folder in this tree, which the format makes.
+        let mut folder = vec![0; 160];
+        put(&mut folder, 136, &BTRFS_FORMATTED.to_le_bytes());
+        roots.push(((6, 1, 0), folder));
+        roots.sort_unstable_by_key(|(key, _)| *key);
         let leaves: Vec<BtrfsLeaf> = roots
             .chunks(ROOTS)
             .map(|items| {

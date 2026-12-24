@@ -637,6 +637,34 @@ fn what_did_not_come_back_is_listed_the_most_bytes_first() {
     }
 }
 
+/// What a disk was formatted with and when says between which two formats a
+/// picture was lost.
+#[test]
+fn report_says_when_each_volume_was_formatted() {
+    let (_case, session) = scanned(&[]);
+    let mut manifest = manifest_of(&session);
+    manifest["volumes"] = json!([
+        { "kind": "ext4", "origin": "current", "offset": 1 << 20, "length": 500_000_000_000_u64,
+          "allocation_bytes": 4096, "formatted_unix": 1_577_880_000 },
+        { "kind": "ntfs", "origin": "residual", "offset": 1 << 20, "length": 400_000_000_000_u64,
+          "allocation_bytes": 4096, "formatted_unix": 1_230_076_800 },
+        { "kind": "fat32", "origin": "residual", "offset": 1 << 20, "length": 300_000_000_000_u64,
+          "allocation_bytes": 32_768 },
+    ]);
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+
+    let (printed, _) = run(argos("report").arg(&session));
+
+    for line in [
+        "ext4   current  at 1048576, 500000000000 bytes, 4096 per allocation unit, formatted 2020-01-01",
+        "ntfs   residual at 1048576, 400000000000 bytes, 4096 per allocation unit, formatted 2008-12-24",
+        "fat32  residual at 1048576, 300000000000 bytes, 32768 per allocation unit",
+    ] {
+        let is_there = printed.lines().any(|printed| printed.trim() == line);
+        assert!(is_there, "no {line:?} in:\n{printed}");
+    }
+}
+
 /// A photograph is told by the folder it was in and the day it went, long before
 /// anybody opens it.
 #[test]
