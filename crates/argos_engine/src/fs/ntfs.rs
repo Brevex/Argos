@@ -31,7 +31,7 @@ use super::{
     DeletedFile, Files, FsKind, MAX_FILES, MAX_HELD, Origin, Pieces, SECTOR, Volume, append, array,
     each_once, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Timestamps, unix_seconds};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -58,10 +58,20 @@ const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
 /// Name of the stream that is a file's content.
 const CONTENT: &str = "";
 
-/// Number of the record of the `$MFT` itself, and of the first that is not one
-/// of the files the system keeps for itself.
+/// Numbers of the record of the `$MFT` itself, of that of the file that keeps
+/// the bad clusters, and of the first that is not one of the files the system
+/// keeps for itself.
 const TABLE_RECORD: u64 = 0;
+const BAD_CLUSTERS_RECORD: u64 = 8;
 const FIRST_FILE: u64 = 24;
+
+/// Names of the first two files: the `$MFT` and the copy of its beginning.
+const TABLE_FILE: &str = "$MFT";
+const MIRROR_FILE: &str = "$MFTMirr";
+
+/// The stream of [`BAD_CLUSTERS_RECORD`] that is as long as the volume. Each
+/// cluster that is not bad is a hole in it.
+const BAD_CLUSTERS_STREAM: &str = "$Bad";
 
 /// The file whose stream [`JOURNAL_STREAM`] is the change journal.
 const JOURNAL_FILE: &str = "$UsnJrnl";
@@ -89,6 +99,11 @@ const MAX_RECORD_BYTES: u64 = 4096;
 /// Longest name of a file, in UTF-16 units.
 const MAX_NAME_CHARS: usize = 255;
 
+/// Most places of a volume that are tried for a table without a boot sector
+/// (`A-BOUNDED-ALLOC`). A disk has had few volumes, and each is tried twice for
+/// every copy of the first record of its table.
+const MAX_TRIED: usize = 256;
+
 /// Most of a change journal that is read, from its end.
 ///
 /// Windows keeps tens of megabytes and trims the front. The newest entries,
@@ -115,6 +130,9 @@ pub struct Ntfs {
     tables: [u64; 2],
     /// Where the `$MFT` lies.
     mft: Vec<ByteRange>,
+    /// When the volume was formatted, which is when its `$MFT` was made. That
+    /// is known when the place of the table is.
+    formatted: Option<SystemTime>,
     /// When the file of each record was made, once the table was read.
     made: Vec<Option<SystemTime>>,
 }
@@ -136,14 +154,11 @@ impl Ntfs {
             count @ 0..=128 => cluster_bytes.checked_mul(count.into())?,
             power => two_to_minus(power)?,
         };
-        for (bytes, most) in [
-            (sector_bytes, 4096),
-            (cluster_bytes, MAX_CLUSTER_BYTES),
-            (record_bytes, MAX_RECORD_BYTES),
-        ] {
-            if !(SECTOR as u64..=most).contains(&bytes) || !bytes.is_power_of_two() {
-                return None;
-            }
+        let is_one = is_unit(sector_bytes, 4096)
+            && is_unit(cluster_bytes, MAX_CLUSTER_BYTES)
+            && is_unit(record_bytes, MAX_RECORD_BYTES);
+        if !is_one {
+            return None;
         }
         Some(Self {
             start,
@@ -152,6 +167,7 @@ impl Ntfs {
             record_bytes: usize::try_from(record_bytes).ok()?,
             tables: [u64_le(sector, 48)?, u64_le(sector, 56)?],
             mft: Vec::new(),
+            formatted: None,
             made: Vec::new(),
         })
     }
@@ -182,6 +198,85 @@ impl Ntfs {
             .find_map(|volume| volume.with_table(src))
     }
 
+    /// The volumes that have lost both of their boot sectors, by the first record
+    /// of their tables. `places` are where the sweep found such a record, and
+    /// `known` the volumes that still have a boot sector.
+    ///
+    /// The record says which cluster of its volume it is in and how large one
+    /// is, and so where the volume begins. But the mirror has a copy of it, and
+    /// the snapshots of a volume keep former blocks. So each is tried as the
+    /// first of the table and as that of the mirror, and counts when records of
+    /// files are where the table then has them. All that one format made have
+    /// one time. Of these the reading with most of such records is the volume,
+    /// and none is when one of `known` has that time.
+    pub fn from_tables<R: Read + Seek>(
+        src: &mut R,
+        places: &[ByteOffset],
+        known: &[&Self],
+    ) -> Vec<Self> {
+        let tables: Spans = known.iter().flat_map(|volume| volume.records()).collect();
+        let mut found: Vec<(usize, Self)> = Vec::new();
+        let mut left = MAX_TRIED;
+        for &at in places.iter().filter(|at| !tables.has(at.get())) {
+            let Some(layout) = Self::from_first_records(src, at) else {
+                continue;
+            };
+            if known.iter().any(|known| layout.is_of_format(known)) {
+                continue;
+            }
+            for table in layout.tables {
+                let volume = layout.with_cluster_at(table, at);
+                let Some(volume) = volume.filter(|_| left > 0) else {
+                    continue;
+                };
+                left -= 1;
+                let Some(volume) = volume.with_table(src) else {
+                    continue;
+                };
+                let records = volume.count_records(src);
+                let mut others = found.iter_mut();
+                match others.find(|(_, other)| volume.is_of_format(other)) {
+                    Some(best) if best.0 < records => *best = (records, volume),
+                    None if records > 0 => found.push((records, volume)),
+                    _ => {}
+                }
+            }
+        }
+        let volumes = found.into_iter().map(|(_, volume)| volume);
+        let volumes = volumes.map(|volume| Self {
+            bytes: volume.measure(src),
+            ..volume
+        });
+        volumes.collect()
+    }
+
+    /// What the first two records of an `$MFT`, or a copy of them, say of their
+    /// volume when they lie at `at`. Where it begins is not among that.
+    fn from_first_records<R: Read + Seek>(src: &mut R, at: ByteOffset) -> Option<Self> {
+        let mut raw = Vec::new();
+        append(src, at.get(), 2 * MAX_RECORD_BYTES, &mut raw);
+        let record_bytes = record_len(&raw)?;
+        let mut records = raw
+            .chunks_mut(record_bytes)
+            .map(|record| Record::parse(record, at.get(), CONTENT));
+        let first = records.next()?.filter(Record::is_table)?;
+        let second = records.next()?;
+        let second = second.filter(|record| record.is_called(MIRROR_FILE));
+        let stated = first.cluster_bytes();
+        let table = first.first_cluster()?;
+        let mirror = second.as_ref().and_then(Record::first_cluster);
+        Some(Self {
+            start: at,
+            bytes: 0,
+            cluster_bytes: stated.or_else(|| second.as_ref()?.cluster_bytes())?,
+            record_bytes,
+            tables: [table, mirror.unwrap_or(table)],
+            mft: Vec::new(),
+            formatted: first.timestamps.created,
+            made: Vec::new(),
+        })
+    }
+
     /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
@@ -204,6 +299,7 @@ impl Ntfs {
                 continue;
             };
             is_there = true;
+            self.formatted = mft.timestamps.created;
             // The run list of a table in many pieces goes on in records that
             // its first pieces hold.
             let parts = mem::take(&mut mft.parts);
@@ -219,8 +315,58 @@ impl Ntfs {
                 return Some(self);
             }
             self.mft.clear();
+            self.formatted = None;
         }
         is_there.then_some(self)
+    }
+
+    /// Whether one format made both, by the time of it. Where the table lies says
+    /// nothing: whoever resizes a volume can move it, and leaves the former one.
+    fn is_of_format(&self, other: &Self) -> bool {
+        let made = |volume: &Self| (volume.formatted, volume.cluster_bytes);
+        self.formatted.is_some() && made(self) == made(other)
+    }
+
+    /// How many records of files are where the table has them, of a sample of
+    /// those.
+    fn count_records<R: Read + Seek>(&self, src: &mut R) -> usize {
+        /// A table of which a tenth is left has some of them.
+        const SAMPLE: u64 = 64;
+
+        let table: u64 = self.mft.iter().map(|extent| extent.len).sum();
+        let records = table / self.record_bytes as u64;
+        let step = records.saturating_sub(FIRST_FILE).div_ceil(SAMPLE).max(1);
+        let step = usize::try_from(step).unwrap_or(usize::MAX);
+        let is_there = |number: &u64| {
+            let at = self.record_offset(*number);
+            let record = at.and_then(|at| self.read_record(src, at, CONTENT));
+            record.is_some_and(|record| record.is_at(*number))
+        };
+        (FIRST_FILE..records).step_by(step).filter(is_there).count()
+    }
+
+    /// Bytes of the clusters it has. One of its files is as long as all of them.
+    /// When its record is gone, they reach as far as the table does.
+    fn measure<R: Read + Seek>(&self, src: &mut R) -> u64 {
+        let at = self.record_offset(BAD_CLUSTERS_RECORD);
+        let record = at.and_then(|at| self.read_record(src, at, BAD_CLUSTERS_STREAM));
+        let clusters = match record.map(|record| record.content) {
+            Some(Content::Clusters(stream)) => stream.covers.end,
+            _ => 0,
+        };
+        let table = self.mft.iter().map(|extent| extent.end_saturating());
+        let table = table.max().unwrap_or(self.start).get() - self.start.get();
+        clusters.saturating_mul(self.cluster_bytes).max(table)
+    }
+
+    /// The volume where it begins so that `cluster` lies at `at`.
+    fn with_cluster_at(&self, cluster: u64, at: ByteOffset) -> Option<Self> {
+        let before = cluster.checked_mul(self.cluster_bytes)?;
+        let start = ByteOffset::new(at.get().checked_sub(before)?);
+        Some(Self {
+            start,
+            ..self.clone()
+        })
     }
 
     /// Where `cluster` begins on the medium.
@@ -377,7 +523,7 @@ impl Ntfs {
             };
             // Where a later volume has written its own table, its records lie,
             // and those state other numbers.
-            if record.base.is_some() || ![0, own].contains(&record.number) {
+            if record.base.is_some() || !record.is_at(own) {
                 return true;
             }
             // Without the rest of its run list, a file comes back cut short,
@@ -402,7 +548,7 @@ impl Ntfs {
     pub fn change_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<UsnDeletion> {
         let mut journal = Vec::new();
         self.each_file(src, JOURNAL_STREAM, |_, record| {
-            let is_journal = record.name.is_some_and(|name| name.name == JOURNAL_FILE);
+            let is_journal = record.is_called(JOURNAL_FILE);
             if is_journal && let Content::Clusters(stream) = record.content {
                 // Its front is a hole, because Windows trims the oldest events.
                 let pieces = stream.pieces(self, stream.readable(self)).into_iter();
@@ -413,6 +559,19 @@ impl Ntfs {
         let journal = each_once(src, journal);
         usn_deletions(&read_tail(src, &journal))
     }
+}
+
+/// Whether a sector, a cluster or a record can have `bytes`, when `most` is the
+/// largest.
+fn is_unit(bytes: u64, most: u64) -> bool {
+    (SECTOR as u64..=most).contains(&bytes) && bytes.is_power_of_two()
+}
+
+/// The number that a record with its update sequence at `sequence_at` states for
+/// itself; zero when it states none.
+fn stated_number(record: &[u8], sequence_at: usize) -> u64 {
+    let number = u32_le(record, RECORD_NUMBER_AT).filter(|_| sequence_at > RECORD_NUMBER_AT);
+    number.unwrap_or(0).into()
 }
 
 /// The power of two that a boot sector states as how far below 256 it is, for
@@ -522,9 +681,14 @@ impl Orphan {
         self.record.size()
     }
 
-    /// Where the content lies if the file was one of `volume`.
+    /// Where the content lies if the file was one of `volume`: nowhere when the
+    /// record says that its clusters have another size.
     #[must_use]
     pub fn extents(&self, volume: &Ntfs) -> Vec<ByteRange> {
+        let stated = self.record.cluster_bytes();
+        if stated.is_some_and(|bytes| bytes != volume.cluster_bytes) {
+            return Vec::new();
+        }
         self.record.extents(volume)
     }
 
@@ -617,6 +781,17 @@ pub fn record_len(raw: &[u8]) -> Option<usize> {
     let (_, sectors) = verify_fixups(raw)?;
     let len = sectors * SECTOR;
     (len.is_power_of_two() && len as u64 <= MAX_RECORD_BYTES).then_some(len)
+}
+
+/// Whether `record` is the first of an `$MFT`, or a copy of that.
+///
+/// The sweep asks it of every record on the medium. The number that nearly all
+/// of them state is enough to say no.
+pub(super) fn is_table(record: &[u8]) -> bool {
+    let sequence_at = u16_le(record, 4).map_or(0, usize::from);
+    let is_first = stated_number(record, sequence_at) == TABLE_RECORD;
+    let read = || Record::parse(&mut record.to_vec(), 0, CONTENT);
+    is_first && read().is_some_and(|record| record.is_table())
 }
 
 /// Whether `raw` begins with a directory index buffer.
@@ -822,6 +997,8 @@ struct Stream {
     written: u64,
     /// How many clusters are compressed as one, when they are.
     unit: Option<u64>,
+    /// Bytes of a cluster, as the bytes allotted to all of the value say.
+    cluster_bytes: Option<u64>,
 }
 
 /// One entry of a run list, in the volume's own cluster units.
@@ -892,12 +1069,11 @@ impl Record {
         let raw = raw.get(..used)?;
         let flags = u16_le(raw, 22)?;
         let base = u64_le(raw, 32)?;
-        let number = u32_le(raw, RECORD_NUMBER_AT).filter(|_| sequence_at > RECORD_NUMBER_AT);
         let mut record = Self {
             is_deleted: flags & 0x01 == 0,
             is_folder: flags & 0x02 != 0,
             position,
-            number: number.unwrap_or(0).into(),
+            number: stated_number(raw, sequence_at),
             base: (base != 0).then(|| record_number(base)),
             name: None,
             timestamps: Timestamps::default(),
@@ -949,6 +1125,13 @@ impl Record {
         {
             record.timestamps = name.timestamps;
         }
+        // Of a value in several records the first says how much all of it has,
+        // and only its own clusters.
+        if (record.base.is_some() || record.parts.len() > 1)
+            && let Content::Clusters(stream) = &mut record.content
+        {
+            stream.cluster_bytes = None;
+        }
         Some(record)
     }
 
@@ -977,6 +1160,36 @@ impl Record {
     const fn is_of_a_file(&self) -> bool {
         let says_something = self.name.is_some() || !matches!(self.content, Content::None);
         says_something && !self.is_folder && self.base.is_none()
+    }
+
+    /// Whether it is that of the `$MFT`, which is the first in it.
+    fn is_table(&self) -> bool {
+        self.is_at(TABLE_RECORD) && self.base.is_none() && self.is_called(TABLE_FILE)
+    }
+
+    /// Whether it can be the one numbered `number`. Many state no number.
+    fn is_at(&self, number: u64) -> bool {
+        [0, number].contains(&self.number)
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        self.name.as_ref().is_some_and(|held| held.name == name)
+    }
+
+    /// The cluster that the content begins in.
+    fn first_cluster(&self) -> Option<u64> {
+        match &self.content {
+            Content::Clusters(stream) => stream.runs.first()?.lcn,
+            Content::None | Content::Resident(_) => None,
+        }
+    }
+
+    /// Bytes of a cluster of its volume, when the record says it.
+    fn cluster_bytes(&self) -> Option<u64> {
+        match &self.content {
+            Content::Clusters(stream) => stream.cluster_bytes,
+            Content::None | Content::Resident(_) => None,
+        }
     }
 
     /// Whether the name is that of a picture.
@@ -1136,12 +1349,17 @@ impl<'a> Attribute<'a> {
         // The lower half of the flags says how it is compressed, and the unit is
         // given as a power of two.
         let unit = 1_u64.checked_shl(u16_le(self.0, 34)?.into());
+        let allotted = u64_le(self.0, 40)?;
+        let cluster_bytes = allotted.checked_div(end).filter(|bytes| {
+            first == 0 && bytes * end == allotted && is_unit(*bytes, MAX_CLUSTER_BYTES)
+        });
         Some(Stream {
             runs,
             covers: first..end,
             size: u64_le(self.0, 48)?,
             written: u64_le(self.0, 56)?,
             unit: unit.filter(|_| self.0[12] != 0),
+            cluster_bytes,
         })
     }
 }

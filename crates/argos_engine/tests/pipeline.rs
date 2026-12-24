@@ -536,17 +536,19 @@ fn a_camera_file_from_before_a_format_is_told_by_its_last_image() {
 
 #[test]
 fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
-    // A format left the record and no boot sector. The clusters cannot be
-    // placed, but the record still says which file it was, how large and when.
+    // A format left the record, and neither a boot sector nor the records that
+    // say where the table was. The clusters cannot be placed, but the record
+    // still says which file it was, how large and when.
     let jpeg = images::Jpeg::new().with_entropy_bytes(4096).build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg);
     let mut image = volumes::ntfs_volume(CHUNK * 6, &file);
-    // Neither boot sector: with one of the two the volume could still be
-    // placed.
-    let sector = volumes::SECTOR;
-    image[..sector].fill(0);
-    let end = image.len() - sector;
-    image[end..].fill(0);
+    // With any one of the four the volume could still be placed.
+    let cluster = volumes::NTFS_CLUSTER;
+    let end = image.len();
+    for gone in [0..volumes::SECTOR, 4 * cluster..5 * cluster] {
+        image[gone].fill(0);
+    }
+    image[end - 2 * cluster..].fill(0);
 
     let (_, report) = scan(&image);
 
@@ -775,6 +777,74 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
             assert_eq!(artifacts[0].finding.declared_size, Some(len as u64));
             assert_eq!(artifacts[0].bytes, content[..kept * cluster]);
         }
+    }
+}
+
+/// A format of another system writes over both boot sectors. What the table says
+/// is then as good as before.
+#[test]
+fn a_volume_without_a_boot_sector_has_lost_its_files() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0006);
+    let half = (photo.len() / 2).next_multiple_of(cluster);
+    let parts = [(60 * cluster, half), (30 * cluster, photo.len() - half)];
+    let file = volumes::FilePlan::fragmented("holiday.jpg", &parts).with_content(photo.clone());
+    let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
+    let record = volume.hold(volumes::NtfsRecord::live("holiday.jpg"), &file);
+    volume.add(record);
+    let mut image = volume.into_bytes();
+    let end = image.len() - volumes::SECTOR;
+    image[..volumes::SECTOR].fill(0);
+    image[end..].fill(0);
+
+    let (artifacts, report) = scan(&image);
+
+    let whole = ByteRange::new(ByteOffset::new(0), image.len() as u64);
+    let listed = report.volumes.iter();
+    let listed: Vec<_> = listed.map(|volume| (volume.origin, volume.range)).collect();
+    assert_eq!(listed, [(Origin::Residual, whole)]);
+    assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+    assert_eq!(artifacts[0].finding.name.as_deref(), Some("holiday.jpg"));
+    assert_eq!(artifacts[0].bytes, photo);
+    assert_eq!(report.lost_files, []);
+}
+
+/// The range of a scan can have the copy of a boot sector or of a superblock,
+/// and not the first one, which is what says that a volume is of today.
+#[test]
+fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
+    let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
+    let plan = |at| {
+        let file = volumes::FilePlan::new("kept.jpg", at, picture.len());
+        file.with_content(picture.clone())
+    };
+    let cluster = volumes::NTFS_CLUSTER;
+    let mut ntfs = volumes::NtfsVolume::new(8 * CHUNK);
+    let record = ntfs.hold(volumes::NtfsRecord::live("kept.jpg"), &plan(80 * cluster));
+    ntfs.add(record);
+    let ntfs = ntfs.into_bytes();
+    let group = volumes::EXT4_GROUP * volumes::EXT4_BLOCK;
+    let mut ext4 = volumes::Ext4Volume::new(2 * group);
+    ext4.add(volumes::EXT4_ROOT, &plan(group + group / 2));
+    let ext4 = ext4.into_bytes();
+
+    for (image, range) in [
+        // Without either boot sector, and with the second.
+        (&ntfs, volumes::SECTOR..ntfs.len() - volumes::SECTOR),
+        (&ntfs, 40 * cluster..ntfs.len()),
+        (&ext4, group..ext4.len()),
+    ] {
+        let [start, end] = [range.start, range.end].map(|at| ByteOffset::new(at as u64));
+        let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+        let config = builder.range(start..end).build();
+        let (artifacts, report) = scan_with(image, config.expect("valid configuration"));
+
+        let origins = report.volumes.iter().map(|volume| volume.origin);
+        assert_eq!(origins.collect::<Vec<_>>(), [Origin::Current]);
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        assert_eq!(artifacts[0].bytes, picture);
+        assert_eq!(artifacts[0].finding.name, None, "nobody lost it");
+        assert_eq!(report.lost_files, []);
     }
 }
 
@@ -1615,13 +1685,13 @@ fn the_balance_says_what_every_byte_of_the_medium_is() {
 
     assert_eq!(artifacts.len(), 1, "{artifacts:?}");
     let block = BLOCK as u64;
-    // The records of four files, the copy of the first ones, a bit for each of
+    // The records of five files, the copy of the first ones, a bit for each of
     // the 32 clusters, and the file.
-    let in_use = 4 * volumes::NTFS_RECORD as u64 + block + 32 / 8 + 3 * block;
+    let in_use = 5 * volumes::NTFS_RECORD as u64 + block + 32 / 8 + 3 * block;
     // The partition table is not blank, and of the volume neither are the two
     // boot sectors, the list of clusters, the copy of the first records, the
-    // file and three clusters with records.
-    let blank = (16 - 1) + (32 - 2 - 1 - 1 - 3 - 3) + 16;
+    // file and four clusters with records.
+    let blank = (16 - 1) + (32 - 2 - 1 - 1 - 3 - 4) + 16;
     let expected = Balance {
         unreadable: CHUNK as u64,
         recovered: 2 * photo.len() as u64,

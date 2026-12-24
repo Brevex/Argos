@@ -124,7 +124,21 @@ fn read_ntfs(medium: &[u8]) {
     assert!(census.seen >= census.valid);
     assert!(census.seen <= medium.len() as u64 / 512);
 
-    let Some(mut volume) = ntfs::Ntfs::locate(src, START) else {
+    // Its table begins in the fifth cluster, and the mirror lies in the last but
+    // one.
+    let cluster = volumes::NTFS_CLUSTER as u64;
+    let mirror = (medium.len() as u64 / cluster).saturating_sub(2);
+    let places = [4, mirror].map(|first| ByteOffset::new(first * cluster));
+    let volume = ntfs::Ntfs::locate(src, START);
+    for known in [Vec::new(), volume.iter().collect()] {
+        let src = &mut Metered::new(medium);
+        for mut volume in ntfs::Ntfs::from_tables(src, &places, &known) {
+            let files = volume.recover_deleted(src, &[], Origin::Residual);
+            check_files(&files, Origin::Residual, medium);
+        }
+    }
+
+    let Some(mut volume) = volume else {
         return;
     };
     let deletions = volume.change_journal(src);
@@ -464,6 +478,7 @@ fn read_residue(medium: &[u8]) {
     found.normalize();
     let sectors = medium.len() / 512;
     assert!(found.anchors.len() <= sectors && found.ntfs_indexes.len() <= sectors);
+    assert!(found.ntfs_tables.len() <= sectors);
 }
 
 #[test]

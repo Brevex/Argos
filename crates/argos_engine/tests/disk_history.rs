@@ -522,10 +522,11 @@ fn what_is_left_of_an_album_after_a_format() {
         floors,
     };
     // A format of ext4 empties the tables that said what its files were, and one
-    // of any system where an earlier volume says how it is laid out.
+    // of any system the only place where FAT32 says how it is laid out.
     let histories = [
         history("NTFS, then NTFS", Ntfs, Ntfs, (0, MIB), [16, 16, 100]),
-        history("NTFS, then ext4", Ntfs, Ext4, (0, MIB), [16, 0, 100]),
+        history("NTFS, then ext4", Ntfs, Ext4, (0, MIB), [16, 16, 100]),
+        history("NTFS, then btrfs", Ntfs, Btrfs, (0, MIB), [16, 16, 100]),
         history("ext4, then NTFS", Ext4, Ntfs, (0, MIB), [16, 16, 100]),
         history("ext4, then ext4", Ext4, Ext4, (0, MIB), [16, 0, 100]),
         history("btrfs, then ext4", Btrfs, Ext4, (0, MIB), [16, 16, 100]),

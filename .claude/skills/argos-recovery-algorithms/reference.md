@@ -54,12 +54,15 @@ Recovers the geometry of filesystems destroyed by re-formatting.
   to the beginning. A format always writes that anchor, over whatever it finds, and leaves what lies
   further on: NTFS writes 8 KiB, `mke2fs` blanks 1 KiB and puts its superblock behind it,
   `mkfs.btrfs` blanks 2 MiB at both ends. A partition table lists what each of its places holds, but
-  what it says of the kind is often wrong, so that is not asked.
+  what it says of the kind is often wrong, so that is not asked. A sweep of a part of the medium can
+  meet a copy of an anchor and not the first one. So the first one of every partition that the part
+  touches is read where it should be, and no volume of today passes for one that is gone.
 - **A volume that has another size now** left a copy of its anchor where it ended before. It is one
   volume, of which nothing is lost. So an ext4 volume with the beginning and the UUID of one of today
   is dropped, and of two NTFS volumes whose table begins at one place the one of today has it.
 - **Output**: the volumes, those of today first, for the readers of stage C, plus the regions that hold
-  NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan.
+  NTFS `FILE` records, recognised by signature *and* a verifying update sequence, for the orphan scan,
+  and those of them that are the first record of an `$MFT`.
   The sectors of FAT32 and exFAT folders are noted as well, and every block that APFS keeps about
   itself, each for the reader of its filesystem.
 
@@ -158,6 +161,24 @@ of the surface has already put it in the manifest.
 - **Finding the volume.** The boot sector has a copy behind the last sector the volume counts, and
   nothing in either says which of the two it is. The volume is the reading that has a file record
   where the `$MFT` or its mirror should begin.
+- **Without a boot sector.** A format of the same partition writes over both of them: `mke2fs` and
+  `mkfs.btrfs` blank the two ends of it. Windows puts the `$MFT` 3 GiB into the volume, where most of
+  it stays.
+  - The first record of the table is number 0, called `$MFT`, and says in which cluster it is. So
+    where it lies, less that many clusters, is where the volume began. The bytes allotted to a value
+    divided by its clusters are the size of one. In a record with a list of attributes the clusters
+    are only those of the first part, so that of the mirror, which is the next one, says it.
+  - The record at hand can also be the copy in the mirror, whose cluster the next record states, or
+    one of a former block, which the snapshots of a volume keep. A copy leads nowhere. So each is
+    read as the first and as that of the mirror, and a volume is a reading by which records of files,
+    number 24 and up, are where the table has them, in a sample of 64.
+  - All that one format made have one creation time, to a ten-millionth of a second. So the readings
+    with one time and cluster size are of one volume, which is the one with most of the records, and
+    there is nothing to look for when a boot sector leads to a table of that time. That holds for a
+    table that was moved, which leaves the former one behind. `mkntfs` counts whole seconds, and of
+    two volumes that it made within one, only one is found this way.
+  - `$BadClus`, number 8, has a stream `$Bad` as long as the volume. Without it, the volume is taken
+    to end where its table does.
 - **The `$MFT`** says in its first record where it lies, and the mirror keeps a copy of that record.
   It grows in pieces. When their list outgrows the record it goes on in others, which the pieces
   known so far hold, so record *n* is wherever those pieces put it and at no fixed distance. A
@@ -203,6 +224,7 @@ of the surface has already put it in the manifest.
     with an image there. An earlier volume can have had the same part of the medium as the one of
     today and have begun elsewhere: Windows XP put the first partition at sector 63, and later ones put
     it at 2,048. So all that it lies in are asked, and the one with most is taken.
+  - A record that says what size its clusters have was in no volume with others.
   - What a record holds itself is there by any volume, and proves none.
   - A picture whose volume stays unknown is a lost file in the manifest, with its runs and without
     extents.

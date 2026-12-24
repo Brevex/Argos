@@ -272,6 +272,8 @@ pub struct NtfsLayout {
     pub record: usize,
     /// Where the `$MFT` lies: runs of a first cluster and a count.
     pub table: Vec<(u64, u64)>,
+    /// When it was formatted, which is when the files of the system were made.
+    pub formatted: u64,
 }
 
 impl Default for NtfsLayout {
@@ -282,6 +284,7 @@ impl Default for NtfsLayout {
             cluster: NTFS_CLUSTER,
             record: NTFS_RECORD,
             table: vec![(4, 8)],
+            formatted: NTFS_CREATED,
         }
     }
 }
@@ -339,14 +342,19 @@ impl NtfsVolume {
             used: BTreeSet::from([0]),
         };
         let mirror = [(volume.mirror(), volume.clusters(mirror_bytes))];
-        let bitmap_bytes = (len / volume.layout.cluster).div_ceil(8);
-        let bitmap = [(Self::BITMAP, volume.clusters(bitmap_bytes))];
-        for (number, name, runs, size) in [
-            (0, "$MFT", table.as_slice(), table_bytes),
-            (1, "$MFTMirr", &mirror, mirror_bytes as u64),
-            (6, "$Bitmap", &bitmap, bitmap_bytes as u64),
+        let counted = (len / volume.layout.cluster) as u64;
+        let bitmap_bytes = counted.div_ceil(8);
+        let bitmap = [(Self::BITMAP, volume.clusters(bitmap_bytes as usize))];
+        let space = counted * volume.layout.cluster as u64;
+        for (number, name, stream, runs, size) in [
+            (0, "$MFT", "", table.as_slice(), table_bytes),
+            (1, "$MFTMirr", "", &mirror, mirror_bytes as u64),
+            (6, "$Bitmap", "", &bitmap, bitmap_bytes),
+            // None of its clusters is bad, so all of them are a hole here.
+            (8, "$BadClus", "$Bad", &[(NTFS_HOLE, counted)], space),
         ] {
-            volume.set(number, NtfsRecord::live(name).stream("", runs, size));
+            let record = NtfsRecord::live(name).created(volume.layout.formatted);
+            volume.set(number, record.stream(stream, runs, size));
         }
         volume
     }
@@ -382,10 +390,11 @@ impl NtfsVolume {
     }
 
     /// Makes `record` the one with this number.
-    pub fn set(&mut self, number: u64, record: NtfsRecord) {
+    pub fn set(&mut self, number: u64, mut record: NtfsRecord) {
         for (first, count) in record.live_runs() {
             self.used.extend(first..first + count);
         }
+        record.cluster = self.layout.cluster;
         let raw = record.into_bytes(number, self.layout.record);
         let at = self.offset_of(number);
         self.bytes[at..at + raw.len()].copy_from_slice(&raw);
@@ -427,9 +436,11 @@ impl NtfsVolume {
             bitmap[cluster as usize / 8] |= 1_u8 << (cluster % 8);
         }
         self.write(Self::BITMAP, &bitmap);
-        let first = self.offset_of(0);
-        let first = self.bytes[first..first + self.layout.record].to_vec();
-        self.write(self.mirror(), &first);
+        // The mirror has the first four records.
+        let table = (0..4).map(|number| self.offset_of(number));
+        let table = table.flat_map(|at| self.bytes[at..at + self.layout.record].to_vec());
+        let table: Vec<u8> = table.collect();
+        self.write(self.mirror(), &table);
 
         // The copy lies behind the sectors that the volume counts.
         let sector = self.layout.sector;
@@ -453,6 +464,7 @@ impl NtfsVolume {
             cluster,
             record,
             ref table,
+            ..
         } = self.layout;
         let mut boot = vec![0; SECTOR];
         boot[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
@@ -495,6 +507,8 @@ pub struct NtfsRecord {
     /// Where the last attribute begins.
     last: usize,
     runs: Vec<(u64, u64)>,
+    /// Bytes of a cluster of the volume it is in.
+    cluster: usize,
 }
 
 impl NtfsRecord {
@@ -535,6 +549,7 @@ impl NtfsRecord {
             attributes: Vec::new(),
             last: 0,
             runs: Vec::new(),
+            cluster: NTFS_CLUSTER,
         }
     }
 
@@ -619,6 +634,9 @@ impl NtfsRecord {
         bytes[9] = (name.len() / 2) as u8;
         put(&mut bytes, 10, &64_u16.to_le_bytes());
         put(&mut bytes, 16, &first.to_le_bytes());
+        // One that has no cluster ends before it begins.
+        let end = first + runs.iter().map(|(_, count)| count).sum::<u64>();
+        put(&mut bytes, 24, &end.wrapping_sub(1).to_le_bytes());
         put(&mut bytes, 32, &(runs_at as u16).to_le_bytes());
         put(&mut bytes, 48, &size.to_le_bytes());
         put(&mut bytes, 56, &written.to_le_bytes());
@@ -651,9 +669,27 @@ impl NtfsRecord {
         self.attribute(0x20, &list)
     }
 
+    /// Says of each stream that begins here how many bytes were allotted to it,
+    /// in this record and in others.
+    fn allot(&mut self) {
+        let cluster = self.cluster as u64;
+        let mut rest = self.attributes.as_mut_slice();
+        while !rest.is_empty() {
+            let field = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("eight"));
+            let len = field(0) >> 32;
+            if rest[8] == 1 && field(16) == 0 {
+                let held = field(24).wrapping_add(1) * cluster;
+                let allotted = field(48).next_multiple_of(cluster).max(held);
+                put(rest, 40, &allotted.to_le_bytes());
+            }
+            rest = &mut rest[len as usize..];
+        }
+    }
+
     /// The record as number `number` of a table with records of `len` bytes.
     #[must_use]
-    pub fn into_bytes(self, number: u64, len: usize) -> Vec<u8> {
+    pub fn into_bytes(mut self, number: u64, len: usize) -> Vec<u8> {
+        self.allot();
         let mut raw = vec![0; len];
         let sectors = len / SECTOR;
         let sequence_at = self.sequence_at;
@@ -2866,8 +2902,10 @@ impl BtrfsVolume {
     }
 
     /// Makes the files in `leaves` all that `tree` has. A leaf that stays as it
-    /// was is not written again.
+    /// was is not written again, and a tree with no files has an empty one.
     pub fn write(&mut self, tree: u64, leaves: &[&[&BtrfsFile]]) {
+        let empty: [&[&BtrfsFile]; 1] = [&[]];
+        let leaves = if leaves.is_empty() { &empty } else { leaves };
         let before = self.trees.remove(&tree).map(|tree| tree.leaves);
         let before = before.unwrap_or_default();
         let mut written = Vec::new();

@@ -432,11 +432,14 @@ fn from_cluster(cluster: u64, len: u64) -> ByteRange {
     ByteRange::new(ByteOffset::new(cluster * NTFS_CLUSTER as u64), len)
 }
 
-#[test]
-fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
-    // Not at the start of the medium, where a place in the volume and one on
-    // the medium are the same.
-    const VOLUME_AT: usize = 1 << 20;
+/// Where a volume begins in the tests that must tell a place in it from one on
+/// the medium.
+const VOLUME_AT: usize = 1 << 20;
+
+/// Volumes laid out in every way that differs to a reader, each on a medium with
+/// room around it. They have one deleted file, whose record lies where the last
+/// of these says.
+fn ntfs_layouts() -> impl Iterator<Item = (NtfsLayout, Range<usize>, Vec<u8>, FilePlan, usize)> {
     let usual = NtfsLayout::default;
     let layouts = [
         usual(),
@@ -458,9 +461,9 @@ fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
             ..usual()
         },
     ];
-    for layout in layouts {
-        let (sector, cluster) = (layout.sector, layout.cluster);
-        let mut volume = NtfsVolume::laid_out(64 * cluster, layout);
+    layouts.into_iter().map(|layout| {
+        let cluster = layout.cluster;
+        let mut volume = NtfsVolume::laid_out(64 * cluster, layout.clone());
         // Not in the order of the medium: joined by address, the bytes would
         // differ.
         let parts = [(50 * cluster, cluster), (45 * cluster, 900)];
@@ -470,30 +473,186 @@ fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
         let record_at = VOLUME_AT + volume.offset_of(number);
         let volume = volume.into_bytes();
         let image = Image::new(2 * VOLUME_AT + volume.len()).with(VOLUME_AT, &volume);
-        let image = image.into_bytes();
+        let place = VOLUME_AT..VOLUME_AT + volume.len();
+        (layout, place, image.into_bytes(), file, record_at)
+    })
+}
 
+/// What the deleted file of a volume that begins at [`VOLUME_AT`] comes back as.
+fn on_medium(file: &FilePlan, record_at: usize) -> DeletedFile {
+    let extents = file.parts.iter().map(|&(at, len)| {
+        let at = ByteOffset::new((VOLUME_AT + at) as u64);
+        ByteRange::new(at, len as u64)
+    });
+    let size = file.content.len() as u64;
+    ntfs_file(&file.name, record_at, size, extents.collect())
+}
+
+#[test]
+fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
+    for (layout, place, image, file, record_at) in ntfs_layouts() {
         let mut src = Cursor::new(&image);
         // The copy of the boot sector is as good as the first.
-        let copy = VOLUME_AT + volume.len() - sector;
-        for anchor in [VOLUME_AT, copy] {
+        for anchor in [place.start, place.end - layout.sector] {
             let anchor = ByteOffset::new(anchor as u64);
             let mut fs = Ntfs::locate(&mut src, anchor).expect("an NTFS volume");
 
-            let start = ByteOffset::new(VOLUME_AT as u64);
-            let counted = (volume.len() - sector) as u64;
+            let start = ByteOffset::new(place.start as u64);
+            let counted = (place.len() - layout.sector) as u64;
             assert_eq!(fs.volume().range, ByteRange::new(start, counted));
-            assert_eq!(fs.volume().allocation_bytes, cluster as u64);
-            let extents = parts.map(|(at, len)| {
-                let at = ByteOffset::new((VOLUME_AT + at) as u64);
-                ByteRange::new(at, len as u64)
-            });
-            assert_eq!(held(&image, &extents), file.content);
-            let size = file.content.len() as u64;
-            let expected = ntfs_file(&file.name, record_at, size, extents.to_vec());
+            assert_eq!(fs.volume().allocation_bytes, layout.cluster as u64);
+            let expected = on_medium(&file, record_at);
+            assert_eq!(held(&image, &expected.extents), file.content);
             let found = fs.recover_deleted(&mut src, &[], Origin::Current);
             assert_eq!(found.deleted, [expected]);
         }
     }
+}
+
+/// The volumes in `image` that are found by their tables, but for those that are
+/// `known`.
+fn by_tables(image: &[u8], known: &[&Ntfs]) -> Vec<Ntfs> {
+    Ntfs::from_tables(&mut Cursor::new(image), &residue(image).ntfs_tables, known)
+}
+
+#[test]
+fn a_volume_that_lost_both_boot_sectors_is_found_by_its_table() {
+    for (layout, place, image, file, record_at) in ntfs_layouts() {
+        let mut image = image;
+        image[place.start..place.start + SECTOR].fill(0);
+        image[place.end - layout.sector..place.end].fill(0);
+        let first = usize::try_from(layout.table[0].0).expect("a small number") * layout.cluster;
+        let mirror = place.len() - layout.cluster - (4 * layout.record).max(layout.cluster);
+        // The first records are in two places, and either can be gone too.
+        for gone in [None, Some(first), Some(mirror)] {
+            let mut image = image.clone();
+            if let Some(at) = gone {
+                image[place.start + at..][..4 * layout.record].fill(0);
+            }
+
+            let mut found = by_tables(&image, &[]);
+
+            assert_eq!(found.len(), 1, "{layout:?}, without {gone:?}");
+            let volume = found[0].volume();
+            let start = ByteOffset::new(place.start as u64);
+            assert_eq!(volume.range, ByteRange::new(start, place.len() as u64));
+            assert_eq!(volume.allocation_bytes, layout.cluster as u64);
+            let src = &mut Cursor::new(&image);
+            let files = found[0].recover_deleted(src, &[], Origin::Residual);
+            assert_eq!(files.deleted, [on_medium(&file, record_at)]);
+        }
+    }
+}
+
+#[test]
+fn the_size_of_a_cluster_is_known_where_the_table_does_not_say_it() {
+    // The first record of the table has the bytes of all of its clusters, and
+    // the list of half of them. Divided, these give twice what a cluster has.
+    let layout = NtfsLayout {
+        table: vec![(4, 4), (40, 4)],
+        ..NtfsLayout::default()
+    };
+    let size = 8 * NTFS_CLUSTER as u64;
+    let mut volume = NtfsVolume::laid_out(NTFS_VOLUME, layout);
+    let first =
+        NtfsRecord::live("$MFT")
+            .list("", &[(0, 0), (4, 15)])
+            .part("", 0, &[(4, 4)], size, size);
+    volume.set(0, first);
+    volume.set(15, NtfsRecord::extension(0).part("", 4, &[(40, 4)], 0, 0));
+    let file = with_content(NtfsRecord::live("photo.jpg"));
+    let number = volume.add(file);
+    let mut image = volume.into_bytes();
+    image[..SECTOR].fill(0);
+    let end = image.len() - SECTOR;
+    image[end..].fill(0);
+
+    let mut found = by_tables(&image, &[]);
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].volume().allocation_bytes, NTFS_CLUSTER as u64);
+    let lost = found[0].recover_deleted(&mut Cursor::new(&image), &[], Origin::Residual);
+    let extents = vec![from_cluster(40, NTFS_CLUSTER as u64)];
+    let record_at = usize::try_from(number).expect("a small number") * NTFS_RECORD;
+    let record_at = 40 * NTFS_CLUSTER + record_at - 4 * NTFS_CLUSTER;
+    let size = NTFS_CLUSTER as u64;
+    assert_eq!(
+        lost.lost,
+        [ntfs_file("photo.jpg", record_at, size, extents)]
+    );
+}
+
+/// Where each of `volumes` begins.
+fn starts(volumes: &[Ntfs]) -> Vec<u64> {
+    let volumes = volumes.iter().map(Ntfs::volume);
+    volumes.map(|volume| volume.range.start.get()).collect()
+}
+
+#[test]
+fn a_former_copy_of_the_first_records_makes_no_volume() {
+    // The snapshots of a volume keep what a block of 16 KiB held, and two that
+    // follow each other have the record of a file.
+    const BLOCK: usize = 16 * NTFS_RECORD;
+
+    let layout = NtfsLayout {
+        table: vec![(4, 16)],
+        ..NtfsLayout::default()
+    };
+    let mut volume = NtfsVolume::laid_out(NTFS_VOLUME, layout);
+    volume.add(with_content(NtfsRecord::live("photo.jpg")));
+    volume.set(40, with_content(NtfsRecord::live("other.jpg")));
+    let (table, other) = (volume.offset_of(0), volume.offset_of(40));
+    let mut image = volume.into_bytes();
+    for (cluster, len) in [(60, BLOCK), (100, 2 * BLOCK), (200, BLOCK)] {
+        image.copy_within(table..table + len, cluster * NTFS_CLUSTER);
+    }
+    let src = &mut Cursor::new(&image);
+    let boot = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
+    assert_eq!(residue(&image).ntfs_tables.len(), 5);
+
+    // By its boot sector the volume is known, and by the table that has most
+    // of the files.
+    assert_eq!(by_tables(&image, &[&boot]), []);
+    assert_eq!(starts(&by_tables(&image, &[])), [0]);
+
+    // What is left of another table has no file, wherever its volume was.
+    for file in [
+        NTFS_FILE_AT,
+        other,
+        100 * NTFS_CLUSTER + NTFS_FILE_AT - table,
+    ] {
+        image[file..][..NTFS_RECORD].fill(0);
+    }
+    assert_eq!(starts(&by_tables(&image, &[])), [0; 0]);
+}
+
+#[test]
+fn a_table_that_was_moved_is_of_one_volume_with_the_former() {
+    let with_table = |cluster, files: &[&str]| {
+        let table = vec![(cluster, 8)];
+        let layout = NtfsLayout {
+            table,
+            ..NtfsLayout::default()
+        };
+        let mut volume = NtfsVolume::laid_out(NTFS_VOLUME, layout);
+        for name in files {
+            volume.add(with_content(NtfsRecord::live(name)));
+        }
+        volume.into_bytes()
+    };
+    let mut image = with_table(40, &["photo.jpg", "later.jpg"]);
+    let former = 4 * NTFS_CLUSTER..12 * NTFS_CLUSTER;
+    image[former.clone()].copy_from_slice(&with_table(4, &["photo.jpg"])[former]);
+    let src = &mut Cursor::new(&image);
+    let boot = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
+
+    assert_eq!(by_tables(&image, &[&boot]), []);
+    let mut found = by_tables(&image, &[]);
+
+    assert_eq!(starts(&found), [0]);
+    let files = found[0].recover_deleted(src, &[], Origin::Residual).lost;
+    let names: Vec<_> = files.iter().map(|file| file.name.as_deref()).collect();
+    assert_eq!(names, [Some("photo.jpg"), Some("later.jpg")]);
 }
 
 #[test]
@@ -538,7 +697,7 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let bitmap = table.start + 6 * NTFS_RECORD;
     image.copy_within(bitmap..bitmap + NTFS_RECORD, table.start);
     let mirror = image.len() - 2 * NTFS_CLUSTER;
-    image[mirror..mirror + NTFS_RECORD].fill(0);
+    image[mirror..mirror + NTFS_CLUSTER].fill(0);
     assert_eq!(from_ntfs(&image), []);
     let start = ByteOffset::new(0);
     let fs = Ntfs::locate(&mut Cursor::new(&image), start).expect("an NTFS volume");
@@ -616,10 +775,10 @@ fn what_an_ntfs_file_wrote_is_in_use() {
 
     let used = units_in_use(&ntfs_files(&image, Origin::Current), NTFS_CLUSTER, &image);
 
-    // The third is `$Bitmap`, and `$MFTMirr` is the last but one. Two clusters
+    // The third is `$Bitmap`, and `$MFTMirr` is the last but one. Three clusters
     // of the `$MFT` begin with the record of a file.
     let mirror = NTFS_VOLUME / NTFS_CLUSTER - 2;
-    assert_eq!(used, [3, 4, 10, 40, 41, 42, 50, 60, 70, 71, 72, mirror]);
+    assert_eq!(used, [3, 4, 6, 10, 40, 41, 42, 50, 60, 70, 71, 72, mirror]);
 }
 
 #[test]
@@ -1021,7 +1180,6 @@ fn lost_files(image: &[u8]) -> Vec<LostFile> {
 
 #[test]
 fn an_orphaned_record_is_resolved_against_a_volume() {
-    const VOLUME_AT: usize = 8 << 20;
     let file = FilePlan::new("orphan.jpg", 50 * NTFS_CLUSTER, 9000);
     let volume = ntfs_volume(NTFS_VOLUME, &file);
     // Written again where no table is.
@@ -1053,6 +1211,32 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
         assert!(tables.has(record as u64), "{record}");
     }
     assert!(!tables.has(record_at as u64));
+}
+
+#[test]
+fn an_orphan_lies_nowhere_by_a_volume_with_other_clusters() {
+    let volumes = [NTFS_CLUSTER, 2 * NTFS_CLUSTER].map(|cluster| {
+        let layout = NtfsLayout {
+            cluster,
+            ..NtfsLayout::default()
+        };
+        let image = NtfsVolume::laid_out(64 * cluster, layout).into_bytes();
+        let src = &mut Cursor::new(&image);
+        Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume")
+    });
+    let extents = |record: NtfsRecord| {
+        let record = record.into_bytes(77, NTFS_RECORD);
+        let (found, _) = orphans(&record, 0..NTFS_RECORD);
+        let [own, other] = &volumes;
+        (found[0].extents(own).len(), found[0].extents(other).len())
+    };
+    let runs = [(40, 2), (50, 2)];
+    let photo = || NtfsRecord::live("photo.jpg");
+
+    assert_eq!(extents(photo().stream("", &runs, 16000)), (2, 0));
+    // The bytes of all clusters are no such size for those of the first part.
+    let listed = photo().list("", &[(0, 77), (4, 78)]);
+    assert_eq!(extents(listed.part("", 0, &runs, 32000, 32000)), (2, 2));
 }
 
 #[test]

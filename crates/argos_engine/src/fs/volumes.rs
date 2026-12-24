@@ -16,7 +16,7 @@ use std::io::{Read, Seek};
 use super::ext4::Ext4;
 use super::fat::{self, Fat};
 use super::ntfs::{self, Ntfs};
-use super::{FsKind, SECTOR, apfs, btrfs, read_at, u32_le, u64_le};
+use super::{FsKind, SECTOR, apfs, append, btrfs, read_at, u32_le, u64_le};
 use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
 /// Most entries a GPT may state, and the largest each may be. The specification
@@ -64,6 +64,21 @@ pub fn partitions<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
         partitions.push(ByteRange::new(start, len));
     }
     partitions
+}
+
+/// The anchors that lie where a volume that begins at `start` has its first one.
+///
+/// They say what is there today, also to a sweep of another part of the medium.
+pub fn first_anchors<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<Anchor> {
+    let offsets = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].map(FsKind::anchor_offset);
+    let mut raw = Vec::new();
+    let anchors = offsets.into_iter().filter_map(|offset| {
+        let at = start.checked_add(offset)?;
+        raw.clear();
+        append(src, at.get(), WINDOW_OVERLAP_BYTES as u64, &mut raw);
+        anchor_at(&raw, at)
+    });
+    anchors.collect()
 }
 
 /// An entry of an MBR, or of a table like it. It counts in sectors.
@@ -216,9 +231,10 @@ const INDEX_BUFFER_BYTES: u64 = 4096;
 const MAX_ANCHORS: usize = 4096;
 const MAX_REGIONS: usize = 65_536;
 
-/// Most regions of FAT folders and of APFS objects one sweep keeps. A large disk
-/// can have more, and then goes without what the rest says: it is no reason to
-/// end the sweep.
+/// Most first records of NTFS tables, and most regions of FAT folders and of APFS
+/// objects one sweep keeps. A large disk can have more, and then goes without
+/// what the rest says: it is no reason to end the sweep.
+const MAX_TABLES: usize = 4096;
 const MAX_FOLDERS: usize = 1 << 18;
 const MAX_OBJECTS: usize = 1 << 20;
 
@@ -239,6 +255,9 @@ pub struct Sweep {
     pub anchors: Vec<Anchor>,
     /// Regions of NTFS file records, for [`ntfs::orphans`].
     pub ntfs_records: Vec<ByteRange>,
+    /// Those of them that are the first of an `$MFT` or a copy of it, for
+    /// [`Ntfs::from_tables`].
+    pub ntfs_tables: Vec<ByteOffset>,
     /// NTFS index buffers, whose slack names files a directory no longer lists.
     pub ntfs_indexes: Vec<ByteRange>,
     /// Sectors of FAT32 and exFAT folders, for [`Fat::recover_deleted`].
@@ -254,6 +273,7 @@ impl Sweep {
     pub fn merge(&mut self, other: Self) {
         self.anchors.extend(other.anchors);
         self.ntfs_records.extend(other.ntfs_records);
+        self.ntfs_tables.extend(other.ntfs_tables);
         self.ntfs_indexes.extend(other.ntfs_indexes);
         self.fat_folders.extend(other.fat_folders);
         self.apfs_objects.extend(other.apfs_objects);
@@ -265,6 +285,8 @@ impl Sweep {
     pub fn normalize(&mut self) {
         self.anchors.sort_unstable();
         self.anchors.dedup();
+        self.ntfs_tables.sort_unstable();
+        self.ntfs_tables.dedup();
         self.ntfs_indexes.sort_unstable();
         self.ntfs_indexes.dedup();
         for regions in [
@@ -298,6 +320,9 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
             out.anchors.push(anchor);
         } else if let Some(len) = ntfs::record_len(raw) {
             push_joined(&mut out.ntfs_records, at, len as u64);
+            if out.ntfs_tables.len() < MAX_TABLES && ntfs::is_table(&raw[..len]) {
+                out.ntfs_tables.push(ByteOffset::new(at));
+            }
         } else if ntfs::is_index(raw) {
             let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
             out.ntfs_indexes.push(buffer);

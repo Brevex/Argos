@@ -65,7 +65,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let goes_on = || control.wait_while_paused(progress);
 
         let view = &mut self.views[0];
-        let mut volumes = confirm_volumes(view, sweep, self.medium_len);
+        let mut volumes = confirm_volumes(view, sweep, self.medium_len, self.range);
         self.report.volumes = volumes.iter().map(|located| located.volume).collect();
 
         // Counted in volumes, the only number known before they are read.
@@ -241,6 +241,18 @@ impl Reader {
 }
 
 impl Located {
+    fn new(anchor: Option<ByteOffset>, reader: Reader, medium_len: u64) -> Self {
+        let mut volume = reader.volume();
+        let left = medium_len.saturating_sub(volume.range.start.get());
+        volume.range.len = volume.range.len.min(left);
+        Self {
+            anchor,
+            volume,
+            reader,
+            in_use: Spans::default(),
+        }
+    }
+
     /// Where the volume begins and the bytes of its clusters, which say where
     /// each of these is.
     fn layout(&self) -> (ByteOffset, u64) {
@@ -306,44 +318,57 @@ fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Located, &Ntfs)
 /// an anchor says there is: without that, a scan would open and walk every
 /// coincidence, which takes hours on a terabyte (`A-CONFIDENCE-HONEST`).
 ///
-/// An APFS container keeps no copy of a superblock away from its beginning. So
-/// one without any is looked for by the rest of what it wrote.
+/// A volume can have lost all of its anchors. An APFS container keeps no copy of
+/// a superblock away from its beginning, and most formats write over both boot
+/// sectors of an NTFS volume. So one without any is looked for by the rest of
+/// what it wrote.
 ///
 /// Where the partition table of the medium has a partition, one volume is of
 /// today. Of those that begin there it is the one whose first anchor is there
 /// and nearest to the beginning: every format writes that one, over what it
-/// finds, and what lies further on it may leave.
+/// finds, and what lies further on it may leave. A sweep of a `range` that has
+/// not that anchor can still have a copy of it. So it is read where it should
+/// be, or a volume of today would be taken for one that is gone.
 ///
 /// A size is the volume's own claim, and none reaches past `medium_len`.
-fn confirm_volumes<V: Read + Seek>(view: &mut V, sweep: &Sweep, medium_len: u64) -> Vec<Located> {
-    let anchors = sweep.anchors.iter();
-    let mut readers: Vec<_> = anchors
-        .filter_map(|&anchor| Some((Some(anchor.at), Reader::locate(view, anchor)?)))
-        .collect();
-    let volumes = readers.iter().map(|(_, reader)| reader.volume());
-    let containers = volumes.filter(|volume| volume.kind == FsKind::Apfs);
-    let containers: Spans = containers.map(|container| container.range).collect();
-    let without = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
-    readers.extend(without.map(|container| (None, Reader::Apfs(container))));
-    let mut volumes: Vec<Located> = readers
+fn confirm_volumes<V: Read + Seek>(
+    view: &mut V,
+    sweep: &Sweep,
+    medium_len: u64,
+    range: ByteRange,
+) -> Vec<Located> {
+    let swept = Spans::from_iter([range]);
+    let mut places = volumes::partitions(view, medium_len);
+    places.retain(|place| swept.overlaps(*place));
+    let first = places.iter();
+    let first = first.flat_map(|place| volumes::first_anchors(view, place.start));
+    let mut anchors: Vec<Anchor> = first.collect();
+    anchors.extend(&sweep.anchors);
+    anchors.sort_unstable();
+    anchors.dedup();
+    let mut volumes: Vec<Located> = anchors
         .into_iter()
-        .map(|(anchor, reader)| {
-            let mut volume = reader.volume();
-            let left = medium_len.saturating_sub(volume.range.start.get());
-            volume.range.len = volume.range.len.min(left);
-            Located {
-                anchor,
-                volume,
-                reader,
-                in_use: Spans::default(),
-            }
+        .filter_map(|anchor| {
+            let reader = Reader::locate(view, anchor)?;
+            Some(Located::new(Some(anchor.at), reader, medium_len))
         })
         .collect();
     volumes.sort_by_key(|located| (located.volume.range, located.anchor));
     let mut seen = HashSet::new();
     volumes.retain(|located| seen.insert(located.volume));
 
-    for place in volumes::partitions(view, medium_len) {
+    let containers = volumes.iter().map(|located| located.volume);
+    let containers = containers.filter(|volume| volume.kind == FsKind::Apfs);
+    let containers: Spans = containers.map(|container| container.range).collect();
+    let container = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
+    let known: Vec<_> = all_ntfs(&volumes).map(|(_, fs)| fs).collect();
+    let tables = Ntfs::from_tables(view, &sweep.ntfs_tables, &known).into_iter();
+    let without = container.map(Reader::Apfs).into_iter();
+    let without = without.chain(tables.map(Reader::Ntfs));
+    volumes.extend(without.map(|reader| Located::new(None, reader, medium_len)));
+    volumes.sort_by_key(|located| (located.volume.range, located.anchor));
+
+    for place in places {
         let there = volumes.iter_mut().filter(|located| {
             located.volume.range.start == place.start && located.has_first_anchor()
         });
