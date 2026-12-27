@@ -156,8 +156,8 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 
 A file whose bytes were written over is gone. A full format by Windows writes
 over all of a volume. So is a file on an SSD that has erased the blocks it was
-told are free (TRIM). An encrypted volume is noise, unless the unlocked device
-is what gets scanned.
+told are free (TRIM), and some hard disks with shingled tracks do that too. An
+encrypted volume is noise, unless the unlocked device is what gets scanned.
 
 With a sector that does not read a scan loses the block of 4 KiB that it is in,
 and between two of them it does not search for what still reads. A copy does, so

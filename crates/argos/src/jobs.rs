@@ -548,11 +548,14 @@ fn describe(input: &Input, medium: &Source) -> String {
 fn warnings(input: &Input, medium: &Source) -> Vec<String> {
     let mut warnings = Vec::new();
     if !medium.expects_deleted_content() {
-        warnings.push(
-            "this medium reports solid-state storage with TRIM: what was deleted is often already \
-             gone before anything can read it"
-                .to_owned(),
-        );
+        let storage = match medium.class() {
+            DeviceClass::Hdd => "a hard disk that takes TRIM, as some with shingled tracks do",
+            _ => "solid-state storage with TRIM",
+        };
+        warnings.push(format!(
+            "this medium reports {storage}: what was deleted is often already gone before anything \
+             can read it"
+        ));
     }
     warnings.extend(input.map.as_ref().and_then(|map| unread_warning(&map.map)));
     if medium.class() == DeviceClass::ImageFile {

@@ -299,17 +299,17 @@ impl fmt::Display for TrimState {
 /// Whether a medium is still expected to hold what was deleted from it.
 ///
 /// After TRIM a solid-state controller returns zeros for the blocks a deletion
-/// released. A solid-state disk with TRIM off, which is usual behind a USB
-/// bridge, keeps them exactly as a spinning one does.
+/// released. So does a hard disk that takes it, as some do whose tracks lie over
+/// each other like shingles (SMR), and so does a virtual one. A solid-state disk
+/// with TRIM off, which is usual behind a USB bridge, keeps them exactly as
+/// other hard disks do.
 pub(crate) fn expects_deleted_content(class: DeviceClass, trim: TrimState) -> bool {
     match class {
-        // A platter has no controller that erases behind a deletion. One that
-        // reports discard support is a virtual or mapped device.
-        DeviceClass::Hdd | DeviceClass::ImageFile => true,
+        DeviceClass::ImageFile => true,
         // TRIM is on nearly everywhere, so silence is not evidence it is off.
         DeviceClass::Ssd => trim == TrimState::Disabled,
-        // Discard support is then the only evidence there is.
-        DeviceClass::Unknown => trim != TrimState::Enabled,
+        // Most hard disks take none. That one says it does is the only evidence.
+        DeviceClass::Hdd | DeviceClass::Unknown => trim != TrimState::Enabled,
     }
 }
 
@@ -333,19 +333,16 @@ mod tests {
     }
 
     #[test]
-    fn a_rotational_disk_always_expects_its_deleted_content() {
-        for trim in [TrimState::Enabled, TrimState::Disabled, TrimState::Unknown] {
-            for class in [DeviceClass::Hdd, DeviceClass::ImageFile] {
-                assert!(expects_deleted_content(class, trim), "{class} {trim}");
-            }
+    fn a_hard_disk_expects_its_deleted_content_unless_it_takes_trim() {
+        for class in [DeviceClass::Hdd, DeviceClass::Unknown] {
+            let expects = |trim| expects_deleted_content(class, trim);
+            assert!(expects(TrimState::Unknown), "{class}");
+            assert!(expects(TrimState::Disabled), "{class}");
+            assert!(!expects(TrimState::Enabled), "{class}");
         }
-    }
-
-    #[test]
-    fn an_unknown_class_only_warns_on_evidence() {
-        let unknown = |trim| expects_deleted_content(DeviceClass::Unknown, trim);
-        assert!(unknown(TrimState::Unknown));
-        assert!(unknown(TrimState::Disabled));
-        assert!(!unknown(TrimState::Enabled));
+        // Whatever became of the medium, what its image has stays there.
+        for trim in [TrimState::Enabled, TrimState::Disabled, TrimState::Unknown] {
+            assert!(expects_deleted_content(DeviceClass::ImageFile, trim));
+        }
     }
 }

@@ -251,7 +251,7 @@ impl Source {
     /// Whether the medium is still expected to hold what was deleted from it.
     ///
     /// It is not where the controller has probably erased it, as TRIM does on
-    /// most solid-state disks.
+    /// most solid-state disks and on some hard disks.
     #[must_use]
     pub fn expects_deleted_content(&self) -> bool {
         expects_deleted_content(self.class, self.trim)
