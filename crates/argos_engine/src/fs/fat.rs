@@ -656,23 +656,35 @@ impl Fat {
         if !self.numbers().contains(&file.first) {
             return None;
         }
-        let needed = file.written.div_ceil(self.cluster_bytes);
+        let recorded = self.recorded(file, file.first, table);
         let mut content = Pieces::of(file.written);
-        let mut next = file.first;
-        for run in table.recorded(file, file.first, needed).take(MAX_PIECES) {
-            next = run.end;
-            content.push(content.len, self.extent(run));
+        for run in &recorded {
+            content.push(content.len, self.extent(run.clone()));
         }
         let is_recorded = content.is_whole();
-        if !is_recorded {
-            let end = file.first.saturating_add(needed).max(next);
-            let rest = next..end.min(self.numbers().end);
-            content.push(content.len, self.extent(rest));
-        }
+        content.push(content.len, self.extent(self.behind(&recorded, file.first)));
         Some(Place {
             extents: content.extents,
             is_recorded,
         })
+    }
+
+    /// The runs of clusters that the `table` records for `file` when it begins in
+    /// cluster `first`.
+    fn recorded(&self, file: &Listed, first: u64, table: &Table) -> Vec<Range<u64>> {
+        let needed = file.written.div_ceil(self.cluster_bytes);
+        let runs = table.recorded(file, first, needed);
+        runs.take(MAX_PIECES).collect()
+    }
+
+    /// The clusters that a file from cluster `first` on can go on in, behind those
+    /// that are `recorded`: up to the first that it has already, or that the volume
+    /// does not have.
+    fn behind(&self, recorded: &[Range<u64>], first: u64) -> Range<u64> {
+        let next = recorded.last().map_or(first, |run| run.end);
+        let own = recorded.iter().map(|run| run.start);
+        let end = own.filter(|&start| start >= next).min();
+        next..end.unwrap_or(self.numbers().end)
     }
 
     /// Adds to the `listing` what those of `folders` list that nothing leads to any
@@ -815,13 +827,10 @@ impl Fat {
             taken,
             settled,
         } = clusters;
-        let end = self.numbers().end;
         if !self.numbers().contains(&first) {
             return None;
         }
-        let needed = file.written.div_ceil(self.cluster_bytes);
-        let recorded = table.recorded(file, first, needed).take(MAX_PIECES);
-        let recorded: Vec<Range<u64>> = recorded.collect();
+        let recorded = self.recorded(file, first, table);
         let mut content = Pieces::of(file.written);
 
         if taken.has(first) {
@@ -830,8 +839,8 @@ impl Fat {
                 taken.first_out(run.start) >= run.end && !settled.overlaps(run.clone())
             };
             let is_kept = recorded.iter().all(is_held);
-            for run in recorded {
-                content.push(content.len, self.extent(run));
+            for run in &recorded {
+                content.push(content.len, self.extent(run.clone()));
             }
             return (content.is_whole() && is_kept).then_some(Place {
                 extents: content.extents,
@@ -839,11 +848,10 @@ impl Fat {
             });
         }
 
-        let mut next = first;
-        for run in recorded {
-            next = run.end.min(taken.first_in(run.start));
-            content.push(content.len, self.extent(run.start..next));
-            if next < run.end {
+        for run in &recorded {
+            let end = run.end.min(taken.first_in(run.start));
+            content.push(content.len, self.extent(run.start..end));
+            if end < run.end {
                 // That cluster was given to another file, and where this one
                 // went on from there is not known.
                 return Some(Place {
@@ -853,10 +861,11 @@ impl Fat {
             }
         }
         let is_recorded = content.is_whole();
-        while !content.is_whole() && next < end && content.extents.len() < MAX_PIECES {
-            let start = taken.first_out(next);
-            next = taken.first_in(start);
-            content.push(content.len, self.extent(start..next));
+        let mut rest = self.behind(&recorded, first);
+        while !content.is_whole() && !rest.is_empty() && content.extents.len() < MAX_PIECES {
+            let start = taken.first_out(rest.start);
+            rest.start = taken.first_in(start);
+            content.push(content.len, self.extent(start..rest.start.min(rest.end)));
         }
         Some(Place {
             extents: content.extents,

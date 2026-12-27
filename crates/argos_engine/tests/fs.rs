@@ -2862,35 +2862,63 @@ fn a_file_that_exists_is_in_the_way_whatever_the_bitmap_says() {
 
 #[test]
 fn a_fat_file_has_no_cluster_twice_whatever_its_chain_says() {
-    let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
-    let gap = volume.write(FatVolume::ROOT, "gap.txt", &content(FAT_CLUSTER, 1));
-    volume.write(FatVolume::ROOT, "between.txt", &content(FAT_CLUSTER, 2));
-    volume.delete(&gap);
-    let photo = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 3));
-    volume.delete(&photo);
-    let root = volume.offset_of(FatVolume::ROOT);
-    let mut image = volume.into_bytes();
-    let stream = photo.entries[1];
-    for size in [stream + 8, stream + 24] {
-        image[size..size + 8].copy_from_slice(&(1_u64 << 36).to_le_bytes());
-    }
-    reseal_exfat(&mut image, &photo.entries);
-    // The root is cluster 3, behind the bitmap.
-    let [first, last] = [0, 1].map(|part| {
-        let (at, len) = photo.plan.parts[part];
-        3 + (at + len - 1 - root) / FAT_CLUSTER
-    });
-    let link = EXFAT_TABLE_AT + last * 4;
-    let first = u32::try_from(first).expect("a cluster number");
-    image[link..link + 4].copy_from_slice(&first.to_le_bytes());
+    for is_deleted in [true, false] {
+        let mut volume = FatVolume::exfat(64 * FAT_CLUSTER, FAT_CLUSTER);
+        let mut write = |name, clusters| {
+            let content = content(clusters * FAT_CLUSTER, 1);
+            volume.write(FatVolume::ROOT, name, &content)
+        };
+        let [front, gap, _] =
+            [("front", 2), ("gap", 1), ("between", 1)].map(|(name, len)| write(name, len));
+        volume.delete(&gap);
+        let photo = volume.write(FatVolume::ROOT, "photo.jpg", &content(9000, 4));
+        volume.delete(&front);
+        if is_deleted {
+            volume.delete(&photo);
+        }
+        let root = volume.offset_of(FatVolume::ROOT);
+        let mut image = volume.into_bytes();
+        let stream = photo.entries[1];
+        for size in [stream + 8, stream + 24] {
+            image[size..size + 8].copy_from_slice(&(1_u64 << 36).to_le_bytes());
+        }
+        reseal_exfat(&mut image, &photo.entries);
+        // The root is cluster 3, behind the bitmap.
+        let number = |at: usize| 3 + (at - root) / FAT_CLUSTER;
+        let (first, second) = (photo.plan.parts[0].0, photo.plan.parts[1].0);
+        let (front, last) = (front.plan.offset(), second + FAT_CLUSTER);
+        let end = image.len() - (image.len() - first) % FAT_CLUSTER;
+        let pieces = |second, more| [Some((first, FAT_CLUSTER)), Some(second), more];
 
-    let found = fat_files(&image, &[]);
+        // A chain that comes back to the first cluster does not say what comes
+        // behind the last. Another goes on two clusters in front of the first and
+        // breaks off, so the file goes on in the next, and then it is back.
+        let loops = (vec![(last, first)], pieces((second, end - second), None));
+        let breaks = (
+            vec![(last, front), (front, last + FAT_CLUSTER)],
+            pieces((second, 2 * FAT_CLUSTER), Some((front, 2 * FAT_CLUSTER))),
+        );
+        for (links, pieces) in [loops, breaks] {
+            let mut image = image.clone();
+            for (at, next) in links {
+                let link = EXFAT_TABLE_AT + number(at) * 4;
+                let next = u32::try_from(number(next)).expect("a cluster number");
+                image[link..link + 4].copy_from_slice(&next.to_le_bytes());
+            }
+            let src = &mut Cursor::new(&image);
+            let files = fat_volume_files(src, &image, 0, &[], Origin::Current);
+            let mut files = files.deleted.into_iter().chain(files.existing);
 
-    assert!(!found.is_empty(), "the photograph is still there");
-    for file in found {
-        let mut seen = Spans::default();
-        let mut extents = file.extents.iter();
-        assert!(extents.all(|&extent| !seen.overlaps(extent) && seen.add(extent)));
+            let file = files.find(|file| file.name.as_deref() == Some("photo.jpg"));
+
+            let pieces = pieces.into_iter().flatten();
+            let pieces =
+                pieces.map(|(at, len)| ByteRange::new(ByteOffset::new(at as u64), len as u64));
+            assert_eq!(
+                file.expect("the photograph").extents,
+                pieces.collect::<Vec<_>>()
+            );
+        }
     }
 }
 

@@ -561,7 +561,7 @@ the image, as the one that it probably was, and the report says so.
     deletion was cut short if all of them are and no file that exists has any. Otherwise the entry
     says nothing.
   - Past the record, a file goes on in the next clusters that no other file has, because that is how
-    the drivers allocate.
+    the drivers allocate. It ends before the first of them that it has already.
 - **Files deleted after it** were in the way as well, and only their content tells where they lay. So
   files are settled in rounds, each around those settled before. A file is settled when an image lies
   where it was laid out, on the strength of the strictest proof that still finds one: images that end
