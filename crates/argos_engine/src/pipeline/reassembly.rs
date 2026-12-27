@@ -404,8 +404,9 @@ fn partial_prefix(broken: &Broken) -> Option<Finding> {
 ///
 /// Volumes of several formats can lie over one another. A file begins where a
 /// unit does, so of theirs only the grids that hold the header count, and the
-/// finest of those holds every place of the others. Where no volume is known
-/// the smallest cluster in ordinary use is taken, counted from the header.
+/// finest of those holds every place of the others. When none does, the volume of
+/// the file is not known, and the smallest cluster in ordinary use is taken,
+/// counted from the header.
 ///
 /// An image inside another file begins at any byte and tells nothing. Then it
 /// is the grid of the one volume there, or that of the medium.
@@ -426,8 +427,9 @@ pub(super) fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> Grid {
     grids.dedup();
     let holds_header = |grid: &&Grid| grid.floor(at) == at;
     match (grids.iter().find(holds_header), grids.as_slice()) {
-        (Some(grid), _) | (None, [grid]) => *grid,
+        (Some(grid), _) => *grid,
         _ if at.is_multiple_of(SECTOR) => Grid::of_blocks(at),
+        (None, [grid]) => *grid,
         _ => Grid::default(),
     }
 }
@@ -622,7 +624,7 @@ mod tests {
         let tables = volume(63, 32 * KIB, 7 * 512);
         let sector = |sector: u64| sector * 512;
         // The volumes, the header, and the unit and the origin of the grid.
-        let cases: [(&[Volume], u64, u64, u64); 12] = [
+        let cases: [(&[Volume], u64, u64, u64); 13] = [
             (&[], 40 * KIB, 4 * KIB, 0),
             (&[], sector(63), 4 * KIB, 3584),
             // Inside a document, which tells nothing.
@@ -636,6 +638,8 @@ mod tests {
             // One format over another: the one whose file this can be.
             (&[new, old], sector(63 + 64), 32 * KIB, sector(63)),
             (&[new, old], 40 * KIB, 4 * KIB, 0),
+            // The only one there is not the one whose file this is.
+            (&[new], sector(63 + 64), 4 * KIB, 3584),
             (&[volume(0, 32 * KIB, 0), new], 64 * KIB, 4 * KIB, 0),
             (&[volume(0, KIB, 0)], 3 * KIB, KIB, 0),
         ];
