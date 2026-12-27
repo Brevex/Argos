@@ -399,6 +399,30 @@ fn an_erased_area_behind_a_piece_is_no_part_of_it() {
     }
 }
 
+/// A copy of a medium that broke off ends at any byte, and a file inside another one
+/// begins at any.
+#[test]
+fn a_piece_has_no_byte_behind_the_end_of_the_medium_or_of_what_is_free() {
+    let disk = Disk::noisy(64 * BLOCK, 0x9A11_0000_0000_0001);
+    let disk = disk.with(4 * BLOCK, &picture(0x0432_1012)[..30 * BLOCK]);
+    let disk = disk.into_bytes();
+    let header = ByteOffset::new(4 * BLOCK as u64);
+    for end in 24 * BLOCK - 9..24 * BLOCK + 9 {
+        let others = [range(end, disk.len() - end)];
+        for (medium, claimed) in [(&disk[..end], &[][..]), (&disk, &others)] {
+            let (src, grid) = (&mut Cursor::new(medium), Grid::default());
+            let (path, _) = join_until(src, medium.len(), header, claimed, grid, &|| false);
+            let whole_blocks = (end / BLOCK - 4) * BLOCK;
+            let path = path.expect("nothing stopped it");
+            assert_eq!(
+                path.extents,
+                [range(4 * BLOCK, whole_blocks)],
+                "up to {end}"
+            );
+        }
+    }
+}
+
 /// What is left of a photograph whose rest is gone is its first piece, and
 /// nothing beside it.
 #[test]

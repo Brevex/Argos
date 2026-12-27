@@ -616,13 +616,13 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
 
         let photograph = self.photograph;
         let own = self.starts.iter().copied().filter(|start| *start > at);
-        let end = own.chain([self.taken.first_in(at), self.medium_len]).min();
-        let end = end.unwrap_or(at);
+        let until = own.chain([self.taken.first_in(at), self.medium_len]).min();
+        let until = until.unwrap_or(at);
         // What is left of the piece before, whose last unit goes across.
         let tail = mark.at.saturating_sub(mark.place.at());
         let extents = [
             ByteRange::new(ByteOffset::new(mark.place.at()), tail),
-            ByteRange::new(ByteOffset::new(at), end.saturating_sub(at)),
+            ByteRange::new(ByteOffset::new(at), until.saturating_sub(at)),
         ];
         let on_medium = |place: u64| {
             let behind = place.checked_sub(tail);
@@ -681,7 +681,8 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             ScanStop::Broke | ScanStop::Long | ScanStop::Unsupported => End::Broke,
         };
         if matches!(end, End::Short | End::Broke) {
-            mark_before(stopped.saturating_add(AHEAD + 1), last);
+            let ahead = stopped.saturating_add(AHEAD).min(until);
+            mark_before(ahead.saturating_add(1), last);
         }
         Track {
             marks,
