@@ -127,10 +127,13 @@ pub(super) fn read_interval<R: Read + Seek>(
 
 /// Most bytes that may lie between the picture data and the end of the image.
 ///
-/// None should. Some encoders leave a few there, and decoders pass over them.
-/// When something else in the middle was decoded in place of the picture, what
-/// is left over of that lies there as well: measured with blocks of other
-/// photographs, never less than 1,300 bytes.
+/// None should, and none do in 1,840 images of cameras and programs. Some encoders
+/// leave a few there, and decoders pass over them. When something else in the
+/// middle was decoded in place of the picture, what is left over of that lies there
+/// as well. Measured with blocks of other photographs that is 1,300 bytes and more,
+/// but less between two shots of one scene or where the picture ends in a plain bar,
+/// for 64 bytes hold 25 MCUs of that. An image with more MCUs there is
+/// [`ScanStop::Long`].
 const MAX_PADDING_BYTES: u64 = 64;
 
 /// Validates the JPEG at `start`, reading at most `limit - start` bytes.
@@ -158,7 +161,7 @@ pub fn validate<R: Read + Seek>(
             let limit = limit.min(scan.settled.get().saturating_add(MAX_PADDING_BYTES));
             find_end(src, scan.settled, limit, restarts, scratch)?
         }
-        ScanStop::Broke | ScanStop::Short | ScanStop::Left => None,
+        ScanStop::Broke | ScanStop::Short | ScanStop::Long | ScanStop::Left => None,
     };
     Ok(match end {
         Some(end) => Verdict::Whole(end.get() - start.get()),
@@ -358,6 +361,7 @@ pub mod exif {
 
     use std::ops::Range;
 
+    use crate::carve::begins_jpeg;
     use crate::finding::Capture;
 
     /// TIFF magic number following the byte-order mark. Source: TIFF 6.0 §2.
@@ -419,9 +423,18 @@ pub mod exif {
     const MAX_IFDS: usize = 3;
 
     /// Finds the thumbnail in `tiff`, an `APP1` payload after `Exif\0\0`.
-    /// `None` for anything malformed, out of range or absent.
+    ///
+    /// It is the one that IFD1 states, or else the first JPEG that lies in there.
+    /// Software that turns a photograph can leave it behind and state nothing of it.
     #[must_use]
     pub fn thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
+        let lies_at = |at: &usize| begins_jpeg(&tiff[*at..]);
+        stated_thumbnail(tiff).or_else(|| Some((0..tiff.len()).find(lies_at)?..tiff.len()))
+    }
+
+    /// The thumbnail that IFD1 states. `None` for anything malformed, out of range
+    /// or absent.
+    fn stated_thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let tiff = Tiff::open(tiff)?;
         let ifd0 = tiff.offset(IFD0_AT)?;
         // The pointer to IFD1 stands where a further entry of IFD0 would.

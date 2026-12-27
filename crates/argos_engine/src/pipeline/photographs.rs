@@ -10,7 +10,9 @@
 //! 3. Each photograph is put together as if there were no other. Where two of them
 //!    come to the same bytes, the one with the surer joins has them, and the other
 //!    is put together again without.
-//! 4. Of one that is not whole then, the part that is sure is reported.
+//! 4. Of one that is not whole then, the middle can be gone. Its end is looked for
+//!    behind that ([`rebuild`]).
+//! 5. What is sure of those that are not whole is reported.
 //!
 //! An image that is whole as it lies can be the halves of two photographs all the
 //! same. One whose pixels say so ([`torn`]) is looked at as the others are. It
@@ -26,16 +28,17 @@ use std::io::{Read, Seek};
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
-use super::reassembly::allocation_grid;
+use super::reassembly::grids;
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::blocks::{self, Surface};
 use crate::carve::entropy::Header;
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
-use crate::carve::reassemble::{Broken, Cost, Grid};
-use crate::carve::strands::Strands;
+use crate::carve::reassemble::{Broken, Cost};
+use crate::carve::rebuild::{self, Tail};
+use crate::carve::strands::{Endings, Strands};
 use crate::carve::{MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
-    ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, clears_floor,
+    ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, clears_floor,
 };
 use crate::fs::Volume;
 
@@ -109,7 +112,6 @@ pub(super) struct Outcome {
 /// A photograph that is put together.
 struct Wanted {
     header: ByteOffset,
-    grid: Grid,
     /// Units that all of it has.
     total: u32,
     beginning: Beginning,
@@ -117,6 +119,8 @@ struct Wanted {
     as_it_lies: Option<ByteRange>,
     /// As far as it is put together.
     path: Path,
+    /// Its end, when what lies between is gone.
+    tail: Option<Tail>,
     /// Whether it is whole and has its bytes.
     is_settled: bool,
 }
@@ -130,7 +134,7 @@ struct Worker<'a, V> {
 /// Puts the photographs together of which `broken` are the beginnings.
 ///
 /// `taken` are the bytes of which it is known what they are. Those of the
-/// photographs are added. Each photograph is two steps for the counter.
+/// photographs are added. Each photograph is three steps for the counter.
 pub(super) fn put_together<V: Read + Seek + Send>(
     broken: &[Broken],
     views: &mut [V],
@@ -184,11 +188,8 @@ pub(super) fn torn<V: Read + Seek>(
     floor: u32,
     scratch: &mut Scratch,
 ) -> Option<Broken> {
-    let (grid, end) = (
-        allocation_grid(volumes, image.start),
-        image.end_saturating().get(),
-    );
-    let photograph = Photograph::read(view, image.start, end, grid, scratch).ok()??;
+    let (grids, end) = (grids(volumes, image.start), image.end_saturating().get());
+    let photograph = Photograph::read(view, image.start, end, grids, scratch).ok()??;
     if !clears_floor(Some(photograph.header().dimensions()), floor) {
         return None;
     }
@@ -207,10 +208,10 @@ fn begin<V: Read + Seek + Send>(
 ) -> (Vec<Wanted>, Vec<Vec<usize>>) {
     let begun = answers(broken, workers, setting.counter, |worker, broken| {
         let header = broken.header;
-        let grid = allocation_grid(setting.volumes, header);
         setting.counter.step();
-        let Some(photograph) = worker.photograph(header, grid, setting.end) else {
+        let Some(photograph) = worker.photograph(header, setting) else {
             // Nobody searches for it either.
+            setting.counter.step();
             setting.counter.step();
             return None;
         };
@@ -218,7 +219,6 @@ fn begin<V: Read + Seek + Send>(
         let (beginning, cost) = join::begin(view, &photograph, taken, setting.end, scratch);
         let mut wanted = Wanted {
             header,
-            grid,
             total: photograph.header().units(),
             path: Path {
                 extents: vec![beginning.range],
@@ -228,6 +228,7 @@ fn begin<V: Read + Seek + Send>(
                 undecided: None,
             },
             beginning,
+            tail: None,
             as_it_lies: setting.whole.get(&header).copied(),
             is_settled: false,
         };
@@ -303,7 +304,7 @@ fn search<V: Read + Seek + Send>(
     let (index, is_full) = read_index(&headers, workers, taken, setting);
     outcome.is_index_full |= is_full;
 
-    let of_coding = codings.into_iter().zip(&index);
+    let of_coding = codings.iter().zip(&index);
     let mut open: Vec<(usize, &Strands)> = of_coding
         .flat_map(|(photographs, strands)| photographs.iter().map(move |&which| (which, strands)))
         .collect();
@@ -313,8 +314,7 @@ fn search<V: Read + Seek + Send>(
             if round == 0 {
                 counter.step();
             }
-            let Wanted { header, grid, .. } = wanted[which];
-            let photograph = worker.photograph(header, grid, setting.end)?;
+            let photograph = worker.photograph(wanted[which].header, setting)?;
             let ground = Ground {
                 strands,
                 taken,
@@ -348,6 +348,86 @@ fn search<V: Read + Seek + Send>(
             break;
         }
     }
+
+    let endings: Vec<Endings<'_>> = index.iter().map(Strands::endings).collect();
+    let of_coding = codings.iter().zip(&endings);
+    let mut broken: Vec<(usize, &Endings<'_>)> = of_coding
+        .flat_map(|(photographs, endings)| photographs.iter().map(move |&which| (which, endings)))
+        .collect();
+    most_first(&mut broken, wanted, |(which, _)| *which);
+    go_around(broken, wanted, workers, taken, setting, outcome);
+}
+
+/// Looks for the ends of those of the `broken` photographs whose middle is gone,
+/// each among the `Endings` of its coding.
+///
+/// Of two that come to the same end it is that of the one nearest to it. The
+/// other looks again.
+fn go_around<V: Read + Seek + Send>(
+    mut broken: Vec<(usize, &Endings<'_>)>,
+    wanted: &mut [Wanted],
+    workers: &mut [Worker<'_, V>],
+    taken: &mut Spans,
+    setting: Setting<'_>,
+    outcome: &mut Outcome,
+) {
+    let counter = setting.counter;
+    // What is known of the others is theirs, and of what two claim the one with the
+    // surer joins has it.
+    let mut surest: Vec<usize> = (0..wanted.len()).collect();
+    surest.retain(|which| !wanted[*which].path.is_whole);
+    surest.sort_by(|one, other| {
+        let [one, other] = [one, other].map(|which| wanted[*which].path.weakest);
+        other.total_cmp(&one)
+    });
+    let mut known = Spans::default();
+    for which in surest {
+        let photograph = &mut wanted[which];
+        photograph.keep_free(taken);
+        photograph.keep_free(&known);
+        known.extend(photograph.path.extents.iter().copied());
+    }
+    for round in 0..MAX_ROUNDS {
+        let mut claimed = taken.clone();
+        claimed.unite(known.clone());
+        let found = answers(&broken, workers, counter, |worker, &(which, endings)| {
+            if round == 0 {
+                counter.step();
+            }
+            let wanted = &wanted[which];
+            if wanted.path.is_whole {
+                return None;
+            }
+            let photograph = worker.photograph(wanted.header, setting)?;
+            let Worker { view, scratch } = worker;
+            let head = &wanted.path.extents;
+            let found = rebuild::tail(view, &photograph, head, endings, &claimed, scratch);
+            Some(found)
+        });
+        let mut tails = Vec::new();
+        for (&(which, _), found) in broken.iter().zip(found) {
+            let Some((tail, cost)) = found.flatten() else {
+                continue;
+            };
+            outcome.cost.merge(cost);
+            tails.extend(tail.map(|tail| (which, tail)));
+        }
+        tails.sort_by_key(|(which, tail)| (tail.gap, *which));
+        let (mut new, mut refused) = (Spans::default(), HashSet::new());
+        for (which, tail) in tails {
+            if new.overlaps(tail.range) {
+                refused.insert(which);
+            } else {
+                new.extend([tail.range]);
+                wanted[which].tail = Some(tail);
+            }
+        }
+        taken.unite(new);
+        broken.retain(|(which, _)| refused.contains(which));
+        if broken.is_empty() || counter.must_stop() {
+            break;
+        }
+    }
 }
 
 impl Wanted {
@@ -373,6 +453,23 @@ impl Wanted {
     /// Whether nobody has any of the bytes that `path` gives it.
     fn is_free(&self, path: &Path, taken: &Spans) -> bool {
         free_of(&path.extents, self.beginning.header_len, taken) == path.extents
+    }
+
+    /// Leaves it what nobody has of the pieces that were put together, up to the
+    /// first byte that is `taken`.
+    fn keep_free(&mut self, taken: &Spans) {
+        let length = |extents: &[ByteRange]| extents.iter().map(|extent| extent.len).sum::<u64>();
+        let free = free_of(&self.path.extents, self.beginning.header_len, taken);
+        let (left, held) = (length(&free), length(&self.path.extents));
+        if left == held {
+            return;
+        }
+        let units = u128::from(self.path.units) * u128::from(left) / u128::from(held);
+        self.path.units = u32::try_from(units).unwrap_or(self.path.units);
+        self.path.extents = free;
+        // These were found behind all of it.
+        self.path.undecided = None;
+        self.tail = None;
     }
 
     /// Whether it can turn out otherwise now that `new` bytes have an owner: some of
@@ -423,45 +520,56 @@ fn settle(mut whole: Vec<usize>, wanted: &mut [Wanted], outcome: &mut Outcome) -
 /// `taken`. Of two that come to the same bytes the one with the surer joins has
 /// them.
 fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
-    let length = |extents: &[ByteRange]| -> f64 {
-        let bytes: u64 = extents.iter().map(|extent| extent.len).sum();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "it is for a share, of which no such digit counts"
-        )]
-        let length = bytes as f64;
-        length
-    };
     // The sort is stable, so those that are as sure stay in the order of the medium.
     wanted.sort_by(|one, other| other.path.weakest.total_cmp(&one.path.weakest));
     let mut parts = Vec::new();
-    for photograph in wanted {
-        let Path {
-            extents,
-            units,
-            undecided,
-            ..
-        } = photograph.path;
-        let free = free_of(&extents, photograph.beginning.header_len, taken);
-        let share = length(&free) / length(&extents).max(1.0);
-        if share * f64::from(units) < MIN_PART * f64::from(photograph.total) || free.is_empty() {
+    for mut photograph in wanted {
+        photograph.keep_free(taken);
+        let Wanted {
+            total, path, tail, ..
+        } = photograph;
+        let mut extents = path.extents;
+        let behind = tail.map_or(0, |tail| total.saturating_sub(tail.rest.unit));
+        let there = f64::from(path.units) + f64::from(behind);
+        if there < MIN_PART * f64::from(total) || extents.is_empty() {
             continue;
         }
-        // The two places are behind all of it.
-        let undecided = undecided.filter(|_| free == extents);
-        taken.extend(free.iter().copied());
-        let stage = if free.len() > 1 {
-            Stage::Reassembly
-        } else {
-            Stage::Carve
+        taken.extend(extents.iter().copied());
+        let (stage, confidence) = match tail {
+            Some(_) => (Stage::Reassembly, Confidence::Rebuilt),
+            None if extents.len() > 1 => (Stage::Reassembly, Confidence::PartialOrThumbnail),
+            None => (Stage::Carve, Confidence::PartialOrThumbnail),
         };
-        let confidence = Confidence::PartialOrThumbnail;
+        let rests: Vec<Rest> = tail
+            .iter()
+            .map(|tail| {
+                extents = first_bytes(&extents, tail.beginning);
+                let extent = u32::try_from(extents.len()).unwrap_or(u32::MAX);
+                extents.push(tail.range);
+                Rest {
+                    extent,
+                    ..tail.rest
+                }
+            })
+            .collect();
         parts.push(Finding {
-            may_go_on_at: undecided,
-            ..Finding::new(Format::Jpeg, stage, confidence, free)
+            may_go_on_at: path.undecided,
+            rests: rests.into(),
+            ..Finding::new(Format::Jpeg, stage, confidence, extents)
         });
     }
     parts
+}
+
+/// The first `length` bytes in `extents`, or all when they are fewer.
+fn first_bytes(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
+    let mut left = length;
+    let cut = extents.iter().map(|extent| {
+        let len = extent.len.min(left);
+        left -= len;
+        ByteRange::new(extent.start, len)
+    });
+    cut.filter(|extent| extent.len > 0).collect()
 }
 
 /// What nobody has of the pieces of a photograph, up to the first byte that is
@@ -488,10 +596,10 @@ fn limit_of(start: ByteOffset, end: u64) -> u64 {
 impl<V: Read + Seek> Worker<'_, V> {
     /// The photograph at `start`, when it reads up to its data and there is a
     /// decoder for that.
-    fn photograph(&mut self, start: ByteOffset, grid: Grid, end: u64) -> Option<Photograph> {
+    fn photograph(&mut self, start: ByteOffset, setting: Setting<'_>) -> Option<Photograph> {
         let Self { view, scratch } = self;
-        let limit = limit_of(start, end);
-        Photograph::read(view, start, limit, grid, scratch).ok()?
+        let (limit, grids) = (limit_of(start, setting.end), grids(setting.volumes, start));
+        Photograph::read(view, start, limit, grids, scratch).ok()?
     }
 }
 
@@ -642,11 +750,11 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Beginning, Grid, NEAR_BYTES, Path, STRETCH_BYTES, Wanted, free_of, leftovers, most_first,
-        parts_of, range_of, stretches,
+        Beginning, NEAR_BYTES, Path, Rest, STRETCH_BYTES, Tail, Wanted, free_of, leftovers,
+        most_first, parts_of, range_of, stretches,
     };
     use crate::carve::blocks::{BLOCK_BYTES, Surface};
-    use crate::finding::{ByteOffset, ByteRange, Finding, Spans, Stage};
+    use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 
     const BLOCK: u64 = BLOCK_BYTES as u64;
 
@@ -730,7 +838,6 @@ mod tests {
         let header = extents[0].start;
         Wanted {
             header,
-            grid: Grid::default(),
             total: 1000,
             beginning: Beginning {
                 range: extents[0],
@@ -745,6 +852,7 @@ mod tests {
                 weakest,
                 undecided: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
             },
+            tail: None,
             as_it_lies: None,
             is_settled: false,
         }
@@ -821,6 +929,50 @@ mod tests {
         // What is left of it counts, and not what the search came to.
         assert_eq!(count(100, &[15..30]), 1);
         assert_eq!(count(100, &[14..30]), 0);
+    }
+
+    /// An end was found by where the beginning ends. So it is reported behind that, and
+    /// not at all when somebody else has some of it.
+    #[test]
+    fn an_end_goes_with_the_beginning_that_it_was_found_by() {
+        let parts = |units, taken: &[Range<u64>]| {
+            let tail = Tail {
+                range: blocks(&[60..70])[0],
+                rest: Rest {
+                    extent: 0,
+                    unit: 970,
+                    skipped_bits: 3,
+                    dc_values: [7, 0, 0, 0],
+                },
+                gap: 38 * BLOCK,
+                beginning: 6 * BLOCK,
+            };
+            let photograph = Wanted {
+                tail: Some(tail),
+                ..left(&[10..14, 20..24], units, 31.0)
+            };
+            parts_of(
+                Vec::from([photograph]),
+                &mut blocks(taken).into_iter().collect(),
+            )
+        };
+        let [part] = &*parts(20, &[]) else {
+            panic!("50 units of 1,000 are enough");
+        };
+        assert_eq!(*part.extents, blocks(&[10..14, 20..22, 60..70]));
+        assert_eq!(part.confidence, Confidence::Rebuilt);
+        let [rest] = *part.rests else {
+            panic!("one end: {:?}", part.rests);
+        };
+        assert_eq!((rest.extent, rest.unit, rest.skipped_bits), (2, 970, 3));
+        assert_eq!(parts(19, &[]), []);
+
+        let [part] = &*parts(500, &[22..30]) else {
+            panic!("the beginning is there");
+        };
+        assert_eq!(*part.extents, blocks(&[10..14, 20..22]));
+        assert_eq!(part.confidence, Confidence::PartialOrThumbnail);
+        assert_eq!(*part.rests, []);
     }
 
     #[test]

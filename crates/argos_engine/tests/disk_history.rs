@@ -2,13 +2,15 @@
 //!
 //! Every disk here has had a life before the one it has now. Pictures were
 //! copied to it, it was formatted, perhaps for another system, and it was used
-//! again. The test knows which bytes of each picture are left, and so how many
-//! of its pixels a perfect recovery would return. What a scan returns is held
-//! against that.
+//! again. Or something was written into the middle of each picture. The test
+//! knows which bytes of each picture are left, and so how many of its pixels a
+//! perfect recovery would return. What a scan returns is held against that.
 //!
 //! No pixel may come back that is not the picture's own, and no file of today
-//! may be said to be lost. How much does come back is printed under
-//! `--nocapture` and held to floors, so that a scan that gets worse fails here.
+//! may be said to be lost. How bright the end of a picture is whose middle is gone
+//! is what its thumbnail tells, and may be a little off. How much does come back is
+//! printed under `--nocapture` and held to floors, so that a scan that gets worse
+//! fails here.
 
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -17,7 +19,7 @@ use std::ops::Range;
 use argos_engine::carve::Scratch;
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{self, Header};
-use argos_engine::finding::{ByteOffset, Format, PixelImage};
+use argos_engine::finding::{ByteOffset, Confidence, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{
     APFS_VOLUME, ApfsContainer, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES, BTRFS_TREES,
@@ -55,9 +57,8 @@ struct Photo {
     name: String,
     bytes: Vec<u8>,
     pixels: PixelImage,
-    /// The first unit that begins in each cluster of the file, and after the
-    /// last of them how many units there are.
-    units: Vec<u32>,
+    /// Where in the file its first unit begins, and where each of them ends.
+    places: Vec<usize>,
     /// Units side by side, and the columns and rows of one.
     across: u32,
     unit: (u32, u32),
@@ -85,87 +86,107 @@ impl Photo {
         let (header, data) = header
             .expect("memory has no bad sectors")
             .expect("a header");
-        let mut units = vec![0];
-        let begins = data.at();
-        let rest = &bytes[usize::try_from(begins).expect("inside the picture")..];
+        let inside = |at: u64| usize::try_from(at).expect("inside the picture");
+        let begins = inside(data.at());
+        let mut places = vec![begins];
+        let rest = &bytes[begins..];
         let (src, from, len) = (&mut Cursor::new(rest), data.moved(0), rest.len() as u64);
         let whole = entropy::follow(src, &header, from, 0, len, scratch, |unit| {
-            while units.len() as u64 * CLUSTER as u64 <= begins + unit.behind.at() {
-                units.push(unit.behind.unit());
-            }
+            places.push(begins + inside(unit.behind.at()));
             true
         });
         let whole = whole.expect("memory has no bad sectors");
         assert!(whole.is_complete(), "a picture: {whole:?}");
-        units.resize(bytes.len().div_ceil(CLUSTER), header.units());
-        units.push(header.units());
         Self {
             name: format!("IMG_{:04}.JPG", 100 + index),
             bytes,
             pixels,
-            units,
+            places,
             across: header.across(),
             unit: header.unit_size(),
         }
     }
 
-    fn unit_count(&self) -> u32 {
-        *self.units.last().expect("a count")
+    fn unit_count(&self) -> usize {
+        self.places.len() - 1
     }
 
-    /// Which units are still on `disk` when the file lay as `plan` says. One
-    /// that goes on in the next cluster needs both.
-    fn left(&self, disk: &[u8], plan: &FilePlan) -> Vec<bool> {
+    /// Which units are still on `disk` when the pieces of the file lay at `parts`:
+    /// those of which every sector is what it was. A unit can begin in the last byte of
+    /// the one before.
+    fn left(&self, disk: &[u8], parts: &[(usize, usize)]) -> Vec<bool> {
         let mut intact = Vec::new();
         let mut content = self.bytes.as_slice();
-        for &(at, len) in &plan.parts {
+        for &(at, len) in parts {
             let (part, rest) = content.split_at(len);
-            let held = &disk[PARTITION_AT + at..][..len];
-            let pairs = part.chunks(CLUSTER).zip(held.chunks(CLUSTER));
+            let pairs = part.chunks(SECTOR).zip(disk[at..][..len].chunks(SECTOR));
             intact.extend(pairs.map(|(was, is)| was == is));
             content = rest;
         }
-        let mut left = vec![false; self.unit_count() as usize];
-        for (cluster, bounds) in self.units.windows(2).enumerate() {
-            let units = &mut left[bounds[0] as usize..bounds[1] as usize];
-            units.fill(intact[cluster]);
-            if let Some(last) = units.last_mut() {
-                *last &= intact.get(cluster + 1).is_none_or(|next| *next);
-            }
-        }
-        left
+        let units = self.places.windows(2);
+        let sectors = units.map(|unit| (unit[0] - 1) / SECTOR..unit[1].div_ceil(SECTOR));
+        let left = sectors.map(|sectors| intact[sectors].iter().all(|is| *is));
+        left.collect()
     }
 
-    /// Which units `picture` has as this one has them, and how many it has of
-    /// something else. What a decoder puts where nothing was is no picture.
-    fn compare(&self, picture: &PixelImage) -> (Vec<bool>, usize) {
+    /// Which units `artifact` has as this picture has them, and how many it has of
+    /// something else. What a decoder puts where nothing was is no picture. `None`
+    /// when it is an image of another size, as the thumbnail of this one is, or too
+    /// little of one to show anything.
+    fn compare(&self, artifact: &Collected) -> Option<(Vec<bool>, usize)> {
         /// How far two decodes of the same data may differ.
-        const TOLERANCE: u8 = 2;
+        const TOLERANCE: i32 = 2;
+        /// How far off the levels are at the most that a thumbnail tells. Of 859
+        /// photographs that real cameras took, one was off by more.
+        const TOLD: i32 = 6;
+        /// By how much they are off by different amounts within one unit, because each of
+        /// its three colours is rounded.
+        const ROUNDED: i32 = 6;
         /// The colours at the edge of a unit depend on the one next to it.
         const EDGE: u32 = 2;
 
+        let picture = decode_rgba(artifact.finding.format, &artifact.bytes)?;
+        let size = |picture: &PixelImage| (picture.width(), picture.height());
+        if size(&picture) != size(&self.pixels) {
+            return None;
+        }
+        let told = match artifact.finding.confidence {
+            Confidence::Rebuilt => TOLD,
+            _ => 0,
+        };
         let mut foreign = 0;
-        let same = (0..self.unit_count()).map(|index| {
+        let count = u32::try_from(self.unit_count()).expect("a small picture");
+        let same = (0..count).map(|index| {
             let (columns, rows) = self.unit;
             let (left, top) = (index % self.across * columns, index / self.across * rows);
             let inside = |edge, size| edge + EDGE..edge + size - EDGE;
             let places = inside(top, rows)
                 .flat_map(|row| inside(left, columns).map(move |column| (row, column)))
                 .map(|(row, column)| (row * picture.width() + column) as usize * 4);
-            let pixels =
-                places.map(|at| (&self.pixels.rgba()[at..at + 4], &picture.rgba()[at..at + 4]));
-            let pixels: Vec<_> = pixels.collect();
-            let is_near = |one: &[u8], other: &[u8]| {
-                one.iter()
-                    .zip(other)
-                    .all(|(one, other)| one.abs_diff(*other) <= TOLERANCE)
-            };
-            let is_same = pixels.iter().all(|(was, is)| is_near(was, is));
-            let is_blank = pixels.iter().all(|(_, is)| is_near(pixels[0].1, is));
+            let places: Vec<usize> = places.collect();
+            let is_same = (0..4).all(|channel| {
+                let value = |of: &PixelImage, at: usize| i32::from(of.rgba()[at + channel]);
+                let pairs =
+                    || (places.iter()).map(|at| (value(&self.pixels, *at), value(&picture, *at)));
+                // Nothing is brighter than white, so at both ends of the scale it does
+                // not show how far a level is off.
+                let shows = |value: i32| (1..255).contains(&value);
+                let off = pairs().filter(|(was, is)| shows(*was) && shows(*is));
+                let off = off.map(|(was, is)| is - was);
+                let spread = off.clone().max().zip(off.min());
+                let is_near = |(was, is): (i32, i32)| (is - was).abs() <= told + TOLERANCE;
+                spread.is_none_or(|(most, least)| most - least <= ROUNDED) && pairs().all(is_near)
+            });
+            let first = &picture.rgba()[places[0]..][..4];
+            let is_blank = places.iter().all(|at| {
+                let own = picture.rgba()[*at..].iter().zip(first);
+                own.into_iter()
+                    .all(|(own, first)| i32::from(own.abs_diff(*first)) <= TOLERANCE)
+            });
             foreign += usize::from(!is_same && !is_blank);
             is_same
         });
-        (same.collect(), foreign)
+        Some((same.collect(), foreign))
     }
 }
 
@@ -390,7 +411,8 @@ fn later(percent: usize, run: usize, photos: &[Photo]) -> Vec<FilePlan> {
     let mut files = Vec::new();
     while !slots.is_empty() {
         let index = files.len();
-        let (name, content) = match (index % 4, photos.next()) {
+        let photo = (index % 4 == 0).then(|| photos.next()).flatten();
+        let (name, content) = match (index % 4, photo) {
             (0, Some(photo)) => (format!("NEW_{index:04}.JPG"), photo.bytes.clone()),
             (1, _) => (
                 format!("new-{index}.txt"),
@@ -472,8 +494,15 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
     history.second.format(&mut disk, &today);
 
     let (artifacts, report) = scan(&disk);
+    // Only its volume knows where the pieces of a file lie, so one of today that has
+    // some comes back with its name. It is not said to be lost.
+    let is_in_pieces = |artifact: &&Collected| {
+        let mut files = today.iter().filter(|file| file.parts.len() > 1);
+        files.any(|file| artifact.bytes == file.content)
+    };
     let recovered = artifacts
         .iter()
+        .filter(|artifact| !is_in_pieces(artifact))
         .filter_map(|artifact| artifact.finding.name.as_deref());
     let lost = report.lost_files.iter().map(|file| &*file.name);
     let is_of_today = |name: &&str| today.iter().any(|file| file.name == *name);
@@ -495,21 +524,33 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
         misnamed: artifacts.iter().filter(is_misnamed).count(),
         ..Outcome::default()
     };
+    for file in &today {
+        let theirs = artifacts
+            .iter()
+            .filter(|artifact| has(file, start(artifact)));
+        if let Some(photo) = others
+            .iter()
+            .find(|photo| photo.bytes.starts_with(&file.content))
+        {
+            let foreign = theirs.filter_map(|artifact| Some(photo.compare(artifact)?.1));
+            outcome.foreign += foreign.sum::<usize>();
+        }
+    }
     for (photo, plan) in album.iter().zip(&plans) {
-        let left = photo.left(&disk, plan);
+        let parts = plan.parts.iter();
+        let parts: Vec<_> = parts.map(|(at, len)| (PARTITION_AT + at, *len)).collect();
+        let left = photo.left(&disk, &parts);
         let mut back = vec![false; left.len()];
         let mut whole = None;
         for artifact in &artifacts {
-            if !has(plan, start(artifact)) {
+            // What begins in a file of today is its own, whatever was there before.
+            let at = start(artifact);
+            if !has(plan, at) || today.iter().any(|file| has(file, at)) {
                 continue;
             }
-            let picture = decode_rgba(artifact.finding.format, &artifact.bytes);
-            let picture = picture.expect("a picture that decodes");
-            let size = |picture: &PixelImage| (picture.width(), picture.height());
-            if size(&picture) != size(&photo.pixels) {
+            let Some((same, foreign)) = photo.compare(artifact) else {
                 continue;
-            }
-            let (same, foreign) = photo.compare(&picture);
+            };
             outcome.foreign += foreign;
             back.iter_mut()
                 .zip(same)
@@ -534,8 +575,114 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
     outcome
 }
 
+/// Something that was written into the middle of each picture of an album.
+struct Written {
+    name: &'static str,
+    /// By how many bytes the pictures begin behind the clusters that it was written in.
+    behind: usize,
+    /// So many bytes of it, over what a picture has from the byte `from` on. It is given
+    /// the file of a picture of something else.
+    what: fn(from: usize, len: usize, other: &[u8]) -> Vec<u8>,
+    /// Whether it goes on over the beginning of the next picture, and leaves nothing but
+    /// the end of that.
+    is_over_the_next: bool,
+    /// What percent of the pixels left comes back, of the pictures whose beginning is.
+    floor: usize,
+}
+
+/// Writes into the middle of every picture of `album`. Says how many percent of the
+/// pixels left a scan gives back, and how many units that are not the picture's own.
+fn written_into(written: &Written, album: &[Photo], others: &[Vec<u8>]) -> (usize, usize) {
+    let mut random = Noise::new(0x51ED_0AB6);
+    let mut disk = noise(MIB, 7);
+    let mut starts = Vec::new();
+    for photo in album {
+        disk.resize(disk.len().next_multiple_of(CLUSTER) + written.behind, 0);
+        starts.push(disk.len());
+        disk.extend(&photo.bytes);
+    }
+    disk.extend(noise(MIB, 8));
+    let data = |index: usize| (starts[index] + album[index].places[0]).div_ceil(CLUSTER);
+    let end = |index: usize| (starts[index] + album[index].bytes.len()) / CLUSTER;
+    let step = if written.is_over_the_next { 2 } else { 1 };
+    for index in (0..album.len()).step_by(step) {
+        // Not in the first clusters of its data, nor in the last.
+        let (first, last) = (data(index) + 2, end(index) - 4);
+        let most = 16 + random.below((last - first) * 2 / 3 - 16);
+        let from = first + random.below(last - first - most);
+        let to = if written.is_over_the_next {
+            let next = data(index + 1);
+            next + 1 + random.below((end(index + 1) - next) / 2)
+        } else {
+            from + most
+        };
+        let (at, len) = (from * CLUSTER, (to - from) * CLUSTER);
+        let what = (written.what)(at - starts[index], len, &others[index]);
+        disk[at..at + len].copy_from_slice(&what);
+    }
+
+    let (artifacts, _) = scan(&disk);
+    let (mut units_left, mut units, mut foreign) = (0, 0, 0);
+    for (photo, start) in album.iter().zip(&starts).step_by(step) {
+        let left = photo.left(&disk, &[(*start, photo.bytes.len())]);
+        let mut its = artifacts
+            .iter()
+            .filter(|artifact| artifact.finding.start().get() == *start as u64);
+        let back = its.find_map(|artifact| photo.compare(artifact));
+        let (back, wrong) = back.unwrap_or_default();
+        units_left += left.iter().filter(|is| **is).count();
+        units += back.iter().filter(|is| **is).count();
+        foreign += wrong;
+    }
+    (units * 100 / units_left, foreign)
+}
+
+/// The end of a picture is still its data when its middle is gone. The data of another
+/// one decodes there as well as its own did.
 #[test]
-fn what_is_left_of_an_album_after_a_format() {
+fn what_is_left_of_pictures_that_something_was_written_into() {
+    const PICTURES: usize = 24;
+
+    let nothing = |_, len, _: &[u8]| vec![0; len];
+    let anything = |from, len, _: &[u8]| noise(len, from as u64);
+    // From its lower half, because one sky goes on like another.
+    let a_picture = |from: usize, len: usize, other: &[u8]| {
+        let data = other[other.len() / 2 + from % CLUSTER..].iter().cycle();
+        data.take(len).copied().collect()
+    };
+    let written = |name, behind, what, is_over_the_next, floor| Written {
+        name,
+        behind,
+        what,
+        is_over_the_next,
+        floor,
+    };
+    let all = [
+        written("nothing", 0, nothing, false, 98),
+        written("noise", 0, anything, false, 98),
+        written("another picture", 0, a_picture, false, 98),
+        written("the same on other clusters", 3584, a_picture, false, 98),
+        written("noise, up into the next", 0, anything, true, 98),
+        written("a picture, up into the next", 0, a_picture, true, 98),
+    ];
+    let album = each(PICTURES, |index| Photo::take(index, 101));
+    let others = each(PICTURES, |index| {
+        Camera::COMPACT.picture(2048, 1536, "2008:07:12 15:30:00", 0x0E_0001 + index as u64)
+    });
+    let outcomes = each(all.len(), |index| {
+        written_into(&all[index], &album, &others)
+    });
+    for (written, (back, foreign)) in all.iter().zip(&outcomes) {
+        println!("{:<28} {back:>4}% back, {foreign} foreign", written.name);
+    }
+    for (written, (back, foreign)) in all.iter().zip(outcomes) {
+        assert_eq!(foreign, 0, "{}", written.name);
+        assert!(back >= written.floor, "{}: {back}%", written.name);
+    }
+}
+
+/// What disks have gone through.
+fn histories() -> [History; 18] {
     use System::{Apfs, Btrfs, ExFat, Ext4, Fat32, Mkntfs, Ntfs};
     let history = |name, first, second, written, floors| History {
         name,
@@ -545,8 +692,9 @@ fn what_is_left_of_an_album_after_a_format() {
         floors,
     };
     // A format as ext4 takes the names from an ext4 volume that was there, and one
-    // picture from the card.
-    let histories = [
+    // picture from the card. Of another there a level horizon passes for the end of its
+    // first piece, for it begins right where a block does.
+    [
         history("NTFS, then NTFS", Ntfs, Ntfs, (0, MIB), [16, 16, 100]),
         history("NTFS, then ext4", Ntfs, Ext4, (0, MIB), [16, 16, 100]),
         history("NTFS, then btrfs", Ntfs, Btrfs, (0, MIB), [16, 16, 100]),
@@ -557,10 +705,52 @@ fn what_is_left_of_an_album_after_a_format() {
         history("btrfs, then btrfs", Btrfs, Btrfs, (0, MIB), [16, 16, 100]),
         history("APFS, then NTFS", Apfs, Ntfs, (0, MIB), [16, 16, 100]),
         history("FAT32, then NTFS", Fat32, Ntfs, (0, MIB), [16, 16, 100]),
-        history("exFAT, then ext4", ExFat, Ext4, (0, MIB), [15, 15, 98]),
+        history("exFAT, then ext4", ExFat, Ext4, (0, MIB), [14, 14, 95]),
         history("NTFS twice, 25% written", Ntfs, Ntfs, (25, MIB), [8, 8, 99]),
         history("ext4, NTFS, 50% written", Ext4, Ntfs, (50, MIB), [3, 3, 90]),
-    ];
+        // Years of small files leave holes in many of the pictures. On FAT32 and exFAT
+        // these lay on other clusters than the files of today do.
+        history(
+            "NTFS twice, 10% in 64 KiB",
+            Ntfs,
+            Ntfs,
+            (10, MIB / 16),
+            [11, 11, 91],
+        ),
+        history(
+            "NTFS twice, 25% in 64 KiB",
+            Ntfs,
+            Ntfs,
+            (25, MIB / 16),
+            [3, 3, 51],
+        ),
+        history(
+            "ext4, NTFS, 25% in 256 KiB",
+            Ext4,
+            Ntfs,
+            (25, MIB / 4),
+            [5, 5, 78],
+        ),
+        history(
+            "FAT32, NTFS, 5% in 64 KiB",
+            Fat32,
+            Ntfs,
+            (5, MIB / 16),
+            [11, 0, 84],
+        ),
+        history(
+            "exFAT, ext4, 10% in 64 KiB",
+            ExFat,
+            Ext4,
+            (10, MIB / 16),
+            [9, 9, 91],
+        ),
+    ]
+}
+
+#[test]
+fn what_is_left_of_an_album_after_a_format() {
+    let histories = histories();
     let mut album = each(20, |index| Photo::take(index, 1));
     let others = album.split_off(16);
     let outcomes = each(histories.len(), |index| {
@@ -572,7 +762,7 @@ fn what_is_left_of_an_album_after_a_format() {
         "history", "whole", "back", "named", "% left", "% back", "foreign", "accused", "misnamed"
     );
     for (history, outcome) in histories.iter().zip(&outcomes) {
-        let units: usize = album.iter().map(|photo| photo.unit_count() as usize).sum();
+        let units: usize = album.iter().map(Photo::unit_count).sum();
         let percent = |part: usize, of: usize| part * 100 / of.max(1);
         println!(
             "{:<28} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>8}",

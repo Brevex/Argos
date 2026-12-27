@@ -28,6 +28,7 @@ use crate::carve::blocks::BLOCK_BYTES;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
+use crate::carve::{Scratch, rebuild};
 use crate::finding::{
     self, Artifact, ArtifactSink, ByteRange, Capture, Confidence, Digest, Finding, Format,
     PixelImage, Spans, Stage, clears_floor, over_white,
@@ -113,6 +114,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 seen: HashSet::with_capacity(findings.len()),
                 whole: Vec::new(),
                 spare: Vec::new(),
+                scratch: Scratch::new(),
                 stored_bytes: 0,
                 recovered: Spans::default(),
                 evidence: Vec::new(),
@@ -211,6 +213,8 @@ struct Writer<'a, V, S> {
     whole: Vec<u8>,
     /// Buffers to be `whole` again, once what they held has been described.
     spare: Vec<Vec<u8>>,
+    /// Buffers for the decoder of an image that has to be made of its parts.
+    scratch: Scratch,
     /// Bytes handed to the sink so far.
     stored_bytes: u64,
     /// Where the findings lie that could be read back, stored or not.
@@ -234,10 +238,22 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             .ok()
             .filter(|length| *length <= MAX_DECODE_BYTES);
         let bytes = Assembled::new(self.view, &finding.extents);
-        let digest = match held {
+        let mut digest = match held {
             Some(length) => read_whole(bytes, length, &mut self.whole),
             None => digest_of(bytes, length),
         };
+        let mut missing_rows = Vec::new();
+        if !finding.rests.is_empty() {
+            // The file is what is made of these bytes.
+            let extents = &finding.extents;
+            let composed = digest.filter(|_| held.is_some()).and_then(|_| {
+                rebuild::compose(&self.whole, extents, &finding.rests, &mut self.scratch)
+            });
+            digest = composed.map(|composed| {
+                (self.whole, missing_rows) = (composed.bytes, composed.missing_rows);
+                Digest::new(Sha256::digest(&self.whole).into())
+            });
+        }
         let coverage = &mut self.report.coverage;
         let Some(sha256) = digest else {
             // The bytes cannot be read back, so nothing is reported.
@@ -259,10 +275,17 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             (None, Capture::default())
         };
         let probable_file = self.inventory.probable(finding, &capture);
+        let length = if finding.rests.is_empty() {
+            length
+        } else {
+            self.whole.len() as u64
+        };
         let artifact = Artifact {
             finding,
+            length,
             sha256,
             pixels,
+            missing_rows: &missing_rows,
             capture: &capture,
             probable_file: probable_file.as_ref(),
         };
@@ -300,7 +323,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         self.evidence
             .push((finding.start().get(), Evidence::measured(pixels, &capture)));
         if held.is_some() {
-            self.send(at, finding.format);
+            self.send(at, finding.format, missing_rows);
         }
 
         self.report.artifacts += 1;
@@ -314,12 +337,13 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
     /// Sends the artifact just stored to be described, with the buffer that
     /// holds it, and takes in what has come back.
-    fn send(&mut self, at: usize, format: Format) {
+    fn send(&mut self, at: usize, format: Format, missing_rows: Vec<[u32; 2]>) {
         let Some(jobs) = &self.jobs else { return };
         let job = Described {
             at,
             row: self.report.annotations[at],
             format,
+            missing_rows,
             bytes: mem::replace(&mut self.whole, self.spare.pop().unwrap_or_default()),
             preview: None,
         };
@@ -432,6 +456,8 @@ struct Described {
     at: usize,
     row: Annotation,
     format: Format,
+    /// Its rows of pixels that show nothing.
+    missing_rows: Vec<[u32; 2]>,
     /// The bytes it was stored from.
     bytes: Vec<u8>,
     /// Its preview, encoded, once rendered.
@@ -451,12 +477,16 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
             }
             if config.triage {
                 let held = decode::rows_held(artifact.format, &image);
-                if held == image.height() {
+                let missing = &mut artifact.missing_rows;
+                if held < image.height() {
+                    missing.push([held, image.height()]);
+                }
+                if missing.is_empty() {
                     groups.describe(&mut artifact.row, &image);
                 } else {
                     // What it lost is no part of the picture. Nor can what is
                     // left be told from the top of another: skies look alike.
-                    artifact.row.score = Some(triage::decide(&image.top(held)));
+                    artifact.row.score = Some(triage::decide(&image.without(missing)));
                 }
             }
         }

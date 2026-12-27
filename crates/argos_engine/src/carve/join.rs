@@ -14,6 +14,11 @@
 //! Another shot of the same scene shows the same, so the pixels on both sides of
 //! a join are asked as well (`Raster`).
 //!
+//! The data of another photograph can follow that of a piece without any fault,
+//! and once there is a row of it, its rows foretell each other as well as those of
+//! this one do. So each piece is asked by its pixels too where something else
+//! begins in it.
+//!
 //! The count of units is asked last. An image that ends with another number of
 //! them than its header states went wrong somewhere: where its pixels say so, or
 //! at the join for which least speaks. That one is taken back, with all behind
@@ -26,10 +31,10 @@
 use std::io::{Read, Seek};
 
 use super::blocks::BLOCK_BYTES;
-use super::entropy::{self, Header, MIDDLE_LEVEL, Place, ScanStop};
+use super::entropy::{self, Header, Place, ScanStop};
 use super::evidence::{FALL, Guide, Look, Rows, Sketch, Thumbnail, WINDOW_UNITS, count, real};
 use super::raster::Raster;
-use super::reassemble::{Assembled, Broken, Cost, Grid, MAX_FRAGMENTS};
+use super::reassemble::{Assembled, Broken, Cost, Grid, Grids, MAX_FRAGMENTS};
 use super::strands::{Proposal, Strands};
 use super::{SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
@@ -37,7 +42,7 @@ use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 /// Most units a photograph has that is put together: 67 million pixels of the
 /// smallest units there are. Their levels are in memory at once
 /// (`A-BOUNDED-ALLOC`).
-const MAX_UNITS: usize = 1 << 20;
+pub(super) const MAX_UNITS: usize = 1 << 20;
 
 /// Units that a place is judged by, and those by which the best few are
 /// weighed. A sky tells little, and what comes behind it more.
@@ -98,12 +103,34 @@ const CLEAR: f32 = 10.0;
 /// None of these says more than 5 against itself, and 99 in 100 say 30 for
 /// themselves. Of the joins between two shots that lie 0.2% to 2% of the picture
 /// apart 94 in 100 are refused, and one says 30 for itself.
-const TORN: f32 = 10.0;
+pub(super) const TORN: f32 = 10.0;
 const SEAMLESS: f32 = -30.0;
 
+/// Whether another picture begins where the pixels say so much against going on, and
+/// the row above tells so much for it ([`Photograph::goes_on`]).
+///
+/// A program that made a photograph smaller and wrote it anew leaves its own lines in
+/// it, and a wall or a page has some too. In 1,774 whole pictures the pixels say more
+/// than [`TORN`] at 201 of 347,000 ends of clusters. Weighed like this they do at three,
+/// all of them in a page of text. Where the data of another photograph begins the row
+/// above tells nothing. Between shots that lie up to 2% of the picture apart the pixels
+/// say it at 682 of 792 joins, and the row above outweighs 19 of these.
+pub(super) fn is_torn(speaks: f32, goes_on: impl FnOnce() -> f32) -> bool {
+    /// How many times what the row above tells the pixels have to say.
+    const OUTWEIGHED: f32 = 6.0;
+
+    speaks > TORN && goes_on() < WORTH_WEIGHING.max(speaks / OUTWEIGHED)
+}
+
 /// How far below nothing what follows a fall of the evidence may stay, with how
-/// far it fell, to pass for the photograph's own.
+/// far it fell, to pass for the photograph's own, and by how much it has to rise again
+/// behind the lowest it gets to.
+///
+/// Of 4,976 falls where the data of another photograph began 21 would pass by the first
+/// alone, and four do by both. Plain data says little against any picture, and nothing
+/// for it.
 const UNEXPLAINED: f32 = -10.0;
+const RISES_AGAIN: f32 = 4.0;
 
 /// The most that such a fall counts for in a photograph that has all its units.
 /// One whole photograph in a hundred has one.
@@ -125,12 +152,12 @@ pub struct Photograph {
     /// Where its data begins.
     data: Place,
     thumbnail: Option<Thumbnail>,
-    grid: Grid,
+    grids: Grids,
 }
 
 impl Photograph {
     /// Reads the JPEG at `start` up to its data, with its thumbnail. Its pieces
-    /// begin on `grid`.
+    /// begin and end on `grids`.
     ///
     /// `None` when no decoder here knows its coding, or when it is larger than
     /// any that a camera takes.
@@ -142,7 +169,7 @@ impl Photograph {
         src: &mut R,
         start: ByteOffset,
         limit: u64,
-        grid: Grid,
+        grids: impl Into<Grids>,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, MediumError> {
         let Some((header, data)) = Header::read(src, start, limit, scratch)? else {
@@ -166,7 +193,7 @@ impl Photograph {
             start: start.get(),
             data,
             thumbnail,
-            grid,
+            grids: grids.into(),
         }))
     }
 
@@ -176,12 +203,27 @@ impl Photograph {
         &self.header
     }
 
-    fn across(&self) -> usize {
+    /// Units in a row of it, and in all of it.
+    pub(super) fn across(&self) -> usize {
         count(self.header.across())
     }
 
-    fn total(&self) -> usize {
+    pub(super) fn total(&self) -> usize {
         count(self.header.units())
+    }
+
+    pub(super) fn thumbnail(&self) -> Option<&Thumbnail> {
+        self.thumbnail.as_ref()
+    }
+
+    /// Where its pieces begin and end.
+    pub(super) fn grids(&self) -> &Grids {
+        &self.grids
+    }
+
+    /// Where its data begins, counted from its first byte.
+    pub(super) fn data_place(&self) -> Place {
+        self.data.moved(self.data.at().saturating_sub(self.start))
     }
 
     /// Where its first piece begins to say what it shows.
@@ -201,6 +243,52 @@ impl Photograph {
     /// unit `from` on.
     fn guide<'a>(&self, known: &'a Known, from: usize) -> Guide<'a> {
         Guide::new(&self.header, known.sketch.as_ref(), &known.looks, from)
+    }
+
+    /// What the row above tells for data that shows `looks` to go on behind unit
+    /// `from` by itself, whatever photograph it is of.
+    ///
+    /// It is the most that it gets to, for a piece ends where a cluster does. What
+    /// speaks against the photograph behind units of its own is something in the
+    /// picture. It tells [`SURE_BY_ROWS`] of 998 in 1,000 clusters within a photograph,
+    /// and of 5 in a million that begin with anything else.
+    pub(super) fn goes_on(&self, looks: &[Look], from: usize) -> f32 {
+        let guide = Guide::new(&self.header, None, looks, from);
+        let end = looks.len().min(from + self.across());
+        highest(&guide.curve(&looks[..end], from, Rows::Before))
+    }
+
+    /// Whether another picture begins at unit `from` of `looks` by what `sketch` and the
+    /// row above foretell, where the pixels say nothing.
+    ///
+    /// A sky that is all grain foretells no line of itself, so the pixels are silent there.
+    /// The rows of the other picture foretell each other, and soon make up for less than
+    /// [`FALL`]. So it is one where the evidence falls by `FALLS`, and what does not come from
+    /// these rows never makes up for that.
+    ///
+    /// It is so at none of 82,000 ends of clusters where a photograph goes on, at four of
+    /// 8,800 in pictures with bars, and at 998 of 1,000 where another one begins.
+    fn is_left_at(&self, sketch: &Sketch, looks: &[Look], from: usize) -> bool {
+        const FALLS: f32 = 8.0;
+        const MAKES_UP: f32 = 10.0;
+        /// Rows in which it falls, and in which it is made up for.
+        const FALLS_IN: usize = 2;
+        const MADE_UP_IN: usize = 8;
+
+        if from < self.across() {
+            return false;
+        }
+        let guide = Guide::new(&self.header, Some(sketch), looks, from);
+        let curve = |rows_behind: usize, rows: Rows| {
+            let end = looks.len().min(from + rows_behind * self.across());
+            guide.curve(&looks[..end], from, rows)
+        };
+        let mut most = 0.0_f32;
+        let falls = curve(FALLS_IN, Rows::All).into_iter().any(|sum| {
+            most = most.max(sum);
+            most - sum >= FALLS
+        });
+        falls && highest(&curve(MADE_UP_IN, Rows::Before)) < MAKES_UP
     }
 }
 
@@ -230,7 +318,7 @@ enum End {
     Broke,
     /// After as many units as were asked for.
     Open,
-    /// Where the pixels say that another shot of the scene begins.
+    /// Where the pixels say that something else begins.
     Torn,
 }
 
@@ -286,7 +374,18 @@ pub fn begin<R: Read + Seek>(
     scratch: &mut Scratch,
 ) -> (Beginning, Cost) {
     let mut decoder = Decoder::new(src, photograph, taken, medium_len, scratch);
-    let known = decoder.first_piece();
+    let mut known = decoder.first_piece();
+    if let Some((until, units)) = asked_up_to(known.end, &known.marks, known.looks.len()) {
+        let pieces = [photograph.up_to(until)];
+        let looks = &known.looks[..units];
+        if let Some((torn, _)) = decoder.tear(&known.marks, looks, &pieces, false) {
+            known.ends_at(known.marks[torn]);
+        }
+    }
+    let until = known.marks.last().map_or(0, |mark| mark.at);
+    if let Some(mark) = decoder.left_at(&known, &[photograph.up_to(until)]) {
+        known.ends_at(mark);
+    }
     let last = known.marks[..decoder.owned(&known)].last();
     let end = last.map_or(photograph.data.at(), |mark| mark.at);
     let beginning = Beginning {
@@ -321,7 +420,7 @@ pub fn torn<R: Read + Seek>(
     );
     let (until, units) = asked_up_to(track.end, &track.marks, looks.len())?;
     let pieces = [photograph.up_to(until)];
-    let index = match decoder.tear(&track.marks, units, &pieces) {
+    let index = match decoder.tear(&track.marks, &looks[..units], &pieces, true) {
         Some((index, _)) => index,
         None if matches!(track.end, End::Whole(_)) => return None,
         None => track.marks.len() - 1,
@@ -380,18 +479,32 @@ struct Known {
 }
 
 impl Known {
+    /// Ends the last piece at `torn`, one of its marks, where the pixels say that
+    /// something else begins.
+    fn ends_at(&mut self, torn: Mark) {
+        let kept = self.marks.partition_point(|mark| mark.at <= torn.at);
+        self.marks.truncate(kept);
+        self.looks.truncate(torn.unit());
+        self.end = End::Torn;
+        // Where the evidence fell before that, it still did.
+        if !self.fell || self.kept > torn.unit() {
+            (self.kept, self.fell) = (torn.unit(), false);
+        }
+    }
+
     /// The likeliest ends of a piece whose evidence goes up to unit `kept`, the
-    /// first first.
+    /// first first. Another piece can only go on where one of its `own` clusters ends.
     ///
     /// When the evidence `fell` there, the piece ends near by. Otherwise the
     /// decoder failed, which it does soon behind the end, but not always in the
     /// same cluster.
-    fn ends(&self, kept: usize, fell: bool) -> impl Iterator<Item = &Mark> {
+    fn ends(&self, kept: usize, fell: bool, own: Grid) -> impl Iterator<Item = &Mark> {
         /// Most ends that are looked at.
         const MOST: usize = 4;
 
-        let near = self.marks.partition_point(|mark| mark.unit() < kept);
-        let last = self.marks.len().checked_sub(1);
+        let marks: Vec<&Mark> = self.marks.iter().filter(|mark| own.has(mark.at)).collect();
+        let near = marks.partition_point(|mark| mark.unit() < kept);
+        let last = marks.len().checked_sub(1);
         let before =
             |index: Option<usize>, by: usize| index.and_then(|index| index.checked_sub(by));
         let order = if fell {
@@ -413,7 +526,7 @@ impl Known {
         };
         let marks = (0..order.len())
             .filter(is_new)
-            .filter_map(move |place| self.marks.get(order[place]?));
+            .filter_map(move |place| marks.get(order[place]?).copied());
         marks.filter(|mark| mark.unit() > 0).take(MOST)
     }
 }
@@ -519,18 +632,16 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let limit = stream.len();
         let sector_at = tail + at.wrapping_neg() % SECTOR_BYTES as u64;
 
-        let steps = photograph.header.steps();
-        let blocks = photograph.header.blocks().map(f32::from);
+        let level = photograph.header.levels();
         let mut marks = Vec::new();
-        let cluster = photograph.grid.unit();
-        let mut next = photograph.grid.floor(at).saturating_add(cluster);
+        let mut next = photograph.grids.next(at);
         let mut last: Option<Place> = None;
         // Before the first unit of this piece ends, nothing can be told of what
         // would follow it.
         let mut mark_before = |place: u64, last: Option<Place>| {
             while next < place {
                 marks.extend(last.map(|place| Mark { at: next, place }));
-                next = next.saturating_add(cluster);
+                next = photograph.grids.next(next);
             }
         };
         let mut left = most;
@@ -546,16 +657,8 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
                     mark_before(place, last);
                     last = Some(unit.behind.moved(place));
                 }
-                let level = std::array::from_fn(|component| {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "a level takes 15 bits, and of what is no level no digit counts"
-                    )]
-                    let sum = unit.sums[component] as f32;
-                    sum / blocks[component] * steps[component] + MIDDLE_LEVEL
-                });
                 looks.push(Look {
-                    level,
+                    level: level(&unit.sums),
                     edges: unit.edges,
                 });
                 left -= 1;
@@ -575,7 +678,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             ScanStop::Complete => End::Whole(stopped),
             ScanStop::Left => End::Open,
             ScanStop::Short => End::Short,
-            ScanStop::Broke | ScanStop::Unsupported => End::Broke,
+            ScanStop::Broke | ScanStop::Long | ScanStop::Unsupported => End::Broke,
         };
         if matches!(end, End::Short | End::Broke) {
             mark_before(stopped.saturating_add(AHEAD + 1), last);
@@ -585,6 +688,12 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             end,
             bytes: outcome.end.get(),
         }
+    }
+
+    /// The end of the first cluster of a piece that `track` went along.
+    fn first_own<'t>(&self, track: &'t Track) -> Option<&'t Mark> {
+        let own = self.photograph.grids.own();
+        track.marks.iter().find(|mark| own.has(mark.at))
     }
 
     /// Decodes the first piece, and says how far it goes.
@@ -654,26 +763,12 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     fn begins_cluster(&self, known: &Known, next: usize, kept: usize) -> bool {
         let first = next.checked_sub(1).map(|first| known.marks[first].unit());
         first.is_none_or(|first| {
+            if rests_across(&known.looks[..kept], first) {
+                return true;
+            }
             let guide = self.photograph.guide(known, first);
             highest(&guide.curve(&known.looks[..kept], first, Rows::Before)) >= WORTH_WEIGHING
         })
-    }
-
-    /// Whether the data goes on behind `mark` by itself, whatever photograph it is
-    /// of. No piece ends there.
-    ///
-    /// The row above says so of 998 in 1,000 clusters within a photograph, and of
-    /// fewer than 6 in a million that begin with anything else.
-    fn goes_on(&self, looks: &[Look], marks: &[Mark], mark: &Mark) -> bool {
-        let next = marks.partition_point(|other| other.at <= mark.at);
-        let Some(next) = marks.get(next) else {
-            return false;
-        };
-        let unit = mark.unit();
-        let guide = Guide::new(&self.photograph.header, None, looks, unit);
-        let end = looks.len().min(unit + TRIAL_UNITS);
-        let curve = guide.curve(&looks[..end], unit, Rows::Before);
-        reached(&curve, next.unit() - unit).0 >= SURE_BY_ROWS
     }
 
     /// How surely the last piece is another photograph's from its first unit on,
@@ -696,7 +791,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             if looks.len() <= known.looks.len() {
                 return None;
             }
-            looks.truncate(track.marks.first().map_or(looks.len(), Mark::unit));
+            looks.truncate(self.first_own(&track).map_or(looks.len(), Mark::unit));
             end = track.end;
         }
         let guide = Guide::new(&self.photograph.header, None, &looks, from);
@@ -709,12 +804,23 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
 
     /// How many clusters of the piece are the photograph's. The evidence is taken
     /// of several units at once, so it falls a few before a cluster ends that is.
+    ///
+    /// Clusters of two volumes can end within one block, and a decoder gets over the bytes
+    /// in between whatever they are: over 512 of noise in 2 of 100 cases, and of text in
+    /// 58. So these have to show that they are the photograph's.
     fn owned(&self, known: &Known) -> usize {
-        let within = known
-            .marks
-            .partition_point(|mark| mark.unit() <= known.kept);
-        let has_next = within < known.marks.len() && self.begins_cluster(known, within, known.kept);
-        within + usize::from(has_next)
+        let (marks, kept) = (&known.marks, known.kept);
+        let within = marks.partition_point(|mark| mark.unit() <= kept);
+        let has_next = within < marks.len() && self.begins_cluster(known, within, kept);
+        let mut owned = within + usize::from(has_next);
+        let last = marks[..owned].last().map_or(0, |mark| mark.at);
+        while owned > 1
+            && last - marks[owned - 2].at < BLOCK_BYTES as u64
+            && !self.begins_cluster(known, owned - 1, kept)
+        {
+            owned -= 1;
+        }
+        owned
     }
 
     /// What the photograph tells of the data at `at` when it goes on there behind
@@ -740,7 +846,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(track.bytes);
         let has_all = looks.len() >= total;
         looks.truncate(from + WEIGHED_UNITS);
-        let first = match (track.marks.first(), track.end) {
+        let first = match (self.first_own(&track), track.end) {
             (Some(next), _) => next.unit() - from,
             (None, End::Whole(_) | End::Open) => looks.len() - from,
             // No piece ends before its first cluster does.
@@ -811,20 +917,59 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         }
         self.cost.exact_decodes = self.cost.exact_decodes.saturating_add(1);
         self.cost.exact_bytes = self.cost.exact_bytes.saturating_add(stream.len());
-        let mut bytes = Vec::with_capacity(length);
+        // Of an image without its end the decoder leaves out the row where it stops.
+        let end = [0xFF, jpeg::EOI];
+        let mut bytes = Vec::with_capacity(length + end.len());
         stream.read_to_end(&mut bytes).ok()?;
+        bytes.extend(end);
         Raster::decode(&bytes, &self.photograph.header)
     }
 
-    /// Which of the `marks` in `pieces` is where the pixels say most that another
-    /// shot of the scene begins, and how much they do. `units` are those in all
+    /// Which of the `marks` in `pieces` is the first where the pixels say that
+    /// something else begins, and how much they do. `looks` are the units in all
     /// pieces. `None` when they say so nowhere.
-    fn tear(&mut self, marks: &[Mark], units: usize, pieces: &[ByteRange]) -> Option<(usize, f32)> {
+    ///
+    /// The row above may outweigh them, unless it is known that something `is_off`. They
+    /// say some of it at each mark in the row before the right one, and most of it there.
+    fn tear(
+        &mut self,
+        marks: &[Mark],
+        looks: &[Look],
+        pieces: &[ByteRange],
+        is_off: bool,
+    ) -> Option<(usize, f32)> {
         let raster = self.raster(pieces)?;
-        let marks = marks.iter().enumerate();
-        let torn = marks.map(|(index, mark)| (index, raster.torn(mark.unit()..units)));
-        let torn = torn.filter(|(_, speaks)| *speaks > TORN);
-        torn.max_by(|a, b| a.1.total_cmp(&b.1))
+        let mut torn = marks
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| (index, raster.torn(mark.unit()..looks.len())))
+            .filter(|(index, speaks)| {
+                let goes_on = || self.photograph.goes_on(looks, marks[*index].unit());
+                is_torn(*speaks, || if is_off { 0.0 } else { goes_on() })
+            });
+        let first = torn.next()?;
+        let row_end = marks[first.0].unit() + self.photograph.across();
+        let near = torn.take_while(|(index, _)| marks[*index].unit() < row_end);
+        near.chain([first]).max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The first mark in the last of the `pieces` of `known` where neither the pixels nor
+    /// the row above say that the photograph goes on, and the thumbnail says that it does
+    /// not.
+    fn left_at(&mut self, known: &Known, pieces: &[ByteRange]) -> Option<Mark> {
+        let (sketch, units) = (known.sketch.as_ref()?, known.marks.last()?.unit());
+        let (photograph, looks) = (self.photograph, &known.looks[..units]);
+        let is_left = |mark: &&Mark| photograph.is_left_at(sketch, looks, mark.unit());
+        let left: Vec<Mark> = known.marks.iter().filter(is_left).copied().collect();
+        if left.is_empty() {
+            return None;
+        }
+        let raster = self.raster(pieces);
+        let says = |mark: &Mark| {
+            let torn = |raster: &Raster| raster.torn(mark.unit()..units);
+            raster.as_ref().map_or(0.0, torn)
+        };
+        left.into_iter().find(|mark| says(mark) > SEAMLESS)
     }
 
     /// The same path, which is whole only when the bytes are an image to who
@@ -900,6 +1045,7 @@ struct Search<'a, R> {
 impl<R: Read + Seek> Search<'_, R> {
     fn run(&mut self) -> Result<Path, Stopped> {
         let mut known = self.decoder.first_piece();
+        self.ends_where_torn(&mut known);
         // The photograph as it had all its units and pixels that were torn.
         let mut torn: Option<Path> = None;
         // The units where the last piece may have ended before, once nothing goes
@@ -910,7 +1056,10 @@ impl<R: Read + Seek> Search<'_, R> {
             if let End::Whole(end) = known.end {
                 self.find_twins();
                 let path = self.path(&known, Some(end));
-                let speaks = torn.is_none().then(|| self.tears(&mut known)).flatten();
+                let speaks = torn
+                    .is_none()
+                    .then(|| self.tears(&mut known, true))
+                    .flatten();
                 let Some(speaks) = speaks else {
                     return Ok(path);
                 };
@@ -947,8 +1096,15 @@ impl<R: Read + Seek> Search<'_, R> {
         }
         // It is that all the same when nothing else goes on there. But a part of it
         // ends where the pixels say so.
-        let torn = torn.filter(|path| path.is_whole);
-        Ok(torn.unwrap_or_else(|| self.path(&known, None)))
+        if let Some(path) = torn.filter(|path| path.is_whole) {
+            return Ok(path);
+        }
+        let until = known.marks.last().map_or(0, |mark| mark.at);
+        let pieces: Vec<_> = self.pieces(until).collect();
+        if let Some(mark) = self.decoder.left_at(&known, &pieces) {
+            self.ends_at(&mut known, mark);
+        }
+        Ok(self.path(&known, None))
     }
 
     /// Fails when the search has been told to stop.
@@ -991,7 +1147,8 @@ impl<R: Read + Seek> Search<'_, R> {
         fell: bool,
     ) -> Result<Option<Join>, Stopped> {
         let mut joins: Vec<Join> = Vec::new();
-        for mark in known.ends(kept, fell) {
+        let own = self.decoder.photograph.grids.own();
+        for mark in known.ends(kept, fell, own) {
             self.look_behind(mark, known, fell, &mut joins)?;
         }
         joins.sort_by(|a, b| b.worth.total_cmp(&a.worth));
@@ -1054,17 +1211,18 @@ impl<R: Read + Seek> Search<'_, R> {
         const FAR_SHARE: f32 = 0.25;
         const MOST_FAR: f32 = 30.0;
 
-        if self.decoder.goes_on(&known.looks, &known.marks, mark) {
+        let photograph = self.decoder.photograph;
+        let is_last = known.marks.last().map(Mark::unit) == Some(mark.unit());
+        // No piece ends there. Nothing is known of what follows the last one.
+        if !is_last && photograph.goes_on(&known.looks, mark.unit()) >= SURE_BY_ROWS {
             return Ok(());
         }
-        let photograph = self.decoder.photograph;
         let guide = photograph.guide(known, mark.unit());
         let before = &known.looks[..mark.unit()];
         let places = self.propose(mark, before, &guide);
 
         let mut looks = before.to_vec();
         let mut trial = |at, most| self.decoder.trial(&guide, mark, at, most, &mut looks);
-        let is_last = known.marks.last().is_some_and(|last| last.at == mark.at);
         let near = if is_last && known.end == End::Torn {
             0.0
         } else {
@@ -1146,10 +1304,10 @@ impl<R: Read + Seek> Search<'_, R> {
             guide,
             before,
             mark.at,
-            photograph.grid,
+            photograph.grids.own(),
             |at| self.ground.taken.has(at) || own.has(at) || self.refused.contains(&(piece, at)),
         );
-        let more = self.ground.strands.places(photograph.grid) / ONE_MORE_IN;
+        let more = self.ground.strands.places(photograph.grids.own()) / ONE_MORE_IN;
         places.truncate((TRIED_PLACES + more).min(MOST_TRIED_PLACES));
         places
     }
@@ -1166,7 +1324,9 @@ impl<R: Read + Seek> Search<'_, R> {
         self.within.extend(within);
         self.joins.push(join);
         self.decoder.starts.push(join.at);
-        self.last_piece(known)
+        let mut known = self.last_piece(known);
+        self.ends_where_torn(&mut known);
+        known
     }
 
     /// The same when the photograph goes only up to the piece of that number.
@@ -1205,7 +1365,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let Some(off) = self.decoder.off(known) else {
             return false;
         };
-        if self.tears(known).is_some() {
+        if self.tears(known, true).is_some() {
             return true;
         }
         let joins = self.joins.iter().enumerate();
@@ -1216,32 +1376,46 @@ impl<R: Read + Seek> Search<'_, R> {
         let at = join.at;
         *known = self.back_to(index, known);
         self.refused.push((index, at));
+        self.ends_where_torn(known);
         true
     }
 
-    /// Ends the photograph where its pixels say most that another shot of the
-    /// scene begins within a piece, and returns how much they do. `None` when they
-    /// do so nowhere.
-    fn tears(&mut self, known: &mut Known) -> Option<f32> {
+    /// Ends the last piece where its pixels say that something else begins and the
+    /// row above does not speak against that, unless the photograph has all its
+    /// units with it.
+    ///
+    /// The evidence can go on there. The rows of another photograph foretell each
+    /// other as well as those of this one, once there is one of them.
+    fn ends_where_torn(&mut self, known: &mut Known) {
+        if !matches!(known.end, End::Whole(_)) {
+            self.tears(known, false);
+        }
+    }
+
+    /// Ends the photograph at the first place within a piece where its pixels say
+    /// that something else begins, and returns how much they do. `None` when they
+    /// do so nowhere. The row above may outweigh them, unless it is known that the
+    /// photograph `is_off` somewhere.
+    fn tears(&mut self, known: &mut Known, is_off: bool) -> Option<f32> {
         let (end, units) = asked_up_to(known.end, &known.marks, known.looks.len())?;
         let pieces: Vec<_> = self.pieces(end).collect();
         let marks = [&*self.within, &known.marks].concat();
-        let (index, speaks) = self.decoder.tear(&marks, units, &pieces)?;
+        let looks = &known.looks[..units];
+        let (index, speaks) = self.decoder.tear(&marks, looks, &pieces, is_off)?;
         let torn = marks[index];
         let before = |join: &Join| join.mark.unit() <= torn.unit();
         let piece = self.joins.partition_point(before);
         if piece < self.joins.len() {
             *known = self.back_to(piece, known);
         }
-        let kept = known.marks.partition_point(|mark| mark.at <= torn.at);
-        known.marks.truncate(kept);
-        known.looks.truncate(torn.unit());
-        known.end = End::Torn;
-        // Where the evidence fell before that, it still did.
-        if !known.fell || known.kept > torn.unit() {
-            (known.kept, known.fell) = (torn.unit(), false);
-        }
+        self.ends_at(known, torn);
         Some(speaks)
+    }
+
+    /// Ends the last piece at `mark`. What the evidence did behind that no longer counts.
+    fn ends_at(&mut self, known: &mut Known, mark: Mark) {
+        known.ends_at(mark);
+        self.falls.retain(|fall| fall.unit <= mark.unit());
     }
 
     /// The units where the evidence of the last piece fell most and rose again,
@@ -1280,11 +1454,13 @@ impl<R: Read + Seek> Search<'_, R> {
         let (fell_at, units) = (known.kept, known.looks.len());
         let looks = &known.looks[..units.min(fell_at + WEIGHED_UNITS)];
         let guide = photograph.guide(&known, fell_at);
-        let tells = highest(&guide.curve(looks, fell_at, Rows::Before));
+        let tells = guide.curve(looks, fell_at, Rows::Before);
         let fallen = guide.curve(looks, fell_at, Rows::All);
         let fallen = fallen.into_iter().fold(0.0, f32::min);
+        let is_made_up_for =
+            highest(&tells) + fallen >= UNEXPLAINED && rises_again(&tells) >= RISES_AGAIN;
         let next = fell_at + photograph.across().next_multiple_of(WINDOW_UNITS);
-        if next >= units || tells + fallen < UNEXPLAINED {
+        if next >= units || !is_made_up_for {
             self.falls.push(Spot {
                 piece: self.joins.len(),
                 unit: fell_at,
@@ -1429,6 +1605,22 @@ fn asked_up_to(end: End, marks: &[Mark], units: usize) -> Option<(u64, usize)> {
     })
 }
 
+/// Whether nothing at all changes in `looks` around unit `first`, which goes across the
+/// end of a cluster.
+///
+/// Where a piece ends the data of something else goes on in the middle of a unit, and
+/// the decoder makes something of both. So that is no such place, though a picture that
+/// rests on one level tells nothing of whose it is.
+fn rests_across(looks: &[Look], first: usize) -> bool {
+    /// Units behind it that have to be like it.
+    const UNITS: usize = 16;
+
+    let around = first
+        .checked_sub(1)
+        .and_then(|last| looks.get(last..=last + UNITS));
+    around.is_some_and(|units| units.iter().all(|unit| *unit == units[0]))
+}
+
 /// What a join has to tell to stand, in a photograph of which `known` is known.
 fn sure_of(known: &Known) -> f32 {
     if known.sketch.is_some() {
@@ -1446,6 +1638,18 @@ fn by_count(total: usize) -> f32 {
 /// The most that the evidence gets to, or nothing when it only falls.
 fn highest(curve: &[f32]) -> f32 {
     curve.iter().copied().fold(0.0, f32::max)
+}
+
+/// By how much the evidence rises behind the lowest that it gets to.
+fn rises_again(curve: &[f32]) -> f32 {
+    let (mut lowest, mut rises) = (0.0_f32, 0.0_f32);
+    for sum in curve {
+        if *sum < lowest {
+            (lowest, rises) = (*sum, 0.0);
+        }
+        rises = rises.max(sum - lowest);
+    }
+    rises
 }
 
 /// The most that the evidence of a piece gets to before it falls so far that the

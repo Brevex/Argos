@@ -22,13 +22,13 @@ flipped-at-55pc	scan	decoded=768 required=768 across=32 rows=8 256x192 end=7373 
 flipped-at-55pc	follow	decoded=768 required=768 across=32 rows=8 256x192 end=6976 settled=6974 stop=Complete sums=858aac8e8ba4a31c
 flipped-at-70pc	scan	decoded=768 required=768 across=32 rows=8 256x192 end=7373 settled=7371 stop=Complete
 flipped-at-70pc	follow	decoded=768 required=768 across=32 rows=8 256x192 end=6976 settled=6974 stop=Complete sums=858aac8e8ba4a31c
-flipped-at-85pc	scan	decoded=768 required=768 across=32 rows=8 256x192 end=7359 settled=7358 stop=Broke
+flipped-at-85pc	scan	decoded=768 required=768 across=32 rows=8 256x192 end=7359 settled=7358 stop=Long
 flipped-at-85pc	follow	decoded=708 required=768 across=32 rows=8 256x192 end=6100 settled=6092 stop=Broke sums=1f26e6a79e59e831
-spliced-onto-a-sibling	scan	decoded=768 required=768 across=32 rows=8 256x192 end=8056 settled=8055 stop=Broke
+spliced-onto-a-sibling	scan	decoded=768 required=768 across=32 rows=8 256x192 end=8056 settled=8055 stop=Long
 spliced-onto-a-sibling	follow	decoded=266 required=768 across=32 rows=8 256x192 end=2242 settled=2234 stop=Broke sums=2dc65c45d10deb2a
 header-then-noise	scan	decoded=258 required=768 across=32 rows=8 256x192 end=2550 settled=2547 stop=Broke
 header-then-noise	follow	decoded=258 required=768 across=32 rows=8 256x192 end=2153 settled=2150 stop=Broke sums=3512a28a3010cd30
-sectors-of-zeros-inside	scan	decoded=1747 required=4800 across=80 rows=8 640x480 end=16384 settled=16383 stop=Broke
+sectors-of-zeros-inside	scan	decoded=1747 required=4800 across=80 rows=8 640x480 end=16384 settled=16383 stop=Long
 sectors-of-zeros-inside	follow	decoded=1747 required=4800 across=80 rows=8 640x480 end=15987 settled=15986 stop=Broke sums=c4b9ac388c9033fb
 pure-noise	scan	decoded=0 required=0 across=0 rows=0 0x0 end=1 settled=1 stop=Broke
 pure-noise	follow	none

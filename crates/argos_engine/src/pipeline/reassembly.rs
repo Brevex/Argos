@@ -25,7 +25,7 @@ use super::photographs::{self, MIN_PART, Outcome, Setting, range_of};
 use super::{Counter, Run, SECTOR, answers, read_exact_at};
 use crate::carve::Scratch;
 use crate::carve::blocks::Surface;
-use crate::carve::reassemble::{self, Broken, Grid, Limits, follow_chunks};
+use crate::carve::reassemble::{self, Broken, Grid, Grids, Limits, follow_chunks};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Manifest};
@@ -120,7 +120,11 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             coverage.reassembly_attempted += found.attempted;
             coverage.reassembly_cost.merge(found.cost);
             coverage.reassembled += found.whole.len() as u64;
-            coverage.partial_prefixes += found.parts.len() as u64;
+            let parts = found.parts.iter();
+            let rebuilt = parts.filter(|part| part.confidence == Confidence::Rebuilt);
+            let rebuilt = rebuilt.count();
+            coverage.rebuilt += rebuilt as u64;
+            coverage.partial_prefixes += (found.parts.len() - rebuilt) as u64;
             // What there is of the others can still be a piece of something.
             let as_they_lie = found.as_they_lie.iter();
             let as_they_lie = as_they_lie.filter_map(|start| self.torn.get(start));
@@ -182,7 +186,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let counter = if let Some(budget) = self.config.reassembly_budget {
             Counter::until(control, progress, Stage::Reassembly, budget)
         } else {
-            let steps = photographs.len() * 2 + around.len() + regions.len() + others.len();
+            let steps = photographs.len() * 3 + around.len() + regions.len() + others.len();
             let steps = steps as u64;
             Counter::start(control, progress, Stage::Reassembly, steps, Unit::Steps)
         };
@@ -256,7 +260,7 @@ fn bytes_of<'a>(
         let is_begun = first.is_some_and(|first| begun.contains(&first.start));
         let is_open = matches!(
             confidence,
-            Confidence::PartialOrThumbnail | Confidence::ContiguousCarve
+            Confidence::PartialOrThumbnail | Confidence::Rebuilt | Confidence::ContiguousCarve
         );
         !(is_begun && is_open)
     });
@@ -412,26 +416,34 @@ fn partial_prefix(broken: &Broken) -> Option<Finding> {
 /// is the grid of the one volume there, or that of the medium.
 pub(super) fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> Grid {
     let at = header.get();
-    let within = volumes
-        .iter()
-        .filter(|volume| volume.range.contains(ByteRange::new(header, 1)));
-    let mut grids: Vec<Grid> = within
-        .filter_map(|volume| {
-            let unit = NonZero::new(volume.allocation_bytes)?;
-            let start = volume.range.start.get();
-            let first = start.saturating_add(volume.allocation_offset);
-            (unit.get() >= SECTOR).then(|| Grid::new(unit, first))
-        })
-        .collect();
+    let mut grids: Vec<Grid> = grids_at(volumes, header).collect();
     grids.sort_unstable();
     grids.dedup();
-    let holds_header = |grid: &&Grid| grid.floor(at) == at;
-    match (grids.iter().find(holds_header), grids.as_slice()) {
+    match (grids.iter().find(|grid| grid.has(at)), grids.as_slice()) {
         (Some(grid), _) => *grid,
         _ if at.is_multiple_of(SECTOR) => Grid::of_blocks(at),
         (None, [grid]) => *grid,
         _ => Grid::default(),
     }
+}
+
+/// The same with the grids of all volumes that it lies in. Any of them can have
+/// written over the image since.
+pub(super) fn grids(volumes: &[Volume], header: ByteOffset) -> Grids {
+    Grids::new(allocation_grid(volumes, header), grids_at(volumes, header))
+}
+
+/// The grids of the `volumes` that the byte `at` lies in.
+fn grids_at(volumes: &[Volume], at: ByteOffset) -> impl Iterator<Item = Grid> {
+    let within = volumes
+        .iter()
+        .filter(move |volume| volume.range.contains(ByteRange::new(at, 1)));
+    within.filter_map(|volume| {
+        let unit = NonZero::new(volume.allocation_bytes)?;
+        let start = volume.range.start.get();
+        let first = start.saturating_add(volume.allocation_offset);
+        (unit.get() >= SECTOR).then(|| Grid::new(unit, first))
+    })
 }
 
 /// Which headers search which stretch of the medium.

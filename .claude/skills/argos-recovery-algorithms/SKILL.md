@@ -31,6 +31,7 @@ exists only in code drifts, and two agents will implement it two ways.
 | PNG validation state machine | D |
 | Where a piece of a JPEG can begin | E |
 | Evidence of the picture, index of a medium, pixels at a join, a photograph in pieces | E |
+| A photograph with a part gone | E |
 | A PNG in pieces | E |
 | A known reference (grafting) | by hand |
 | Confidence tiers and finding merge/dedup | F |

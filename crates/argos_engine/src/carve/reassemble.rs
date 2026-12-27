@@ -104,12 +104,71 @@ impl Grid {
     /// The place at or above `at`.
     #[must_use]
     pub fn ceil(self, at: u64) -> u64 {
-        let below = self.floor(at);
-        if below == at {
+        if self.has(at) {
             at
         } else {
-            below.saturating_add(self.unit())
+            self.floor(at).saturating_add(self.unit())
         }
+    }
+
+    /// Whether `at` is one of the places.
+    #[must_use]
+    pub fn has(self, at: u64) -> bool {
+        self.floor(at) == at
+    }
+}
+
+/// Where the pieces of a file can begin, and where any of them can end.
+///
+/// A file lies on the clusters of its volume. What was written over it since can lie
+/// on those of another, and they need not be the same: partitions began at sector 63
+/// until about 2007, and have begun at a whole mebibyte since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grids {
+    own: Grid,
+    others: Box<[Grid]>,
+}
+
+impl Grids {
+    /// Those of a file that lies on `own`, where there have been volumes with the
+    /// grids `others`. The blocks of the medium are one of them, for any volume that
+    /// is not known.
+    #[must_use]
+    pub fn new(own: Grid, others: impl IntoIterator<Item = Grid>) -> Self {
+        let others = others.into_iter().chain([Grid::default()]);
+        Self {
+            own,
+            others: others.filter(|grid| *grid != own).collect(),
+        }
+    }
+
+    /// The grid of the file: each of its pieces begins on it, and ends there unless
+    /// something was written over it.
+    #[must_use]
+    pub const fn own(&self) -> Grid {
+        self.own
+    }
+
+    /// The last place on any of them that is not behind `at`.
+    #[must_use]
+    pub fn floor(&self, at: u64) -> u64 {
+        let others = self.others.iter().map(|grid| grid.floor(at));
+        others.fold(self.own.floor(at), u64::max)
+    }
+
+    /// The first place on any of them that is behind `at`.
+    #[must_use]
+    pub fn next(&self, at: u64) -> u64 {
+        let next = |grid: Grid| grid.floor(at).saturating_add(grid.unit());
+        let others = self.others.iter().map(|grid| next(*grid));
+        others.fold(next(self.own), u64::min)
+    }
+}
+
+impl From<Grid> for Grids {
+    /// Those of a file of which no volume is known but its own.
+    fn from(own: Grid) -> Self {
+        Self::new(own, [])
     }
 }
 

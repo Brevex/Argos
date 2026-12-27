@@ -372,6 +372,11 @@ fn shortfalls(report: &ScanReport) {
             "images were reported as the part of themselves that decodes",
         ),
         (
+            "rebuilt",
+            coverage.rebuilt,
+            "photographs were put together around a part that is gone; it is grey in them",
+        ),
+        (
             "skipped",
             coverage.reassembly_skipped_small,
             "fragmented candidates declare a picture under the size floor and were not searched; \
@@ -843,6 +848,10 @@ fn coverage(coverage: &Coverage) {
         (
             coverage.partial_prefixes,
             "images were reported as the part of themselves that decodes",
+        ),
+        (
+            coverage.rebuilt,
+            "photographs were put together around a part that is gone, which is grey in them",
         ),
         (
             coverage.reassembly_skipped_small,

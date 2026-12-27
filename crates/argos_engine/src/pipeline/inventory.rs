@@ -10,9 +10,7 @@ use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::SystemTime;
 
-use crate::finding::{
-    Capture, Confidence, Finding, Format, LostFile, Timestamps, days_to, unix_seconds,
-};
+use crate::finding::{Capture, Finding, Format, LostFile, Timestamps, days_to, unix_seconds};
 use crate::fs::{KnownFile, is_picture};
 
 /// Most files that are noted, and most of those that are there today
@@ -121,23 +119,23 @@ impl Inventory {
         }
     }
 
-    /// The file that `finding` probably is, when it is a whole image and has no
-    /// name. It is then struck off, under every name it had.
+    /// The file that `finding` probably is, when it has no name and its bytes say
+    /// how long that was. It is then struck off, under every name it had.
     ///
-    /// It has the size of the image, to the byte, and it was last written when
+    /// It has the same size, to the byte, and it was last written when
     /// the image says that it was taken or changed, by the clock of some place. An
     /// image that states no date gets no name, because the size alone would be too
     /// little on a disk with thousands of both.
     pub(super) fn probable(&mut self, finding: &Finding, capture: &Capture) -> Option<LostFile> {
-        if finding.name.is_some() || finding.confidence <= Confidence::PartialOrThumbnail {
+        if finding.name.is_some() {
             return None;
         }
+        let size = finding.file_length()?;
         let stated = [&capture.taken, &capture.modified].into_iter().flatten();
         let stated = stated.filter_map(|text| calendar_seconds(text));
         let own = finding.timestamps.modified.map(unix_seconds);
         let times: Vec<i64> = stated.chain(own).collect();
 
-        let size = finding.length();
         let mut best: Option<&LostFile> = None;
         let of_size = self.noted.range_mut((size, Box::default())..);
         for (_, noted) in of_size.take_while(|((held, _), _)| *held == size) {
@@ -232,7 +230,7 @@ mod tests {
 
     use super::{Inventory, MAX_NOTED};
     use crate::finding::{
-        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, Stage, Timestamps,
+        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, Rest, Stage, Timestamps,
     };
     use crate::fs::KnownFile;
 
@@ -390,6 +388,42 @@ mod tests {
             assert_eq!(file.is_some(), is_its, "{case}");
             let expected = if is_its { 2 } else { 3 };
             assert_eq!(lost(inventory).len(), expected, "{case}");
+        }
+    }
+
+    /// Its file has the bytes that are gone as well, and lay in one piece.
+    #[test]
+    fn a_photograph_with_a_gap_is_as_long_as_its_file() {
+        for (case, end, declared_size, is_its) in [
+            ("400 bytes are gone", (4_796, 200), None, true),
+            ("401 bytes are gone", (4_797, 200), None, false),
+            ("the end lies in front", (100, 200), None, false),
+            ("damage cut the end", (4_796, 150), Some(900), true),
+        ] {
+            let mut inventory = Inventory::default();
+            inventory.note(&written("beach.jpg", 900));
+            let parts = [(4_096, 300), end];
+            let extents = parts.map(|(at, len)| ByteRange::new(ByteOffset::new(at), len));
+            let rest = Rest {
+                extent: 1,
+                unit: 70,
+                skipped_bits: 0,
+                dc_values: [0; 4],
+            };
+            let finding = Finding {
+                declared_size,
+                rests: Box::new([rest]),
+                ..Finding::new(
+                    Format::Jpeg,
+                    Stage::Reassembly,
+                    Confidence::Rebuilt,
+                    extents,
+                )
+            };
+
+            let file = inventory.probable(&finding, &taken("2008:07:12 12:33:15"));
+
+            assert_eq!(file.is_some(), is_its, "{case}");
         }
     }
 

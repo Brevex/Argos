@@ -53,11 +53,15 @@ other: the `argos` program joins them.
    scene are alike in that, and the pixels on both sides of a join tell them
    apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
    places tell as much, neither is taken and the manifest names both. Of a
-   photograph that does not get whole, the part that is sure is kept, and
-   reported as partial. The halves of two photographs that lie one behind the
-   other can pass for a whole one, so those that validated are asked for their
-   pixels too, and searched for like the others when these are torn. The chunks
-   of a PNG prove their joins by checksum
+   photograph that does not get whole, the part that is sure is kept. When its
+   middle was written over, its end is counted back from the last unit, and what
+   is gone between the two is grey
+   ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The thumbnail
+   says that the end is its own, and so does the number of bytes in between.
+   Without an end the part is reported as partial. The halves of two photographs
+   that lie one behind the other can pass for a whole one, so those that
+   validated are asked for their pixels too, and searched for like the others
+   when these are torn. The chunks of a PNG prove their joins by checksum
    ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)).
 6. **Report.** Findings of the same bytes become one: the one with a name, or
    else the one with the best evidence. Each is read again, hashed, labelled
@@ -99,7 +103,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
@@ -127,7 +131,7 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
-| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, and counts the pixels that are left and those that come back |
+| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
@@ -147,9 +151,16 @@ is what gets scanned.
 A photograph in pieces that no file system remembers comes back from anywhere on
 the disk, but not always. Its header must be whole, and it must be a JPEG that is
 not progressive. What lies behind a break must show that it belongs there, which
-a clear sky does not, and a last piece of under 256 bytes hardly ever does. When
-only its middle was written over, its end is not reported. The next piece of a PNG
-is looked for within 64 MiB.
+a clear sky does not, and a last piece of under 256 bytes hardly ever does. The
+next piece of a PNG is looked for within 64 MiB.
+
+Of a photograph whose middle was written over, the beginning and the end come
+back, with grey between them. That takes a thumbnail in its header that shows the
+picture. A photograph with several gaps loses what lies between them. One whose
+header is gone does not come back by itself: `argos graft` needs a whole photograph
+of the same camera for it, and restart markers in both. A file with grey in it is
+not the one that the camera wrote, so it is reported as `rebuilt`. How bright its
+end is comes from the thumbnail.
 
 Two shots of one scene between which the camera hardly moved can be taken for
 each other. When both are broken after as many units of the picture, one can come

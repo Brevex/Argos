@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use argos_engine::carve::decode::MAX_DECODE_BYTES;
+use argos_engine::carve::rebuild;
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, LostFile, Spans, Stage,
@@ -4038,6 +4039,8 @@ fn filesystem_metadata_whose_bytes_do_not_validate_drops_to_the_partial_tier() {
 #[test]
 fn confidence_orders_metadata_above_all_carving() {
     let tiers = [
+        Confidence::Grafted,
+        Confidence::Rebuilt,
         Confidence::PartialOrThumbnail,
         Confidence::Reassembled,
         Confidence::ContiguousCarve,
@@ -4253,7 +4256,7 @@ impl InTurns {
 #[test]
 fn photographs_that_were_written_in_turns_are_not_glued_together() {
     for (camera, moved, held) in [
-        (images::Camera::COMPACT, (6, 4), 7),
+        (images::Camera::COMPACT, (6, 1), 15),
         (images::Camera::PHONE, (2, 0), 33),
     ] {
         let turns = InTurns::of(camera, moved, held);
@@ -4356,7 +4359,7 @@ impl ProgressSink for CancelAtStep {
 /// as it lies, or as what the photographs have of it that it belongs to.
 #[test]
 fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
-    let turns = InTurns::of(images::Camera::COMPACT, (6, 4), 7);
+    let turns = InTurns::of(images::Camera::COMPACT, (6, 1), 15);
     let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
     let one = builder.workers(NonZeroUsize::MIN).reassembly_budget(None);
     let config = one.build().expect("valid");
@@ -4385,6 +4388,89 @@ fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
         as_it_lay.push(tier.is_some());
     }
     assert!(as_it_lay.contains(&true) && as_it_lay.contains(&false));
+}
+
+/// What was written over the middle of a photograph took neither its end from it nor
+/// its name. The file is the one that anybody can make of what the record says.
+#[test]
+fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0001);
+    let gone = 10 * BLOCK..30 * BLOCK;
+    let mut card = volumes::FatVolume::fat32(4 << 20, BLOCK);
+    let file = card.write(volumes::FatVolume::ROOT, "holiday.jpg", &photograph);
+    card.delete(&file);
+    let at = file.plan.parts[0].0;
+    let mut disk = card.into_bytes();
+    let written = images::Disk::noisy(gone.len(), 0x51ED_0AB4).into_bytes();
+    disk[at + gone.start..at + gone.end].copy_from_slice(&written);
+
+    let (artifacts, report) = scan(&disk);
+    let photographs = artifacts.iter();
+    let mut found = photographs.filter(|found| found.finding.parent.is_none());
+    let (Some(rebuilt), None) = (found.next(), found.next()) else {
+        panic!("one photograph, not {artifacts:?}");
+    };
+    let finding = &rebuilt.finding;
+    assert_eq!(finding.confidence, Confidence::Rebuilt);
+    assert_eq!(finding.stage, Stage::Reassembly);
+    assert_eq!(finding.name.as_deref(), Some("holiday.jpg"));
+    assert_eq!(finding.declared_size, Some(photograph.len() as u64));
+    let [beginning, end] = &*finding.extents else {
+        panic!("two parts, not {:?}", finding.extents);
+    };
+    let ends = |extent: &ByteRange| extent.end_saturating().get();
+    assert_eq!(beginning.start.get(), at as u64);
+    assert!(ends(beginning) <= (at + gone.start) as u64);
+    assert!(end.start.get() >= (at + gone.end) as u64);
+    assert_eq!(ends(end), (at + photograph.len()) as u64);
+
+    let data = [beginning, end].map(|extent| {
+        let [start, end] = [extent.start.get(), ends(extent)];
+        &disk[usize::try_from(start).expect("a start")..usize::try_from(end).expect("an end")]
+    });
+    let (data, scratch) = (data.concat(), &mut Scratch::new());
+    let made = rebuild::compose(&data, &finding.extents, &finding.rests, scratch);
+    let made = made.expect("a photograph").bytes;
+    assert!(made == rebuilt.bytes, "the file is made of something else");
+    let (src, len) = (&mut Cursor::new(&rebuilt.bytes), rebuilt.bytes.len() as u64);
+    let verdict = carve::validate(Format::Jpeg, src, ByteOffset::new(0), len, scratch);
+    assert_eq!(verdict.expect("memory"), Verdict::Whole(len));
+
+    let coverage = &report.coverage;
+    assert_eq!((coverage.rebuilt, coverage.partial_prefixes), (1, 0));
+    assert_eq!(report.lost_files, [], "it is no file that is missing");
+}
+
+/// Of two shots of a scene one was written over the middle of the other, and then its
+/// own middle was. Either thumbnail shows the end that is left, and by the bytes in
+/// between it could be of either. It is that of the nearer one.
+#[test]
+fn an_end_is_that_of_the_photograph_nearest_to_it() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let camera = images::Camera::COMPACT;
+    let shot = |moved| camera.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x000A_0001, moved);
+    let (first, second) = (shot((0, 0)), shot((3, 2)));
+    let gone = 12..36;
+    let (one, other) = (4 * BLOCK, 12 * BLOCK);
+    let disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB6)
+        .with(one, &first[..other - one])
+        .with(other, &second[..gone.start * BLOCK])
+        .with(other + gone.end * BLOCK, &second[gone.end * BLOCK..])
+        .into_bytes();
+
+    let (artifacts, _) = scan(&disk);
+    let whose = |start: usize| {
+        let photographs = artifacts.iter().map(|artifact| &artifact.finding);
+        let mut its = photographs.filter(|found| found.extents[0].start.get() == start as u64);
+        its.next().expect("a part of the photograph")
+    };
+    assert_eq!(whose(one).confidence, Confidence::PartialOrThumbnail);
+    assert_eq!(whose(one).length(), (other - one) as u64);
+    let nearest = whose(other);
+    assert_eq!(nearest.confidence, Confidence::Rebuilt);
+    let end = nearest.extents[1].end_saturating().get();
+    assert_eq!(end, (other + second.len()) as u64);
 }
 
 /// A row or two at the top of a grey picture is not worth a file, and more is.

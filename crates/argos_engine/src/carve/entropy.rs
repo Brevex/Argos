@@ -28,7 +28,7 @@
 //! A decoder can go on from any place between two MCUs ([`follow`]), and one
 //! that knows none can be let in anywhere ([`wander`]).
 
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 
 use super::{Bytes, SECTOR_BYTES, Scratch, jpeg};
 use crate::finding::{ByteOffset, MediumError};
@@ -106,6 +106,9 @@ pub enum ScanStop {
     /// The image ended before its last MCU. What decoded is data of an image,
     /// and lies at another place of it.
     Short,
+    /// The image went on behind its last MCU, up to its end. What decoded has a
+    /// part in it that belongs to something else.
+    Long,
     /// Whoever followed the decoder had enough.
     Left,
     /// The frame is one this decoder does not know: progressive or arithmetic,
@@ -336,6 +339,93 @@ pub fn wander<R: Read + Seek>(
     Ok(())
 }
 
+/// The first place between two MCUs in `data` that is one whatever lies before
+/// it. The data is cut anywhere, at its first byte.
+///
+/// A decoder that is let in at the wrong bit reads what is not there until it
+/// is in step, and only one in a few hundred meets something that cannot be. But
+/// all that are in step come to the same places. So this is the first that a
+/// decoder comes to from each bit of the first [`LET_IN_BYTES`]. `None` when they
+/// do not come together within [`TOGETHER_BYTES`].
+///
+/// Of the place it is known where it lies. Its unit and its DC values are zero.
+pub(super) fn enter(data: &[u8], header: &Header, scratch: &mut Scratch) -> Option<Place> {
+    let data = &data[..data.len().min(TOGETHER_BYTES)];
+    // The places that the first of them comes to, and how many of these some other
+    // did not.
+    let mut known: Vec<Place> = Vec::new();
+    let mut before = 0;
+    for start in 0..data.len().min(LET_IN_BYTES) {
+        for skipped in 0..8 {
+            let place = Place::within(&data[start..], skipped, 0, DcValues::default(), header)?;
+            let from = place.moved(place.at + start as u64);
+            if known.is_empty() {
+                places_from(data, from, header, scratch, |place| {
+                    known.push(place);
+                    true
+                });
+                continue;
+            }
+            let mut met = None;
+            places_from(data, from, header, scratch, |place| {
+                met = known.binary_search_by_key(&place.bit(), Place::bit).ok();
+                met.is_none()
+            });
+            before = before.max(met?);
+        }
+    }
+    known.get(before).copied()
+}
+
+/// Calls `each` with every place between two MCUs of `data` to which a decoder
+/// comes that is let in at the place `from`, until it returns `false`.
+fn places_from(
+    data: &[u8],
+    from: Place,
+    header: &Header,
+    scratch: &mut Scratch,
+    mut each: impl FnMut(Place) -> bool,
+) {
+    let mut src = io::Cursor::new(data);
+    let mut bytes = Bytes::new(&mut src, from.at, data.len() as u64, &mut scratch.stream);
+    let mut reader = BitReader::resuming(&mut bytes, from.cursor);
+    // Behind a fault it goes on at the next bit.
+    while reader.halt == Halt::None {
+        let predictors = &mut DcValues::default();
+        let unit = decode_mcu(&mut reader, header, predictors, &ANY_REACH, |_, _| {});
+        let Ok(unit) = unit else { return };
+        if unit.is_none() {
+            continue;
+        }
+        reader.settle();
+        let (accumulator, bits) = (reader.accumulator, reader.bits);
+        let place = Place {
+            cursor: Cursor {
+                accumulator,
+                bits,
+                ..from.cursor
+            },
+            at: reader.bytes.pos(),
+        };
+        if !each(place) {
+            return;
+        }
+    }
+}
+
+/// Bytes at whose bits decoders are let in to find the first place.
+///
+/// Several can agree for some MCUs on places that are none. At 6,582 ends of
+/// clusters within photographs all that were let in at one byte did so 1,146
+/// times, for up to 14 MCUs. Those of 32 bytes did it twice, and pass over one or
+/// two of the photograph's own MCUs for that.
+const LET_IN_BYTES: usize = 32;
+
+/// Bytes within which decoders that were let in at different bits come to the
+/// same places. Half of them need fewer than 100, and one of a hundred more than
+/// 640 ([`wander`]).
+const TOGETHER_BYTES: usize = 4096;
+
 /// How bright an MCU is on the whole, and of what colour: the mean of its
 /// samples, for each of the first three components.
 pub type Level = [f32; LEVELS];
@@ -562,6 +652,49 @@ impl Header {
             .map(|quantizers| f32::from(quantizers[0]) / DC_SCALE)
     }
 
+    /// How many of the first MCUs that have such `spreads` cannot be of one picture
+    /// with the last ones, and by how much the DC values of these can be raised: for
+    /// each component the least and the most.
+    ///
+    /// No block is brighter than white or darker than black, so what lies in front of
+    /// one that would be is something else. `None` for more components than a [`Level`]
+    /// has.
+    pub(super) fn room(&self, spreads: &[Spread]) -> Option<(usize, Spread)> {
+        if self.scan.count > LEVELS {
+            return None;
+        }
+        let mut room: Spread = [(i32::MIN, i32::MAX); LEVELS];
+        let is_unfit = |spread: &Spread| {
+            let mut left = room;
+            for ((left, own), reach) in left.iter_mut().zip(spread).zip(self.reach) {
+                left.0 = left.0.max((-reach).saturating_sub(own.0));
+                left.1 = left.1.min(reach.saturating_sub(own.1));
+            }
+            let is_unfit = left.iter().any(|(least, most)| least > most);
+            if !is_unfit {
+                room = left;
+            }
+            is_unfit
+        };
+        let last = spreads.iter().rposition(is_unfit);
+        Some((last.map_or(0, |last| last + 1), room))
+    }
+
+    /// Says of the sums of an MCU what its level is.
+    pub(super) fn levels(&self) -> impl Fn(&Sums) -> Level + use<> {
+        let (steps, blocks) = (self.steps(), self.blocks().map(f32::from));
+        move |sums| {
+            std::array::from_fn(|component| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a level takes 15 bits, and of what is no level no digit counts"
+                )]
+                let sum = sums[component] as f32;
+                sum / blocks[component] * steps[component] + MIDDLE_LEVEL
+            })
+        }
+    }
+
     /// By what the numbers of a [`Line`] have to be multiplied that say how far
     /// it is off from its blocks.
     #[must_use]
@@ -620,6 +753,41 @@ impl Header {
         })
     }
 
+    /// Writes an MCU without detail, piece by piece for `write`, as a number and
+    /// how many bits it has.
+    ///
+    /// Its blocks go from `values` towards `goal`, each as far as the image has a
+    /// code for. `None` when it has none for a block without detail.
+    pub(super) fn write_plain(
+        &self,
+        values: &mut DcValues,
+        goal: &DcValues,
+        mut write: impl FnMut(u32, u32),
+    ) -> Option<()> {
+        /// The code behind the last coefficient of a block that is not zero.
+        /// Source: T.81 §F.1.2.2.
+        const END_OF_BLOCK: u8 = 0x00;
+
+        let entries = &self.scan.entries[..self.scan.count];
+        for (entry, (value, goal)) in entries.iter().zip(values.iter_mut().zip(goal)) {
+            let dc = self.tables.dc[entry.dc_table].as_ref()?;
+            let (end, end_bits) = self.tables.ac[entry.ac_table]
+                .as_ref()?
+                .code(END_OF_BLOCK)?;
+            for _ in 0..entry.blocks {
+                let (category, step) = dc.step(goal.wrapping_sub(*value))?;
+                let (code, bits) = dc.code(category)?;
+                write(code, bits);
+                // Source: T.81 §F.1.2.1: a negative one is written less one.
+                let raw = step.wrapping_sub(i32::from(step < 0)).cast_unsigned();
+                write(raw & ((1 << category) - 1), u32::from(category));
+                write(end, end_bits);
+                *value = value.wrapping_add(step);
+            }
+        }
+        Some(())
+    }
+
     /// What decoding the data depends on, for telling images whose data can be
     /// read as that of one another.
     ///
@@ -649,12 +817,20 @@ const ANY_REACH: Reach = [i32::MAX; MAX_COMPONENTS];
 /// For each component of an MCU, the sum of the DC values of its blocks.
 pub type Sums = [i32; MAX_COMPONENTS];
 
+/// For each component of an MCU, the least and the greatest DC value of its blocks.
+pub type Spread = [(i32, i32); LEVELS];
+
+/// That of an MCU without blocks.
+const NO_SPREAD: Spread = [(i32::MAX, i32::MIN); LEVELS];
+
 /// One MCU that decoded.
 #[derive(Clone, Copy, Debug)]
 pub struct Unit {
     /// What its [`Level`] comes from ([`Header::steps`], [`MIDDLE_LEVEL`]).
     pub sums: Sums,
-    /// How bright it is at its edges, for who follows the data ([`follow`]).
+    /// How far apart its blocks are, for who follows the data ([`follow`]).
+    pub spread: Spread,
+    /// How bright it is at its edges, for the same.
     pub edges: Edges,
     /// Where the next one begins.
     pub behind: Place,
@@ -687,12 +863,67 @@ impl Place {
     pub fn moved(self, at: u64) -> Self {
         Self { at, ..self }
     }
+
+    /// The place `skipped` bits behind the first one of `data`, at which `unit`
+    /// MCUs of the image of `header` lie before it, the last of which has such DC
+    /// `values`. `None` when no data begins there.
+    pub(super) fn within(
+        data: &[u8],
+        skipped: u8,
+        unit: u32,
+        values: DcValues,
+        header: &Header,
+    ) -> Option<Self> {
+        let (at, accumulator) = match data {
+            _ if skipped == 0 => (0, 0),
+            [0xFF, 0x00, ..] => (2, 0xFF),
+            [0xFF, ..] | [] => return None,
+            [byte, ..] => (1, u64::from(*byte)),
+        };
+        // A marker at the place itself is yet to come.
+        let interval = u32::from(header.restart_interval);
+        let restarts = unit.saturating_sub(1).checked_div(interval).unwrap_or(0);
+        Some(Self {
+            cursor: Cursor {
+                predictors: values,
+                decoded: unit,
+                expected_restart: u8::try_from(restarts % 8).unwrap_or(0),
+                accumulator,
+                bits: if skipped == 0 {
+                    0
+                } else {
+                    8_u32.checked_sub(u32::from(skipped))?
+                },
+                halt: Halt::None,
+            },
+            at,
+        })
+    }
+
+    /// Bits of the byte before [`Place::at`] that belong to the next MCU.
+    pub(super) fn left(&self) -> u32 {
+        self.cursor.bits
+    }
+
+    /// The DC values that the next MCU goes on from.
+    pub(super) fn values(&self) -> DcValues {
+        self.cursor.predictors
+    }
+
+    /// Bits of its source before it, those of stuffed bytes included.
+    pub(super) fn bit(&self) -> u64 {
+        self.at * 8 - u64::from(self.cursor.bits)
+    }
 }
+
+/// For each component, the DC value of its last block, which the next one
+/// states how far it is from.
+pub(super) type DcValues = [i32; MAX_COMPONENTS];
 
 /// How far a scan had got, with all it takes to go on from there.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cursor {
-    predictors: [i32; MAX_COMPONENTS],
+    predictors: DcValues,
     decoded: u32,
     expected_restart: u8,
     /// Bits pulled but not yet consumed, most significant first.
@@ -1106,6 +1337,41 @@ impl HuffTable {
         Some(table)
     }
 
+    /// The code of `symbol`, and how many bits it has. `None` when there is none.
+    fn code(&self, symbol: u8) -> Option<(u32, u32)> {
+        let index = self.values[..self.symbols]
+            .iter()
+            .position(|value| *value == symbol)?;
+        (1..=MAX_CODE_BITS).find_map(|length| {
+            let into = i32::try_from(index.checked_sub(self.valptr[length])?).ok()?;
+            let code = self.mincode[length].checked_add(into)?;
+            let is_one = code <= self.maxcode[length];
+            is_one.then_some((u32::try_from(code).ok()?, u32::try_from(length).ok()?))
+        })
+    }
+
+    /// How a DC value goes `off` from the one before, or on the way there as this
+    /// table lets it: the category of the step, and the step.
+    fn step(&self, off: i32) -> Option<(u8, i32)> {
+        /// The largest category that a decoder takes.
+        const MOST: u8 = 15;
+
+        let has = |category: &u8| self.code(*category).is_some();
+        let category = i32::BITS - off.unsigned_abs().leading_zeros();
+        let category = u8::try_from(category).unwrap_or(u8::MAX);
+        if category <= MOST && has(&category) {
+            return Some((category, off));
+        }
+        let sign = if off < 0 { -1 } else { 1 };
+        // As far as it gets.
+        if let Some(less) = (1..=MOST.min(category)).rev().find(has) {
+            return Some((less, sign * ((1 << less) - 1)));
+        }
+        // Too far, so that the next step leads back there.
+        let more = (category..=MOST).find(has)?;
+        Some((more, sign * (1 << (more - 1)) + off))
+    }
+
     /// Appends how many codes of each length there are, and what they stand for.
     fn describe(&self, out: &mut Vec<u8>) {
         let codes = self.mincode.iter().zip(&self.maxcode).skip(1);
@@ -1192,6 +1458,8 @@ struct BitReader<'a, 'b, R> {
     halt: Halt,
     /// Fill bytes in the marker that ended the data.
     fill: u64,
+    /// Whether there was fill in the data itself, where no marker followed it.
+    is_filled: bool,
 }
 
 impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
@@ -1206,6 +1474,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             clean: 0,
             halt: cursor.halt,
             fill: 0,
+            is_filled: false,
         }
     }
 
@@ -1258,6 +1527,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         let second = self.bytes.pos();
         let code = jpeg::marker_code(self.bytes)?;
         if code == Some(0x00) {
+            self.is_filled |= self.bytes.pos() > second + 1;
             return Ok(Some(0xFF));
         }
         self.end(code, second);
@@ -1413,6 +1683,21 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         }
     }
 
+    /// The place it is at, `decoded` MCUs into the scan. It has to be settled.
+    fn place(&self, predictors: DcValues, decoded: u32, expected_restart: u8) -> Place {
+        Place {
+            cursor: Cursor {
+                predictors,
+                decoded,
+                expected_restart,
+                accumulator: self.accumulator,
+                bits: self.bits,
+                halt: self.halt,
+            },
+            at: self.bytes.pos(),
+        }
+    }
+
     /// Clears a consumed restart marker so decoding can resume after it.
     fn resume(&mut self) {
         if matches!(self.halt, Halt::Marker(_)) {
@@ -1424,11 +1709,12 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
 }
 
 /// What a decode does at what hardly any image holds: a sector of one value
-/// throughout, or a block brighter than white or darker than black.
+/// throughout, a block brighter than white or darker than black, or fill bytes that
+/// no marker follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Odd {
-    /// It goes on, since a flat picture can hold the one and a careless encoder
-    /// write the other, and an image that decodes to its end keeps all of it.
+    /// It goes on, since a flat picture can hold the first and a careless encoder
+    /// write the others, and an image that decodes to its end keeps all of it.
     MayPass,
     /// It ends there.
     Ends,
@@ -1464,14 +1750,7 @@ fn decode_scan<R: Read + Seek>(
 
     let stop = loop {
         if decoded >= geometry.total {
-            // Every MCU accounted for; the frame must now end.
-            reader.align();
-            break match reader.marker()? {
-                Some(jpeg::EOI) => ScanStop::Complete,
-                // A `DNL` segment may follow by the letter of T.81, and a frame
-                // that needs one has stated its height already.
-                _ => ScanStop::Broke,
-            };
+            break ended(&mut reader, header, snapshot)?;
         }
         if restart_interval > 0
             && decoded > 0
@@ -1488,7 +1767,7 @@ fn decode_scan<R: Read + Seek>(
             reader.resume();
         }
 
-        let mut edges = Edges::default();
+        let (mut edges, mut spread) = (Edges::default(), NO_SPREAD);
         let unit = match odd {
             Odd::MayPass => decode_mcu(&mut reader, header, &mut predictors, &reach, |_, _| {}),
             Odd::Ends => decode_mcu(
@@ -1496,12 +1775,20 @@ fn decode_scan<R: Read + Seek>(
                 header,
                 &mut predictors,
                 &reach,
-                |place, column| header.add_to_edges(&mut edges, place, column),
+                |place, column| {
+                    if let Some((least, greatest)) = spread.get_mut(place.component) {
+                        (*least, *greatest) = ((*least).min(column[0]), (*greatest).max(column[0]));
+                    }
+                    header.add_to_edges(&mut edges, place, column);
+                },
             ),
         };
         let Some(sums) = unit? else {
             break reader.broke();
         };
+        if odd == Odd::Ends && reader.is_filled {
+            break ScanStop::Broke;
+        }
         decoded += 1;
         reader.settle();
         let at = reader.bytes.pos();
@@ -1512,20 +1799,11 @@ fn decode_scan<R: Read + Seek>(
                 break ScanStop::Broke;
             }
         }
-        let behind = Place {
-            cursor: Cursor {
-                predictors,
-                decoded,
-                expected_restart,
-                accumulator: reader.accumulator,
-                bits: reader.bits,
-                halt: reader.halt,
-            },
-            at,
-        };
+        let behind = reader.place(predictors, decoded, expected_restart);
         snapshot = Some(behind);
         if !each(&Unit {
             sums,
+            spread,
             edges,
             behind,
         }) {
@@ -1535,7 +1813,7 @@ fn decode_scan<R: Read + Seek>(
 
     reader.settle();
     let mut end = reader.bytes.pos();
-    if matches!(stop, ScanStop::Broke | ScanStop::Short) {
+    if matches!(stop, ScanStop::Broke | ScanStop::Short | ScanStop::Long) {
         // An erased area reads as fill, or as flat blocks. Behind a scan that
         // broke off, it is no part of the image.
         end = (end - reader.fill).min(reader.bytes.blank);
@@ -1557,6 +1835,62 @@ fn decode_scan<R: Read + Seek>(
         settled: ByteOffset::new(snapshot.map_or(end, |last| last.at)),
         stop,
     })
+}
+
+/// How a scan ends once every MCU is accounted for, the `last` of them included. The
+/// frame must end there.
+fn ended<R: Read + Seek>(
+    reader: &mut BitReader<'_, '_, R>,
+    header: &Header,
+    last: Option<Place>,
+) -> Result<ScanStop, MediumError> {
+    reader.align();
+    if reader.marker()? == Some(jpeg::EOI) {
+        return Ok(ScanStop::Complete);
+    }
+    // A `DNL` segment may follow by the letter of T.81, and a frame that needs one
+    // has stated its height already.
+    let at = reader.bytes.pos();
+    let is_long = match last {
+        Some(last) => goes_on(reader.bytes, header, last)?,
+        None => false,
+    };
+    reader.bytes.go_to(at);
+    Ok(if is_long {
+        ScanStop::Long
+    } else {
+        ScanStop::Broke
+    })
+}
+
+/// Whether more MCUs follow the `last` one of a frame, up to the end of the image.
+fn goes_on<R: Read + Seek>(
+    bytes: &mut Bytes<'_, R>,
+    header: &Header,
+    last: Place,
+) -> Result<bool, MediumError> {
+    /// Most MCUs that are looked at. When more follow, an image is broken for the
+    /// bytes they take.
+    const MOST: usize = 512;
+
+    // No MCU follows the last one of an interval, only a marker.
+    let interval = u32::from(header.restart_interval);
+    if interval > 0 && last.cursor.decoded.is_multiple_of(interval) {
+        return Ok(false);
+    }
+    bytes.go_to(last.at);
+    let mut reader = BitReader::resuming(bytes, last.cursor);
+    let mut predictors = last.cursor.predictors;
+    let mut end = None;
+    for _ in 0..MOST {
+        let unit = decode_mcu(&mut reader, header, &mut predictors, &ANY_REACH, |_, _| {})?;
+        if unit.is_none() {
+            break;
+        }
+        reader.settle();
+        end = Some(reader.bytes.pos());
+    }
+    Ok(end.is_some_and(|end| reader.marker_at(end) == Some(jpeg::EOI)))
 }
 
 /// Which block of an MCU one is: of which component, and which of those.
@@ -1822,6 +2156,39 @@ mod tests {
 
         assert!(built.len() > 4, "the shapes must actually build");
         built
+    }
+
+    /// A table need not have a code for how far a value lies. Whichever it has, some
+    /// of them lead there, and each is read as what was written.
+    #[test]
+    fn a_dc_value_is_come_to_with_the_codes_there_are() {
+        for categories in [
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..],
+            &[0, 3, 7],
+            &[0, 11],
+            &[0, 1],
+        ] {
+            let mut counts = [0; MAX_CODE_BITS];
+            counts[3] = u8::try_from(categories.len()).expect("a few");
+            let table = HuffTable::build(&counts, categories).expect("a table");
+            for goal in [0_i32, 1, -1, 6, -7, 100, -1023, 1024, 2047] {
+                let [mut value, mut steps] = [0; 2];
+                while value != goal || steps == 0 {
+                    let (category, step) = table.step(goal - value).expect("a way");
+                    let (code, bits) = table.code(category).expect("one it has");
+                    let prefix = u16::try_from(code << (LUT_BITS - bits)).expect("a prefix");
+                    assert_eq!(canonical(&table, prefix), Some((category, bits)));
+                    let bits = i32::BITS - step.unsigned_abs().leading_zeros();
+                    assert_eq!(bits, u32::from(category), "{step} is of another category");
+                    value += step;
+                    steps += 1;
+                    assert!(
+                        steps <= goal.abs() + 1,
+                        "{categories:?} never come to {goal}"
+                    );
+                }
+            }
+        }
     }
 
     /// The lookup stands in front of what decides whether bytes are a

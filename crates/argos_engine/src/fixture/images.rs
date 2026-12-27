@@ -879,18 +879,43 @@ impl Camera {
         seed: u64,
         moved: (usize, usize),
     ) -> Vec<u8> {
-        /// The size of the thumbnail in the EXIF of every camera.
+        let pixels = scene(width.into(), height.into(), seed, moved);
+        self.file(&pixels, (width, height), taken)
+    }
+
+    /// The file of a picture that has a black bar above and one below, both of `rows`
+    /// pixels.
+    #[must_use]
+    pub fn picture_in_bars(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        rows: u16,
+    ) -> Vec<u8> {
+        let mut pixels = scene(width.into(), height.into(), seed, (0, 0));
+        let bar = usize::from(width) * usize::from(rows) * 3;
+        let below = pixels.len() - bar;
+        pixels[..bar].fill(0);
+        pixels[below..].fill(0);
+        self.file(&pixels, (width, height), taken)
+    }
+
+    /// The file it writes for `pixels`, three bytes each.
+    fn file(&self, pixels: &[u8], size: (u16, u16), taken: &str) -> Vec<u8> {
+        /// The size of the thumbnail in the EXIF of every camera. One of another shape
+        /// has bars beside it.
         const THUMBNAIL: (u16, u16) = (160, 120);
 
-        let pixels = scene(width.into(), height.into(), seed, moved);
-        let small = reduced(&pixels, (width, height), THUMBNAIL);
+        let small = framed(pixels, size, THUMBNAIL);
         let thumbnail = self.encoded(&small, THUMBNAIL);
-        let size = (u32::from(width), u32::from(height));
-        let exif = exif_capture(self.make, self.model, taken, size);
+        let stated = (u32::from(size.0), u32::from(size.1));
+        let exif = exif_capture(self.make, self.model, taken, stated);
         let exif = with_thumbnail(exif, &thumbnail);
 
         // Where others have the segment of JFIF, a camera has its EXIF.
-        let bare = self.encoded(&pixels, (width, height));
+        let bare = self.encoded(pixels, size);
         assert_eq!(bare[2..4], [0xFF, 0xE0], "the encoder begins with JFIF");
         let jfif = 2 + usize::from(u16::from_be_bytes([bare[4], bare[5]]));
         let segment = u16::try_from(exif.len() + 2).expect("a small thumbnail");
@@ -1001,6 +1026,30 @@ fn texture(seed: u64, x: usize, y: usize, size: u32) -> i64 {
     let above = weigh(corner(0, 0), corner(1, 0), across);
     let below = weigh(corner(0, 1), corner(1, 1), across);
     weigh(above, below, down) >> (2 * size)
+}
+
+/// `pixels`, three bytes each, reduced from one size to what fits into another, in
+/// the middle of black bars where that has another shape.
+fn framed(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+    let [width, height, across, down] = [from.0, from.1, to.0, to.1].map(u32::from);
+    let within = |size: u32, most: u16| u16::try_from(size).unwrap_or(most).min(most);
+    let filled = (
+        within(down * width / height, to.0),
+        within(across * height / width, to.1),
+    );
+    let small = reduced(pixels, from, filled);
+    let mut small = small.chunks_exact(usize::from(filled.0) * 3).peekable();
+    let (left, top) = ((to.0 - filled.0) / 2, (to.1 - filled.1) / 2);
+    let mut out = Vec::with_capacity(usize::from(to.0) * usize::from(to.1) * 3);
+    for y in 0..to.1 {
+        let row = small.next_if(|_| y >= top);
+        let mut line = vec![0; usize::from(to.0) * 3];
+        if let Some(row) = row {
+            line[usize::from(left) * 3..][..row.len()].copy_from_slice(row);
+        }
+        out.extend(line);
+    }
+    out
 }
 
 /// `pixels`, three bytes each, reduced from one size to another by the mean of

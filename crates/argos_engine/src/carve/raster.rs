@@ -9,8 +9,8 @@
 //!
 //! That takes the pixels, so the photograph is decoded up to there. It is asked
 //! about the places where a search would go on, and not about all it tries. And
-//! it is asked about photographs that have all their units, which can be the
-//! halves of two.
+//! it is asked about every end of a cluster within a piece, behind which the data
+//! of another photograph can lie without a fault.
 
 use std::ops::Range;
 
@@ -42,6 +42,8 @@ pub(super) struct Raster {
     across: usize,
     unit_columns: usize,
     unit_rows: usize,
+    /// Units that show nothing of the photograph.
+    missing: Vec<Range<usize>>,
 }
 
 impl Raster {
@@ -56,7 +58,17 @@ impl Raster {
             across: count(header.across()),
             unit_columns: count(unit_columns),
             unit_rows: count(unit_rows),
+            missing: Vec::new(),
         })
+    }
+
+    /// The same for a photograph of which some units are `missing`. No line in them
+    /// says anything.
+    pub(super) fn without(self, missing: &[Range<usize>]) -> Self {
+        Self {
+            missing: missing.to_vec(),
+            ..self
+        }
     }
 
     /// How much the pixels speak against going on with `units` behind those
@@ -115,6 +127,12 @@ impl Raster {
     /// run against each other.
     fn foretold(&self, x: usize, y: usize) -> Option<f64> {
         let line = |y: usize| {
+            let row = y / self.unit_rows * self.across;
+            let units = row + x / self.unit_columns..row + (x + WINDOW).div_ceil(self.unit_columns);
+            let mut missing = self.missing.iter();
+            if missing.any(|gone| gone.start < units.end && units.start < gone.end) {
+                return None;
+            }
             self.levels
                 .get(y * self.width + x..)?
                 .first_chunk::<WINDOW>()
@@ -170,6 +188,7 @@ mod tests {
             levels.map(|(pixel, (one, other))| if at(pixel) < unit { *one } else { *other });
         Raster {
             levels: levels.collect(),
+            missing: Vec::new(),
             ..*first
         }
     }

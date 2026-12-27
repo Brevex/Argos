@@ -553,11 +553,22 @@ fn a_description_whose_offsets_point_outside_it_yields_nothing() {
     assert!(jpeg::exif::metadata(&outside[6..]).is_empty());
 }
 
+/// Programs that turn a photograph can leave its thumbnail where it was and state
+/// nothing of it.
+#[test]
+fn a_thumbnail_that_no_directory_states_is_found_where_it_lies() {
+    let thumbnail = Jpeg::new().with_entropy_bytes(64).build();
+    let [stated, not_stated] = [false, true].map(|cyclic| exif_payload(&thumbnail, cyclic));
+    for payload in [stated, not_stated] {
+        let found = jpeg::exif::thumbnail(&payload[6..]).expect("a thumbnail");
+        assert_eq!(payload[6..][found], thumbnail);
+    }
+}
+
 #[test]
 fn directories_that_point_at_themselves_end_without_an_answer() {
     // The first directory names itself as the next one.
-    let thumbnail = Jpeg::new().with_entropy_bytes(64).build();
-    let chain = exif_payload(&thumbnail, true);
+    let chain = exif_payload(&[0; 64], true);
     assert_eq!(jpeg::exif::thumbnail(&chain[6..]), None);
 
     // It names itself as the one that holds the moment: the third entry's
@@ -752,6 +763,27 @@ fn restart_markers_out_of_order_break_the_scan() {
     let outcome = scan(&disordered);
     assert_eq!(outcome.stop, ScanStop::Broke);
     assert!(!outcome.is_complete());
+}
+
+/// What was written over the middle of a photograph can decode as a few units more
+/// than were there. Where the picture ends in a plain bar, they take no more room than
+/// some encoders leave in front of the end.
+#[test]
+fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
+    let mut image = flat_jpeg(64, 80);
+    let whole = Verdict::Whole(image.len() as u64);
+    assert_eq!(verdict(Format::Jpeg, &image), whole);
+    // One row of units less than it has.
+    let height = marker(&image, 0xC0) + 5;
+    image = with_u16_be(&image, height, 72);
+
+    let outcome = scan(&image);
+    assert_eq!(outcome.stop, ScanStop::Long);
+    assert!(!outcome.is_complete());
+    assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
+    assert!(outcome.end.get() < image.len() as u64, "{outcome:?}");
+    let broken = broken(&image);
+    assert_eq!((broken.decoded, broken.required), (72, 72));
 }
 
 /// Any marker may have fill before it, and an erased area reads like nothing

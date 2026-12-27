@@ -735,10 +735,12 @@ impl ScanLog {
             coverage.dropped_unreadable
         ));
         self.line(format_args!(
-            "not written    {} under the size floor, {} partial prefixes reported, {} fragmented \
-             candidates skipped as too small and {} because it is known whose they are",
+            "not written    {} under the size floor, {} partial prefixes reported, {} photographs \
+             rebuilt around a gap, {} fragmented candidates skipped as too small and {} because \
+             it is known whose they are",
             coverage.omitted_assets,
             coverage.partial_prefixes,
+            coverage.rebuilt,
             coverage.reassembly_skipped_small,
             coverage.reassembly_skipped_known
         ));

@@ -33,9 +33,10 @@ use argos_engine::carve::blocks::Surface;
 use argos_engine::carve::graft::Reference;
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Limits};
+use argos_engine::carve::rebuild;
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
-use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Rest, Spans};
 use argos_engine::fixture::volumes::{
     self, ApfsContainer, BtrfsVolume, Ext4Volume, FatVolume, FilePlan, NtfsLayout, NtfsRecord,
     NtfsVolume,
@@ -990,6 +991,90 @@ fn fragmented_images() {
     withstands(read_fragments, 1_999, inputs.map(Input::from));
 }
 
+/// Puts the photograph that begins on `medium` together around what is gone of it.
+fn read_around_a_gap(medium: &[u8]) {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let src = &mut Metered::new(medium);
+    let photograph = Photograph::read(src, START, len, Grid::default(), scratch);
+    let Some(photograph) = photograph.expect("read") else {
+        return;
+    };
+    let nobody = Spans::default();
+    let (beginning, _) = join::begin(src, &photograph, &nobody, len, scratch);
+    let mut strands = Strands::default();
+    let read = strands.read(src, photograph.header(), 0..len, len, scratch);
+    read.expect("read");
+    let src = &mut Metered::new(medium);
+    let (head, endings) = ([beginning.range], strands.endings());
+    let (tail, _) = rebuild::tail(src, &photograph, &head, &endings, &nobody, scratch);
+    let Some(tail) = tail else { return };
+    assert!(tail.beginning <= beginning.range.len, "{tail:?}");
+    let extents = [ByteRange::new(START, tail.beginning), tail.range];
+    check_once(&extents, medium);
+    let data = bytes_in(&extents, medium);
+    let made = compose(&data, &extents, tail.rest);
+    assert!(made, "{tail:?} is the end of nothing");
+
+    // The same end as somebody could have written it into a manifest.
+    let rest = tail.rest;
+    let units = [0, 1, rest.unit - 1, rest.unit + 1, u32::MAX];
+    let units = units.map(|unit| Rest { unit, ..rest });
+    let skipped = (0..=9).chain([u8::MAX]);
+    let skipped = skipped.map(|skipped_bits| Rest {
+        skipped_bits,
+        ..rest
+    });
+    let values = [i32::MIN, -2048, 2047, i32::MAX];
+    let values = values.map(|value| Rest {
+        dc_values: [value; 4],
+        ..rest
+    });
+    let extent = [0, 2, 3, u32::MAX].map(|extent| Rest { extent, ..rest });
+    let changed = units.into_iter().chain(skipped).chain(values).chain(extent);
+    for rest in changed {
+        compose(&data, &extents, rest);
+    }
+}
+
+/// Whether `extents`, which hold `data`, can be one photograph that goes on with
+/// `rest` behind what is gone. What is made of them is a whole image then.
+fn compose(data: &[u8], extents: &[ByteRange], rest: Rest) -> bool {
+    let scratch = &mut Scratch::new();
+    let Some(made) = rebuild::compose(data, extents, &[rest], scratch) else {
+        return false;
+    };
+    let (bytes, len) = (&mut Cursor::new(&made.bytes), made.bytes.len() as u64);
+    let verdict = carve::validate(Format::Jpeg, bytes, START, len, scratch);
+    assert!(
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == len),
+        "{rest:?} makes no whole image: {verdict:?}"
+    );
+    let (_, height) = decode::dimensions(Format::Jpeg, &made.bytes).expect("a size");
+    for [first, behind] in made.missing_rows {
+        let is_inside = first < behind && behind <= height;
+        assert!(is_inside, "rows {first} to {behind} of {height}");
+    }
+    true
+}
+
+#[test]
+fn photographs_with_a_gap() {
+    use argos_engine::fixture::images::Camera;
+    let plain = with_a_gap(Camera::COMPACT, 0x0D0A_0003);
+    let marked = with_a_gap(Camera::MARKED, 0x0D0A_0008);
+    withstands(read_around_a_gap, 9_973, [plain, marked].map(Input::from));
+}
+
+/// A small photograph with something else in place of its fourth block.
+fn with_a_gap(camera: images::Camera, seed: u64) -> Vec<u8> {
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    let image = camera.picture(320, 240, "2008:07:12 15:30:00", seed);
+    images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001)
+        .with(0, &image[..3 * BLOCK])
+        .with(4 * BLOCK, &image[4 * BLOCK..])
+        .into_bytes()
+}
+
 // What surrounds the readers
 
 /// A whole scan: what it reports is what the medium holds where it says.
@@ -1006,14 +1091,25 @@ fn read_everything(medium: &[u8]) {
         .start(source.expect("a medium"), &mut sink, &Discard)
         .expect("a scan that ends");
     for artifact in sink.artifacts() {
-        let mut held = Vec::new();
-        for extent in &artifact.finding.extents {
-            let start = usize::try_from(extent.start.get()).expect("an offset");
-            let len = usize::try_from(extent.len).expect("a length");
-            held.extend_from_slice(&medium[start..][..len]);
+        let (extents, rests) = (&artifact.finding.extents, &artifact.finding.rests);
+        let mut held = bytes_in(extents, medium);
+        if !rests.is_empty() {
+            let made = rebuild::compose(&held, extents, rests, &mut Scratch::new());
+            held = made.expect("the parts of one image").bytes;
         }
         assert_eq!(held, artifact.bytes, "reported bytes are not on the medium");
     }
+}
+
+/// The bytes of `medium` in `extents`, one behind the other.
+fn bytes_in(extents: &[ByteRange], medium: &[u8]) -> Vec<u8> {
+    let mut held = Vec::new();
+    for extent in extents {
+        let start = usize::try_from(extent.start.get()).expect("an offset");
+        let len = usize::try_from(extent.len).expect("a length");
+        held.extend_from_slice(&medium[start..][..len]);
+    }
+    held
 }
 
 #[test]
@@ -1033,6 +1129,7 @@ fn whole_scans() {
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
         volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),
         volumes::btrfs_volume(btrfs_at + 64 * 1024, &on_btrfs),
+        with_a_gap(images::Camera::COMPACT, 0x0D0A_0003),
     ];
     withstands(read_everything, 9_973, inputs.map(Input::from));
 }

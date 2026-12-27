@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    LostFile, Stage, Timestamps,
+    LostFile, Rest, Stage, Timestamps,
 };
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
@@ -38,8 +38,10 @@ fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
     static NO_CAPTURE: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(Capture::default);
     Artifact {
         finding,
+        length: finding.length(),
         sha256,
         pixels: None,
+        missing_rows: &[],
         capture: &NO_CAPTURE,
         probable_file: None,
     }
@@ -209,6 +211,55 @@ fn the_file_that_an_artifact_probably_was_is_told_from_the_one_it_is() {
     assert_eq!(without.get("probable_file"), None);
     let manifest = Manifest::read(dir.path()).expect("read it");
     assert_eq!(manifest.artifacts[0].probable_file, Some(file));
+}
+
+/// Its bytes are more than those of its extents, and no others say how.
+#[test]
+fn a_photograph_with_a_gap_is_recorded_with_all_it_takes_to_make_it_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_in(dir.path());
+    let rest = Rest {
+        extent: 1,
+        unit: 700,
+        skipped_bits: 3,
+        dc_values: [12, -5, 0, 0],
+    };
+    let parts = Finding {
+        rests: [rest].into(),
+        ..finding(&[(1234, 2), (9000, 1)])
+    };
+    let made = Artifact {
+        length: 5,
+        missing_rows: &[[96, 240]],
+        ..artifact(&parts, digest(b"ab--c"))
+    };
+    for (artifact, bytes) in [
+        (made, &b"ab--c"[..]),
+        (artifact(&finding(&[(0, 3)]), digest(b"abc")), b"abc"),
+    ] {
+        let mut bytes = Cursor::new(bytes.to_vec());
+        store.accept(&artifact, &mut bytes).expect("save artifact");
+    }
+    store
+        .finish("9.9.9", "fixture.img", None)
+        .expect("manifest");
+
+    let written = std::fs::read(dir.path().join("000000.jpg")).expect("artifact file");
+    assert_eq!(written, b"ab--c");
+    let text = std::fs::read(dir.path().join("manifest.json")).expect("manifest file");
+    let json: serde_json::Value = serde_json::from_slice(&text).expect("valid json");
+    let [with, without] = [0, 1].map(|index| &json["artifacts"][index]);
+    assert_eq!(with["length"], 5);
+    let expected = serde_json::json!([
+        { "extent": 1, "unit": 700, "skipped_bits": 3, "dc_values": [12, -5, 0, 0] }
+    ]);
+    assert_eq!(with["rests"], expected);
+    assert_eq!(with["missing_rows"], serde_json::json!([[96, 240]]));
+    for field in ["rests", "missing_rows"] {
+        assert_eq!(without.get(field), None, "{field}");
+    }
+    let manifest = Manifest::read(dir.path()).expect("read it");
+    assert_eq!(*manifest.artifacts[0].rests, [rest]);
 }
 
 #[test]

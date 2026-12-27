@@ -125,9 +125,9 @@ impl Surface {
     }
 }
 
-/// Whether a block holds one value throughout.
-fn is_blank(block: &[u8; BLOCK_BYTES]) -> bool {
-    block[1..] == block[..BLOCK_BYTES - 1]
+/// Whether a block or a sector holds one value throughout.
+pub(super) fn is_blank<const BYTES: usize>(block: &[u8; BYTES]) -> bool {
+    block[1..] == block[..BYTES - 1]
 }
 
 /// Whether a block holds the data of a JPEG, and not only could. The cheaper

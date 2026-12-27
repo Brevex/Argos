@@ -95,6 +95,15 @@ const FIRST_SPREAD: Level = [45.0, 9.0, 9.0];
 /// as a thing too small for the thumbnail.
 const SURPRISE: f32 = 0.03;
 
+/// How many times its tolerance a thumbnail may be off from a level at rest and
+/// still show it.
+///
+/// Sixty photographs with bars or frames were cut at 946 places, with data of
+/// another behind the cut. The evidence fell in front of it in 41 of 100 with three
+/// times, in 33 with four, 16 with five, 7 with six and 6 with eight. With each it did
+/// not fall at all in one of 100.
+const SHOWN: f32 = 6.0;
+
 /// Share of what the thumbnail is off by in one window that is still there in
 /// the next, and how far the rest of it goes, in parts of the tolerance.
 const LASTING: f32 = 0.8;
@@ -218,6 +227,8 @@ struct Course {
     /// The level that it goes on from.
     calm: Level,
     ripple: Level,
+    /// Whether the last window had the level of the one before it.
+    is_at_rest: bool,
     /// The last window, the window above, the mean of all, the level that it goes
     /// on from, black or white, and the first two again as finely as the
     /// thumbnail foretells from them.
@@ -238,6 +249,7 @@ impl Course {
             row_step,
             calm: [0.0; LEVELS],
             ripple: RIPPLE,
+            is_at_rest: false,
             ways: Blend([0.3, 0.2, 0.15, 0.15, 0.05, 0.1, 0.05]),
         }
     }
@@ -310,6 +322,11 @@ impl Course {
         (own / blurred.max(TINY)).max(1.0)
     }
 
+    /// Whether the last two windows had one level, and `level` is that as well.
+    fn rests_on(&self, level: Level) -> bool {
+        self.is_at_rest && is_same(level, self.last)
+    }
+
     /// Takes in what came next, and how far off that was from the row above.
     fn learn(&mut self, level: Level, row_off: Option<Level>) {
         if let Some(off) = row_off {
@@ -337,9 +354,21 @@ impl Course {
                 approach(mean, level, rate);
             }
         }
+        self.is_at_rest = self.windows > 0 && is_same(level, self.last);
         self.last = level;
         self.windows += 1;
     }
+}
+
+/// Whether two levels are the same but for what is rounded away of both, which
+/// comes to about √2 times what is rounded away of one.
+fn is_same(one: Level, other: Level) -> bool {
+    is_within(minus(one, other), FINEST.map(|finest| 1.5 * finest))
+}
+
+/// Whether no component is `off` by more than `most`.
+fn is_within(off: Level, most: Level) -> bool {
+    off.iter().zip(most).all(|(off, most)| off.abs() <= most)
 }
 
 /// Black or white, whichever `level` is nearer to.
@@ -638,7 +667,15 @@ impl Evidence {
             self.was_off.map(going_on),
             within.map(|(above, shown)| going_on(minus(minus(above, shown), source.shift))),
         ]);
-        ways / own
+        // Data at rest foretells itself without any error, and a thumbnail has those of
+        // its own coding. They are nothing against the photograph.
+        let is_shown = is_within(off, tolerance.map(|tolerance| SHOWN * tolerance));
+        let least = if is_shown && self.levels.rests_on(level) {
+            1.0
+        } else {
+            0.0
+        };
+        (ways / own).max(least)
     }
 }
 
@@ -783,12 +820,8 @@ impl Sketch {
 
         let mut best: Option<View> = None;
         for quarters in 0..4 {
-            let turned = thumbnail.turned(quarters);
             let less = if quarters > 0 { TURNED } else { 0.0 };
-            for has_bars in [false, true] {
-                let Some(sketch) = Self::new(&turned, has_bars, header) else {
-                    continue;
-                };
+            for sketch in Self::of(&thumbnail.turned(quarters), header) {
                 let (mut tells, mut until, mut at_first) = (0.0, 0, None);
                 let guide = Guide::plain(header, Some(&sketch));
                 guide.walk(looks, 0, Rows::Before, |sum, unit| {
@@ -825,6 +858,14 @@ impl Sketch {
         let fit = Fit::of(&sketch, looks, until);
         let is_same_picture = fit.off.iter().zip(FURTHEST).all(|(off, most)| *off <= most);
         is_same_picture.then_some(sketch)
+    }
+
+    /// The ways to lay `thumbnail` over the photograph as it stands: as all picture,
+    /// and with bars when that has another shape.
+    pub(super) fn of(thumbnail: &Thumbnail, header: &Header) -> impl Iterator<Item = Self> {
+        [false, true]
+            .into_iter()
+            .filter_map(|has_bars| Self::new(thumbnail, has_bars, header))
     }
 
     /// What the thumbnail shows for each unit when it is all picture, or has
@@ -1170,6 +1211,137 @@ impl<'a> Guide<'a> {
     }
 }
 
+/// How far back some data shows a photograph that ends with it.
+#[derive(Clone, Debug)]
+pub(super) struct Shown {
+    /// By how much its levels have to be raised to be those of the photograph.
+    pub(super) off: Level,
+    /// How much its last units tell the photograph.
+    pub(super) tells: f32,
+    /// How many of its last units are the photograph's.
+    pub(super) units: usize,
+    /// What speaks for its last window, for the last two, and so on.
+    curve: Vec<f32>,
+}
+
+impl Shown {
+    /// What speaks for the last `units` of the data, all of them together.
+    pub(super) fn last(&self, units: usize) -> f32 {
+        let windows = (units / WINDOW_UNITS).min(self.curve.len());
+        windows.checked_sub(1).map_or(0.0, |last| self.curve[last])
+    }
+}
+
+impl Guide<'_> {
+    /// How far back `looks` show the photograph when they are its last units, the
+    /// first of them unit `first`. `None` when no thumbnail says so.
+    ///
+    /// Data that was entered anywhere has levels that are all off by the same.
+    /// That is the median of what the thumbnail shows less what is there, over
+    /// all windows that are the photograph's. How many these are is not known
+    /// before, so it is asked with the last few, and with twice as many each time.
+    pub(super) fn shown_from_the_end(&self, looks: &[Look], first: usize) -> Option<Shown> {
+        /// Windows it is asked with at first.
+        const FEW: usize = 16;
+
+        let offs: Option<Vec<Level>> = windows_back(looks)
+            .map(|at| Some(minus(self.shown_at(first + at)?.0, mean_at(looks, at))))
+            .collect();
+        let offs = offs.filter(|offs| !offs.is_empty())?;
+        let off_by = |windows: usize| {
+            std::array::from_fn(|component| {
+                let offs = offs[..windows].iter();
+                median(&mut offs.map(|off| off[component]).collect::<Vec<_>>())
+            })
+        };
+        let shown_with = |windows: usize| self.reach_back(looks, first, off_by(windows));
+        let more = |windows: &usize| (*windows < offs.len()).then(|| windows * 2);
+        let tries = std::iter::successors(Some(FEW), more);
+        let tries = tries.map(|windows| shown_with(windows.min(offs.len())));
+        let most = |shown: &Shown| shown.curve.iter().copied().fold(0.0, f32::max);
+        let best = tries.max_by(|a, b| most(a).total_cmp(&most(b)))?;
+        let own = best.units / WINDOW_UNITS;
+        Some(if own > 0 { shown_with(own) } else { best })
+    }
+
+    /// How far back the evidence rises from the last of `looks`. The first of them is
+    /// unit `first` of the photograph, and their levels are `off` by so much.
+    ///
+    /// Nothing is known of the row in front of them. What foretells a window from
+    /// this side is the row below, so its last line is the one that is asked.
+    fn reach_back(&self, looks: &[Look], first: usize, off: Level) -> Shown {
+        /// What a window may tell against the photograph and be part of it. Where a
+        /// picture is plain it foretells itself better than a thumbnail does, and
+        /// the evidence falls all along it. In nine of ten of 716 ends no 16 windows
+        /// told less than -20. In data of another photograph 16 windows told -42 as
+        /// a rule, and less than -9 in all but one of a hundred.
+        const IN_PLAIN: f32 = 0.4;
+        /// The same when it is asked whether any of them are the photograph's. The
+        /// more of it, the more do long plain ends of other pictures tell. So there
+        /// is none of it where the thumbnail shows black or white, which any picture
+        /// has, up to `ENDS` levels away from these.
+        const IN_ANY: f32 = 0.15;
+        const ENDS: f32 = 8.0;
+        /// What the last windows may tell less than all, because in data of
+        /// anything a few are right by chance.
+        const BY_CHANCE: f32 = 3.0;
+
+        let mut evidence = Evidence::new(true, self.row_step);
+        let raised = |level: Level| -> Level {
+            std::array::from_fn(|component| level[component] + off[component])
+        };
+        let (mut sum, mut highest) = (0.0_f32, 0.0_f32);
+        let (mut passed, mut furthest) = (0.0_f32, 0.0_f32);
+        let mut curve = Vec::with_capacity(looks.len() / WINDOW_UNITS);
+        for at in windows_back(looks) {
+            let line = lower_at(looks, at);
+            let window = Window {
+                level: raised(mean_at(looks, at)),
+                upper: Edge {
+                    halves: line.halves.map(|half| half + off[0]),
+                    colour: [line.colour[0] + off[1], line.colour[1] + off[2]],
+                },
+            };
+            let below = at + self.across;
+            let within = (below + WINDOW_UNITS <= looks.len()).then(|| {
+                let line = line_across(looks, below, |edges| edges.upper);
+                let shown = self.shown_at(first + below);
+                let shown = shown.map_or([0.0; LEVELS], |(shown, _)| shown);
+                (raised(line.level()), shown)
+            });
+            let told = Told {
+                sketch: self.shown_at(first + at),
+                within,
+                ..Told::default()
+            };
+            // At rest it tells nothing against it, and needs neither.
+            let is_at_rest = evidence.levels.rests_on(window.level);
+            let is_end = told
+                .sketch
+                .is_some_and(|(shown, _)| !(BLACK + ENDS..=WHITE - ENDS).contains(&shown[0]));
+            let tells = evidence.add(window, &told);
+            sum += tells + if is_at_rest || is_end { 0.0 } else { IN_ANY };
+            highest = highest.max(sum);
+            passed += tells + if is_at_rest { 0.0 } else { IN_PLAIN };
+            furthest = furthest.max(passed);
+            curve.push(passed);
+        }
+        let own = curve.iter().position(|sum| *sum >= furthest - BY_CHANCE);
+        Shown {
+            off,
+            tells: highest,
+            units: own.map_or(0, |own| (own + 1) * WINDOW_UNITS),
+            curve,
+        }
+    }
+}
+
+/// Where the windows of `looks` begin from the last one back.
+fn windows_back(looks: &[Look]) -> impl Iterator<Item = usize> + use<> {
+    let last = looks.len();
+    (1..=last / WINDOW_UNITS).map(move |windows| last - windows * WINDOW_UNITS)
+}
+
 /// Where the windows of `looks` begin from unit `from` on.
 fn windows(looks: &[Look], from: usize) -> impl Iterator<Item = usize> + use<> {
     let last = looks.len().checked_sub(WINDOW_UNITS);
@@ -1230,7 +1402,7 @@ fn mean_at(looks: &[Look], at: usize) -> Level {
 }
 
 /// The median of `values`, which are put out of order. Zero when there is none.
-fn median(values: &mut [f32]) -> f32 {
+pub(super) fn median(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
@@ -1263,7 +1435,7 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Edge, Edges, Evidence, Header, LEVELS, Level, Look, MIDDLE_LEVEL, ROW_STEP, Sketch,
+        Edge, Edges, Evidence, Guide, Header, LEVELS, Level, Look, MIDDLE_LEVEL, ROW_STEP, Sketch,
         Thumbnail, Told, Window, count, real,
     };
     use crate::carve::Scratch;
@@ -1309,11 +1481,11 @@ mod tests {
 
     /// How far down and how far up the evidence gets in data that is as bright as
     /// `data`, where the thumbnail shows `shown` and the row above is as bright as
-    /// that too.
-    fn reach(data: &[f32], shown: &[f32], is_level_known: bool) -> (f32, f32) {
+    /// `above`.
+    fn reach(data: &[f32], shown: &[f32], above: &[f32], is_level_known: bool) -> (f32, f32) {
         let mut evidence = Evidence::new(is_level_known, ROW_STEP);
         let (mut sum, mut least, mut most) = (0.0_f32, 0.0_f32, 0.0_f32);
-        for (&bright, &shown) in data.iter().zip(shown) {
+        for ((&bright, &shown), &above) in data.iter().zip(shown).zip(above) {
             let edge = |brightness| Edge {
                 halves: [brightness; 2],
                 colour: [MIDDLE_LEVEL; LEVELS - 1],
@@ -1326,7 +1498,7 @@ mod tests {
                 window,
                 &Told {
                     sketch: Some((grey(shown), TOLERANCE)),
-                    above: Some(edge(shown)),
+                    above: Some(edge(above)),
                     ..Told::default()
                 },
             );
@@ -1335,9 +1507,9 @@ mod tests {
         (least, most)
     }
 
-    /// The most that it gets to.
+    /// The most that it gets to where the row above is what the thumbnail shows.
     fn told(data: &[f32], shown: &[f32], is_level_known: bool) -> f32 {
-        reach(data, shown, is_level_known).1
+        reach(data, shown, shown, is_level_known).1
     }
 
     #[test]
@@ -1362,8 +1534,52 @@ mod tests {
         let sky = [200.0; WINDOWS / 8];
         let shown: Vec<f32> = noise(3).take(sky.len()).map(|off| 201.0 + off).collect();
         for is_level_known in [true, false] {
-            let (least, _) = reach(&sky, &shown, is_level_known);
+            let (least, _) = reach(&sky, &shown, &shown, is_level_known);
             assert!(least > -NOTHING, "{is_level_known}: {least}");
+        }
+    }
+
+    /// A bar beside a picture foretells itself without any error, and a thumbnail that
+    /// shows it has those of its own coding.
+    #[test]
+    fn what_rests_on_one_level_is_nothing_against_a_thumbnail_that_shows_it() {
+        let things = picture(7);
+        for level in [0.0, 128.0, 255.0] {
+            let bar = [level; WINDOWS];
+            let shown = noise(11).map(|off| (level - 3.0 * off.abs()).abs());
+            let shown: Vec<f32> = shown.take(WINDOWS).collect();
+            for is_level_known in [true, false] {
+                let least = |shown| reach(&bar, shown, &bar, is_level_known).0;
+                let [own, other] = [&shown, &things].map(|shown| least(shown));
+                assert!(own > -1.0, "{level}, {is_level_known}: {own}");
+                assert!(other < -NOTHING, "{level}, {is_level_known}: {other}");
+            }
+        }
+    }
+
+    /// Any picture can end in black or in white, and goes on there like any other.
+    #[test]
+    fn an_end_at_black_or_white_tells_little_however_long_it_is() {
+        let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
+        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
+        let header = Header::read(src, ByteOffset::new(0), len, &mut Scratch::new());
+        let (header, _) = header.expect("memory").expect("a header");
+        let units = count(header.units());
+        for level in [1.0, 6.0, 249.0, 254.0] {
+            let thumbnail = Thumbnail {
+                width: 160,
+                height: 120,
+                levels: vec![grey(level); 160 * 120],
+            };
+            let sketch = Sketch::new(&thumbnail, false, &header).expect("the same shape");
+            for rough in [1.0, 3.0, 6.0] {
+                let end = noise(13).take(units / 2);
+                let end: Vec<Look> = end.map(|off| look(grey(level + rough * off))).collect();
+                let guide = Guide::plain(&header, Some(&sketch));
+                let shown = guide.shown_from_the_end(&end, units - end.len());
+                let tells = shown.expect("a thumbnail").tells;
+                assert!(tells < 2.0 * NOTHING, "{level}, {rough}: {tells}");
+            }
         }
     }
 

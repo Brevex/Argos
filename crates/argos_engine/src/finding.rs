@@ -442,6 +442,13 @@ pub enum Confidence {
     /// medium's, their arrangement is not, and it is the one tier whose
     /// artifact is no file the medium ever held.
     Grafted,
+    /// The parts of a photograph on both sides of what is gone, with grey in
+    /// between.
+    ///
+    /// Its header and its data are the medium's own, and the number of units says
+    /// where the part behind belongs. How bright that is on the whole follows from
+    /// the thumbnail, so it is right to within a level or two.
+    Rebuilt,
     /// A fragment or embedded thumbnail; the parent image was not recovered.
     PartialOrThumbnail,
     /// Reassembled from non-contiguous fragments by carving.
@@ -751,11 +758,22 @@ impl PixelImage {
         &self.pixels
     }
 
-    /// The first `rows` rows, as an image of their own.
-    pub(crate) fn top(self, rows: u32) -> Self {
-        let mut pixels = self.pixels.into_vec();
-        pixels.truncate(self.width as usize * rows as usize * Self::BYTES_PER_PIXEL);
-        Self::new(self.width, rows, pixels)
+    /// The rows that are not `missing`, as an image of their own. Of each run of
+    /// those the first is given, and the one behind the last.
+    pub(crate) fn without(&self, missing: &[[u32; 2]]) -> Self {
+        let rows = self
+            .pixels
+            .chunks_exact(self.width as usize * Self::BYTES_PER_PIXEL);
+        let held = (0..self.height).zip(rows).filter(|(row, _)| {
+            let is_in = |[first, behind]: &[u32; 2]| (*first..*behind).contains(row);
+            !missing.iter().any(is_in)
+        });
+        let (mut height, mut pixels) = (0, Vec::with_capacity(self.pixels.len()));
+        for (_, row) in held {
+            height += 1;
+            pixels.extend_from_slice(row);
+        }
+        Self::new(self.width, height, pixels)
     }
 }
 
@@ -767,6 +785,23 @@ impl fmt::Debug for PixelImage {
             .field("pixels", &"<redacted>")
             .finish()
     }
+}
+
+/// How a photograph goes on behind some of it that is gone.
+///
+/// The data there says of each block how much brighter it is than the one before,
+/// and that one is gone. So this says what no byte of the medium does, and with it
+/// anyone can make the file again from the extents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rest {
+    /// Which of the extents it begins with, counted from zero.
+    pub extent: u32,
+    /// The unit (MCU) of the picture that it begins with.
+    pub unit: u32,
+    /// How many bits of its first byte belong to what is gone.
+    pub skipped_bits: u8,
+    /// The DC value that the data goes on from, for each component of the scan.
+    pub dc_values: [i32; 4],
 }
 
 /// One image located by some stage: these extents, in this order, are an image
@@ -803,6 +838,10 @@ pub struct Finding {
     /// Where a photograph that is not whole may go on, when it does at one of two
     /// places and nothing says at which. Neither is among the extents.
     pub may_go_on_at: Option<[ByteOffset; 2]>,
+    /// The parts of a photograph behind what is gone of it. The file is then not
+    /// what the extents hold one behind the other, but what
+    /// [`rebuild::compose`](crate::carve::rebuild::compose) makes of them.
+    pub rests: Box<[Rest]>,
 }
 
 impl Finding {
@@ -826,6 +865,7 @@ impl Finding {
             source_object: None,
             parent: None,
             may_go_on_at: None,
+            rests: Box::default(),
         }
     }
 
@@ -835,6 +875,29 @@ impl Finding {
         self.extents
             .iter()
             .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
+    }
+
+    /// How long the file was that had these bytes. `None` when nothing tells.
+    ///
+    /// What is gone in the middle of a photograph lies between its parts, in a
+    /// file that lay in one piece.
+    pub(crate) fn file_length(&self) -> Option<u64> {
+        let is_whole = self.confidence > Confidence::PartialOrThumbnail;
+        if !is_whole && self.confidence != Confidence::Rebuilt {
+            return None;
+        }
+        if self.declared_size.is_some() {
+            return self.declared_size;
+        }
+        let gaps = self.rests.iter().map(|rest| {
+            let at = usize::try_from(rest.extent).ok()?;
+            let before = self.extents.get(at.checked_sub(1)?)?;
+            let behind = self.extents.get(at)?;
+            let end = before.end_saturating().get();
+            behind.start.get().checked_sub(end)
+        });
+        let gaps = gaps.sum::<Option<u64>>()?;
+        Some(self.length().saturating_add(gaps))
     }
 
     /// Bytes the metadata expected and the extents do not cover. Not zero means
@@ -893,6 +956,7 @@ impl fmt::Debug for Finding {
             .field("source_object", &self.source_object)
             .field("parent", &self.parent)
             .field("may_go_on_at", &self.may_go_on_at)
+            .field("rests", &self.rests)
             .finish()
     }
 }
@@ -946,6 +1010,9 @@ pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
 pub struct Artifact<'a> {
     /// What was recovered, from where, and on what evidence.
     pub finding: &'a Finding,
+    /// How many bytes it has: those of its extents, or for a photograph with
+    /// [`Finding::rests`] those of the file that was made of them.
+    pub length: u64,
     /// SHA-256 of the artifact's bytes, taken when they were read.
     pub sha256: Digest,
     /// Width and height, as the picture's own header declares them: what tells
@@ -953,6 +1020,9 @@ pub struct Artifact<'a> {
     /// Absent when there is no header, or when it declares a frame out of
     /// bounds.
     pub pixels: Option<(u32, u32)>,
+    /// The rows of pixels that are grey, all or part of them, because what they
+    /// showed is gone: the first of them, and the one behind the last.
+    pub missing_rows: &'a [[u32; 2]],
     /// What the picture records about itself and the camera that made it.
     pub capture: &'a Capture,
     /// The file that this probably was, when no file system names it. A
@@ -1022,25 +1092,37 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     let unreadable: Spans = unreadable.iter().copied().collect();
     let mut dropped_unreadable = 0_u64;
     findings.retain_mut(|finding| {
-        let whole = finding.length();
+        let (held, whole) = (finding.length(), finding.file_length());
         finding.extents = unreadable.before(&finding.extents).into();
-        if finding.length() < whole {
+        if finding.length() < held {
             // What lies before the damage reads and is the beginning of the
             // picture. Nothing is padded, and the length the whole should have
             // states what is missing.
             dropped_unreadable += 1;
-            finding.confidence = Confidence::PartialOrThumbnail;
-            finding.declared_size.get_or_insert(whole);
+            let left = finding.extents.len();
+            let is_there = |rest: &&Rest| usize::try_from(rest.extent).is_ok_and(|at| at < left);
+            finding.rests = finding.rests.iter().filter(is_there).copied().collect();
+            if finding.rests.is_empty() {
+                finding.confidence = Confidence::PartialOrThumbnail;
+            }
+            finding.declared_size.get_or_insert(whole.unwrap_or(held));
         }
         finding.length() > 0
     });
 
+    // Of a picture that is not whole, the parts on both sides of what is gone show
+    // more than one of them does.
+    let strength = |finding: &Finding| {
+        let confidence = finding.confidence;
+        let is_whole = confidence > Confidence::PartialOrThumbnail;
+        (is_whole, confidence == Confidence::Rebuilt, confidence)
+    };
     findings.sort_by(|a, b| {
         a.start()
             .cmp(&b.start())
             // Strongest evidence first, so it is the one kept. Of two parts of a
             // picture, the file system knows where its own ends.
-            .then(b.confidence.cmp(&a.confidence))
+            .then(strength(b).cmp(&strength(a)))
             .then(a.stage.cmp(&b.stage))
             .then(b.length().cmp(&a.length()))
             .then(a.format.cmp(&b.format))
@@ -1141,8 +1223,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate, days_to,
-        join_runs, push_joined,
+        ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, consolidate,
+        days_to, join_runs, push_joined,
     };
 
     /// Merges findings the way a scan does.
@@ -1298,6 +1380,71 @@ mod tests {
             ..finding(Confidence::PartialOrThumbnail, &[(200, 10), (95, 5)])
         };
         assert_eq!(findings, [whole, head]);
+    }
+
+    /// A photograph with a gap in it, behind which it goes on with its second extent.
+    fn rebuilt() -> Finding {
+        let rest = Rest {
+            extent: 1,
+            unit: 700,
+            skipped_bits: 3,
+            dc_values: [1, -2, 3, 0],
+        };
+        Finding {
+            stage: Stage::Reassembly,
+            rests: [rest].into(),
+            ..finding(Confidence::Rebuilt, &[(0, 100), (300, 50)])
+        }
+    }
+
+    #[test]
+    fn a_photograph_with_a_gap_keeps_the_part_behind_it_that_reads() {
+        for (bad, extents, confidence) in [
+            (320, &[(0, 100), (300, 20)][..], Confidence::Rebuilt),
+            (300, &[(0, 100)], Confidence::PartialOrThumbnail),
+            (40, &[(0, 40)], Confidence::PartialOrThumbnail),
+        ] {
+            let damage = [ByteRange::new(ByteOffset::new(bad), 10)];
+            let mut findings = vec![rebuilt()];
+            assert_eq!(consolidate(&mut findings, &damage), 1);
+            let left = extents.len();
+            let expected = Finding {
+                rests: rebuilt().rests[..left - 1].into(),
+                declared_size: Some(350),
+                stage: Stage::Reassembly,
+                ..finding(confidence, extents)
+            };
+            assert_eq!(findings, [expected], "{bad}");
+        }
+    }
+
+    /// The file system knows the file, and the search what is left of its picture.
+    #[test]
+    fn a_photograph_with_a_gap_has_the_name_of_the_file_that_begins_there() {
+        let named = Finding {
+            stage: Stage::Filesystem,
+            name: Some("IMG_4471.JPG".into()),
+            folder: Some("/DCIM/100CANON".into()),
+            source_object: Some(100),
+            declared_size: Some(350),
+            ..finding(Confidence::PartialOrThumbnail, &[(0, 200)])
+        };
+        let [only] = &*merged(vec![named.clone(), rebuilt()]) else {
+            panic!("one photograph");
+        };
+        assert_eq!(
+            (only.confidence, only.name.as_ref()),
+            (Confidence::Rebuilt, named.name.as_ref())
+        );
+        assert_eq!(
+            (&only.folder, only.source_object),
+            (&named.folder, Some(100))
+        );
+        assert_eq!(only.missing_bytes(), 200, "what lies between the two parts");
+
+        // All of it is more than what is left of it.
+        let whole = finding(Confidence::Reassembled, &[(0, 100), (900, 250)]);
+        assert_eq!(merged(vec![rebuilt(), whole.clone()]), [whole]);
     }
 
     #[test]

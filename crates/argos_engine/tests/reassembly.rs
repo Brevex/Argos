@@ -428,6 +428,33 @@ fn a_photograph_whose_rest_is_gone_is_given_nothing_else() {
     assert_eq!(piece.len, own.len, "to its last cluster and no further");
 }
 
+/// A bar that somebody put over a picture foretells itself, and ends in a line across
+/// all of it that nothing foretold. Neither ends the piece.
+#[test]
+fn a_bar_over_a_picture_does_not_end_it() {
+    let shown = Camera::COMPACT.picture_in_bars(1024, 768, TAKEN, 0x0B0A_0004, 85);
+    let without_thumbnail = Camera::PHONE.picture_in_bars(2048, 1536, TAKEN, 0x0B0A_0005, 256);
+    for (image, held) in [(shown, 35), (bare(&without_thumbnail), 81)] {
+        let (first, rest) = image.split_at(held * BLOCK);
+        let torn = Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0002).with(4 * BLOCK, first);
+        let layout = Fragmented {
+            disk: torn.clone().with(300 * BLOCK, rest).into_bytes(),
+            extents: vec![
+                range(4 * BLOCK, first.len()),
+                range(300 * BLOCK, rest.len()),
+            ],
+            image: image.clone(),
+        };
+        assert_joined(&joined(&layout, &[]), &layout);
+
+        let alone = Fragmented {
+            disk: torn.into_bytes(),
+            ..layout
+        };
+        assert_eq!(joined(&alone, &[]).extents, alone.extents[..1]);
+    }
+}
+
 /// The data of another photograph right behind it does not break the decoder off,
 /// so it is for the picture to say where the piece ends, to the cluster.
 #[test]
@@ -502,6 +529,110 @@ fn a_cluster_of_another_photograph_behind_a_piece_is_left_out() {
         assert!(!path.is_whole, "{seed:x}: {path:?}");
         assert_eq!(path.extents, layout.extents, "{seed:x}");
     }
+}
+
+/// From one plain sky to another the row above goes on, and behind that the rows of
+/// the other photograph do from each other. Its pixels do not.
+#[test]
+fn a_piece_ends_where_its_pixels_say_so_though_the_rows_go_on() {
+    for (has_exif, camera, (width, height), seed, held, by) in [
+        (true, Camera::COMPACT, (1024, 768), 0x0C0A_001D, 6, 0),
+        (true, Camera::PHONE, (2048, 512), 0x0C0A_0051, 6, 5),
+        (false, Camera::COMPACT, (1024, 768), 0x0C0A_0036, 6, 5),
+        (false, Camera::PHONE, (1024, 768), 0x0C0A_005A, 18, 0),
+    ] {
+        let [own, other] = [seed, seed + 0x0010_0000].map(|seed| {
+            let image = camera.picture(width, height, TAKEN, seed);
+            if has_exif { image } else { bare(&image) }
+        });
+        assert_ends_behind(
+            4 * BLOCK,
+            &own[..held * BLOCK],
+            &other[(held + by) * BLOCK..],
+        );
+    }
+}
+
+/// Within a plain sky the pixels say nothing, and nor does the row above. The rows of the
+/// other photograph soon make up for what the thumbnail tells against them.
+#[test]
+fn a_piece_ends_where_only_the_thumbnail_says_so() {
+    for (camera, seed, held, by) in [
+        (Camera::COMPACT, 0x0C0C_0064, 6, 4),
+        (Camera::PHONE, 0x0C0C_0087, 6, 4),
+    ] {
+        let [own, other] =
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture(1024, 768, TAKEN, seed));
+        assert_ends_behind(
+            4 * BLOCK,
+            &own[..held * BLOCK],
+            &other[(held + by) * BLOCK..],
+        );
+    }
+}
+
+/// Nothing foretells what lies below a plain sky, or within a bar. But there the evidence
+/// does not fall, or the thumbnail makes up for it, or the pixels go on.
+#[test]
+fn a_piece_goes_on_where_little_foretells_its_picture() {
+    let plain = |camera: Camera, seed| camera.picture(1024, 768, TAKEN, seed);
+    let wide = |camera: Camera, seed| camera.picture(2048, 512, TAKEN, seed);
+    let barred = |camera: Camera, seed| camera.picture_in_bars(1024, 768, TAKEN, seed, 85);
+    for image in [
+        plain(Camera::COMPACT, 0x0C0E_0318),
+        plain(Camera::COMPACT, 0x0C0E_038A),
+        wide(Camera::COMPACT, 0x0C0E_00B8),
+        wide(Camera::PHONE, 0x0C0E_07E5),
+        barred(Camera::PHONE, 0x0C0E_0339),
+        barred(Camera::COMPACT, 0x0C0E_016A),
+    ] {
+        let held = image.len() / BLOCK - 3;
+        assert_ends_behind(4 * BLOCK, &image[..held * BLOCK], &[]);
+    }
+}
+
+/// A file lies on the clusters of its volume, and what was written over it since on those
+/// of another. So its beginning can end anywhere within one of its own. A decoder gets over
+/// a sector of text as often as not, and over that between two such ends.
+#[test]
+fn a_piece_ends_where_a_cluster_of_another_volume_begins() {
+    let text = b"The quick brown fox jumps over the lazy dog. ".repeat(4096);
+    for (camera, seed, behind) in [
+        (Camera::COMPACT, 0x0C0D_0001, 1024),
+        (Camera::COMPACT, 0x0C0D_0016, 512),
+        (Camera::PHONE, 0x0C0D_0003, 1536),
+        (Camera::PHONE, 0x0C0D_0004, 2048),
+    ] {
+        let [own, other] =
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture(1024, 768, TAKEN, seed));
+        let (start, held) = (4 * BLOCK + behind, &own[..20 * BLOCK - behind]);
+        assert_ends_behind(start, held, &other[24 * BLOCK..]);
+        assert_ends_behind(start, held, &text);
+    }
+}
+
+/// Checks that a photograph which begins at `start`, and of which `held` is left, ends
+/// there when `other` lies behind that.
+#[track_caller]
+fn assert_ends_behind(start: usize, held: &[u8], other: &[u8]) {
+    let first = range(start, held.len());
+    let layout = Fragmented {
+        disk: Disk::noisy(300 * BLOCK, 0x9A11_0000_0000_0006)
+            .with(start, held)
+            .with(start + held.len(), other)
+            .into_bytes(),
+        extents: vec![first],
+        image: held.to_vec(),
+    };
+    let grid = Grid::of_blocks(start as u64);
+    assert_eq!(joined_on(&layout, &[], grid).extents, [first]);
+
+    let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
+    let scratch = &mut Scratch::new();
+    let photograph = Photograph::read(src, first.start, end, grid, scratch);
+    let photograph = photograph.expect(MEMORY).expect("a header that says all");
+    let (beginning, _) = join::begin(src, &photograph, &Spans::default(), end, scratch);
+    assert_eq!(beginning.range, first);
 }
 
 /// The end of a smaller picture lies behind the first piece, and behind that the

@@ -749,8 +749,11 @@ the image, as the one that it probably was, and the report says so.
   another can lie one right behind the other and have the right number of MCUs together. A whole image
   that clears the size floor is asked for it ("the pixels at a join").
 - Some encoders leave stray bytes before `EOI`, and decoders pass over them. Up to
-  `MAX_PADDING_BYTES` belong to the image. When a block of another photograph had taken the place of
-  one of its own, never fewer than 1,300 bytes were left over behind the last MCU.
+  `MAX_PADDING_BYTES` belong to the image, unless they are more MCUs up to the marker
+  (`ScanStop::Long`): then something else was decoded in its middle. When a block of another photograph
+  had taken the place of one of its own, 1,300 bytes and more were left over behind the last MCU. It
+  was less between two shots of one scene and where the picture ends in a plain bar, for 64 bytes hold 25
+  MCUs of that. Of 1,840 images of cameras and programs none has a byte there.
 - Where the scan stops decoding is the **fragmentation point**, and the candidate is queued for
   stage E. With no MCU decoded it is no image.
 - **What the entropy decoder does not know is judged by its markers up to `EOI`**: progressive and
@@ -804,7 +807,13 @@ partitioned before 2007), and FAT and exFAT count clusters from behind their tab
 - Stepping on the real unit loses nothing, since every fragment boundary is one of its multiples, and
   leaves fewer places to tell apart: an eighth of them on a volume of 32 KiB clusters. A unit smaller
   than `BLOCK_BYTES` is stepped on as well, since a coarser grid would step over most of the
-  boundaries. A piece ends on the grid too.
+  boundaries.
+- **A piece ends on that grid, or where something begins that was written over it since.** That has the
+  clusters of another volume. So for the end of a piece the grids of all volumes there count, and the
+  blocks of the medium: a partition begins at one on any disk that was partitioned since 2008.
+  - Two ends can lie within one block then, and a decoder gets over the bytes in between whatever they
+    are: over 512 of noise in 2 of 100 cases, and of text in 58. So what lies less than a block behind
+    another end has to show that it is the photograph's.
 - Volumes of several formats overlap. A file begins where a unit does, so only the grids that hold
   the header count, and the finest of them holds every place of the others.
 - Where no located volume holds the header, the unit is `BLOCK_BYTES`, counted from the header. A
@@ -989,6 +998,10 @@ is what tells two photographs of one camera apart, and what notices that a piece
 - **What is finer than a source can see is nothing against the photograph.** A wall that rests on one
   level foretells itself more finely than a thumbnail does. So the likelihood by the thumbnail or the
   row is raised by as much as that of the data itself falls when it is blurred as much.
+- **Data at rest is nothing against the photograph when the thumbnail shows its level**, to within
+  `SHOWN` times what the thumbnail is off by as a rule. A black bar, a white frame and the dark around a
+  flash do not change at all, and foretell themselves without any error. A thumbnail has the noise of its
+  own coding. Without this, such a photograph ended a few rows into its bar.
 - Where a decoder is let in without what came before, levels are right but for a constant. The
   evidence of an index is computed without it, and that of a decode with it.
 - **Measured** on whole photographs of 97 cameras: within one, the evidence falls by more than `FALL`
@@ -1044,6 +1057,19 @@ evidence takes one for the other. But no hand holds a camera still to the pixel.
   that lie 0.2% to 2% of the picture apart, and that the evidence would take, 94 in 100 are refused,
   and three say 30 for themselves. The fewer units lie behind a join, the more pass: 5 in 100 with 80,
   and 16 with 40.
+- **A piece is asked the same at every end of a cluster in it** behind which at least a row of units
+  lies. The decoder goes on in the data of another photograph, and the evidence can fall rows later. The
+  pixels say some of it at every end within a row of the right one, and most of it there.
+  - Lines that a program drew into a photograph tear it too, and so do a wall and a page of text. So what
+    the row above tells for going on is held against the pixels, which have to say `OUTWEIGHED` times as
+    much. In 1,774 whole pictures they say more than `TORN` at 201 of 347,000 ends of clusters. Weighed
+    like this they do at three, all in a page of text. Between shots that lie up to 2% of the picture
+    apart they say it at 682 of 792 joins, and 19 of these are outweighed.
+  - **Where the pixels say nothing the thumbnail does.** In a sky that is all grain no line foretells
+    another. So a piece also ends where the evidence falls by `FALLS` within two rows, and nothing but
+    the rows of what follows makes up for it within eight. That is asked when nothing goes on anywhere
+    any more. It is so at none of 82,000 ends of clusters within photographs, at four of 8,800 in
+    pictures with bars, and at 998 of 1,000 where another photograph begins.
 - **A photograph that is whole as it lies is asked the same at every end of a cluster in it.** The pixels
   refuse the joins between two photographs in 97 of 100, in 95 between shots that lie 0.2% to 2% of the
   picture apart, and in 73 when these lie 0 to 4 pixels of 2,048 apart.
@@ -1061,12 +1087,15 @@ Joins the pieces of one photograph, at any distance and in any order.
 
 1. **The first piece is decoded on past its end**, until the decoder fails or the evidence falls by
    more than `FALL`. Up to `MOST` ends of clusters near there are taken for its end.
+   - **It ends before that where its pixels say that something else begins** ("the pixels at a join"), and
+     so does every other piece.
    - A piece has at least one cluster, and all of its first one is the photograph's, or nothing of
      the piece is. So a fall within one cluster is something in the picture when the cluster begins as
-     the photograph's, and evidence for a place counts from the end of its first cluster.
+     the photograph's, and evidence for a place counts from the end of its first cluster. Where nothing
+     changes across the beginning of a cluster (`rests_across`), nothing says that it does not.
    - **No piece ends where the data goes on by itself**, whatever photograph it is of. The row above says
-     so of 998 in 1,000 clusters within a photograph, and of fewer than 6 in a million that begin with
-     anything else.
+     so by the most that it gets to over the next row, of 998 in 1,000 clusters within a photograph, and
+     of 5 in a million that begin with anything else.
 2. **At each end the index proposes places.** The best are decoded, 512 units of each, and of those the
    best four for 4,096. A place is **worth** what it tells more than going on where the data does. It is
    taken from `WORTH_TAKING` on, unless the pixels refuse it.
@@ -1094,7 +1123,10 @@ Joins the pieces of one photograph, at any distance and in any order.
      lies. When its pixels are torn it ends there, and the search goes on. If that comes to nothing
      better, the photograph is what it was.
 4. **A fall that nothing goes on behind is passed**, a row further on. It is noted unless what follows
-   makes up for it. Less than a row never does, because the decoder fails there where a piece has ended.
+   makes up for it: the evidence gets back to no more than `UNEXPLAINED` below what it was, and rises by
+   `RISES_AGAIN` from its lowest. Plain data says little against any picture, and nothing for it. Of 4,976
+   falls where the data of another photograph began 21 would pass by the first alone, and four do by both.
+   Less than a row never makes up for it, because the decoder fails there where a piece has ended.
 5. **What stands.** A join does when the picture tells `SURE` for it, or `SURE_BY_ROWS` without a
    thumbnail, and `CLEAR` more than any other place with other data does.
    - The right number of units speaks for all pieces together. It makes up for what the picture lacks,
@@ -1137,16 +1169,17 @@ and behind one the evidence goes on with the levels as they are. Of 97 cameras 1
 **What does not come back.** A photograph whose header is broken off as well: the segment that breaks
 off is no data, and nothing here looks for the rest of it. One that has nothing but a flat area behind a
 join and no right number of units. Of two places that tell as much, both. Of a picture of text or of a
-screen, more than its beginning: its rows do not go on from each other. And some whose last cluster lies
-apart from all the rest, the more the less that cluster holds:
+screen, more than its beginning: its rows do not go on from each other. Of one without a thumbnail, where
+a row takes more than a cluster, what lies behind an edge that goes all the way across. And some whose
+last cluster lies apart from all the rest, the more the less that cluster holds:
 
 | Bytes of the photograph in its last cluster | Whole again |
 | --- | --- |
 | under 256 | 1 of 81 |
 | 256 to 511 | 57 of 90 |
-| 512 to 1,023 | 256 of 306 |
+| 512 to 1,023 | 257 of 306 |
 | 1,024 to 1,535 | 209 of 225 |
-| 1,536 and more | 1,514 of 1,539 |
+| 1,536 and more | 1,515 of 1,539 |
 
 **What cannot be told.** Each of these takes two shots of one scene:
 
@@ -1159,8 +1192,9 @@ apart from all the rest, the more the less that cluster holds:
   second half lies in pieces, the search joins them to it: of 240 first pieces whose own rest was gone,
   with another shot right behind them from the same place of the picture on, 3 came out whole.
 - The first piece of one right in front of the other's data, where the picture is plain. The number of
-  units says that something is wrong, and the pixels do not say where. What is reported goes as far as it
-  decodes, and holds bytes of both. It is never whole.
+  units says that something is wrong, and the pixels do not say where, so what is reported can hold bytes
+  of both. Of 7,453 beginnings with the rest of another photograph right behind them that is so of one,
+  and of five when the rest goes on from the same place of the picture.
 
 - Reference: Pal & Memon, IEEE SPM 2009, for the graph of pieces that this searches one edge at a time.
 
@@ -1185,10 +1219,10 @@ them without their thumbnail, each cut at random three times over, in a volume t
 
 | Pieces | How they lie | Whole again |
 | --- | --- | --- |
-| two | near, in the wrong order, 200 MiB apart, or all photographs mixed | 2,968 of 2,988 |
-| three | near, or mixed | 1,458 of 1,494 |
-| four | near, or mixed | 1,449 of 1,494 |
-| two or three, the last of a cluster at the most | the last one apart from the rest | 2,037 of 2,241 |
+| two | near, in the wrong order, 200 MiB apart, or all photographs mixed | 2,969 of 2,988 |
+| three | near, or mixed | 1,464 of 1,494 |
+| four | near, or mixed | 1,442 of 1,494 |
+| two or three, the last of a cluster at the most | the last one apart from the rest | 2,039 of 2,241 |
 | two or three, of two shots of one scene written in turns | the pieces of both by turns | 480 of 480 |
 
 No piece was put where it does not belong. Of 1,578 photographs whose rest is gone, no part holds a byte
@@ -1196,6 +1230,94 @@ of another one. Of 1,570 that have the end of another one right behind their fir
 part holds some of that, less than 1% of a photograph. One more had as many units as it needs with that
 end by chance: it is reported as it lies, and as broken where the other begins. The parts have 99.5% of
 the beginning that is there, and none has less than 97%.
+
+## Spec: a photograph with a part gone
+
+Of a photograph whose middle was written over, the beginning says what it is and the end is still its
+data. Both go into one file, with grey for what is gone.
+
+1. **The units of the end are counted from the last one back.** The header states how many there are, so
+   each unit of the end has its place in the picture, whatever became of those in between. The index says
+   where on the medium an image of the coding ends, and how many units lie in front of that.
+2. **Which end it is** is for two things to say that know nothing of each other.
+   - **The bytes.** The rows above what is gone and those below it say how many bytes a unit takes there.
+     Between the two parts lie as many as the missing units take, within `MOST_EXCESS` and
+     `LEAST_EXCESS`. The end of the next file lies behind all of that one as well. Of 22,236 holes these
+     limits refuse 63. Of 7,054 with the end of a neighbour of the same size behind them they let none
+     pass.
+   - **The thumbnail.** The evidence is asked from the last unit back, where the row below foretells a
+     window as the row above does elsewhere. It has to tell `LEAST_TOLD`, and more by the square of how
+     far the bytes are from what is expected.
+   - A plain picture foretells itself better than any thumbnail does. So each window may tell `IN_ANY`
+     against the photograph. None may that rests on one level, and none where the thumbnail shows black or
+     white, because the end of any dark picture looks like that of another.
+   - Another shot of the scene shows the same as the photograph does, and only the bytes refuse its end.
+     The ends are asked in the order of how well their bytes fit, and the first that passes is taken. Of
+     several photographs that come to one end, the one has it from which least is gone, and the others look
+     again.
+   - **The beginning says how the thumbnail lies over the picture.** When it does not, the end has to, as
+     the photograph stands.
+   - A beginning of less than two rows is not believed but for its header: only a fault says there that
+     its data is another photograph's. An end of less than one row is none, because by so few units nobody
+     can tell how many bytes one takes.
+3. **Where the end begins.**
+   - A decoder is let in at each sector in front of it, and comes in step within a few hundred bytes.
+     Decoders that are let in at each bit of the first `LET_IN_BYTES` go on alike from some place on, and
+     that is the first one taken. With the bits of one byte alone 1,146 of 6,582 ends began with up to 14
+     units that were none, and with these 2.
+   - What it reads can still be another photograph's, whose data lies where the middle was and decodes as
+     well. What is written over the photograph has the clusters of its volume, so the border is the end of
+     one: of any volume there, or of a block of the medium. It is where two things together say most.
+   - One is what the thumbnail tells of all units behind it, with `SLACK` for each window. In the row in
+     front of the border that falls by 14 or more in 96 of 100, and within a photograph in 3.
+   - The other are the pixels ("the pixels at a join"), which say `ALIKE` times as much and are all alike
+     along a line. Where they say that the picture is torn, everything in front is another one's.
+   - **Whether the picture goes on at an end** the pixels say when they are held against those of the ends
+     behind it: they say at least a third as much for it (`SHARE`). They do so at 97 of 100 ends within a
+     photograph, and did at 1 of 198 borders. When the picture goes on at the border, and nothing else
+     marks that, all of it is of another photograph, whose lower part looks like that of this one. A tear
+     marks one, and so does that nothing decodes in front of it.
+   - Data that decodes from further than `ENTERED` behind the end of a cluster on began as something else.
+     Up to the next end it counts only when the picture goes on there.
+   - Clusters of two volumes can end a sector apart, and nothing tells two such ends from each other. Of
+     those within `ENTERED` the last is taken.
+4. **How bright it is.** The data says by how much each block is brighter than the one before it, and that
+   one is gone. So all levels are off by the same, and the thumbnail says by how much: the median over all
+   windows. No block of a picture leaves what lies between black and white, which can move them further.
+   Units at the beginning for which that leaves no room are garbled, and left out. Behind a restart marker
+   the levels are the photograph's own, so a thumbnail that is off by more than `MOST_OFF` is of another.
+5. **When less than a row is gone** the rows above and below touch, and are asked as at a join (`TORN`).
+   The end of another shot can have so many units that hardly any seem to be missing.
+6. **The file** has the header and the data as the medium has them, bit by bit. What is gone is written as
+   the shortest codes there are for grey, and the last of these leads up to the level of the end. The data
+   behind that begins at any bit, so its bytes are others than those of the medium. The manifest says from
+   which bits they were made (`rests`), and which rows show nothing (`missing_rows`).
+
+Its tier is `Rebuilt`. A photograph that a file system named keeps its name and its dates.
+
+**Measured** on 369 photographs, 97 of them each of a camera of its own, 80 two by two of one scene and
+120 dark or with bars, on and off the blocks of the medium. What is gone holds other photographs, text,
+noise or nothing. In the second row a volume was filled, half of it written over with other photographs,
+and then a tenth of it 64 KiB at a time.
+
+| What became of the photographs | Still there | Of that in front of the first hole | Of that back |
+| --- | --- | --- | --- |
+| one hole, of 64 KiB up to two thirds of the file | 76% | 52% | 97% |
+| a second life of the volume | 55% | 41% | 58% |
+| a quarter of the medium written over, 64 KiB at a time | 75% | 30% | 44% |
+
+- None of 1,773 rebuilt photographs has a unit of another one, and none has garbled ones. The brightness
+  is off by one level of 255 at the most in 1,583 of them, and by nine in the worst.
+- Of 6,104 photographs with nothing but the ends of others behind them none got one of these. Of 1,280
+  among them that was the end of another shot of the same scene.
+
+**What does not come back.** What lies between two holes: only the beginning and the last part have a place
+in the picture. The end of a photograph that has no thumbnail, or one that shows something else, or that
+shows as little as a plain wall does. And a photograph whose header is gone.
+
+**What cannot be told.** Data of another photograph in the hole that has exactly as many units as are
+missing. That was so of one in a thousand holes that held data of the same coding. The validation takes
+the photograph for whole, and its pixels say that it is torn.
 
 ## Spec: a PNG in pieces
 
@@ -1230,19 +1352,22 @@ proves that join by itself, so the pieces are found one after the other and noth
 ## Spec: confidence tiers and finding merge
 
 - Tier ladder: `FsMetadata > JournalResidue > ContiguousCarve > Reassembled >
-  PartialOrThumbnail > Grafted`. Assignment rules per spec above; no post-hoc promotion
+  PartialOrThumbnail > Rebuilt > Grafted`. Assignment rules per spec above; no post-hoc promotion
   (`A-CONFIDENCE-HONEST`).
-- `Grafted` is the floor because it is the one tier whose artifact **is not a file the medium ever
-  held**. Every other tier reports bytes that lay on the medium in the order reported; a graft
-  reports medium bytes inside a header this tool supplied, under a frame size taken from a different
-  file. The pixels are evidence and the container is not, and no tier above the floor can say that.
+- **The last two are no files that the medium ever held.** Every tier above them reports bytes that lay
+  on the medium in the order reported.
+  - A `Rebuilt` photograph has grey in place of what is gone, and how bright its end is was read off
+    its thumbnail. Its header is its own, and all of its data once lay behind that.
+  - A `Grafted` one has medium bytes inside a header this tool supplied, under a frame size taken from a
+    different file. The pixels are evidence and the container is not. So it is the floor.
 - Merge: findings of all stages are compared by the bytes of the medium they hold, then by content
   hash. Of two over the same extents the higher tier stays, with the metadata only the other had (a
   carved artifact gains the name and the folder that a file system has). One of which every byte lies
   in the extents of another is part of that one, and goes when the other's tier is at least as high; an
   embedded thumbnail stays. What lies between two extents of a file is not part of it: that is where
   another file was.
-- No two images begin at one byte. Of the findings that do, the one of the highest tier stays, with
+- No two images begin at one byte. Of the findings that do, a whole one stays, then a rebuilt one, which
+  has the end besides the beginning that the others have, and then the one of the highest tier. It gets
   the name, the times, the object and the size that only another had: an image put together from its
   pieces gets those of the file whose first piece it is. One longer than that file gets none of them,
   because it took the place of the file. Of two that are partial, that of the file system stays,
@@ -1257,8 +1382,9 @@ proves that join by itself, so the pieces are found one after the other and noth
   several without, it is the one of the highest tier, and of those the first on the medium.
 - **A finding ends before the first byte of it, in the order of the file, that the medium refused.**
   What lies in front of that is the beginning of the picture. Its tier is `PartialOrThumbnail`, and
-  it states how long the whole is when that is known. Damage is recorded in spans of
-  `RETRY_SPAN_BYTES`, and nothing of a span is reported.
+  it states how long the whole is when that is known. A rebuilt photograph whose end is cut stays one,
+  as long as some of that is left. Damage is recorded in spans of `RETRY_SPAN_BYTES`, and nothing of a
+  span is reported.
 - A candidate that cannot be read to its end is validated again up to the damage. It may be whole,
   because a decoder reads ahead of itself. When it breaks off at the damage, the part of it that
   decodes is reported and no rest is searched for, since what comes next lies in the damage.

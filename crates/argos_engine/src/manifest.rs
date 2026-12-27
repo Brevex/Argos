@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
-    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Stage, unix_seconds,
+    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Rest, Stage,
+    unix_seconds,
 };
 use crate::fs::Volume;
 use crate::fs::ntfs::Census;
@@ -146,6 +147,10 @@ pub struct Coverage {
     pub omitted_assets: u64,
     /// Images reported as the part of themselves that decodes.
     pub partial_prefixes: u64,
+    /// Photographs put together from the parts on both sides of what is gone of
+    /// them.
+    #[serde(default)]
+    pub rebuilt: u64,
     /// Broken candidates reassembly was offered.
     pub reassembly_attempted: u64,
     /// Images recovered by reassembling fragments.
@@ -318,7 +323,10 @@ pub struct ArtifactRecord {
     pub format: Format,
     /// Absolute byte offset of the artifact's first byte in the source.
     pub source_offset: u64,
-    /// Artifact length in bytes: what was actually recovered and stored.
+    /// Artifact length in bytes: what was actually recovered and stored. It is
+    /// that of the extents together, unless there are [`rests`].
+    ///
+    /// [`rests`]: ArtifactRecord::rests
     pub length: u64,
     /// Width of the picture, as its own header declares it: what tells a
     /// photograph from the icons and cache entries a used disk is full of. An
@@ -364,6 +372,16 @@ pub struct ArtifactRecord {
     pub confidence: Confidence,
     /// Every source extent the artifact was assembled from, in file order.
     pub extents: Box<[ByteRange]>,
+    /// How the photograph goes on behind what is gone of it, when its artifact is
+    /// more than its extents one behind the other. With these it can be made again
+    /// from the extents, bit by bit
+    /// ([`rebuild::compose`](crate::carve::rebuild::compose)).
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub rests: Box<[Rest]>,
+    /// The rows of pixels that are grey in it, all or part of them, because what
+    /// they showed is gone: the first of them, and the one behind the last.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub missing_rows: Box<[[u32; 2]]>,
     /// Two source offsets at one of which a photograph goes on that is not whole.
     ///
     /// What lies there tells it as surely at the one as at the other. So neither
@@ -455,8 +473,10 @@ impl ArtifactRecord {
     pub(crate) fn new(artifact: &Artifact<'_>, name: Option<String>) -> Self {
         let Artifact {
             finding,
+            length,
             sha256,
             pixels,
+            missing_rows,
             capture,
             probable_file,
         } = *artifact;
@@ -469,7 +489,7 @@ impl ArtifactRecord {
             stage: finding.stage,
             format: finding.format,
             source_offset: finding.extents.first().map_or(0, |first| first.start.get()),
-            length: finding.length(),
+            length,
             width,
             height,
             camera_make: capture.make.clone(),
@@ -481,6 +501,8 @@ impl ArtifactRecord {
             missing_bytes: Some(finding.missing_bytes()).filter(|missing| *missing > 0),
             confidence: finding.confidence,
             extents: finding.extents.clone(),
+            rests: finding.rests.clone(),
+            missing_rows: missing_rows.into(),
             may_go_on_at: finding
                 .may_go_on_at
                 .map(|places| places.map(ByteOffset::get)),

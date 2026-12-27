@@ -133,6 +133,30 @@ pub(super) struct Proposal {
     pub(super) is_end: bool,
 }
 
+/// Where images end that lie on a medium, in its order.
+#[derive(Clone, Debug)]
+pub struct Endings<'a> {
+    strands: &'a Strands,
+    all: Vec<Ending>,
+}
+
+/// Where one image ends, and from where on the data goes there without a fault.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ending {
+    /// First byte behind the image.
+    end: u64,
+    start: u64,
+    /// Which strand it is.
+    part: usize,
+    strand: usize,
+}
+
+impl Ending {
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// The strand being read.
 #[derive(Default)]
 struct Open {
@@ -218,6 +242,32 @@ impl Strands {
         usize::try_from(bytes / grid.unit()).unwrap_or(usize::MAX)
     }
 
+    /// Where images end in these.
+    #[must_use]
+    pub fn endings(&self) -> Endings<'_> {
+        /// Of the marker that a strand ends in front of. Source: T.81 §B.1.1.2.
+        const MARKER_BYTES: u64 = 2;
+
+        let parts = self.parts.iter().enumerate();
+        let strands = parts.flat_map(|(part, strands)| {
+            let strands = strands.strands.iter().enumerate();
+            strands.map(move |(index, strand)| (part, index, strand))
+        });
+        let endings = strands.filter(|(_, _, strand)| strand.is_end);
+        let mut all: Vec<Ending> = endings
+            .map(|(part, index, strand)| Ending {
+                end: strand.end.saturating_add(MARKER_BYTES),
+                start: strand.start,
+                part,
+                strand: index,
+            })
+            .collect();
+        // One that was followed out of the run it begins in is there twice.
+        all.sort_unstable_by_key(|ending| (ending.end, ending.start));
+        all.dedup_by_key(|ending| ending.end);
+        Endings { strands: self, all }
+    }
+
     /// Bytes of memory that these take.
     #[must_use]
     pub fn memory(&self) -> usize {
@@ -227,6 +277,32 @@ impl Strands {
                 + size_of_val(part.windows.as_slice())
         });
         parts.sum()
+    }
+}
+
+impl Endings<'_> {
+    /// Those that end within `range`.
+    pub(super) fn within(&self, range: Range<u64>) -> impl Iterator<Item = &Ending> {
+        let first = self.all.partition_point(|ending| ending.end < range.start);
+        let behind = self.all[first..].iter();
+        behind.take_while(move |ending| ending.end <= range.end)
+    }
+
+    /// The first sector of `ending` behind which no more than `most` units lie, and
+    /// how many do.
+    pub(super) fn last_units(&self, ending: &Ending, most: u32) -> (u64, u32) {
+        let part = &self.strands.parts[ending.part];
+        let strand = &part.strands[ending.strand];
+        // The last count is that of the end.
+        let counts = &part.counts[strand.counts.clone()];
+        let sectors = &counts[..counts.len().saturating_sub(1)];
+        let before = strand.units.saturating_sub(most);
+        let sector = sectors.partition_point(|units| *units < before);
+        let first = strand.start.next_multiple_of(COUNTED_BYTES);
+        sectors.get(sector).map_or((ending.end, 0), |units| {
+            let at = first.saturating_add(sector as u64 * COUNTED_BYTES);
+            (at, strand.units - units)
+        })
     }
 }
 

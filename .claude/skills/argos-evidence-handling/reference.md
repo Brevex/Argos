@@ -57,7 +57,7 @@ reconstruction is reproducible from the same image.
 <why>an examiner acts on the tool's word; optimism is indistinguishable from fabrication.</why>
 
 The confidence tier ladder is fixed:
-`FsMetadata > JournalResidue > ContiguousCarve > Reassembled > PartialOrThumbnail`.
+`FsMetadata > JournalResidue > ContiguousCarve > Reassembled > PartialOrThumbnail > Rebuilt > Grafted`.
 
 - An artifact's tier is determined by the weakest link in how it was obtained, and no
   post-processing (successful decode, ML score) may raise it.
@@ -65,6 +65,8 @@ The confidence tier ladder is fixed:
 - TRIM-erased and overwritten ranges are reported as unrecoverable; the tool states reduced
   expectations for TRIMmed SSDs up front.
 - Partial recoveries state their truncation plainly (bytes recovered vs expected).
+- What is gone in the middle of a rebuilt photograph is plain grey, never a guess from what lies around
+  it, and the manifest names the rows of pixels that show it.
 
 ## Logs never contain recovered content (A-NO-CONTENT-IN-LOGS) { #A-NO-CONTENT-IN-LOGS }
 

@@ -145,7 +145,7 @@ impl ArtifactSink for Store {
             self.records.len(),
             artifact.finding.format.extension()
         );
-        let length = artifact.finding.length();
+        let length = artifact.length;
         self.folder.write(&name, |file| {
             stream(bytes, file, &mut self.copy_buf, length)
         })?;

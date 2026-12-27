@@ -241,15 +241,16 @@
     "reassembled": 2,
     "reassembly_attempted": 3,
     "reassembly_cost": {
-      "exact_bytes": 356395,
-      "exact_decodes": 7,
+      "exact_bytes": 487467,
+      "exact_decodes": 14,
       "hypotheses": 67,
-      "path_bytes": 156635,
-      "path_decodes": 9,
+      "path_bytes": 164827,
+      "path_decodes": 10,
       "probe_bytes": 172321
     },
     "reassembly_skipped_known": 0,
     "reassembly_skipped_small": 0,
+    "rebuilt": 0,
     "residue_census": {
       "image_named": 0,
       "in_use": 0,
