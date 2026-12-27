@@ -15,11 +15,14 @@
     reason = "every builder here panics on what it cannot build, as the module says"
 )]
 
+use std::io::Cursor;
+use std::ops::Range;
+
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-use crate::carve::PNG_SIGNATURE;
-use crate::carve::blocks::{BLOCK_BYTES, can_hold_scan};
-use crate::finding::{ByteOffset, ByteRange, PixelImage};
+use crate::carve::decode::decode_rgba;
+use crate::carve::{self, PNG_SIGNATURE, Scratch, Verdict};
+use crate::finding::{ByteOffset, ByteRange, Format, PixelImage};
 use crate::triage::TriageLabel;
 
 /// A small JPEG that decodes: noise in grey, with what a file may carry beside
@@ -589,6 +592,38 @@ pub fn with_appended(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) 
     out
 }
 
+/// `image` with another bit somewhere in `within`, from which on the picture is a
+/// little brighter or darker.
+#[must_use]
+pub fn a_little_off(image: &[u8], within: Range<usize>) -> Vec<u8> {
+    // How bright the picture is on the whole, when `image` is all of one.
+    let brightness = |image: &[u8]| {
+        let (src, end) = (&mut Cursor::new(image), image.len() as u64);
+        let verdict = carve::validate(
+            Format::Jpeg,
+            src,
+            ByteOffset::new(0),
+            end,
+            &mut Scratch::new(),
+        );
+        let is_whole = matches!(verdict, Ok(Verdict::Whole(length)) if length == end);
+        let picture = is_whole.then(|| decode_rgba(Format::Jpeg, image))??;
+        let sum: u64 = picture.rgba().iter().map(|value| u64::from(*value)).sum();
+        Some(sum * 100 / picture.rgba().len() as u64)
+    };
+    let before = brightness(image).expect("a photograph");
+    let mut others = within.map(|at| {
+        let mut other = image.to_vec();
+        other[at] ^= 1;
+        other
+    });
+    let other = others.find(|other| {
+        let is_near = |after: u64| (1..15).contains(&after.abs_diff(before));
+        brightness(other).is_some_and(is_near)
+    });
+    other.expect("a bit that changes the rest a little")
+}
+
 /// A fragmented image on a disk, and the answer to check a recovery against.
 #[derive(Clone, Debug)]
 pub struct Fragmented {
@@ -617,19 +652,6 @@ impl Fragmented {
             out.extend_from_slice(&self.disk[start..start + len]);
         }
         out
-    }
-
-    /// The places where a piece of a JPEG could begin, as a search is offered
-    /// them: one every `unit` bytes, counted from `origin`.
-    #[must_use]
-    pub fn candidates(&self, origin: usize, unit: usize) -> Vec<ByteOffset> {
-        let units = self.disk[origin..].chunks(unit);
-        (origin as u64..)
-            .step_by(unit)
-            .zip(units)
-            .filter(|(_, held)| can_hold_scan(&held[..held.len().min(BLOCK_BYTES)]))
-            .map(|(at, _)| ByteOffset::new(at))
-            .collect()
     }
 }
 
@@ -803,6 +825,8 @@ pub struct Camera {
     quality: u8,
     /// Whether the colours have half the rows, and not only half the columns.
     halves_rows: bool,
+    /// MCUs between two restart markers, and none for zero.
+    restarts: u16,
 }
 
 impl Camera {
@@ -812,6 +836,15 @@ impl Camera {
         model: "Compact",
         quality: 92,
         halves_rows: false,
+        restarts: 0,
+    };
+
+    /// Another one, which puts a restart marker behind every four units. One in
+    /// eight did.
+    pub const MARKED: Self = Self {
+        model: "Marked",
+        restarts: 4,
+        ..Self::COMPACT
     };
 
     /// A telephone of some years later.
@@ -820,6 +853,7 @@ impl Camera {
         model: "Phone",
         quality: 88,
         halves_rows: true,
+        restarts: 0,
     };
 
     /// The file it writes for a picture of `width` x `height`, `taken` at a date
@@ -829,10 +863,26 @@ impl Camera {
     /// the picture lies some clusters into the file.
     #[must_use]
     pub fn picture(&self, width: u16, height: u16, taken: &str, seed: u64) -> Vec<u8> {
+        self.picture_moved(width, height, taken, seed, (0, 0))
+    }
+
+    /// The file it writes for the same scene a moment later, when whoever holds
+    /// the camera has `moved` it by so many pixels to the right and down.
+    ///
+    /// The noise of the sensor is another one unless nothing moved.
+    #[must_use]
+    pub fn picture_moved(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        moved: (usize, usize),
+    ) -> Vec<u8> {
         /// The size of the thumbnail in the EXIF of every camera.
         const THUMBNAIL: (u16, u16) = (160, 120);
 
-        let pixels = scene(width.into(), height.into(), seed);
+        let pixels = scene(width.into(), height.into(), seed, moved);
         let small = reduced(&pixels, (width, height), THUMBNAIL);
         let thumbnail = self.encoded(&small, THUMBNAIL);
         let size = (u32::from(width), u32::from(height));
@@ -860,6 +910,9 @@ impl Camera {
         } else {
             jpeg_encoder::SamplingFactor::F_2_1
         });
+        if self.restarts > 0 {
+            encoder.set_restart_interval(self.restarts);
+        }
         encoder
             .encode(pixels, width, height, jpeg_encoder::ColorType::Rgb)
             .expect("encoding a fixture photo must succeed");
@@ -871,8 +924,9 @@ impl Camera {
 /// things with edges in front of both, and the noise of its sensor.
 ///
 /// These take different numbers of bytes, and the horizon is a line across the
-/// whole picture, as a wrong join is.
-fn scene(width: usize, height: usize, seed: u64) -> Vec<u8> {
+/// whole picture, as a wrong join is. The camera has `moved` by so many pixels to
+/// the right and down.
+fn scene(width: usize, height: usize, seed: u64, moved: (usize, usize)) -> Vec<u8> {
     /// Something in front: where it is, its colour, and how rough it is.
     struct Thing {
         columns: std::ops::Range<usize>,
@@ -901,9 +955,12 @@ fn scene(width: usize, height: usize, seed: u64) -> Vec<u8> {
             }
         })
         .collect();
+    if moved != (0, 0) {
+        noise = Noise::new(!seed);
+    }
 
     let mut pixels = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
+    for y in moved.1..moved.1 + height {
         // The sky is brighter towards the horizon.
         let shade = i64::try_from(y * 40 / height).unwrap_or(0);
         let behind = if y < horizon {
@@ -911,7 +968,7 @@ fn scene(width: usize, height: usize, seed: u64) -> Vec<u8> {
         } else {
             (ground, 2)
         };
-        for x in 0..width {
+        for x in moved.0..moved.0 + width {
             let covers = |thing: &&Thing| thing.rows.contains(&y) && thing.columns.contains(&x);
             let in_front = things.iter().rfind(covers);
             let (colour, grain) = in_front.map_or(behind, |thing| (thing.colour, thing.grain));

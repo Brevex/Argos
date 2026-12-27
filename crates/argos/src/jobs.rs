@@ -29,9 +29,9 @@ use argos_device::acquire::{self, Progress, Report};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::{DeviceClass, Source};
 use argos_engine::carve::graft::{self, Grafted, Reference};
-use argos_engine::carve::reassemble::Broken;
-use argos_engine::finding::{ByteRange, LostFile, Stage};
+use argos_engine::finding::{ByteRange, Stage};
 use argos_engine::fs::Origin;
+use argos_engine::manifest::Manifest;
 use argos_engine::store::{self, Folder, Owner, ReportError, Store};
 use argos_engine::{
     Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
@@ -53,17 +53,7 @@ pub struct Request {
     pub reference: Option<PathBuf>,
     /// What an earlier scan recorded, to search again without sweeping the
     /// medium: finding that is what a scan spends its hours on.
-    pub resume_from: Option<Earlier>,
-}
-
-/// What a scan leaves for a later search to go on from.
-#[derive(Debug)]
-pub struct Earlier {
-    /// Where images break off.
-    pub broken: Vec<Broken>,
-    /// The files that did not come back, which an image that is put together
-    /// later can be.
-    pub lost_files: Vec<LostFile>,
+    pub resume_from: Option<Manifest>,
 }
 
 /// How long reassembly may search, from the seconds a person chose. Zero is no
@@ -86,7 +76,7 @@ pub struct Scan {
     store: Store,
     log: ScanLog,
     graft: Option<Graft>,
-    resume_from: Option<Earlier>,
+    resume_from: Option<Manifest>,
 }
 
 /// What became of a scan.
@@ -187,10 +177,8 @@ impl Scan {
             inner: progress,
             log: &log,
         };
-        let outcome = match &resume_from {
-            Some(Earlier { broken, lost_files }) => {
-                session.reassemble(medium, broken, lost_files, &mut store, progress)
-            }
+        let outcome = match resume_from {
+            Some(earlier) => session.reassemble(medium, earlier, &mut store, progress),
             None => session.start(medium, &mut store, progress),
         };
         let manifest = write_manifest(store, outcome.as_ref().ok(), &description, progress)?;
@@ -727,15 +715,13 @@ impl ScanLog {
         // not leave a log that only says how many there were.
         self.line(format_args!(
             "search cost    {} hypotheses over {} MiB, {} path decodes over {} MiB, {} exact over \
-             {} MiB, {} frames of {} Mpixels",
+             {} MiB",
             cost.hypotheses,
             cost.probe_bytes / MIB,
             cost.path_decodes,
             cost.path_bytes / MIB,
             cost.exact_decodes,
             cost.exact_bytes / MIB,
-            cost.pixel_decodes,
-            cost.pixels / 1_000_000,
         ));
         // Whether a frame carries restart markers is the encoder's choice, so
         // how far entering at them can reach is measured on every medium.
@@ -750,8 +736,11 @@ impl ScanLog {
         ));
         self.line(format_args!(
             "not written    {} under the size floor, {} partial prefixes reported, {} fragmented \
-             candidates skipped as too small",
-            coverage.omitted_assets, coverage.partial_prefixes, coverage.reassembly_skipped_small
+             candidates skipped as too small and {} because it is known whose they are",
+            coverage.omitted_assets,
+            coverage.partial_prefixes,
+            coverage.reassembly_skipped_small,
+            coverage.reassembly_skipped_known
         ));
         // Whether the metadata of an earlier format could be read at all: a
         // residual anchor is its trace, and an unattributed region is a run

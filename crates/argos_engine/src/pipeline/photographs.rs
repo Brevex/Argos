@@ -1,0 +1,842 @@
+//! Putting together the photographs that the medium holds in pieces.
+//!
+//! [`join`] does that for one of them. It has to know what lies on the medium,
+//! and what all the others take of it. So the work goes in steps:
+//!
+//! 1. The first piece of each photograph is followed to its end. That says which
+//!    bytes are the photograph's own, and how surely.
+//! 2. The data of JPEGs that nobody has is read once for each coding, in the
+//!    order of the medium, and what it says is kept in memory ([`Strands`]).
+//! 3. Each photograph is put together as if there were no other. Where two of them
+//!    come to the same bytes, the one with the surer joins has them, and the other
+//!    is put together again without.
+//! 4. Of one that is not whole then, the part that is sure is reported.
+//!
+//! An image that is whole as it lies can be the halves of two photographs all the
+//! same. One whose pixels say so ([`torn`]) is looked at as the others are. It
+//! stays what it is when nothing else goes on there and nobody has a surer claim
+//! to its bytes.
+//!
+//! What a thread finds does not depend on what the others are at. So the result
+//! is the same with any number of them.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek};
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
+
+use super::reassembly::allocation_grid;
+use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
+use crate::carve::blocks::{self, Surface};
+use crate::carve::entropy::Header;
+use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
+use crate::carve::reassemble::{Broken, Cost, Grid};
+use crate::carve::strands::Strands;
+use crate::carve::{MAX_IMAGE_BYTES, Scratch};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, clears_floor,
+};
+use crate::fs::Volume;
+
+/// Codings that the medium is read for at once. Nearly all cameras share a
+/// handful, so photographs need it read one time. Programs that make tables of
+/// their own for each image have as many as they made images.
+const CODINGS_AT_ONCE: usize = 32;
+
+/// Most bytes of memory for what the data of a medium says (`A-BOUNDED-ALLOC`).
+/// It takes a thirteenth of that data, so this is enough for 13 GB.
+const MAX_INDEX_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Bytes of the medium that one thread reads for the index in one go, and most
+/// bytes of memory for what they say. Only a crafted medium says as much as it
+/// has bytes.
+const STRETCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Bytes between two pieces of data that are read for nothing, because a hard
+/// disk takes as long to go past them.
+const NEAR_BYTES: u64 = 1024 * 1024;
+
+const _: () = assert!((CACHED_BLOCKS * CACHED_BYTES) as u64 > STRETCH_BYTES);
+
+/// How far a strand is followed out of the stretch that it begins in: further
+/// than any piece of a photograph goes.
+const FOLLOWED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How often photographs are put together that another one had an influence on.
+const MAX_ROUNDS: usize = 4;
+
+/// Smallest share of a photograph that is worth a file.
+///
+/// Less than this is a few rows at the top and grey below. The candidate is in
+/// the manifest either way.
+pub(super) const MIN_PART: f64 = 0.05;
+
+/// What the search goes by.
+#[derive(Clone, Copy)]
+pub(super) struct Setting<'a> {
+    pub(super) counter: &'a Counter<'a>,
+    /// The volumes there are and were, on whose clusters the pieces begin.
+    pub(super) volumes: &'a [Volume],
+    /// Where the data of JPEGs lies that nobody has ([`leftovers`]).
+    pub(super) leftovers: &'a [ByteRange],
+    /// What does not read.
+    pub(super) damage: &'a Spans,
+    /// Those of the photographs that are whole as they lie, by where they begin.
+    pub(super) whole: &'a HashMap<ByteOffset, ByteRange>,
+    /// Where the last piece ends at the latest.
+    pub(super) end: u64,
+}
+
+/// What came of the search.
+#[derive(Default)]
+pub(super) struct Outcome {
+    /// The photographs that are whole again.
+    pub(super) whole: Vec<Finding>,
+    /// What is sure of others.
+    pub(super) parts: Vec<Finding>,
+    /// Where those begin that were looked at. Of any other nothing is said.
+    pub(super) begun: HashSet<ByteOffset>,
+    /// Where those of them begin that are whole as they lie after all.
+    pub(super) as_they_lie: HashSet<ByteOffset>,
+    /// How many were searched for.
+    pub(super) attempted: u64,
+    pub(super) cost: Cost,
+    /// Whether the medium says more than there was memory for.
+    pub(super) is_index_full: bool,
+}
+
+/// A photograph that is put together.
+struct Wanted {
+    header: ByteOffset,
+    grid: Grid,
+    /// Units that all of it has.
+    total: u32,
+    beginning: Beginning,
+    /// All of it, when it is whole as it lies.
+    as_it_lies: Option<ByteRange>,
+    /// As far as it is put together.
+    path: Path,
+    /// Whether it is whole and has its bytes.
+    is_settled: bool,
+}
+
+/// One thread of the search.
+struct Worker<'a, V> {
+    view: Cached<'a, V>,
+    scratch: Scratch,
+}
+
+/// Puts the photographs together of which `broken` are the beginnings.
+///
+/// `taken` are the bytes of which it is known what they are. Those of the
+/// photographs are added. Each photograph is two steps for the counter.
+pub(super) fn put_together<V: Read + Seek + Send>(
+    broken: &[Broken],
+    views: &mut [V],
+    taken: &mut Spans,
+    setting: Setting<'_>,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let views = views.iter_mut();
+    let mut workers: Vec<_> = views
+        .map(|view| Worker {
+            view: Cached::new(view, setting.damage),
+            scratch: Scratch::new(),
+        })
+        .collect();
+
+    let (mut wanted, codings) = begin(broken, &mut workers, taken, setting, &mut outcome);
+    for codings in codings.chunks(CODINGS_AT_ONCE) {
+        if setting.counter.must_stop() {
+            break;
+        }
+        search(
+            codings,
+            &mut wanted,
+            &mut workers,
+            taken,
+            setting,
+            &mut outcome,
+        );
+    }
+    // One that nobody could search for to the end is what it was.
+    let left = wanted.iter().enumerate();
+    let left = left.filter(|(_, photograph)| {
+        !photograph.is_settled
+            && photograph.path.is_whole
+            && photograph.is_free(&photograph.path, taken)
+    });
+    let whole = left.map(|(which, _)| which).collect();
+    let new = settle(whole, &mut wanted, &mut outcome);
+    taken.unite(new);
+    wanted.retain(|photograph| !photograph.is_settled);
+    outcome.parts = parts_of(wanted, taken);
+    outcome
+}
+
+/// Where the JPEG that is whole as `image` breaks all the same ([`join::torn`]).
+/// One smaller than `floor` on its long side is not looked at.
+pub(super) fn torn<V: Read + Seek>(
+    view: &mut V,
+    image: ByteRange,
+    volumes: &[Volume],
+    floor: u32,
+    scratch: &mut Scratch,
+) -> Option<Broken> {
+    let (grid, end) = (
+        allocation_grid(volumes, image.start),
+        image.end_saturating().get(),
+    );
+    let photograph = Photograph::read(view, image.start, end, grid, scratch).ok()??;
+    if !clears_floor(Some(photograph.header().dimensions()), floor) {
+        return None;
+    }
+    join::torn(view, &photograph, end, scratch)
+}
+
+/// Follows the first piece of each photograph, and groups them by the coding of
+/// their data. In both orders those come first of which the most is there, and
+/// those last that are whole as they lie.
+fn begin<V: Read + Seek + Send>(
+    broken: &[Broken],
+    workers: &mut [Worker<'_, V>],
+    taken: &Spans,
+    setting: Setting<'_>,
+    outcome: &mut Outcome,
+) -> (Vec<Wanted>, Vec<Vec<usize>>) {
+    let begun = answers(broken, workers, setting.counter, |worker, broken| {
+        let header = broken.header;
+        let grid = allocation_grid(setting.volumes, header);
+        setting.counter.step();
+        let Some(photograph) = worker.photograph(header, grid, setting.end) else {
+            // Nobody searches for it either.
+            setting.counter.step();
+            return None;
+        };
+        let Worker { view, scratch } = worker;
+        let (beginning, cost) = join::begin(view, &photograph, taken, setting.end, scratch);
+        let mut wanted = Wanted {
+            header,
+            grid,
+            total: photograph.header().units(),
+            path: Path {
+                extents: vec![beginning.range],
+                units: beginning.units,
+                is_whole: false,
+                weakest: f32::MAX,
+                undecided: None,
+            },
+            beginning,
+            as_it_lies: setting.whole.get(&header).copied(),
+            is_settled: false,
+        };
+        wanted.stays_whole(taken);
+        Some((wanted, photograph.header().coding(), cost))
+    });
+
+    // Some headers have another one in them, for the same data. The outer one
+    // comes first, and has all that the inner one has. But when only the
+    // thumbnail of the inner one shows the picture, the outer header broke off in
+    // front of that and led into it by chance.
+    let mut of_data: BTreeMap<u64, (Wanted, Box<[u8]>)> = BTreeMap::new();
+    for (photograph, coding, cost) in begun.into_iter().flatten().flatten() {
+        // One that breaks off before its first cluster ends was cut short as a file,
+        // and has nowhere to go on. What decodes of it is all that is said.
+        if photograph.beginning.units > 0 {
+            outcome.begun.insert(photograph.header);
+        }
+        outcome.cost.merge(cost);
+        let data = photograph.header.get() + photograph.beginning.header_len;
+        let is_better = of_data
+            .get(&data)
+            .is_none_or(|(outer, _)| photograph.beginning.is_shown && !outer.beginning.is_shown);
+        if is_better {
+            of_data.insert(data, (photograph, coding));
+        }
+    }
+    let mut wanted = Vec::with_capacity(of_data.len());
+    let mut codings: BTreeMap<Box<[u8]>, Vec<usize>> = BTreeMap::new();
+    for (photograph, coding) in of_data.into_values() {
+        codings.entry(coding).or_default().push(wanted.len());
+        wanted.push(photograph);
+    }
+    let mut codings: Vec<_> = codings.into_values().collect();
+    for photographs in &mut codings {
+        most_first(photographs, &wanted, |which| *which);
+    }
+    most_first(&mut codings, &wanted, |photographs| photographs[0]);
+    (wanted, codings)
+}
+
+/// Sorts `items` by how much there is of the photograph that each stands for.
+/// Those with as much stay in the order of the medium. One that is whole as it
+/// lies has nothing to gain in most cases, so it comes behind all others.
+fn most_first<T>(items: &mut [T], wanted: &[Wanted], which: impl Fn(&T) -> usize) {
+    items.sort_unstable_by_key(|item| {
+        let which = which(item);
+        let photograph = &wanted[which];
+        let units = photograph.beginning.units;
+        (photograph.as_it_lies.is_some(), Reverse(units), which)
+    });
+}
+
+/// Puts together the photographs of a few `codings`, for which the medium is
+/// read once.
+fn search<V: Read + Seek + Send>(
+    codings: &[Vec<usize>],
+    wanted: &mut [Wanted],
+    workers: &mut [Worker<'_, V>],
+    taken: &mut Spans,
+    setting: Setting<'_>,
+    outcome: &mut Outcome,
+) {
+    let counter = setting.counter;
+    let headers = codings.iter().filter_map(|photographs| {
+        // Any of them has the header for the data of all.
+        let start = wanted[photographs[0]].header;
+        let Worker { view, scratch } = workers.first_mut()?;
+        let header = Header::read(view, start, limit_of(start, setting.end), scratch);
+        Some((header.ok()??.0, photographs))
+    });
+    let (headers, codings): (Vec<Header>, Vec<&Vec<usize>>) = headers.unzip();
+    let (index, is_full) = read_index(&headers, workers, taken, setting);
+    outcome.is_index_full |= is_full;
+
+    let of_coding = codings.into_iter().zip(&index);
+    let mut open: Vec<(usize, &Strands)> = of_coding
+        .flat_map(|(photographs, strands)| photographs.iter().map(move |&which| (which, strands)))
+        .collect();
+    most_first(&mut open, wanted, |(which, _)| *which);
+    for round in 0..MAX_ROUNDS {
+        let found = answers(&open, workers, counter, |worker, &(which, strands)| {
+            if round == 0 {
+                counter.step();
+            }
+            let Wanted { header, grid, .. } = wanted[which];
+            let photograph = worker.photograph(header, grid, setting.end)?;
+            let ground = Ground {
+                strands,
+                taken,
+                medium_len: setting.end,
+            };
+            let Worker { view, scratch } = worker;
+            let stop = || counter.must_stop();
+            Some(join::assemble(view, &photograph, ground, scratch, &stop))
+        });
+
+        let mut whole = Vec::new();
+        for (&(which, _), found) in open.iter().zip(found) {
+            let Some((path, cost)) = found.flatten() else {
+                continue;
+            };
+            outcome.cost.merge(cost);
+            // One that was told to stop was not searched for to the end.
+            let Some(path) = path else { continue };
+            outcome.attempted += u64::from(round == 0);
+            let photograph = &mut wanted[which];
+            photograph.path = path;
+            photograph.stays_whole(taken);
+            if photograph.path.is_whole {
+                whole.push(which);
+            }
+        }
+        let new = settle(whole, wanted, outcome);
+        open.retain(|(which, _)| wanted[*which].is_open_after(&new));
+        taken.unite(new);
+        if open.is_empty() || counter.must_stop() {
+            break;
+        }
+    }
+}
+
+impl Wanted {
+    /// Lets one that is whole as it lies be that when nothing better came of it,
+    /// unless some of it is `taken` by now.
+    fn stays_whole(&mut self, taken: &Spans) {
+        let Some(image) = self.as_it_lies.filter(|_| !self.path.is_whole) else {
+            return;
+        };
+        let path = Path {
+            extents: vec![image],
+            units: self.total,
+            is_whole: true,
+            // It would not be here if nothing spoke against it.
+            weakest: f32::MIN,
+            undecided: None,
+        };
+        if self.is_free(&path, taken) {
+            self.path = path;
+        }
+    }
+
+    /// Whether nobody has any of the bytes that `path` gives it.
+    fn is_free(&self, path: &Path, taken: &Spans) -> bool {
+        free_of(&path.extents, self.beginning.header_len, taken) == path.extents
+    }
+
+    /// Whether it can turn out otherwise now that `new` bytes have an owner: some of
+    /// its own, or one of two places between which it could not choose.
+    fn is_open_after(&self, new: &Spans) -> bool {
+        let Path {
+            extents, undecided, ..
+        } = &self.path;
+        let mut places = undecided.iter().flatten();
+        let has_changed = extents.iter().any(|&extent| new.overlaps(extent))
+            || places.any(|place| new.has(place.get()));
+        !self.is_settled && has_changed
+    }
+}
+
+/// Gives the photographs that are `whole` their bytes, and returns these. The one
+/// with the surest joins comes first, and one that has bytes of those before it
+/// stays as it is.
+fn settle(mut whole: Vec<usize>, wanted: &mut [Wanted], outcome: &mut Outcome) -> Spans {
+    whole.sort_by(|&one, &other| {
+        let [a, b] = [one, other].map(|which| wanted[which].path.weakest);
+        b.total_cmp(&a).then(one.cmp(&other))
+    });
+    let mut new = Spans::default();
+    for which in whole {
+        let photograph = &mut wanted[which];
+        let extents = &photograph.path.extents;
+        if extents.iter().any(|&extent| new.overlaps(extent)) {
+            continue;
+        }
+        new.extend(extents.iter().copied());
+        photograph.is_settled = true;
+        if extents.len() == 1 {
+            outcome.as_they_lie.insert(photograph.header);
+            continue;
+        }
+        outcome.whole.push(Finding::new(
+            Format::Jpeg,
+            Stage::Reassembly,
+            Confidence::Reassembled,
+            extents.clone(),
+        ));
+    }
+    new
+}
+
+/// What is sure of photographs that are not whole, up to the first byte that is
+/// `taken`. Of two that come to the same bytes the one with the surer joins has
+/// them.
+fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
+    let length = |extents: &[ByteRange]| -> f64 {
+        let bytes: u64 = extents.iter().map(|extent| extent.len).sum();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "it is for a share, of which no such digit counts"
+        )]
+        let length = bytes as f64;
+        length
+    };
+    // The sort is stable, so those that are as sure stay in the order of the medium.
+    wanted.sort_by(|one, other| other.path.weakest.total_cmp(&one.path.weakest));
+    let mut parts = Vec::new();
+    for photograph in wanted {
+        let Path {
+            extents,
+            units,
+            undecided,
+            ..
+        } = photograph.path;
+        let free = free_of(&extents, photograph.beginning.header_len, taken);
+        let share = length(&free) / length(&extents).max(1.0);
+        if share * f64::from(units) < MIN_PART * f64::from(photograph.total) || free.is_empty() {
+            continue;
+        }
+        // The two places are behind all of it.
+        let undecided = undecided.filter(|_| free == extents);
+        taken.extend(free.iter().copied());
+        let stage = if free.len() > 1 {
+            Stage::Reassembly
+        } else {
+            Stage::Carve
+        };
+        let confidence = Confidence::PartialOrThumbnail;
+        parts.push(Finding {
+            may_go_on_at: undecided,
+            ..Finding::new(Format::Jpeg, stage, confidence, free)
+        });
+    }
+    parts
+}
+
+/// What nobody has of the pieces of a photograph, up to the first byte that is
+/// `taken`. The first `header_len` bytes are its own.
+fn free_of(extents: &[ByteRange], header_len: u64, taken: &Spans) -> Vec<ByteRange> {
+    let mut data = extents.to_vec();
+    if let Some(first) = data.first_mut() {
+        let start = first.start.get().saturating_add(header_len);
+        let len = first.len.saturating_sub(header_len);
+        *first = ByteRange::new(ByteOffset::new(start), len);
+    }
+    let mut free = taken.before(&data);
+    if let Some(first) = free.first_mut() {
+        *first = ByteRange::new(extents[0].start, first.len + header_len);
+    }
+    free
+}
+
+/// Where a photograph that begins at `start` ends at the latest.
+fn limit_of(start: ByteOffset, end: u64) -> u64 {
+    end.min(start.get().saturating_add(MAX_IMAGE_BYTES))
+}
+
+impl<V: Read + Seek> Worker<'_, V> {
+    /// The photograph at `start`, when it reads up to its data and there is a
+    /// decoder for that.
+    fn photograph(&mut self, start: ByteOffset, grid: Grid, end: u64) -> Option<Photograph> {
+        let Self { view, scratch } = self;
+        let limit = limit_of(start, end);
+        Photograph::read(view, start, limit, grid, scratch).ok()?
+    }
+}
+
+/// What the data says that is left, read with each of `headers`, and whether
+/// there was more than fits in memory.
+fn read_index<V: Read + Seek + Send>(
+    headers: &[Header],
+    workers: &mut [Worker<'_, V>],
+    taken: &Spans,
+    setting: Setting<'_>,
+) -> (Vec<Strands>, bool) {
+    /// Stretches that each thread reads before what they said is counted.
+    const AT_ONCE: usize = 8;
+
+    let memory = |strands: &[Strands]| strands.iter().map(Strands::memory).sum::<usize>();
+    let counter = setting.counter;
+    let left = setting.leftovers.iter();
+    let stretches = stretches(left.flat_map(|&run| taken.outside(run)));
+    let mut index: Vec<Strands> = headers.iter().map(|_| Strands::default()).collect();
+    let mut held = 0;
+    let turn = Mutex::new(());
+    for stretches in stretches.chunks(AT_ONCE * workers.len().max(1)) {
+        let read = answers(stretches, workers, counter, |worker, stretch| {
+            let Worker { view, scratch } = worker;
+            // One thread after the other, because a disk is fastest that way.
+            let its_turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            view.fetch(stretch.range.clone());
+            drop(its_turn);
+            let mut said: Vec<Strands> = Vec::with_capacity(headers.len());
+            for header in headers {
+                let room = STRETCH_BYTES.saturating_sub(memory(&said) as u64);
+                let mut strands = Strands::default();
+                for run in &stretch.runs {
+                    if counter.must_stop() || strands.memory() as u64 >= room {
+                        break;
+                    }
+                    let limit = taken.first_in(run.start).min(setting.end);
+                    let limit = limit.min(run.end.saturating_add(FOLLOWED_BYTES));
+                    // What lies before a place that does not read is kept.
+                    let _ = strands.read(view, header, run.clone(), limit, scratch);
+                }
+                strands.shrink_to_fit();
+                said.push(strands);
+            }
+            said
+        });
+        // In the order of the medium, so that chance has no part in what is left
+        // out.
+        for said in read.into_iter().flatten() {
+            held += memory(&said);
+            if held > MAX_INDEX_BYTES {
+                return (index, true);
+            }
+            for (all, more) in index.iter_mut().zip(said) {
+                all.append(more);
+            }
+        }
+    }
+    (index, false)
+}
+
+/// A part of the medium that is read in one go.
+#[derive(Debug, PartialEq, Eq)]
+struct Stretch {
+    range: Range<u64>,
+    /// The leftovers in it.
+    runs: Vec<Range<u64>>,
+}
+
+/// Divides `runs`, which are in the order of the medium, into stretches.
+fn stretches(runs: impl Iterator<Item = Range<u64>>) -> Vec<Stretch> {
+    let mut stretches: Vec<Stretch> = Vec::new();
+    for Range { mut start, end } in runs {
+        while start < end {
+            let last = stretches.last_mut().filter(|last| {
+                let is_near = start - last.range.end <= NEAR_BYTES;
+                is_near && start - last.range.start < STRETCH_BYTES
+            });
+            let from = last.as_ref().map_or(start, |last| last.range.start);
+            let until = end.min(from.saturating_add(STRETCH_BYTES));
+            let run = start..until;
+            if let Some(last) = last {
+                last.runs.push(run);
+                last.range.end = until;
+            } else {
+                stretches.push(Stretch {
+                    range: run.clone(),
+                    runs: Vec::from([run]),
+                });
+            }
+            start = until;
+        }
+    }
+    stretches
+}
+
+/// Where the pieces of photographs can lie that nobody has: the blocks of the
+/// `surface` that hold the data of a JPEG and are not `taken`, with those next to
+/// them.
+///
+/// The clusters of a volume need not begin where the blocks do, so the first
+/// block of a piece and the last one can be half another file's. A flat part of a
+/// picture does not look like the data of one, and neither does its end.
+pub(super) fn leftovers(surface: &Surface, taken: &Spans) -> Vec<ByteRange> {
+    const BLOCK: u64 = blocks::BLOCK_BYTES as u64;
+    /// Bytes between two pieces that pass for a flat part of one.
+    const FLAT: u64 = 16 * BLOCK;
+
+    let is_blank = |gap: Range<u64>| {
+        let is_before = |run: &ByteRange| run.end_saturating().get() <= gap.start;
+        let next = surface.blank.partition_point(is_before);
+        let next = surface.blank.get(next);
+        next.is_some_and(|run| run.start.get() < gap.end)
+    };
+    let free = surface.jpeg.iter().flat_map(|&run| taken.outside(run));
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    // What is left of a block that somebody has a part of is seldom a piece.
+    for free in free.filter(|run| run.end - run.start >= BLOCK) {
+        match runs.last_mut() {
+            Some(last) if free.start - last.end <= FLAT && !is_blank(last.end..free.start) => {
+                last.end = free.end;
+            }
+            _ => runs.push(free),
+        }
+    }
+    let mut end = 0;
+    let runs = runs.into_iter().map(|run| {
+        let start = run.start.saturating_sub(BLOCK).max(end);
+        end = run.end.saturating_add(BLOCK);
+        start..end
+    });
+    runs.flat_map(|run| taken.outside(run))
+        .map(range_of)
+        .collect()
+}
+
+/// `run` as a range of the medium.
+pub(super) fn range_of(run: Range<u64>) -> ByteRange {
+    ByteRange::new(ByteOffset::new(run.start), run.end - run.start)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "a list of runs can have one, and none of them means its numbers"
+)]
+mod tests {
+    use std::ops::Range;
+
+    use super::{
+        Beginning, Grid, NEAR_BYTES, Path, STRETCH_BYTES, Wanted, free_of, leftovers, most_first,
+        parts_of, range_of, stretches,
+    };
+    use crate::carve::blocks::{BLOCK_BYTES, Surface};
+    use crate::finding::{ByteOffset, ByteRange, Finding, Spans, Stage};
+
+    const BLOCK: u64 = BLOCK_BYTES as u64;
+
+    /// Runs of blocks, given by the first and the one behind the last.
+    fn blocks(runs: &[Range<u64>]) -> Vec<ByteRange> {
+        let runs = runs.iter();
+        runs.map(|run| range_of(run.start * BLOCK..run.end * BLOCK))
+            .collect()
+    }
+
+    #[test]
+    fn a_medium_is_read_in_stretches_that_leave_nothing_out() {
+        let runs = [
+            0..10,
+            // As near as a disk goes past, and a little further.
+            10 + NEAR_BYTES..20 + NEAR_BYTES,
+            21 + 2 * NEAR_BYTES..3 * STRETCH_BYTES,
+        ];
+        let divided = stretches(runs.iter().cloned());
+        for stretch in &divided {
+            let Range { start, end } = stretch.range;
+            assert!(end - start <= STRETCH_BYTES, "{stretch:?}");
+            assert_eq!(Some(start), stretch.runs.first().map(|run| run.start));
+            assert_eq!(Some(end), stretch.runs.last().map(|run| run.end));
+        }
+        assert_eq!(divided[0].runs, runs[..2]);
+        let read: Spans = divided
+            .into_iter()
+            .flat_map(|stretch| stretch.runs)
+            .map(range_of)
+            .collect();
+        assert_eq!(read, runs.into_iter().map(range_of).collect());
+        assert_eq!(stretches(std::iter::empty()), []);
+    }
+
+    /// The clusters of a file need not begin where the blocks do, and a flat part
+    /// of a picture does not look like one.
+    #[test]
+    fn what_is_left_reaches_into_the_blocks_beside_it() {
+        let surface = |jpeg: &[Range<u64>], blank: &[Range<u64>]| {
+            let mut surface = Surface::default();
+            (surface.jpeg, surface.blank) = (blocks(jpeg), blocks(blank));
+            surface
+        };
+        let nobody = Spans::default();
+        let left = |surface: &Surface| leftovers(surface, &nobody);
+
+        assert_eq!(left(&surface(&[10..12], &[])), blocks(&[9..13]));
+        assert_eq!(
+            left(&surface(&[0..2], &[])),
+            blocks(&[0..3]),
+            "nothing is in front"
+        );
+        assert_eq!(
+            left(&surface(&[10..12, 28..30], &[])),
+            blocks(&[9..31]),
+            "a flat part"
+        );
+        assert_eq!(
+            left(&surface(&[10..12, 29..30], &[])),
+            blocks(&[9..13, 28..31])
+        );
+        assert_eq!(
+            left(&surface(&[10..12, 28..30], &[15..16])),
+            blocks(&[9..13, 27..31])
+        );
+
+        // What somebody has is not left, nor what remains of a block they have a
+        // part of.
+        let taken: Spans = [range_of(11 * BLOCK..12 * BLOCK + 100)]
+            .into_iter()
+            .collect();
+        let mostly = surface(&[10..13], &[]);
+        assert_eq!(leftovers(&mostly, &taken), blocks(&[9..11]));
+    }
+
+    /// A photograph of 1,000 units of which the search has put these `pieces`
+    /// together, with so many `units` in them.
+    fn left(pieces: &[Range<u64>], units: u32, weakest: f32) -> Wanted {
+        let extents = blocks(pieces);
+        let header = extents[0].start;
+        Wanted {
+            header,
+            grid: Grid::default(),
+            total: 1000,
+            beginning: Beginning {
+                range: extents[0],
+                header_len: 100,
+                units,
+                is_shown: true,
+            },
+            path: Path {
+                extents,
+                units,
+                is_whole: false,
+                weakest,
+                undecided: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
+            },
+            as_it_lies: None,
+            is_settled: false,
+        }
+    }
+
+    /// Whoever has most of a photograph gains most by the rest of it. One that is
+    /// whole as it lies has all there is in most cases.
+    #[test]
+    fn those_with_most_to_gain_are_searched_for_first() {
+        let mut wanted = [(300, 0), (500, 10), (1000, 20), (500, 30)]
+            .map(|(units, start)| left(&[start..start + 4], units, f32::MAX));
+        wanted[2].as_it_lies = Some(wanted[2].path.extents[0]);
+        let mut order = [0, 1, 2, 3];
+        most_first(&mut order, &wanted, |which| *which);
+        assert_eq!(order, [1, 3, 0, 2]);
+    }
+
+    /// Another photograph that became whole says something new of one that went on
+    /// into its bytes, and of one that could not choose between them and others.
+    #[test]
+    fn a_photograph_is_looked_at_again_when_what_it_went_by_has_an_owner() {
+        let mut photograph = left(&[10..14, 40..44], 500, 31.0);
+        let is_open = |photograph: &Wanted, new: Range<u64>| {
+            photograph.is_open_after(&blocks(&[new]).into_iter().collect())
+        };
+        assert!(is_open(&photograph, 43..50));
+        assert!(is_open(&photograph, 80..81), "one of the two places");
+        assert!(is_open(&photograph, 85..95), "the other");
+        assert!(!is_open(&photograph, 14..40), "nothing that it went by");
+        assert!(!is_open(&photograph, 81..90));
+        photograph.is_settled = true;
+        assert!(!is_open(&photograph, 43..50));
+    }
+
+    /// Two photographs that are not whole can come to the same bytes. The one
+    /// whose joins are surer has them, and the other ends in front of them. So it
+    /// no longer says where it may go on behind them.
+    #[test]
+    fn a_part_has_no_byte_of_one_that_is_surer() {
+        let doubtful = left(&[10..14, 40..44], 500, 31.0);
+        let sure = left(&[20..24, 40..46], 600, 90.0);
+        let taken = &mut Spans::default();
+        let parts = parts_of(Vec::from([doubtful, sure]), taken);
+        let of = |part: &Finding| {
+            (
+                part.extents.to_vec(),
+                part.stage,
+                part.may_go_on_at.is_some(),
+            )
+        };
+        let parts: Vec<_> = parts.iter().map(of).collect();
+        assert_eq!(
+            parts,
+            [
+                (blocks(&[20..24, 40..46]), Stage::Reassembly, true),
+                (blocks(&[10..14]), Stage::Carve, false),
+            ]
+        );
+        assert_eq!(
+            *taken,
+            blocks(&[10..14, 20..24, 40..46]).into_iter().collect()
+        );
+    }
+
+    /// Less than a twentieth of a picture is a few rows and grey below.
+    #[test]
+    fn a_part_that_shows_next_to_nothing_is_none() {
+        let count = |units, taken: &[Range<u64>]| {
+            let taken = &mut blocks(taken).into_iter().collect();
+            parts_of(Vec::from([left(&[10..20], units, f32::MAX)]), taken).len()
+        };
+        assert_eq!(count(50, &[]), 1);
+        assert_eq!(count(49, &[]), 0);
+        // What is left of it counts, and not what the search came to.
+        assert_eq!(count(100, &[15..30]), 1);
+        assert_eq!(count(100, &[14..30]), 0);
+    }
+
+    #[test]
+    fn a_part_ends_where_somebody_else_has_the_next_byte() {
+        let pieces = blocks(&[10..12, 20..24]);
+        let taken = |run: Range<u64>| -> Spans { blocks(&[run]).into_iter().collect() };
+        assert_eq!(free_of(&pieces, 100, &Spans::default()), pieces);
+        assert_eq!(
+            free_of(&pieces, 100, &taken(22..23)),
+            blocks(&[10..12, 20..22])
+        );
+        // The thumbnail in the header can have been found by itself.
+        let thumbnail: Spans = [range_of(10 * BLOCK + 20..10 * BLOCK + 80)]
+            .into_iter()
+            .collect();
+        assert_eq!(free_of(&pieces, 100, &thumbnail), pieces);
+        assert_eq!(free_of(&pieces, 100, &taken(10..11)), []);
+    }
+}

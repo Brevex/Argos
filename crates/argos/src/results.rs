@@ -167,10 +167,11 @@ pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exporte
     // What describes the run stays true of a part of it: whoever reads the
     // export still has to know that the scan left eleven thousand artifacts
     // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
-    // Fragmentation points are places on the medium, and of a lost file nothing
-    // is here, so both stay with the session.
+    // Fragmentation points and leftovers are places on the medium, and of a lost
+    // file nothing is here, so all of these stay with the session.
     Manifest {
         fragmentation: Vec::new(),
+        leftovers: None,
         lost_files: Vec::new(),
         artifacts: kept,
         ..manifest

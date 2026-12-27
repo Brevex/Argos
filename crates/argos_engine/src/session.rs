@@ -13,7 +13,7 @@ use std::{fmt, thread};
 use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
-use crate::manifest::{Coverage, TriageRun};
+use crate::manifest::{Coverage, Manifest, TriageRun};
 use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
 
@@ -432,15 +432,13 @@ impl ScanSession {
         self.run(medium, None, sink, progress)
     }
 
-    /// Runs the search alone, over the broken images an earlier run found.
+    /// Runs the search alone, over the broken images that the run of the manifest
+    /// `earlier` found. What came back then is not looked for again.
     ///
     /// A scan spends its hours finding those, and searching from them takes
     /// minutes, so the budget, the floor and the limits can be tried again. The
     /// medium is still read: every extent reported is fetched and hashed, so
     /// the wrong disk gives nothing.
-    ///
-    /// `lost_files` are those that the earlier run listed. An image that is put
-    /// together now can be one of them.
     ///
     /// # Errors
     ///
@@ -448,8 +446,7 @@ impl ScanSession {
     pub fn reassemble<V, S>(
         &self,
         medium: Medium<V>,
-        broken: &[Broken],
-        lost_files: &[LostFile],
+        earlier: Manifest,
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -457,13 +454,13 @@ impl ScanSession {
         V: Read + Seek + Send,
         S: ArtifactSink,
     {
-        self.run(medium, Some((broken, lost_files)), sink, progress)
+        self.run(medium, Some(earlier), sink, progress)
     }
 
     fn run<V, S>(
         &self,
         medium: Medium<V>,
-        earlier: Option<(&[Broken], &[LostFile])>,
+        earlier: Option<Manifest>,
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -795,8 +792,11 @@ pub struct ScanReport {
     /// Volumes located, current and residual.
     pub volumes: Vec<Volume>,
     /// Every image that breaks off and no file system could complete, in medium
-    /// order: where [`ScanSession::reassemble`] can start from.
+    /// order: where [`ScanSession::reassemble`] can start from. The whole ones whose
+    /// pixels are torn are among them ([`Manifest::fragmentation`]).
     pub fragmentation: Vec<Broken>,
+    /// Where the data of JPEGs lies that nothing has: [`Manifest::leftovers`].
+    pub leftovers: Option<Vec<ByteRange>>,
     /// Pictures and films that a file system had and lost, and that did not come
     /// back under their names. They are no artifacts: no extent is claimed
     /// (`A-CONFIDENCE-HONEST`).

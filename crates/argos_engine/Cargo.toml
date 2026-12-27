@@ -32,9 +32,5 @@ tempfile.workspace = true
 name = "engine"
 harness = false
 
-[[bench]]
-name = "replay"
-harness = false
-
 [lints]
 workspace = true

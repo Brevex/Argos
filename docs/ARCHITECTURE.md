@@ -42,10 +42,23 @@ other: the `argos` program joins them.
    began. Once the length of every image is known, the files that have these
    lengths say it
    ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
-5. **Reassembly.** The medium is searched for the missing pieces of each broken
-   image ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)). An
-   assembly counts only if it decodes to the end and shows no seam. When none
-   does, the part of a JPEG before the break is kept, and reported as partial.
+5. **Reassembly.** The JPEG data that nothing has is read once, and what every
+   place of it shows is kept in memory
+   ([strands.rs](../crates/argos_engine/src/carve/strands.rs)). Each photograph
+   that breaks off is held against all of these places, at any distance and in
+   any order ([join.rs](../crates/argos_engine/src/carve/join.rs)). The decoder
+   cannot tell two photographs of one camera apart, so the picture has to: the
+   thumbnail in the header and the row above say what comes next
+   ([evidence.rs](../crates/argos_engine/src/carve/evidence.rs)). Two shots of one
+   scene are alike in that, and the pixels on both sides of a join tell them
+   apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
+   places tell as much, neither is taken and the manifest names both. Of a
+   photograph that does not get whole, the part that is sure is kept, and
+   reported as partial. The halves of two photographs that lie one behind the
+   other can pass for a whole one, so those that validated are asked for their
+   pixels too, and searched for like the others when these are torn. The chunks
+   of a PNG prove their joins by checksum
+   ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)).
 6. **Report.** Findings of the same bytes become one: the one with a name, or
    else the one with the best evidence. Each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
@@ -66,8 +79,8 @@ other: the `argos` program joins them.
 order. Their code is beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
 in `sweep.rs`, the file systems in `filesystem.rs`, `orphans.rs` and
-`election.rs`, and the others in `reassembly.rs`, `output.rs` and
-`inventory.rs`.
+`election.rs`, the reassembly in `reassembly.rs` and `photographs.rs`, and the
+report in `output.rs` and `inventory.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
@@ -86,7 +99,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/reassemble.rs` and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
@@ -129,8 +142,21 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 A file whose bytes were written over is gone. A full format by Windows writes
 over all of a volume. So is a file on an SSD that has erased the blocks it was
 told are free (TRIM). An encrypted volume is noise, unless the unlocked device
-is what gets scanned. A photograph in pieces that no file system remembers comes
-back only when each piece lies within 64 MiB of the one before it.
+is what gets scanned.
+
+A photograph in pieces that no file system remembers comes back from anywhere on
+the disk, but not always. Its header must be whole, and it must be a JPEG that is
+not progressive. What lies behind a break must show that it belongs there, which
+a clear sky does not, and a last piece of under 256 bytes hardly ever does. When
+only its middle was written over, its end is not reported. The next piece of a PNG
+is looked for within 64 MiB.
+
+Two shots of one scene between which the camera hardly moved can be taken for
+each other. When both are broken after as many units of the picture, one can come
+back with the end of the other. That is one photograph in 1,200 of such pairs. Two
+halves that also lie one behind the other are reported as one photograph when the
+pixels do not tell, or when nothing else on the disk belongs to them. In the second
+case the manifest lists it under `fragmentation` as well.
 
 A quick format takes few pictures and many names. ext4 empties the tables of an
 ext4 volume that was there before, so its pictures come back without one. So do

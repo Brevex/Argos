@@ -1,19 +1,13 @@
 //! What a block of the medium can hold.
 //!
-//! Reassembly searches for the blocks that belong to a file, and the whole
-//! medium is where it could look. A cheap look at each block leaves it a few
-//! hundred candidates instead of billions (Garfinkel, DFRWS 2007).
+//! [`Surface`] asks of every block of the medium whether it is blank, and whether
+//! it holds the data of a JPEG. What of the latter belongs to nothing is what a
+//! scan can have missed, and where the missing pieces of photographs are.
 //!
-//! [`can_hold_scan`] says where the next piece of a JPEG could begin. It is a
-//! hint and decides no recovery: what the search assembles still has to pass
-//! the real decoder.
-//!
-//! [`Surface`] asks a simpler question of every block of the medium: which are
-//! blank, and which hold the data of a JPEG. What of the latter belongs to
-//! nothing is what a scan can have missed.
-//!
-//! Both make one pass over a block, allocate nothing for it and compute with
-//! integers for as long as they can.
+//! It makes a few passes over a block, allocates nothing for it and computes with
+//! integers for as long as it can.
+
+use std::mem;
 
 use super::jpeg;
 use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
@@ -43,34 +37,6 @@ const MIN_STUFFING_PER_BLOCK: u32 = 1;
 /// marker. Inside a scan all of them are.
 const MIN_LEGAL_FF_PERCENT: u32 = 80;
 
-/// Whether a piece of a JPEG's data could begin with `block`.
-///
-/// An encoder escapes every `0xFF` it writes, so inside a scan one is followed
-/// by nothing but a zero, the letter of a restart marker or more of the same,
-/// up to the marker that ends the image. Behind that anything may stand. A
-/// block without that marker has to be as dense as the data of a picture too.
-///
-/// Leaving a block out loses a recovery, and letting one in costs time, because
-/// the decoder still has to accept it. No block of a photograph is left out
-/// down to pieces of 512 bytes, and 1% of those of a drawing without any grain.
-/// Of compressed data that is no JPEG one block in 260 is let in, and one in 27
-/// of the files of a Linux system.
-#[must_use]
-pub fn can_hold_scan(block: &[u8]) -> bool {
-    let mut from = 0_usize;
-    while let Some(ahead) = memchr::memchr(0xFF, &block[from..]) {
-        from += ahead + 1;
-        match block.get(from) {
-            Some(0x00 | jpeg::RST0..=jpeg::RST7) => from += 1,
-            // Fill before a marker, or the last byte of the block.
-            Some(0xFF) | None => {}
-            Some(&jpeg::EOI) => return true,
-            Some(_) => return false,
-        }
-    }
-    entropy(block) >= JPEG_ENTROPY_BITS
-}
-
 /// Where a medium is blank and where it holds the data of a JPEG, in blocks of
 /// [`BLOCK_BYTES`] counted from its start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,6 +47,9 @@ pub struct Surface {
     pub jpeg: Vec<ByteRange>,
     /// Bytes of such data for which there was no room in the list.
     pub unlisted: u64,
+    /// Blocks that could be a smooth part of a picture. Nothing in them says that
+    /// they are, so they count only beside those that do.
+    smooth: Vec<ByteRange>,
 }
 
 impl Surface {
@@ -89,42 +58,69 @@ impl Surface {
     /// many runs as it has photographs, and they are shared out.
     const MAX_RUNS: usize = 1 << 19;
 
+    /// Most bytes that count on each side of the data of a JPEG because they
+    /// could be a smooth part of the same picture. The sky of a photograph of ten
+    /// million pixels takes less than half of it.
+    const SMOOTH_BYTES: u64 = 64 * BLOCK_BYTES as u64;
+
     /// Adds every block that lies whole in `window`, which begins at `start`.
     /// So no block is lost when consecutive windows share [`BLOCK_BYTES`].
+    /// [`Surface::normalize`] follows the last window.
     pub fn scan(&mut self, window: &[u8], start: ByteOffset) {
         let start = start.get();
         let first = usize::try_from(start.wrapping_neg() % BLOCK_BYTES as u64).unwrap_or(0);
         let blocks = window.get(first..).unwrap_or_default().as_chunks().0;
         let places = (start.saturating_add(first as u64)..).step_by(BLOCK_BYTES);
         for (at, block) in places.zip(blocks) {
-            let is_blank = is_blank(block);
-            if !is_blank && !is_jpeg_data(block) {
-                continue;
-            }
-            let runs = if is_blank {
-                &mut self.blank
+            let (runs, unlisted) = if is_blank(block) {
+                (&mut self.blank, 0)
+            } else if is_jpeg_data(block) {
+                (&mut self.jpeg, BLOCK_BYTES as u64)
+            } else if is_smooth(block) {
+                (&mut self.smooth, 0)
             } else {
-                &mut self.jpeg
+                continue;
             };
             if runs.len() < Self::MAX_RUNS {
                 push_joined(runs, at, BLOCK_BYTES as u64);
-            } else if !is_blank {
-                self.unlisted += BLOCK_BYTES as u64;
+            } else {
+                self.unlisted += unlisted;
             }
         }
     }
 
-    /// Adds what other windows held. [`Surface::normalize`] follows the last
-    /// one.
+    /// Adds what other windows held.
     pub fn merge(&mut self, other: Self) {
         self.blank.extend(other.blank);
         self.jpeg.extend(other.jpeg);
+        self.smooth.extend(other.smooth);
         self.unlisted += other.unlisted;
     }
 
-    /// Puts both lists in the order of the medium, each block in them once.
+    /// Puts both lists in the order of the medium, each block in them once, and
+    /// settles which blocks are a smooth part of a picture.
     pub fn normalize(&mut self) {
-        join_runs(&mut self.blank);
+        for runs in [&mut self.blank, &mut self.jpeg, &mut self.smooth] {
+            join_runs(runs);
+        }
+        let mut beside = Vec::new();
+        for run in mem::take(&mut self.smooth) {
+            let (start, end) = (run.start.get(), run.end_saturating().get());
+            let next = self.jpeg.partition_point(|jpeg| jpeg.start < run.start);
+            let before = next.checked_sub(1).and_then(|last| self.jpeg.get(last));
+            let len = run.len.min(Self::SMOOTH_BYTES);
+            if before.is_some_and(|jpeg| jpeg.end_saturating().get() == start) {
+                beside.push(ByteRange::new(run.start, len));
+            }
+            if self
+                .jpeg
+                .get(next)
+                .is_some_and(|jpeg| jpeg.start.get() == end)
+            {
+                beside.push(ByteRange::new(ByteOffset::new(end - len), len));
+            }
+        }
+        self.jpeg.extend(beside);
         join_runs(&mut self.jpeg);
     }
 }
@@ -138,8 +134,13 @@ fn is_blank(block: &[u8; BLOCK_BYTES]) -> bool {
 /// questions come first, because nearly every block of a medium fails them.
 pub(super) fn is_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
     stuffing(block) >= MIN_STUFFING_PER_BLOCK
-        && mostly_escapes(block)
-        && entropy(block) >= JPEG_ENTROPY_BITS
+        && data_of(block).is_some_and(|data| entropy(data) >= JPEG_ENTROPY_BITS)
+}
+
+/// Whether a block could be a smooth part of a picture: as dense as the data of
+/// a JPEG, and without any `0xFF` that would have to be escaped.
+fn is_smooth(block: &[u8; BLOCK_BYTES]) -> bool {
+    memchr::memchr(0xFF, block).is_none() && entropy(block) >= JPEG_ENTROPY_BITS
 }
 
 /// How many `FF 00` pairs a block holds.
@@ -186,10 +187,11 @@ fn entropy(block: &[u8]) -> f32 {
     entropy
 }
 
-/// Whether at least [`MIN_LEGAL_FF_PERCENT`] of the `0xFF` in `block` are used
-/// as a scan uses them: escaped, or restart markers in their order.
-/// Source: T.81 §B.2.1.
-fn mostly_escapes(block: &[u8; BLOCK_BYTES]) -> bool {
+/// What of `block` the data of a JPEG could be: all of it, or what lies before
+/// the marker that ends the image. `None` when less than
+/// [`MIN_LEGAL_FF_PERCENT`] of its `0xFF` are used as a scan uses them: escaped,
+/// or restart markers in their order. Source: T.81 §B.2.1.
+fn data_of(block: &[u8; BLOCK_BYTES]) -> Option<&[u8]> {
     let (mut legal, mut total) = (0_u32, 0_u32);
     // Restart markers run RST0 to RST7. A block starts anywhere in that cycle,
     // so its first marker sets the phase.
@@ -213,10 +215,12 @@ fn mostly_escapes(block: &[u8; BLOCK_BYTES]) -> bool {
                 from -= 1;
                 continue;
             }
+            // Behind the end of an image anything may stand.
+            jpeg::EOI if legal > 0 && legal == total => return Some(&block[..from - 2]),
             _ => false,
         };
         legal += u32::from(is_legal);
         total += 1;
     }
-    legal * 100 >= total * MIN_LEGAL_FF_PERCENT
+    (legal * 100 >= total * MIN_LEGAL_FF_PERCENT).then_some(block)
 }

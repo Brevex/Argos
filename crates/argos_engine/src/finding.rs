@@ -800,6 +800,9 @@ pub struct Finding {
     pub source_object: Option<u64>,
     /// For an embedded thumbnail, the offset of the candidate it was found in.
     pub parent: Option<ByteOffset>,
+    /// Where a photograph that is not whole may go on, when it does at one of two
+    /// places and nothing says at which. Neither is among the extents.
+    pub may_go_on_at: Option<[ByteOffset; 2]>,
 }
 
 impl Finding {
@@ -822,6 +825,7 @@ impl Finding {
             folder: None,
             source_object: None,
             parent: None,
+            may_go_on_at: None,
         }
     }
 
@@ -888,6 +892,7 @@ impl fmt::Debug for Finding {
             .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("source_object", &self.source_object)
             .field("parent", &self.parent)
+            .field("may_go_on_at", &self.may_go_on_at)
             .finish()
     }
 }

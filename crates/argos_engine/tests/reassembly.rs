@@ -7,18 +7,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
+use std::num::NonZero;
 
-use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, can_hold_scan};
-use argos_engine::carve::decode::{decode_jpeg_luma, decode_rgba};
+use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
+use argos_engine::carve::decode::decode_rgba;
+use argos_engine::carve::entropy::{self, Header};
 use argos_engine::carve::graft::{self, Fault, Grafted, Reference};
-use argos_engine::carve::reassemble::{self, Attempt, Broken, Free, Limits};
+use argos_engine::carve::join::{self, Ground, Path, Photograph};
+use argos_engine::carve::reassemble::{self, Attempt, Broken, Cost, Grid, Limits};
+use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, MediumError, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans};
 use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
-    Camera, Disk, Fragmented, fragmented, icon_png, idat_payload_offset, noisy_png, photo_jpeg,
-    photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_reseal,
+    Camera, Disk, Fragmented, a_little_off, fragmented, icon_png, idat_payload_offset, photo_jpeg,
+    photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_reseal,
 };
 
 const MEMORY: &str = "memory has no bad sectors";
@@ -26,6 +30,73 @@ const MEMORY: &str = "memory has no bad sectors";
 /// A photograph of several blocks, so that splitting it means something.
 fn photograph() -> Vec<u8> {
     photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0)
+}
+
+/// When all of the photographs below were taken.
+const TAKEN: &str = "2008:07:12 15:30:00";
+
+/// What a camera takes, with a thumbnail in its EXIF: 34 blocks or more.
+fn picture(seed: u64) -> Vec<u8> {
+    Camera::COMPACT.picture(1024, 768, TAKEN, seed)
+}
+
+/// `image` without the segment that a camera begins it with.
+fn bare(image: &[u8]) -> Vec<u8> {
+    assert_eq!(image[2..4], [0xFF, 0xE1], "the EXIF comes first");
+    let segment = usize::from(u16::from_be_bytes([image[4], image[5]]));
+    [&image[..2], &image[4 + segment..]].concat()
+}
+
+/// `image` with a remark in its header, so long that its byte `at` begins a block.
+fn moved_to_a_block(image: &[u8], at: usize) -> Vec<u8> {
+    let spare = BLOCK - (at + 4) % BLOCK;
+    let stated = u16::try_from(spare + 2).expect("less than a segment holds");
+    let remark = [&[0xFF, 0xFE], &stated.to_be_bytes()[..], &vec![b' '; spare]].concat();
+    [&image[..2], &remark, &image[2..]].concat()
+}
+
+/// `image` with so much in its header that its last block holds `tail` bytes.
+fn ending_with(image: &[u8], tail: usize) -> Vec<u8> {
+    moved_to_a_block(image, image.len() - tail)
+}
+
+/// Where the units of `image` end, from the end of its header on.
+fn unit_ends(image: &[u8]) -> Vec<usize> {
+    let (src, end, scratch) = (
+        &mut Cursor::new(image),
+        image.len() as u64,
+        &mut Scratch::new(),
+    );
+    let header = Header::read(src, ByteOffset::new(0), end, scratch);
+    let (header, data) = header.expect(MEMORY).expect("a header");
+    let begins = usize::try_from(data.at()).expect("inside the image");
+    let mut ends = vec![begins];
+    let (src, end) = (&mut Cursor::new(&image[begins..]), end - data.at());
+    let whole = entropy::follow(src, &header, data.moved(0), 0, end, scratch, |unit| {
+        ends.push(begins + usize::try_from(unit.behind.at()).expect("inside the image"));
+        true
+    });
+    assert!(whole.expect(MEMORY).is_complete());
+    ends
+}
+
+/// Two shots of the scene of `seed`: all of the first, and of the second what
+/// lies behind the place where the first has filled `held` blocks, or so many
+/// units `later`. The camera had `moved` for each by so many pixels to the right
+/// and down.
+fn shots(
+    camera: Camera,
+    seed: u64,
+    moved: [(usize, usize); 2],
+    held: usize,
+    later: isize,
+) -> (Vec<u8>, Vec<u8>) {
+    let [own, other] = moved.map(|moved| camera.picture_moved(1024, 768, TAKEN, seed, moved));
+    let filled = unit_ends(&own).partition_point(|end| *end <= held * BLOCK) - 1;
+    let from = filled.checked_add_signed(later).expect("a unit");
+    // A cluster rarely begins where a unit does.
+    let rest = other[unit_ends(&other)[from] + 5..].to_vec();
+    (own, rest)
 }
 
 fn range(start: usize, len: usize) -> ByteRange {
@@ -52,20 +123,6 @@ fn split(image: &[u8], origin: usize, unit: usize, pieces: &[(usize, usize)]) ->
     }
 }
 
-/// `layout` with the data of another photograph in every other block, so that
-/// any of them could hold the rest.
-fn among_others(mut layout: Fragmented) -> Fragmented {
-    let other = photo_jpeg(2048, 1536, 0x0432_100E);
-    let mut data = other.as_chunks::<BLOCK>().0.iter().skip(1).cycle();
-    for (index, block) in layout.disk.chunks_mut(BLOCK).enumerate() {
-        let here = range(index * BLOCK, block.len());
-        if !layout.extents.iter().any(|extent| extent.overlaps(here)) {
-            block.copy_from_slice(&data.next().expect("it repeats")[..block.len()]);
-        }
-    }
-    layout
-}
-
 /// Where the image that begins at `header` stops making sense.
 fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
     let (mut src, end) = (Cursor::new(disk), disk.len() as u64);
@@ -77,50 +134,72 @@ fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
     }
 }
 
-/// Looks for the one fragment that completes the image of `layout`.
-fn across_a_gap(layout: &Fragmented, limits: Limits) -> Attempt {
-    search(reassemble::bifragment, layout, &[], limits)
-}
-
-/// Follows the image of `layout` from fragment to fragment, over every
-/// block that could hold image data and that nobody has `claimed`.
+/// Follows the PNG of `layout` from fragment to fragment, over every block that
+/// nobody has `claimed`.
 fn walk(layout: &Fragmented, claimed: &[ByteRange]) -> Attempt {
     walk_within(layout, claimed, Limits::default())
 }
 
 fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: Limits) -> Attempt {
-    search(reassemble::parallel_unique_path, layout, claimed, limits)
+    walk_until(layout, claimed, limits, &|| false)
 }
 
-/// One of the two searches, over a disk in memory.
-type Technique<'a> = fn(
-    &mut Cursor<&'a [u8]>,
-    Broken,
-    Free<'_>,
-    u64,
-    Limits,
-    &mut Scratch,
-    &dyn Fn() -> bool,
-) -> Result<Attempt, MediumError>;
-
-fn search<'a>(
-    technique: Technique<'a>,
-    layout: &'a Fragmented,
+fn walk_until(
+    layout: &Fragmented,
     claimed: &[ByteRange],
     limits: Limits,
+    stop: &dyn Fn() -> bool,
 ) -> Attempt {
     let broken = break_of(&layout.disk, layout.extents[0].start);
-    let [origin, unit] = [limits.block_origin, limits.block_bytes]
-        .map(|bytes| usize::try_from(bytes).expect("a small grid"));
-    let free = Free {
-        candidates: &layout.candidates(origin, unit),
-        spoken_for: &claimed.iter().copied().collect(),
-    };
+    let claimed = claimed.iter().copied().collect();
     let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
-    technique(src, broken, free, end, limits, &mut Scratch::new(), &|| {
-        false
-    })
-    .expect(MEMORY)
+    let scratch = &mut Scratch::new();
+    reassemble::follow_chunks(src, broken, &claimed, end, limits, scratch, stop).expect(MEMORY)
+}
+
+/// Puts the photograph together that begins at `header`, from all of a medium of
+/// `len` bytes that nobody has `claimed`. There is no path when `stop` ended that.
+fn join_until(
+    src: &mut (impl Read + Seek),
+    len: usize,
+    header: ByteOffset,
+    claimed: &[ByteRange],
+    grid: Grid,
+    stop: &dyn Fn() -> bool,
+) -> (Option<Path>, Cost) {
+    let (taken, end): (Spans, _) = (claimed.iter().copied().collect(), len as u64);
+    let scratch = &mut Scratch::new();
+    let photograph = Photograph::read(src, header, end, grid, scratch);
+    let photograph = photograph.expect(MEMORY).expect("a header that says all");
+    let mut strands = Strands::default();
+    let read = strands.read(src, photograph.header(), 0..end, end, scratch);
+    read.expect(MEMORY);
+    let ground = Ground {
+        strands: &strands,
+        taken: &taken,
+        medium_len: end,
+    };
+    join::assemble(src, &photograph, ground, scratch, stop)
+}
+
+/// Puts the photograph of `layout` together, from all that nobody has `claimed`.
+fn joined(layout: &Fragmented, claimed: &[ByteRange]) -> Path {
+    joined_on(layout, claimed, Grid::default())
+}
+
+fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: Grid) -> Path {
+    let (src, len) = (&mut layout.source(), layout.disk.len());
+    let header = layout.extents[0].start;
+    let (path, _) = join_until(src, len, header, claimed, grid, &|| false);
+    path.expect("nothing stopped it")
+}
+
+/// Asserts that `path` is all of the photograph of `layout`, from where it was
+/// planted.
+fn assert_joined(path: &Path, layout: &Fragmented) {
+    assert!(path.is_whole, "{path:?}");
+    assert_eq!(path.extents, layout.extents);
+    assert_eq!(layout.planted_bytes(), layout.image);
 }
 
 /// Asserts that `attempt` named the planted fragments, and that they hold the
@@ -132,28 +211,174 @@ fn assert_whole(attempt: Attempt, layout: &Fragmented) {
     assert_eq!(layout.planted_bytes(), layout.image);
 }
 
+/// A camera's picture is known by its thumbnail, and one without by its rows
+/// alone.
 #[test]
-fn a_two_fragment_image_is_reassembled_to_the_exact_planted_bytes() {
-    let layout = fragmented(64 * BLOCK, &photograph(), &[4 * BLOCK, 20 * BLOCK], BLOCK);
-    assert_whole(across_a_gap(&layout, Limits::default()), &layout);
+fn a_photograph_comes_back_from_pieces_in_any_order() {
+    for image in [picture(0x0432_1010), photo_jpeg(1600, 1200, 0x0432_1011)] {
+        for starts in [
+            &[4, 300][..],
+            &[300, 8],
+            &[4, 200, 400],
+            &[400, 4, 200],
+            &[200, 400, 4],
+            &[4, 400, 100, 250],
+        ] {
+            let starts: Vec<usize> = starts.iter().map(|block| block * BLOCK).collect();
+            let layout = fragmented(600 * BLOCK, &image, &starts, BLOCK);
+            assert_joined(&joined(&layout, &[]), &layout);
+        }
+    }
 }
 
+/// A last piece of a few rows tells little. That an image ends in it, and with the
+/// last unit of the photograph, tells the rest.
 #[test]
-fn a_fragment_stored_before_its_predecessor_is_still_reassembled_in_file_order() {
-    let layout = fragmented(64 * BLOCK, &photograph(), &[40 * BLOCK, 8 * BLOCK], BLOCK);
-    assert_whole(across_a_gap(&layout, Limits::default()), &layout);
-    assert_whole(walk(&layout, &[]), &layout);
+fn a_last_piece_of_a_few_rows_is_known_by_the_number_of_units() {
+    for (seed, held) in [(0x0900_0160, 60), (0x0900_0240, 16)] {
+        let image = bare(&picture(seed));
+        let (first, rest) = image.split_at(held * BLOCK);
+        let layout = Fragmented {
+            disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0009)
+                .with(4 * BLOCK, first)
+                .with(300 * BLOCK, rest)
+                .into_bytes(),
+            extents: vec![
+                range(4 * BLOCK, first.len()),
+                range(300 * BLOCK, rest.len()),
+            ],
+            image: image.clone(),
+        };
+        assert_joined(&joined(&layout, &[]), &layout);
+    }
 }
 
+/// Of a file that lies in pieces the last is often a cluster of a few hundred
+/// bytes, and those show next to nothing. That so few places have as many units
+/// left tells most of it, and the pixels some of the rest.
 #[test]
-fn an_n_fragment_image_is_reassembled_by_the_graph_walk() {
-    let layout = fragmented(
-        96 * BLOCK,
-        &photograph(),
-        &[4 * BLOCK, 20 * BLOCK, 44 * BLOCK],
-        BLOCK,
-    );
-    assert_whole(walk(&layout, &[]), &layout);
+fn a_last_cluster_of_a_few_hundred_bytes_comes_back() {
+    for tail in [300, 500, 700] {
+        for seed in [0x0911_0000, 0x0911_0002] {
+            let image = picture(seed);
+            for image in [ending_with(&bare(&image), tail), ending_with(&image, tail)] {
+                let held = image.len() / BLOCK;
+                let layout = split(&image, 0, BLOCK, &[(held, 4), (1, 120)]);
+                assert_joined(&joined(&layout, &[]), &layout);
+            }
+        }
+    }
+}
+
+/// What lies behind the last cluster that is left has units of its own, and is
+/// read as the last ones of the photograph. It ends too soon, or goes on when
+/// they are all there, and that says nothing against the pieces in front of it.
+#[test]
+fn a_photograph_whose_last_cluster_is_gone_keeps_all_others() {
+    // The pixels of the last two seem to be torn somewhere.
+    for (seed, is_split) in [
+        (0x0911_0000, true),
+        (0x0911_0002, true),
+        (0x0912_000C, false),
+        (0x0912_001B, false),
+    ] {
+        let image = ending_with(&picture(seed), 1500);
+        let other = picture(seed + 0x0010_0000);
+        let left = image.len() / BLOCK;
+        let pieces = if is_split {
+            vec![(left / 2, 4), (left - left / 2, 100)]
+        } else {
+            vec![(left, 100)]
+        };
+        let layout = split(&image[..left * BLOCK], 0, BLOCK, &pieces);
+        let (_, last) = pieces[pieces.len() - 1];
+        let behind = (last + pieces[pieces.len() - 1].0) * BLOCK;
+        // Another end with fewer units and with more, and what has no end.
+        for next in [
+            &other[other.len() - 300..],
+            &other[other.len() - 3000..],
+            &other[20 * BLOCK..30 * BLOCK],
+        ] {
+            let mut layout = layout.clone();
+            layout.disk[behind..][..next.len()].copy_from_slice(next);
+            let path = joined(&layout, &[]);
+            assert!(!path.is_whole, "{seed:x}: {path:?}");
+            assert_eq!(path.extents, layout.extents, "{seed:x}, {}", next.len());
+        }
+    }
+}
+
+/// Noise behind the last cluster that is left is no end of an image, however few
+/// units the decoder makes of it.
+#[test]
+fn a_photograph_whose_end_is_gone_keeps_all_that_is_left() {
+    for (camera, seed, has_exif) in [
+        (Camera::COMPACT, 0x0918_002E, false),
+        (Camera::COMPACT, 0x0918_0068, false),
+        (Camera::PHONE, 0x0918_002E, true),
+        // In these the evidence falls, and what follows makes up for that.
+        (Camera::COMPACT, 0x0918_002D, false),
+        (Camera::PHONE, 0x0918_002C, false),
+    ] {
+        let image = camera.picture(1024, 768, TAKEN, seed);
+        let image = if has_exif { image } else { bare(&image) };
+        let left = image.len() / BLOCK;
+        let layout = split(&image[..left * BLOCK], 0, BLOCK, &[(left, 4)]);
+        let path = joined(&layout, &[]);
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, layout.extents, "{seed:x}");
+    }
+}
+
+/// A picture can carry the thumbnail of another one, which has the same sky. It
+/// tells a little of the first units and then speaks against all the others.
+#[test]
+fn a_thumbnail_that_goes_wrong_early_takes_nothing_from_a_photograph() {
+    let [own, other] = [0x0915_001C, 0x0916_001C].map(picture);
+    let segment = other.len() - bare(&other).len();
+    let image = [&other[..2 + segment], &bare(&own)[2..]].concat();
+    let held = image.len() / 2 / BLOCK;
+    let layout = split(&image[..held * BLOCK], 0, BLOCK, &[(held, 4)]);
+    assert_eq!(joined(&layout, &[]).extents, layout.extents);
+}
+
+/// On a hard disk each place that is tried is a movement of its head. No piece
+/// ends where its data goes on by itself, so nothing is looked for behind such a
+/// place, and nothing is followed that tells little more than chance.
+#[test]
+fn few_places_are_tried_and_none_is_followed_for_little() {
+    let held = |image: &[u8]| image.len() / 2 / BLOCK * BLOCK;
+    // The first `held` bytes of `image`, on a disk with the data of `others`.
+    let among = |image: &[u8], held: usize, others: std::ops::Range<u64>| {
+        let mut disk = Disk::noisy(1300 * BLOCK, 0x9A11_0000_0000_000A);
+        for (index, other) in others.enumerate() {
+            disk = disk.with((400 + 100 * index) * BLOCK, &picture(other)[3 * BLOCK..]);
+        }
+        disk.with(4 * BLOCK, &image[..held])
+    };
+    let search = |disk: Disk| {
+        let disk = disk.into_bytes();
+        let (src, len) = (&mut Cursor::new(&disk), disk.len());
+        let header = ByteOffset::new(4 * BLOCK as u64);
+        let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+        (path.expect("nothing stopped it"), cost)
+    };
+
+    let image = picture(0x0900_0000);
+    let disk = among(&image, held(&image), 0x0900_0001..0x0900_0005);
+    let (path, cost) = search(disk.clone().with(300 * BLOCK, &image[held(&image)..]));
+    assert!(path.is_whole, "{path:?}");
+    assert!(cost.hypotheses < 15, "{cost:?}");
+    let (path, cost) = search(disk);
+    assert!(!path.is_whole, "{path:?}");
+    assert!(cost.hypotheses < 8, "{cost:?}");
+    assert_eq!(cost.path_decodes, 1, "the first piece and no other");
+
+    // Two of these eight tell a little, one behind the other.
+    let disk = among(&picture(0x0901_0001), 17 * BLOCK, 0x0900_1001..0x0900_1009);
+    let (path, cost) = search(disk);
+    assert!(!path.is_whole, "{path:?}");
+    assert_eq!(cost.path_decodes, 1, "{cost:?}");
 }
 
 /// Where nothing was written, or all was erased, a medium gives back one byte.
@@ -162,32 +387,412 @@ fn an_n_fragment_image_is_reassembled_by_the_graph_walk() {
 #[test]
 fn an_erased_area_behind_a_piece_is_no_part_of_it() {
     for byte in [0x00, 0xFF] {
-        for starts in [&[4, 40][..], &[4, 20, 40]] {
+        for starts in [&[4, 300][..], &[4, 150, 300]] {
             let starts: Vec<usize> = starts.iter().map(|block| block * BLOCK).collect();
-            let mut layout = fragmented(64 * BLOCK, &photograph(), &starts, BLOCK);
-            for start in &starts[..starts.len() - 1] {
-                layout.disk[start + BLOCK..start + 16 * BLOCK].fill(byte);
+            let mut layout = fragmented(450 * BLOCK, &picture(0x0432_1012), &starts, BLOCK);
+            for piece in 0..starts.len() - 1 {
+                let held = usize::try_from(layout.extents[piece].len).expect("a small piece");
+                layout.disk[starts[piece] + held..][..16 * BLOCK].fill(byte);
             }
-            if starts.len() == 2 {
-                assert_whole(across_a_gap(&layout, Limits::default()), &layout);
-            }
-            assert_whole(walk(&layout, &[]), &layout);
+            assert_joined(&joined(&layout, &[]), &layout);
         }
     }
 }
 
+/// What is left of a photograph whose rest is gone is its first piece, and
+/// nothing beside it.
 #[test]
-fn reassembly_never_claims_an_image_that_is_not_there() {
-    let image = photograph()[..2 * BLOCK].to_vec();
+fn a_photograph_whose_rest_is_gone_is_given_nothing_else() {
+    let image = picture(0x0432_1013);
+    let held = image.len() / 2 / BLOCK * BLOCK;
+    let other = picture(0x0432_1014);
+    let data = &other[other.len() / 3 / BLOCK * BLOCK..];
     let layout = Fragmented {
-        disk: Disk::filled(64 * BLOCK)
-            .with(4 * BLOCK, &image)
+        disk: Disk::noisy(600 * BLOCK, 0x9A11_0000_0000_0002)
+            .with(4 * BLOCK, &image[..held])
+            // The rest of another, on a cluster of its own.
+            .with(300 * BLOCK, data)
             .into_bytes(),
-        extents: vec![range(4 * BLOCK, image.len())],
+        extents: vec![range(4 * BLOCK, held)],
         image,
     };
-    assert_eq!(across_a_gap(&layout, Limits::default()).reassembly, None);
-    assert_eq!(walk(&layout, &[]).reassembly, None);
+
+    let path = joined(&layout, &[]);
+
+    assert!(!path.is_whole);
+    let [piece] = path.extents[..] else {
+        panic!("pieces of something else: {path:?}");
+    };
+    let own = layout.extents[0];
+    assert_eq!(piece.start, own.start);
+    assert_eq!(piece.len, own.len, "to its last cluster and no further");
+}
+
+/// The data of another photograph right behind it does not break the decoder off,
+/// so it is for the picture to say where the piece ends, to the cluster.
+#[test]
+fn a_piece_ends_where_the_data_of_another_photograph_begins() {
+    let pair = |seed: u64| [0x0432_2000 + seed, 0x0432_2000 + seed + 1000];
+    // The last of each begins as if it were the photograph's.
+    let with_exif = [
+        (pair(0), 8),
+        (pair(0), 12),
+        (pair(0), 37),
+        (pair(3), 10),
+        (pair(3), 40),
+        ([0x0901_0124, 0x0902_0124], 16),
+    ];
+    let without = [
+        (pair(0), 12),
+        (pair(0), 24),
+        (pair(1), 9),
+        (pair(1), 18),
+        ([0x0901_0144, 0x0902_0144], 17),
+    ];
+    let with_exif = with_exif.map(|case| (true, case));
+    let without = without.map(|case| (false, case));
+    for (has_exif, (seeds, held)) in with_exif.into_iter().chain(without) {
+        let [own, other] = seeds.map(|seed| {
+            let image = picture(seed);
+            if has_exif { image } else { bare(&image) }
+        });
+        let first = range(4 * BLOCK, held * BLOCK);
+        let layout = Fragmented {
+            disk: Disk::noisy(300 * BLOCK, 0x9A11_0000_0000_0006)
+                .with(4 * BLOCK, &own[..held * BLOCK])
+                .with(
+                    (4 + held) * BLOCK,
+                    &other[other.len() / 3 / BLOCK * BLOCK..],
+                )
+                .into_bytes(),
+            extents: vec![first],
+            image: own,
+        };
+        let path = joined(&layout, &[]);
+        assert!(!path.is_whole, "{path:?}");
+        assert_eq!(path.extents, [first], "{has_exif} {seeds:x?} {held}");
+    }
+}
+
+/// A single cluster of another photograph holds a few rows of units, and only a part
+/// of the last. That part does not make up for what the others say against it, and
+/// a rest that seems to go on behind it does not say that it belongs.
+#[test]
+fn a_cluster_of_another_photograph_behind_a_piece_is_left_out() {
+    for (camera, (width, height), seed, held) in [
+        (Camera::COMPACT, (2048, 512), 0x0918_0092, 42),
+        (Camera::PHONE, (1024, 768), 0x0918_0023, 21),
+        (Camera::PHONE, (2048, 512), 0x0918_000D, 21),
+        // Here the rest seems to go on.
+        (Camera::COMPACT, (2048, 512), 0x0918_0036, 8),
+        (Camera::PHONE, (2048, 512), 0x0918_0092, 43),
+    ] {
+        let [own, other] =
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture(width, height, TAKEN, seed));
+        let layout = Fragmented {
+            disk: Disk::noisy(192 * BLOCK, 0x9A11_0000_0000_0009)
+                .with(4 * BLOCK, &own[..held * BLOCK])
+                .with((4 + held) * BLOCK, &other[20 * BLOCK..21 * BLOCK])
+                .with(100 * BLOCK, &own[(held + 1) * BLOCK..])
+                .into_bytes(),
+            extents: vec![range(4 * BLOCK, held * BLOCK)],
+            image: own,
+        };
+        let path = joined(&layout, &[]);
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, layout.extents, "{seed:x}");
+    }
+}
+
+/// The end of a smaller picture lies behind the first piece, and behind that the
+/// photograph seems to go on. Too many units say that it does not. The pixels are
+/// torn most in the middle of the smaller one, but the photograph ended before it.
+#[test]
+fn a_photograph_ends_in_front_of_another_wherever_its_pixels_are_torn() {
+    for (camera, seed, size, other, held) in [
+        (Camera::COMPACT, 0x0927_01A3, (640, 480), 0x0928_026B, 24),
+        (Camera::PHONE, 0x0927_018B, (512, 384), 0x0928_018B, 23),
+    ] {
+        let own = camera.picture(1024, 768, TAKEN, seed);
+        let other = camera.picture(size.0, size.1, TAKEN, other);
+        let end = &other[(other.len() / BLOCK - 8) * BLOCK..];
+        let layout = Fragmented {
+            disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0001)
+                .with(4 * BLOCK, &own[..held * BLOCK])
+                .with((4 + held) * BLOCK, end)
+                .with(300 * BLOCK, &own[26 * BLOCK..])
+                .into_bytes(),
+            extents: vec![range(4 * BLOCK, held * BLOCK)],
+            image: own,
+        };
+        let path = joined(&layout, &[]);
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, layout.extents, "{seed:x}");
+    }
+}
+
+/// Whoever takes a scene twice moves in between. What the thumbnail and the row
+/// above say of the one shot they say of the other, and here it has the right
+/// number of units as well. The lines of its pixels lie elsewhere.
+#[test]
+fn another_shot_of_the_scene_is_no_rest_of_a_photograph() {
+    for (seed, moved, held) in [
+        (0x5C0E_0001, (6, 4), 14),
+        (0x5C0E_0001, (6, 4), 43),
+        (0x5C0E_0002, (6, 4), 14),
+        (0x5C0E_0002, (6, 4), 19),
+        // Here the picture tells as much of the one as of the other.
+        (0x5C0E_001B, (0, 2), 14),
+    ] {
+        let (own, other) = shots(Camera::COMPACT, seed, [(0, 0), moved], held, 0);
+        let (first, rest) = own.split_at(held * BLOCK);
+        let torn = Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0003)
+            .with(4 * BLOCK, first)
+            .with(100 * BLOCK, &other);
+        let whole = torn.clone().with(300 * BLOCK, rest);
+        let layout = |disk: Disk| Fragmented {
+            disk: disk.into_bytes(),
+            extents: vec![
+                range(4 * BLOCK, first.len()),
+                range(300 * BLOCK, rest.len()),
+            ],
+            image: own.clone(),
+        };
+
+        let torn = layout(torn);
+        let path = joined(&torn, &[]);
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, torn.extents[..1], "{seed:x}");
+        let whole = layout(whole);
+        assert_joined(&joined(&whole, &[]), &whole);
+    }
+}
+
+/// The same right behind the first piece, where nothing but the number of units
+/// says that something is wrong. Then the pixels say where. That number can come
+/// out by chance, so they are asked as well when it is right.
+#[test]
+fn a_piece_that_goes_on_as_another_shot_is_cut_where_that_begins() {
+    for (camera, seed, moved, held, later) in [
+        (Camera::COMPACT, 0x5C0E_0000, (38, 4), 19, -2),
+        (Camera::COMPACT, 0x5C0E_0000, (38, 4), 38, -2),
+        (Camera::COMPACT, 0x5C0E_0001, (38, 4), 19, -2),
+        // This one is off by some levels, and leaves the range that they have.
+        (Camera::PHONE, 0x5C0E_0007, (38, 4), 9, -2),
+        (Camera::COMPACT, 0x5C0E_0004, (2, 0), 19, 0),
+        (Camera::COMPACT, 0x5C0E_000C, (0, 2), 19, 0),
+        (Camera::PHONE, 0x5C0E_0014, (3, 1), 14, 0),
+        // Behind the last cluster of the other come its last few units.
+        (Camera::COMPACT, 0x5C0E_2002, (0, 2), 7, 1),
+    ] {
+        let (own, other) = shots(camera, seed, [(0, 0), moved], held, later);
+        let (first, rest) = own.split_at(held * BLOCK);
+        let layout = Fragmented {
+            disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0004)
+                .with(4 * BLOCK, first)
+                .with(4 * BLOCK + first.len(), &other)
+                .with(300 * BLOCK, rest)
+                .into_bytes(),
+            extents: vec![
+                range(4 * BLOCK, first.len()),
+                range(300 * BLOCK, rest.len()),
+            ],
+            image: own.clone(),
+        };
+        assert_joined(&joined(&layout, &[]), &layout);
+    }
+}
+
+/// The other shot can lie in pieces as well, and the second of them joins the first
+/// as it should. The pixels are asked where each piece goes on, then, and not only
+/// in the last.
+#[test]
+fn another_shot_in_pieces_is_cut_where_the_first_of_them_begins() {
+    for (camera, seed, moved, held, later) in [
+        (Camera::COMPACT, 0x5C0E_1001, (3, 1), 25, 0),
+        (Camera::COMPACT, 0x5C0E_100B, (2, 0), 34, -2),
+        (Camera::COMPACT, 0x5C0E_100D, (0, 2), 15, 0),
+        (Camera::PHONE, 0x5C0E_100B, (0, 2), 21, 0),
+        (Camera::PHONE, 0x5C0E_100C, (6, 4), 13, -2),
+        (Camera::PHONE, 0x5C0E_104D, (2, 0), 12, -2),
+    ] {
+        let (own, other) = shots(camera, seed, [(0, 0), moved], held, later);
+        let (first, rest) = own.split_at(held * BLOCK);
+        let (second, third) = other.split_at(4 * BLOCK);
+        let gone = Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0004)
+            .with(4 * BLOCK, first)
+            .with(4 * BLOCK + first.len(), second)
+            .with(200 * BLOCK, third);
+        let there = gone.clone().with(300 * BLOCK, rest);
+        let layout = |disk: Disk| Fragmented {
+            disk: disk.into_bytes(),
+            extents: vec![
+                range(4 * BLOCK, first.len()),
+                range(300 * BLOCK, rest.len()),
+            ],
+            image: own.clone(),
+        };
+
+        let gone = layout(gone);
+        let path = joined(&gone, &[]);
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, gone.extents[..1], "{seed:x}");
+        let there = layout(there);
+        assert_joined(&joined(&there, &[]), &there);
+    }
+}
+
+/// The halves of two shots that have the right number of units together are an
+/// image to every decoder. The pixels say where the second begins, and as they
+/// say so of a whole photograph now and then, that alone takes nothing from it.
+#[test]
+fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
+    let scratch = &mut Scratch::new();
+    let mut torn = |image: &[u8]| {
+        let (src, start) = (&mut Cursor::new(image), ByteOffset::new(0));
+        let end = image.len() as u64;
+        assert_eq!(
+            carve::jpeg::validate(src, start, end, scratch).expect(MEMORY),
+            Verdict::Whole(end)
+        );
+        let photograph = Photograph::read(src, start, end, Grid::default(), scratch);
+        let photograph = photograph.expect(MEMORY).expect("a header that says all");
+        join::torn(src, &photograph, end, scratch)
+    };
+    for (seed, moved, held) in [(0x5C0E_0004, (2, 0), 19), (0x5C0E_000C, (0, 2), 19)] {
+        let (own, other) = shots(Camera::COMPACT, seed, [(0, 0), moved], held, 0);
+        assert_eq!(torn(&own), None, "{seed:x}");
+        let glued = [&own[..held * BLOCK], &other].concat();
+        let broken = torn(&glued).expect("a second shot in it");
+        let end = ByteOffset::new((held * BLOCK) as u64);
+        assert_eq!(broken.break_at, end, "{seed:x}");
+
+        let all = range(4 * BLOCK, glued.len());
+        let layout = Fragmented {
+            disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_000B)
+                .with(4 * BLOCK, &glued)
+                .into_bytes(),
+            extents: vec![all],
+            image: glued,
+        };
+        let path = joined(&layout, &[]);
+        assert_joined(&path, &layout);
+        assert!(path.weakest < 0.0, "{seed:x}: {path:?}");
+    }
+}
+
+/// In a plain sky the pixels say nothing, and from there on the other shot goes
+/// on from piece to piece as well as this one did. The number of its units says
+/// that a join is wrong, and least speaks for the first. Where that number never
+/// comes out, a join about which the pixels say nothing is none.
+#[test]
+fn a_join_in_a_plain_sky_stands_by_the_number_of_units_alone() {
+    for (seed, moved, held, later) in [
+        (0x5C0E_0001, [(38, 0), (0, 4)], 9, 2),
+        (0x5C0E_0004, [(0, 0), (38, 4)], 8, -2),
+    ] {
+        let (own, other) = shots(Camera::COMPACT, seed, moved, held, later);
+        let (second, third) = other.split_at(other.len() / 2 / BLOCK * BLOCK);
+        let layout = Fragmented {
+            disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0005)
+                .with(4 * BLOCK, &own[..held * BLOCK])
+                .with(100 * BLOCK, second)
+                .with(200 * BLOCK, third)
+                .into_bytes(),
+            extents: vec![range(4 * BLOCK, held * BLOCK)],
+            image: own,
+        };
+        let (src, len) = (&mut Cursor::new(&layout.disk), layout.disk.len());
+        let header = layout.extents[0].start;
+        let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+        let path = path.expect("nothing stopped it");
+        assert!(!path.is_whole, "{seed:x}: {path:?}");
+        assert_eq!(path.extents, layout.extents, "{seed:x}");
+        assert!(cost.path_decodes < 10, "nowhere twice: {seed:x}: {cost:?}");
+    }
+}
+
+/// Two pictures can be one but for how bright they are in part. When the image
+/// ends with the right number of units by way of either, that does not choose
+/// between them.
+#[test]
+fn of_two_places_that_tell_as_much_neither_is_taken() {
+    let image = picture(0x0432_1015);
+    let layout = fragmented(700 * BLOCK, &image, &[4 * BLOCK, 300 * BLOCK], BLOCK);
+    let held = usize::try_from(layout.extents[0].len).expect("a small piece");
+    let other = a_little_off(&image, held + 100..image.len());
+    let with = |rest: &[u8]| {
+        let mut layout = layout.clone();
+        layout.disk[500 * BLOCK..][..rest.len()].copy_from_slice(rest);
+        layout
+    };
+    let there = range(500 * BLOCK, image.len() - held);
+
+    let torn = with(&other[held..]);
+    let path = joined(&torn, &[]);
+    assert!(!path.is_whole, "{path:?}");
+    assert_eq!(path.extents, layout.extents[..1]);
+    let mut places = path.undecided.expect("two places");
+    places.sort_unstable();
+    assert_eq!(places, [layout.extents[1].start, there.start]);
+
+    // One of them is another file's, or both have the same bytes.
+    assert_joined(&joined(&torn, &[there]), &layout);
+    let path = joined(&with(&image[held..]), &[]);
+    assert!(path.is_whole && path.undecided.is_none(), "{path:?}");
+}
+
+/// The same of a piece in the middle, behind which the photograph goes on alike.
+#[test]
+fn of_two_pieces_for_the_middle_neither_is_taken() {
+    let image = picture(0x0432_1025);
+    let starts = [4 * BLOCK, 300 * BLOCK, 150 * BLOCK];
+    let mut layout = fragmented(700 * BLOCK, &image, &starts, BLOCK);
+    let [first, middle] =
+        [0, 1].map(|piece| usize::try_from(layout.extents[piece].len).expect("a small piece"));
+    let other = a_little_off(&image, first + 100..first + middle);
+    layout.disk[500 * BLOCK..][..middle].copy_from_slice(&other[first..][..middle]);
+
+    let path = joined(&layout, &[]);
+    assert!(!path.is_whole, "{path:?}");
+    assert_eq!(path.extents, layout.extents[..1]);
+    let mut places = path.undecided.expect("two places");
+    places.sort_unstable();
+    let there = range(500 * BLOCK, middle);
+    assert_eq!(places, [layout.extents[1].start, there.start]);
+    assert_joined(&joined(&layout, &[there]), &layout);
+}
+
+/// What the index keeps does not depend on how fine an encoder was, so a medium
+/// is read once for all photographs with the same tables of codes.
+#[test]
+fn one_reading_serves_photographs_of_every_quality() {
+    let fine = photo_jpeg_quality(1600, 1200, 0x0432_1016, 92);
+    let coarse = photo_jpeg_quality(1600, 1200, 0x0432_1017, 60);
+    let layout = fragmented(700 * BLOCK, &coarse, &[4 * BLOCK, 300 * BLOCK], BLOCK);
+    let mut disk = layout.disk.clone();
+    disk[500 * BLOCK..][..fine.len()].copy_from_slice(&fine);
+
+    let (src, end) = (&mut Cursor::new(&disk), disk.len() as u64);
+    let (grid, scratch, taken) = (Grid::default(), &mut Scratch::new(), Spans::default());
+    let [reader, photograph] =
+        [ByteOffset::new(500 * BLOCK as u64), layout.extents[0].start].map(|at| {
+            Photograph::read(src, at, end, grid, scratch)
+                .expect(MEMORY)
+                .expect("a header")
+        });
+    assert_eq!(reader.header().coding(), photograph.header().coding());
+    let mut strands = Strands::default();
+    strands
+        .read(src, reader.header(), 0..end, end, scratch)
+        .expect(MEMORY);
+    let ground = Ground {
+        strands: &strands,
+        taken: &taken,
+        medium_len: end,
+    };
+    let (path, _) = join::assemble(src, &photograph, ground, scratch, &|| false);
+    assert_joined(&path.expect("nothing stopped it"), &layout);
 }
 
 /// Another photograph of the same camera can carry the decoder on exactly where
@@ -212,14 +817,10 @@ fn a_join_is_judged_by_the_picture(blocks: usize) {
         markers.nth(blocks / 10 - 1).expect("a marker there") + 2
     };
     let (own, other) = (photo(0x5EA7_0001), photo(0x5EA7_0002));
-    // A remark in the header lets the first half end where a block does.
-    let spare = BLOCK - (half(&own) + 4) % BLOCK;
-    let stated = u16::try_from(spare + 2).expect("less than a block");
-    let remark = [&[0xFF, 0xFE], &stated.to_be_bytes()[..], &vec![b' '; spare]].concat();
-    let own = [&own[..2], &remark, &own[2..]].concat();
+    let own = moved_to_a_block(&own, half(&own));
     let (held, rest) = own.split_at(half(&own));
     let strange = &other[half(&other)..];
-    decode_jpeg_luma(&[held, strange].concat()).expect("a picture, if not a photograph");
+    decode_rgba(Format::Jpeg, &[held, strange].concat()).expect("a picture, if not a photograph");
 
     let torn = Disk::noisy(192 * BLOCK, 0x0432_1004)
         .with(4 * BLOCK, held)
@@ -231,30 +832,10 @@ fn a_join_is_judged_by_the_picture(blocks: usize) {
         image: own.clone(),
     };
 
-    let torn = layout(torn);
-    assert_eq!(across_a_gap(&torn, Limits::default()).reassembly, None);
-    assert_eq!(walk(&torn, &[]).reassembly, None);
+    let path = joined(&layout(torn), &[]);
+    assert!(!path.is_whole && path.extents.len() == 1, "{path:?}");
     let whole = layout(whole);
-    assert_whole(across_a_gap(&whole, Limits::default()), &whole);
-    assert_whole(walk(&whole, &[]), &whole);
-}
-
-/// An allocator fills a free run forwards, so pieces that meet on the medium in
-/// another order are the right blocks wrongly joined, however well they decode.
-#[test]
-fn pieces_of_one_run_in_another_order_are_no_file() {
-    let image = photo_jpeg(640, 480, 0x0432_1003);
-    let piece = image.len() / 3 / BLOCK;
-    let tail = image.len().div_ceil(BLOCK) - 2 * piece;
-    // The last piece before the second, `gap` blocks behind the first.
-    let layout = |gap: usize| {
-        let last = 4 + piece + gap;
-        let starts = [4, last + tail, last].map(|block| block * BLOCK);
-        fragmented(160 * BLOCK, &image, &starts, BLOCK)
-    };
-
-    assert_eq!(walk(&layout(0), &[]).reassembly, None);
-    assert_whole(walk(&layout(1), &[]), &layout(1));
+    assert_joined(&joined(&whole, &[]), &whole);
 }
 
 /// The checksum of the chunk that goes across a join covers both sides of it,
@@ -342,21 +923,16 @@ fn a_png_is_looked_for_in_text_at_little_cost() {
 /// no merge can join because their hashes differ.
 #[test]
 fn bytes_another_recovery_already_claimed_are_not_offered_to_a_search() {
-    let [photo, drawing] = [
-        photo_jpeg(640, 480, 0x0432_1002),
-        photo_png(300, 200, 0x0432_1002, 8 << 10),
-    ]
-    .map(|image| fragmented(160 * BLOCK, &image, &[4 * BLOCK, 60 * BLOCK], BLOCK));
-    let walk: Technique<'_> = reassemble::parallel_unique_path;
-    for (technique, layout) in [
-        (reassemble::bifragment as Technique<'_>, &photo),
-        (walk, &photo),
-        (walk, &drawing),
-    ] {
-        let search = |claimed| search(technique, layout, claimed, Limits::default());
-        assert_whole(search(&[]), layout);
-        assert_eq!(search(&layout.extents[1..]).reassembly, None);
-    }
+    let starts = [4 * BLOCK, 300 * BLOCK];
+    let drawing = photo_png(300, 200, 0x0432_1002, 8 << 10);
+    let drawing = fragmented(450 * BLOCK, &drawing, &starts, BLOCK);
+    assert_whole(walk(&drawing, &[]), &drawing);
+    assert_eq!(walk(&drawing, &drawing.extents[1..]).reassembly, None);
+
+    let photo = fragmented(450 * BLOCK, &picture(0x0432_1002), &starts, BLOCK);
+    assert_joined(&joined(&photo, &[]), &photo);
+    let path = joined(&photo, &photo.extents[1..]);
+    assert!(!path.is_whole && path.extents.len() == 1, "{path:?}");
 }
 
 /// An erased area decodes as flat blocks for as long as it lasts, and most of a
@@ -371,30 +947,15 @@ fn a_search_does_not_decode_its_way_through_an_erased_area() {
     for start in (ERASED..disk.len()).step_by(ERASED) {
         disk[start..][..BLOCK].copy_from_slice(&other[4 * BLOCK..5 * BLOCK]);
     }
-    let layout = Fragmented {
-        extents: vec![range(0, 4 * BLOCK)],
-        image: torn,
-        disk,
-    };
-    let (broken, end) = (
-        break_of(&layout.disk, ByteOffset::new(0)),
-        layout.disk.len() as u64,
-    );
-    let free = Free {
-        candidates: &layout.candidates(0, BLOCK),
-        spoken_for: &Spans::default(),
-    };
-
     let reads = Reads::new();
-    let (src, scratch) = (&mut reads.watching(layout.source()), &mut Scratch::new());
-    let gap = reassemble::bifragment(src, broken, free, end, Limits::default(), scratch, &|| {
-        false
-    });
-    let gap = gap.expect(MEMORY);
-    assert_eq!(gap.reassembly, None);
-    assert!(gap.cost.hypotheses >= 31, "{:?}", gap.cost);
-    let each = reads.bytes() / gap.cost.hypotheses;
-    assert!(each < 4 * BLOCK as u64, "{each} bytes for each attempt");
+    let (src, len) = (&mut reads.watching(Cursor::new(&disk)), disk.len());
+    let header = ByteOffset::new(0);
+    let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+    assert!(!path.expect("nothing stopped it").is_whole);
+    assert!(cost.hypotheses > 0, "{cost:?}");
+    // The index reads all of it once, and the search but a few blocks of it.
+    let read = reads.bytes();
+    assert!(read < 2 * len as u64, "{read} bytes of {len}");
 }
 
 /// A fragment behind the header runs forward from there and can reach back over
@@ -449,21 +1010,15 @@ fn no_byte_is_reported_twice_in_one_image() {
 
 #[test]
 fn the_hypothesis_budget_bounds_the_search() {
-    let in_two = |image: &[u8]| fragmented(64 * BLOCK, image, &[4 * BLOCK, 40 * BLOCK], BLOCK);
-    let photo = among_others(in_two(&photograph()));
-    let drawing = in_two(&photo_png(300, 200, 0x0432_100A, 8 << 10));
+    let drawing = photo_png(300, 200, 0x0432_100A, 8 << 10);
+    let drawing = fragmented(64 * BLOCK, &drawing, &[4 * BLOCK, 40 * BLOCK], BLOCK);
     let one = Limits {
         max_hypotheses: 1,
         ..Limits::default()
     };
-    for attempt in [
-        across_a_gap(&photo, one),
-        walk_within(&photo, &[], one),
-        walk_within(&drawing, &[], one),
-    ] {
-        assert_eq!(attempt.reassembly, None);
-        assert_eq!(attempt.cost.hypotheses, 1);
-    }
+    let attempt = walk_within(&drawing, &[], one);
+    assert_eq!(attempt.reassembly, None);
+    assert_eq!(attempt.cost.hypotheses, 1);
 }
 
 /// A filesystem allocates in clusters counted from its own start, so the
@@ -472,40 +1027,25 @@ fn the_hypothesis_budget_bounds_the_search() {
 #[test]
 fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
     let (volume, cluster) = (BLOCK, 2 * BLOCK);
-    let image = photo_jpeg(640, 480, 0x0432_1005);
-    let counted_from = |origin: usize| Limits {
-        block_bytes: cluster as u64,
-        block_origin: origin as u64,
+    let counted_from = |origin: usize| {
+        let unit = NonZero::new(cluster as u64).expect("a cluster has bytes");
+        Grid::new(unit, origin as u64)
+    };
+    let pieces = [(1, 0), (2, 6), (32, 14)];
+
+    let drawing = photo_png(300, 200, 0x0432_1005, 8 << 10);
+    let drawing = split(&drawing, volume, cluster, &pieces);
+    let within = |origin| Limits {
+        grid: counted_from(origin),
         ..Limits::default()
     };
+    assert_eq!(walk_within(&drawing, &[], within(0)).reassembly, None);
+    assert_whole(walk_within(&drawing, &[], within(volume)), &drawing);
 
-    let two = split(&image, volume, cluster, &[(1, 0), (32, 6)]);
-    assert_eq!(across_a_gap(&two, counted_from(0)).reassembly, None);
-    assert_whole(across_a_gap(&two, counted_from(volume)), &two);
-
-    for image in [image, photo_png(300, 200, 0x0432_1005, 8 << 10)] {
-        let three = split(&image, volume, cluster, &[(1, 0), (2, 6), (32, 14)]);
-        assert_eq!(walk_within(&three, &[], counted_from(0)).reassembly, None);
-        assert_whole(walk_within(&three, &[], counted_from(volume)), &three);
-    }
-}
-
-#[test]
-fn a_coarser_grid_costs_proportionally_fewer_hypotheses() {
-    // The second fragment is out of reach, so either search tries everything.
-    let layout = fragmented(96 * BLOCK, &photograph(), &[4 * BLOCK, 60 * BLOCK], BLOCK);
-    let layout = among_others(layout);
-    let tried = |step: usize| {
-        let limits = Limits {
-            block_bytes: step as u64,
-            max_gap_bytes: 32 * BLOCK as u64,
-            ..Limits::default()
-        };
-        across_a_gap(&layout, limits).cost.hypotheses
-    };
-
-    let (fine, coarse) = (tried(BLOCK), tried(8 * BLOCK));
-    assert!(coarse * 4 < fine, "{coarse} against {fine}");
+    let pieces = [(12, 0), (12, 26), (64, 50)];
+    let photo = split(&picture(0x0432_1005), volume, cluster, &pieces);
+    assert!(!joined_on(&photo, &[], counted_from(0)).is_whole);
+    assert_joined(&joined_on(&photo, &[], counted_from(volume)), &photo);
 }
 
 /// A used disk holds far more icons than photographs, and the header of a PNG
@@ -541,76 +1081,22 @@ fn a_broken_candidate_reports_whether_its_frame_declares_restart_markers() {
     }
 }
 
-/// What an encoder writes has no `0xFF` it did not escape, so nearly all data
-/// that is dense and no JPEG gives itself away.
-#[test]
-fn a_piece_can_begin_only_where_a_scan_could_have_put_it() {
-    for (image, name) in [
-        (
-            Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0xF00D),
-            "compact",
-        ),
-        (
-            Camera::PHONE.picture(1024, 768, "2017:01:02 10:20:30", 0xBEEF),
-            "phone",
-        ),
-        (
-            photo_jpeg_with_restarts(640, 480, 0xF00D_BEEF, 8),
-            "restart markers",
-        ),
-    ] {
-        let data = Reference::read(&image).expect("a header").prefix().len();
-        let data = &image[data.next_multiple_of(BLOCK)..];
-        for unit in [512, 2048, BLOCK] {
-            let blocks = data.chunks(unit);
-            assert!(blocks.clone().all(can_hold_scan), "{name}, by {unit} bytes");
-        }
-    }
-
-    // Dense data without any `0xFF`, and what one says that comes to stand in it.
-    let noise = Disk::noisy(BLOCK, 0xF00D_BEEF).into_bytes();
-    let without: Vec<u8> = noise.iter().map(|byte| (*byte).min(0xFE)).collect();
-    let with = |found: &[u8]| {
-        let mut block = without.clone();
-        block[100..][..found.len()].copy_from_slice(found);
-        can_hold_scan(&block)
-    };
-    assert!(with(&[]) && with(&[0xFF, 0x00]) && with(&[0xFF, 0xFF, 0xD3]));
-    assert!(!with(&[0xFF, 0x01]) && !with(&[0xFF, 0xDA]) && !with(&[0xFF, 0xFF, 0xC4]));
-    // Behind the end of an image anything may stand, and in front of it not.
-    assert!(with(&[0xFF, 0xD9, 0xFF, 0x01]));
-    assert!(!with(&[0xFF, 0x01, 0xFF, 0xD9]));
-
-    let deflated = noisy_png(128, 128, 0xF00D_BEEF);
-    let deflated = &deflated[idat_payload_offset(&deflated)..][..BLOCK];
-    for other in [&noise, deflated, &[0; BLOCK], &[0xFF; BLOCK], &[b' '; 100]] {
-        assert!(!can_hold_scan(other));
-    }
-}
-
 /// What a search is told to stop with keeps it from going on.
 #[test]
 fn a_search_ends_when_it_is_told_to() {
-    let in_two = |image: &[u8]| fragmented(64 * BLOCK, image, &[4 * BLOCK, 40 * BLOCK], BLOCK);
-    for image in [photograph(), photo_png(300, 200, 0x0432_100B, 8 << 10)] {
-        let layout = in_two(&image);
-        for technique in [
-            reassemble::bifragment as Technique<'_>,
-            reassemble::parallel_unique_path,
-        ] {
-            let broken = break_of(&layout.disk, layout.extents[0].start);
-            let free = Free {
-                candidates: &layout.candidates(0, BLOCK),
-                spoken_for: &Spans::default(),
-            };
-            let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
-            let scratch = &mut Scratch::new();
-            let attempt = technique(src, broken, free, end, Limits::default(), scratch, &|| true);
-            let attempt = attempt.expect(MEMORY);
-            assert_eq!(attempt.reassembly, None);
-            assert_eq!(attempt.cost.hypotheses, 0);
-        }
-    }
+    let starts = [4 * BLOCK, 300 * BLOCK];
+    let in_two = |image: &[u8]| fragmented(450 * BLOCK, image, &starts, BLOCK);
+
+    let drawing = in_two(&photo_png(300, 200, 0x0432_100B, 8 << 10));
+    let attempt = walk_until(&drawing, &[], Limits::default(), &|| true);
+    assert_eq!(attempt.reassembly, None);
+    assert_eq!(attempt.cost.hypotheses, 0);
+
+    let photo = in_two(&picture(0x0432_100B));
+    let (src, len) = (&mut photo.source(), photo.disk.len());
+    let header = photo.extents[0].start;
+    let (stopped, _) = join_until(src, len, header, &[], Grid::default(), &|| true);
+    assert_eq!(stopped, None);
 }
 
 #[test]
@@ -640,8 +1126,8 @@ fn a_reference_decodes_a_siblings_entropy_data() {
 
     let grafted = reference.graft(&sibling[header..sibling.len() - 2]);
 
-    let picture = decode_jpeg_luma(&grafted).expect("a picture");
-    assert_eq!((picture.width, picture.height), (160, 120));
+    let picture = decode_rgba(Format::Jpeg, &grafted).expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (160, 120));
 }
 
 #[test]

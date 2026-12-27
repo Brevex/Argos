@@ -141,10 +141,13 @@ Says how much a medium can still hold of the photographs that a scan did not bri
   markers in order, and its entropy is 6 bits or more. A smooth area has few `0xFF` and repeats
   itself, so asking for more of either misses skies and walls. Other compressed data has about
   sixteen `0xFF` in 4 KiB, and nothing follows them in any order.
+  - Of the block that an image ends in, what lies before `EOI` is judged. Behind it anything may stand.
+  - A block as dense and without any `0xFF` could be a smooth part of a picture, or many other things.
+    It counts only beside a block that is data of a JPEG, up to `SMOOTH_BYTES` on each side.
 - **Each byte that was swept counts once**, as the first of these that it is: one the medium refused;
   one that an artifact has, whether that was written, left out for its size or found twice; one in use
   today, by what the readers of the current volumes say; one in a blank block; one in a block of JPEG
-  data; anything else. So the numbers add up to the bytes swept.
+  data of which nothing above has a part; anything else. So the numbers add up to the bytes swept.
 - **What it means.** JPEG data that nothing has is what can be left of pictures that did not come
   back. It can be more than that, because films and documents hold such data too. It is hardly less:
   a flat area is taken for something else, and so are the ends of a piece that do not fill a block.
@@ -742,6 +745,9 @@ the image, as the one that it probably was, and the report says so.
 - **An image is whole when every MCU its frame requires decodes and `EOI` follows the last of
   them.** The markers alone do not tell. Zeros, text and the scan of another photograph hold none
   that is out of place, so an image in two pieces would pass for a whole one with the gap inside.
+- **That it is one photograph is for its pixels to say.** The first half of one and the second half of
+  another can lie one right behind the other and have the right number of MCUs together. A whole image
+  that clears the size floor is asked for it ("the pixels at a join").
 - Some encoders leave stray bytes before `EOI`, and decoders pass over them. Up to
   `MAX_PADDING_BYTES` belong to the image. When a block of another photograph had taken the place of
   one of its own, never fewer than 1,300 bytes were left over behind the last MCU.
@@ -764,6 +770,8 @@ the image, as the one that it probably was, and the report says so.
   remainder was overwritten is not recoverable, but its beginning is on the medium and decodes: a
   3072x2304 frame the decoder walked 58% of is the top thirteen hundred rows of the picture, which
   is the difference between recognising a photograph and having nothing.
+  - Where a search was made, it says where the photograph ends ("a photograph in pieces"). This is
+    for one that was not searched for, or that breaks off within its first cluster.
   - The extent runs from the header to the last byte of the last **whole** MCU, not to where the
     stream stopped being this file: between those two are the bytes the decoder read on its way to
     finding out, and they belong to whatever followed on the medium.
@@ -794,87 +802,62 @@ partitioned before 2007), and FAT and exFAT count clusters from behind their tab
 - Each located volume states its range, its unit, and where the first unit lies. A header is searched
   on the grid of the volume it lies in, so headers of one region may be searched on different ones.
 - Stepping on the real unit loses nothing, since every fragment boundary is one of its multiples, and
-  costs proportionally fewer hypotheses: eight times fewer on a volume of 32 KiB clusters, for the
-  same reach. A unit smaller than `BLOCK_BYTES` is stepped on as well, since a coarser grid would
-  step over most of the boundaries. The candidates of the graph walk are places of the same grid,
-  and a committed fragment ends on it.
+  leaves fewer places to tell apart: an eighth of them on a volume of 32 KiB clusters. A unit smaller
+  than `BLOCK_BYTES` is stepped on as well, since a coarser grid would step over most of the
+  boundaries. A piece ends on the grid too.
 - Volumes of several formats overlap. A file begins where a unit does, so only the grids that hold
   the header count, and the finest of them holds every place of the others.
 - Where no located volume holds the header, the unit is `BLOCK_BYTES`, counted from the header. A
-  resumed run has located no volumes and always searches this way.
+  resumed run takes the volumes from the manifest.
 - A header off every sector boundary is an image inside another file and tells nothing about the
   grid. It is searched on that of the one volume there, or on `BLOCK_BYTES` from zero.
 
 ## Spec: where a piece can begin
 
-The search for the pieces of a JPEG looks only at blocks that could hold one. This decides no
-recovery. Leaving a block out wrongly loses one, and letting one in wrongly costs time, because the
-decoder still has to accept it.
+The pieces of photographs are looked for in the **leftovers**: the JPEG data that nothing has. The
+sweep says where that is ("the balance of a medium").
 
-- **An encoder escapes every `0xFF` it writes.** So up to the end of the image each is followed by a
-  zero, a restart marker or more fill. One followed by anything else refuses the block. Other dense
-  data has sixteen `0xFF` in 4 KiB and escapes none, so it nearly always gives itself away.
-- A block with the marker that ends an image is let in whatever its size, since behind that anything
-  may stand. Every other has to have 6 bits of entropy, or text and tables would pass for having no
-  `0xFF` at all.
-- **What it lets in, measured.** All blocks of photographs with the noise of a sensor, down to units
-  of 512 bytes, and 99% of those of drawings without any. Of the files of a Linux system one block in
-  27, and of compressed ones that are no JPEG one in 260. A rule by entropy alone lets in nine tenths
-  of the latter, which are most of what fills a disk.
-- What another recovery accounts for is no candidate either (`A-PROVENANCE`).
+- What another recovery accounts for is left out (`A-PROVENANCE`), and so is what a volume of today
+  has in use, and what does not read. Of a block that somebody has a part of, the rest is seldom a
+  piece and is left out as well.
+- The blocks next to each run count with it. A cluster need not begin where a block does, so the
+  first and the last block of a piece can be half another file's. Two runs with less than 16 blocks
+  between them are one, unless a blank block lies there: a flat part of a picture does not look like
+  the data of one.
+- **They are recorded in the manifest**, at most `MAX_LEFTOVERS` of them, the longest. A search can
+  go on from there without reading the medium again.
 - The rest of a PNG is looked for at every place, because its checksums rule one out at less cost.
 - Reference: Garfinkel (DFRWS 2007), on ruling out what a fragment cannot be before joining any.
 
-## Spec: object validation as the reassembly oracle
-
-Reassembly is a search, and every hypothesis is judged by a decoder. The strength of that decoder
-decides whether the results are evidence:
+## Spec: what a decoder can say of an assembly
 
 - **Structural validation alone is not sufficient for JPEG.** Roughly a quarter of the byte values
   following an `0xFF` make the marker parser read a segment length *out of the unknown bytes*, skip
-  up to 65533 bytes and carry on. Random data therefore produces "valid structure" routinely, and
-  the position the parser reaches measures where the candidate sat on the disk rather than whether
-  it is a file. A search that tests thousands would be wrong on every scan.
-- A reassembled JPEG is accepted only when its **entropy-coded scan decodes**: every MCU the frame
-  header requires, then `EOI`. This is exact, not a threshold. Extents are trimmed to the byte the
-  decoder confirms.
+  up to 65533 bytes and carry on. Random data therefore produces "valid structure" routinely.
+- A reassembled JPEG is reported as whole only when its **entropy-coded scan decodes** from the first
+  byte over the whole assembly: every MCU the frame header requires, then `EOI`. This is exact, not a
+  threshold. The extents end at the byte the decoder confirms.
+- **It is necessary and not sufficient.** Cameras share their Huffman tables, so the data of one
+  photograph decodes as that of another. In the middle of a foreign photograph the decoder notices
+  nothing in 93 of 100 cases within 128 KiB. What belongs together is for the picture to say ("the
+  evidence of the picture").
 - **Progress is MCUs decoded**, never a stream position. Garbage fails on the first Huffman code
   outside the table, so progress cannot be inflated.
+- **No level lies beyond black or white.** A DC coefficient that says so ends the data there, with a
+  slack of one level for encoders that are not exact.
 - **An image that breaks off ends where an area begins that was never written.** A medium gives back
   zeros or `0xFF` there, for megabytes. The first decode as flat blocks, and the second read as fill
-  before a marker. Counted, they would put the break far from the splice, out of reach of the
-  splices a search tries, and pass for progress. So the image ends before the first sector that
-  holds one value throughout, and before the fill of the marker that ends its data.
+  before a marker. Counted, they would put the break far from the join and pass for progress. So the
+  image ends before the first sector that holds one value throughout, and before the fill of the
+  marker that ends its data.
   - The two bytes before such a sector must not both have that value. A row of it that began earlier
     is picture data: a flat part of one is such a row, and only by chance begins where a sector
     does.
-  - An image whose scan decodes to its end keeps all of it. A continuation that a search tries is
-    given up at the first blank sector instead: decoding on through an erased area costs megabytes
-    for each of thousands, and joins nothing.
-- The decode is **resumed, not repeated**. Both searches ask one question thousands of times over:
-  given the path so far, how far does appending these bytes carry the decoder? Decoding the path
-  from `SOI` each time makes the answer cost the path rather than the candidate — linear in a
-  fragment that can be megabytes, so a full sweep costs hours. The path is decoded once to the last
-  MCU boundary inside it; each hypothesis restores that position (predictors, bit accumulator,
-  restart phase, MCU index) and decodes only the bytes between it and the path's end — at most one
-  MCU — plus the continuation. Measured on planted photographs, a rejected hypothesis costs about
-  7 us whatever the size of the path; decoding a path of 315 KB again costs 10.6 ms.
-- **The decode is carried down the search, not rebuilt at each node.** The gap search prepares one
-  resume per candidate splice and spends thousands of hypotheses against it, so its preparation is
-  amortized. The walk's is not: it commits a fragment and goes a level deeper, and preparing the
-  child's resume from `SOI` re-decodes everything the parent had already decoded — a cost that grows
-  with the frame while the probes it feeds grow only with the continuation. The child is built from
-  the parent instead: the decoder stopped at an MCU boundary and knows how to go on, so preparing it
-  costs the committed fragment and one copy of the Huffman tables. Measured on camera-sized frames,
-  a walk decodes a quarter of the bytes for it, and finds the same.
-- A resumed decode cannot see the splices before its resume point, and an assembly is a file only
-  when *every* join holds. So the cheap answer settles **how far**, and a candidate it reports as
-  complete is then re-decoded from the start over the whole assembly to settle **whether it is** —
-  which is where the seam check below runs. Completions are rare, so the exact pass is not a cost.
+  - An image whose scan decodes to its end keeps all of it.
+- The decode is **resumed, not repeated**. A decoder stops between two MCUs and goes on from there at
+  another place, so a place costs what is read of it and not the path that leads there.
 - A PNG needs no such oracle: the CRC32 of the chunk that goes across a join covers both sides of
   it. So it has a search of its own, below.
-- Among competing complete assemblies, which the exact gate makes rare, the one whose worst join
-  shows least wins (see the seam check).
 - Scope is baseline and extended sequential Huffman (`SOF0`, `SOF1`). Progressive and
   arithmetic-coded frames are reported as unsupported and are **not reassembled**: claiming a
   recovery from a coding the oracle cannot check would be a guess.
@@ -891,17 +874,17 @@ part of the algorithm rather than an implementation detail.
   reassembly of one could produce anything but the small file it already is. Candidates below the
   floor are counted and reported, never silently dropped; a format whose parser does not report
   dimensions is never read as "too small".
-- **Regions are searched in order of the most units any of their candidates decoded** — MCUs for
-  JPEG, counted absolutely and not as a share of the frame. A frame the decoder walked thousands of
-  MCUs into is a photograph whose first fragment survived; one it walked three into is a signature
-  that landed on plausible bytes. A share does not separate those, because it measures the frame and
-  not the evidence: a cache entry three quarters decoded has walked fewer units than a photograph a
-  tenth decoded, and on a medium whose photographs are the large frames a share orders the budget
-  against them. A format that counts no units contributes zero, so its regions sort last. Ties keep
-  medium order, so two runs over one medium agree.
+- **Nothing is searched for whose place has an owner.** An image that begins in a file of today, or
+  in one that came back, is somebody's. It is counted as known, and not listed among the broken.
+- **Photographs come before PNGs, and those of which the most units decoded come first** — MCUs,
+  counted absolutely and not as a share of the frame. A frame the decoder walked thousands of MCUs
+  into is a photograph whose first piece survived; one it walked three into is a signature that
+  landed on plausible bytes. A share does not separate those, because it measures the frame and not
+  the evidence. Ties keep medium order, so two runs over one medium agree. A photograph that is whole as
+  it lies has nothing to gain in most cases, and comes behind all others. PNGs come in the order of the
+  medium, a region at a time.
 - When the budget runs out, or the run is cancelled, the searches under way end as well, within a
-  second. One of them can take minutes among photographs of one camera. What was not tried is
-  reported as not tried (`A-CONFIDENCE-HONEST`).
+  second. What was not tried is reported as not tried (`A-CONFIDENCE-HONEST`).
 
 ## Spec: a known reference, and carving orphaned fragments
 
@@ -954,185 +937,265 @@ and establishes the same point every time. Searching from one costs minutes. So 
   anything — a point the budget never reached is exactly the one worth trying again.
 - An image that filesystem metadata gave back whole breaks off as well when it lies in pieces. It is
   no such point: nothing of it is missing, and a search could only add a wrong copy of it.
-- A resumed run reads them back and starts at stage E. The sweep, the filesystem pass and the
-  validation pass do not run.
+- With them go the leftovers, the volumes and what does not read. What the earlier run brought back
+  has its bytes, and no search takes any of them. Only an image that is whole and is listed as broken
+  all the same, because its pixels are torn, is open to a later search as it was to the first one.
+- A resumed run reads all that back and starts at stage E. The sweep, the filesystem pass and the
+  validation pass do not run. A manifest of an earlier version has no leftovers, and then the medium
+  is read `MAX_GAP_BYTES` around each broken photograph to find them.
 - The medium is still read. Every extent a resumed run reports is fetched back and hashed exactly
   as a scan's is, so a session pointed at the wrong medium recovers nothing rather than something
   wrong.
 - A record naming a format this tool does not recover, or whose break point does not lie past its
   header, is skipped rather than guessed at.
 
-## Spec: region-resident search
+## Spec: reading the medium for a search
 
-Every hypothesis reads a few dozen bytes from a different offset. Served from the medium that is a
-seek apiece, and on rotational media a seek outweighs the decode it feeds by three orders of
-magnitude — the difference between a hypothesis costing microseconds and costing milliseconds.
+Thousands of places are held against each photograph. Served from the medium each would be a seek, and
+on rotational media a seek outweighs the decode it feeds by three orders of magnitude.
 
-- The stretch a candidate can reach is read **once, sequentially, and held**; every hypothesis then
-  reads memory. Where a piece can begin is looked up in the held bytes, so the surface is not read
-  twice.
-- A region is built to hold each of its headers' whole reach either side, *and* that header's first
-  fragment — the splices a gap search tries run from the header to the break point, so a region
-  ending between the two would offer the decoder a prefix it cannot read.
-- Consecutive regions therefore overlap by at most that reach, so the medium is read twice over at
-  most.
+- **For photographs the leftovers are read once**, in the order of the medium, and what they say is
+  kept in memory ("the index of a medium"). Only the places that the index proposes are read again,
+  through a cache of the last blocks.
+- **For a PNG the stretch it can reach is held in memory**: `MAX_GAP_BYTES` on both sides, and its
+  first piece. Consecutive regions overlap by at most that reach, so nothing is read more than twice.
+  An offset outside of a region reads as the end of the input.
 - Damage the sweep recorded is read around. It costs the search what it holds and nothing beside it,
   and a failing disk is not asked for the same sectors again.
-- Hypotheses are bounded to the held region at both ends. An offset outside it reads as
-  end-of-input, so a hypothesis that reaches past what was held fails rather than being answered
-  with anything else.
 
-## Spec: bifragment gap carving
+## Spec: the evidence of the picture
 
-For a candidate with header at `h` and fragmentation point at `h + k`:
+Says how much more likely some data is as the continuation of a photograph than as anything else. It
+is what tells two photographs of one camera apart, and what notices that a piece has ended.
 
-- The first fragment ends at a block boundary **at or below** `h + k`. The break point is an upper
-  bound on the splice, not the splice itself: a wrong continuation frequently parses on for a
-  while past the real boundary, so the nearest few block boundaries below it are all candidates
-  (`MAX_PREFIX_CANDIDATES`). Each gets its own share of `MAX_HYPOTHESES`, and whatever a share
-  leaves unspent rolls forward; a ceiling consumed entirely by the first splice would leave the
-  rest untried, which is the same as not having them.
-- The second fragment starts at one of the places where a piece can begin, tried in increasing
-  distance from the first: **ahead** of it to `MAX_GAP_BYTES` (an allocator that split a file usually put the
-  remainder just past it), then **behind the header** to the same bound, which is where one lands
-  when the allocator fills a hole it had passed over. A trial fragment always runs forward, so one
-  proposed behind the header can reach back across it; an assembly whose trimmed extents overlap
-  is refused rather than reported, because it describes a layout no allocator produced.
-- The second fragment is offered as running to the end of the searchable region, **not** to a
-  located footer, and the accepted extents are trimmed to the decoder's reported length. Footer
-  enumeration would make the outcome depend on which of a medium's many false `FF D9` hits was
-  tried first.
-- Accept the first hypothesis the oracle above confirms; tier `Reassembled`.
-- Reference: Garfinkel, "Carving contiguous and fragmented files with fast object validation",
-  DFRWS 2007.
+- **A window** is eight MCUs in a row. Its level is the mean of its brightness and of its two colours.
+  Its first line of pixels has a level as well, computed from the coefficients that act on it.
+- **Two things foretell a window.** The thumbnail in the header shows the level of all of it. The row
+  above shows its first line, by its own last line, and how that changes from one MCU to the next.
+  - Which part of the frame the thumbnail shows, and how its tones differ from those of the picture,
+    is fitted to what is known of the photograph. One without colour is not used.
+  - **The thumbnail is held to what the rows say is one picture.** It has to tell enough of that before
+    it speaks against it for the first time. One of another picture often shows the same sky and then
+    none of the rest, and one of a page of text shows next to nothing. Without this, both would end
+    their photographs after a few rows.
+  - The row above is that of the photograph. In the first row behind a join it lies in front of it.
+- **The data foretells itself as well**: by the window before, by its own row above, by its mean, by
+  the level it rests on, and by black and white. A wall goes on like a wall wherever it comes from.
+- **The evidence is the logarithm of the ratio of both likelihoods, summed over the windows.** Only
+  what the photograph foretells better than the data itself does speaks for it. In the
+  photograph's own data it rises, and in any other it falls.
+- Every likelihood is a Student's t distribution of two degrees of freedom, because pictures have
+  edges. How far off each source is as a rule is learned along the way.
+- **What is finer than a source can see is nothing against the photograph.** A wall that rests on one
+  level foretells itself more finely than a thumbnail does. So the likelihood by the thumbnail or the
+  row is raised by as much as that of the data itself falls when it is blurred as much.
+- Where a decoder is let in without what came before, levels are right but for a constant. The
+  evidence of an index is computed without it, and that of a decode with it.
+- **Measured** on whole photographs of 97 cameras: within one, the evidence falls by more than `FALL`
+  in 3 of 95. By the rows alone the end of a piece is noticed within 512 MCUs in 99 of 100 cases, and
+  placed to 64 of them.
+- References: Pal, Sencar & Memon, DFRWS 2008, who judge a join by sequential hypothesis testing;
+  Uzun & Sencar, IEEE TIFS 10(8), 2015.
 
-## Spec: graph reassembly (PUP)
+## Spec: the index of a medium
 
-For candidates with > 2 fragments:
+Holds what every place of the leftovers says as data of one coding, in a thirteenth of its bytes.
 
-- Nodes: the places where a piece can begin. Edge weight between extents = decoder continuation
-  success (hard gate) + pixel-row boundary smoothness (sum of absolute luminance differences
-  across the stitch row; lower is better).
-- Parallel Unique Path: grow the best path per header greedily, all headers in parallel, each
-  extent assignable to one path (matching Pal/Sencar/Memon's SmartCarver reassembly).
-- **Candidates are offered nearest-first, from the end of the path so far, within
-  `SEARCH_RADIUS_BYTES`.** A file's next fragment lies near its last one — the allocator split it
-  because no single run was long enough and took the nearest runs it had — so distance from the
-  path end is the prior. Sweeping the candidate list in medium order instead spends the whole
-  ceiling on whatever sits lowest on the disk, which for a header late on a terabyte is never the
-  continuation; the list is kept in medium order so the nearest is a binary search and the two
-  sides are walked outwards together.
-- The walk starts from **every** splice `MAX_PREFIX_CANDIDATES` allows, as the gap search does,
-  and keeps the smoothest assembly across all of them. Starting only from the block boundary
-  nearest the break cannot reach a file whose real splice is further below it.
-- A fragment committed to a path is trimmed to the bytes the decoder actually consumed from it.
-  Left at the full length it was offered, it would swallow the rest of the medium and no further
-  fragment could be reached, so every file would appear to have two pieces.
-- The walk does **not** stop at the first assembly that decodes: a shorter, wrong path often
-  decodes, so every completion is scored and the smoothest is kept.
-- **The walk reconsiders its steps, up to `MAX_BRANCHING_FRAGMENTS`.** Committing only the
-  furthest-reaching candidate and never looking back loses a path whenever that candidate is not
-  the true continuation, which at three fragments happens often enough to cost most of them. Each
-  step instead keeps the `MAX_BRANCH` furthest-reaching and tries each in turn, depth first, under
-  the one shared hypothesis ceiling.
-- **How deep it may reconsider is settled by measurement.** Against planted ground truth, four costs
-  three times the hypotheses of three and recovers nothing more. So the bound is three: past it the
-  walk commits its best candidate and does not look back.
-- **How wide it may reconsider is measured at camera frame sizes.** On 640x480 frames three
-  continuations per step suffice. On camera frames the file's own later fragments crowd the true
-  continuation out of the best three, and recovery falls to 62% at three fragments and 25% at four;
-  neither a larger budget nor the seam check changes that. **The width is five**, which recovers 87%
-  of both with nothing fabricated. It costs about two and a half times the hypotheses, and those are
-  what the wall-clock budget rations. A derivation of this constant states the frame it was measured at.
-- Progress and offsets inside a path are measured in the **assembled** stream, which is a
-  different coordinate system from the medium once a path has more than one fragment.
+- **A coding** is the sampling factors, the Huffman tables of each component and the restart interval.
+  The quantizers are not part of it: the index keeps numbers before they are multiplied, so one
+  reading serves the photographs of every camera with these tables.
+- **A decoder is let in at the first byte of each run and after each fault.** It is in step with the
+  data after 100 bytes in half of the cases, and after 640 in 99 of 100 (Klein & Wiseman, 2003). What
+  it goes through without a fault is a **strand**.
+- Of a strand the index keeps the level of each window and of its first line, whether an image ends
+  with it, and **how many MCUs lie before each sector**. A piece begins at a sector wherever its
+  volume does, and what lies in front of it can have far more units to a byte.
+- A strand ends at the first restart marker, behind which levels do not go on. It still says how many
+  units lie before that.
+- **To propose**, every place of the grid is held against the photograph by its first windows. The best
+  sixty-fourth of them, and all at which the image ends with as many units as are missing, are held
+  against it by the evidence of 640 units. From that goes the logarithm of how many places lie nearer:
+  an allocator that finds no room goes on nearby.
+- A place in front of the end of an image is proposed up to the last bytes of it. Where fewer units are
+  left than a window has, their number alone speaks for it.
+- **Bounds**: `MAX_INDEX_BYTES` for all strands, and `STRETCH_BYTES` for what one stretch of the medium
+  says. When there is more, the manifest says so.
+- **Measured** among 343,000 places: the right one is the best in 98 of 100 cases.
 
-### Spec: restart markers as re-entry points
+## Spec: the pixels at a join
 
-A JPEG restart marker resets the DC predictors and carries a three-bit counter, so a fragment
-beginning after one is decodable without the fragment before it, and which marker it is constrains
-where in the picture it belongs (Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE TIFS
-10(8), 2015). Whether a frame carries them is the encoder's choice, not the medium's.
+Two shots of one scene, taken a moment apart, have the same tones in nearly the same places, and the
+evidence takes one for the other. But no hand holds a camera still to the pixel.
 
-- **The prevalence is measured before anything rests on it.** Every broken candidate records the
-  restart interval its frame declared, the manifest carries it per candidate, and a run reports how
-  many of its fragmented candidates declare one. That fraction is the **ceiling** on any technique
-  resting on restart markers: a medium whose frames carry none cannot be helped by one, however good
-  it is.
-- **Where a frame has them, the decoder alone collects what they are worth.** It refuses a stream
-  whose next marker is not the one it expects, so a wrong splice ends at the next interval instead of
-  decoding on through whatever followed it. On the same layouts and samples, restart markers take
-  the recovery of four fragments from 87% to complete, and the bytes decoded from 2370 MiB to 86.
-- **Nothing further is built on them until the prevalence is known for a real medium.** A pruning
-  rule that reaches an unmeasured fraction of the queue is surface with an unknown consumer
-  (`A-NO-SPECULATIVE-SURFACE`), and what is left to gain is a fifteenth of what a search spends.
-- The technique itself, when it is built: a candidate block whose first `RSTn` is not the index the
-  path's decoder expects next cannot be its continuation and is refused without decoding; and with
-  the interval known, a fragment's restart phase gives its position in the frame modulo eight
-  intervals. Neither raises the tier — an assembly reached this way is still `Reassembled`, because
-  the marker constrains where a fragment fits and does not prove the fragment is this file's.
-- `carve/graft.rs` enters an orphaned run at one. The search does not use them.
+- The photograph is decoded up to behind the join. Its first row of units there is looked at in
+  windows of `WINDOW` pixels, along the line where it touches the units above. The unit that goes
+  across the join and the one behind it are left out, as they are garbled in any join but the right
+  one.
+- **How much of a line the one above it foretells** is the square of their correlation. What that
+  leaves open is held against the least that is left open around there: by `NEAR` lines above and below,
+  and by the lines where the rows of units above and below meet their neighbours. So a join says nothing
+  where the picture changes at every line, nor in a sky that is all grain.
+- The logarithm of the ratio, summed over the windows, is what the pixels say against the join
+  (`torn`). It is less than nothing where the picture goes on. A join with more than `TORN` is refused.
+- Three lines on each side are the fewest that do: a video camera draws its lines in pairs, and only the
+  third is of another.
+- **Measured** at the 38,900 places where a cluster ends in photographs of 97 cameras: none says more
+  than 5 against itself, and 99 in 100 say 30 for themselves (`SEAMLESS`). Of 212 joins between shots
+  that lie 0.2% to 2% of the picture apart, and that the evidence would take, 94 in 100 are refused,
+  and three say 30 for themselves. The fewer units lie behind a join, the more pass: 5 in 100 with 80,
+  and 16 with 40.
+- **A photograph that is whole as it lies is asked the same at every end of a cluster in it.** The pixels
+  refuse the joins between two photographs in 97 of 100, in 95 between shots that lie 0.2% to 2% of the
+  picture apart, and in 73 when these lie 0 to 4 pixels of 2,048 apart.
+  - One whose levels leave what a picture has is two photographs whatever the pixels say. Of the whole
+    ones measured none does.
+  - **They prove nothing.** They say so of 89 among 1,728 whole photographs as well. So this is a doubt
+    that only a search settles ("a photograph in pieces"). The image is reported as it lies, and among
+    the fragmentation points too, with the place where its pixels say most.
+- Reference: Memon & Pal, IEEE TIP 15(2), 2006, who compare the pixels on both sides of a join. A dark
+  or a plain picture differs little anywhere, so here the lines around the join say what is little.
 
-### The seam check
+## Spec: a photograph in pieces
 
-Deciding that bytes *decode* is not deciding that they *belong together*. Two photographs from
-one camera share Huffman tables, so a splice from one scan into the other decodes cleanly to the
-required MCU count — the entropy decoder cannot separate them, and a photo library is the modal
-medium for this tool. What separates them is the picture at the splice:
+Joins the pieces of one photograph, at any distance and in any order.
 
-- **A join shows along a line with a step in it.** The entropy decoder reports which MCU it was on
-  when it crossed the fragment boundary. The MCUs behind it run to the end of their row and fill the
-  rows below. So the line runs along the top of that row from the MCU's column on, and one row of
-  MCUs further down before it. Along a single pixel row, a join late in a row of MCUs would show in
-  few columns and be averaged away.
-- The difference across a line is the **trimmed mean** of its columns' absolute luminance
-  differences, over the middle half. Mean and median both fail here, in opposite directions: an
-  edge in the picture raises a few columns a lot, a splice raises every column a little, and a mean
-  cannot tell those apart while a bare median is too coarse to resolve a low-contrast frame.
-  Trimming discards the tail an edge lives in and keeps the middle a splice moves.
-- That difference is compared with the median over the same line moved to the **eight nearest block
-  boundaries**. Nearest, because a picture is not equally sharp everywhere: a splice in a clear sky
-  is a small step, and a row of leaves a large one. Block boundaries, because JPEG quantizes each
-  8x8 block on its own, so a row there is sharper than one inside a block, by a factor that follows
-  the encoder's quality setting and was measured to range over 7x.
-- So normalized, a picture without a join measures about `1.0` whatever its content and quantization.
-  Above `MAX_SEAM_RATIO` the assembly is refused, as is one that cannot be judged: a join with fewer
-  than `MIN_COLUMNS_COMPARED` columns to look along, or with nothing but flat picture around it.
-  Refusing beats guessing.
-- **What it cannot tell.** Two pictures that are alike where they meet pass for one. Between pictures
-  of one encoder setting that is up to 3.5% of the wrong joins, and 7% when both pieces are of one
-  picture. The decoder has to take such an assembly first, to its very last MCU.
-- **The layout is checked as well as the picture**, because the two failures are different. Two
-  extents that meet on the medium were one free run when the file was written, and an allocator
-  fills a run forwards — so a run split across an assembly must keep its pieces in run order and
-  together. An assembly built from the right blocks in the wrong order satisfies the decoder (the
-  bytes decode) and satisfies the picture (JPEG's differential DC coding leaves no step at the
-  join); it fails only here.
-- Outputs tier `Reassembled`, with every extent recorded per `A-PROVENANCE`.
-- References: Pal & Memon, IEEE SPM 2009; Pal, Sencar & Memon, DFRWS 2008; Uzun & Sencar 2015.
+1. **The first piece is decoded on past its end**, until the decoder fails or the evidence falls by
+   more than `FALL`. Up to `MOST` ends of clusters near there are taken for its end.
+   - A piece has at least one cluster, and all of its first one is the photograph's, or nothing of
+     the piece is. So a fall within one cluster is something in the picture when the cluster begins as
+     the photograph's, and evidence for a place counts from the end of its first cluster.
+   - **No piece ends where the data goes on by itself**, whatever photograph it is of. The row above says
+     so of 998 in 1,000 clusters within a photograph, and of fewer than 6 in a million that begin with
+     anything else.
+2. **At each end the index proposes places.** The best are decoded, 512 units of each, and of those the
+   best four for 4,096. A place is **worth** what it tells more than going on where the data does. It is
+   taken from `WORTH_TAKING` on, unless the pixels refuse it.
+   - When an image ends there with the last unit of the photograph, that tells as well: the logarithm
+     of its number of units, since one end in so many does by chance.
+   - **Of a last piece within one block the picture tells little**, and most files end with one of a few
+     hundred bytes to a few thousand. So the pixels count for it as well, `MOST_BY_PIXELS` at the most.
+     `SURE_BY_ROWS` is enough for it then, with a thumbnail too: little speaks for a wrong one either.
+3. **The same is asked of the piece that begins there**, until `EOI` follows the last unit.
+   - **A photograph can turn out to have gone wrong**: its last piece shows it up to the end, and an
+     image ends there too soon, or there are all units and no end, or the levels leave what a picture has
+     while the data goes on. Then that piece is another part of the photograph, or another shot of the
+     scene.
+   - **Unless only its last cluster is something else's.** The row above says so when it tells less than
+     nothing for the units behind the cluster before that. Of 4,500 ends of the piece's own 7 told
+     that little, and of 3,200 of other images none told `WORTH_WEIGHING`. Then nothing is taken back.
+   - **It went wrong where its pixels say most against going on**, when they do, at the end of a cluster
+     in any of the pieces: the other shot can lie in pieces as well, and those join each other as they
+     should. The photograph ends there, or in front of that where its evidence fell before, and the
+     search goes on from that end.
+   - Otherwise it did at the join that is worth least. That one is taken back with all behind it, and
+     its place is not proposed there again. One across which the pixels go on (`SEAMLESS`) is taken
+     back only when the row above told `WORTH_WEIGHING`: in a plain sky another shot goes on as well.
+   - **One that has all its units and its end is asked the same**, as a photograph is that is whole as it
+     lies. When its pixels are torn it ends there, and the search goes on. If that comes to nothing
+     better, the photograph is what it was.
+4. **A fall that nothing goes on behind is passed**, a row further on. It is noted unless what follows
+   makes up for it. Less than a row never does, because the decoder fails there where a piece has ended.
+5. **What stands.** A join does when the picture tells `SURE` for it, or `SURE_BY_ROWS` without a
+   thumbnail, and `CLEAR` more than any other place with other data does.
+   - The right number of units speaks for all pieces together. It makes up for what the picture lacks,
+     as long as all that is lacking is no more than its logarithm.
+   - **Without that number the pixels have to speak for a join** (`SEAMLESS`). Another shot of the scene
+     tells as much by its tones, and where the pixels say nothing nobody does.
+   - **When two places tell as much, neither is taken.** The photograph ends there, and the record
+     states both (`may_go_on_at`). The number of units does not choose either, when the photograph has
+     the right one by way of both.
+   - A join that does not stand does not say either where the piece before it ends. That goes as far as
+     it shows itself.
+   - Two places with the same data are two copies, and no such case.
+6. A photograph all of whose joins stand, with its last unit and its end, is decoded once more from
+   its first byte. Then it is `Reassembled`.
+7. **Of any other the part up to the first join or fall that does not stand is reported**, as
+   `PartialOrThumbnail`. It ends with a cluster: the last of which the beginning is proven to be the
+   photograph's. The decoder does not say where it ends, because it goes on in what follows.
 
-### Measured recovery, and where the search stops
+**Several photographs** want the same places. Each is put together as if it were alone. Where two whole
+ones share bytes, the one whose weakest join is stronger has them. The others are put together again
+without, up to `MAX_ROUNDS` times, and so is one that could not choose between two places of which one
+has an owner now. Of the parts of two that are not whole, the one with the stronger joins has what both
+came to, and the other ends in front of it. What comes out does not depend on the number of threads.
+
+**A photograph that is whole as it lies and whose pixels are torn** is one of them. Something spoke
+against it, so any other with a claim to its bytes comes before it. When the search finds what goes on
+where it breaks, or what its second half belongs to, it is what that says. Otherwise it stays whole, as
+`ContiguousCarve`, and so it does when the time runs out before it is searched for.
+
+**An image inside another header.** Two headers can lead to the same data. The outer one is the
+photograph's, unless only the thumbnail of the inner one shows the picture: then the outer one broke off
+in front of it.
+
+**A file of today in pieces** is not searched for. Its volume says where they lie, and it is recovered
+from that as `FsMetadata`.
+
+**Restart markers** need nothing of their own. The decoder refuses a marker that is not the next one,
+and behind one the evidence goes on with the levels as they are. Of 97 cameras 14 write them.
+
+**What does not come back.** A photograph whose header is broken off as well: the segment that breaks
+off is no data, and nothing here looks for the rest of it. One that has nothing but a flat area behind a
+join and no right number of units. Of two places that tell as much, both. Of a picture of text or of a
+screen, more than its beginning: its rows do not go on from each other. And some whose last cluster lies
+apart from all the rest, the more the less that cluster holds:
+
+| Bytes of the photograph in its last cluster | Whole again |
+| --- | --- |
+| under 256 | 1 of 81 |
+| 256 to 511 | 57 of 90 |
+| 512 to 1,023 | 256 of 306 |
+| 1,024 to 1,535 | 209 of 225 |
+| 1,536 and more | 1,514 of 1,539 |
+
+**What cannot be told.** Each of these takes two shots of one scene:
+
+- Two that hardly moved, or are cut where the picture is plain, and that have as many units in front of
+  the cut. One can then be whole with the end of the other. Of 1,200 photographs that lie 0 to 4 pixels
+  of 2,048 apart from another one that was cut as well, that is one.
+- The first half of one right in front of the second half of the other, with as many units, where the
+  pixels do not tell or where what belongs there is gone. The validation takes both for one file. That
+  is so of two photographs of different scenes as well, once in so many as they have units. When that
+  second half lies in pieces, the search joins them to it: of 240 first pieces whose own rest was gone,
+  with another shot right behind them from the same place of the picture on, 3 came out whole.
+- The first piece of one right in front of the other's data, where the picture is plain. The number of
+  units says that something is wrong, and the pixels do not say where. What is reported goes as far as it
+  decodes, and holds bytes of both. It is never whole.
+
+- Reference: Pal & Memon, IEEE SPM 2009, for the graph of pieces that this searches one edge at a time.
+
+### Measured recovery
 
 Recovery rates are measured per fragmentation pattern against planted ground truth, and the suite
 holds two different things:
 
 - **Zero fabrication is absolute.** Every reported reassembly must be byte-identical to what was
-  planted. A tool that recovers more by occasionally assembling bytes that were never a file is
-  worse than one that recovers less, because an examiner cannot tell the two apart.
+  planted, and every part of one a run of its bytes, read from where they were planted. A tool that
+  recovers more by occasionally assembling bytes that were never a file is worse than one that recovers
+  less, because an examiner cannot tell the two apart.
 - **The rate is measured, not assumed**, and held to a recorded floor so a regression fails.
 
-The suite includes a **competing photograph from the same encoder** between the fragments, which
-is the condition that defeats an entropy-only oracle; a suite that plants one image in noise does
-not test the guarantee it asserts.
+`crates/argos_engine/tests/recovery_rate.rs` prints the rates, over eight photographs from the same
+encoder on one medium for each pattern: two, three and four pieces, near and 192 MiB apart, in any
+order, with a piece of another photograph right behind a break, and on a volume that begins at sector 63.
+All of them come back. Of those whose middle or end was written over, all give back their beginning.
 
-`crates/argos_engine/tests/recovery_rate.rs` prints the rates. Over eight photographs of camera size
-for each pattern: two fragments come back every time, across a small or a large gap, forwards or
-backwards, and with a competing photograph between them; three and four come back in seven of eight,
-and four with restart markers every time. Nothing is fabricated.
+On 180 photographs, 68 of them each of a camera of its own and 40 two by two of one scene, and on 69 of
+them without their thumbnail, each cut at random three times over, in a volume that begins at sector 63:
 
-What does not come back is a choice as well as a limit: the seam check refuses when it cannot judge,
-and past three fragments the walk does not look back, because reconsidering deeper costs hypotheses
-and finds nothing more. A rate is the evidence for how far the search may go.
+| Pieces | How they lie | Whole again |
+| --- | --- | --- |
+| two | near, in the wrong order, 200 MiB apart, or all photographs mixed | 2,968 of 2,988 |
+| three | near, or mixed | 1,458 of 1,494 |
+| four | near, or mixed | 1,449 of 1,494 |
+| two or three, the last of a cluster at the most | the last one apart from the rest | 2,037 of 2,241 |
+| two or three, of two shots of one scene written in turns | the pieces of both by turns | 480 of 480 |
+
+No piece was put where it does not belong. Of 1,578 photographs whose rest is gone, no part holds a byte
+of another one. Of 1,570 that have the end of another one right behind their first piece as well, one
+part holds some of that, less than 1% of a photograph. One more had as many units as it needs with that
+end by chance: it is reported as it lies, and as broken where the other begins. The parts have 99.5% of
+the beginning that is there, and none has less than 97%.
 
 ## Spec: a PNG in pieces
 

@@ -22,10 +22,14 @@ use reassemble::Broken;
 pub mod blocks;
 pub mod decode;
 pub mod entropy;
+mod evidence;
 pub mod graft;
+pub mod join;
 pub mod jpeg;
 pub mod png;
+mod raster;
 pub mod reassemble;
+pub mod strands;
 
 /// Largest image carved, in bytes. Far above any photograph, so that a corrupt
 /// length or a missing end cannot make a validator walk the whole medium.

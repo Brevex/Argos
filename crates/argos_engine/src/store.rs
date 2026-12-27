@@ -116,6 +116,7 @@ impl Store {
                 coverage: Some(report.coverage.clone()),
                 volumes: report.volumes.clone(),
                 fragmentation: report.fragmentation.clone(),
+                leftovers: report.leftovers.clone(),
                 lost_files: report.lost_files.clone(),
                 ..Manifest::default()
             },

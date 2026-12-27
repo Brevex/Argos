@@ -2197,9 +2197,112 @@ fn a_picture_that_did_not_go_on_as_assumed_is_put_together() {
     let [found] = &*artifacts else {
         panic!("{artifacts:?}")
     };
-    assert_eq!(found.bytes, photo.plan.content);
+    assert!(
+        found.bytes == photo.plan.content,
+        "{found:?} of {:?}",
+        photo.plan.parts
+    );
     assert_eq!(found.finding.confidence, Confidence::Reassembled);
     assert_eq!(found.finding.name.as_deref(), Some("a photograph.jpg"));
+}
+
+/// Its volume says where the pieces lie, so nobody has to look for them, and none
+/// of them is offered to another photograph.
+#[test]
+fn a_file_of_today_in_pieces_comes_back_from_what_its_volume_says() {
+    let cluster = volumes::NTFS_CLUSTER;
+    let photo = images::Camera::COMPACT.picture(320, 240, "2019:01:02 03:04:05", 0x51ED);
+    let first = photo.len() / 2 / cluster * cluster;
+    let runs = [(300 * cluster, first), (40 * cluster, photo.len() - first)];
+    let file = volumes::FilePlan::fragmented("today.jpg", &runs).with_content(photo.clone());
+    let mut volume = volumes::NtfsVolume::new(32 * CHUNK);
+    let record = volume.hold(volumes::NtfsRecord::live("today.jpg"), &file);
+    volume.add(record);
+
+    let (artifacts, report) = scan(&volume.into_bytes());
+
+    let whole = artifacts.iter().filter(|one| one.finding.parent.is_none());
+    let [found] = whole.collect::<Vec<_>>()[..] else {
+        panic!("{artifacts:?}");
+    };
+    assert!(found.bytes == photo, "{found:?}");
+    assert_eq!(found.finding.confidence, Confidence::FsMetadata);
+    assert_eq!(found.finding.name.as_deref(), Some("today.jpg"));
+    assert_eq!(report.coverage.reassembly_attempted, 0);
+    assert_eq!(report.lost_files, []);
+}
+
+/// The manifest says where pieces can still lie, so that a later search does not
+/// have to read all of the medium for them.
+#[test]
+fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photo = |seed| images::Camera::COMPACT.picture(640, 480, "2008:07:12 15:30:00", seed);
+    let (torn, other) = (photo(1), photo(2));
+    let half = torn.len() / 2 / BLOCK * BLOCK;
+    let (header, rest, orphan) = (4 * BLOCK, 100 * BLOCK, 200 * BLOCK);
+    let image = images::Disk::noisy(300 * BLOCK, 0x51ED_0AAD)
+        .with(header, &torn[..half])
+        .with(rest, &torn[half..])
+        .with(orphan, &other[8 * BLOCK..])
+        .into_bytes();
+    let scan_for = |stages: Stages| {
+        let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+        let (_, report) = scan_with(&image, builder.stages(stages).build().expect("valid"));
+        let left = report.leftovers.expect("a medium was swept");
+        left.into_iter().collect::<Spans>()
+    };
+    let has = |left: &Spans, at: usize| left.has((at + BLOCK) as u64);
+
+    let searched = scan_for(Stages::default());
+    assert!(
+        !has(&searched, header) && !has(&searched, rest),
+        "it is whole"
+    );
+    assert!(has(&searched, orphan));
+    let not_searched = scan_for(Stages {
+        reassembly: false,
+        ..Stages::default()
+    });
+    for at in [rest, orphan] {
+        assert!(has(&not_searched, at), "{at}");
+    }
+}
+
+/// Nothing says which of two places a photograph goes on at, so the record names
+/// both. When one of them turns out to be somebody's, it is the other.
+#[test]
+fn a_photograph_that_may_go_on_at_two_places_says_so() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let torn = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_1015);
+    let half = torn.len() / 2 / BLOCK * BLOCK;
+    let other = images::a_little_off(&torn, half + 100..torn.len());
+    let (header, one, two) = (4 * BLOCK, 100 * BLOCK, 200 * BLOCK);
+    let disk = || {
+        images::Disk::noisy(300 * BLOCK, 0x51ED_0AAE)
+            .with(header, &torn[..half])
+            .with(one, &torn[half..])
+            .with(two, &other[half..])
+    };
+    let of_photograph = |artifacts: Vec<Collected>| {
+        let mut found = artifacts.into_iter();
+        let found = found.find(|artifact| artifact.finding.extents[0].start.get() == header as u64);
+        found.expect("the photograph begins there")
+    };
+
+    let doubtful = of_photograph(scan(&disk().into_bytes()).0);
+    assert_eq!(doubtful.finding.confidence, Confidence::PartialOrThumbnail);
+    assert!(doubtful.bytes == torn[..half], "only its first piece");
+    let mut places = doubtful.finding.may_go_on_at.expect("two places");
+    places.sort_unstable();
+    assert_eq!(places, [one, two].map(|at| ByteOffset::new(at as u64)));
+
+    // The other photograph is there as a whole, so its rest is no place to go on.
+    let whole = disk().with(two - half, &other).into_bytes();
+    let settled = of_photograph(scan(&whole).0);
+    assert_eq!(settled.finding.confidence, Confidence::Reassembled);
+    assert!(settled.bytes == torn, "all of it");
+    assert_eq!(settled.finding.may_go_on_at, None);
 }
 
 /// Windows moves the table to defragment it, and leaves the records where they
@@ -4030,6 +4133,281 @@ fn the_pieces_of_one_picture_are_not_given_to_another_header() {
     assert_eq!(report.coverage.reassembled, 1);
 }
 
+/// The first cluster of one photograph can state a segment that ends where one of
+/// the photograph behind it does. Then both headers lead to the same data, and the
+/// thumbnail says whose it is.
+#[test]
+fn a_photograph_begins_with_the_header_that_shows_it() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photo = |seed| images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", seed);
+    let (lost, torn) = (photo(0x0432_3001), photo(0x0432_3002));
+    // Its EXIF comes first in either, and says how long it is behind its marker.
+    let exif = usize::from(u16::from_be_bytes([torn[4], torn[5]]));
+    let stated = u16::try_from(BLOCK + exif).expect("a segment has room for it");
+    let mut front = lost[..BLOCK].to_vec();
+    front[4..6].copy_from_slice(&stated.to_be_bytes());
+    let half = torn.len() / 2 / BLOCK * BLOCK;
+    let (outer, inner, rest) = (9 * BLOCK, 10 * BLOCK, 100 * BLOCK);
+    let disk = images::Disk::noisy(200 * BLOCK, 0x51ED_0AAF)
+        .with(outer, &front)
+        .with(inner, &torn[..half])
+        .with(rest, &torn[half..])
+        .into_bytes();
+
+    let (artifacts, _) = scan(&disk);
+
+    let begins_at = |at: usize| {
+        let mut found = artifacts.iter();
+        found.find(|artifact| artifact.finding.extents[0].start.get() == at as u64)
+    };
+    let whole = begins_at(inner).expect("the photograph");
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert!(whole.bytes == torn, "all of it and nothing else");
+    assert_eq!(begins_at(outer), None, "it has no data of its own");
+}
+
+/// Two copies of a photograph of which one has gone bad in its first piece want
+/// the same rest. The one that shows itself better has it, wherever the two lie,
+/// and the other takes the next copy of it.
+#[test]
+fn of_two_photographs_with_one_rest_the_surer_has_it() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let sound = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_3003);
+    let half = sound.len() / 2 / BLOCK * BLOCK;
+    let bad = images::a_little_off(&sound, half / 2..half);
+    assert!(bad[half..] == sound[half..], "their rests are one");
+    let (first, second, near, far) = (4 * BLOCK, 60 * BLOCK, 100 * BLOCK, 200 * BLOCK);
+    let disk = images::Disk::noisy(300 * BLOCK, 0x51ED_0AB0)
+        .with(first, &bad[..half])
+        .with(second, &sound[..half])
+        .with(near, &sound[half..]);
+    let begins_at = |artifacts: &[Collected], at: usize| {
+        let mut found = artifacts.iter();
+        let found = found.find(|artifact| artifact.finding.extents[0].start.get() == at as u64);
+        found.expect("a photograph begins there").clone()
+    };
+
+    let (artifacts, _) = scan(&disk.clone().into_bytes());
+    let whole = begins_at(&artifacts, second);
+    assert_eq!(whole.finding.confidence, Confidence::Reassembled);
+    assert!(whole.bytes == sound, "all of the one that is sound");
+    let part = begins_at(&artifacts, first);
+    assert_eq!(part.finding.confidence, Confidence::PartialOrThumbnail);
+    assert!(part.bytes == bad[..half], "its first piece and no more");
+
+    let (artifacts, _) = scan(&disk.with(far, &sound[half..]).into_bytes());
+    for (at, rest, image) in [(second, near, &sound), (first, far, &bad)] {
+        let whole = begins_at(&artifacts, at);
+        assert!(whole.bytes == *image, "{at}");
+        assert_eq!(whole.finding.extents[1].start.get(), rest as u64, "{at}");
+    }
+}
+
+/// Two shots of one scene that were written in turns, each in two pieces and as
+/// close as files are. The first piece of the second and the last of the first
+/// have the right number of units together, so they are an image to every decoder.
+struct InTurns {
+    shots: [Vec<u8>; 2],
+    glued: Vec<u8>,
+    /// Where that begins, and where the piece behind it does.
+    at: usize,
+    last: usize,
+    disk: Vec<u8>,
+}
+
+impl InTurns {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+
+    /// The camera `moved` in between, and both were cut behind `held` blocks.
+    fn of(camera: images::Camera, moved: (usize, usize), held: usize) -> Self {
+        let shot =
+            |moved| camera.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000, moved);
+        let shots = [shot((0, 0)), shot(moved)];
+        let held = held * Self::BLOCK;
+        let pieces = [&shots[0], &shots[1]].map(|shot| shot.split_at(held));
+        let glued = [pieces[1].0, pieces[0].1].concat();
+        let len = glued.len() as u64;
+        let (src, start) = (&mut Cursor::new(&glued), ByteOffset::new(0));
+        let verdict = carve::jpeg::validate(src, start, len, &mut Scratch::new());
+        assert_eq!(verdict.expect("memory"), Verdict::Whole(len));
+
+        let at = 4 * Self::BLOCK + held;
+        let last = (at + glued.len()).next_multiple_of(Self::BLOCK);
+        let disk = images::Disk::noisy(200 * Self::BLOCK, 0x51ED_0AB2)
+            .with(at - held, pieces[0].0)
+            .with(at, &glued)
+            .with(last, pieces[1].1)
+            .into_bytes();
+        Self {
+            shots,
+            glued,
+            at,
+            last,
+            disk,
+        }
+    }
+}
+
+/// Files that are written at the same time lie in turns. What two of them are
+/// together is no photograph, and both come back.
+#[test]
+fn photographs_that_were_written_in_turns_are_not_glued_together() {
+    for (camera, moved, held) in [
+        (images::Camera::COMPACT, (6, 4), 7),
+        (images::Camera::PHONE, (2, 0), 33),
+    ] {
+        let turns = InTurns::of(camera, moved, held);
+        let tier_of = |artifacts: &[Collected], image: &[u8]| {
+            let mut found = artifacts.iter();
+            let found = found.find(|artifact| artifact.bytes == image);
+            found.map(|found| found.finding.confidence)
+        };
+
+        let (artifacts, report) = scan(&turns.disk);
+        for shot in &turns.shots {
+            assert_eq!(tier_of(&artifacts, shot), Some(Confidence::Reassembled));
+        }
+        assert_eq!(tier_of(&artifacts, &turns.glued), None);
+        assert_eq!(report.coverage.reassembled, 2);
+
+        // The second one has lost its end. The first is whole all the same, so
+        // what lay as one has no more than its first piece.
+        let mut disk = turns.disk.clone();
+        disk.truncate(turns.last);
+        let (artifacts, _) = scan(&disk);
+        let [first, second] = &turns.shots;
+        assert_eq!(tier_of(&artifacts, first), Some(Confidence::Reassembled));
+        assert_eq!(tier_of(&artifacts, &turns.glued), None);
+        let part = &second[..held * InTurns::BLOCK];
+        let tier = tier_of(&artifacts, part);
+        assert_eq!(tier, Some(Confidence::PartialOrThumbnail));
+    }
+}
+
+/// The pixels say of a whole photograph now and then that it breaks. So one of
+/// which they do stays what it is until something else goes on there, and the
+/// record says where they do.
+#[test]
+fn a_photograph_whose_pixels_are_torn_is_reported_as_it_lies() {
+    let held = 33;
+    let turns = InTurns::of(images::Camera::PHONE, (2, 0), held);
+    let stages = Stages {
+        reassembly: false,
+        ..Stages::default()
+    };
+    let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+    let not_searched = builder.stages(stages).build().expect("valid");
+    let alone = images::Disk::noisy(200 * InTurns::BLOCK, 0x51ED_0AB3).with(turns.at, &turns.glued);
+    for (disk, config) in [
+        (alone.into_bytes(), config(1)),
+        (turns.disk.clone(), not_searched),
+    ] {
+        let (artifacts, report) = scan_with(&disk, config);
+
+        let mut found = artifacts.iter();
+        let found = found.find(|artifact| artifact.finding.start().get() == turns.at as u64);
+        let found = found.expect("the photograph");
+        assert!(found.bytes == turns.glued, "all of it");
+        assert_eq!(found.finding.confidence, Confidence::ContiguousCarve);
+        // Only the other one is reported by its beginning. And as long as nobody
+        // looked, this one can still be the piece of something.
+        let is_searched = report.coverage.reassembly_attempted > 0;
+        assert_eq!(report.coverage.partial_prefixes, u64::from(!is_searched));
+        let left: Spans = report
+            .leftovers
+            .expect("it was swept")
+            .into_iter()
+            .collect();
+        assert_eq!(left.overlaps(found.finding.extents[0]), !is_searched);
+        let mut broken = report.fragmentation.iter();
+        let broken = broken.find(|broken| broken.header.get() == turns.at as u64);
+        let break_at = broken.expect("it is on record").break_at;
+        assert_eq!(break_at.get(), (turns.at + held * InTurns::BLOCK) as u64);
+    }
+}
+
+/// Cancels the run once reassembly has gone as many steps as it says.
+struct CancelAtStep {
+    session: ScanSession,
+    step: u64,
+}
+
+impl ProgressSink for CancelAtStep {
+    fn emit(&self, event: ScanEvent) {
+        let done = match event {
+            ScanEvent::StageStarted {
+                stage: Stage::Reassembly,
+                ..
+            } => 0,
+            ScanEvent::StageProgress {
+                stage: Stage::Reassembly,
+                done,
+                ..
+            } => done,
+            _ => return,
+        };
+        if done >= self.step {
+            self.session.cancel();
+        }
+    }
+}
+
+/// Wherever a search is stopped, all that was whole before it is reported still:
+/// as it lies, or as what the photographs have of it that it belongs to.
+#[test]
+fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
+    let turns = InTurns::of(images::Camera::COMPACT, (6, 4), 7);
+    let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+    let one = builder.workers(NonZeroUsize::MIN).reassembly_budget(None);
+    let config = one.build().expect("valid");
+    let whole = turns.at as u64..(turns.at + turns.glued.len()) as u64;
+    let mut as_it_lay = Vec::new();
+    for step in 0..=4 {
+        let session = ScanSession::new(config);
+        let cancel = CancelAtStep {
+            session: session.clone(),
+            step,
+        };
+        let medium = Medium::new(views(&turns.disk, 1), turns.disk.len() as u64);
+        let mut sink = Collector::new();
+        let report = session.start(medium.expect("medium"), &mut sink, &cancel);
+        assert_eq!(report.expect("scan").state, RunState::Cancelled, "{step}");
+
+        let extents = sink.artifacts().iter();
+        let extents = extents.flat_map(|artifact| &*artifact.finding.extents);
+        let reported: Spans = extents.copied().collect();
+        let end = reported.first_out(whole.start);
+        assert!(end >= whole.end, "step {step}: {end} of {whole:?}");
+        let mut images = sink.artifacts().iter();
+        let found = images.find(|artifact| artifact.bytes == turns.glued);
+        let tier = found.map(|found| found.finding.confidence);
+        assert!(tier.is_none_or(|tier| tier == Confidence::ContiguousCarve));
+        as_it_lay.push(tier.is_some());
+    }
+    assert!(as_it_lay.contains(&true) && as_it_lay.contains(&false));
+}
+
+/// A row or two at the top of a grey picture is not worth a file, and more is.
+#[test]
+fn a_part_of_a_photograph_is_reported_when_it_shows_something() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photo = images::Camera::COMPACT.picture(1600, 1200, "2008:07:12 15:30:00", 0x0432_3004);
+    let blocks = photo.len() / BLOCK;
+    let part_of = |held: usize| {
+        let disk = images::Disk::noisy(200 * BLOCK, 0x51ED_0AB1)
+            .with(4 * BLOCK, &photo[..held * BLOCK])
+            .into_bytes();
+        let (artifacts, report) = scan(&disk);
+        assert_eq!(report.fragmentation.len(), 1, "it is known in any case");
+        let photographs = artifacts.into_iter();
+        let mut photographs = photographs
+            .filter(|artifact| artifact.finding.extents[0].start.get() == 4 * BLOCK as u64);
+        photographs.next().map(|part| part.bytes.len())
+    };
+    assert_eq!(part_of(blocks / 5), Some(blocks / 5 * BLOCK));
+    assert_eq!(part_of(5), None, "of {blocks} blocks");
+}
+
 #[test]
 fn a_medium_of_noise_costs_reassembly_nothing() {
     // False signatures are the common case on a used disk. None of them
@@ -4336,8 +4714,9 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .sum();
 
     // Bytes read beyond the one sweep, for each byte recovered. Validation
-    // reads every candidate, and the writing once more; with the rest of each
-    // chunk that is 3.4 here. One more pass over the artifacts would exceed 4.
+    // reads the blocks of every candidate, and the writing its bytes once more.
+    // As each of these is smaller than a block, that is 3.6 here. One more pass
+    // over the artifacts would exceed 4.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a read-volume ratio does not need more than f64 precision"

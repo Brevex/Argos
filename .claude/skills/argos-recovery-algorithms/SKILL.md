@@ -1,6 +1,6 @@
 ---
 name: argos-recovery-algorithms
-description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, where a piece can begin, bifragment gap carving, graph reassembly — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
+description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, where a piece can begin, putting photographs and PNGs together from pieces — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
 ---
 
 # Recovery algorithms
@@ -30,8 +30,9 @@ exists only in code drifts, and two agents will implement it two ways.
 | JPEG validation state machine (+ EXIF thumbnails) | D |
 | PNG validation state machine | D |
 | Where a piece of a JPEG can begin | E |
-| Bifragment gap carving | E |
-| Graph reassembly (PUP) + restart-marker orphan decoding | E |
+| Evidence of the picture, index of a medium, pixels at a join, a photograph in pieces | E |
+| A PNG in pieces | E |
+| A known reference (grafting) | by hand |
 | Confidence tiers and finding merge/dedup | F |
 
 When implementing, also invoke `argos-ondisk-parsing` (the parsers these specs need) and

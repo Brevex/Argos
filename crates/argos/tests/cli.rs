@@ -486,15 +486,82 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     };
     refusal(&mut again(&first));
 
+    // An earlier version did not say where the data of photographs is left.
+    let old = case.at("old");
+    std::fs::create_dir(&old).expect("a folder");
+    let mut without = manifest.clone();
+    let fields = without.as_object_mut().expect("an object");
+    let left = fields.remove("leftovers").expect("where to look");
+    assert_ne!(left.as_array().map(Vec::len), Some(0));
+    std::fs::write(old.join("manifest.json"), without.to_string()).expect("room");
+    let mut from_old = argos("reassemble");
+    from_old.arg("--from").arg(&old).arg(case.image());
+    from_old.arg("--out").arg(case.at("from-old"));
+    run(from_old.args(["--min-long-side", "0"]));
+    assert_eq!(read(case.at("from-old/000000.jpg")), photograph);
+
     let second = case.at("second");
     run(&mut again(&second));
     assert_eq!(read(second.join("000000.jpg")), photograph);
+
+    // What came back is not looked for again.
+    let mut third = argos("reassemble");
+    third.arg("--from").arg(&second).arg(case.image());
+    third.arg("--out").arg(case.at("third"));
+    run(third.args(["--min-long-side", "0"]));
+    let third = manifest_of(&case.at("third"));
+    assert_eq!(artifacts(&third).len(), 0);
+    assert_eq!(third["coverage"]["reassembly_attempted"], 0);
+    assert_eq!(third["coverage"]["reassembly_skipped_known"], 1);
+
     let manifest = manifest_of(&second);
     assert_eq!(manifest["coverage"]["bytes_swept"], 0);
     assert_eq!(manifest["coverage"]["balance"], Value::Null);
     let record = &artifacts(&manifest)[0];
     assert_eq!(record["confidence"], "reassembled");
     assert_eq!(record["extents"].as_array().map(Vec::len), Some(2));
+}
+
+/// Two shots of a scene that were written in turns lie so that the middle two of
+/// their four pieces are an image to every decoder. A scan that searched for
+/// nothing has them as that, and says that its pixels are torn.
+#[test]
+fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
+    let shots = [(0, 0), (2, 0)].map(|moved| {
+        Camera::PHONE.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000, moved)
+    });
+    let held = 33 * BLOCK;
+    let [(first, rest), (second, last)] = shots.each_ref().map(|shot| shot.split_at(held));
+    let glued = [second, rest].concat();
+    let (begins, at) = (4 * BLOCK, 4 * BLOCK + held);
+    let behind = (at + glued.len()).next_multiple_of(BLOCK);
+    let alone = Disk::noisy(200 * BLOCK, 0x5EED_0010).with(at, &glued);
+    let in_turns = alone.clone().with(begins, first).with(behind, last);
+
+    let found_later = |disk: Disk| {
+        let case = Case::of(disk);
+        run(case.scan("first").arg("--no-reassemble"));
+        let manifest = manifest_of(&case.at("first"));
+        let whole = artifacts(&manifest).iter();
+        let whole = whole.filter(|found| found["confidence"] == "contiguous-carve");
+        let lengths: Vec<_> = whole.map(|found| found["length"].as_u64()).collect();
+        assert_eq!(lengths, [Some(glued.len() as u64)]);
+
+        let mut again = argos("reassemble");
+        again.arg("--from").arg(case.at("first")).arg(case.image());
+        again.arg("--out").arg(case.at("second"));
+        run(again.args(["--min-long-side", "0"]));
+        let found = manifest_of(&case.at("second"));
+        let names = artifacts(&found).iter().map(|found| found["name"].clone());
+        let names = names.map(|name| name.as_str().expect("it is written").to_owned());
+        let images = names.map(|name| read(case.at("second").join(name)));
+        images.collect::<Vec<_>>()
+    };
+    let mut apart = found_later(in_turns);
+    apart.sort_by_key(|image| *image == shots[1]);
+    assert!(apart == shots, "both of them and nothing else");
+    // Where nothing else goes on, the first session has all there is.
+    assert_eq!(found_later(alone).len(), 0);
 }
 
 /// The scan knew the name of the photograph and had none for these pieces, and

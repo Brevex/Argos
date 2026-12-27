@@ -158,7 +158,7 @@ pub fn validate<R: Read + Seek>(
             let limit = limit.min(scan.settled.get().saturating_add(MAX_PADDING_BYTES));
             find_end(src, scan.settled, limit, restarts, scratch)?
         }
-        ScanStop::Broke => None,
+        ScanStop::Broke | ScanStop::Short | ScanStop::Left => None,
     };
     Ok(match end {
         Some(end) => Verdict::Whole(end.get() - start.get()),

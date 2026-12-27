@@ -16,11 +16,12 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::{Counter, Run, read_exact_at, share_out};
+use super::{Cached, Counter, Run, photographs, read_exact_at, share_out};
 use crate::carve::blocks::{BLOCK_BYTES, Surface};
 use crate::carve::reassemble::Broken;
 use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+use crate::fs::Volume;
 use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Stages, Unit};
@@ -244,14 +245,26 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             .map(Finding::start)
             .collect();
         let damage = self.damage();
-        let workers = self
-            .views
-            .iter_mut()
-            .map(|view| Validator::new(view, &whole, &damage))
+        let (volumes, floor) = (&*self.report.volumes, self.config.min_long_side);
+        let views = self.views.iter_mut();
+        let mut workers: Vec<_> = views
+            .map(|view| Validator {
+                view: Cached::new(view, &damage),
+                whole: &whole,
+                damage: &damage,
+                volumes,
+                floor,
+                scratch: Scratch::new(),
+                found: Vec::new(),
+                broken: Vec::new(),
+                torn: Vec::new(),
+                cut: Vec::new(),
+                rejected: 0,
+            })
             .collect();
-        let workers = share_out(
+        share_out(
             candidates,
-            workers,
+            &mut workers,
             || !self.control.wait_while_paused(self.progress),
             |worker, _, candidate| {
                 worker.validate(*candidate, medium_end);
@@ -260,15 +273,18 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         );
 
         let (mut found, mut broken, mut cut) = (Vec::new(), Vec::new(), Vec::new());
+        let mut torn: Vec<ByteRange> = Vec::new();
         for worker in workers {
             found.extend(worker.found);
             broken.extend(worker.broken);
+            torn.extend(worker.torn);
             cut.extend(worker.cut);
             self.report.rejected_candidates += worker.rejected;
         }
         // The stage after this must not depend on which worker finished first.
         broken.sort_unstable_by_key(|entry: &Broken| (entry.header, entry.break_at));
         self.report.fragmentation = broken;
+        self.torn = torn.into_iter().map(|image| (image.start, image)).collect();
         self.progress.emit(ScanEvent::StageFinished {
             stage: Stage::Validation,
             findings: found.len() as u64,
@@ -282,16 +298,22 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 /// One validating thread: its view of the medium, its working memory and what
 /// it found.
 struct Validator<'a, V> {
-    view: &'a mut V,
+    view: Cached<'a, V>,
     /// Where the images begin that are recovered already.
     whole: &'a HashSet<ByteOffset>,
     /// What the sweep could not read.
     damage: &'a Spans,
+    /// The volumes there are and were, on whose clusters files begin.
+    volumes: &'a [Volume],
+    /// Pixels on the long side of the smallest image that is searched for.
+    floor: u32,
     scratch: Scratch,
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
     /// The images that broke off, for reassembly to look for the rest.
     broken: Vec<Broken>,
+    /// The whole ones that are among them all the same.
+    torn: Vec<ByteRange>,
     /// The images that end at bytes that do not read. What comes next of them
     /// lies there, so nobody looks for it.
     cut: Vec<Broken>,
@@ -299,20 +321,7 @@ struct Validator<'a, V> {
     rejected: u64,
 }
 
-impl<'a, V: Read + Seek> Validator<'a, V> {
-    fn new(view: &'a mut V, whole: &'a HashSet<ByteOffset>, damage: &'a Spans) -> Self {
-        Self {
-            view,
-            whole,
-            damage,
-            scratch: Scratch::new(),
-            found: Vec::new(),
-            broken: Vec::new(),
-            cut: Vec::new(),
-            rejected: 0,
-        }
-    }
-
+impl<V: Read + Seek> Validator<'_, V> {
     /// Validates one candidate. One that breaks off is left for reassembly, and
     /// may still carry a thumbnail.
     fn validate(&mut self, candidate: Candidate, medium_end: u64) {
@@ -326,12 +335,22 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
         if !is_recovered {
             let (verdict, readable) = self.judge(format, start, limit);
             match verdict {
-                Verdict::Whole(length) => self.found.push(Finding::new(
-                    format,
-                    Stage::Carve,
-                    Confidence::ContiguousCarve,
-                    [ByteRange::new(start, length)],
-                )),
+                Verdict::Whole(length) => {
+                    let image = ByteRange::new(start, length);
+                    if format == Format::Jpeg {
+                        let (view, scratch) = (&mut self.view, &mut self.scratch);
+                        let torn =
+                            photographs::torn(view, image, self.volumes, self.floor, scratch);
+                        self.torn.extend(torn.map(|_| image));
+                        self.broken.extend(torn);
+                    }
+                    self.found.push(Finding::new(
+                        format,
+                        Stage::Carve,
+                        Confidence::ContiguousCarve,
+                        [image],
+                    ));
+                }
                 Verdict::Broken(broken)
                     if readable < limit && broken.break_at.get() == readable =>
                 {
@@ -343,7 +362,8 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
             limit = readable;
         }
         if format == Format::Jpeg
-            && let Ok(Some(thumbnail)) = jpeg::thumbnail(self.view, start, limit, &mut self.scratch)
+            && let Ok(Some(thumbnail)) =
+                jpeg::thumbnail(&mut self.view, start, limit, &mut self.scratch)
         {
             self.found.push(Finding {
                 parent: Some(start),
@@ -368,7 +388,7 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
     /// reading since lies behind where the failed read began.
     fn judge(&mut self, format: Format, start: ByteOffset, mut limit: u64) -> (Verdict, u64) {
         loop {
-            match carve::validate(format, self.view, start, limit, &mut self.scratch) {
+            match carve::validate(format, &mut self.view, start, limit, &mut self.scratch) {
                 Ok(verdict) => return (verdict, limit),
                 Err(error) => {
                     let known = self.damage.first_in(start.get());

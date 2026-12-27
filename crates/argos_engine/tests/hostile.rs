@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use argos_engine::carve::blocks::Surface;
 use argos_engine::carve::graft::Reference;
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Free, Limits, Reassembly};
+use argos_engine::carve::join::{self, Ground, Photograph};
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Limits};
+use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::volumes::{
@@ -773,7 +775,6 @@ fn read_pixels(bytes: &[u8]) {
     let declared = decode::dimensions(format, bytes);
     let (width, height) = declared.unwrap_or_default();
     let pixels = u64::from(width) * u64::from(height);
-    let _ = decode::decode_jpeg_luma(bytes);
     if (LARGE..=decode::MAX_RGBA_PIXELS).contains(&pixels) {
         return;
     }
@@ -804,23 +805,16 @@ fn a_sixteen_bit_png_decodes() {
     assert_eq!((image.width(), image.height()), (6, 5));
 }
 
-/// No block is taken for a piece of a scan that a decoder would refuse for its
-/// first marker.
-fn read_block(block: &[u8]) {
-    let image_end = block.windows(2).position(|pair| pair == [0xFF, 0xD9]);
-    let held = &block[..image_end.unwrap_or(block.len())];
-    let is_legal = |pair: &[u8]| pair[0] != 0xFF || matches!(pair[1], 0 | 0xD0..=0xD7 | 0xFF);
-    assert!(held.windows(2).all(is_legal) || !blocks::can_hold_scan(block));
-}
-
-/// What a medium looks like is the same however it was read, and a block of it
-/// is what a look at that block alone says.
+/// What a medium looks like is the same however it was read. A block of it is
+/// what a look at that block alone says, or could be a smooth part of the
+/// picture beside it.
 fn read_surface(medium: &[u8]) {
     const BLOCK: usize = blocks::BLOCK_BYTES;
     // The medium goes on in front of what is given, and not by whole blocks.
     let start = 5 * BLOCK - 700;
     let mut whole = Surface::default();
     whole.scan(medium, ByteOffset::new(start as u64));
+    whole.normalize();
     let mut parts = Surface::default();
     for from in (0..medium.len()).step_by(3 * BLOCK + 512).rev() {
         let end = medium.len().min(from + 4 * BLOCK + 512);
@@ -840,7 +834,11 @@ fn read_surface(medium: &[u8]) {
         let at = 700 + index * BLOCK;
         let mut alone = Surface::default();
         alone.scan(block, START);
-        assert_eq!(has(&whole.jpeg, at), !alone.jpeg.is_empty(), "{at}");
+        if has(&whole.jpeg, at) {
+            assert!(!alone.jpeg.is_empty() || !block.contains(&0xFF), "{at}");
+        } else {
+            assert_eq!(alone.jpeg, [], "{at}");
+        }
         let is_blank = block.iter().all(|byte| *byte == block[0]);
         assert_eq!(has(&whole.blank, at), is_blank, "{at}");
     }
@@ -859,18 +857,6 @@ fn surfaces_of_anything() {
         [[0; 5000], [0xFF; 5000]].concat(),
     ];
     withstands(read_surface, 31, inputs.map(Input::from));
-}
-
-#[test]
-fn blocks_of_anything() {
-    use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
-    let inputs = [
-        photo_jpeg(64, 48, 0x51ED_2A11),
-        noisy_png(32, 32, 0xF00D_BEEF),
-        Disk::noisy(4096, 0x2468_ACE0).into_bytes(),
-        vec![0; 4096],
-    ];
-    withstands(read_block, 7, inputs.map(Input::from));
 }
 
 /// Looks for every signature, then for the rest of whatever breaks.
@@ -909,52 +895,82 @@ fn read_fragments(medium: &[u8]) {
             decoded_end: break_at,
         });
     }
-    let candidates: Vec<ByteOffset> = (0..medium.len() / blocks::BLOCK_BYTES)
-        .map(|index| ByteOffset::new((index * blocks::BLOCK_BYTES) as u64))
-        .collect();
-    let free = Free {
-        candidates: &candidates,
-        spoken_for: &Spans::default(),
-    };
-    for header in broken {
+    for header in &broken {
         let src = &mut Metered::new(medium);
-        let gap = reassemble::bifragment(src, header, free, len, limits, scratch, &|| false);
-        let src = &mut Metered::new(medium);
-        let walk =
-            reassemble::parallel_unique_path(src, header, free, len, limits, scratch, &|| false);
-        let (Ok(gap), Ok(walk)) = (gap, walk) else {
+        let nobody = Spans::default();
+        let found =
+            reassemble::follow_chunks(src, *header, &nobody, len, limits, scratch, &|| false);
+        let Ok(found) = found else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
         };
-        for found in gap.reassembly.iter().chain(&walk.reassembly) {
-            check_reassembly(found, header.format, medium);
+        if let Some(found) = found.reassembly {
+            check_whole(&found.extents, Format::Png, medium);
+        }
+    }
+    let headers = broken.iter().map(|broken| broken.header).collect();
+    read_photographs(medium, &headers);
+}
+
+/// Puts every photograph together that begins at one of `headers`.
+fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let nobody = Spans::default();
+    for &header in headers {
+        let src = &mut Metered::new(medium);
+        let photograph = Photograph::read(src, header, len, Grid::default(), scratch);
+        let Some(photograph) = photograph.expect("read") else {
+            continue;
+        };
+        let (beginning, _) = join::begin(src, &photograph, &nobody, len, scratch);
+        check_once(&[beginning.range], medium);
+        let src = &mut Metered::new(medium);
+        if let Some(broken) = join::torn(src, &photograph, len, scratch) {
+            check_verdict(&Verdict::Broken(broken), header, len);
+        }
+        let mut strands = Strands::default();
+        let src = &mut Metered::new(medium);
+        let read = strands.read(src, photograph.header(), 0..len, len, scratch);
+        read.expect("read");
+        let ground = Ground {
+            strands: &strands,
+            taken: &nobody,
+            medium_len: len,
+        };
+        // It goes back to a few places again and again, for each of its joins.
+        let src = &mut Cursor::new(medium);
+        let (path, _) = join::assemble(src, &photograph, ground, scratch, &|| false);
+        let path = path.expect("nothing stopped it");
+        if path.is_whole {
+            check_whole(&path.extents, Format::Jpeg, medium);
+        } else {
+            check_once(&path.extents, medium);
         }
     }
 }
 
-/// An image put together from pieces takes no byte of the medium twice, and is
-/// a whole image.
-fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
+/// Pieces lie on the medium, and no byte of it is in two of them.
+fn check_once(extents: &[ByteRange], medium: &[u8]) {
     let mut held = vec![false; medium.len()];
-    for extent in &found.extents {
+    for extent in extents {
         let start = usize::try_from(extent.start.get()).expect("an offset");
         let len = usize::try_from(extent.len).expect("a length");
         for held in &mut held[start..][..len] {
-            assert!(!std::mem::replace(held, true), "{found:?}");
+            assert!(!std::mem::replace(held, true), "{extents:?}");
         }
     }
+}
+
+/// The same, and they are a whole image.
+fn check_whole(extents: &[ByteRange], format: Format, medium: &[u8]) {
+    check_once(extents, medium);
+    let total: u64 = extents.iter().map(|extent| extent.len).sum();
     let mut src = Cursor::new(medium);
-    let mut joined = Assembled::new(&mut src, &found.extents);
-    let verdict = carve::validate(
-        format,
-        &mut joined,
-        START,
-        found.length,
-        &mut Scratch::new(),
-    );
+    let mut joined = Assembled::new(&mut src, extents);
+    let verdict = carve::validate(format, &mut joined, START, total, &mut Scratch::new());
     assert!(
-        matches!(verdict, Ok(Verdict::Whole(length)) if length == found.length),
-        "{found:?} is not a whole {format}"
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == total),
+        "{extents:?} is not a whole {format}"
     );
 }
 

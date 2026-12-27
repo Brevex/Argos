@@ -63,12 +63,24 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
     /// Images that break off and no file system could complete, whether or not
-    /// the search that followed did.
+    /// the search that followed did. One is not here when the place where it
+    /// begins has an owner: a file of today, or an image that came back.
+    ///
+    /// A photograph that is among the artifacts as a whole one is here as well
+    /// when its pixels are torn. It can be the halves of two.
     ///
     /// Finding these is what takes a scan its hours. Searching from them again,
     /// with more time or a lower floor, takes minutes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragmentation: Vec<Broken>,
+    /// Where the data of JPEGs lies that nothing has, in the order of the medium:
+    /// the pieces that a later search can still find. When there are too many it
+    /// is the longest.
+    ///
+    /// Absent when the surface was never looked at, and in a manifest of an
+    /// earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftovers: Option<Vec<ByteRange>>,
     /// Pictures and films that a file system had and lost, and that did not come
     /// back under their names, folder by folder. No volume of today has one of
     /// that name and size.
@@ -141,6 +153,10 @@ pub struct Coverage {
     /// Broken images not searched for, because they declare a picture under the
     /// size floor.
     pub reassembly_skipped_small: u64,
+    /// Broken images not searched for, because it is known whose they are: a file
+    /// of today has the place where they begin, or one that came back.
+    #[serde(default)]
+    pub reassembly_skipped_known: u64,
     /// Deletions read from change journals: names and times, never extents.
     pub journal_deletions: u64,
     /// Regions of leftover `FILE` records of which none is known to be of a
@@ -188,8 +204,9 @@ pub struct Balance {
     /// They lie in blocks with one value throughout: never written, or erased.
     pub blank: u64,
     /// They lie in blocks that hold the data of a JPEG, and nothing above has
-    /// them. Films and documents hold such data too, so this may be more than
-    /// is left of pictures. It is hardly less: only flat areas go unnoticed.
+    /// any of the block. Films and documents hold such data too, so this may be
+    /// more than is left of pictures. It is hardly less: only flat areas go
+    /// unnoticed.
     pub orphaned_jpeg: u64,
     /// Anything else.
     pub other: u64,
@@ -201,6 +218,10 @@ pub enum Ceiling {
     /// The time fragment reassembly was given ran out with candidates left.
     #[serde(rename = "reassembly decode budget")]
     ReassemblyBudget,
+    /// The medium holds more data of JPEGs that nothing has than there is room
+    /// for. No piece was looked for in the rest of it.
+    #[serde(rename = "reassembly memory cap")]
+    ReassemblyMemory,
     /// The sweep met more signatures than it keeps candidates for.
     #[serde(rename = "detection cap")]
     Detection,
@@ -343,6 +364,13 @@ pub struct ArtifactRecord {
     pub confidence: Confidence,
     /// Every source extent the artifact was assembled from, in file order.
     pub extents: Box<[ByteRange]>,
+    /// Two source offsets at one of which a photograph goes on that is not whole.
+    ///
+    /// What lies there tells it as surely at the one as at the other. So neither
+    /// was chosen, and nothing of them is in the artifact
+    /// (`A-CONFIDENCE-HONEST`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_go_on_at: Option<[u64; 2]>,
     /// Creation time from filesystem metadata, in seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_unix: Option<i64>,
@@ -453,6 +481,9 @@ impl ArtifactRecord {
             missing_bytes: Some(finding.missing_bytes()).filter(|missing| *missing > 0),
             confidence: finding.confidence,
             extents: finding.extents.clone(),
+            may_go_on_at: finding
+                .may_go_on_at
+                .map(|places| places.map(ByteOffset::get)),
             created_unix: finding.timestamps.created.map(unix_seconds),
             modified_unix: finding.timestamps.modified.map(unix_seconds),
             deleted_unix: finding.timestamps.deleted.map(unix_seconds),

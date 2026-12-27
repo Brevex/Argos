@@ -232,8 +232,15 @@ fn summary(report: &ScanReport) {
     if coverage.ceilings.contains(&Ceiling::ReassemblyBudget) {
         line(
             "budget",
-            "reassembly ran out of its decode budget; candidates were left untried and the medium \
-             may hold more",
+            "reassembly ran out of its time; candidates were left untried and the medium may hold \
+             more",
+        );
+    }
+    if coverage.ceilings.contains(&Ceiling::ReassemblyMemory) {
+        line(
+            "capped",
+            "the medium holds more leftover data of photographs than one search keeps; pieces in \
+             the rest of it were not looked for",
         );
     }
     count(
@@ -369,6 +376,12 @@ fn shortfalls(report: &ScanReport) {
             coverage.reassembly_skipped_small,
             "fragmented candidates declare a picture under the size floor and were not searched; \
              a run with a lower floor searches them",
+        ),
+        (
+            "skipped",
+            coverage.reassembly_skipped_known,
+            "fragmented candidates were not searched, because they lie in files of today or in \
+             images that came back",
         ),
     ] {
         count(label, number, text);

@@ -24,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 use super::Run;
 use super::inventory::Inventory;
 use crate::ScanError;
+use crate::carve::blocks::BLOCK_BYTES;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
@@ -168,12 +169,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let recovered = recovered.runs().map(&mut claim).sum();
         let in_use = self.in_use.runs().map(&mut claim).sum();
 
-        let free = |runs: &[ByteRange]| -> u64 {
+        let free = |runs: &[ByteRange], least: u64| -> u64 {
             let runs = runs.iter().flat_map(|&run| owned.outside(run));
-            runs.map(len).sum()
+            runs.map(len).filter(|len| *len >= least).sum()
         };
-        let blank = free(&surface.blank);
-        let orphaned_jpeg = free(&surface.jpeg).saturating_add(surface.unlisted);
+        let blank = free(&surface.blank, 1);
+        // Less than a block is what lies behind the end of somebody's picture.
+        let orphaned_jpeg = free(&surface.jpeg, BLOCK_BYTES as u64);
+        let orphaned_jpeg = orphaned_jpeg.saturating_add(surface.unlisted);
         let known = [unreadable, recovered, in_use, blank, orphaned_jpeg];
         let known = known.into_iter().fold(0, u64::saturating_add);
         Some(Balance {

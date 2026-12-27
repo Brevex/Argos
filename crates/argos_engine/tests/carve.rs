@@ -6,6 +6,7 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
+use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, Surface};
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
 use argos_engine::carve::reassemble::Broken;
@@ -44,6 +45,57 @@ fn broken_at(bytes: &[u8], start: usize) -> Broken {
         Verdict::Broken(broken) => broken,
         verdict => panic!("it does not break off: {verdict:?}"),
     }
+}
+
+/// A smooth part of a picture can go on for blocks without the byte that data of
+/// a JPEG is known by. Nothing but its place says what such a block is.
+#[test]
+fn a_block_that_could_be_smooth_counts_beside_the_data_of_a_picture() {
+    // How far a smooth part is taken to reach.
+    const REACH: usize = 64;
+    let smooth = |blocks: usize, seed| -> Vec<u8> {
+        let noise = Disk::noisy(blocks * BLOCK, seed).into_bytes();
+        noise.into_iter().map(|byte| byte.min(0xFE)).collect()
+    };
+    let photo = photo_jpeg(1024, 768, 0x51ED_5300);
+    let data = &photo[2 * BLOCK..][..4 * BLOCK];
+    let medium = Disk::noisy(400 * BLOCK, 0x51ED_5302)
+        .with(10 * BLOCK, &smooth(5, 1))
+        .with(100 * BLOCK, &smooth(3, 2))
+        .with(103 * BLOCK, data)
+        .with(107 * BLOCK, &smooth(REACH + 9, 3))
+        .into_bytes();
+    let mut surface = Surface::default();
+    surface.scan(&medium, START);
+    surface.normalize();
+    let [run] = surface.jpeg[..] else {
+        panic!("{:?}", surface.jpeg);
+    };
+    let block = |at: usize| (at * BLOCK) as u64;
+    assert_eq!(
+        (run.start.get(), run.len),
+        (block(100), block(3 + 4 + REACH))
+    );
+}
+
+/// What lies behind the end of an image in its last block is no part of it, and
+/// can look like anything.
+#[test]
+fn the_block_that_an_image_ends_in_holds_data_of_it() {
+    let photo = photo_jpeg(1024, 768, 0x51ED_5301);
+    let last = photo.len() / BLOCK * BLOCK;
+    assert!(photo.len() - last > BLOCK / 4, "enough to tell by");
+    let noise = Disk::noisy(BLOCK, 0x51ED_5303).into_bytes();
+    let holds = |end: &[u8], behind: &[u8]| {
+        let block = [end, &behind[end.len()..]].concat();
+        let mut surface = Surface::default();
+        surface.scan(&block, START);
+        !surface.jpeg.is_empty()
+    };
+    let end = &photo[last..];
+    assert!(holds(end, &[0x00; BLOCK]) && holds(end, &[0xFF; BLOCK]) && holds(end, &noise));
+    // Without the marker it is a block of something else.
+    assert!(!holds(&end[..end.len() - 2], &noise));
 }
 
 /// How far the entropy decoder gets in `bytes`.
@@ -639,12 +691,7 @@ fn a_real_photograph_decodes_every_mcu_it_declares() {
     assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
     assert_eq!(outcome.end.get(), image.len() as u64);
 
-    let begins = |unit| {
-        let seam = outcome.seam_at(unit);
-        (seam.row, seam.column)
-    };
-    assert_eq!(begins(0), (0, 0));
-    assert_eq!(begins(3 * 40 + 7), (3 * 8, 7 * 8));
+    assert_eq!((outcome.mcu_columns, outcome.mcu_rows), (8, 8));
 }
 
 #[test]
@@ -751,17 +798,16 @@ fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
 /// answer for every input and in every field. The recording covers whole
 /// photographs, cut ones, single damaged bytes, one photograph continued by
 /// another and noise behind a real header, through both ways in: a whole scan
-/// and the resumed one a search runs for each hypothesis.
+/// and the one that goes on from a place in the picture, as a search does.
 ///
 /// `UPDATE_GOLDEN=1 cargo test -p argos_engine --test carve` records it again.
 /// That is for a deliberate change of what the decoder reports, never for
 /// making this test pass.
 mod recording {
-    use std::fmt::Write as _;
     use std::io::Cursor;
 
     use argos_engine::carve::Scratch;
-    use argos_engine::carve::entropy::{self, ScanOutcome};
+    use argos_engine::carve::entropy::{self, Header, ScanOutcome};
     use argos_engine::fixture::images::{
         Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
         with_flipped_byte,
@@ -832,8 +878,8 @@ mod recording {
 
     /// Every field by name, so a difference says which one moved.
     fn render(outcome: &ScanOutcome) -> String {
-        let mut line = format!(
-            "decoded={} required={} across={} rows={} {}x{} end={} settled={} stop={:?} seams={}",
+        format!(
+            "decoded={} required={} across={} rows={} {}x{} end={} settled={} stop={:?}",
             outcome.mcus_decoded,
             outcome.mcus_required,
             outcome.mcus_across,
@@ -843,12 +889,7 @@ mod recording {
             outcome.end.get(),
             outcome.settled.get(),
             outcome.stop,
-            outcome.seams,
-        );
-        for mcu in &outcome.seam_mcus[..outcome.seams] {
-            let _ = write!(line, " {mcu}");
-        }
-        line
+        )
     }
 
     fn observe() -> Vec<String> {
@@ -863,38 +904,40 @@ mod recording {
             let whole = entropy::scan(src, START, end, scratch).expect(MEMORY);
             lines.push(format!("{name}\tscan\t{}", render(&whole)));
 
-            // With the splices a reassembly would ask about.
-            let mut splices = vec![end / 4, end / 3, end / 2];
-            splices.retain(|at| *at > 0);
-            let watched = entropy::scan_watching(src, START, end, &splices, scratch).expect(MEMORY);
-            lines.push(format!("{name}\twatched\t{}", render(&watched)));
+            // On from a place in the picture, as a search does behind a join.
+            let header = Header::read(src, START, end, scratch).expect(MEMORY);
+            let Some((header, data)) = header else {
+                lines.push(format!("{name}\tfollow\tnone"));
+                continue;
+            };
+            let held = |at: u64| &image[usize::try_from(at).expect("inside the image")..];
+            let rest = held(data.at());
+            let mut places = Vec::new();
+            let mut sums = 0xCBF2_9CE4_8422_2325_u64;
+            let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
+            let sector = data.at().wrapping_neg() % 512;
+            let all = entropy::follow(src, &header, data.moved(0), sector, len, scratch, |unit| {
+                places.push(unit.behind);
+                for sum in unit.sums {
+                    sums = (sums ^ u64::from(sum.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
+                }
+                true
+            });
+            let all = all.expect(MEMORY);
+            lines.push(format!("{name}\tfollow\t{} sums={sums:016x}", render(&all)));
 
-            for part in [4, 2] {
-                let resumed = entropy::resume_at(src, START, end / part, scratch).expect(MEMORY);
-                let Some(resume) = resumed else {
-                    lines.push(format!("{name}\tresume/{part}\tnone"));
-                    continue;
-                };
-                let from = resume.replay_from().get();
-                lines.push(format!(
-                    "{name}\tresume/{part}\treplay_from={from} decoded={} required={} {:?}",
-                    resume.mcus_decoded(),
-                    resume.mcus_required(),
-                    resume.dimensions(),
-                ));
-
-                let rest = &image[usize::try_from(from).expect("inside the image")..];
-                let (sector, length) = (from.next_multiple_of(512) - from, rest.len() as u64);
-                let rest = &mut Cursor::new(rest);
-                let (continued, _) =
-                    entropy::scan_resumed(&resume, rest, sector, length, scratch).expect(MEMORY);
-                assert_eq!(
-                    (continued.mcus_decoded, continued.stop),
-                    (whole.mcus_decoded, whole.stop),
-                    "{name} goes on from {from} as it would from the start"
-                );
-                lines.push(format!("{name}\tcontinued/{part}\t{}", render(&continued)));
-            }
+            let half = places[places.len() / 2];
+            let rest = held(data.at() + half.at());
+            let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
+            let sector = (data.at() + half.at()).wrapping_neg() % 512;
+            let on = entropy::follow(src, &header, half.moved(0), sector, len, scratch, |_| true);
+            let on = on.expect(MEMORY);
+            assert_eq!(
+                (on.mcus_decoded, on.stop, on.end.get() + half.at()),
+                (all.mcus_decoded, all.stop, all.end.get()),
+                "{name} goes on from unit {} as it would from the start",
+                half.unit()
+            );
         }
         lines
     }

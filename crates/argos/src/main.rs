@@ -29,7 +29,7 @@ use clap::{Args, Parser, Subcommand};
 use mimalloc::MiMalloc;
 
 use crate::console::Status;
-use crate::jobs::{Acquisition, Earlier, Graft, Request, Scan};
+use crate::jobs::{Acquisition, Graft, Request, Scan};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -456,18 +456,14 @@ fn reassemble(
     out: PathBuf,
     settings: &Settings,
 ) -> anyhow::Result<()> {
-    let session = results::read(from)?;
-    let earlier = Earlier {
-        broken: session.fragmentation,
-        lost_files: session.lost_files,
-    };
+    let earlier = results::read(from)?;
     ensure!(
-        !earlier.broken.is_empty(),
+        !earlier.fragmentation.is_empty(),
         "{} records no fragmentation points; it was written by a scan that found none, or by a \
          version of this tool that did not record them",
         from.display()
     );
-    console::resuming(earlier.broken.len());
+    console::resuming(earlier.fragmentation.len());
     let stages = Stages {
         filesystem: false,
         ..Stages::default()

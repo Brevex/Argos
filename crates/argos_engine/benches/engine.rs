@@ -2,18 +2,21 @@
 //!
 //! The whole scan comes first, because it is what a person waits for. Detection
 //! and classification run over every byte of the medium and are timed in bytes
-//! per second. Validation runs once per candidate. Most of that of a JPEG is the
-//! decoding of its data, which runs thousands of times for each one in pieces.
+//! per second. Validation runs once per candidate. What is left of photographs is
+//! read for the index once for each coding, and each photograph in pieces is held
+//! against all of it.
 //! Triage runs once per artifact.
 
 use std::io::Cursor;
 
-use argos_engine::carve::blocks::{self, Surface};
-use argos_engine::carve::reassemble::{self, Free};
-use argos_engine::carve::{self, Detector, Scratch, Verdict};
+use argos_engine::carve::blocks::{BLOCK_BYTES, Surface};
+use argos_engine::carve::join::{self, Ground, Photograph};
+use argos_engine::carve::reassemble::Grid;
+use argos_engine::carve::strands::Strands;
+use argos_engine::carve::{self, Detector, Scratch};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
-use argos_engine::fixture::images::{self, Disk, Slice, noisy_png, photo_jpeg, sample};
+use argos_engine::fixture::images::{Camera, Disk, Slice, noisy_png, photo_jpeg, sample};
 use argos_engine::fs::volumes::{self, Sweep};
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession, triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -91,13 +94,6 @@ fn surface_passes(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("places for a piece", |b| {
-        b.iter(|| {
-            for block in surface.chunks(blocks::BLOCK_BYTES) {
-                std::hint::black_box(blocks::can_hold_scan(block));
-            }
-        });
-    });
     group.finish();
 }
 
@@ -130,58 +126,56 @@ fn validation(c: &mut Criterion) {
     group.finish();
 }
 
-/// The reassembly search, when it finds the rest and when there is none. A scan
-/// meets the second far more often.
-fn reassembly_search(c: &mut Criterion) {
-    let block = blocks::BLOCK_BYTES;
-    let image = photo_jpeg(320, 240, 0x51ED_2A11_0000_0001);
-    let found = images::fragmented(64 * block, &image, &[4 * block, 20 * block], block);
-    // The second fragment is absent, so the search tries all it may.
-    let missing = Disk::noisy(64 * block, 0x1357_9BDF_2468_ACE0)
-        .with(4 * block, &image[..2 * block])
-        .into_bytes();
-    // Every block, as if each could hold the rest.
-    let candidates: Vec<ByteOffset> = (0..64)
-        .map(|index| ByteOffset::new(index * block as u64))
-        .collect();
-    let free = Free {
-        candidates: &candidates,
-        spoken_for: &Spans::default(),
+/// Photographs of one camera that nobody has, in whole blocks, and among them the
+/// two pieces of one more: the first at the start, and the other at the end.
+/// Their tables are the same, so all of it decodes.
+fn crowd() -> (Vec<u8>, ByteOffset) {
+    const OTHERS: u64 = 48;
+    let picture = |seed| Camera::COMPACT.picture(1600, 1200, "2008:07:12 15:30:00", seed);
+    let own = picture(0x51ED_2A11_0000_0001);
+    let (held, rest) = own.split_at(own.len() / 2 / BLOCK_BYTES * BLOCK_BYTES);
+    let mut disk = held.to_vec();
+    for seed in 1..=OTHERS {
+        disk.extend(picture(seed));
+        disk.resize(disk.len().next_multiple_of(BLOCK_BYTES), 0);
+    }
+    disk.extend(rest);
+    (disk, ByteOffset::new(0))
+}
+
+/// Putting photographs together: reading the index, and one search through it.
+fn reassembly(c: &mut Criterion) {
+    let (disk, header) = crowd();
+    let len = disk.len() as u64;
+    let (src, scratch) = (&mut Cursor::new(disk.as_slice()), &mut Scratch::new());
+    let photograph = Photograph::read(src, header, len, Grid::default(), scratch);
+    let photograph = photograph.expect("in-memory read").expect("a photograph");
+    let index = |scratch: &mut Scratch| {
+        let (src, mut strands) = (&mut Cursor::new(disk.as_slice()), Strands::default());
+        let read = strands.read(src, photograph.header(), 0..len, len, scratch);
+        read.expect("in-memory read");
+        strands
     };
 
     let mut group = c.benchmark_group("reassembly");
     group.sample_size(20);
+    group.throughput(Throughput::Bytes(len));
+    group.bench_function("index", |b| b.iter(|| index(scratch)));
 
-    for (name, disk) in [
-        ("gap search, found", &found.disk),
-        ("gap search, exhausted", &missing),
-    ] {
-        group.bench_function(name, |b| {
-            let mut scratch = Scratch::new();
-            b.iter(|| {
-                let mut src = Cursor::new(disk.as_slice());
-                let len = disk.len() as u64;
-                let header = ByteOffset::new(4 * block as u64);
-                let verdict = carve::validate(Format::Jpeg, &mut src, header, len, &mut scratch)
-                    .expect("in-memory read");
-                let Verdict::Broken(broken) = verdict else {
-                    panic!("a photograph in pieces is {verdict:?}");
-                };
-                std::hint::black_box(
-                    reassemble::bifragment(
-                        &mut src,
-                        broken,
-                        free,
-                        len,
-                        reassemble::Limits::default(),
-                        &mut scratch,
-                        &|| false,
-                    )
-                    .expect("in-memory read"),
-                );
-            });
+    let strands = index(scratch);
+    let taken = Spans::default();
+    let ground = Ground {
+        strands: &strands,
+        taken: &taken,
+        medium_len: len,
+    };
+    group.throughput(Throughput::Elements(len / BLOCK_BYTES as u64));
+    group.bench_function("photograph in two pieces", |b| {
+        b.iter(|| {
+            let (path, _) = join::assemble(src, &photograph, ground, scratch, &|| false);
+            assert!(path.is_some_and(|path| path.is_whole));
         });
-    }
+    });
     group.finish();
 }
 
@@ -208,7 +202,7 @@ criterion_group!(
     whole_scan,
     surface_passes,
     validation,
-    reassembly_search,
+    reassembly,
     triage_of_one
 );
 criterion_main!(benches);

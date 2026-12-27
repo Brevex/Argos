@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use argos_engine::carve::Scratch;
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::entropy::{MAX_SEAMS, scan_watching};
+use argos_engine::carve::entropy::{self, Header};
 use argos_engine::finding::{ByteOffset, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{
@@ -79,29 +79,33 @@ impl Photo {
         let bytes = camera.picture(width, height, &taken, seed);
         let pixels = decode_rgba(Format::Jpeg, &bytes).expect("a picture");
 
-        let boundaries: Vec<u64> = (CLUSTER..bytes.len())
-            .step_by(CLUSTER)
-            .map(|at| at as u64)
-            .collect();
         let (src, scratch) = (&mut Cursor::new(&bytes), &mut Scratch::new());
+        let (start, limit) = (ByteOffset::new(0), bytes.len() as u64);
+        let header = Header::read(src, start, limit, scratch);
+        let (header, data) = header
+            .expect("memory has no bad sectors")
+            .expect("a header");
         let mut units = vec![0];
-        let mut last = None;
-        for watched in boundaries.chunks(MAX_SEAMS) {
-            let limit = bytes.len() as u64;
-            let scan = scan_watching(src, ByteOffset::new(0), limit, watched, scratch);
-            let scan = scan.expect("memory has no bad sectors");
-            units.extend(&scan.seam_mcus[..scan.seams]);
-            last = Some(scan);
-        }
-        let scan = last.expect("a picture of several clusters");
-        units.push(scan.mcus_required);
+        let begins = data.at();
+        let rest = &bytes[usize::try_from(begins).expect("inside the picture")..];
+        let (src, from, len) = (&mut Cursor::new(rest), data.moved(0), rest.len() as u64);
+        let whole = entropy::follow(src, &header, from, 0, len, scratch, |unit| {
+            while units.len() as u64 * CLUSTER as u64 <= begins + unit.behind.at() {
+                units.push(unit.behind.unit());
+            }
+            true
+        });
+        let whole = whole.expect("memory has no bad sectors");
+        assert!(whole.is_complete(), "a picture: {whole:?}");
+        units.resize(bytes.len().div_ceil(CLUSTER), header.units());
+        units.push(header.units());
         Self {
             name: format!("IMG_{:04}.JPG", 100 + index),
             bytes,
             pixels,
             units,
-            across: scan.mcus_across,
-            unit: (scan.mcu_columns, scan.mcu_rows),
+            across: header.across(),
+            unit: header.unit_size(),
         }
     }
 

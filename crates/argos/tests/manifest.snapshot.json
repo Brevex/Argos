@@ -202,16 +202,16 @@
       "confidence": "partial-or-thumbnail",
       "extents": [
         {
-          "length": 8329,
+          "length": 8192,
           "offset": 4194304
         }
       ],
       "format": "jpeg",
       "height": 480,
-      "length": 8329,
+      "length": 8192,
       "name": "000008.jpg",
-      "preview": "previews/cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251.jpg",
-      "sha256": "cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251",
+      "preview": "previews/26de0f8c48541557e604ee07263d4875ad0d3af4cde6fed909427df302ed7216.jpg",
+      "sha256": "26de0f8c48541557e604ee07263d4875ad0d3af4cde6fed909427df302ed7216",
       "source_offset": 4194304,
       "stage": "carve",
       "standing": "photograph-sized",
@@ -227,8 +227,8 @@
       "blank": 0,
       "in_use": 0,
       "orphaned_jpeg": 0,
-      "other": 8262923,
-      "recovered": 125685,
+      "other": 8263060,
+      "recovered": 125548,
       "unreadable": 0
     },
     "bytes_swept": 8388608,
@@ -241,15 +241,14 @@
     "reassembled": 2,
     "reassembly_attempted": 3,
     "reassembly_cost": {
-      "exact_bytes": 15040512,
-      "exact_decodes": 3,
-      "hypotheses": 9164,
-      "path_bytes": 5787108,
-      "path_decodes": 420,
-      "pixel_decodes": 2,
-      "pixels": 787200,
-      "probe_bytes": 17051107
+      "exact_bytes": 356395,
+      "exact_decodes": 7,
+      "hypotheses": 67,
+      "path_bytes": 156635,
+      "path_decodes": 9,
+      "probe_bytes": 172321
     },
+    "reassembly_skipped_known": 0,
     "reassembly_skipped_small": 0,
     "residue_census": {
       "image_named": 0,
@@ -305,6 +304,44 @@
       "offset": 4194304,
       "required": 4800,
       "restarts": 0
+    }
+  ],
+  "leftovers": [
+    {
+      "length": 4096,
+      "offset": 2113536
+    },
+    {
+      "length": 4096,
+      "offset": 2617344
+    },
+    {
+      "length": 5641,
+      "offset": 2644471
+    },
+    {
+      "length": 4096,
+      "offset": 3166208
+    },
+    {
+      "length": 4096,
+      "offset": 3665920
+    },
+    {
+      "length": 4096,
+      "offset": 3690496
+    },
+    {
+      "length": 4096,
+      "offset": 3796992
+    },
+    {
+      "length": 3942,
+      "offset": 3825818
+    },
+    {
+      "length": 12288,
+      "offset": 4194304
     }
   ],
   "rejected_candidates": 3,

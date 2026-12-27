@@ -5,7 +5,9 @@
 //! has to derive those facts from the bytes.
 //!
 //! The volumes of today are read first. What they have in use is what a file of
-//! an earlier one cannot have any more.
+//! an earlier one cannot have any more. An image of today that lies in pieces is
+//! reported as well: its header is on the medium like any other, and the search
+//! for the rest of it would take hours for what its volume says at once.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -390,7 +392,8 @@ impl<'a> Claims<'a> {
     }
 
     /// Adds the files that the volume `located` has lost. What one of today still
-    /// has is noted, by its place and by its name.
+    /// has is noted, by its place and by its name, and added when it lies in
+    /// pieces.
     pub(super) fn add_volume<V: Read + Seek>(
         &mut self,
         view: &mut V,
@@ -421,8 +424,26 @@ impl<'a> Claims<'a> {
             self.add(view, files.existing, cluster, fate);
             return;
         }
-        for file in &files.existing {
-            self.inventory.note_today(file);
+        for file in files.existing {
+            self.inventory.note_today(&file);
+            self.add_in_pieces(view, file);
+        }
+    }
+
+    /// Adds a file that a volume of today has in pieces, when it is an image and
+    /// all of it is there. One that is in a single piece is found without its
+    /// volume.
+    fn add_in_pieces<V: Read + Seek>(&mut self, view: &mut V, file: KnownFile) {
+        let [first, _, ..] = file.extents[..] else {
+            return;
+        };
+        if !self.images.are_known_at(first.start) {
+            return;
+        }
+        let image = self.images.at(view, &file.extents);
+        if let Some(image) = image.filter(|image| image.len.is_some()) {
+            let last = None;
+            self.made.push(Claim { file, image, last });
         }
     }
 
