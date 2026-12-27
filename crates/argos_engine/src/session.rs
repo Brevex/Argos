@@ -608,7 +608,8 @@ impl Control {
     pub(crate) fn wait_while_paused(&self, progress: &dyn ProgressSink) -> bool {
         while self.state() == RunState::Paused {
             let mut pauses = lock(&self.pauses);
-            if pauses.since.is_none() {
+            // The pause can have ended while another thread held the lock.
+            if pauses.since.is_none() && self.state() == RunState::Paused {
                 pauses.since = Some(Instant::now());
                 progress.emit(ScanEvent::StateChanged {
                     state: RunState::Paused,
@@ -824,11 +825,11 @@ impl ScanReport {
 mod tests {
     use std::hint;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
 
-    use super::{Control, Discard};
+    use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock};
 
     /// Enough to pass many times through the few nanoseconds between a thread
     /// reading that the run is paused and falling asleep.
@@ -862,6 +863,61 @@ mod tests {
             control.resume();
             let goes_on = woken.recv_timeout(Duration::from_secs(20));
             assert_eq!(goes_on, Ok(true), "round {expected} never woke up");
+        }
+    }
+
+    /// Ends a pause when it is told of it and all threads have come to it.
+    struct Impatient {
+        control: Control,
+        waiting: AtomicU32,
+        told: Mutex<Vec<RunState>>,
+    }
+
+    impl ProgressSink for Impatient {
+        fn emit(&self, event: ScanEvent) {
+            let ScanEvent::StateChanged { state } = event else {
+                return;
+            };
+            lock(&self.told).push(state);
+            if state == RunState::Paused {
+                while self.waiting.load(Ordering::Acquire) < THREADS {
+                    hint::spin_loop();
+                }
+                // Until each of them has seen that the run is paused.
+                thread::sleep(Duration::from_millis(1));
+                self.control.resume();
+            }
+        }
+    }
+
+    /// Threads that stop at the same time.
+    const THREADS: u32 = 4;
+
+    /// The first of the threads that stop says so. When the others come to it, the
+    /// pause that they saw can have ended.
+    #[test]
+    fn a_pause_is_announced_once_however_many_threads_it_stops() {
+        for round in 0..100 {
+            let listener = Impatient {
+                control: Control::default(),
+                waiting: AtomicU32::new(0),
+                told: Mutex::default(),
+            };
+            listener.control.pause();
+            thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        listener.waiting.fetch_add(1, Ordering::AcqRel);
+                        listener.control.wait_while_paused(&listener)
+                    });
+                }
+            });
+            let told = lock(&listener.told);
+            assert_eq!(
+                *told,
+                [RunState::Paused, RunState::Running],
+                "in round {round}"
+            );
         }
     }
 }
