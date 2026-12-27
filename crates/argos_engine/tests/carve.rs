@@ -282,6 +282,33 @@ fn a_header_whose_length_runs_past_the_image_begins_nothing() {
     }
 }
 
+#[test]
+fn a_frame_that_no_decoder_opens_begins_nothing() {
+    let photo = photo_jpeg(64, 48, 0xDECD_0003);
+    let frame = marker(&photo, 0xC0);
+    // Its code, the bits of a sample, and the quantisation table of the first component.
+    let stating = |stated: (u8, u8, u8)| {
+        let mut image = photo.clone();
+        (image[frame + 1], image[frame + 4], image[frame + 12]) = stated;
+        verdict(Format::Jpeg, &image)
+    };
+    let whole = Verdict::Whole(photo.len() as u64);
+    for stated in [(0xC0, 8, 0), (0xC1, 8, 0), (0xC1, 12, 0), (0xC0, 8, 3)] {
+        assert_eq!(stating(stated), whole, "{stated:?}");
+    }
+    for stated in [
+        (0xC0, 0, 0),
+        (0xC0, 1, 0),
+        (0xC0, 12, 0),
+        (0xC1, 10, 0),
+        (0xC1, 16, 0),
+        (0xC0, 8, 4),
+        (0xC1, 8, 0x5E),
+    ] {
+        assert_eq!(stating(stated), Verdict::Nothing, "{stated:?}");
+    }
+}
+
 /// What lies between two pieces of a photograph can decode as a part of it:
 /// zeros are flat blocks, and one camera writes all its pictures in one code.
 #[test]

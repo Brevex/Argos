@@ -741,7 +741,8 @@ the image, as the one that it probably was, and the report says so.
   signatures can overlap, because the last byte of the three is also the first.
 - States: `SOI` → marker-segment loop (`APPn`/`COM`/`DQT`/`DHT`/`DRI`/`SOFn`) → `SOS` →
   entropy-coded scan (with `RSTn` in cyclic order when `DRI` set) → `EOI`. Every segment length is
-  bounds-checked against remaining candidate range before use.
+  bounds-checked against remaining candidate range before use. A frame with another precision, sampling
+  or table than its marker allows (T.81, Table B.2) begins no image, because no decoder opens it.
 - **An image is whole when every MCU its frame requires decodes and `EOI` follows the last of
   them.** The markers alone do not tell. Zeros, text and the scan of another photograph hold none
   that is out of place, so an image in two pieces would pass for a whole one with the gap inside.

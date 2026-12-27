@@ -965,7 +965,7 @@ fn parse_header<R: Read + Seek>(
             // Baseline and extended sequential, Huffman coded.
             jpeg::SOF0 | jpeg::SOF1 => {
                 frame = if jpeg::read_segment(bytes, seg)? {
-                    Frame::parse(seg)
+                    Frame::parse(code, seg)
                 } else {
                     None
                 };
@@ -1049,7 +1049,7 @@ fn read_quantizers(payload: &[u8], quantizers: &mut [Quantizers; MAX_TABLES]) {
 /// The frame header's geometry and components.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
-    /// Bits of a sample.
+    /// Bits of a sample, eight or twelve.
     precision: u8,
     width: u32,
     height: u32,
@@ -1069,11 +1069,16 @@ struct Component {
 }
 
 impl Frame {
-    /// Parses an `SOFn` payload: precision, dimensions, then for each component
-    /// its id, packed sampling factors and quantisation table. Source: T.81
-    /// §B.2.2.
-    fn parse(payload: &[u8]) -> Option<Self> {
+    /// Parses the payload of the marker `code`, which is `SOF0` or `SOF1`: precision,
+    /// dimensions, then for each component its id, packed sampling factors and
+    /// quantisation table. Source: T.81 §B.2.2.
+    fn parse(code: u8, payload: &[u8]) -> Option<Self> {
         let precision = *payload.first()?;
+        // No decoder opens an image with another, nor with a fifth quantisation table.
+        // Source: T.81 Table B.2.
+        if precision != 8 && (code != jpeg::SOF1 || precision != 12) {
+            return None;
+        }
         let height = u32::from(u16::from_be_bytes([*payload.get(1)?, *payload.get(2)?]));
         let width = u32::from(u16::from_be_bytes([*payload.get(3)?, *payload.get(4)?]));
         let count = usize::from(*payload.get(5)?);
@@ -1089,10 +1094,12 @@ impl Frame {
             let sampling = *payload.get(at + 1)?;
             let horizontal = u32::from(sampling >> 4);
             let vertical = u32::from(sampling & 0x0F);
+            let quantizer = *payload.get(at + 2)?;
             if horizontal == 0
                 || vertical == 0
                 || horizontal > MAX_SAMPLING
                 || vertical > MAX_SAMPLING
+                || usize::from(quantizer) >= MAX_TABLES
             {
                 return None;
             }
@@ -1100,7 +1107,7 @@ impl Frame {
                 id: *payload.get(at)?,
                 horizontal,
                 vertical,
-                quantizer: payload.get(at + 2).copied().unwrap_or_default(),
+                quantizer,
             };
             hmax = hmax.max(horizontal);
             vmax = vmax.max(vertical);
@@ -1203,7 +1210,7 @@ impl ScanHeader {
     /// divided by their entry of `tables`. Source: T.81 §A.3.3.
     fn reach(&self, tables: &[Quantizers; MAX_TABLES], precision: u8) -> Reach {
         // Eight times half of what a sample can be.
-        let furthest = 8 << (precision.clamp(8, 12) - 1);
+        let furthest = 8 << (precision - 1);
         let mut reach = ANY_REACH;
         for (reach, entry) in reach.iter_mut().zip(&self.entries[..self.count]) {
             let table = tables.get(usize::from(entry.component.quantizer));
