@@ -429,7 +429,9 @@ pub struct ArtifactRecord {
     /// nothing of it is in the fields above (`A-CONFIDENCE-HONEST`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probable_file: Option<LostFile>,
-    /// For embedded thumbnails, the source offset of the parent candidate.
+    /// For embedded thumbnails, the source offset of the parent candidate. When that did
+    /// not come back whole, the thumbnail is written whatever its own size, and the camera
+    /// and the date are those of the parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_offset: Option<u64>,
     /// SHA-256 of the artifact's bytes.

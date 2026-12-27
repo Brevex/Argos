@@ -20,6 +20,7 @@ use argos_engine::finding::{
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
 use argos_engine::manifest::{Balance, Ceiling, Coverage};
+use argos_engine::triage::Standing;
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
     Stages, Unit,
@@ -3996,6 +3997,75 @@ fn an_embedded_thumbnail_outlives_the_picture_it_was_made_of() {
     // It validates on its own as well, and is a thumbnail all the same.
     assert_eq!(artifact.finding.confidence, Confidence::PartialOrThumbnail);
     assert_eq!(artifact.finding.parent, Some(ByteOffset::new(4096)));
+}
+
+/// What is left of an image when all of its data was written over.
+fn header_of(image: &[u8]) -> Vec<u8> {
+    /// Bytes of a marker in front of the data and of its segment, for three components.
+    const SOS_BYTES: usize = 14;
+
+    let data = image.windows(2).rposition(|pair| pair == [0xFF, 0xDA]);
+    images::truncated(image, data.expect("a scan") + SOS_BYTES)
+}
+
+/// It says when and with what the photograph was taken, as this would. Of a photograph
+/// that came back nobody needs it, wherever the copy of it lies that did not, nor of a
+/// picture that is too small itself.
+#[test]
+fn the_thumbnail_of_a_photograph_that_is_gone_is_written_whatever_its_size() {
+    let picture =
+        |(width, height), taken, seed| images::Camera::COMPACT.picture(width, height, taken, seed);
+    let gone = picture((1024, 768), "2008:07:12 15:30:00", 0x7A11);
+    let twice = picture((1024, 768), "2009:01:01 00:00:00", 0x7A12);
+    let small = picture((256, 192), "2009:01:01 00:00:00", 0x7A13);
+    let disk = images::Disk::noisy(8 * CHUNK, 0x7A14)
+        .with(CHUNK, &header_of(&gone))
+        .with(2 * CHUNK, &header_of(&twice))
+        .with(3 * CHUNK, &header_of(&small))
+        .with(4 * CHUNK, &twice)
+        .into_bytes();
+    let config = ScanConfig::builder().chunk_bytes(CHUNK).build();
+
+    let (artifacts, report) = scan_with(&disk, config.expect("valid configuration"));
+
+    let [whole, thumbnail] = artifacts.as_slice() else {
+        panic!("one photograph and one thumbnail, not {artifacts:?}");
+    };
+    assert!(whole.bytes == twice, "the photograph that came back");
+    assert_eq!(
+        thumbnail.finding.parent,
+        Some(ByteOffset::new(CHUNK as u64))
+    );
+    assert!(
+        gone.windows(thumbnail.bytes.len())
+            .any(|bytes| bytes == thumbnail.bytes)
+    );
+    let capture = &thumbnail.capture;
+    assert_eq!(capture.model.as_deref(), Some("Compact"));
+    assert_eq!(capture.taken.as_deref(), Some("2008:07:12 15:30:00"));
+    // One of each of the other two, and no second one of the photograph that is there twice.
+    assert_eq!(report.coverage.omitted_assets, 2);
+}
+
+/// They have one size and lie as near to each other as the entries of a cache do.
+#[test]
+fn the_thumbnails_of_a_folder_that_is_gone_are_no_cache() {
+    let mut disk = images::Disk::noisy(10 * CHUNK, 0x7A20);
+    for index in 0..9 {
+        let taken = format!("2008:07:12 15:30:0{index}");
+        let image = images::Camera::COMPACT.picture(1024, 768, &taken, 0x7A21 + index);
+        let at = usize::try_from(index).expect("a few") * CHUNK;
+        disk = disk.with(at, &header_of(&image));
+    }
+    let config = ScanConfig::builder().chunk_bytes(CHUNK).build();
+
+    let (artifacts, report) = scan_with(&disk.into_bytes(), config.expect("valid"));
+
+    let are_thumbnails = artifacts.iter().all(|found| found.finding.parent.is_some());
+    assert!(are_thumbnails && artifacts.len() == 9, "{artifacts:?}");
+    let rows = report.annotations.iter();
+    let standings: Vec<_> = rows.map(|row| row.standing).collect();
+    assert_eq!(standings, [Standing::CameraNamed; 9]);
 }
 
 #[test]

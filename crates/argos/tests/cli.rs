@@ -893,6 +893,76 @@ fn export_refuses_an_artifact_whose_bytes_changed_since_the_scan() {
     assert_eq!(artifacts(&manifest_of(&to)).len(), 1);
 }
 
+/// A camera and the days of its pictures lead to those of one year, among hundreds of
+/// thousands of others.
+#[test]
+fn a_report_goes_by_camera_and_by_date() {
+    let mut place = 0;
+    let mut disk = Disk::filled(1 << 20);
+    for (make, model, taken) in [
+        ("NIKON CORPORATION", "NIKON D80", "2009:07:14 16:31:40"),
+        ("SONY", "DSC-W55", "2008:12:24 21:00:00"),
+        ("NIKON CORPORATION", "NIKON D80", "2008:02:01 10:00:00"),
+        ("NIKON CORPORATION", "NIKON D80", "2009:07:14 16:22:05"),
+    ] {
+        place += 200_000;
+        let image = Jpeg::new()
+            .with_capture(make, model, taken, (3872, 2592))
+            .with_entropy_bytes(3000 + place / 1000);
+        disk = disk.with(place, &image.build());
+    }
+    let case = Case::of(disk.with(100_000, &Jpeg::new().build()));
+    run(&mut case.scan("out"));
+    let report = |settings: &[&str]| {
+        let (printed, _) = run(argos("report").arg(case.at("out")).args(settings));
+        let first = printed.lines().position(|line| line.starts_with("cameras"));
+        let lines = printed
+            .lines()
+            .skip(first.expect("a line with the cameras"));
+        let lines: Vec<String> = lines.map(str::to_owned).collect();
+        (printed, lines)
+    };
+
+    let (printed, lines) = report(&[]);
+    assert!(printed.contains("recorded  5 artifacts"), "{printed}");
+    assert!(lines[0].starts_with("cameras   2 took 4 of the pictures"));
+    assert_eq!(
+        lines[1..3],
+        [
+            "             3  2008:02:01 to 2009:07:14  NIKON D80",
+            "             1  2008:12:24                SONY DSC-W55",
+        ]
+    );
+    let taken = |line: &String| Some(line.split_once("taken ")?.1.get(..19)?.to_owned());
+    let listed: Vec<String> = lines[3..].iter().filter_map(taken).collect();
+    assert_eq!(
+        listed,
+        [
+            "2008:02:01 10:00:00",
+            "2009:07:14 16:22:05",
+            "2009:07:14 16:31:40",
+            "2008:12:24 21:00:00",
+        ]
+    );
+    assert_eq!(lines.len(), 8, "{printed}");
+
+    let (printed, lines) = report(&["--taken-from", "2008", "--taken-until", "2008"]);
+    assert!(
+        printed.contains("chosen    2 of the 5 artifacts"),
+        "{printed}"
+    );
+    assert!(!printed.contains("recorded  "), "{printed}");
+    assert_eq!(lines.len(), 5, "{printed}");
+    let (printed, lines) = report(&["--camera", "sony"]);
+    assert_eq!(lines.len(), 3, "{printed}");
+
+    refusal(
+        argos("report")
+            .arg(case.at("out"))
+            .args(["--lost", "--camera", "sony"]),
+    );
+}
+
 /// Anybody can edit a manifest, and a session can come from somebody else.
 #[test]
 fn export_writes_nothing_outside_its_destination() {

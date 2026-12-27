@@ -22,14 +22,14 @@ use argos_device::disks::{self, NodeKind};
 use argos_device::{SectorRange, TrimState};
 use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
 use argos_engine::fs::{FsKind, Origin, Volume};
-use argos_engine::manifest::{Balance, Ceiling, Coverage, Manifest, TriageStatus};
+use argos_engine::manifest::{ArtifactRecord, Balance, Ceiling, Coverage, Manifest, TriageStatus};
 use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
 use crate::jobs::{Finished, Scan};
 use crate::lock;
-use crate::results::{self, Exported};
+use crate::results::{self, Exported, Filter};
 
 /// Artifacts, volumes and folders listed before `--all` is needed.
 ///
@@ -472,10 +472,61 @@ fn residual(volumes: &[Volume]) -> usize {
         .count()
 }
 
-/// Prints what a session recovered, read back from its manifest.
-pub fn manifest(manifest: &Manifest, all: bool) {
+/// Prints what a session recovered, read back from its manifest: all of it with an
+/// account of the run, or what `filter` admits.
+pub fn manifest(manifest: &Manifest, filter: &Filter, all: bool) {
     line("source", &manifest.source);
     line("state", &manifest.scan_state);
+    let records = results::ordered(manifest, filter);
+    if *filter == Filter::default() {
+        account(manifest);
+    } else {
+        line(
+            "chosen",
+            format_args!(
+                "{} of the {} artifacts recorded",
+                records.len(),
+                manifest.artifacts.len()
+            ),
+        );
+    }
+    let cameras = results::cameras(&records);
+    if !cameras.is_empty() {
+        let pictures: usize = cameras.iter().map(|camera| camera.pictures).sum();
+        line(
+            "cameras",
+            format_args!(
+                "{} took {pictures} of the pictures written here; `--camera`, `--taken-from` and \
+                 `--taken-until` choose among them",
+                cameras.len()
+            ),
+        );
+    }
+    let (shown, left) = cameras.split_at(listed(cameras.len(), all));
+    for camera in shown {
+        // The day is the first part of what EXIF stores.
+        let day = |taken: &str| printable(taken.split(' ').next().unwrap_or_default());
+        let days = camera.taken.as_ref().map_or_else(
+            || "undated".to_owned(),
+            |(first, last)| match (day(first), day(last)) {
+                (first, last) if first == last => first,
+                (first, last) => format!("{first} to {last}"),
+            },
+        );
+        println!(
+            "  {:>12}  {days:<24}  {}",
+            camera.pictures,
+            printable(&camera.name)
+        );
+    }
+    if !left.is_empty() {
+        println!("  … and {} more cameras", left.len());
+    }
+    pictures(&records, all);
+}
+
+/// Prints what a run did, and where it could have found more.
+fn account(manifest: &Manifest) {
     line("tool", &manifest.tool_version);
     // Two numbers, because the manifest is an account of the medium and the
     // directory is what the person asked for (`A-CONFIDENCE-HONEST`).
@@ -525,8 +576,10 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         "pictures and films that file systems name did not come back under their names; `--lost` \
          lists them by folder",
     );
+}
 
-    let records = results::ordered(manifest);
+/// Prints `records`, `all` of them or the first ones.
+fn pictures(records: &[&ArtifactRecord], all: bool) {
     let (shown, left) = records.split_at(listed(records.len(), all));
     for record in shown {
         print!(

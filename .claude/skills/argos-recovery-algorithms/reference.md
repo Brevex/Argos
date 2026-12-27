@@ -769,6 +769,17 @@ the image, as the one that it probably was, and the report says so.
   image (the thumbnail carved directly out of a broken parent), the finding-merge rule applies: the
   merged finding keeps `ContiguousCarve` — it genuinely validated end to end — with the parent
   offset retained as provenance.
+- **The thumbnail of a photograph that did not come back whole is written whatever its own size.** It
+  can be all that shows the picture, and at 160 by 120 pixels it lies under any useful size floor.
+  - The photograph has to clear the floor instead, as far as what is left of its header states a size.
+    Otherwise it is the thumbnail of a small picture, of which nobody asks for more.
+  - It is recorded with the camera and the date of the photograph, which are read from that header. So
+    it stands beside the pictures of that day.
+  - Of findings with the same bytes the first one is written, and these come last in their tier. When
+    the photograph came back from another place, the thumbnail that lies there is the same, and none is
+    written.
+  - Many of one size near each other are the mark of a cache (`CacheNeighbour`), but not when they lie in
+    photographs. So its size is not held against it.
 - **A candidate that cannot be completed is reported as the part of itself that decodes**, when its
   frame clears the size floor and at least `MIN_PARTIAL_PROGRESS` of it decoded. A photograph whose
   remainder was overwritten is not recoverable, but its beginning is on the medium and decodes: a

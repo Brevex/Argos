@@ -30,6 +30,7 @@ use mimalloc::MiMalloc;
 
 use crate::console::Status;
 use crate::jobs::{Acquisition, Request, Scan};
+use crate::results::Filter;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -125,11 +126,16 @@ enum Command {
     /// Print what a finished scan recovered, read back from its manifest.
     ///
     /// Artifacts are listed strongest evidence first: the ones naming a camera,
-    /// then the ones carrying a capture date, then photograph-sized frames,
-    /// and last the entries found among same-sized neighbours, the layout a
-    /// thumbnail cache has. A scan of a used disk records hundreds of
-    /// thousands of artifacts, so only the head of that list is printed unless
-    /// `--all` is given; the manifest holds every one of them either way.
+    /// camera by camera and in the order in which they were taken, then the ones
+    /// carrying a capture date, then photograph-sized frames, and last the entries
+    /// found among same-sized neighbours, the layout a thumbnail cache has. A scan
+    /// of a used disk records hundreds of thousands of artifacts, so only the head
+    /// of that list is printed unless `--all` is given; the manifest holds every one
+    /// of them either way.
+    ///
+    /// In front of them stand the cameras, with the days on which each took its first
+    /// and its last picture. `--taken-from 2008 --taken-until 2008` leaves that year
+    /// alone, and `argos export` copies what the same conditions choose.
     ///
     /// With `--lost` it prints instead what did not come back: the pictures and
     /// films that a file system still names, by the folder they were in. The
@@ -137,12 +143,14 @@ enum Command {
     Report {
         /// Session directory a previous scan wrote.
         session: PathBuf,
+        #[command(flatten)]
+        choice: Choice,
         /// Print the whole list rather than the head of it, and with `--lost`
         /// every file.
         #[arg(long)]
         all: bool,
         /// Print the pictures and films that did not come back.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "Choice")]
         lost: bool,
     },
     /// Search again for the pieces that a previous scan recorded, without
@@ -185,30 +193,57 @@ enum Command {
         /// Repeatable. Exports everything when omitted.
         #[arg(long = "sha256")]
         hashes: Vec<String>,
-        /// Export only pictures at least this many pixels on their long side.
-        #[arg(long, value_name = "PIXELS")]
-        min_long_side: Option<u32>,
-        /// Export only pictures standing at least this strongly.
-        ///
-        /// In increasing order: `cache-neighbour`, `unremarkable`,
-        /// `photograph-sized`, `dated`, `camera-named`. `--standing dated`
-        /// is the narrow "pictures that say when they were taken" set;
-        /// `--standing photograph-sized` is the wide net.
-        #[arg(long, value_name = "STANDING")]
-        standing: Option<Standing>,
-        /// Export only pictures whose recorded camera make or model contains
-        /// this text, matched without regard to case.
-        #[arg(long, value_name = "TEXT")]
-        camera: Option<String>,
-        /// Export only pictures taken at or after this date, as EXIF stores it:
-        /// `YYYY:MM:DD HH:MM:SS`, or any prefix: `2009` is that whole year.
-        #[arg(long, value_name = "DATE")]
-        taken_from: Option<String>,
-        /// Export only pictures taken at or before this date, on the same
-        /// terms as `--taken-from`.
-        #[arg(long, value_name = "DATE")]
-        taken_until: Option<String>,
+        #[command(flatten)]
+        choice: Choice,
     },
+}
+
+/// Which pictures of a session are meant: those that meet every condition given.
+#[derive(Args)]
+struct Choice {
+    /// Only pictures at least this many pixels on their long side.
+    #[arg(long, value_name = "PIXELS")]
+    min_long_side: Option<u32>,
+    /// Only pictures standing at least this strongly.
+    ///
+    /// In increasing order: `cache-neighbour`, `unremarkable`, `photograph-sized`,
+    /// `dated`, `camera-named`. `--standing dated` is the narrow "pictures that say
+    /// when they were taken" set; `--standing photograph-sized` is the wide net.
+    #[arg(long, value_name = "STANDING")]
+    standing: Option<Standing>,
+    /// Only pictures whose recorded camera make or model contains this text,
+    /// matched without regard to case.
+    #[arg(long, value_name = "TEXT")]
+    camera: Option<String>,
+    /// Only pictures taken at or after this date, as EXIF stores it:
+    /// `YYYY:MM:DD HH:MM:SS`, or any prefix: `2009` is that whole year.
+    #[arg(long, value_name = "DATE")]
+    taken_from: Option<String>,
+    /// Only pictures taken at or before this date, on the same terms as
+    /// `--taken-from`.
+    #[arg(long, value_name = "DATE")]
+    taken_until: Option<String>,
+}
+
+impl Choice {
+    /// The same with the artifacts that have one of `hashes`, when any is given.
+    fn among(self, hashes: Vec<String>) -> Filter {
+        let Self {
+            min_long_side,
+            standing,
+            camera,
+            taken_from,
+            taken_until,
+        } = self;
+        Filter {
+            hashes,
+            min_long_side,
+            standing,
+            camera,
+            taken_from,
+            taken_until,
+        }
+    }
 }
 
 /// What a scan and a new search of one both let a person choose.
@@ -226,6 +261,9 @@ struct Settings {
     /// in the manifest with its extents and its dimensions, so the account of
     /// the medium stays complete and a rerun with a lower floor produces the
     /// files; what changes is what lands in the output directory.
+    ///
+    /// The thumbnail of a photograph that did not come back whole is written all
+    /// the same, when the photograph itself was large enough.
     #[arg(long, value_name = "PIXELS", default_value_t = DEFAULT_MIN_LONG_SIDE)]
     min_long_side: u32,
     /// How long fragment reassembly may search, in seconds; 0 searches every
@@ -341,12 +379,17 @@ fn main() -> anyhow::Result<()> {
             console::devices();
             Ok(())
         }
-        Command::Report { session, all, lost } => {
+        Command::Report {
+            session,
+            choice,
+            all,
+            lost,
+        } => {
             let manifest = results::read(&session)?;
             if lost {
                 console::lost(&manifest, all);
             } else {
-                console::manifest(&manifest, all);
+                console::manifest(&manifest, &choice.among(Vec::new()), all);
             }
             Ok(())
         }
@@ -360,21 +403,9 @@ fn main() -> anyhow::Result<()> {
             from,
             to,
             hashes,
-            min_long_side,
-            standing,
-            camera,
-            taken_from,
-            taken_until,
+            choice,
         } => {
-            let filter = results::Filter {
-                hashes,
-                min_long_side,
-                standing,
-                camera,
-                taken_from,
-                taken_until,
-            };
-            let exported = results::export(&from, &to, &filter)?;
+            let exported = results::export(&from, &to, &choice.among(hashes))?;
             console::exported(&exported);
             ensure!(
                 exported.tampered.is_empty(),

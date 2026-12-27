@@ -200,7 +200,7 @@
               'minLongSide',
               'Save pictures of at least',
               'pixels on the long side',
-              'Smaller ones, mostly icons and cache entries, are recorded in the manifest and not saved. Set 0 to save everything.',
+              'Smaller ones, mostly icons and cache entries, are recorded in the manifest and not saved, except thumbnails of photographs that are lost. Set 0 to save everything.',
               '300',
             )}
           </li>

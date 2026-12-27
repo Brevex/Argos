@@ -9,7 +9,7 @@
 //! export write outside its destination.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -48,14 +48,14 @@ pub struct Exported {
     pub tampered: Vec<String>,
 }
 
-/// Which of a session's artifacts to export: all that meet every criterion
-/// given.
+/// Which of a session's artifacts to list or to export: all that meet every
+/// criterion given.
 ///
 /// A scan of a used disk finds hundreds of thousands of pictures, and a hash
 /// only helps whoever already knows which one they want. The rest are the
 /// questions of someone looking for their own: which camera, what year, how
 /// large.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Hashes, or prefixes no two artifacts share.
     pub hashes: Vec<String>,
@@ -313,17 +313,92 @@ pub fn lost_folders(manifest: &Manifest) -> Vec<LostFolder<'_>> {
     folders
 }
 
-/// Every artifact of a session, the strongest evidence first: by standing, by
-/// size of the picture, by length. The hash comes last, so that no two are ever
+/// The artifacts of a session that `filter` admits, whatever hashes it has, the
+/// strongest evidence first.
+///
+/// They go by standing. Those that name a camera then go by that, as [`cameras`] has
+/// them, and by when they were taken, as do those that only say when. The others go by
+/// the size of the picture and by length. The hash comes last, so that no two are ever
 /// equal and the same session always lists the same way.
-pub fn ordered(manifest: &Manifest) -> Vec<&ArtifactRecord> {
-    let mut records: Vec<&ArtifactRecord> = manifest.artifacts.iter().collect();
-    records.sort_by(|left, right| {
-        standing_of(right)
-            .cmp(&standing_of(left))
-            .then(long_side(right).cmp(&long_side(left)))
-            .then(right.length.cmp(&left.length))
-            .then(left.sha256.cmp(&right.sha256))
+pub fn ordered<'a>(manifest: &'a Manifest, filter: &Filter) -> Vec<&'a ArtifactRecord> {
+    let records = manifest.artifacts.iter();
+    let mut records: Vec<&ArtifactRecord> = records.filter(|one| filter.admits(one)).collect();
+    let places = cameras(&records).into_iter().map(|camera| camera.name);
+    let places: HashMap<String, usize> = places.zip(0..).collect();
+    records.sort_by_cached_key(|record| {
+        let camera = camera_of(record).and_then(|name| places.get(&name).copied());
+        let taken = record.taken.as_ref();
+        (
+            Reverse(standing_of(record)),
+            camera.unwrap_or(usize::MAX),
+            (taken.is_none(), taken.cloned()),
+            Reverse((long_side(record), record.length)),
+            record.sha256,
+        )
     });
     records
+}
+
+/// A camera, and what it took of some pictures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Camera {
+    /// What it is called in them.
+    pub name: String,
+    /// How many of them it took.
+    pub pictures: usize,
+    /// When it took the first and the last of those that say it, as EXIF stores it.
+    pub taken: Option<(String, String)>,
+}
+
+/// The cameras that the written ones of `records` name, those with the most pictures
+/// first. What was not written nobody can look at.
+pub fn cameras(records: &[&ArtifactRecord]) -> Vec<Camera> {
+    let mut cameras: BTreeMap<String, Camera> = BTreeMap::new();
+    for record in records.iter().filter(|record| record.written) {
+        let Some(name) = camera_of(record) else {
+            continue;
+        };
+        let camera = cameras.entry(name.clone()).or_insert(Camera {
+            name,
+            pictures: 0,
+            taken: None,
+        });
+        camera.pictures += 1;
+        if let Some(taken) = &record.taken {
+            let (first, last) = camera
+                .taken
+                .get_or_insert_with(|| (taken.clone(), taken.clone()));
+            if taken < first {
+                first.clone_from(taken);
+            }
+            if taken > last {
+                last.clone_from(taken);
+            }
+        }
+    }
+    let mut cameras: Vec<Camera> = cameras.into_values().collect();
+    cameras.sort_by_key(|camera| Reverse(camera.pictures));
+    cameras
+}
+
+/// What the camera is called that took `record`, when that names one.
+///
+/// Most models have the name of the company in front, and that says it well enough:
+/// `NIKON D80`, of the `NIKON CORPORATION`.
+fn camera_of(record: &ArtifactRecord) -> Option<String> {
+    let name = |text: &Option<String>| {
+        let text = text.as_deref()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let (make, model) = (name(&record.camera_make), name(&record.camera_model));
+    let Some((make, model)) = make.as_deref().zip(model.as_deref()) else {
+        return make.or(model);
+    };
+    let first = model.split_whitespace().next().unwrap_or_default();
+    let mut words = make.split_whitespace();
+    if words.any(|word| word.eq_ignore_ascii_case(first)) {
+        Some(model.to_owned())
+    } else {
+        Some(format!("{make} {model}"))
+    }
 }

@@ -185,7 +185,9 @@ impl ScanConfigBuilder {
     ///
     /// What is smaller is recorded with its extents, digest and dimensions, and
     /// a scan with a lower floor writes it. An export cannot, because it copies
-    /// files of the session.
+    /// files of the session. The thumbnail of a photograph that did not come back whole
+    /// is written all the same when the photograph is that large, because it can be all that
+    /// shows it.
     #[must_use]
     pub fn min_long_side(mut self, min_long_side: u32) -> Self {
         self.config.min_long_side = min_long_side;

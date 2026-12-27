@@ -70,8 +70,9 @@ other: the `argos` program joins them.
    else the one with the best evidence. Each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
    [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
-   in `manifest.json`
-   ([manifest.rs](../crates/argos_engine/src/manifest.rs)). A balance there says
+   in `manifest.json` ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
+   Small ones are not written, but for the thumbnail of a photograph that did
+   not come back whole, which can be all that shows it. A balance there says
    what every byte of the disk is. The JPEG data in it that belongs to nothing
    is what can be left of pictures that did not come back. An inventory lists
    which ones these are, by the folder they were in: file systems name far more
