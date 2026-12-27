@@ -2,13 +2,15 @@
 //! needed for any of them (`A-CLI-FIRST`).
 //!
 //! This file defines the commands and joins each to what does its work:
-//! [`jobs`] reads media, [`results`] reads finished sessions, [`serve`] talks
-//! to a window, and [`console`] is the only one that prints.
+//! [`jobs`] reads media, [`mod@image`] is what one is copied into, [`results`]
+//! reads finished sessions, [`serve`] talks to a window, and [`console`] is the
+//! only one that prints.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod console;
+mod image;
 mod jobs;
 mod results;
 mod serve;
@@ -29,7 +31,7 @@ use clap::{Args, Parser, Subcommand};
 use mimalloc::MiMalloc;
 
 use crate::console::Status;
-use crate::jobs::{Acquisition, Request, Scan};
+use crate::jobs::{Acquisition, DEFAULT_RETRIES, Request, Scan};
 use crate::results::Filter;
 
 #[global_allocator]
@@ -94,19 +96,27 @@ enum Command {
     /// sectors lost are lost for good. A disk worth recovering from is a disk
     /// worth reading exactly once.
     ///
-    /// The sweep skips over failing regions to get the healthy majority off
-    /// quickly, then revisits each one sector by sector. Whatever stays
-    /// unreadable is zero-filled in the image and listed at the end: those
-    /// zeroes are placeholders, never presented as data that was read.
+    /// What reads easily is read first, and what fails is searched afterwards,
+    /// down to the single sector. `q` followed by Enter stops the copy, and a
+    /// disk can drop out by itself. The same command goes on from there: a map
+    /// beside the image says what was read, and what is there is compared with
+    /// the medium first. It is the map that GNU `ddrescue` keeps, and either
+    /// program goes on with a copy of the other.
     ///
-    /// `q` followed by Enter stops the copy; what was copied so far stays.
+    /// Whatever stays unreadable is zeros in the image. A scan of the image
+    /// reads the map as well and takes them for damage, never for data.
     Acquire {
         /// Block device or image file to copy (opened read-only).
         source: PathBuf,
-        /// Path of the raw image to create. Must not already exist, must be an
-        /// ordinary file, and must not be on the source's own disk.
+        /// Path of the raw image to create, or of the one to go on with. Must be
+        /// an ordinary file, and must not be on the source's own disk. The map
+        /// is written beside it, with `.map` behind the name.
         #[arg(long)]
         to: PathBuf,
+        /// How often each sector that could not be read is tried again, after
+        /// everything else was read.
+        #[arg(long, value_name = "TIMES", default_value_t = DEFAULT_RETRIES)]
+        retries: u32,
     },
     /// Run the engine as a JSON-RPC server on stdin/stdout.
     ///
@@ -284,6 +294,13 @@ struct Settings {
     /// JPEG as the camera wrote it, not a copy that a program saved again.
     #[arg(long, value_name = "IMAGE")]
     reference: Option<PathBuf>,
+    /// The map of the copy that made this image, as `argos acquire` and GNU
+    /// `ddrescue` write it. What the copy did not read then counts as damage.
+    ///
+    /// Only for a map in another place or under another name: `hd.img.map` and
+    /// `hd.map` beside `hd.img` are found without it.
+    #[arg(long, value_name = "FILE")]
+    map: Option<PathBuf>,
     /// Render a small preview of every artifact that decodes, into a
     /// `previews/` subdirectory. Previews are derived files, reproducible from
     /// the artifacts, and no part of the recovery depends on them.
@@ -365,12 +382,17 @@ fn main() -> anyhow::Result<()> {
                 .context("invalid scan settings")?;
             scan(Request {
                 source,
+                map: settings.map,
                 out,
                 config,
                 resume_from: None,
             })
         }
-        Command::Acquire { source, to } => acquire(&source, &to),
+        Command::Acquire {
+            source,
+            to,
+            retries,
+        } => acquire(&source, &to, retries),
         Command::Serve => {
             serve::run();
             Ok(())
@@ -398,7 +420,7 @@ fn main() -> anyhow::Result<()> {
             source,
             out,
             settings,
-        } => reassemble(&from, source, out, &settings),
+        } => reassemble(&from, source, out, settings),
         Command::Export {
             from,
             to,
@@ -449,7 +471,7 @@ fn reassemble(
     from: &Path,
     source: PathBuf,
     out: PathBuf,
-    settings: &Settings,
+    settings: Settings,
 ) -> anyhow::Result<()> {
     let earlier = results::read(from)?;
     let broken = earlier.fragmentation.len();
@@ -474,21 +496,22 @@ fn reassemble(
             .stages(stages)
             .build()
             .context("invalid scan settings")?,
+        map: settings.map,
         resume_from: Some(earlier),
     })
 }
 
 /// Copies a medium into a raw image.
-fn acquire(source: &Path, to: &Path) -> anyhow::Result<()> {
-    let acquisition = Acquisition::open(source, to)?;
-    console::warnings(&acquisition.warnings);
+fn acquire(source: &Path, to: &Path, retries: u32) -> anyhow::Result<()> {
+    let acquisition = Acquisition::open(source, to, retries)?;
+    console::copying(&acquisition);
     let stop = stop_on_q();
     let status = Status::new();
-    let report = acquisition.run(|progress| status.copying(progress), &|| {
+    let copied = acquisition.run(|advance| status.copying(advance), &|| {
         stop.load(Ordering::Acquire)
     });
     status.finish();
-    console::acquired(&report?);
+    console::acquired(&copied?);
     Ok(())
 }
 

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::disks::{
-    DeviceInfo, MountPoint, Mounted, NodeInfo, Overlap, canonical, is_own_share, macos_devices,
-    macos_raw, node_kind, unix_node,
+    DeviceInfo, MountPoint, Mounted, NodeInfo, NodeKind, Overlap, canonical, is_own_share,
+    macos_devices, macos_raw, node_kind, unix_node,
 };
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
@@ -28,6 +28,10 @@ const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
 
 /// Asks for the number of blocks, a `u64`: `_IOR('d', 25, u64)`.
 const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
+
+/// Asks for the size of the sectors that the disk really has, a `u32`:
+/// `_IOR('d', 77, u32)`.
+const DKIOCGETPHYSICALBLOCKSIZE: libc::c_ulong = 0x4004_644D;
 
 /// Asks whether the disk has no moving parts, as a `u32`: `_IOR('d', 79, u32)`.
 /// A driver that does not know answers `ENOTTY`, and the class stays `Unknown`.
@@ -44,18 +48,15 @@ const DK_FEATURE_UNMAP: u32 = 0x0000_0010;
 pub(crate) struct Disk {
     file: File,
     pub(crate) geometry: Geometry,
+    pub(crate) physical_sector: SectorSize,
     pub(crate) class: DeviceClass,
     pub(crate) trim: TrimState,
 }
 
 impl Disk {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        if node_kind(path).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "it is not a disk",
-            ));
-        }
+        let kind = node_kind(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it is not a disk"))?;
         let file = File::open(macos_raw(path))?;
         let block_bytes = u32_ioctl(&file, DKIOCGETBLOCKSIZE)?;
         let block_count = u64_ioctl(&file, DKIOCGETBLOCKCOUNT)?;
@@ -65,12 +66,17 @@ impl Disk {
             .checked_mul(u64::from(block_bytes))
             .ok_or_else(|| io::Error::other(format!("it claims {block_count} sectors")))?;
 
+        // A slice can begin within a sector of the disk, and nothing here would say so.
+        let physical = u32_ioctl(&file, DKIOCGETPHYSICALBLOCKSIZE).ok();
+        let physical = physical.filter(|_| kind == NodeKind::WholeDisk);
+
         // Both of these may go unanswered, which leaves them unknown.
         let is_solid_state = u32_ioctl(&file, DKIOCISSOLIDSTATE).map(|flag| flag != 0);
         let unmaps = u32_ioctl(&file, DKIOCGETFEATURES).map(|all| all & DK_FEATURE_UNMAP != 0);
         Ok(Self {
             file,
             geometry: Geometry::new(sector_size, bytes),
+            physical_sector: physical.and_then(SectorSize::new).unwrap_or(sector_size),
             class: DeviceClass::from_rotational(is_solid_state.ok().map(|solid| !solid)),
             trim: TrimState::from_flag(unmaps.ok()),
         })

@@ -89,7 +89,7 @@
         title: 'Close Argos?',
         text:
           session.job === 'acquire'
-            ? 'The drive is still being copied. Closing now leaves the file unfinished.'
+            ? 'The drive is still being copied. Closing now leaves the file unfinished. Copying the drive to the same file goes on from there.'
             : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.',
         yes: 'Close anyway',
         no: 'Keep running',

@@ -25,7 +25,7 @@ const READING = 'carve';
 const SAVING = 'report';
 
 /**
- * What each stage is called on screen, the two passes of a copy included.
+ * What each stage is called on screen, the passes of a copy included.
  *
  * One that is missing here is shown by the engine's name for it: that still
  * says that the run is moving.
@@ -38,7 +38,9 @@ const STAGES: Record<string, string> = {
   [SAVING]: 'Saving recovered pictures',
   manifest: 'Writing the manifest',
   sweep: 'Copying the drive',
-  refine: 'Retrying the sectors that failed',
+  refine: 'Reading around the damage',
+  retry: 'Retrying the sectors that failed',
+  checksum: 'Computing the checksum',
 };
 
 /**

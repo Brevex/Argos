@@ -278,14 +278,84 @@ fn acquire_copies_a_medium_and_the_copy_scans_to_the_same_images() {
     let photograph = Jpeg::new().build();
     let case = Case::of(Disk::filled(512 * 1024).with(20_000, &photograph));
     let copy = case.at("copy.img");
+    let acquire = || run(argos("acquire").arg(case.image()).arg("--to").arg(&copy)).0;
+    let digest = |printed: &str| {
+        let line = printed.lines().find(|line| line.starts_with("sha256"));
+        line.expect("the digest of the copy").to_owned()
+    };
 
-    run(argos("acquire").arg(case.image()).arg("--to").arg(&copy));
+    let first = acquire();
+    assert_eq!(read(&copy), read(case.image()));
+    // The same command again goes on with it, and finds nothing left to read.
+    let again = acquire();
+    assert!(again.contains("read by an earlier copy"), "{again}");
+    assert_eq!(digest(&again), digest(&first));
     assert_eq!(read(&copy), read(case.image()));
 
     let mut scan = argos("scan");
     scan.arg(&copy).arg("--out").arg(case.at("out"));
-    run(scan.args(["--min-long-side", "0"]));
+    let (printed, _) = run(scan.args(["--min-long-side", "0"]));
     assert_eq!(read(case.at("out/000000.jpg")), photograph);
+    assert!(!printed.contains("warning"), "{printed}");
+}
+
+/// Whatever stands in an image where its medium was not read is no data. The
+/// map of the copy is the only thing that says where that is.
+#[test]
+fn what_a_copy_did_not_read_is_damage_to_a_scan_of_its_image() {
+    let photograph = photo_jpeg(320, 240, 0x5EED_0001);
+    let case = Case::of(Disk::filled(1 << 20).with(3 << 16, &photograph));
+    // The copy ended in front of the last quarter, and a stretch right behind
+    // the first sectors of the photograph did not read.
+    let map = "# Mapfile. Created by GNU ddrescue version 1.30\n\
+               0xC0000 ? 1\n\
+               0x00000 0x31000 +\n\
+               0x31000 0x01000 -\n\
+               0x32000 0x8E000 +\n\
+               0xC0000 0x40000 ?\n";
+    let named = case.at("saved.txt");
+    std::fs::write(&named, map).expect("room for a map");
+    let unreadable = |session: &str| {
+        let manifest = manifest_of(&case.at(session));
+        let ranges = manifest["unreadable"].as_array().expect("a list").clone();
+        let is_whole = |artifact: &Value| artifact["confidence"] == "contiguous-carve";
+        let whole = artifacts(&manifest)
+            .iter()
+            .filter(|artifact| is_whole(artifact));
+        (whole.count(), ranges)
+    };
+
+    // Nothing says of an image by itself that parts of it were never read.
+    run(&mut case.scan("trusting"));
+    assert_eq!(unreadable("trusting"), (1, vec![]));
+
+    // One that is named, and then the one that lies beside the image.
+    let mut scan = case.scan("named");
+    let (told, _) = run(scan.arg("--map").arg(&named));
+    std::fs::rename(&named, case.at("medium.map")).expect("the map lies beside the image");
+    let (beside, _) = run(&mut case.scan("beside"));
+    for (session, printed) in [("named", told), ("beside", beside)] {
+        let (whole, ranges) = unreadable(session);
+        assert_eq!(whole, 0, "{session}: it would hold what nobody read");
+        let hole = json!({ "offset": 0x3_1000, "length": 0x1000 });
+        let rest = json!({ "offset": 0xC_0000, "length": 0x4_0000 });
+        assert_eq!(ranges, [hole, rest], "{session}");
+        assert!(
+            printed.contains("266240 bytes of this image were never read"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("`argos acquire` goes on with it"),
+            "{printed}"
+        );
+    }
+
+    // The map of another medium says nothing of this one.
+    let other = case.at("other.map");
+    std::fs::write(&other, "# Mapfile.\n0 + 1\n0 0x200000 +\n").expect("room for a map");
+    let mut scan = case.scan("refused");
+    let (_, why) = refusal(scan.arg("--map").arg(&other));
+    assert!(why.contains("does not go with the image"), "{why}");
 }
 
 /// The earlier copy may be all that is left of a medium.

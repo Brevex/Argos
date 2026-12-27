@@ -16,24 +16,48 @@ tier), and the source literature.
 
 ## Spec: acquisition (multi-pass imaging)
 
-Copies a medium into a raw image before analysis (stage A).
+Copies a medium into a raw image before analysis (stage A). A read that fails takes a disk seconds and
+wears it, so what reads easily comes first, and nothing is read twice that was read once.
 
-- **Procedure** (ddrescue-derived): pass 1 sweeps sequentially in fixed chunks; a failed chunk is
-  zero-filled in the image and recorded as suspect, and the sweep moves on so a dying medium
-  yields its healthy majority first. Pass 2 revisits each suspect chunk sector by sector, writing
-  every sector that still reads at its absolute image offset; sectors that stay unreadable form
-  the final unreadable map (sorted, merged, disjoint runs).
-- **Invariants**: zeros written for unreadable sectors are placeholders and every such run appears
-  in the report (`A-CONFIDENCE-HONEST` — zeros are never presented as read data); the destination
-  is caller-chosen and must not resolve onto the source medium (`A-READ-ONLY`); the source is
-  never retried destructively — reads only.
-- **Output**: the image plus a report of total/recovered sectors and the unreadable runs.
-- Reference: GNU ddrescue's sweep/refine strategy.
+- **The passes** are those of GNU ddrescue 1.30, and give the image and the map that it gives.
+  1. Forwards, `STEP_BYTES` at a time. Behind a step that fails a part of the medium is left out, one in
+     `SKIP_SHARE`, and twice as much behind each more that fails in a row, up to one in `MOST_SKIP_SHARE`.
+  2. Backwards over each stretch that was left out, from its end up to the first step that fails.
+  3. The edges of the steps that failed, sector by sector, from the side that reads up to the first that
+     does not. A dead head leaves thousands of bad stretches, and each costs two failed reads here.
+  4. What is still left out, a step at a time, and the edges of what fails.
+  5. What lies between two bad edges, sector by sector, stretches of up to `SHORT_BYTES` first.
+  6. The sectors that failed by themselves, as often as asked for, every time in the other direction.
+- **A sector** is one that the disk really has (`physical_sector`). Since about 2011 most have 4 KiB and
+  are addressed in 512 bytes, and eight of those fail together.
+- **The map** says what became of each byte, in the format of ddrescue: not tried, failed as part of a
+  step, behind a bad edge, bad, read. It lies beside the image under its name with `.map` behind it, and
+  is written anew every `SAVE_INTERVAL` while the medium is read. The image reaches the disk before the
+  map that speaks of it, and a new map takes the place of the old one at once, or a power cut could leave
+  a map of what the image does not have.
+- **A copy goes on** from the image and its map, whoever wrote them, this program or ddrescue. What the
+  map has as read is read again only at `SPOTS` places all over it, which have to be the same on the
+  medium. Disks change their names between two starts of a system, and half of one disk and half of
+  another is a copy of neither. Anything else at the destination is left as it is.
+- **A medium that drops out** of the system fails every read at once. After `SILENT_READS` failures in a
+  row it is asked for something that it gave before. When it does not give that, those failures say
+  nothing about it: their places count as not tried, and the copy ends with what it has.
+- **The digest** of the image (SHA-256) is taken from the image itself when nothing is left to try, and
+  kept in the map as a comment.
+- **Invariants**: zeros stand for what was not read, and the map says where (`A-CONFIDENCE-HONEST`: they
+  are never presented as read data). What was never tried and what failed are told apart. The destination
+  is chosen by the caller and does not resolve onto the source (`A-READ-ONLY`).
+- Reference: the manual of GNU ddrescue 1.30, "Algorithm" and "Mapfile structure".
 
 ## Spec: damage
 
 Says what a scan does with what its medium does not give.
 
+- **An image knows it by the map of its copy.** What that does not have as read fails to read, with the
+  same effect as a bad sector. The map is found beside the image under both names that are usual
+  (`<image>.map`, and the name of the image with `.map` in place of its extension), or is named (`--map`).
+  One that is there and cannot be read ends the scan before it begins, because the zeros would pass for
+  what the disk held.
 - **What is damage.** A read of the sweep that fails is made again `RETRY_SPAN_BYTES` at a time. Each
   stretch of what fails then is tried from both ends, a block of 4 KiB at a time, up to the first that
   does not read. A disk made since about 2011 loses such a block at once. So a stretch costs two failed

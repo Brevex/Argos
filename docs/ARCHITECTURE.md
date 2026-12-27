@@ -20,7 +20,11 @@ other: the `argos` program joins them.
    [`Source`](../crates/argos_device/src/source.rs). It opens one per worker
    and hands them to a
    [`ScanSession`](../crates/argos_engine/src/session.rs), which can be paused
-   and cancelled.
+   and cancelled. A failing disk is copied first, with `argos acquire`: it reads
+   what is easy before what is not, and notes in a map beside the image what it
+   has ([acquire.rs](../crates/argos_device/src/acquire.rs)). The copy goes on
+   from there after any stop. The scan of an image takes from the map what the
+   copy did not read, so that it counts as damage and not as zeros.
 2. **Sweep.** One thread reads the medium from end to end, once. Workers look
    in what it read for the signatures of images
    ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
@@ -112,6 +116,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
 | offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
+| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads, `argos_device/src/map.rs` for what is known of each byte, `argos/src/image.rs` for the two files |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
 
@@ -134,6 +139,8 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
+| What a disk did not give passes for nothing else | `argos/tests/cli.rs` scans an image with its map, and `argos_engine/tests/pipeline.rs` a medium with bad sectors |
+| A copy that was stopped goes on with the same disk only, and to the same end | `argos_device/tests/device.rs`, with media that fail, drop out and are taken for each other |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
 | A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |

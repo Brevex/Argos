@@ -3,7 +3,8 @@
 //!
 //! [`Source`] is the medium being read, whichever kind it is. [`disks`] says
 //! which disks there are and which of them a path is on. [`acquire`] copies a
-//! medium that is failing before anything else reads it.
+//! medium that is failing before anything else reads it, and a [`map`] says what
+//! such a copy has.
 //!
 //! This is the only crate in the workspace allowed to contain `unsafe`, and the
 //! `unsafe` is confined to the platform files. Every open is read-only at the
@@ -19,6 +20,7 @@ use std::fmt;
 
 pub mod acquire;
 pub mod disks;
+pub mod map;
 
 mod source;
 
@@ -52,11 +54,12 @@ mod platform {
         use std::path::Path;
 
         use crate::disks::{DeviceInfo, Mounted, Overlap};
-        use crate::{DeviceClass, Geometry, TrimState};
+        use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
         #[derive(Debug)]
         pub(crate) struct Disk {
             pub(crate) geometry: Geometry,
+            pub(crate) physical_sector: SectorSize,
             pub(crate) class: DeviceClass,
             pub(crate) trim: TrimState,
         }

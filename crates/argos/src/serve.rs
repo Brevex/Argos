@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use std::{panic, process};
 
 use anyhow::Context;
-use argos_device::acquire::Progress;
 use argos_device::disks::{self, NodeKind};
 use argos_engine::manifest::Manifest;
 use argos_engine::{ProgressSink, ScanConfig, ScanEvent, ScanSession, Stages};
@@ -30,7 +29,7 @@ use argos_ipc::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{self, Acquisition, Scan};
+use crate::jobs::{self, Acquisition, Advance, DEFAULT_RETRIES, Scan};
 use crate::{lock, results};
 
 /// Answers requests until the client goes away, then stops the job running and
@@ -225,7 +224,8 @@ impl Engine {
     /// Starts a copy of a medium into a raw image.
     fn copy(&mut self, source: String, to: String) -> Result<Reply, Refusal> {
         self.refuse_if_reading()?;
-        let copy = Acquisition::open(Path::new(&source), Path::new(&to)).map_err(refused)?;
+        let copy = Acquisition::open(Path::new(&source), Path::new(&to), DEFAULT_RETRIES);
+        let copy = copy.map_err(refused)?;
         copy.warnings
             .iter()
             .cloned()
@@ -239,17 +239,17 @@ impl Engine {
         };
         let stop = Arc::new(AtomicBool::new(false));
         self.begin(Control::Copy(Arc::clone(&stop)), move || {
-            let report = copy.run(|progress| send(&copied(progress)), &|| {
+            let copied = copy.run(|advance| send(&advanced(advance)), &|| {
                 stop.load(Ordering::Acquire)
             })?;
             Ok(vec![Notification::Acquired(dto::Acquired {
                 image: to,
-                sectors: report.sector_count(),
-                recovered: report.recovered_sectors(),
-                unreadable_regions: report.unreadable().len() as u64,
-                not_attempted: report.not_attempted(),
-                stopped_early: report.stopped_early(),
-                complete: report.is_complete(),
+                sectors: copied.sectors(),
+                recovered: copied.recovered(),
+                unreadable_regions: copied.unreadable().count() as u64,
+                not_attempted: copied.not_attempted(),
+                stopped_early: copied.not_attempted() > 0,
+                complete: copied.recovered() == copied.sectors(),
             })])
         });
         Ok(Reply::Acquiring(started))
@@ -318,9 +318,9 @@ fn failure(error: &anyhow::Error) -> Vec<Notification> {
 
 /// The scan a request asks for.
 ///
-/// Two things a terminal can ask for are not on the wire. A client could take
-/// the scan of a range for the scan of the medium, and a new search starts from
-/// the path of a session.
+/// Three things a terminal can ask for are not on the wire. A client could take
+/// the scan of a range for the scan of the medium, a new search starts from the
+/// path of a session, and the map of an image is found beside it.
 fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
     let mut config = ScanConfig::builder()
         .stages(Stages {
@@ -345,6 +345,7 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
     }
     Ok(jobs::Request {
         source: PathBuf::from(&request.source),
+        map: None,
         out: PathBuf::from(&request.out),
         config: config.build().context("invalid scan settings")?,
         resume_from: None,
@@ -408,13 +409,10 @@ fn summary(manifest: &Manifest, session: &Path) -> dto::Summary {
 }
 
 /// How far a copy is, as a client is told.
-fn copied(progress: Progress) -> Notification {
-    let (pass, done, total) = match progress {
-        Progress::Swept { done, total } => ("sweep", done, total),
-        Progress::Refined { done, total } => ("refine", done, total),
-    };
+fn advanced(advance: Advance) -> Notification {
+    let Advance { part, done, total } = advance;
     Notification::AcquireProgress(dto::AcquireProgress {
-        pass: pass.to_owned(),
+        pass: part.to_owned(),
         done,
         total,
     })

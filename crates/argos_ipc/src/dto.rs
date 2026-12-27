@@ -184,16 +184,16 @@ dto! {
 }
 
 dto! {
-    /// How far a copy has got, in sectors, the unit a medium fails in. Both
-    /// passes count against the same total.
+    /// How far a part of a copy has got, in sectors, the unit a medium fails in.
     pub struct AcquireProgress {
         /// `sweep` for the pass over the whole medium, `refine` for the return
-        /// to what it skipped.
+        /// to what it left behind, `retry` for each further attempt at the
+        /// sectors that failed, and `checksum` for reading the image again.
         pub pass: String,
         /// Sectors this pass has covered.
         #[cfg_attr(feature = "bindings", ts(type = "number"))]
         pub done: u64,
-        /// Sectors this pass has to cover.
+        /// Sectors this pass has to cover. The later ones have fewer than the first.
         #[cfg_attr(feature = "bindings", ts(type = "number"))]
         pub total: u64,
     }
@@ -210,10 +210,10 @@ dto! {
         /// Sectors the medium holds.
         #[cfg_attr(feature = "bindings", ts(type = "number"))]
         pub sectors: u64,
-        /// Sectors actually read off the medium and into the image.
+        /// Sectors that the image has, those of an earlier copy it went on with included.
         #[cfg_attr(feature = "bindings", ts(type = "number"))]
         pub recovered: u64,
-        /// Runs of sectors that stayed unreadable after both passes.
+        /// Runs of sectors that stayed unreadable after every pass.
         #[cfg_attr(feature = "bindings", ts(type = "number"))]
         pub unreadable_regions: u64,
         /// Sectors never tried, because the copy was stopped before them. Not

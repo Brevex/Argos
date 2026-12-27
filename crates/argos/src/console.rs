@@ -17,9 +17,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use argos_device::acquire::{Progress, Report};
+use argos_device::TrimState;
 use argos_device::disks::{self, NodeKind};
-use argos_device::{SectorRange, TrimState};
 use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{ArtifactRecord, Balance, Ceiling, Coverage, Manifest, TriageStatus};
@@ -27,7 +26,7 @@ use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
-use crate::jobs::{Finished, Scan};
+use crate::jobs::{Acquisition, Advance, Copied, Finished, Scan};
 use crate::lock;
 use crate::results::{self, Exported, Filter};
 
@@ -51,7 +50,7 @@ fn count(label: &str, number: u64, text: &str) {
 }
 
 /// Prints what to know about a medium before trusting what comes from it.
-pub fn warnings(warnings: &[String]) {
+fn warnings(warnings: &[String]) {
     for warning in warnings {
         line("warning", warning);
     }
@@ -107,32 +106,50 @@ pub fn exported(exported: &Exported) {
     }
 }
 
-/// Prints what a copy holds, and exactly what it does not.
-pub fn acquired(report: &Report) {
-    let sectors = report.sector_count();
-    line(
-        "acquired",
-        format_args!("{} of {sectors} sectors", report.recovered_sectors()),
+/// Prints what a copy is about to read, and what it goes on from.
+pub fn copying(copy: &Acquisition) {
+    line("sectors", copy.sectors);
+    count(
+        "resuming",
+        copy.copied,
+        "sectors were read by an earlier copy into the same image",
     );
-    if report.is_complete() {
+    warnings(&copy.warnings);
+}
+
+/// Prints what a copy holds, and exactly what it does not.
+pub fn acquired(copy: &Copied) {
+    let (sectors, recovered) = (copy.sectors(), copy.recovered());
+    line("acquired", format_args!("{recovered} of {sectors} sectors"));
+    if recovered == sectors {
         line("image", "every sector was read");
     }
     count(
         "stopped",
-        report.not_attempted(),
-        "sectors were never tried; the image ends before them or holds zeroes in their place",
+        copy.not_attempted(),
+        "sectors were never tried; the image ends before them or holds zeroes in their place, \
+         and the same command goes on with them",
     );
-    // Named one by one, because this is where the image holds zeroes that were
-    // never on the medium (`A-CONFIDENCE-HONEST`).
-    let unreadable: &[SectorRange] = report.unreadable();
+    // The map has every one of these. This is where the image holds zeroes that
+    // were never on the medium (`A-CONFIDENCE-HONEST`).
+    let unreadable = copy.unreadable().count();
     count(
         "damage",
-        unreadable.len() as u64,
+        unreadable as u64,
         "unreadable runs are zero-filled placeholders in the image, never read data",
     );
-    for range in unreadable {
+    for range in copy.unreadable().take(LISTED_BY_DEFAULT) {
         line("", range);
     }
+    count(
+        "",
+        unreadable.saturating_sub(LISTED_BY_DEFAULT) as u64,
+        "more are in the map",
+    );
+    if let Some(digest) = copy.digest {
+        line("sha256", digest);
+    }
+    line("map", copy.map_path.display());
 }
 
 /// Prints the media this machine exposes, and the shadow copies it holds.
@@ -987,19 +1004,16 @@ impl Status {
         }
     }
 
-    /// Shows how far a pass of a copy is.
-    pub fn copying(&self, progress: Progress) {
-        let (pass, done, total) = match progress {
-            Progress::Swept { done, total } => ("sweep", done, total),
-            Progress::Refined { done, total } => ("refine", done, total),
-        };
+    /// Shows how far a part of a copy is.
+    pub fn copying(&self, advance: Advance) {
+        let Advance { part, done, total } = advance;
         let mut shown = lock(&self.shown);
         if done == total {
-            shown.say(format_args!("{pass} done, {total} sectors"));
+            shown.say(format_args!("{part} done, {total} sectors"));
         } else {
             self.draw(&mut shown, |_| {
                 let percent = percent(done, total);
-                format!("{pass}{percent}   {done} of {total} sectors")
+                format!("{part}{percent}   {done} of {total} sectors")
             });
         }
     }
