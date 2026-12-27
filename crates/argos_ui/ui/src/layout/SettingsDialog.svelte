@@ -173,10 +173,10 @@
           <li>
             <h3>Fragments with no beginning</h3>
             <p>
-              A JPEG that lost its beginning cannot be opened. Name a photograph from the same
-              camera and Argos borrows its header to show what is left. The results go to a
-              separate <code>grafted</code> folder and are not listed in the manifest, because they
-              are not files the drive held.
+              A JPEG that lost its beginning cannot be opened. Argos shows what is left with the
+              header of another photograph on the drive, or with the one most cameras write. If
+              yours wrote a different one, name a photograph that it took. Needs fragment
+              reassembly.
             </p>
             <div class="picker">
               <Button disabled={locked} onclick={chooseReference}>
@@ -386,11 +386,6 @@
     margin: 0;
     font-size: inherit;
     font-weight: 400;
-  }
-
-  code {
-    font-family: inherit;
-    color: var(--text);
   }
 
   .picker {

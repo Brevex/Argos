@@ -1,4 +1,4 @@
-//! What this program does to a medium: scan it, copy it, graft it.
+//! What this program does to a medium: scan it, and copy it.
 //!
 //! The terminal and `argos serve` run these same jobs, so a window cannot
 //! recover anything the command line does not (`A-CLI-FIRST`). Nothing here
@@ -15,7 +15,6 @@
 //! is the administrator's. It is given to the account that asked, and a
 //! destination that does not allow that is said out loud.
 
-use std::cell::OnceCell;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -28,13 +27,13 @@ use anyhow::{Context, bail, ensure};
 use argos_device::acquire::{self, Progress, Report};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::{DeviceClass, Source};
-use argos_engine::carve::graft::{self, Grafted, Reference};
-use argos_engine::finding::{ByteRange, Stage};
+use argos_engine::carve::graft::Lender;
+use argos_engine::finding::Stage;
 use argos_engine::fs::Origin;
 use argos_engine::manifest::Manifest;
 use argos_engine::store::{self, Folder, Owner, ReportError, Store};
 use argos_engine::{
-    Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
+    Medium, ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };
 
 use crate::lock;
@@ -48,9 +47,6 @@ pub struct Request {
     pub out: PathBuf,
     /// What the scan covers and how hard it looks.
     pub config: ScanConfig,
-    /// A photograph from the same batch as what is missing, whose header is
-    /// lent to fragments that have none once the scan is done.
-    pub reference: Option<PathBuf>,
     /// What an earlier scan recorded, to search again without sweeping the
     /// medium: finding that is what a scan spends its hours on.
     pub resume_from: Option<Manifest>,
@@ -60,6 +56,23 @@ pub struct Request {
 /// limit: the search ends when it runs out of candidates.
 pub fn budget(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// The header of the photograph at `path`, for the data of those that lost their own.
+///
+/// # Errors
+///
+/// Fails when it does not read, or is not one that can lend its header.
+pub fn lender(path: &Path) -> anyhow::Result<Lender> {
+    let photograph =
+        fs::read(path).with_context(|| format!("cannot read the reference {}", path.display()))?;
+    Lender::given(&photograph).with_context(|| {
+        format!(
+            "{} cannot lend its header: a reference must be a baseline or extended sequential \
+             JPEG, as cameras write them, and from the camera whose photographs are missing",
+            path.display()
+        )
+    })
 }
 
 /// A scan with everything it needs in hand.
@@ -75,7 +88,6 @@ pub struct Scan {
     medium: Medium<Source>,
     store: Store,
     log: ScanLog,
-    graft: Option<Graft>,
     resume_from: Option<Manifest>,
 }
 
@@ -87,8 +99,6 @@ pub struct Finished {
     /// The manifest, which describes what reached the output directory either
     /// way.
     pub manifest: PathBuf,
-    /// What became of the sweep for headerless fragments, when one ran.
-    pub graft: Option<String>,
 }
 
 impl Scan {
@@ -97,14 +107,13 @@ impl Scan {
     /// # Errors
     ///
     /// Fails when the output could land on the medium or on the results of an
-    /// earlier run, when the medium or the reference cannot be used, or when
-    /// the output directory cannot be written.
+    /// earlier run, when the medium cannot be used, or when the output directory
+    /// cannot be written.
     pub fn open(request: Request) -> anyhow::Result<Self> {
         let Request {
             source,
             out,
             config,
-            reference,
             resume_from,
         } = request;
         refuse_writing_onto_source(&source, &out)?;
@@ -119,12 +128,6 @@ impl Scan {
             views.push(Source::open(&source)?);
         }
         let medium = Medium::new(views, len).context("cannot read the source")?;
-        // Now, so that a photograph that cannot lend its header is refused
-        // before the scan and not after it.
-        let graft = reference
-            .map(|reference| Graft::open(&source, &out.join("grafted"), &reference, &config))
-            .transpose()?;
-
         let mut folder = Folder::create(&out, owner())?;
         // The first file in it, which shows whether the person can have them.
         let log = ScanLog::create(&mut folder)?;
@@ -142,7 +145,6 @@ impl Scan {
             medium,
             store: Store::new(folder),
             log,
-            graft,
             resume_from,
         })
     }
@@ -151,25 +153,17 @@ impl Scan {
     /// nothing describes are bytes nobody can attribute to a sector
     /// (`A-PROVENANCE`).
     ///
-    /// `on_graft` hears of each picture made from a fragment with no header,
-    /// when the scan was asked for them.
-    ///
     /// # Errors
     ///
     /// Fails when the manifest cannot be written. What ended a scan that
     /// failed on the way is in [`Finished`], beside the manifest it left.
-    pub fn run(
-        self,
-        progress: &dyn ProgressSink,
-        on_graft: impl FnMut(&str, &Grafted),
-    ) -> anyhow::Result<Finished> {
+    pub fn run(self, progress: &dyn ProgressSink) -> anyhow::Result<Finished> {
         let Self {
             session,
             description,
             medium,
             mut store,
             log,
-            graft,
             resume_from,
             ..
         } = self;
@@ -186,36 +180,7 @@ impl Scan {
             Ok(report) => log.summary(report),
             Err(error) => log.line(format_args!("scan failed: {error}")),
         }
-
-        // A person who stopped the scan asked for the end of the run, not for
-        // another read of the whole medium.
-        let whole = matches!(&outcome, Ok(report) if report.state == RunState::Finished);
-        let graft = graft.filter(|_| whole).map(|graft| {
-            let stopped = || session.state() == RunState::Cancelled;
-            // The scan's own results are written by now, and a fault in this
-            // extra pass does not cost them.
-            match graft.run(on_graft, &stopped) {
-                Ok(Grafts {
-                    entered,
-                    written,
-                    stopped,
-                }) => format!(
-                    "grafted {written} of {entered} headerless fragments into grafted/{}: pixels \
-                     in a header this tool supplied, not files the medium held",
-                    if stopped {
-                        " before the sweep was stopped"
-                    } else {
-                        ""
-                    }
-                ),
-                Err(error) => format!("the graft sweep failed: {error:#}"),
-            }
-        });
-        Ok(Finished {
-            outcome,
-            manifest,
-            graft,
-        })
+        Ok(Finished { outcome, manifest })
     }
 }
 
@@ -244,118 +209,6 @@ fn write_manifest(
     });
     progress.emit(ScanEvent::StageFinished { stage, findings });
     Ok(written)
-}
-
-/// A sweep for fragments no header reaches.
-///
-/// What it writes is pixels in a header this tool supplied, not files the
-/// medium held. They go to a directory of their own and into no manifest,
-/// because a listing where the two look alike leads to a wrong conclusion
-/// (`A-CONFIDENCE-HONEST`).
-pub struct Graft {
-    /// The header every picture is drawn with.
-    pub reference: Reference,
-    /// What to know about the medium before trusting the result.
-    pub warnings: Vec<String>,
-    view: Source,
-    range: ByteRange,
-    out: Folder,
-}
-
-/// What a graft sweep came to.
-#[derive(Clone, Copy, Debug)]
-pub struct Grafts {
-    /// Fragments a restart marker let it enter.
-    pub entered: usize,
-    /// The ones that decoded to a picture.
-    pub written: usize,
-    /// Whether it was stopped before the end of its range.
-    pub stopped: bool,
-}
-
-impl Graft {
-    /// Opens `source` to lend the header of the photograph at `reference` to
-    /// the fragments in the range `config` covers, and creates `out`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the photograph has no header to lend, when the output could
-    /// land on the medium, or when either cannot be opened.
-    pub fn open(
-        source: &Path,
-        out: &Path,
-        reference: &Path,
-        config: &ScanConfig,
-    ) -> anyhow::Result<Self> {
-        let photograph = fs::read(reference)
-            .with_context(|| format!("cannot read the reference {}", reference.display()))?;
-        let reference = Reference::read(&photograph).with_context(|| {
-            format!(
-                "{} cannot lend its header: a reference must be a whole baseline or extended \
-                 sequential JPEG, one of the photographs this medium already gave back, from the \
-                 same camera as what is missing",
-                reference.display()
-            )
-        })?;
-        refuse_writing_onto_source(source, out)?;
-        let view = Source::open(source)?;
-        let mut warnings = warnings(source, &view);
-        let out = Folder::create(out, owner())?;
-        if let Some(refusal) = out.refusal() {
-            warnings.push(stays_with_the_administrator(out.path(), refusal));
-        }
-        Ok(Self {
-            reference,
-            warnings,
-            range: config.range_within(view.geometry().capacity_bytes()),
-            view,
-            out,
-        })
-    }
-
-    /// Runs the sweep. `on_graft` hears of each picture and the name of its
-    /// file; `cancelled` is asked before every read.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a picture cannot be written.
-    pub fn run(
-        mut self,
-        mut on_graft: impl FnMut(&str, &Grafted),
-        cancelled: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Grafts> {
-        let mut written = 0;
-        // Set by the first picture that cannot be written, which ends the
-        // sweep: the ones after it would go to the same place.
-        let failure = OnceCell::new();
-        let entered = graft::sweep(
-            &mut self.view,
-            self.range,
-            &self.reference,
-            |grafted| {
-                if failure.get().is_some() {
-                    return;
-                }
-                let name = format!("grafted-{:016x}.jpg", grafted.at.get());
-                let picture = self.out.write(&name, |file| file.write_all(&grafted.bytes));
-                if let Err(error) = picture {
-                    let _ = failure.set(error);
-                    return;
-                }
-                written += 1;
-                on_graft(&name, &grafted);
-            },
-            &|| failure.get().is_some() || cancelled(),
-        );
-        if let Some(error) = failure.into_inner() {
-            return Err(error.into());
-        }
-        Ok(Grafts {
-            entered,
-            written,
-            stopped: cancelled(),
-        })
-    }
 }
 
 /// A copy of a medium into a new raw image.
@@ -684,11 +537,6 @@ impl ScanLog {
         let coverage = &report.coverage;
         let cost = coverage.reassembly_cost;
         let census = coverage.residue_census;
-        let with_restarts = report
-            .fragmentation
-            .iter()
-            .filter(|broken| broken.restarts > 0)
-            .count();
         let residual = report
             .volumes
             .iter()
@@ -723,12 +571,6 @@ impl ScanLog {
             cost.exact_decodes,
             cost.exact_bytes / MIB,
         ));
-        // Whether a frame carries restart markers is the encoder's choice, so
-        // how far entering at them can reach is measured on every medium.
-        self.line(format_args!(
-            "restart points {with_restarts} of {} fragmented candidates declare them",
-            report.fragmentation.len()
-        ));
         self.line(format_args!(
             "unreadable     {} regions, {} findings run into one",
             report.unreadable.len(),
@@ -736,11 +578,12 @@ impl ScanLog {
         ));
         self.line(format_args!(
             "not written    {} under the size floor, {} partial prefixes reported, {} photographs \
-             rebuilt around a gap, {} fragmented candidates skipped as too small and {} because \
-             it is known whose they are",
+             rebuilt around a gap, {} pieces shown with the header of another, {} fragmented \
+             candidates skipped as too small and {} because it is known whose they are",
             coverage.omitted_assets,
             coverage.partial_prefixes,
             coverage.rebuilt,
+            coverage.grafted,
             coverage.reassembly_skipped_small,
             coverage.reassembly_skipped_known
         ));

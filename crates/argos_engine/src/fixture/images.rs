@@ -823,8 +823,8 @@ pub struct Camera {
     pub make: &'static str,
     pub model: &'static str,
     quality: u8,
-    /// Whether the colours have half the rows, and not only half the columns.
-    halves_rows: bool,
+    /// How many blocks of the brightness there are for one of each colour.
+    sampling: jpeg_encoder::SamplingFactor,
     /// MCUs between two restart markers, and none for zero.
     restarts: u16,
 }
@@ -835,7 +835,7 @@ impl Camera {
         make: "Argos",
         model: "Compact",
         quality: 92,
-        halves_rows: false,
+        sampling: jpeg_encoder::SamplingFactor::F_2_1,
         restarts: 0,
     };
 
@@ -847,12 +847,28 @@ impl Camera {
         ..Self::COMPACT
     };
 
+    /// One that turns the pictures it took upright. The two blocks of a unit then lie one
+    /// below the other. One in eight did.
+    pub const TURNED: Self = Self {
+        model: "Turned",
+        sampling: jpeg_encoder::SamplingFactor::F_1_2,
+        ..Self::COMPACT
+    };
+
+    /// One whose restart markers are as far apart as those of no other. So nothing but the
+    /// header of one of its photographs reads the data of another.
+    pub const UNCOMMON: Self = Self {
+        model: "Uncommon",
+        restarts: 24,
+        ..Self::COMPACT
+    };
+
     /// A telephone of some years later.
     pub const PHONE: Self = Self {
         make: "Argos",
         model: "Phone",
         quality: 88,
-        halves_rows: true,
+        sampling: jpeg_encoder::SamplingFactor::F_2_2,
         restarts: 0,
     };
 
@@ -930,11 +946,7 @@ impl Camera {
     fn encoded(&self, pixels: &[u8], (width, height): (u16, u16)) -> Vec<u8> {
         let mut out = Vec::new();
         let mut encoder = jpeg_encoder::Encoder::new(&mut out, self.quality);
-        encoder.set_sampling_factor(if self.halves_rows {
-            jpeg_encoder::SamplingFactor::F_2_2
-        } else {
-            jpeg_encoder::SamplingFactor::F_2_1
-        });
+        encoder.set_sampling_factor(self.sampling);
         if self.restarts > 0 {
             encoder.set_restart_interval(self.restarts);
         }

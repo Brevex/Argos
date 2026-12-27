@@ -234,6 +234,7 @@
     "bytes_swept": 8388608,
     "dropped_unreadable": 0,
     "duplicates": 0,
+    "grafted": 0,
     "journal_deletions": 0,
     "metadata_unconfirmed": 0,
     "omitted_assets": 0,
@@ -243,10 +244,10 @@
     "reassembly_cost": {
       "exact_bytes": 487467,
       "exact_decodes": 14,
-      "hypotheses": 67,
+      "hypotheses": 70,
       "path_bytes": 164827,
       "path_decodes": 10,
-      "probe_bytes": 172321
+      "probe_bytes": 197089
     },
     "reassembly_skipped_known": 0,
     "reassembly_skipped_small": 0,
@@ -281,8 +282,7 @@
       "decoded_end": 2113710,
       "format": "jpeg",
       "offset": 2097152,
-      "required": 4800,
-      "restarts": 0
+      "required": 4800
     },
     {
       "break_at": 3166210,
@@ -292,8 +292,7 @@
       "decoded_end": 3166162,
       "format": "jpeg",
       "offset": 3145728,
-      "required": 7500,
-      "restarts": 0
+      "required": 7500
     },
     {
       "break_at": 4202635,
@@ -303,8 +302,7 @@
       "decoded_end": 4202633,
       "format": "jpeg",
       "offset": 4194304,
-      "required": 4800,
-      "restarts": 0
+      "required": 4800
     }
   ],
   "leftovers": [

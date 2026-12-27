@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use argos_engine::carve::decode::MAX_DECODE_BYTES;
-use argos_engine::carve::rebuild;
+use argos_engine::carve::compose::compose;
+use argos_engine::carve::decode::{MAX_DECODE_BYTES, decode_rgba};
+use argos_engine::carve::graft::Lender;
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, LostFile, Spans, Stage,
@@ -30,6 +31,12 @@ const CHUNK: usize = argos_engine::MIN_CHUNK_BYTES;
 
 fn views(image: &[u8], count: usize) -> Vec<Cursor<Vec<u8>>> {
     (0..count).map(|_| Cursor::new(image.to_vec())).collect()
+}
+
+/// What there is of the artifacts but for the pieces that nothing says the photograph of.
+fn without_pieces(mut artifacts: Vec<Collected>) -> Vec<Collected> {
+    artifacts.retain(|found| found.finding.confidence != Confidence::Grafted);
+    artifacts
 }
 
 fn config(workers: usize) -> ScanConfig {
@@ -1304,6 +1311,7 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
 
             let (artifacts, _) = scan(&volume.into_bytes());
 
+            let artifacts = without_pieces(artifacts);
             assert_eq!(artifacts.len(), 1 + others_found, "{artifacts:?}");
             assert_eq!(artifacts[0].finding.name.as_deref(), Some("photo.jpg"));
             assert_eq!(artifacts[0].finding.confidence, confidence);
@@ -1526,6 +1534,7 @@ fn a_file_of_a_lost_volume_ends_before_what_others_have_there() {
 
     let origins: Vec<_> = report.volumes.iter().map(|volume| volume.origin).collect();
     assert_eq!(origins, [Origin::Current, Origin::Residual]);
+    let artifacts = without_pieces(artifacts);
     assert_eq!(artifacts.len(), 2, "{artifacts:?}");
     for (name, photo) in ["had.jpg", "gone.jpg"].into_iter().zip(&photos) {
         let named = |found: &&Collected| found.finding.name.as_deref() == Some(name);
@@ -4084,6 +4093,7 @@ fn comes_back_from_two_pieces(image: &[u8]) {
 
         let (artifacts, report) = scan_with(&disk, config(2));
 
+        let artifacts = without_pieces(artifacts);
         assert_eq!(artifacts.len(), 1, "{what}: {artifacts:?}");
         assert!(artifacts[0].bytes == image, "{what}: other bytes");
         let finding = &artifacts[0].finding;
@@ -4366,7 +4376,7 @@ fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
     let whole = turns.at as u64..(turns.at + turns.glued.len()) as u64;
     let mut as_it_lay = Vec::new();
     for step in 0..=4 {
-        let session = ScanSession::new(config);
+        let session = ScanSession::new(config.clone());
         let cancel = CancelAtStep {
             session: session.clone(),
             step,
@@ -4430,7 +4440,7 @@ fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
         &disk[usize::try_from(start).expect("a start")..usize::try_from(end).expect("an end")]
     });
     let (data, scratch) = (data.concat(), &mut Scratch::new());
-    let made = rebuild::compose(&data, &finding.extents, &finding.rests, scratch);
+    let made = compose(None, &data, &finding.extents, &finding.rests, scratch);
     let made = made.expect("a photograph").bytes;
     assert!(made == rebuilt.bytes, "the file is made of something else");
     let (src, len) = (&mut Cursor::new(&rebuilt.bytes), rebuilt.bytes.len() as u64);
@@ -4471,6 +4481,115 @@ fn an_end_is_that_of_the_photograph_nearest_to_it() {
     assert_eq!(nearest.confidence, Confidence::Rebuilt);
     let end = nearest.extents[1].end_saturating().get();
     assert_eq!(end, (other + second.len()) as u64);
+}
+
+/// A piece without a header is read with that of another photograph of its coding, or with
+/// what nearly all cameras write when there is none. The file says whose header that is, and
+/// is the one that anybody can make of the bytes that it names.
+#[test]
+fn a_photograph_whose_beginning_is_gone_is_shown_with_the_header_of_another() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const GONE: usize = 20 * BLOCK;
+    let of = |camera: images::Camera, seed| camera.picture(1280, 960, "2008:07:12 15:30:00", seed);
+    let whole = of(images::Camera::COMPACT, 0x000A_0011);
+    let same = of(images::Camera::COMPACT, 0x000A_0012);
+    // A decoder reads the data of either as that of the other.
+    let another = of(images::Camera::TURNED, 0x000A_0013);
+    let [whole_at, same_at, another_at] = [4 * BLOCK, 220 * BLOCK, 440 * BLOCK];
+    let disk = images::Disk::noisy(660 * BLOCK, 0x51ED_0AB8)
+        .with(whole_at, &whole)
+        .with(same_at, &same[GONE..])
+        .with(another_at, &another[GONE..])
+        .into_bytes();
+
+    let (artifacts, report) = scan(&disk);
+    let pieces = artifacts.iter();
+    let pieces = pieces.filter(|found| found.finding.confidence == Confidence::Grafted);
+    let pieces: Vec<&Collected> = pieces.collect();
+    assert_eq!((report.coverage.grafted, pieces.len()), (2, 2));
+    for (at, left, by) in [
+        (same_at, same.len() - GONE, Some(whole_at as u64)),
+        (another_at, another.len() - GONE, None),
+    ] {
+        let lies = |piece: &&&Collected| (at..at + left).contains(&start_of(piece));
+        let piece = pieces.iter().find(lies).expect("a piece of it");
+        let (finding, start) = (&piece.finding, start_of(piece));
+        let end = start + usize::try_from(finding.length()).expect("a length");
+        assert!(end <= at + left && (end - start) * 10 >= left * 9);
+        let lent = finding.lent.as_ref().expect("a header");
+        assert_eq!(lent.by.map(ByteOffset::get), by);
+        assert_eq!((finding.stage, &finding.name), (Stage::Reassembly, &None));
+
+        let (header, scratch) = (Some(&*lent.header), &mut Scratch::new());
+        let (extents, rests) = (&finding.extents, &finding.rests);
+        let made = compose(header, &disk[start..end], extents, rests, scratch);
+        assert!(made.expect("a picture").bytes == piece.bytes, "{at}");
+        let (src, len) = (&mut Cursor::new(&piece.bytes), piece.bytes.len() as u64);
+        let verdict = carve::validate(Format::Jpeg, src, ByteOffset::new(0), len, scratch);
+        assert_eq!(verdict.expect("memory"), Verdict::Whole(len));
+    }
+}
+
+/// Where the first byte of what was `found` lies.
+fn start_of(found: &Collected) -> usize {
+    usize::try_from(found.finding.extents[0].start.get()).expect("a place in memory")
+}
+
+/// Of a camera like no other neither what the medium has nor what is common reads the data.
+/// A photograph that was kept elsewhere does.
+#[test]
+fn a_photograph_that_is_given_lends_its_header() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let camera = images::Camera::UNCOMMON;
+    let photograph = |seed| camera.picture(1024, 768, "2008:07:12 15:30:00", seed);
+    let (lost, given) = (photograph(0x000A_0014), photograph(0x000A_0015));
+    let disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB9)
+        .with(20 * BLOCK, &lost[5 * BLOCK..])
+        .into_bytes();
+
+    let (artifacts, report) = scan(&disk);
+    assert!(artifacts.is_empty(), "{artifacts:?}");
+    let left = report.leftovers.as_deref().unwrap_or_default();
+    assert!(!left.is_empty(), "and it is known that something is there");
+
+    let lender = Lender::given(&given).expect("a header");
+    let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
+    let config = builder.lender(lender).build().expect("valid");
+    let (artifacts, report) = scan_with(&disk, config);
+    let [piece] = &*artifacts else {
+        panic!("one piece, not {artifacts:?}");
+    };
+    assert_eq!(report.coverage.grafted, 1);
+    assert_eq!(piece.finding.confidence, Confidence::Grafted);
+    let header = piece.finding.lent.as_ref().expect("a header");
+    assert_eq!(header.by, None, "it is not on the medium");
+    let held = (lost.len() - 5 * BLOCK) as u64;
+    assert!(piece.finding.length() * 10 >= held * 9);
+}
+
+/// Cameras write what reads the data at the end of the header. What is left of one says how
+/// large the picture is and where all of it belongs.
+#[test]
+fn a_photograph_without_the_front_of_its_header_comes_back_with_all_of_its_picture() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let camera = images::Camera::COMPACT;
+    let photograph = camera.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0016);
+    let at = 20 * BLOCK;
+    let disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0ABA)
+        .with(at + BLOCK, &photograph[BLOCK..])
+        .into_bytes();
+
+    let (artifacts, report) = scan(&disk);
+    let rebuilt = artifacts.iter();
+    let mut rebuilt = rebuilt.filter(|found| found.finding.confidence == Confidence::Rebuilt);
+    let (Some(found), None) = (rebuilt.next(), rebuilt.next()) else {
+        panic!("one photograph, not {artifacts:?}");
+    };
+    assert_eq!((report.coverage.rebuilt, report.coverage.grafted), (1, 0));
+    let end = found.finding.extents[0].end_saturating().get();
+    assert_eq!(end, (at + photograph.len()) as u64);
+    let [found, taken] = [&found.bytes, &photograph].map(|image| decode_rgba(Format::Jpeg, image));
+    assert!(found.is_some() && found == taken, "another picture");
 }
 
 /// A row or two at the top of a grey picture is not worth a file, and more is.
@@ -4765,7 +4884,7 @@ fn a_picture_that_cannot_be_decoded_is_still_measured_by_its_frame() {
 fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
     // The results do not show how often a scan read the medium, and on a
     // spinning disk that is most of what it costs.
-    let mut disk = images::Disk::filled(4 * 1024 * 1024);
+    let mut disk = images::Disk::noisy(4 * 1024 * 1024, 0x51ED_0AB7);
     for n in 0..8_usize {
         // Distinct, or deduplication by content hash collapses them into one.
         let photo = images::photo_jpeg(640, 480, 0x51 + n as u64);

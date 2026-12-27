@@ -435,7 +435,6 @@ pub fn torn<R: Read + Seek>(
         declared: Some(header.dimensions()),
         decoded: place.unit(),
         required: header.units(),
-        restarts: header.restart_interval(),
     })
 }
 

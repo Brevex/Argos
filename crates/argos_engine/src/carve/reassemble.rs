@@ -229,15 +229,6 @@ pub struct Broken {
     pub decoded: u32,
     /// Units the whole image takes, in the same counting.
     pub required: u32,
-    /// MCUs between the restart markers the frame declares, zero when it
-    /// declares none.
-    ///
-    /// After a restart marker the DC predictors start over, so a fragment can
-    /// be decoded from there without the one before it, and the number of the
-    /// marker narrows down where in the picture it belongs (Uzun & Sencar,
-    /// 2015).
-    #[serde(default)]
-    pub restarts: u16,
 }
 
 /// The two fields a manifest states [`Broken::declared`] in.

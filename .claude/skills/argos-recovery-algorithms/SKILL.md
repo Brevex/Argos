@@ -32,8 +32,8 @@ exists only in code drifts, and two agents will implement it two ways.
 | Where a piece of a JPEG can begin | E |
 | Evidence of the picture, index of a medium, pixels at a join, a photograph in pieces | E |
 | A photograph with a part gone | E |
+| A piece without a header | E |
 | A PNG in pieces | E |
-| A known reference (grafting) | by hand |
 | Confidence tiers and finding merge/dedup | F |
 
 When implementing, also invoke `argos-ondisk-parsing` (the parsers these specs need) and

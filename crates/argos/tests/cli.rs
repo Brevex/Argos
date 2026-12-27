@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
-    Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
+    Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png, truncated,
 };
 use argos_engine::fixture::volumes::{NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_indx, ntfs_name};
 use argos_engine::triage::RULES_VERSION;
@@ -206,7 +206,7 @@ fn a_scan_that_cannot_be_right_is_refused_before_it_creates_anything() {
         &["--range", "notarange"],
         &["--range", "10..abc"],
         &["--carve-only", "--metadata-only"],
-        // The sweep that needs the reference comes after a scan of hours.
+        // What a reference is for comes after a sweep of hours.
         &["--reference", drawing.to_str().expect("a name in UTF-8")],
     ] {
         refusal(case.scan("out").args(settings));
@@ -611,25 +611,42 @@ fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
     assert!(printed.contains("  probably /beach.jpg"), "{printed}");
 }
 
-/// During a scan or without one, and never among the files the medium held.
+/// During a scan, or later for what one has left without it, and again for what one has
+/// shown: that can still be a piece of something. Each says what the picture is and that its
+/// header is of no image on the medium.
 #[test]
-fn a_photograph_lends_its_header_to_a_fragment_that_lost_its_own() {
-    let photograph = photo_jpeg_with_restarts(1024, 768, 0x6E4F, 2);
-    let fragment = &photograph[photograph.len() / 2..];
-    let case = Case::of(Disk::noisy(4 << 20, 0x6E50).with(1 << 20, fragment));
+fn a_photograph_lends_its_header_to_a_piece_that_lost_its_own() {
+    let [lost, kept] = [0x6E4F, 0x6E50]
+        .map(|seed| Camera::UNCOMMON.picture(1024, 768, "2008:07:12 15:30:00", seed));
+    let case = Case::of(Disk::noisy(4 << 20, 0x6E51).with(1 << 20, &lost[5 * BLOCK..]));
     let reference = case.at("reference.jpg");
-    std::fs::write(&reference, &photograph).expect("room for a reference");
+    std::fs::write(&reference, &kept).expect("room for a reference");
 
-    run(case.scan("scan").arg("--reference").arg(&reference));
-    let mut graft = argos("graft");
-    graft.arg(case.image()).arg("--reference").arg(&reference);
-    let (printed, _) = run(graft.arg("--out").arg(case.at("alone")));
+    run(&mut case.scan("without"));
+    assert_eq!(artifacts(&manifest_of(&case.at("without"))).len(), 0);
+    run(case.scan("during").arg("--reference").arg(&reference));
+    for (from, to) in [("without", "later"), ("during", "again")] {
+        let mut search = argos("reassemble");
+        search.arg("--from").arg(case.at(from)).arg(case.image());
+        search.arg("--out").arg(case.at(to));
+        search.args(["--min-long-side", "0"]);
+        let (printed, _) = run(search.arg("--reference").arg(&reference));
+        let line = printed.lines().find(|line| line.starts_with("grafted"));
+        assert!(line.is_some_and(|line| line.contains(" 1 ")), "{printed}");
+    }
 
-    let pictures = contents(&case.at("alone"));
-    assert!(!pictures.is_empty(), "{printed}");
-    assert_eq!(contents(&case.at("scan/grafted")), pictures);
-    assert_eq!(artifacts(&manifest_of(&case.at("scan"))).len(), 0);
-    assert!(printed.contains("not files the medium held"), "{printed}");
+    let [during, later, again] = ["during", "later", "again"].map(|name| {
+        let manifest = manifest_of(&case.at(name));
+        let [piece] = artifacts(&manifest) else {
+            panic!("{name}: one picture, not {manifest}");
+        };
+        assert_eq!(piece["confidence"], "grafted", "{name}");
+        assert_eq!(piece["rests"].as_array().map(Vec::len), Some(1), "{name}");
+        assert_eq!(piece.get("header_of"), None, "{name}");
+        assert_eq!(manifest["coverage"]["grafted"], 1, "{name}");
+        read(case.at(name).join("000000.jpg"))
+    });
+    assert!(later == during && again == during, "one picture each time");
 }
 
 #[test]

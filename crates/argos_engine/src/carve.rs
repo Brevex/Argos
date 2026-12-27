@@ -20,6 +20,7 @@ use crate::finding::{ByteOffset, Format, MediumError, read_up_to};
 use reassemble::Broken;
 
 pub mod blocks;
+pub mod compose;
 pub mod decode;
 pub mod entropy;
 mod evidence;

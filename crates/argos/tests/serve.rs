@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use argos_engine::fixture::images::{Disk, icon_png, photo_jpeg, photo_jpeg_with_restarts, png};
+use argos_engine::fixture::images::{Camera, Disk, icon_png, photo_jpeg, png};
 
 /// A client of one `argos serve` process.
 struct Engine {
@@ -498,15 +498,15 @@ fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
 }
 
 #[test]
-fn a_graft_over_the_wire_writes_its_files_and_nothing_but_messages() {
-    // This client reads every line as a message, so one meant for a terminal
-    // fails here.
+fn a_reference_over_the_wire_lends_its_header() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, 2);
+    let [lost, kept] = [2, 3]
+        .map(|seed| Camera::UNCOMMON.picture(1024, 768, "2008:07:12 15:30:00", 0x0A0F_0000 + seed));
     let reference = dir.path().join("reference.jpg");
-    std::fs::write(&reference, &photo).expect("write the reference");
-    // The second half of a photograph, whose header is nowhere on the medium.
-    let orphan = &photo[photo.len() / 2..photo.len() - 2];
+    std::fs::write(&reference, &kept).expect("write the reference");
+    // The second half of a photograph, whose header is nowhere on the medium. Nothing but
+    // the reference reads it.
+    let orphan = &lost[lost.len() / 2..];
     let image = dir.path().join("fixture.img");
     let disk = Disk::noisy(4 << 20, 0x0A0F_0000_0000_0001).with(1 << 20, orphan);
     std::fs::write(&image, disk.into_bytes()).expect("write fixture disk");
@@ -522,14 +522,9 @@ fn a_graft_over_the_wire_writes_its_files_and_nothing_but_messages() {
             "triage": false, "minLongSide": 0, "previews": false,
         }),
     );
-    engine.drain_until_finished();
-    let grafted = std::fs::read_dir(session.join("grafted"))
-        .expect("the graft sweep ran")
-        .count();
-    assert!(
-        grafted > 0,
-        "the fixture must give the sweep something to say"
-    );
+    let (_, finished) = engine.drain_until_finished();
+    assert_eq!(finished["state"], "finished", "{finished}");
+    assert!(session.join("000000.jpg").exists(), "{finished}");
 }
 
 #[test]

@@ -10,6 +10,7 @@ It supports:
 * Recovery from NTFS, ext2/3/4, FAT12/16/32, exFAT, APFS and btrfs metadata
 * Reassembly of photographs stored in fragmented pieces
 * Rebuilding of photographs whose middle was overwritten, with grey in place of what is gone
+* Showing pieces of photographs whose header was overwritten, with the header of another one
 
 ![Argos](docs/images/argos.png)
 

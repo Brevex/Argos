@@ -435,19 +435,18 @@ impl fmt::Display for Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confidence {
-    /// Bytes of the medium decoded in a header this tool supplied.
+    /// A piece of a photograph whose header is gone, read with that of another one.
     ///
-    /// A fragment without a header, entered at a restart marker and given the
-    /// header of another photograph of the same batch. The pixels are the
-    /// medium's, their arrangement is not, and it is the one tier whose
-    /// artifact is no file the medium ever held.
+    /// What it shows is the medium's. How bright that is and how strong its contrast
+    /// follow from what keeps it between black and white, and nothing says where in the
+    /// photograph it belongs. So it is no file that the medium ever held.
     Grafted,
-    /// The parts of a photograph on both sides of what is gone, with grey in
-    /// between.
+    /// A photograph without what is gone of it, which is grey.
     ///
-    /// Its header and its data are the medium's own, and the number of units says
-    /// where the part behind belongs. How bright that is on the whole follows from
-    /// the thumbnail, so it is right to within a level or two.
+    /// Its header and its data are the medium's own, and each unit is where it belongs. How
+    /// bright the part behind a gap is on the whole follows from the thumbnail, so it is
+    /// right to within a level or two. When only the front of the header is gone, all of
+    /// the picture can be there.
     Rebuilt,
     /// A fragment or embedded thumbnail; the parent image was not recovered.
     PartialOrThumbnail,
@@ -804,6 +803,20 @@ pub struct Rest {
     pub dc_values: [i32; 4],
 }
 
+/// A header for the data of an image that has lost its own.
+///
+/// It has nothing but what says how the data is read, and is made for this data: the size
+/// is that of the picture, and the steps between two levels can be others than where it
+/// comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lent {
+    /// All that stands in front of the data.
+    pub header: Box<[u8]>,
+    /// Where on the medium the image begins that it comes from, or what is left of the
+    /// header of its own. `None` for one that comes from no image there.
+    pub by: Option<ByteOffset>,
+}
+
 /// One image located by some stage: these extents, in this order, are an image
 /// of this format, with this much evidence behind it.
 ///
@@ -840,8 +853,11 @@ pub struct Finding {
     pub may_go_on_at: Option<[ByteOffset; 2]>,
     /// The parts of a photograph behind what is gone of it. The file is then not
     /// what the extents hold one behind the other, but what
-    /// [`rebuild::compose`](crate::carve::rebuild::compose) makes of them.
+    /// [`compose`](crate::carve::compose::compose) makes of them.
     pub rests: Box<[Rest]>,
+    /// The header that the data is read with when its own is gone. Then all of the
+    /// extents are of [`Finding::rests`].
+    pub lent: Option<Lent>,
 }
 
 impl Finding {
@@ -866,6 +882,7 @@ impl Finding {
             parent: None,
             may_go_on_at: None,
             rests: Box::default(),
+            lent: None,
         }
     }
 
@@ -957,6 +974,7 @@ impl fmt::Debug for Finding {
             .field("parent", &self.parent)
             .field("may_go_on_at", &self.may_go_on_at)
             .field("rests", &self.rests)
+            .field("lent", &self.lent.as_ref().map(|lent| lent.by))
             .finish()
     }
 }

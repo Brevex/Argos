@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
+use crate::carve::graft::Lender;
 use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
@@ -91,7 +92,7 @@ impl Default for Stages {
 
 /// What a scan covers and how much of the machine it may use, validated by
 /// [`ScanConfigBuilder::build`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
     pub(crate) workers: NonZeroUsize,
     pub(crate) chunk_bytes: usize,
@@ -102,6 +103,7 @@ pub struct ScanConfig {
     pub(crate) triage: bool,
     pub(crate) min_long_side: u32,
     pub(crate) reassembly_budget: Option<Duration>,
+    pub(crate) lender: Option<Lender>,
 }
 
 impl Default for ScanConfig {
@@ -118,6 +120,7 @@ impl Default for ScanConfig {
             triage: false,
             min_long_side: DEFAULT_MIN_LONG_SIDE,
             reassembly_budget: Some(DEFAULT_REASSEMBLY_BUDGET),
+            lender: None,
         }
     }
 }
@@ -156,7 +159,7 @@ impl ScanConfig {
 }
 
 /// Chainable builder for [`ScanConfig`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanConfigBuilder {
     config: ScanConfig,
 }
@@ -195,6 +198,15 @@ impl ScanConfigBuilder {
     #[must_use]
     pub fn reassembly_budget(mut self, budget: Option<Duration>) -> Self {
         self.config.reassembly_budget = budget;
+        self
+    }
+
+    /// The header of a photograph from the camera whose photographs are missing. It
+    /// reads the data of those whose own header is gone, as those of the photographs that
+    /// come back do.
+    #[must_use]
+    pub fn lender(mut self, lender: Lender) -> Self {
+        self.config.lender = Some(lender);
         self
     }
 

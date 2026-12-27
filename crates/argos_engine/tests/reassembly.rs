@@ -1,36 +1,27 @@
-//! Putting together what a medium holds in pieces: images in fragments, and
-//! fragments that lost their header.
+//! Putting together the images that a medium holds in pieces.
 //!
 //! Every test plants an image in a layout it chose, so what comes back is held
 //! to the planted extents and bytes. How often that works on a disk that was
 //! not arranged for it is in `recovery_rate.rs`.
 
-use std::cell::RefCell;
-use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
 use std::num::NonZero;
 
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{self, Header};
-use argos_engine::carve::graft::{self, Fault, Grafted, Reference};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
 use argos_engine::carve::reassemble::{self, Attempt, Broken, Cost, Grid, Limits};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Confidence, Format, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
     Camera, Disk, Fragmented, a_little_off, fragmented, icon_png, idat_payload_offset, photo_jpeg,
-    photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_reseal,
+    photo_jpeg_quality, photo_jpeg_with_restarts, photo_png, png, png_reseal,
 };
 
 const MEMORY: &str = "memory has no bad sectors";
-
-/// A photograph of several blocks, so that splitting it means something.
-fn photograph() -> Vec<u8> {
-    photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0)
-}
 
 /// When all of the photographs below were taken.
 const TAKEN: &str = "2008:07:12 15:30:00";
@@ -1224,18 +1215,6 @@ fn a_fragmented_png_declares_its_size_so_a_search_can_skip_the_small_ones() {
     assert!(picture.clears(300));
 }
 
-/// How many broken photographs declare restart markers is how many a graft
-/// could ever enter, and the report counts them from here.
-#[test]
-fn a_broken_candidate_reports_whether_its_frame_declares_restart_markers() {
-    let marked = photo_jpeg_with_restarts(320, 240, 0x5EED_0000_0000_0007, 4);
-    for (image, expected) in [(marked, true), (photograph(), false)] {
-        let layout = fragmented(96 * BLOCK, &image, &[4 * BLOCK, 24 * BLOCK], BLOCK);
-        let broken = break_of(&layout.disk, layout.extents[0].start);
-        assert_eq!(broken.restarts > 0, expected, "{broken:?}");
-    }
-}
-
 /// What a search is told to stop with keeps it from going on.
 #[test]
 fn a_search_ends_when_it_is_told_to() {
@@ -1252,151 +1231,4 @@ fn a_search_ends_when_it_is_told_to() {
     let header = photo.extents[0].start;
     let (stopped, _) = join_until(src, len, header, &[], Grid::default(), &|| true);
     assert_eq!(stopped, None);
-}
-
-#[test]
-fn a_reference_lends_a_header_that_reproduces_its_own_file() {
-    for (photo, stated) in [
-        (photo_jpeg(160, 120, 0x5EED_0000_0000_0001), (160, 120)),
-        // Three components, two of them sampled at half the size.
-        (photo_jpeg_rgb(96, 64, 0x5EED_0000_0000_0008), (96, 64)),
-    ] {
-        let reference = Reference::read(&photo).expect("a usable reference");
-        assert_eq!(reference.dimensions(), stated);
-
-        let picture = &photo[reference.prefix().len()..photo.len() - 2];
-        assert_eq!(reference.graft(picture), photo);
-    }
-}
-
-#[test]
-fn a_reference_decodes_a_siblings_entropy_data() {
-    let reference = photo_jpeg(160, 120, 0x5EED_0000_0000_0002);
-    let sibling = photo_jpeg(160, 120, 0x5EED_0000_0000_0003);
-    let reference = Reference::read(&reference).expect("a usable reference");
-    let header = Reference::read(&sibling)
-        .expect("a photograph")
-        .prefix()
-        .len();
-
-    let grafted = reference.graft(&sibling[header..sibling.len() - 2]);
-
-    let picture = decode_rgba(Format::Jpeg, &grafted).expect("a picture");
-    assert_eq!((picture.width(), picture.height()), (160, 120));
-}
-
-#[test]
-fn a_reference_reports_what_is_wrong_with_it_rather_than_guessing() {
-    let photo = photo_jpeg(64, 64, 0x5EED_0000_0000_0007);
-    let marker = |kind: u8| {
-        photo
-            .windows(2)
-            .position(|pair| pair == [0xFF, kind])
-            .expect("the fixture holds this marker")
-    };
-    // Each scan of a progressive frame has tables of its own, so the header of
-    // one decodes nothing of another.
-    let mut progressive = photo.clone();
-    progressive[marker(0xC0) + 1] = 0xC2;
-
-    for (bytes, fault) in [
-        (progressive.as_slice(), Fault::NotSequential),
-        (b"not a jpeg at all", Fault::NotJpeg),
-        (&photo[..2], Fault::NoScan),
-        (&photo[..marker(0xDA)], Fault::NoScan),
-        (&photo[..marker(0xC4) + 10], Fault::Truncated),
-    ] {
-        assert_eq!(
-            Reference::read(bytes).expect_err("no reference").fault,
-            fault
-        );
-    }
-}
-
-/// Four megabytes of noise with the second half of `photo` in them, and no
-/// header.
-fn headerless(photo: &[u8], reference: &Reference) -> Vec<u8> {
-    let picture = &photo[reference.prefix().len()..photo.len() - 2];
-    Disk::noisy(4 << 20, 0x0A0F_0000_0000_0001)
-        .with(1 << 20, &picture[picture.len() / 2..])
-        .into_bytes()
-}
-
-/// Sweeps all of `disk`: how many runs were entered, and what they gave.
-fn sweep(disk: &[u8], reference: &Reference) -> (usize, Vec<Grafted>) {
-    let mut found = Vec::new();
-    let entered = graft::sweep(
-        &mut Cursor::new(disk),
-        range(0, disk.len()),
-        reference,
-        |grafted| found.push(grafted),
-        &|| false,
-    );
-    (entered, found)
-}
-
-#[test]
-fn a_headerless_fragment_is_recovered_as_pixels_at_the_floor_tier() {
-    let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, 2);
-    let reference = Reference::read(&photo).expect("a usable reference");
-
-    let (entered, found) = sweep(&headerless(&photo, &reference), &reference);
-
-    assert!(entered > 0);
-    assert!(!found.is_empty());
-    for grafted in &found {
-        assert_eq!(grafted.dimensions, (1024, 768), "the reference's frame");
-        let picture = decode_rgba(Format::Jpeg, &grafted.bytes).expect("a picture");
-        let shades: HashSet<_> = picture.rgba().as_chunks::<4>().0.iter().collect();
-        assert!(shades.len() > 64, "{} colours are no picture", shades.len());
-
-        // Below everything whose bytes lay on the medium as they are reported.
-        assert_eq!(grafted.confidence, Confidence::Grafted);
-        assert!(grafted.confidence < Confidence::PartialOrThumbnail);
-    }
-}
-
-#[test]
-fn a_medium_with_no_entropy_data_yields_nothing() {
-    let photo = photo_jpeg_with_restarts(128, 96, 0x0A0F_0000_0000_0004, 2);
-    let reference = Reference::read(&photo).expect("a usable reference");
-    let noise = Disk::noisy(2 << 20, 0x0A0F_0000_0000_0003).into_bytes();
-
-    let (_, found) = sweep(&noise, &reference);
-
-    assert_eq!(found.len(), 0, "a picture made of noise");
-}
-
-/// Only at a restart marker is the decoder's state known without the bytes
-/// before it.
-#[test]
-fn a_fragment_with_no_restart_marker_is_not_entered() {
-    let photo = photo_jpeg(1024, 768, 0x0A0F_0000_0000_0005);
-    let reference = Reference::read(&photo).expect("a usable reference");
-
-    let (_, found) = sweep(&headerless(&photo, &reference), &reference);
-
-    assert_eq!(found.len(), 0, "a picture entered nowhere in particular");
-}
-
-#[test]
-fn a_cancelled_sweep_keeps_what_it_found_and_reads_no_further() {
-    let photo = photo_jpeg_with_restarts(1024, 768, 0x0A0F_0000_0000_0002, 2);
-    let reference = Reference::read(&photo).expect("a usable reference");
-    // Two windows of the sweep, with the same fragment in each.
-    let disk = headerless(&photo, &reference).repeat(2);
-    let (_, whole) = sweep(&disk, &reference);
-
-    let found = RefCell::new(Vec::new());
-    graft::sweep(
-        &mut Cursor::new(&disk),
-        range(0, disk.len()),
-        &reference,
-        |grafted| found.borrow_mut().push(grafted.at),
-        &|| !found.borrow().is_empty(),
-    );
-
-    let found = found.into_inner();
-    assert_ne!(whole.len(), 0, "there is nothing to find");
-    assert_eq!(found.len() * 2, whole.len(), "the second was not read");
 }

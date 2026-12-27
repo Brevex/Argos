@@ -20,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime};
 use argos_device::acquire::{Progress, Report};
 use argos_device::disks::{self, NodeKind};
 use argos_device::{SectorRange, TrimState};
-use argos_engine::carve::graft::Grafted;
 use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Balance, Ceiling, Coverage, Manifest, TriageStatus};
@@ -28,7 +27,7 @@ use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
-use crate::jobs::{Finished, Grafts, Scan};
+use crate::jobs::{Finished, Scan};
 use crate::lock;
 use crate::results::{self, Exported};
 
@@ -65,9 +64,13 @@ pub fn opened(scan: &Scan) {
     warnings(&scan.warnings);
 }
 
-/// Prints what a new search has to go back to.
-pub fn resuming(points: usize) {
-    line("resuming", format_args!("{points} fragmentation points"));
+/// Prints what a new search has to go back to: so many `broken` images, and so many
+/// runs of data that are `left`.
+pub fn resuming(broken: usize, left: usize) {
+    line(
+        "resuming",
+        format_args!("{broken} images that break off, {left} runs of data that nobody has"),
+    );
 }
 
 /// Prints what a scan came to, and where the record of it is.
@@ -76,38 +79,7 @@ pub fn finished(finished: &Finished) {
         Ok(report) => summary(report),
         Err(_) => line("state", "failed"),
     }
-    if let Some(graft) = &finished.graft {
-        line("warning", graft);
-    }
     line("manifest", finished.manifest.display());
-}
-
-/// Prints the frame the grafted strips are drawn in.
-pub fn reference((width, height): (u16, u16)) {
-    line("reference", format_args!("{width}x{height}"));
-}
-
-/// Prints one picture made from a fragment that had no header.
-pub fn graft(name: &str, grafted: &Grafted) {
-    let ((width, height), at) = (grafted.dimensions, grafted.at);
-    println!("  {name}  {width}x{height} entered at medium offset {at}");
-}
-
-/// Prints what a graft sweep came to, and what that is not.
-pub fn grafted(grafts: Grafts) {
-    let Grafts {
-        entered,
-        written,
-        stopped,
-    } = grafts;
-    println!("entered {entered} orphaned runs, {written} decoded to a picture");
-    if stopped {
-        println!("the sweep was stopped before the end of its range");
-    }
-    println!(
-        "these are pixels in a header this tool supplied, not files the medium held: the frame \
-         size is the reference's and each strip's position inside it is unknown"
-    );
 }
 
 /// Prints what an export copied, and what it did not.
@@ -374,7 +346,13 @@ fn shortfalls(report: &ScanReport) {
         (
             "rebuilt",
             coverage.rebuilt,
-            "photographs were put together around a part that is gone; it is grey in them",
+            "photographs were put together without a part that is gone; what it showed is grey",
+        ),
+        (
+            "grafted",
+            coverage.grafted,
+            "pieces of photographs whose header is gone are shown with that of another; their \
+             brightness, their contrast and their place in the picture are not known for sure",
         ),
         (
             "skipped",
@@ -851,7 +829,11 @@ fn coverage(coverage: &Coverage) {
         ),
         (
             coverage.rebuilt,
-            "photographs were put together around a part that is gone, which is grey in them",
+            "photographs were put together without a part that is gone; what it showed is grey",
+        ),
+        (
+            coverage.grafted,
+            "pieces of photographs whose header is gone are shown with that of another",
         ),
         (
             coverage.reassembly_skipped_small,

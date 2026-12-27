@@ -54,6 +54,12 @@ const TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// half as many.
 const MAX_LEFTOVERS: usize = 1 << 18;
 
+/// Most photographs whose headers are read for the data of others, the largest ones, and
+/// how large one of them is at the least. Each is a place for a hard disk to go to, and all
+/// cameras together have a few dozen headers.
+const MAX_LENDERS: usize = 1 << 12;
+const LENDER_BYTES: u64 = 64 * 1024;
+
 impl<V: Read + Seek + Send> Run<'_, V> {
     /// Takes up what the run found out that wrote the manifest `earlier`. What came
     /// back then has its bytes.
@@ -61,6 +67,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let images = earlier.artifacts.iter();
         let images = images.map(|image| (image.confidence, &*image.extents));
         self.in_use = bytes_of(images, &earlier.fragmentation);
+        let images = earlier.artifacts.iter();
+        self.lenders =
+            lenders(images.map(|image| (image.format, image.confidence, &*image.extents)));
         let begun: HashSet<ByteOffset> = (earlier.fragmentation.iter())
             .map(|broken| broken.header)
             .collect();
@@ -102,7 +111,12 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         if let Some(surface) = &self.surface {
             self.report.leftovers = Some(photographs::leftovers(surface, &taken));
         }
-        if self.config.stages.reassembly && !open.is_empty() {
+        let images = self.findings.iter();
+        let images = images.map(|image| (image.format, image.confidence, &*image.extents));
+        self.lenders.extend(lenders(images));
+        self.lenders.sort_unstable();
+        let has_strays = (self.report.leftovers.as_ref()).is_some_and(|left| !left.is_empty());
+        if self.config.stages.reassembly && (!open.is_empty() || has_strays) {
             let found = self.search(open, taken);
             broken.retain(|broken| !found.begun.contains(&broken.header));
             // Of one that was whole as it lay the search says what it is.
@@ -120,11 +134,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             coverage.reassembly_attempted += found.attempted;
             coverage.reassembly_cost.merge(found.cost);
             coverage.reassembled += found.whole.len() as u64;
-            let parts = found.parts.iter();
-            let rebuilt = parts.filter(|part| part.confidence == Confidence::Rebuilt);
-            let rebuilt = rebuilt.count();
-            coverage.rebuilt += rebuilt as u64;
-            coverage.partial_prefixes += (found.parts.len() - rebuilt) as u64;
+            for shown in found.parts.iter().chain(&found.grafts) {
+                match shown.confidence {
+                    Confidence::Rebuilt => coverage.rebuilt += 1,
+                    Confidence::Grafted => coverage.grafted += 1,
+                    _ => coverage.partial_prefixes += 1,
+                }
+            }
             // What there is of the others can still be a piece of something.
             let as_they_lie = found.as_they_lie.iter();
             let as_they_lie = as_they_lie.filter_map(|start| self.torn.get(start));
@@ -136,6 +152,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             }
             self.findings.extend(found.whole);
             self.findings.extend(found.parts);
+            self.findings.extend(found.grafts);
         }
         // One that is whole as it lies is reported as that.
         broken.retain(|broken| !self.torn.contains_key(&broken.header));
@@ -186,7 +203,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let counter = if let Some(budget) = self.config.reassembly_budget {
             Counter::until(control, progress, Stage::Reassembly, budget)
         } else {
-            let steps = photographs.len() * 3 + around.len() + regions.len() + others.len();
+            // One more is what is shown of what nobody has.
+            let steps = photographs.len() * 3 + 1 + around.len() + regions.len() + others.len();
             let steps = steps as u64;
             Counter::start(control, progress, Stage::Reassembly, steps, Unit::Steps)
         };
@@ -209,6 +227,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 leftovers: known.unwrap_or_default(),
                 damage: &damage,
                 whole: &self.torn,
+                lenders: &self.lenders,
+                given: self.config.lender.as_ref(),
                 end,
             };
             let near = look_around(&around, &mut views[0], &taken, setting);
@@ -262,11 +282,29 @@ fn bytes_of<'a>(
             confidence,
             Confidence::PartialOrThumbnail | Confidence::Rebuilt | Confidence::ContiguousCarve
         );
-        !(is_begun && is_open)
+        !(is_begun && is_open) && *confidence != Confidence::Grafted
     });
     known
         .flat_map(|(_, extents)| extents.iter().copied())
         .collect()
+}
+
+/// Where the photographs of `images` begin whose header reads the data of others: the
+/// largest of those that came back whole. They are given by their formats, tiers and
+/// extents.
+fn lenders<'a>(
+    images: impl Iterator<Item = (Format, Confidence, &'a [ByteRange])>,
+) -> Vec<ByteOffset> {
+    let whole = images.filter_map(|(format, confidence, extents)| {
+        let first = extents.first().filter(|first| first.len >= LENDER_BYTES)?;
+        let is_whole = confidence >= Confidence::Reassembled;
+        let length: u64 = extents.iter().map(|extent| extent.len).sum();
+        (format == Format::Jpeg && is_whole).then_some((Reverse(length), first.start))
+    });
+    let mut whole: Vec<(Reverse<u64>, ByteOffset)> = whole.collect();
+    whole.sort_unstable();
+    whole.truncate(MAX_LENDERS);
+    whole.into_iter().map(|(_, start)| start).collect()
 }
 
 /// Leaves the longest [`MAX_LEFTOVERS`] of `runs`, in the order of the medium.
@@ -431,6 +469,12 @@ pub(super) fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> Grid {
 /// written over the image since.
 pub(super) fn grids(volumes: &[Volume], header: ByteOffset) -> Grids {
     Grids::new(allocation_grid(volumes, header), grids_at(volumes, header))
+}
+
+/// The grids of all volumes that `at` lies in, for data of which it is not known where
+/// its file begins.
+pub(super) fn grids_around(volumes: &[Volume], at: ByteOffset) -> Grids {
+    Grids::new(Grid::default(), grids_at(volumes, at))
 }
 
 /// The grids of the `volumes` that the byte `at` lies in.
@@ -675,7 +719,6 @@ mod tests {
             declared: Some((1600, 1200)),
             decoded: 100,
             required: 300,
-            restarts: 0,
             decoded_end: ByteOffset::new(offset + 4000),
         }
     }
@@ -749,7 +792,6 @@ mod tests {
                 declared: Some((1600, 1200)),
                 decoded: 100,
                 required: 300,
-                restarts: 0,
                 decoded_end: ByteOffset::new(base + index * 2 * 1024 * 1024),
             })
             .collect();

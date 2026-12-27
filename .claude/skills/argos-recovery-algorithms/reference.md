@@ -896,45 +896,6 @@ part of the algorithm rather than an implementation detail.
 - When the budget runs out, or the run is cancelled, the searches under way end as well, within a
   second. What was not tried is reported as not tried (`A-CONFIDENCE-HONEST`).
 
-## Spec: a known reference, and carving orphaned fragments
-
-An entropy-coded fragment with no header is undecodable in principle: the Huffman tables, the
-sampling factors and the frame geometry all live in the header, and nothing in the fragment states
-them. The published attack estimates them, which needs a corpus of encoder settings wide enough to
-cover the camera that wrote the file (Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE
-TIFS 10(8), 2015; *JpgScraper*, IEEE TIFS 15, 2020, which recovers 24% more image data than prior
-carvers on used media).
-
-**When a file from the same batch survives, the parameters are not estimated but known.** A
-reference is any recovered image the examiner can point at; its header is the header its siblings
-were written with, because one camera at one setting writes one header.
-
-- **A reference is a byte range, not a parse.** Everything from `SOI` to the end of the `SOS`
-  segment is copied verbatim and never re-encoded: re-encoding is a chance to write a table that
-  differs from the one the camera wrote, and the whole value of a reference is that it does not.
-- **A reference must be baseline or extended sequential** (`SOF0`/`SOF1`), single scan. A
-  progressive frame's scans each carry their own parameters, so a prefix of one does not decode the
-  data of another, and offering one would produce confident nonsense.
-- **Grafting** is reference prefix, then the orphan's entropy bytes, then `EOI`. The result is a
-  syntactically whole JPEG that a decoder renders.
-- **An orphan is entered immediately after `RST7`, and after no other marker.** `RSTn` resets the DC
-  predictors and byte-aligns the stream, which is the state a decoder is in at the start of a scan —
-  but the eight markers are *cyclic*, and a decoder leaving `SOS` counts one restart interval and
-  then expects `RST0`. Entering after `RST5` presents it `RST6` at the first marker it meets, and the
-  stream breaks there. Only `RST7` is followed by the marker the decoder is waiting for. A fragment
-  with no `RST7` in it is not a candidate, and none can be invented for it.
-- **What a graft recovers is pixels, not a file.** The frame's dimensions are the reference's, the
-  strip's position within the frame is unknown, and the bytes as a whole never existed on the medium
-  in that order. It is therefore reported at the weakest tier, never as a recovered file, and its
-  provenance names the reference it was grafted onto (`A-PROVENANCE`, `A-CONFIDENCE-HONEST`). An
-  examiner looking at one is looking at real pixels from the medium in a container this tool built.
-- **Acceptance is the entropy decoder, not the pixel decoder**, and the measure is MCUs decoded. A
-  graft is a fragment from the middle of a scan: it can never fill the reference's frame and its tail
-  is always cut mid-MCU, so the strict pixel decode that turns *decoded* into evidence for a whole
-  file rejects every graft by design. What the entropy decoder reports instead is how much of the
-  picture genuinely decoded before the stream stopped being it, which is the number that describes
-  the strip — the frame's dimensions being the reference's and not its own.
-
 ## Spec: resuming a search
 
 Locating a fragmentation point costs the sweep and the validation pass — hours on a terabyte —
@@ -949,7 +910,8 @@ and establishes the same point every time. Searching from one costs minutes. So 
   no such point: nothing of it is missing, and a search could only add a wrong copy of it.
 - With them go the leftovers, the volumes and what does not read. What the earlier run brought back
   has its bytes, and no search takes any of them. Only an image that is whole and is listed as broken
-  all the same, because its pixels are torn, is open to a later search as it was to the first one.
+  all the same, because its pixels are torn, is open to a later search as it was to the first one. So is
+  a piece without a header, which another header can show better. It is reported again.
 - A resumed run reads all that back and starts at stage E. The sweep, the filesystem pass and the
   validation pass do not run. A manifest of an earlier version has no leftovers, and then the medium
   is read `MAX_GAP_BYTES` around each broken photograph to find them.
@@ -1018,6 +980,9 @@ Holds what every place of the leftovers says as data of one coding, in a thirtee
 - **A coding** is the sampling factors, the Huffman tables of each component and the restart interval.
   The quantizers are not part of it: the index keeps numbers before they are multiplied, so one
   reading serves the photographs of every camera with these tables.
+- The medium is read for `CODINGS_AT_ONCE` codings at a time, first for those of the photographs that are
+  put together, and then for those that are only there to read pieces without a header. Of the second kind
+  it is one time, and the index keeps nothing but where their data lies.
 - **A decoder is let in at the first byte of each run and after each fault.** It is in step with the
   data after 100 bytes in half of the cases, and after 640 in 99 of 100 (Klein & Wiseman, 2003). What
   it goes through without a fault is a **strand**.
@@ -1292,7 +1257,9 @@ data. Both go into one file, with grey for what is gone.
 6. **The file** has the header and the data as the medium has them, bit by bit. What is gone is written as
    the shortest codes there are for grey, and the last of these leads up to the level of the end. The data
    behind that begins at any bit, so its bytes are others than those of the medium. The manifest says from
-   which bits they were made (`rests`), and which rows show nothing (`missing_rows`).
+   which bits they were made (`rests`), and which rows show nothing (`missing_rows`). The file has to be a
+   whole image like any other, and to open in the decoder that draws it, which asks more of a header than
+   the data does.
 
 Its tier is `Rebuilt`. A photograph that a file system named keeps its name and its dates.
 
@@ -1312,13 +1279,109 @@ and then a tenth of it 64 KiB at a time.
 - Of 6,104 photographs with nothing but the ends of others behind them none got one of these. Of 1,280
   among them that was the end of another shot of the same scene.
 
-**What does not come back.** What lies between two holes: only the beginning and the last part have a place
-in the picture. The end of a photograph that has no thumbnail, or one that shows something else, or that
-shows as little as a plain wall does. And a photograph whose header is gone.
+**What gets no place in the picture.** What lies between two holes: only the beginning and the last part
+have one. The end of a photograph that has no thumbnail, or one that shows something else, or that shows
+as little as a plain wall does. These are shown by themselves ("a piece without a header").
 
 **What cannot be told.** Data of another photograph in the hole that has exactly as many units as are
 missing. That was so of one in a thousand holes that held data of the same coding. The validation takes
 the photograph for whole, and its pixels say that it is torn.
+
+## Spec: a piece without a header
+
+What nobody has when all photographs are put together are pieces of those whose header is gone, or that
+have no place in their own. The header has the tables that the data is read with and the size of the
+picture. Without it a piece is shown as a picture of its own: as wide as its photograph, and as high as
+the piece is.
+
+1. **Which header reads it.** Cameras write the same tables, nearly all of them. So a header is **lent**:
+   of it go into the file the segments that say how the data is read, and nothing that says when its own
+   photograph was taken and with what.
+   - The headers are those of all photographs that broke off, of the `MAX_LENDERS` largest that came back
+     whole, and of the one that a person has given (`--reference`). Besides these there are the typical
+     ones: the example tables of the standard (T.81 §K.1, §K.3) for five ways of laying out a unit. They
+     read the data of 90 of 97 cameras.
+   - Baseline and extended sequential headers with one scan can be lent. A coding that only one photograph
+     on the medium has is left out: a program that makes tables for each image makes them for that alone.
+2. **What is left of its own header comes first.** Cameras write what reads the data at the end of the
+   header, behind the EXIF with its thumbnail, so the first clusters can be gone without it. When segments
+   that say all that a decoder has to know end where the data begins, the photograph is read with them.
+   - It comes back as it was, when it ends behind as many units as they state. Otherwise it goes up to
+     where something else begins, as a photograph with a header does ("a photograph in pieces"). Each unit
+     is where it belongs, so its tier is `Rebuilt`.
+   - When nothing is gone of the header, it is known where the image begins, and why nobody has it. The
+     piece behind it that is as wide as it says is not shown. What does not begin within `STEP` of the
+     header is no data of it.
+   - When no picture opens with it because it is damaged, the data is a piece like any other.
+3. **The last piece of the data is taken first**, and then those in front of it. The data of one
+   photograph goes on into that of another without a fault. A sector of zeroes ends a piece. So does the
+   last end of a cluster in front of a fault, because what the decoder got to behind that is something
+   else's.
+4. **How wide the picture is.** The first line of a unit goes on from the last line of the one above it.
+   - Each width is asked from the last unit back, `WINDOW` units at a time: how much better that line fits
+     the unit so many before than the level of its own unit. The logarithm of a Cauchy distribution lets
+     edges count for little. The width is the one that tells `MARGIN` more than any other, with twice as
+     many units asked each time that none does, up to `MOST_ASKED`.
+   - The data does not say whether the blocks of a unit lie beside each other or one below the other. Read
+     as each of the lenders has it, the first line of the first block is the same, and another line
+     touches it from above. The one that fits best says it.
+   - It is right for 1,198 of 1,203 pieces of 40 rows, with 8 undecided, and for 839 of 843 of 10 rows,
+     with 25 undecided. Some of the wrong ones are off by one unit, in pictures full of slanted lines.
+5. **Where the piece begins.** Going back, the windows tell for the width as long as the picture is the
+   same. It ends where they have told `ENOUGH` against it. Near that place the piece begins at the last
+   end of a cluster at which the pixels are torn, or at the first when they are at none. What does not
+   say by itself how wide it is, as a plain bar, is not shown.
+6. **Which steps it has.** With the right quantizers the lines touch the best, which says how these
+   numbers are to each other, and not how large they are.
+   - The `MOST` nearest different headers are tried, those of a picture as wide first, and the typical
+     one. Of those that fit as well as the best, within `AS_GOOD`, the first is taken with which the
+     picture is `LIKELY`: it takes up at least 0.4 of what lies between black and white, and no more than
+     all of it.
+   - When there is none, the steps of the first are multiplied until it takes up all of that. A piece read
+     with the finest steps there are would be grey, and with the coarsest ones only black and white.
+7. **How bright it is.** The data says how levels differ, and not where they begin. The piece gets the
+   middle of what leaves all of it between black and white, and no colour on the whole. Units at the
+   beginning that leave no room are garbled, and left out. Behind a restart marker the levels are the
+   photograph's own.
+8. **In which column it begins.** An image ends with the end of a row, so a piece that goes up to it says
+   that by its count. Of any other the pixels say it: where the right side of the picture meets the left
+   one, there is an edge from the first row of the piece to the last. Restart markers leave only every so
+   many units to choose from.
+9. **What is worth a file** is a twentieth of a picture: `LEAST_ROWS`, or a row for each
+   `COLUMNS_TO_A_ROW` columns. A narrower picture than `LEAST_COLUMNS` is that of a web page or a
+   thumbnail.
+10. **The file** has the header that was lent, with the size of this picture, and the data bit by bit. In
+    front of the first unit it is grey up to its column. It has to be a whole image that opens, as above.
+    The manifest names the photograph that the header comes from (`header_of`), or none when it is a typical
+    or a given one, and says how the data goes on (`rests`).
+
+Its tier is `Grafted`. It has no name and no date: nothing says of which photograph it is.
+
+**Measured** on 24 photographs of each of four sets, twice: each of a camera of its own, all of one
+coding, dark ones, and ones with bars above and below. What is gone holds other photographs, text, noise
+or nothing.
+
+| What became of the photographs | Of what is left of them, shown | Without this |
+| --- | --- | --- |
+| all headers written over | 86% to 100%, 96% on the average | 0% |
+| the first 1 to 16 clusters written over | 86% to 100%, 96% | 0% to 32% |
+| a quarter of the medium written over, 64 KiB at a time | 88% to 100%, 95% | 20% to 71% |
+| the same, and all headers | 83% to 99%, 92% | 0% |
+
+- Of 1,412 pieces, with 158 of cameras that write restart markers, 1,399 are as wide as their photograph.
+  One has units of another one, at a plain bar.
+- 1,069 begin in the right column. The others are the right picture, turned round by some columns.
+- Of 538 the contrast is right within a tenth in 477, more than a third too strong in 26, and less than
+  half in one. The brightness is off by 14 levels of 255 in the middle for a twentieth of a photograph, by
+  5 for two fifths, and by three times as much for dark ones.
+
+**What does not come back.** A piece of less than a twentieth of a picture. The data of a camera with
+tables or a restart interval of its own, of which no photograph is left: 7 of 97. The header of any one
+that is given reads it.
+
+- References: Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE TIFS 10(8), 2015, which takes
+  the tables from a large collection of photographs, and *JpgScraper: An Advanced Carver for JPEG Files*,
+  IEEE TIFS 15, 2020.
 
 ## Spec: a PNG in pieces
 
@@ -1358,9 +1421,9 @@ proves that join by itself, so the pieces are found one after the other and noth
 - **The last two are no files that the medium ever held.** Every tier above them reports bytes that lay
   on the medium in the order reported.
   - A `Rebuilt` photograph has grey in place of what is gone, and how bright its end is was read off
-    its thumbnail. Its header is its own, and all of its data once lay behind that.
-  - A `Grafted` one has medium bytes inside a header this tool supplied, under a frame size taken from a
-    different file. The pixels are evidence and the container is not. So it is the floor.
+    its thumbnail. Its header is its own, or the end of that is, and all of its data once lay behind it.
+  - A `Grafted` piece has medium bytes behind a header this tool supplied, with a size that it read off the
+    data. The pixels are evidence and the container is not. So it is the floor.
 - Merge: findings of all stages are compared by the bytes of the medium they hold, then by content
   hash. Of two over the same extents the higher tier stays, with the metadata only the other had (a
   carved artifact gains the name and the folder that a file system has). One of which every byte lies

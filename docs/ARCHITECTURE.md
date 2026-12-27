@@ -58,7 +58,10 @@ other: the `argos` program joins them.
    is gone between the two is grey
    ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The thumbnail
    says that the end is its own, and so does the number of bytes in between.
-   Without an end the part is reported as partial. The halves of two photographs
+   Without an end the part is reported as partial. What nobody has then are pieces
+   of photographs whose header is gone. Each is shown as a picture of its own, with
+   the header of another photograph or the one that most cameras write
+   ([graft.rs](../crates/argos_engine/src/carve/graft.rs)). The halves of two photographs
    that lie one behind the other can pass for a whole one, so those that
    validated are asked for their pixels too, and searched for like the others
    when these are torn. The chunks of a PNG prove their joins by checksum
@@ -103,7 +106,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
@@ -156,11 +159,16 @@ next piece of a PNG is looked for within 64 MiB.
 
 Of a photograph whose middle was written over, the beginning and the end come
 back, with grey between them. That takes a thumbnail in its header that shows the
-picture. A photograph with several gaps loses what lies between them. One whose
-header is gone does not come back by itself: `argos graft` needs a whole photograph
-of the same camera for it, and restart markers in both. A file with grey in it is
-not the one that the camera wrote, so it is reported as `rebuilt`. How bright its
-end is comes from the thumbnail.
+picture, which also says how bright the end is. A file with grey in it is not the
+one that the camera wrote, so it is reported as `rebuilt`.
+
+What lies between two gaps comes back as a picture of its own, and so does what is
+left of a photograph whose header is gone. Nothing says where in the photograph such
+a piece belongs, or when that was taken. Its brightness and its contrast are what
+keeps it between black and white, so they can be wrong. It is reported as `grafted`,
+when it shows at least a twentieth of a picture. Seven of 97 cameras wrote their data
+in a way that only their own header reads. For these a photograph of the camera has
+to be on the disk, or to be named with `--reference`.
 
 Two shots of one scene between which the camera hardly moved can be taken for
 each other. When both are broken after as many units of the picture, one can come

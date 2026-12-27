@@ -7,11 +7,12 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
+use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::Header;
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::reassemble::Grid;
-use argos_engine::carve::rebuild::{self, Composed, Tail};
+use argos_engine::carve::rebuild::{self, Tail};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, Rest, Spans};
@@ -80,7 +81,7 @@ impl Holed {
     /// The file made of the beginning and of `tail`.
     fn composed(&self, tail: &Tail) -> Composed {
         let (data, extents) = self.parts(tail);
-        let composed = rebuild::compose(&data, &extents, &[tail.rest], &mut Scratch::new());
+        let composed = compose(None, &data, &extents, &[tail.rest], &mut Scratch::new());
         composed.expect("two parts of a photograph")
     }
 
@@ -454,8 +455,7 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         let holed = Holed::new(picture(camera, 0x0A_0003), 10..30, &noise(1, 1 << 17));
         let tail = holed.tail().expect("the end of the photograph");
         let (data, extents) = holed.parts(&tail);
-        let compose =
-            |rests: &[Rest]| rebuild::compose(&data, &extents, rests, &mut Scratch::new());
+        let compose = |rests: &[Rest]| compose(None, &data, &extents, rests, &mut Scratch::new());
         let Rest { unit, .. } = tail.rest;
         assert!(compose(&[tail.rest]).is_some(), "as it was found");
         assert!(compose(&[]).is_some(), "as one piece that breaks off");

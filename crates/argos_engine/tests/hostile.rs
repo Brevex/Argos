@@ -30,9 +30,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use argos_engine::carve::blocks::Surface;
-use argos_engine::carve::graft::Reference;
+use argos_engine::carve::compose::compose;
+use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Limits};
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Grids, Limits};
 use argos_engine::carve::rebuild;
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
@@ -664,8 +665,8 @@ fn read_jpeg(bytes: &[u8]) {
     assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
 
     let _ = jpeg::metadata(bytes);
-    if let Ok(reference) = Reference::read(bytes) {
-        assert!(reference.graft(bytes).len() >= reference.prefix().len());
+    if let Some(lender) = Lender::given(bytes) {
+        assert!(lender.header(scratch).is_some(), "it reads nothing");
     }
 }
 
@@ -892,7 +893,6 @@ fn read_fragments(medium: &[u8]) {
             declared: None,
             decoded: 0,
             required: 0,
-            restarts: 0,
             decoded_end: break_at,
         });
     }
@@ -1012,8 +1012,8 @@ fn read_around_a_gap(medium: &[u8]) {
     let extents = [ByteRange::new(START, tail.beginning), tail.range];
     check_once(&extents, medium);
     let data = bytes_in(&extents, medium);
-    let made = compose(&data, &extents, tail.rest);
-    assert!(made, "{tail:?} is the end of nothing");
+    let is_one = is_image_of(None, &data, &extents, tail.rest);
+    assert!(is_one, "{tail:?} is the end of nothing");
 
     // The same end as somebody could have written it into a manifest.
     let rest = tail.rest;
@@ -1032,15 +1032,16 @@ fn read_around_a_gap(medium: &[u8]) {
     let extent = [0, 2, 3, u32::MAX].map(|extent| Rest { extent, ..rest });
     let changed = units.into_iter().chain(skipped).chain(values).chain(extent);
     for rest in changed {
-        compose(&data, &extents, rest);
+        is_image_of(None, &data, &extents, rest);
     }
 }
 
 /// Whether `extents`, which hold `data`, can be one photograph that goes on with
-/// `rest` behind what is gone. What is made of them is a whole image then.
-fn compose(data: &[u8], extents: &[ByteRange], rest: Rest) -> bool {
+/// `rest` behind what is gone, when its header is the first of them or was `lent`. What is
+/// made of them is a whole image then.
+fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rest: Rest) -> bool {
     let scratch = &mut Scratch::new();
-    let Some(made) = rebuild::compose(data, extents, &[rest], scratch) else {
+    let Some(made) = compose(lent, data, extents, &[rest], scratch) else {
         return false;
     };
     let (bytes, len) = (&mut Cursor::new(&made.bytes), made.bytes.len() as u64);
@@ -1075,6 +1076,64 @@ fn with_a_gap(camera: images::Camera, seed: u64) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Shows the pieces of photographs that `medium` has, by the header that it begins with and
+/// by one that no photograph lends. This gives back how many.
+fn show_pieces(medium: &[u8]) -> usize {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let mut shown = 0;
+    let own = Lender::read(&mut Metered::new(medium), START, len, scratch);
+    let typical = Lender::typical().swap_remove(0);
+    let grids = Grids::from(Grid::of_blocks(0));
+    for lender in own.expect("read").into_iter().chain([typical]) {
+        let src = &mut Metered::new(medium);
+        let header = lender.header(scratch).expect("it reads nothing");
+        let mut strands = Strands::default();
+        let read = strands.read(src, &header, 0..len, len, scratch);
+        read.expect("read");
+        for stray in strands.strays(&Spans::default()) {
+            let src = &mut Metered::new(medium);
+            let lenders = std::slice::from_ref(&lender);
+            let (grafts, _) = graft::pieces(src, stray, lenders, &grids, scratch, &|| false);
+            let ranges: Vec<ByteRange> = grafts.iter().map(|graft| graft.range).collect();
+            check_once(&ranges, medium);
+            for graft in &grafts {
+                let extents = [graft.range];
+                let data = bytes_in(&extents, medium);
+                let lent = Some(&*graft.lent.header);
+                assert!(is_image_of(lent, &data, &extents, graft.rest), "{graft:?}");
+            }
+            shown += grafts.len();
+        }
+    }
+    shown
+}
+
+fn read_pieces(medium: &[u8]) {
+    show_pieces(medium);
+}
+
+#[test]
+fn pieces_of_photographs() {
+    use argos_engine::fixture::images::{Camera, Disk};
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    // Of its data some is gone, or the front of its header.
+    let inputs = [
+        (Camera::COMPACT, 3 * BLOCK..4 * BLOCK),
+        (Camera::MARKED, 3 * BLOCK..4 * BLOCK),
+        (Camera::TURNED, 0..1024),
+    ];
+    let inputs = inputs.map(|(camera, gone)| {
+        let image = camera.picture(656, 160, "2008:07:12 15:30:00", 0x0D0A_0003);
+        let disk = Disk::noisy(image.len(), 0x9A11_0000_0000_0001);
+        let disk = disk.with(0, &image[..gone.start]);
+        disk.with(gone.end, &image[gone.end..]).into_bytes()
+    });
+    for input in &inputs {
+        assert!(show_pieces(input) > 0, "nothing goes that far");
+    }
+    withstands(read_pieces, 19_997, inputs.map(Input::from));
+}
+
 // What surrounds the readers
 
 /// A whole scan: what it reports is what the medium holds where it says.
@@ -1094,7 +1153,8 @@ fn read_everything(medium: &[u8]) {
         let (extents, rests) = (&artifact.finding.extents, &artifact.finding.rests);
         let mut held = bytes_in(extents, medium);
         if !rests.is_empty() {
-            let made = rebuild::compose(&held, extents, rests, &mut Scratch::new());
+            let lent = artifact.finding.lent.as_ref().map(|lent| &*lent.header);
+            let made = compose(lent, &held, extents, rests, &mut Scratch::new());
             held = made.expect("the parts of one image").bytes;
         }
         assert_eq!(held, artifact.bytes, "reported bytes are not on the medium");

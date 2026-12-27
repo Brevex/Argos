@@ -80,7 +80,6 @@ pub fn validate<R: Read + Seek>(
                 declared: Some((ihdr.width, ihdr.height)),
                 decoded: 0,
                 required: 0,
-                restarts: 0,
             }),
         },
     )

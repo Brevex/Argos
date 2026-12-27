@@ -54,7 +54,7 @@ fn whole_scan(c: &mut Criterion) {
             let views = vec![Cursor::new(disk.as_slice()); config.workers().get()];
             let medium = Medium::new(views, disk.len() as u64).expect("a view per worker");
             let mut sink = Collector::new();
-            let report = ScanSession::new(config)
+            let report = ScanSession::new(config.clone())
                 .start(medium, &mut sink, &Discard)
                 .expect("a scan of memory");
             assert_eq!(report.artifacts, (MEDIUM_BYTES / PICTURE_EVERY) as u64);

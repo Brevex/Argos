@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, thread};
 
@@ -64,6 +65,8 @@ struct Run<'a, V> {
     /// Images that are whole as they lie and yet break somewhere, by where they
     /// begin ([`photographs::torn`]).
     torn: HashMap<ByteOffset, ByteRange>,
+    /// Where photographs begin whose header reads the data of others.
+    lenders: Vec<ByteOffset>,
     report: ScanReport,
     findings: Vec<Finding>,
 }
@@ -103,6 +106,7 @@ where
         in_use: Spans::default(),
         inventory: Inventory::default(),
         torn: HashMap::new(),
+        lenders: Vec::new(),
         report: ScanReport::default(),
         findings: Vec::new(),
     };
@@ -219,6 +223,13 @@ impl<'a, V: Read + Seek> Cached<'a, V> {
             asked: 0,
             at: 0,
         }
+    }
+
+    /// Reads the blocks of `range`, in their order, while no other thread does so in the
+    /// same `turn`. A disk is fastest that way.
+    fn fetch_in(&mut self, turn: &Mutex<()>, range: Range<u64>) {
+        let _its_turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.fetch(range);
     }
 
     /// Reads the blocks of `range`, in their order.

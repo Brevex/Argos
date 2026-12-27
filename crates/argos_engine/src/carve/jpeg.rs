@@ -114,6 +114,33 @@ pub(super) fn read_segment<R: Read + Seek>(
     }
 }
 
+/// How many bytes the segments have that `bytes` begin with, up to the data behind them,
+/// and how many pixel columns the picture has by them. `None` when no data comes, or no
+/// frame before it.
+pub(super) fn header_len(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, u32)> {
+    let Scratch { stream, seg, .. } = scratch;
+    let (src, end) = (&mut Cursor::new(bytes), bytes.len() as u64);
+    let mut src = Bytes::new(src, 0, end, stream);
+    let mut width = None;
+    while let Some(code) = marker(&mut src).ok()?
+        && has_segment(code)
+        && read_segment(&mut src, seg).ok()?
+    {
+        if code == SOS {
+            return Some((usize::try_from(src.pos()).ok()?, width?));
+        }
+        if is_frame(code) {
+            let field = seg.get(3..5)?;
+            width = Some(
+                field
+                    .iter()
+                    .fold(0, |all, byte| all << 8 | u32::from(*byte)),
+            );
+        }
+    }
+    None
+}
+
 /// Reads what a `DRI` segment says whose marker has been read: how many MCUs lie
 /// between two restart markers. Source: T.81 §B.2.4.4.
 pub(super) fn read_interval<R: Read + Seek>(
@@ -173,7 +200,6 @@ pub fn validate<R: Read + Seek>(
             declared: Some((scan.width, scan.height)),
             decoded: scan.mcus_decoded,
             required: scan.mcus_required,
-            restarts,
         }),
         None => Verdict::Nothing,
     })

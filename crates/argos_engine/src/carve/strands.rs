@@ -19,7 +19,7 @@ use super::blocks::BLOCK_BYTES;
 use super::entropy::{self, Edge, HALVES, Header, LEVELS, Level, Line, MIDDLE_LEVEL, Met, Sums};
 use super::evidence::{Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real};
 use super::reassemble::Grid;
-use crate::finding::MediumError;
+use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
 
 /// Bytes behind which a decoder that was let in anywhere is in step. Half of
 /// them needed less than 100, and one of a hundred more than 640.
@@ -157,6 +157,21 @@ impl Ending {
     }
 }
 
+/// Data of images that goes on without a fault, and that nobody has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stray {
+    /// Where on the medium it lies.
+    pub range: ByteRange,
+    /// Units that it has at the most.
+    pub units: u32,
+    /// Whether an image ends with it.
+    pub is_end: bool,
+}
+
+/// Bytes of the marker that the last strand of an image ends in front of. Source:
+/// T.81 §B.1.1.2.
+const MARKER_BYTES: u64 = 2;
+
 /// The strand being read.
 #[derive(Default)]
 struct Open {
@@ -226,6 +241,17 @@ impl Strands {
         self.parts.extend(behind.parts);
     }
 
+    /// Forgets all that these say but where they lie, which [`Self::strays`] is enough for.
+    pub fn leave_ranges(&mut self) {
+        for part in &mut self.parts {
+            part.counts.clear();
+            part.windows.clear();
+            for strand in &mut part.strands {
+                (strand.counts, strand.windows) = (0..0, 0..0);
+            }
+        }
+    }
+
     /// Gives back the memory that nothing is in (`M-SHRINK-TO-FIT`).
     pub fn shrink_to_fit(&mut self) {
         for part in &mut self.parts {
@@ -245,9 +271,6 @@ impl Strands {
     /// Where images end in these.
     #[must_use]
     pub fn endings(&self) -> Endings<'_> {
-        /// Of the marker that a strand ends in front of. Source: T.81 §B.1.1.2.
-        const MARKER_BYTES: u64 = 2;
-
         let parts = self.parts.iter().enumerate();
         let strands = parts.flat_map(|(part, strands)| {
             let strands = strands.strands.iter().enumerate();
@@ -266,6 +289,47 @@ impl Strands {
         all.sort_unstable_by_key(|ending| (ending.end, ending.start));
         all.dedup_by_key(|ending| ending.end);
         Endings { strands: self, all }
+    }
+
+    /// What there is in these besides the bytes that are `taken`, in the order of the
+    /// medium.
+    #[must_use]
+    pub fn strays(&self, taken: &Spans) -> Vec<Stray> {
+        struct Run {
+            range: Range<u64>,
+            entry: u64,
+            units: u32,
+            is_end: bool,
+        }
+
+        let mut runs: Vec<Run> = Vec::new();
+        for strand in self.parts.iter().flat_map(|part| &part.strands) {
+            let marker = if strand.is_end { MARKER_BYTES } else { 0 };
+            let end = strand.end.saturating_add(marker);
+            match runs.last_mut() {
+                // One that was followed out of the run it begins in holds the next as well.
+                Some(last) if last.range.end >= end => {}
+                // Behind the first restart marker the same data goes on as another strand.
+                Some(last) if last.entry == strand.entry => {
+                    (last.range.end, last.is_end) = (end, strand.is_end);
+                    last.units = last.units.saturating_add(strand.units);
+                }
+                _ => runs.push(Run {
+                    range: strand.start..end,
+                    entry: strand.entry,
+                    units: strand.units,
+                    is_end: strand.is_end,
+                }),
+            }
+        }
+        let strays = runs.into_iter().flat_map(|run| {
+            taken.outside(run.range.clone()).map(move |free| Stray {
+                range: ByteRange::new(ByteOffset::new(free.start), free.end - free.start),
+                units: run.units,
+                is_end: run.is_end && free.end == run.range.end,
+            })
+        });
+        strays.collect()
     }
 
     /// Bytes of memory that these take.
@@ -960,10 +1024,9 @@ fn whole(number: f32) -> usize {
 mod tests {
     use std::io::Cursor;
 
-    use super::{BLOCK_BYTES, SLACK_UNITS, Strands, count, real};
+    use super::{BLOCK_BYTES, ByteOffset, SLACK_UNITS, Strands, count, real};
     use crate::carve::Scratch;
     use crate::carve::entropy::{self, Header};
-    use crate::finding::ByteOffset;
     use crate::fixture::images::photo_jpeg_with_restarts;
 
     /// Levels do not go on behind a restart marker, but units do. A piece that

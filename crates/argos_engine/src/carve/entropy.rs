@@ -147,8 +147,7 @@ pub struct ScanOutcome {
     /// Why it stopped.
     pub stop: ScanStop,
     /// MCUs between the restart markers the frame declares, zero when it
-    /// declares none (see
-    /// [`Broken::restarts`](super::reassemble::Broken::restarts)).
+    /// declares none.
     pub restart_interval: u16,
 }
 
@@ -680,6 +679,28 @@ impl Header {
         Some((last.map_or(0, |last| last + 1), room))
     }
 
+    /// Which part of what lies between black and white MCUs with such `spreads` take up, by
+    /// the component of which they take the most. It is more than one when no picture with
+    /// these steps has them all.
+    ///
+    /// Behind a restart marker the data says how bright an MCU is, so there it is how far they
+    /// go from the middle.
+    pub(super) fn taken_up(&self, spreads: &[Spread]) -> f64 {
+        let components = self.reach.iter().take(self.scan.count).enumerate();
+        let parts = components.map(|(component, reach)| {
+            let ends = spreads.iter().map(|spread| spread[component]);
+            let widest = ends.reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
+            let (least, most) = widest.unwrap_or_default();
+            let [least, most, reach] = [least, most, *reach].map(f64::from);
+            if self.restart_interval > 0 {
+                most.max(-least) / reach
+            } else {
+                (most - least) / (2.0 * reach)
+            }
+        });
+        parts.fold(0.0, f64::max)
+    }
+
     /// Says of the sums of an MCU what its level is.
     pub(super) fn levels(&self) -> impl Fn(&Sums) -> Level + use<> {
         let (steps, blocks) = (self.steps(), self.blocks().map(f32::from));
@@ -795,10 +816,22 @@ impl Header {
     /// orders, so it is what the tables hold that is compared.
     #[must_use]
     pub fn coding(&self) -> Box<[u8]> {
+        self.coded_with(|across, down| [across, down])
+    }
+
+    /// The same but for where in an MCU its blocks lie. A camera that turns a picture
+    /// writes those of two columns as those of two rows, and nothing in the data says so.
+    #[must_use]
+    pub(crate) fn coding_of_blocks(&self) -> Box<[u8]> {
+        self.coded_with(|across, down| [across * down, 1])
+    }
+
+    /// What decoding depends on when the blocks of a component lie as `layout` has it.
+    fn coded_with(&self, layout: impl Fn(u32, u32) -> [u32; 2]) -> Box<[u8]> {
         let mut coding = self.restart_interval.to_be_bytes().to_vec();
         for entry in &self.scan.entries[..self.scan.count] {
             let (across, down) = entry.layout();
-            coding.extend([across, down].into_iter().flat_map(u32::to_be_bytes));
+            coding.extend(layout(across, down).into_iter().flat_map(u32::to_be_bytes));
             let dc = self.tables.dc[entry.dc_table].iter();
             for table in dc.chain(&self.tables.ac[entry.ac_table]) {
                 table.describe(&mut coding);
@@ -898,6 +931,17 @@ impl Place {
             },
             at,
         })
+    }
+
+    /// The same place without the bits that are left of its byte. In front of a restart
+    /// marker they belong to nothing.
+    pub(super) fn aligned(self) -> Self {
+        let cursor = Cursor {
+            accumulator: 0,
+            bits: 0,
+            ..self.cursor
+        };
+        Self { cursor, ..self }
     }
 
     /// Bits of the byte before [`Place::at`] that belong to the next MCU.

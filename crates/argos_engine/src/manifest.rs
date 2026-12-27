@@ -147,10 +147,14 @@ pub struct Coverage {
     pub omitted_assets: u64,
     /// Images reported as the part of themselves that decodes.
     pub partial_prefixes: u64,
-    /// Photographs put together from the parts on both sides of what is gone of
-    /// them.
+    /// Photographs put together without what is gone of them: from the parts on both
+    /// sides of that, or behind what is left of their header.
     #[serde(default)]
     pub rebuilt: u64,
+    /// Pieces of photographs whose header is gone, each as a picture of its own with a
+    /// header that reads it.
+    #[serde(default)]
+    pub grafted: u64,
     /// Broken candidates reassembly was offered.
     pub reassembly_attempted: u64,
     /// Images recovered by reassembling fragments.
@@ -375,13 +379,19 @@ pub struct ArtifactRecord {
     /// How the photograph goes on behind what is gone of it, when its artifact is
     /// more than its extents one behind the other. With these it can be made again
     /// from the extents, bit by bit
-    /// ([`rebuild::compose`](crate::carve::rebuild::compose)).
+    /// ([`compose`](crate::carve::compose::compose)).
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub rests: Box<[Rest]>,
     /// The rows of pixels that are grey in it, all or part of them, because what
     /// they showed is gone: the first of them, and the one behind the last.
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub missing_rows: Box<[[u32; 2]]>,
+    /// Source offset of the photograph whose header the artifact is read with, because its
+    /// own is gone, or of what is left of its own. Nothing else of that other one is in it.
+    /// It is left out when the header comes from no image on the medium: from one that was
+    /// given for the scan, or from what most cameras write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_of: Option<u64>,
     /// Two source offsets at one of which a photograph goes on that is not whole.
     ///
     /// What lies there tells it as surely at the one as at the other. So neither
@@ -503,6 +513,11 @@ impl ArtifactRecord {
             extents: finding.extents.clone(),
             rests: finding.rests.clone(),
             missing_rows: missing_rows.into(),
+            header_of: finding
+                .lent
+                .as_ref()
+                .and_then(|lent| lent.by)
+                .map(ByteOffset::get),
             may_go_on_at: finding
                 .may_go_on_at
                 .map(|places| places.map(ByteOffset::get)),

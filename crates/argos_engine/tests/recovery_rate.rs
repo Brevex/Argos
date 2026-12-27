@@ -9,10 +9,12 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
-use argos_engine::finding::{ByteOffset, ByteRange, Spans};
-use argos_engine::fixture::Collector;
+use argos_engine::carve::compose::compose;
+use argos_engine::finding::{ByteOffset, ByteRange, Finding, Spans};
 use argos_engine::fixture::images::{Camera, SparseDisk, photo_jpeg};
+use argos_engine::fixture::{Collected, Collector};
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 const MEMORY: &str = "memory has no bad sectors";
@@ -35,8 +37,10 @@ struct Pattern {
     order: fn(photograph: usize, piece: usize) -> (usize, usize),
     /// The piece of each photograph that something was written over.
     lost: Option<usize>,
-    /// Percent of the photographs that have to come back whole.
+    /// Percent of the photographs that have to come back whole, and of the bytes that are
+    /// left of all of them that have to be in something that comes back.
     floor: usize,
+    shown: u64,
 }
 
 /// Photographs on each disk.
@@ -130,14 +134,15 @@ impl Planted {
         })
     }
 
-    /// Whether `bytes`, which were read from `extents`, are a run of the file:
-    /// nothing in them is of another, and nothing between them is left out.
-    fn holds(&self, extents: &[ByteRange], bytes: &[u8]) -> bool {
-        let places: Option<Vec<usize>> = extents
-            .iter()
-            .map(|&extent| self.place_of(extent))
-            .collect();
-        places.is_some_and(|places| self.image[places[0]..].starts_with(bytes))
+    /// Whether nothing in what was `found`, whose extents hold these `bytes`, is of another
+    /// file. Nothing between them is left out either, unless it says so.
+    fn holds(&self, found: &Finding, bytes: &[u8]) -> bool {
+        let extents = found.extents.iter();
+        let places: Option<Vec<usize>> = extents.map(|&extent| self.place_of(extent)).collect();
+        places.is_some_and(|places| {
+            let is_run = self.image[places[0]..].starts_with(bytes);
+            is_run || !found.rests.is_empty() && places.is_sorted()
+        })
     }
 }
 
@@ -187,10 +192,11 @@ fn planted(pattern: &Pattern) -> (SparseDisk, Vec<Planted>) {
 struct Measured {
     /// Photographs that came back whole.
     whole: usize,
-    /// Photographs of which a part came back.
+    /// Photographs that came back up to somewhere.
     parts: usize,
-    /// Artifacts that are no run of the bytes of one photograph, or that do not
-    /// come from where they say.
+    /// Percent of the bytes that are left of the photographs that something shows.
+    shown: u64,
+    /// Artifacts that have bytes of two photographs, or others than those that they say.
     wrong: usize,
     took: Duration,
 }
@@ -217,25 +223,48 @@ fn measure(pattern: &Pattern) -> Measured {
 
     let mut has_part = [false; SAMPLES];
     let (mut whole, mut wrong) = (0, 0);
-    for artifact in sink.artifacts() {
-        let extents = &artifact.finding.extents;
-        let owner = photographs
-            .iter()
-            .position(|photograph| photograph.holds(extents, &artifact.bytes));
-        let is_sound = disk.read_extents(extents) == artifact.bytes;
+    let (mut shown, scratch) = (Spans::default(), &mut Scratch::new());
+    for Collected { finding, bytes, .. } in sink.artifacts() {
+        let extents = &finding.extents;
+        let read = disk.read_extents(extents);
+        let mut owners = photographs.iter();
+        let owner = owners.position(|photograph| photograph.holds(finding, &read));
+        let is_sound = if finding.rests.is_empty() {
+            read == *bytes
+        } else {
+            let lent = finding.lent.as_ref().map(|lent| &*lent.header);
+            let made = compose(lent, &read, extents, &finding.rests, scratch);
+            made.is_some_and(|made| made.bytes == *bytes)
+        };
         let Some(owner) = owner.filter(|_| is_sound) else {
             wrong += 1;
             continue;
         };
-        if artifact.bytes == photographs[owner].image {
+        shown.extend(extents.iter().copied());
+        if *bytes == photographs[owner].image {
             whole += 1;
         } else if extents[0].start == photographs[owner].extents[0].start {
             has_part[owner] = true;
         }
     }
+    let pieces = photographs.iter().flat_map(|photograph| {
+        let pieces = photograph.extents.iter().enumerate();
+        pieces.filter(|(piece, _)| pattern.lost != Some(*piece))
+    });
+    let (mut left, mut seen) = (0, 0);
+    for (_, piece) in pieces {
+        left += piece.len;
+        let (mut at, end) = (piece.start.get(), piece.end_saturating().get());
+        while at < end {
+            let from = shown.first_in(at).min(end);
+            at = shown.first_out(from).min(end);
+            seen += at - from;
+        }
+    }
     Measured {
         whole,
         parts: has_part.into_iter().filter(|has| *has).count(),
+        shown: seen * 100 / left,
         wrong,
         took,
     }
@@ -253,6 +282,7 @@ fn recovery_rates_per_fragmentation_pattern() {
         order,
         lost: None,
         floor: 100,
+        shown: 100,
     };
     let patterns = [
         pattern("2 pieces, small gap", 2, 1, forwards),
@@ -288,37 +318,42 @@ fn recovery_rates_per_fragmentation_pattern() {
             photograph: twice,
             ..pattern("3 pieces, each scene twice", 3, 0, mixed)
         },
+        // Two of the eight are without colours, and no camera writes a header for that.
         Pattern {
             lost: Some(0),
             floor: 0,
+            shown: 75,
             ..pattern("beginning written over", 3, 0, mixed)
         },
         Pattern {
             lost: Some(1),
             floor: 0,
+            shown: 85,
             ..pattern("middle written over", 3, 0, mixed)
         },
         Pattern {
             lost: Some(2),
             floor: 0,
+            shown: 90,
             ..pattern("end written over", 3, 0, mixed)
         },
     ];
 
     println!(
-        "{:<30} {:>5} {:>5} {:>5} {:>7}",
-        "pattern", "back", "parts", "wrong", "seconds"
+        "{:<30} {:>5} {:>5} {:>5} {:>5} {:>7}",
+        "pattern", "back", "shown", "parts", "wrong", "seconds"
     );
     for pattern in patterns {
         let Measured {
             whole,
             parts,
+            shown,
             wrong,
             took,
         } = measure(&pattern);
         let percent = whole * 100 / SAMPLES;
         println!(
-            "{:<30} {percent:>4}% {parts:>5} {wrong:>5} {:>7.1}",
+            "{:<30} {percent:>4}% {shown:>4}% {parts:>5} {wrong:>5} {:>7.1}",
             pattern.name,
             took.as_secs_f32(),
         );
@@ -328,6 +363,12 @@ fn recovery_rates_per_fragmentation_pattern() {
             "{}: {percent}% instead of {}%",
             pattern.name,
             pattern.floor
+        );
+        assert!(
+            shown >= pattern.shown,
+            "{}: {shown}% shown instead of {}%",
+            pattern.name,
+            pattern.shown
         );
         // The first piece is there and says what it is.
         if matches!(pattern.lost, Some(1..)) {

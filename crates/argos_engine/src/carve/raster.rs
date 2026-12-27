@@ -108,8 +108,7 @@ impl Raster {
                 let around = around.filter_map(|y| self.foretold(x, y));
                 let least = around.fold(1.0, f64::min);
                 if let Some(here) = self.foretold(x, y) {
-                    let left = |share: f64| 1.0 - share + LEAST_LEFT;
-                    speaks += f64::from(real(WINDOW)) / 2.0 * (left(here) / left(least)).ln();
+                    speaks += foretells_less(here, least, WINDOW);
                 }
             }
             unit = row_end;
@@ -122,9 +121,64 @@ impl Raster {
         speaks
     }
 
+    /// How much the pixels speak against going on from a unit to the one behind it, for
+    /// each column of units in the rows that lie in `units` as a whole. The last unit
+    /// of a row goes on with the first of the next.
+    ///
+    /// It is the same as [`Raster::torn`] asks, of columns of pixels: a picture that is
+    /// drawn with its rows cut at the wrong unit goes on across the edges of the drawing,
+    /// and not at its own.
+    pub(super) fn seams(&self, units: Range<usize>) -> Vec<f32> {
+        /// Lines that are compared at a time.
+        const LINES: usize = 32;
+
+        let rows = units.start.div_ceil(self.across)..units.end / self.across;
+        let at_once = (LINES / self.unit_rows).max(1);
+        let last = self.unit_columns - 1;
+        let mut seams = vec![0.0; self.across];
+        for (column, seam) in seams.iter_mut().enumerate() {
+            let mut speaks = 0.0;
+            for first in rows.clone().step_by(at_once) {
+                let of_rows = |row: usize| row * self.across + column;
+                let shown = (first..first + at_once).map(of_rows);
+                if shown.clone().any(|unit| unit + 1 >= units.end) {
+                    break;
+                }
+                // How much of a column of pixels, `x` behind the left edge of these units, the
+                // one before it foretells.
+                let foretold = |x: usize| {
+                    let pairs = shown.clone().flat_map(|unit| {
+                        let lines = 0..self.unit_rows;
+                        lines.map(move |y| (self.level(unit, x - 1, y), self.level(unit, x, y)))
+                    });
+                    share(pairs)
+                };
+                let here = foretold(last + 1);
+                let near = [last - 1, last, last + 2, last + 3].map(foretold);
+                speaks += foretells_less(here, near.into_iter().fold(1.0, f64::min), LINES);
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "of a logarithm no such digit counts"
+            )]
+            let speaks = speaks as f32;
+            *seam = speaks;
+        }
+        seams
+    }
+
+    /// The pixel that lies `x` columns and `y` lines behind the first one of `unit`. Those
+    /// behind its last column are in the unit behind it.
+    fn level(&self, unit: usize, x: usize, y: usize) -> u8 {
+        let (unit, x) = (unit + x / self.unit_columns, x % self.unit_columns);
+        let (row, column) = (unit / self.across, unit % self.across);
+        let line = row * self.unit_rows + y;
+        let at = line * self.width + column * self.unit_columns + x;
+        self.levels.get(at).copied().unwrap_or(0)
+    }
+
     /// The share of the line `y` that the one above it foretells, over a window
-    /// from column `x` on: the square of their correlation, and nothing when they
-    /// run against each other.
+    /// from column `x` on.
     fn foretold(&self, x: usize, y: usize) -> Option<f64> {
         let line = |y: usize| {
             let row = y / self.unit_rows * self.across;
@@ -138,23 +192,43 @@ impl Raster {
                 .first_chunk::<WINDOW>()
         };
         let (above, below) = (line(y.checked_sub(1)?)?, line(y)?);
-        // Each of these fits, for a window of bytes.
-        let [mut one, mut other, mut ones, mut others, mut both] = [0_i32; 5];
-        for (above, below) in above.iter().zip(below) {
-            let (above, below) = (i32::from(*above), i32::from(*below));
-            one += above;
-            other += below;
-            ones += above * above;
-            others += below * below;
-            both += above * below;
-        }
-        let pixels = i32::try_from(WINDOW).unwrap_or(i32::MAX);
-        let grain = GRAIN * f64::from(pixels) * f64::from(pixels);
-        let varies = f64::from(pixels * ones - one * one) + grain;
-        let vary = f64::from(pixels * others - other * other) + grain;
-        let common = f64::from((pixels * both - one * other).max(0));
-        Some(common * common / (varies * vary))
+        Some(share(above.iter().copied().zip(below.iter().copied())))
     }
+}
+
+/// How much more a line leaves open that `here` tells its share of, than the one
+/// of which the least is told around there does. Both have so many `pixels`.
+fn foretells_less(here: f64, least: f64, pixels: usize) -> f64 {
+    let left = |share: f64| 1.0 - share + LEAST_LEFT;
+    f64::from(real(pixels)) / 2.0 * (left(here) / left(least)).ln()
+}
+
+/// The share that one of two lines foretells of the other, whose pixels these are: the
+/// square of their correlation, and nothing when they run against each other.
+fn share(pixels: impl Iterator<Item = (u8, u8)>) -> f64 {
+    // Each of these fits, for a window of bytes.
+    let [
+        mut one,
+        mut other,
+        mut ones,
+        mut others,
+        mut both,
+        mut pairs,
+    ] = [0_i32; 6];
+    for (first, second) in pixels {
+        let (first, second) = (i32::from(first), i32::from(second));
+        one += first;
+        other += second;
+        ones += first * first;
+        others += second * second;
+        both += first * second;
+        pairs += 1;
+    }
+    let grain = GRAIN * f64::from(pairs) * f64::from(pairs);
+    let varies = f64::from(pairs * ones - one * one) + grain;
+    let vary = f64::from(pairs * others - other * other) + grain;
+    let common = f64::from((pairs * both - one * other).max(0));
+    common * common / (varies * vary)
 }
 
 #[cfg(test)]

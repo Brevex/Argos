@@ -67,6 +67,8 @@ The confidence tier ladder is fixed:
 - Partial recoveries state their truncation plainly (bytes recovered vs expected).
 - What is gone in the middle of a rebuilt photograph is plain grey, never a guess from what lies around
   it, and the manifest names the rows of pixels that show it.
+- A piece without a header of its own is never said to be of a photograph, a camera or a day. The manifest
+  names the photograph whose header it is read with.
 
 ## Logs never contain recovered content (A-NO-CONTENT-IN-LOGS) { #A-NO-CONTENT-IN-LOGS }
 

@@ -127,9 +127,9 @@ dto! {
         pub min_long_side: Option<u32>,
         /// Render a preview of every artifact that decodes.
         pub previews: bool,
-        /// Path of a photograph from the same batch as what is missing. Its
-        /// header is lent to fragments that have none. Absent for no such
-        /// search.
+        /// Path of a photograph from the camera whose photographs are missing.
+        /// Its header reads the pieces of those that lost their own, besides
+        /// the headers of the photographs that come back. Absent for these alone.
         #[serde(default)]
         pub reference: Option<String>,
         /// How long reassembly may search, in seconds. Absent takes the

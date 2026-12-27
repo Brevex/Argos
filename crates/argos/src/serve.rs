@@ -202,10 +202,8 @@ impl Engine {
         };
         let session = PathBuf::from(&request.out);
         self.begin(Control::Scan(scan.session.clone()), move || {
-            // The pictures a graft makes are counted in the sentence that ends
-            // it.
-            let finished = paced(|progress| scan.run(progress, |_, _| {}))?;
-            let mut last: Vec<Notification> = finished.graft.map(warning).into_iter().collect();
+            let finished = paced(|progress| scan.run(progress))?;
+            let mut last: Vec<Notification> = Vec::new();
             if let Err(error) = finished.outcome {
                 last.extend(failure(&error.into()));
             }
@@ -338,6 +336,9 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
     if let Some(seconds) = request.reassembly_budget_seconds {
         config = config.reassembly_budget(jobs::budget(seconds));
     }
+    if let Some(reference) = &request.reference {
+        config = config.lender(jobs::lender(Path::new(reference))?);
+    }
     let workers = request.jobs.and_then(|jobs| usize::try_from(jobs).ok());
     if let Some(workers) = workers.and_then(NonZeroUsize::new) {
         config = config.workers(workers);
@@ -346,7 +347,6 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
         source: PathBuf::from(&request.source),
         out: PathBuf::from(&request.out),
         config: config.build().context("invalid scan settings")?,
-        reference: request.reference.as_deref().map(PathBuf::from),
         resume_from: None,
     })
 }

@@ -29,7 +29,7 @@ use clap::{Args, Parser, Subcommand};
 use mimalloc::MiMalloc;
 
 use crate::console::Status;
-use crate::jobs::{Acquisition, Graft, Request, Scan};
+use crate::jobs::{Acquisition, Request, Scan};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -72,16 +72,6 @@ enum Command {
         /// labels are missing.
         #[arg(long)]
         no_triage: bool,
-        /// A photograph from the same batch as what is missing, whose header
-        /// is lent to fragments that have none.
-        ///
-        /// After the scan, sweeps for entropy-coded fragments no header
-        /// reaches and writes what decodes into a `grafted/` subdirectory.
-        /// Those are pixels in a header this tool supplied, not files the
-        /// medium held, which is why they land apart from the artifacts and in
-        /// no manifest. See the `graft` command.
-        #[arg(long, value_name = "IMAGE")]
-        reference: Option<PathBuf>,
         /// Scan only this byte range of the medium, as `START..END` or
         /// `START..`, decimal or hexadecimal with a `0x` prefix.
         ///
@@ -155,14 +145,14 @@ enum Command {
         #[arg(long)]
         lost: bool,
     },
-    /// Search a previous scan's fragmentation points again, without reading
-    /// the whole medium a second time.
+    /// Search again for the pieces that a previous scan recorded, without
+    /// reading the whole medium a second time.
     ///
     /// A scan of a large disk spends its hours sweeping the surface and driving
-    /// every signature hit through a state machine. Both establish the same
-    /// fragmentation points every time, and the manifest records them, so
-    /// trying a longer budget, a lower size floor or a newer search costs
-    /// minutes rather than another overnight run.
+    /// every signature hit through a state machine. Both find the same broken
+    /// images and the same leftover data every time, and the manifest records
+    /// them, so trying a longer budget, a lower size floor, a reference or a
+    /// newer search costs minutes rather than another overnight run.
     ///
     /// The medium is still read: every extent this reports is fetched back and
     /// hashed exactly as a scan's is.
@@ -178,35 +168,6 @@ enum Command {
         out: PathBuf,
         #[command(flatten)]
         settings: Settings,
-    },
-    /// Recover pixels from JPEG fragments whose header is gone, by lending
-    /// them the header of a photograph from the same batch.
-    ///
-    /// A fragment with no header decodes against nothing: the tables and the
-    /// frame geometry live in the header. Point this at one of the photographs
-    /// the medium already gave back (same camera, same batch) and it lends
-    /// that header to fragments that have none, entering them where a restart
-    /// marker resets the decoder.
-    ///
-    /// What comes out is pixels, not files. The frame size is the reference's,
-    /// each strip's position inside it is unknown, and those bytes in that
-    /// order never lay on the medium. That is why this is its own command and
-    /// its own output directory: a scan's artifacts are files the medium held,
-    /// and these are not.
-    ///
-    /// `q` followed by Enter stops the sweep; what was written so far stays.
-    Graft {
-        /// The medium to read.
-        source: PathBuf,
-        /// A whole baseline JPEG from the same batch as what is missing.
-        #[arg(long)]
-        reference: PathBuf,
-        /// Directory to write the grafted pictures into.
-        #[arg(long)]
-        out: PathBuf,
-        /// Byte range of the medium to sweep, as `START..END`.
-        #[arg(long, value_name = "START..END", default_value = "..", value_parser = parse_range)]
-        range: Range,
     },
     /// Copy artifacts out of a session directory, verifying each hash.
     ///
@@ -277,6 +238,14 @@ struct Settings {
     /// implying the medium held nothing more.
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_REASSEMBLY_BUDGET.as_secs())]
     reassembly_budget: u64,
+    /// A photograph from the camera whose photographs are missing.
+    ///
+    /// A piece of a photograph whose header was written over is shown with the
+    /// header of another one, and a scan takes those of the photographs that come
+    /// back. When none of that camera does, name one that was kept elsewhere: a
+    /// JPEG as the camera wrote it, not a copy that a program saved again.
+    #[arg(long, value_name = "IMAGE")]
+    reference: Option<PathBuf>,
     /// Render a small preview of every artifact that decodes, into a
     /// `previews/` subdirectory. Previews are derived files, reproducible from
     /// the artifacts, and no part of the recovery depends on them.
@@ -285,15 +254,18 @@ struct Settings {
 }
 
 impl Settings {
-    fn config(&self) -> ScanConfigBuilder {
-        let config = ScanConfig::builder()
+    fn config(&self) -> anyhow::Result<ScanConfigBuilder> {
+        let mut config = ScanConfig::builder()
             .min_long_side(self.min_long_side)
             .reassembly_budget(jobs::budget(self.reassembly_budget))
             .previews(self.previews);
-        match self.jobs {
-            Some(jobs) => config.workers(jobs),
-            None => config,
+        if let Some(jobs) = self.jobs {
+            config = config.workers(jobs);
         }
+        if let Some(reference) = &self.reference {
+            config = config.lender(jobs::lender(reference)?);
+        }
+        Ok(config)
     }
 }
 
@@ -339,7 +311,6 @@ fn main() -> anyhow::Result<()> {
             metadata_only,
             no_reassemble,
             no_triage,
-            reference,
             range,
         } => {
             let stages = Stages {
@@ -348,7 +319,7 @@ fn main() -> anyhow::Result<()> {
                 reassembly: !metadata_only && !no_reassemble,
             };
             let config = settings
-                .config()
+                .config()?
                 .stages(stages)
                 .triage(!no_triage)
                 .range(range)
@@ -358,7 +329,6 @@ fn main() -> anyhow::Result<()> {
                 source,
                 out,
                 config,
-                reference,
                 resume_from: None,
             })
         }
@@ -386,12 +356,6 @@ fn main() -> anyhow::Result<()> {
             out,
             settings,
         } => reassemble(&from, source, out, &settings),
-        Command::Graft {
-            source,
-            reference,
-            out,
-            range,
-        } => graft(&source, &out, &reference, range),
         Command::Export {
             from,
             to,
@@ -437,7 +401,7 @@ fn scan(request: Request) -> anyhow::Result<()> {
         _ => {}
     });
     let status = Status::new();
-    let finished = scan.run(&status, console::graft);
+    let finished = scan.run(&status);
     status.finish();
 
     let finished = finished?;
@@ -457,13 +421,16 @@ fn reassemble(
     settings: &Settings,
 ) -> anyhow::Result<()> {
     let earlier = results::read(from)?;
+    let broken = earlier.fragmentation.len();
+    let left = earlier.leftovers.as_ref().map_or(0, Vec::len);
     ensure!(
-        !earlier.fragmentation.is_empty(),
-        "{} records no fragmentation points; it was written by a scan that found none, or by a \
-         version of this tool that did not record them",
+        broken + left > 0,
+        "{} records nothing to search again, neither images that break off nor data of others; \
+         it was written by a scan that found none, or by a version of this tool that did not \
+         record them",
         from.display()
     );
-    console::resuming(earlier.fragmentation.len());
+    console::resuming(broken, left);
     let stages = Stages {
         filesystem: false,
         ..Stages::default()
@@ -472,11 +439,10 @@ fn reassemble(
         source,
         out,
         config: settings
-            .config()
+            .config()?
             .stages(stages)
             .build()
             .context("invalid scan settings")?,
-        reference: None,
         resume_from: Some(earlier),
     })
 }
@@ -492,21 +458,6 @@ fn acquire(source: &Path, to: &Path) -> anyhow::Result<()> {
     });
     status.finish();
     console::acquired(&report?);
-    Ok(())
-}
-
-/// Lends the header of a surviving photograph to fragments that have none.
-fn graft(source: &Path, out: &Path, reference: &Path, range: Range) -> anyhow::Result<()> {
-    let config = ScanConfig::builder()
-        .range(range)
-        .build()
-        .context("invalid sweep settings")?;
-    let graft = Graft::open(source, out, reference, &config)?;
-    console::reference(graft.reference.dimensions());
-    console::warnings(&graft.warnings);
-    let stop = stop_on_q();
-    let grafts = graft.run(console::graft, &|| stop.load(Ordering::Acquire))?;
-    console::grafted(grafts);
     Ok(())
 }
 

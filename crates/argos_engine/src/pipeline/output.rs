@@ -28,7 +28,7 @@ use crate::carve::blocks::BLOCK_BYTES;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
-use crate::carve::{Scratch, rebuild};
+use crate::carve::{Scratch, compose::compose};
 use crate::finding::{
     self, Artifact, ArtifactSink, ByteRange, Capture, Confidence, Digest, Finding, Format,
     PixelImage, Spans, Stage, clears_floor, over_white,
@@ -247,7 +247,14 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             // The file is what is made of these bytes.
             let extents = &finding.extents;
             let composed = digest.filter(|_| held.is_some()).and_then(|_| {
-                rebuild::compose(&self.whole, extents, &finding.rests, &mut self.scratch)
+                let lent = finding.lent.as_ref().map(|lent| &*lent.header);
+                compose(
+                    lent,
+                    &self.whole,
+                    extents,
+                    &finding.rests,
+                    &mut self.scratch,
+                )
             });
             digest = composed.map(|composed| {
                 (self.whole, missing_rows) = (composed.bytes, composed.missing_rows);

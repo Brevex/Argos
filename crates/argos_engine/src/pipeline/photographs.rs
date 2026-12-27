@@ -13,6 +13,11 @@
 //! 4. Of one that is not whole then, the middle can be gone. Its end is looked for
 //!    behind that ([`rebuild`]).
 //! 5. What is sure of those that are not whole is reported.
+//! 6. What nobody has then are pieces of photographs whose header is gone, or that
+//!    have no place in their own. Each is shown as a picture of its own ([`graft`]),
+//!    with the header of another photograph of its coding, or with what most cameras
+//!    write. A photograph of whose header only the front is gone comes back with the rest
+//!    of that.
 //!
 //! An image that is whole as it lies can be the halves of two photographs all the
 //! same. One whose pixels say so ([`torn`]) is looked at as the others are. It
@@ -25,17 +30,19 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
+use std::mem;
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
-use super::reassembly::grids;
+use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::blocks::{self, Surface};
 use crate::carve::entropy::Header;
+use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::reassemble::{Broken, Cost};
 use crate::carve::rebuild::{self, Tail};
-use crate::carve::strands::{Endings, Strands};
+use crate::carve::strands::{Endings, Strands, Stray};
 use crate::carve::{MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, clears_floor,
@@ -87,6 +94,10 @@ pub(super) struct Setting<'a> {
     pub(super) damage: &'a Spans,
     /// Those of the photographs that are whole as they lie, by where they begin.
     pub(super) whole: &'a HashMap<ByteOffset, ByteRange>,
+    /// Where photographs begin that came back, in the order of the medium. Their headers
+    /// read the data of others, and so does the one that was `given`.
+    pub(super) lenders: &'a [ByteOffset],
+    pub(super) given: Option<&'a Lender>,
     /// Where the last piece ends at the latest.
     pub(super) end: u64,
 }
@@ -98,6 +109,8 @@ pub(super) struct Outcome {
     pub(super) whole: Vec<Finding>,
     /// What is sure of others.
     pub(super) parts: Vec<Finding>,
+    /// Pieces of photographs whose header is gone.
+    pub(super) grafts: Vec<Finding>,
     /// Where those begin that were looked at. Of any other nothing is said.
     pub(super) begun: HashSet<ByteOffset>,
     /// Where those of them begin that are whole as they lie after all.
@@ -123,6 +136,15 @@ struct Wanted {
     tail: Option<Tail>,
     /// Whether it is whole and has its bytes.
     is_settled: bool,
+}
+
+/// Photographs whose data is read with the same tables.
+#[derive(Default)]
+struct Coding {
+    /// Those that are put together, as places in the list of all.
+    photographs: Vec<usize>,
+    /// The headers of photographs that have it.
+    lenders: Vec<Lender>,
 }
 
 /// One thread of the search.
@@ -165,6 +187,7 @@ pub(super) fn put_together<V: Read + Seek + Send>(
         );
     }
     // One that nobody could search for to the end is what it was.
+    setting.counter.step();
     let left = wanted.iter().enumerate();
     let left = left.filter(|(_, photograph)| {
         !photograph.is_settled
@@ -176,6 +199,10 @@ pub(super) fn put_together<V: Read + Seek + Send>(
     taken.unite(new);
     wanted.retain(|photograph| !photograph.is_settled);
     outcome.parts = parts_of(wanted, taken);
+    // Whoever turned out to have the bytes of one has them.
+    let mut grafts = mem::take(&mut outcome.grafts);
+    grafts.retain(|graft| graft.extents.iter().all(|&extent| taken.add(extent)));
+    outcome.grafts = grafts;
     outcome
 }
 
@@ -198,14 +225,15 @@ pub(super) fn torn<V: Read + Seek>(
 
 /// Follows the first piece of each photograph, and groups them by the coding of
 /// their data. In both orders those come first of which the most is there, and
-/// those last that are whole as they lie.
+/// those last that are whole as they lie. Behind them come the codings that others have,
+/// first the common ones: that of the header that was given and those that cameras use.
 fn begin<V: Read + Seek + Send>(
     broken: &[Broken],
     workers: &mut [Worker<'_, V>],
     taken: &Spans,
     setting: Setting<'_>,
     outcome: &mut Outcome,
-) -> (Vec<Wanted>, Vec<Vec<usize>>) {
+) -> (Vec<Wanted>, Vec<Coding>) {
     let begun = answers(broken, workers, setting.counter, |worker, broken| {
         let header = broken.header;
         setting.counter.step();
@@ -233,7 +261,8 @@ fn begin<V: Read + Seek + Send>(
             is_settled: false,
         };
         wanted.stays_whole(taken);
-        Some((wanted, photograph.header().coding(), cost))
+        let lender = worker.lender(header, setting);
+        Some((wanted, photograph.header().coding(), lender, cost))
     });
 
     // Some headers have another one in them, for the same data. The outer one
@@ -241,7 +270,10 @@ fn begin<V: Read + Seek + Send>(
     // thumbnail of the inner one shows the picture, the outer header broke off in
     // front of that and led into it by chance.
     let mut of_data: BTreeMap<u64, (Wanted, Box<[u8]>)> = BTreeMap::new();
-    for (photograph, coding, cost) in begun.into_iter().flatten().flatten() {
+    let mut codings: BTreeMap<Box<[u8]>, Coding> = BTreeMap::new();
+    for (photograph, coding, lender, cost) in begun.into_iter().flatten().flatten() {
+        let known = codings.entry(coding.clone()).or_default();
+        known.lenders.extend(lender);
         // One that breaks off before its first cluster ends was cut short as a file,
         // and has nowhere to go on. What decodes of it is all that is said.
         if photograph.beginning.units > 0 {
@@ -257,16 +289,38 @@ fn begin<V: Read + Seek + Send>(
         }
     }
     let mut wanted = Vec::with_capacity(of_data.len());
-    let mut codings: BTreeMap<Box<[u8]>, Vec<usize>> = BTreeMap::new();
     for (photograph, coding) in of_data.into_values() {
-        codings.entry(coding).or_default().push(wanted.len());
+        let coding = codings.entry(coding).or_default();
+        coding.photographs.push(wanted.len());
         wanted.push(photograph);
     }
-    let mut codings: Vec<_> = codings.into_values().collect();
-    for photographs in &mut codings {
-        most_first(photographs, &wanted, |which| *which);
+    let lent = answers(
+        setting.lenders,
+        workers,
+        setting.counter,
+        |worker, &start| worker.lender(start, setting),
+    );
+    let not_found = setting.given.cloned().into_iter().chain(Lender::typical());
+    let scratch = &mut Scratch::new();
+    for lender in lent.into_iter().flatten().flatten().chain(not_found) {
+        if let Some(header) = lender.header(scratch) {
+            let known = codings.entry(header.coding()).or_default();
+            known.lenders.push(lender);
+        }
     }
-    most_first(&mut codings, &wanted, |photographs| photographs[0]);
+    let codings = codings.into_values();
+    let (mut codings, mut others): (Vec<_>, Vec<_>) =
+        codings.partition(|coding| !coding.photographs.is_empty());
+    for coding in &mut codings {
+        most_first(&mut coding.photographs, &wanted, |which| *which);
+    }
+    most_first(&mut codings, &wanted, |coding| coding.photographs[0]);
+    // A program that makes tables for each image makes them for that alone.
+    let is_common = |coding: &Coding| !coding.lenders.iter().all(Lender::is_found);
+    others.retain(|coding| coding.lenders.len() > 1 || is_common(coding));
+    others.sort_by_key(|coding| Reverse((is_common(coding), coding.lenders.len())));
+    others.truncate(CODINGS_AT_ONCE);
+    codings.append(&mut others);
     (wanted, codings)
 }
 
@@ -285,7 +339,7 @@ fn most_first<T>(items: &mut [T], wanted: &[Wanted], which: impl Fn(&T) -> usize
 /// Puts together the photographs of a few `codings`, for which the medium is
 /// read once.
 fn search<V: Read + Seek + Send>(
-    codings: &[Vec<usize>],
+    codings: &[Coding],
     wanted: &mut [Wanted],
     workers: &mut [Worker<'_, V>],
     taken: &mut Spans,
@@ -293,20 +347,23 @@ fn search<V: Read + Seek + Send>(
     outcome: &mut Outcome,
 ) {
     let counter = setting.counter;
-    let headers = codings.iter().filter_map(|photographs| {
+    let scratch = &mut Scratch::new();
+    let codings = codings.iter().filter_map(|coding| {
         // Any of them has the header for the data of all.
-        let start = wanted[photographs[0]].header;
-        let Worker { view, scratch } = workers.first_mut()?;
-        let header = Header::read(view, start, limit_of(start, setting.end), scratch);
-        Some((header.ok()??.0, photographs))
+        Some((coding.lenders.first()?.header(scratch)?, coding))
     });
-    let (headers, codings): (Vec<Header>, Vec<&Vec<usize>>) = headers.unzip();
-    let (index, is_full) = read_index(&headers, workers, taken, setting);
+    let codings: Vec<(Header, &Coding)> = codings.collect();
+    let (index, is_full) = read_index(&codings, workers, taken, setting);
     outcome.is_index_full |= is_full;
 
     let of_coding = codings.iter().zip(&index);
     let mut open: Vec<(usize, &Strands)> = of_coding
-        .flat_map(|(photographs, strands)| photographs.iter().map(move |&which| (which, strands)))
+        .flat_map(|((_, coding), strands)| {
+            coding
+                .photographs
+                .iter()
+                .map(move |&which| (which, strands))
+        })
         .collect();
     most_first(&mut open, wanted, |(which, _)| *which);
     for round in 0..MAX_ROUNDS {
@@ -352,17 +409,74 @@ fn search<V: Read + Seek + Send>(
     let endings: Vec<Endings<'_>> = index.iter().map(Strands::endings).collect();
     let of_coding = codings.iter().zip(&endings);
     let mut broken: Vec<(usize, &Endings<'_>)> = of_coding
-        .flat_map(|(photographs, endings)| photographs.iter().map(move |&which| (which, endings)))
+        .flat_map(|((_, coding), endings)| {
+            coding
+                .photographs
+                .iter()
+                .map(move |&which| (which, endings))
+        })
         .collect();
     most_first(&mut broken, wanted, |(which, _)| *which);
-    go_around(broken, wanted, workers, taken, setting, outcome);
+    let known = go_around(broken, wanted, workers, taken, setting, outcome);
+
+    // Data that reads as that of two codings is there for each of them.
+    let mut alike: BTreeMap<Box<[u8]>, (&Strands, Vec<Lender>)> = BTreeMap::new();
+    for ((header, coding), strands) in codings.iter().zip(&index) {
+        let (_, lenders) = alike
+            .entry(header.coding_of_blocks())
+            .or_insert_with(|| (strands, Vec::new()));
+        lenders.extend(coding.lenders.iter().cloned());
+    }
+    let strays: Vec<(Stray, &[Lender])> = alike
+        .values()
+        .flat_map(|(strands, lenders)| {
+            let strays = strands.strays(&known).into_iter();
+            strays.map(|stray| (stray, &**lenders))
+        })
+        .collect();
+    show(&strays, workers, setting, outcome);
+}
+
+/// Shows the pieces of photographs in `strays`, each with one of the headers beside it.
+fn show<V: Read + Seek + Send>(
+    strays: &[(Stray, &[Lender])],
+    workers: &mut [Worker<'_, V>],
+    setting: Setting<'_>,
+    outcome: &mut Outcome,
+) {
+    let counter = setting.counter;
+    let turn = Mutex::new(());
+    let shown = answers(strays, workers, counter, |worker, &(stray, lenders)| {
+        let Worker { view, scratch } = worker;
+        // The last of its pieces is looked at first.
+        let Range { start, end } = stray.range.into();
+        view.fetch_in(&turn, start.max(end.saturating_sub(STRETCH_BYTES))..end);
+        let grids = grids_around(setting.volumes, stray.range.start);
+        let stop = || counter.must_stop();
+        graft::pieces(view, stray, lenders, &grids, scratch, &stop)
+    });
+    for (grafts, cost) in shown.into_iter().flatten() {
+        outcome.cost.merge(cost);
+        outcome.grafts.extend(grafts.into_iter().map(|graft| {
+            let confidence = if graft.is_own {
+                Confidence::Rebuilt
+            } else {
+                Confidence::Grafted
+            };
+            Finding {
+                rests: Box::new([graft.rest]),
+                lent: Some(graft.lent),
+                ..Finding::new(Format::Jpeg, Stage::Reassembly, confidence, [graft.range])
+            }
+        }));
+    }
 }
 
 /// Looks for the ends of those of the `broken` photographs whose middle is gone,
 /// each among the `Endings` of its coding.
 ///
 /// Of two that come to the same end it is that of the one nearest to it. The
-/// other looks again.
+/// other looks again. Returns what is `taken` then, with what is known of all.
 fn go_around<V: Read + Seek + Send>(
     mut broken: Vec<(usize, &Endings<'_>)>,
     wanted: &mut [Wanted],
@@ -370,7 +484,7 @@ fn go_around<V: Read + Seek + Send>(
     taken: &mut Spans,
     setting: Setting<'_>,
     outcome: &mut Outcome,
-) {
+) -> Spans {
     let counter = setting.counter;
     // What is known of the others is theirs, and of what two claim the one with the
     // surer joins has it.
@@ -428,6 +542,8 @@ fn go_around<V: Read + Seek + Send>(
             break;
         }
     }
+    known.unite(taken.clone());
+    known
 }
 
 impl Wanted {
@@ -601,12 +717,19 @@ impl<V: Read + Seek> Worker<'_, V> {
         let (limit, grids) = (limit_of(start, setting.end), grids(setting.volumes, start));
         Photograph::read(view, start, limit, grids, scratch).ok()?
     }
+
+    /// The header of the photograph at `start`, for the data of others.
+    fn lender(&mut self, start: ByteOffset, setting: Setting<'_>) -> Option<Lender> {
+        let Self { view, scratch } = self;
+        Lender::read(view, start, limit_of(start, setting.end), scratch).ok()?
+    }
 }
 
-/// What the data says that is left, read with each of `headers`, and whether
-/// there was more than fits in memory.
+/// What the data says that is left, read as that of each of the `codings`, and
+/// whether there was more than fits in memory. Of one that no photograph is put
+/// together for it is only where its data lies.
 fn read_index<V: Read + Seek + Send>(
-    headers: &[Header],
+    codings: &[(Header, &Coding)],
     workers: &mut [Worker<'_, V>],
     taken: &Spans,
     setting: Setting<'_>,
@@ -618,18 +741,15 @@ fn read_index<V: Read + Seek + Send>(
     let counter = setting.counter;
     let left = setting.leftovers.iter();
     let stretches = stretches(left.flat_map(|&run| taken.outside(run)));
-    let mut index: Vec<Strands> = headers.iter().map(|_| Strands::default()).collect();
+    let mut index: Vec<Strands> = codings.iter().map(|_| Strands::default()).collect();
     let mut held = 0;
     let turn = Mutex::new(());
     for stretches in stretches.chunks(AT_ONCE * workers.len().max(1)) {
         let read = answers(stretches, workers, counter, |worker, stretch| {
             let Worker { view, scratch } = worker;
-            // One thread after the other, because a disk is fastest that way.
-            let its_turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            view.fetch(stretch.range.clone());
-            drop(its_turn);
-            let mut said: Vec<Strands> = Vec::with_capacity(headers.len());
-            for header in headers {
+            view.fetch_in(&turn, stretch.range.clone());
+            let mut said: Vec<Strands> = Vec::with_capacity(codings.len());
+            for (header, coding) in codings {
                 let room = STRETCH_BYTES.saturating_sub(memory(&said) as u64);
                 let mut strands = Strands::default();
                 for run in &stretch.runs {
@@ -640,6 +760,9 @@ fn read_index<V: Read + Seek + Send>(
                     let limit = limit.min(run.end.saturating_add(FOLLOWED_BYTES));
                     // What lies before a place that does not read is kept.
                     let _ = strands.read(view, header, run.clone(), limit, scratch);
+                }
+                if coding.photographs.is_empty() {
+                    strands.leave_ranges();
                 }
                 strands.shrink_to_fit();
                 said.push(strands);
