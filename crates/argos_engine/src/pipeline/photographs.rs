@@ -618,16 +618,18 @@ fn settle(mut whole: Vec<usize>, wanted: &mut [Wanted], outcome: &mut Outcome) -
         }
         new.extend(extents.iter().copied());
         photograph.is_settled = true;
-        if extents.len() == 1 {
+        if extents.len() == 1 && photograph.as_it_lies.is_some() {
             outcome.as_they_lie.insert(photograph.header);
             continue;
         }
-        outcome.whole.push(Finding::new(
-            Format::Jpeg,
-            Stage::Reassembly,
-            Confidence::Reassembled,
-            extents.clone(),
-        ));
+        // One in a single piece did not read the first time.
+        let (stage, confidence) = if extents.len() == 1 {
+            (Stage::Carve, Confidence::ContiguousCarve)
+        } else {
+            (Stage::Reassembly, Confidence::Reassembled)
+        };
+        let whole = Finding::new(Format::Jpeg, stage, confidence, extents.clone());
+        outcome.whole.push(whole);
     }
     new
 }

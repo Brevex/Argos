@@ -30,6 +30,24 @@ Copies a medium into a raw image before analysis (stage A).
 - **Output**: the image plus a report of total/recovered sectors and the unreadable runs.
 - Reference: GNU ddrescue's sweep/refine strategy.
 
+## Spec: damage
+
+Says what a scan does with what its medium does not give.
+
+- **What is damage.** A read of the sweep that fails is made again `RETRY_SPAN_BYTES` at a time. Each
+  stretch of what fails then is tried from both ends, a block of 4 KiB at a time, up to the first that
+  does not read. A disk made since about 2011 loses such a block at once. So a stretch costs two failed
+  reads more, however long it is. What still reads between two bad blocks of it is for a copy to find.
+- It is told of once and recorded as one range, however many chunks of the sweep it lies in. It counts as
+  zeros there, and no stage asks the medium for it again. What lies in front of it and behind it is read
+  by itself.
+- **A photograph that runs into damage has a gap there**, like one that was written over, and its end is
+  searched for behind it ("a photograph with a part gone"). It is reported up to the damage when none is
+  found. A PNG is always reported up to there: its chunks cannot be read without those before them.
+- A candidate that cannot be read to its end is validated again up to the damage. It may be whole, because
+  a decoder reads ahead of itself. A sector can also read again later, and a photograph that turns out
+  whole then is one like any other.
+
 ## Spec: residue sweep
 
 Recovers the geometry of filesystems destroyed by re-formatting.
@@ -1458,8 +1476,4 @@ proves that join by itself, so the pieces are found one after the other and noth
 - **A finding ends before the first byte of it, in the order of the file, that the medium refused.**
   What lies in front of that is the beginning of the picture. Its tier is `PartialOrThumbnail`, and
   it states how long the whole is when that is known. A rebuilt photograph whose end is cut stays one,
-  as long as some of that is left. Damage is recorded in spans of `RETRY_SPAN_BYTES`, and nothing of a
-  span is reported.
-- A candidate that cannot be read to its end is validated again up to the damage. It may be whole,
-  because a decoder reads ahead of itself. When it breaks off at the damage, the part of it that
-  decodes is reported and no rest is searched for, since what comes next lies in the damage.
+  as long as some of that is left.

@@ -26,7 +26,10 @@ use std::{iter, thread};
 
 use crate::ScanError;
 use crate::carve::blocks::Surface;
-use crate::finding::{ArtifactSink, ByteOffset, ByteRange, Finding, Spans, Stage, read_up_to};
+use crate::carve::{self, Scratch, Verdict};
+use crate::finding::{
+    ArtifactSink, ByteOffset, ByteRange, Finding, Format, Spans, Stage, read_up_to,
+};
 use crate::manifest::Manifest;
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
@@ -178,6 +181,29 @@ fn answers<T: Sync, W: Send, A: Send>(
     answers
 }
 
+/// What begins at `start` of `src`, looked at up to `limit` or up to what does not
+/// read in front of that, and which of the two it was.
+///
+/// A decoder reads ahead, so a read can fail for an image that ends before the
+/// damage, which is `known` to begin there. A sector that has stopped reading
+/// since lies behind where the failed read began.
+fn judge<R: Read + Seek>(
+    format: Format,
+    src: &mut R,
+    start: ByteOffset,
+    mut limit: u64,
+    known: u64,
+    scratch: &mut Scratch,
+) -> (Verdict, u64) {
+    loop {
+        match carve::validate(format, src, start, limit, scratch) {
+            Ok(verdict) => return (verdict, limit),
+            Err(error) if limit <= known => limit = error.offset().get(),
+            Err(_) => limit = known,
+        }
+    }
+}
+
 fn read_exact_at<V: Read + Seek>(view: &mut V, at: u64, buf: &mut [u8]) -> io::Result<()> {
     view.seek(SeekFrom::Start(at))?;
     view.read_exact(buf)
@@ -200,8 +226,8 @@ struct Cached<'a, V> {
 
 struct Block {
     start: u64,
-    /// Fewer than a whole block has where the medium ends, and none when it does
-    /// not read.
+    /// Fewer than a whole block has where the medium ends and where damage
+    /// begins, and none when it does not read.
     bytes: Vec<u8>,
     /// When it was asked for last.
     asked: u64,
@@ -267,15 +293,11 @@ impl<'a, V: Read + Seek> Cached<'a, V> {
         };
         let block = &mut self.blocks[index];
         block.start = start;
-        block.bytes.resize(CACHED_BYTES, 0);
-        let is_sound = !self
-            .damage
-            .overlaps(start..start.saturating_add(CACHED_BYTES as u64));
-        let filled = if is_sound {
-            read_up_to(self.view, start, &mut block.bytes).unwrap_or(0)
-        } else {
-            0
-        };
+        let sound = usize::try_from(self.damage.first_in(start) - start);
+        block
+            .bytes
+            .resize(CACHED_BYTES.min(sound.unwrap_or(CACHED_BYTES)), 0);
+        let filled = read_up_to(self.view, start, &mut block.bytes).unwrap_or(0);
         block.bytes.truncate(filled);
         index
     }
@@ -285,15 +307,20 @@ impl<V: Read + Seek> Read for Cached<'_, V> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let within = self.at % CACHED_BYTES as u64;
         let block = self.block(self.at - within);
-        let read = if block.is_empty() {
-            // Some of it may read.
+        let within = usize::try_from(within).unwrap_or(usize::MAX);
+        let mut rest = block.get(within..).unwrap_or_default();
+        let mut read = rest.read(buf)?;
+        if read == 0 {
+            // The medium ends here, or what comes next lies behind damage, or in a
+            // block that does not read. Some of that may.
+            let sound = usize::try_from(self.damage.first_in(self.at) - self.at);
+            let sound = buf.len().min(sound.unwrap_or(usize::MAX));
+            if sound == 0 && !buf.is_empty() {
+                return Err(io::Error::other("these bytes did not read before"));
+            }
             self.view.seek(SeekFrom::Start(self.at))?;
-            self.view.read(buf)?
-        } else {
-            let within = usize::try_from(within).unwrap_or(usize::MAX);
-            let mut rest = block.get(within..).unwrap_or_default();
-            rest.read(buf)?
-        };
+            read = self.view.read(&mut buf[..sound])?;
+        }
         self.at = self.at.saturating_add(read as u64);
         Ok(read)
     }

@@ -139,8 +139,8 @@ pub struct Coverage {
     /// Findings whose bytes could not be read back, and so were not reported.
     pub unrecoverable: u64,
     /// Findings that run into bytes the medium refused. What lies before those
-    /// is reported when it can be. A high count means that damage cost
-    /// recoveries.
+    /// is reported when it can be, and of a photograph what lies behind them. A
+    /// high count means that damage cost recoveries.
     pub dropped_unreadable: u64,
     /// Artifacts recorded and not written, for being under the size floor. A
     /// run with a lower one writes them.

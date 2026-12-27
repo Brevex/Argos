@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use super::inventory::Inventory;
 use super::orphans::Orphans;
 use super::sweep::Swept;
-use super::{Counter, Run, read_exact_at};
+use super::{Counter, Run, judge, read_exact_at};
 use crate::carve::reassemble::Assembled;
 use crate::carve::{self, Scratch, Verdict, jpeg};
 use crate::finding::{
@@ -778,11 +778,13 @@ impl<'a> Images<'a> {
         let scratch = &mut self.scratch;
         let mut bytes = Assembled::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
-        let verdict = carve::validate(format, &mut bytes, start, limit, scratch);
+        let sound = self.starts.damage.before(extents);
+        let sound = sound.iter().map(|extent| extent.len).sum();
+        let (verdict, _) = judge(format, &mut bytes, start, limit, sound, scratch);
         let (len, end) = match verdict {
-            Ok(Verdict::Whole(length)) => (Some(length), length),
-            Ok(Verdict::Broken(broken)) => (None, broken.decoded_end.get()),
-            Ok(Verdict::Nothing) | Err(_) => (None, 0),
+            Verdict::Whole(length) => (Some(length), length),
+            Verdict::Broken(broken) => (None, broken.decoded_end.get()),
+            Verdict::Nothing => (None, 0),
         };
         let mut image = Image {
             format,

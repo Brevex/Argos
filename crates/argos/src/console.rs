@@ -330,7 +330,7 @@ fn shortfalls(report: &ScanReport) {
         (
             "cut",
             coverage.dropped_unreadable,
-            "findings run into a damaged region, and at most what lies before it was recovered",
+            "findings run into a damaged region, and what lay in it is missing from them",
         ),
         (
             "omitted",
@@ -894,7 +894,7 @@ fn coverage(coverage: &Coverage) {
         ),
         (
             coverage.dropped_unreadable,
-            "findings run into a damaged region, and at most what lies before it was recovered",
+            "findings run into a damaged region, and what lay in it is missing from them",
         ),
         (
             coverage.unrecoverable,

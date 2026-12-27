@@ -11,12 +11,13 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Seek};
+use std::ops::Range;
 use std::panic;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::{Cached, Counter, Run, photographs, read_exact_at, share_out};
+use super::{Cached, Counter, Run, judge, photographs, read_exact_at, share_out};
 use crate::carve::blocks::{BLOCK_BYTES, Surface};
 use crate::carve::reassemble::Broken;
 use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
@@ -38,8 +39,8 @@ const _: () = assert!(CHUNK_OVERLAP_BYTES >= BLOCK_BYTES);
 /// not once for each detector, which is most of what looking at them costs.
 const PART_BYTES: usize = 128 * 1024;
 
-/// Bytes read at a time when a whole chunk fails to read, so that damage is
-/// reported at this size and not at a chunk's.
+/// Bytes read at a time when a whole chunk fails to read, so that damage costs
+/// what is around it and not a chunk.
 const RETRY_SPAN_BYTES: usize = 64 * 1024;
 
 /// Most signature hits one worker keeps in a sweep.
@@ -163,12 +164,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     fn read_chunks(&mut self, chunks: &Sender<Chunk>, pool: &Receiver<Vec<u8>>) {
         let (start, end) = (self.range.start.get(), self.range.end_saturating().get());
         let mut pos = start;
+        // How many of the damaged ranges were told of.
+        let mut told = 0;
         while pos < end {
             if !self.control.wait_while_paused(self.progress) {
-                return;
+                break;
             }
             let Ok(mut buf) = pool.recv() else {
-                return;
+                break;
             };
             let want = usize::try_from(end - pos)
                 .unwrap_or(usize::MAX)
@@ -184,7 +187,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 buf,
             };
             if chunks.send(chunk).is_err() {
-                return;
+                break;
             }
             let read_to = pos.saturating_add(want as u64);
             self.report.coverage.bytes_swept = read_to - start;
@@ -195,33 +198,61 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 total: self.range.len,
             });
             if read_to >= end {
-                return;
+                break;
             }
             // A chunk is larger than the overlap, or this would not advance.
             pos = read_to - CHUNK_OVERLAP_BYTES as u64;
+            told = self.tell_of_damage(told, pos);
         }
+        self.tell_of_damage(told, u64::MAX);
     }
 
     /// Fills `buf` from `at`, and records what the medium refused to give.
     ///
-    /// A failed span is filled with zeros. No artifact ever holds them, because
-    /// a finding ends before the first recorded range it meets.
+    /// That is filled with zeros. No artifact ever holds them, because a finding
+    /// ends before the first recorded range it meets.
     fn fill_chunk(&mut self, at: u64, buf: &mut [u8]) {
         let view = &mut self.views[0];
         if read_exact_at(view, at, buf).is_ok() {
             return;
         }
-        // Read again in small spans: what can be read is searched, and what
-        // cannot is recorded.
-        for (index, span) in buf.chunks_mut(RETRY_SPAN_BYTES).enumerate() {
-            let offset = at.saturating_add((index * RETRY_SPAN_BYTES) as u64);
-            if read_exact_at(view, offset, span).is_err() {
-                span.fill(0);
-                let range = ByteRange::new(ByteOffset::new(offset), span.len() as u64);
-                self.report.unreadable.push(range);
-                self.progress.emit(ScanEvent::RegionUnreadable { range });
+        // Read again in small spans: what can be read is searched.
+        let mut failed: Vec<Range<usize>> = Vec::new();
+        for start in (0..buf.len()).step_by(RETRY_SPAN_BYTES) {
+            let end = buf.len().min(start + RETRY_SPAN_BYTES);
+            if read_exact_at(view, at + start as u64, &mut buf[start..end]).is_err() {
+                match failed.last_mut() {
+                    Some(before) if before.end == start => before.end = end,
+                    _ => failed.push(start..end),
+                }
             }
         }
+        for run in failed {
+            let run = trim(view, at, buf, run);
+            buf[run.clone()].fill(0);
+            if run.is_empty() {
+                continue;
+            }
+            let (start, end) = (at + run.start as u64, at + run.end as u64);
+            let unreadable = &mut self.report.unreadable;
+            // Of the last chunk its end was read again, and what does not read
+            // can go on from there.
+            let before = unreadable.pop_if(|before| before.end_saturating().get() >= start);
+            let start = before.map_or(start, |before| before.start.get().min(start));
+            let end = before.map_or(end, |before| before.end_saturating().get().max(end));
+            unreadable.push(ByteRange::new(ByteOffset::new(start), end - start));
+        }
+    }
+
+    /// Tells of the damaged ranges behind the first `told` that nothing from
+    /// `next` on can make any longer, and returns how many were told of by then.
+    fn tell_of_damage(&self, told: usize, next: u64) -> usize {
+        let new = self.report.unreadable.iter().skip(told);
+        let over = new.take_while(|range| range.end_saturating().get() < next);
+        over.fold(told, |told, &range| {
+            self.progress.emit(ScanEvent::RegionUnreadable { range });
+            told + 1
+        })
     }
 
     /// Drives every signature hit through its format's state machine. One that
@@ -281,6 +312,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             cut.extend(worker.cut);
             self.report.rejected_candidates += worker.rejected;
         }
+        self.report.coverage.dropped_unreadable += cut.len() as u64;
+        // Damage is no more than a hole in a photograph, whose end can lie behind
+        // it. The chunks of a PNG are of no use without those before them.
+        let (photographs, others): (Vec<Broken>, Vec<Broken>) = cut
+            .into_iter()
+            .partition(|broken| broken.format == Format::Jpeg);
+        broken.extend(photographs);
         // The stage after this must not depend on which worker finished first.
         broken.sort_unstable_by_key(|entry: &Broken| (entry.header, entry.break_at));
         self.report.fragmentation = broken;
@@ -290,9 +328,45 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             findings: found.len() as u64,
         });
         self.findings.extend(found);
-        self.report.coverage.dropped_unreadable += cut.len() as u64;
-        self.keep_beginnings(&cut);
+        self.keep_beginnings(&others);
     }
+}
+
+/// What does not read of the `failed` part of `buf`, which lies at `at` on the
+/// medium. The rest of it is read into `buf`.
+///
+/// It is tried from both ends, a block at a time, up to the first that fails. So
+/// damage of any length costs no more than two failed reads, each of which can
+/// take a disk seconds.
+fn trim<V: Read + Seek>(
+    view: &mut V,
+    at: u64,
+    buf: &mut [u8],
+    mut failed: Range<usize>,
+) -> Range<usize> {
+    // Blocks as a disk counts them, which writes and loses them whole.
+    let into = usize::try_from(at % BLOCK_BYTES as u64).unwrap_or(0);
+    let mut reads =
+        |part: Range<usize>| read_exact_at(view, at + part.start as u64, &mut buf[part]).is_ok();
+    let mut first = failed.start;
+    while failed.start < failed.end {
+        first = failed
+            .end
+            .min((into + failed.start + 1).next_multiple_of(BLOCK_BYTES) - into);
+        if !reads(failed.start..first) {
+            break;
+        }
+        failed.start = first;
+    }
+    while first < failed.end {
+        let last = (into + failed.end - 1) / BLOCK_BYTES * BLOCK_BYTES;
+        let last = last.saturating_sub(into).max(first);
+        if !reads(last..failed.end) {
+            break;
+        }
+        failed.end = last;
+    }
+    failed
 }
 
 /// One validating thread: its view of the medium, its working memory and what
@@ -315,7 +389,7 @@ struct Validator<'a, V> {
     /// The whole ones that are among them all the same.
     torn: Vec<ByteRange>,
     /// The images that end at bytes that do not read. What comes next of them
-    /// lies there, so nobody looks for it.
+    /// lies there.
     cut: Vec<Broken>,
     /// Candidates that produced no finding at all.
     rejected: u64,
@@ -333,7 +407,9 @@ impl<V: Read + Seek> Validator<'_, V> {
         let is_recovered = self.whole.contains(&start);
         let before = self.found.len();
         if !is_recovered {
-            let (verdict, readable) = self.judge(format, start, limit);
+            let known = self.damage.first_in(start.get());
+            let (view, scratch) = (&mut self.view, &mut self.scratch);
+            let (verdict, readable) = judge(format, view, start, limit, known, scratch);
             match verdict {
                 Verdict::Whole(length) => {
                     let image = ByteRange::new(start, length);
@@ -377,25 +453,6 @@ impl<V: Read + Seek> Validator<'_, V> {
         }
         if self.found.len() == before && !is_recovered {
             self.rejected += 1;
-        }
-    }
-
-    /// What begins at `start`, looked at up to `limit` or up to the damage in
-    /// front of that, and which of the two it was.
-    ///
-    /// A decoder reads ahead, so a read can fail for an image that ends before
-    /// the damage. The sweep knows where that begins. A sector that has stopped
-    /// reading since lies behind where the failed read began.
-    fn judge(&mut self, format: Format, start: ByteOffset, mut limit: u64) -> (Verdict, u64) {
-        loop {
-            match carve::validate(format, &mut self.view, start, limit, &mut self.scratch) {
-                Ok(verdict) => return (verdict, limit),
-                Err(error) => {
-                    let known = self.damage.first_in(start.get());
-                    let began = error.offset().get();
-                    limit = if known < limit { known } else { began };
-                }
-            }
         }
     }
 }
