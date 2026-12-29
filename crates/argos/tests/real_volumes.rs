@@ -25,6 +25,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -243,6 +244,14 @@ impl Volume {
         assert_formatted(manifest["volumes"].as_array().expect("a list"));
         let artifacts = manifest["artifacts"].as_array().expect("a list");
         let text = |value: &Value| value.as_str().map(str::to_owned);
+        let image = File::open(self.image()).expect("the volume");
+        let on_volume = |extent: &Value| {
+            let number = |key: &str| extent[key].as_u64().expect("a number");
+            let mut bytes = vec![0; usize::try_from(number("length")).expect("a length")];
+            let read = image.read_exact_at(&mut bytes, number("offset"));
+            read.expect("an extent inside the volume");
+            bytes
+        };
         artifacts
             .iter()
             .map(|artifact| Artifact {
@@ -251,7 +260,14 @@ impl Volume {
                 folder: text(&artifact["recovered_folder"]),
                 is_dated: artifact["modified_unix"].is_i64(),
                 is_from_metadata: artifact["stage"] == "filesystem",
-                is_whole: artifact["confidence"] != "partial-or-thumbnail",
+                share: match artifact["confidence"].as_str().expect("a tier") {
+                    "partial-or-thumbnail" => Share::Beginning,
+                    "rebuilt" | "grafted" => {
+                        let extents = artifact["extents"].as_array().expect("a list");
+                        Share::Pieces(extents.iter().map(on_volume).collect())
+                    }
+                    _ => Share::Whole,
+                },
             })
             .collect()
     }
@@ -263,7 +279,17 @@ struct Artifact {
     folder: Option<String>,
     is_dated: bool,
     is_from_metadata: bool,
-    is_whole: bool,
+    share: Share,
+}
+
+/// How much of a photograph an artifact is.
+enum Share {
+    Whole,
+    Beginning,
+    /// What is left of it around what was written over, as the volume has it. The
+    /// artifact has other bytes: grey for what is gone, and perhaps the header of
+    /// another photograph.
+    Pieces(Vec<Vec<u8>>),
 }
 
 /// A photograph, and where it is on a volume.
@@ -285,10 +311,12 @@ impl Photo {
 
     /// Whether it was called `name`. FAT writes the mark of a deleted file over
     /// the first letter of a name that has no more than eight and an extension.
+    /// Such a name is there in capitals too, which are what is left of it when the
+    /// entry before, with the small letters, was written over.
     fn is_called(&self, name: &str) -> bool {
         let own = self.name();
         let is_marked = own.len() == name.len() && name.starts_with('_') && own[1..] == name[1..];
-        own == name || is_marked
+        own == name || is_marked || own.to_ascii_uppercase() == name
     }
 
     /// Whether it was in `folder`, a path that begins with a slash when all of it
@@ -298,6 +326,27 @@ impl Photo {
         let own = format!("/{own}");
         let is_end = || own.ends_with(&format!("/{folder}"));
         own == folder || !folder.starts_with('/') && is_end()
+    }
+
+    /// Whether `artifact` is it, or a part of it and of nothing else.
+    fn is_source_of(&self, artifact: &Artifact) -> bool {
+        match &artifact.share {
+            Share::Whole => self.bytes == artifact.bytes,
+            // Where a beginning ends is where it no longer decodes, which is not
+            // right behind the last byte that is its own.
+            Share::Beginning => self.bytes.get(..SECTOR) == artifact.bytes.get(..SECTOR),
+            Share::Pieces(pieces) => {
+                let mut rest = self.bytes.as_slice();
+                pieces.iter().all(|piece| {
+                    let mut parts = rest.windows(piece.len());
+                    let Some(at) = parts.position(|part| part == piece) else {
+                        return false;
+                    };
+                    rest = &rest[at + piece.len()..];
+                    true
+                })
+            }
+        }
     }
 
     fn write(&self, root: &Path) {
@@ -362,8 +411,8 @@ fn photos_at<const N: usize>(paths: [&'static str; N], batch: u64) -> Vec<Photo>
         .collect()
 }
 
-/// Asserts that every artifact is one of the `photos`, or the beginning of one,
-/// and that none has the name or the folder of another.
+/// Asserts that every artifact is one of the `photos`, or what is left of one, and
+/// that none has the name or the folder of another.
 fn assert_true<'a>(
     artifacts: &[Artifact],
     photos: impl IntoIterator<Item = &'a Photo>,
@@ -377,12 +426,7 @@ fn assert_true<'a>(
             folder,
             ..
         } = artifact;
-        // Where a beginning ends is where it no longer decodes, which is not
-        // right behind the last byte that is its own.
-        let photo = photos.iter().find(|photo| {
-            let is_it = photo.bytes == *bytes;
-            is_it || !artifact.is_whole && photo.bytes.get(..SECTOR) == bytes.get(..SECTOR)
-        });
+        let photo = photos.iter().find(|photo| photo.is_source_of(artifact));
         let photo = photo.unwrap_or_else(|| {
             let len = bytes.len();
             panic!("{case}: {len} bytes, called {name:?}, are no photograph")
@@ -559,8 +603,10 @@ fn photographs_come_back_after_another_system_was_formatted_over_them() {
         let volume = Volume::of(system);
         volume.mounted(system, |root| {
             // The first blocks of a volume are those that a format takes. The
-            // journal of ext4 has up to 16 MiB of them.
-            fs::write(root.join("first"), vec![0; 32 << 20]).expect("room on the volume");
+            // journal of ext4 has up to 16 MiB of them. NTFS and btrfs keep copies
+            // in the middle, and this ends before it also with the gaps that FAT
+            // leaves in a long file, which can be as long as the file.
+            fs::write(root.join("first"), vec![0; 30 << 20]).expect("room on the volume");
             sync();
             write(&photos, root);
         });
