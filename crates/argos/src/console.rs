@@ -1209,7 +1209,7 @@ mod tests {
         }
         assert_eq!(before, (2369, 12, 31));
         for seconds in [i64::MIN, i64::MAX] {
-            assert!(!day(seconds).is_empty());
+            assert_ne!(day(seconds), "");
         }
     }
 
