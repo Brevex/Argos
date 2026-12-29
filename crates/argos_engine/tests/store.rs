@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    Stage, Timestamps,
+    LostFile, Rest, Stage, Timestamps,
 };
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
@@ -38,9 +38,12 @@ fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
     static NO_CAPTURE: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(Capture::default);
     Artifact {
         finding,
+        length: finding.length(),
         sha256,
         pixels: None,
+        missing_rows: &[],
         capture: &NO_CAPTURE,
+        probable_file: None,
     }
 }
 
@@ -83,6 +86,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     png.format = Format::Png;
     png.parent = Some(ByteOffset::new(42));
     png.name = Some("holiday.png".into());
+    png.folder = Some("/Trips/2008".into());
     png.source_object = Some(77);
     png.declared_size = Some(6);
     png.timestamps = Timestamps {
@@ -116,6 +120,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
             range: ByteRange::new(ByteOffset::new(1_048_576), 1 << 30),
             allocation_bytes: 4096,
             allocation_offset: 0,
+            formatted: Some(UNIX_EPOCH + Duration::from_secs(1_230_076_805)),
         }],
         state: RunState::Finished,
         ..ScanReport::default()
@@ -135,6 +140,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["artifacts"][0]["parent_offset"], 42);
     assert_eq!(json["artifacts"][0]["length"], 4);
     assert_eq!(json["artifacts"][0]["recovered_name"], "holiday.png");
+    assert_eq!(json["artifacts"][0]["recovered_folder"], "/Trips/2008");
     assert_eq!(json["artifacts"][0]["source_object"], 77);
     assert_eq!(json["scan_state"], "finished");
     // The run's reach, so a reader can tell a medium that held nothing from a
@@ -149,6 +155,7 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["volumes"][0]["kind"], "ntfs");
     assert_eq!(json["volumes"][0]["origin"], "residual");
     assert_eq!(json["volumes"][0]["offset"], 1_048_576);
+    assert_eq!(json["volumes"][0]["formatted_unix"], 1_230_076_805);
     // A short recovery states what is missing rather than reading as whole.
     assert_eq!(json["artifacts"][0]["expected_length"], 6);
     assert_eq!(json["artifacts"][0]["missing_bytes"], 2);
@@ -158,6 +165,101 @@ fn manifest_carries_every_record_the_rejection_count_and_the_damage() {
     assert_eq!(json["artifacts"][0]["extents"][0]["offset"], 99);
     assert_eq!(json["artifacts"][0]["extents"][1]["offset"], 512);
     assert_eq!(json["artifacts"][0]["extents"][1]["length"], 2);
+}
+
+#[test]
+fn the_file_that_an_artifact_probably_was_is_told_from_the_one_it_is() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_in(dir.path());
+    let found = finding(&[(1234, 3)]);
+    let file = LostFile {
+        name: "beach.jpg".into(),
+        folder: Some("/Trips/2008".into()),
+        size: 3,
+        timestamps: Timestamps {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(1_215_876_800)),
+            ..Timestamps::default()
+        },
+        source_object: Some(81_920),
+    };
+    let deduced = Artifact {
+        probable_file: Some(&file),
+        ..artifact(&found, digest(b"abc"))
+    };
+    for (artifact, bytes) in [
+        (deduced, b"abc"),
+        (artifact(&found, digest(b"xyz")), b"xyz"),
+    ] {
+        let mut bytes = Cursor::new(bytes.to_vec());
+        store.accept(&artifact, &mut bytes).expect("save artifact");
+    }
+    store
+        .finish("9.9.9", "fixture.img", None)
+        .expect("manifest");
+
+    let text = std::fs::read(dir.path().join("manifest.json")).expect("manifest file");
+    let json: serde_json::Value = serde_json::from_slice(&text).expect("valid json");
+    let [with, without] = [0, 1].map(|index| &json["artifacts"][index]);
+    let expected = serde_json::json!({
+        "name": "beach.jpg", "folder": "/Trips/2008", "size": 3,
+        "modified_unix": 1_215_876_800, "source_object": 81_920
+    });
+    assert_eq!(with["probable_file"], expected);
+    for field in ["recovered_name", "recovered_folder", "modified_unix"] {
+        assert_eq!(with.get(field), None, "{field}");
+    }
+    assert_eq!(without.get("probable_file"), None);
+    let manifest = Manifest::read(dir.path()).expect("read it");
+    assert_eq!(manifest.artifacts[0].probable_file, Some(file));
+}
+
+/// Its bytes are more than those of its extents, and no others say how.
+#[test]
+fn a_photograph_with_a_gap_is_recorded_with_all_it_takes_to_make_it_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = store_in(dir.path());
+    let rest = Rest {
+        extent: 1,
+        unit: 700,
+        skipped_bits: 3,
+        dc_values: [12, -5, 0, 0],
+    };
+    let parts = Finding {
+        rests: [rest].into(),
+        ..finding(&[(1234, 2), (9000, 1)])
+    };
+    let made = Artifact {
+        length: 5,
+        missing_rows: &[[96, 240]],
+        ..artifact(&parts, digest(b"ab--c"))
+    };
+    for (artifact, bytes) in [
+        (made, &b"ab--c"[..]),
+        (artifact(&finding(&[(0, 3)]), digest(b"abc")), b"abc"),
+    ] {
+        let mut bytes = Cursor::new(bytes.to_vec());
+        store.accept(&artifact, &mut bytes).expect("save artifact");
+    }
+    store
+        .finish("9.9.9", "fixture.img", None)
+        .expect("manifest");
+
+    let written = std::fs::read(dir.path().join("000000.jpg")).expect("artifact file");
+    assert_eq!(written, b"ab--c");
+    let text = std::fs::read(dir.path().join("manifest.json")).expect("manifest file");
+    let json: serde_json::Value = serde_json::from_slice(&text).expect("valid json");
+    let [with, without] = [0, 1].map(|index| &json["artifacts"][index]);
+    assert_eq!(with["length"], 5);
+    let expected = serde_json::json!([
+        { "extent": 1, "unit": 700, "skipped_bits": 3, "dc_values": [12, -5, 0, 0] }
+    ]);
+    assert_eq!(with["rests"], expected);
+    assert_eq!(with["missing_rows"], serde_json::json!([[96, 240]]));
+    for field in ["rests", "missing_rows"] {
+        assert_eq!(without.get(field), None, "{field}");
+    }
+    let manifest = Manifest::read(dir.path()).expect("read it");
+    assert_eq!(*manifest.artifacts[0].rests, [rest]);
 }
 
 #[test]
@@ -179,6 +281,59 @@ fn a_failed_scan_still_describes_what_it_had_stored() {
     assert_eq!(manifest.scan_state, "failed");
     assert_eq!(manifest.artifacts.len(), 1);
     assert!(manifest.coverage.is_none() && manifest.triage.is_none());
+}
+
+/// Sessions stay for years, and the medium that one is of may be gone.
+#[test]
+fn a_session_of_an_earlier_version_still_reads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let coverage = r#"
+        "bytes_swept": 4096, "duplicates": 0, "unrecoverable": 0, "dropped_unreadable": 0,
+        "omitted_assets": 0, "partial_prefixes": 0, "reassembly_attempted": 0, "reassembled": 0,
+        "reassembly_skipped_small": 0, "journal_deletions": 0, "unattributed_residue": 1,
+        "residue_census": {
+            "seen": 4, "valid": 3, "in_use": 2, "resident": 1, "non_resident": 2,
+            "image_named": 2, "runs": [2, 0, 0, 0, 0, 0, 0, 0],
+            "distinct_instants": 2, "largest_minute": 1
+        }"#;
+    let lost = r#"
+        {
+            "name": "carousel.jpg", "size": 40960, "record_at": 1536,
+            "created_unix": 1230076805, "record_number": 40, "first_cluster": 9,
+            "clusters": 10, "runs": [{ "lcn": 9, "clusters": 10 }]
+        },
+        { "size": 700, "record_at": 2560, "clusters": 0 }"#;
+    let manifest = format!(
+        r#"{{
+            "tool_version": "0.1.0", "source": "disk.img", "scan_state": "finished",
+            "rejected_candidates": 0, "unreadable": [], "coverage": {{{coverage}}},
+            "lost_files": [{lost}], "artifacts": []
+        }}"#
+    );
+    std::fs::write(dir.path().join("manifest.json"), manifest).expect("write a manifest");
+
+    let manifest = Manifest::read(dir.path()).expect("read it");
+
+    let census = manifest.coverage.expect("what it reached").residue_census;
+    assert_eq!((census.valid, census.in_use, census.runs[0]), (3, 2, 2));
+    let nameless = LostFile {
+        name: String::new(),
+        folder: None,
+        size: 700,
+        timestamps: Timestamps::default(),
+        source_object: Some(2560),
+    };
+    let named = LostFile {
+        name: "carousel.jpg".into(),
+        size: 40960,
+        timestamps: Timestamps {
+            created: Some(UNIX_EPOCH + Duration::from_secs(1_230_076_805)),
+            ..Timestamps::default()
+        },
+        source_object: Some(1536),
+        ..nameless.clone()
+    };
+    assert_eq!(manifest.lost_files, [named, nameless]);
 }
 
 #[test]

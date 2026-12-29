@@ -1,14 +1,14 @@
 //! The medium being read: a disk, or a file holding the image of one.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
-#[cfg(feature = "test-util")]
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::map::{Map, State};
 use crate::platform::Disk;
 use crate::{
     DeviceClass, Geometry, Lba, SectorRange, SectorSize, TrimState, disks, expects_deleted_content,
@@ -32,6 +32,7 @@ const IMAGE_SECTOR: SectorSize = SectorSize::new(512).expect("a disk can have 51
 pub struct Source {
     medium: Medium,
     geometry: Geometry,
+    physical_sector: SectorSize,
     class: DeviceClass,
     trim: TrimState,
     trailing_bytes: u64,
@@ -44,12 +45,16 @@ pub struct Source {
 #[derive(Debug)]
 enum Medium {
     Disk(Disk),
-    Image(File),
+    Image {
+        file: File,
+        /// What the copy that made it did not read, in order and with something read between
+        /// any two.
+        unread: Box<[Range<u64>]>,
+    },
     #[cfg(feature = "test-util")]
     Memory {
         data: Buffer,
-        /// Where each sector that cannot be read starts.
-        bad: BTreeSet<u64>,
+        fails: Fails,
     },
 }
 
@@ -58,14 +63,16 @@ impl Medium {
     fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         match self {
             Self::Disk(disk) => disk.read_exact_at(buf, offset),
-            Self::Image(file) => {
+            Self::Image { file, unread } => {
+                if read_until(unread, offset) < offset + buf.len() as u64 {
+                    return Err(not_in_the_copy());
+                }
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(buf)
             }
             #[cfg(feature = "test-util")]
-            Self::Memory { data, bad } => {
-                let end = offset + buf.len() as u64;
-                if bad.range(offset..end).next().is_some() {
+            Self::Memory { data, fails } => {
+                if fails.0(offset..offset + buf.len() as u64) {
                     return Err(io::Error::other("bad sector"));
                 }
                 let start = usize::try_from(offset).expect("the data is in memory");
@@ -73,6 +80,30 @@ impl Medium {
                 Ok(())
             }
         }
+    }
+}
+
+/// How far what was read of an image goes on from `offset`. No further than `offset` when it
+/// lies in `unread`.
+fn read_until(unread: &[Range<u64>], offset: u64) -> u64 {
+    let next = unread.partition_point(|run| run.end <= offset);
+    unread
+        .get(next)
+        .map_or(u64::MAX, |run| run.start.max(offset))
+}
+
+fn not_in_the_copy() -> io::Error {
+    io::Error::other("the copy that made this image did not read it")
+}
+
+/// Says of the bytes of each read of a medium in memory whether it fails.
+#[cfg(feature = "test-util")]
+struct Fails(Box<dyn FnMut(Range<u64>) -> bool + Send>);
+
+#[cfg(feature = "test-util")]
+impl fmt::Debug for Fails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Fails(..)")
     }
 }
 
@@ -88,22 +119,38 @@ impl Source {
         let opened = if disks::is_device(path) {
             Self::open_disk(path)
         } else {
-            Self::open_image(path)
+            Self::open_image(path, None)
         };
-        opened.map_err(|source| OpenError {
-            path: path.to_path_buf(),
-            source,
-            backtrace: Backtrace::capture(),
-        })
+        opened.map_err(|source| OpenError::new(path, source))
+    }
+
+    /// Opens the image file at `path`, of which `map` says what its medium gave.
+    ///
+    /// The rest are zeros that say nothing, or is behind the end of the file. To read it is an
+    /// error, as it was on the medium, and the image is as large as that was.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` is not a file, when the system refuses to open it, and when the file
+    /// ends before something that the map has as read. It is then the map of another copy.
+    pub fn open_copy(path: impl AsRef<Path>, map: &Map) -> Result<Self, OpenError> {
+        let path = path.as_ref();
+        Self::open_image(path, Some(map)).map_err(|source| OpenError::new(path, source))
     }
 
     fn open_disk(path: &Path) -> io::Result<Self> {
         let disk = Disk::open(path)?;
-        let (geometry, class, trim) = (disk.geometry, disk.class, disk.trim);
-        Ok(Self::new(Medium::Disk(disk), geometry, class, trim))
+        let (geometry, physical_sector) = (disk.geometry, disk.physical_sector);
+        let (class, trim) = (disk.class, disk.trim);
+        Ok(Self {
+            physical_sector,
+            class,
+            trim,
+            ..Self::new(Medium::Disk(disk), geometry)
+        })
     }
 
-    fn open_image(path: &Path) -> io::Result<Self> {
+    fn open_image(path: &Path, map: Option<&Map>) -> io::Result<Self> {
         // Asked first, because opening a pipe waits for whoever writes to it.
         if !std::fs::metadata(path)?.is_file() {
             return Err(io::Error::new(
@@ -112,26 +159,32 @@ impl Source {
             ));
         }
         let file = File::open(path)?;
-        let bytes = file.metadata()?.len();
+        let held = file.metadata()?.len();
+        let (bytes, unread) = match map {
+            Some(map) => unread(map, held)?,
+            None => (held, Vec::new()),
+        };
+        let unread = unread.into_boxed_slice();
         let geometry = Geometry::new(IMAGE_SECTOR, bytes);
-        let mut source = Self::new(
-            Medium::Image(file),
-            geometry,
-            DeviceClass::ImageFile,
-            TrimState::Unknown,
-        );
-        source.trailing_bytes = bytes - geometry.capacity_bytes();
-        Ok(source)
+        Ok(Self {
+            class: DeviceClass::ImageFile,
+            trailing_bytes: bytes - geometry.capacity_bytes(),
+            ..Self::new(Medium::Image { file, unread }, geometry)
+        })
     }
 
-    /// A medium holding `data`, on which the sectors `bad` cannot be read.
+    /// A medium holding `data`, on which a read fails when `fails` says so of its bytes.
     ///
     /// # Panics
     ///
     /// Panics when `data` is not whole sectors.
     #[cfg(feature = "test-util")]
     #[must_use]
-    pub fn in_memory(sector_size: SectorSize, data: Vec<u8>, bad: &[u64]) -> Self {
+    pub fn in_memory(
+        sector_size: SectorSize,
+        data: Vec<u8>,
+        fails: impl FnMut(Range<u64>) -> bool + Send + 'static,
+    ) -> Self {
         let geometry = Geometry::new(sector_size, data.len() as u64);
         assert_eq!(
             geometry.capacity_bytes(),
@@ -139,25 +192,26 @@ impl Source {
             "the data must be whole sectors of {} bytes",
             sector_size.get()
         );
-        let bad = bad
-            .iter()
-            .map(|sector| sector * u64::from(sector_size.get()))
-            .collect();
-        let data = Buffer(data);
-        Self::new(
-            Medium::Memory { data, bad },
-            geometry,
-            DeviceClass::Unknown,
-            TrimState::Unknown,
-        )
+        let (data, fails) = (Buffer(data), Fails(Box::new(fails)));
+        Self::new(Medium::Memory { data, fails }, geometry)
     }
 
-    fn new(medium: Medium, geometry: Geometry, class: DeviceClass, trim: TrimState) -> Self {
+    /// The same medium, whose sectors are really of `size`.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn with_physical_sector(mut self, size: SectorSize) -> Self {
+        self.physical_sector = size;
+        self
+    }
+
+    /// A medium of which nothing is known but how it is addressed.
+    fn new(medium: Medium, geometry: Geometry) -> Self {
         Self {
             medium,
             geometry,
-            class,
-            trim,
+            physical_sector: geometry.sector_size(),
+            class: DeviceClass::Unknown,
+            trim: TrimState::Unknown,
             trailing_bytes: 0,
             position: 0,
             staged: Buffer::default(),
@@ -168,6 +222,15 @@ impl Source {
     #[must_use]
     pub fn geometry(&self) -> Geometry {
         self.geometry
+    }
+
+    /// The sectors that the medium really has, each of which holds one or more of those that it
+    /// is addressed in. Such a sector fails as a whole.
+    ///
+    /// Where the system does not say, they are taken for the same.
+    #[must_use]
+    pub fn physical_sector(&self) -> SectorSize {
+        self.physical_sector
     }
 
     /// What kind of medium it is.
@@ -188,7 +251,7 @@ impl Source {
     /// Whether the medium is still expected to hold what was deleted from it.
     ///
     /// It is not where the controller has probably erased it, as TRIM does on
-    /// most solid-state disks.
+    /// most solid-state disks and on some hard disks.
     #[must_use]
     pub fn expects_deleted_content(&self) -> bool {
         expects_deleted_content(self.class, self.trim)
@@ -238,8 +301,13 @@ impl Read for Source {
         let sector_bytes = sector_size as usize;
         let past_sector = self.position % u64::from(sector_size);
 
-        let read = if let Medium::Image(file) = &mut self.medium {
+        let read = if let Medium::Image { file, unread } = &mut self.medium {
             // A file is read at any position and length.
+            let there = read_until(unread, self.position) - self.position;
+            if there == 0 {
+                return Err(not_in_the_copy());
+            }
+            let want = usize::try_from(there).unwrap_or(usize::MAX).min(want);
             file.seek(SeekFrom::Start(self.position))?;
             file.read(&mut buf[..want])?
         } else if past_sector == 0 && want >= sector_bytes {
@@ -280,6 +348,30 @@ impl Seek for Source {
     }
 }
 
+/// How large the medium was whose copy `map` is of, and what is missing from an image of it
+/// that has `held` bytes.
+fn unread(map: &Map, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
+    let needed = map.image_len();
+    if needed > held {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("its map has more as read than the {held} bytes of it"),
+        ));
+    }
+    let bytes = map.size().max(held);
+    let mut unread: Vec<Range<u64>> = Vec::new();
+    // Of what the map does not speak of, nothing says that it was read.
+    let behind = (map.size()..bytes, State::Untried);
+    let runs = map.runs().chain([behind]);
+    for (run, _) in runs.filter(|(_, state)| *state != State::Read) {
+        match unread.last_mut() {
+            Some(last) if last.end == run.start => last.end = run.end,
+            _ => unread.push(run),
+        }
+    }
+    Ok((bytes, unread))
+}
+
 /// Memory a read goes through when it cannot go straight to the caller.
 ///
 /// A read that bypasses the system's cache needs memory that starts on a
@@ -318,6 +410,14 @@ pub struct OpenError {
 }
 
 impl OpenError {
+    fn new(path: &Path, source: io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            source,
+            backtrace: Backtrace::capture(),
+        }
+    }
+
     /// What was to be opened.
     #[must_use]
     pub fn path(&self) -> &Path {

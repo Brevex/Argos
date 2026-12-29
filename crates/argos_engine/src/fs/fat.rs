@@ -1,4 +1,4 @@
-//! FAT32 and exFAT: deleted files, from the directories that listed them.
+//! FAT and exFAT: files that are gone, from the directories that listed them.
 //!
 //! Deleting a file marks its entries and frees its clusters. The entries still
 //! say when it was made, how long it was and in which cluster it began. Where it
@@ -6,28 +6,38 @@
 //!
 //! - exFAT says of most files that they were in one piece. For the others it
 //!   leaves the chain in its table until the clusters are used again.
-//! - FAT32 clears the chain. A driver gives a file the next clusters that are
+//! - FAT clears the chain. A driver gives a file the next clusters that are
 //!   free, so the content is looked for there, around the files that were in the
 //!   way. That is an assumption, and the evidence tier says so.
+//!
+//! FAT12 and FAT16, of old cards and floppy disks, differ from FAT32 in how long
+//! an entry of the table is, and in that their root lies before the first
+//! cluster.
 //!
 //! A folder that was deleted itself, or that a quick format cut off from the
 //! root, still lists its files. Nothing leads to it any more, so the sweep of
 //! the surface has to say where it lies ([`is_folder`]).
 //!
-//! Layout from Microsoft's FAT32 File System Specification 1.03 and from its
-//! exFAT file system specification.
+//! What a residual volume still had is listed like the files of any other, and
+//! its table says where each went on. When a format wrote over both copies of its
+//! boot sector, what its folders say ([`clues`]) shows where its clusters lay,
+//! and the rest of it is found from there ([`Fat::from_layout`]).
+//!
+//! Layout from Microsoft's FAT32 File System Specification 1.03, which describes
+//! all three of FAT, and from its exFAT file system specification.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::iter;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    DeletedFile, FsKind, Pieces, SECTOR, Volume, read_at, read_pieces, u16_le, u32_le, u64_le,
-    unix_time, utf16le_name,
+    Files, FsKind, KnownFile, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
+    read_at, read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, days_to};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -35,17 +45,17 @@ const BOOT_SIGNATURE: u16 = 0xAA55;
 /// Name an exFAT boot sector holds at byte 3.
 const EXFAT_NAME: &[u8; 8] = b"EXFAT   ";
 
-/// First byte of a deleted FAT32 entry, in place of the first character of the
+/// First byte of a deleted FAT entry, in place of the first character of the
 /// name, and the byte that stands for that character when it is this one.
 const FAT_DELETED: u8 = 0xE5;
 const FAT_E5: u8 = 0x05;
 
-/// Name of the entry that every FAT32 folder but the root begins with, which
+/// Name of the entry that every FAT folder but the root begins with, which
 /// states the first cluster of that folder itself.
 const FAT_ITSELF: &[u8; 11] = b".          ";
 
-/// Attributes of an entry, in both families. A FAT32 entry that is part of a
-/// long name has the first and more.
+/// Attributes of an entry, in both families. A FAT entry that is part of a long
+/// name has the first and more.
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_LONG_NAME: u8 = 0x0F;
@@ -59,17 +69,43 @@ const EXFAT_FILE_NAME: u8 = 0xC1;
 const EXFAT_IN_USE: u8 = 0x80;
 const EXFAT_SECONDARY: u8 = 0x40;
 
-/// Entries a FAT32 name may take, 13 characters each, and the most characters a
+/// Entries a FAT name may take, 13 characters each, and the most characters a
 /// name can have in either family.
 const MAX_NAME_ENTRIES: usize = 20;
 const MAX_NAME_CHARS: usize = 255;
 
-/// Bytes of one entry of the allocation table, in both families.
+/// Bytes of one entry of the allocation table, in FAT32 and exFAT, and the bits
+/// of it that FAT32 uses.
 const LINK_BYTES: u64 = 4;
+const FAT32_LINK: u32 = 0x0FFF_FFFF;
+
+/// The fewest clusters that make a volume with a short table FAT16, and the
+/// fewest that would make it neither.
+const FAT16_CLUSTERS: u64 = 4085;
+const FAT32_CLUSTERS: u64 = 65_525;
+
+/// Number of the first cluster that a file can have.
+const FIRST_CLUSTER: u64 = 2;
 
 /// Largest cluster either format allows: 32 MiB, in exFAT. Without a bound, one
-/// wrong byte in a boot sector asks for a terabyte (`A-BOUNDED-ALLOC`).
+/// wrong byte in a boot sector asks for a terabyte (`A-BOUNDED-ALLOC`). FAT32
+/// has at most 128 sectors in one, and those at most 4,096 bytes.
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FAT32_CLUSTER_BYTES: u64 = 128 * 4096;
+
+/// How far before the first cluster the allocation tables of a volume without a
+/// boot sector are looked for (`A-BOUNDED-ALLOC`). Both of a FAT32 volume of two
+/// terabytes take that much.
+const MAX_TABLES_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Most bytes between the table of exFAT and the first cluster. Cards are made
+/// with up to half of that, so that the clusters begin where their blocks do.
+const MAX_ALIGNMENT: u64 = 32 * 1024 * 1024;
+
+/// Most bytes of what lies before the root of exFAT: the bitmap of the clusters
+/// in use, here of a volume of 16 TB, and the table of upper case letters.
+const MAX_BITMAP_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_UPCASE_BYTES: u64 = 128 * 1024;
 
 /// What a crafted volume can cost (`A-BOUNDED-ALLOC`): folders read, bytes of
 /// each, files and runs of clusters kept in memory, and pieces of one file.
@@ -84,24 +120,26 @@ const MAX_PIECES: usize = 4096;
 /// another, which lies around another.
 const MAX_ROUNDS: usize = 32;
 
-/// The clusters that the lower half of a FAT32 cluster number tells apart.
+/// The clusters that the lower half of a FAT32 cluster number tells apart. That
+/// half is all that FAT12 and FAT16 have.
 const HALF: u64 = 1 << 16;
 
 /// One directory entry. Both families use this size.
 type Entry = [u8; 32];
 
-/// A FAT32 or exFAT volume, as its boot sector describes it.
+/// A FAT or exFAT volume, as its boot sector describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fat {
-    /// Which of the two families this volume is.
+    /// Which of the four this volume is.
     pub kind: FsKind,
     range: ByteRange,
     cluster_bytes: u64,
     /// Clusters it has. The first is number 2 and lies at `data_at`.
     clusters: u64,
     data_at: u64,
-    /// First cluster of the root directory.
-    root: u64,
+    /// Not known when the boot sector is gone and nothing is where the root
+    /// should be.
+    root: Option<Root>,
     /// Where the allocation table lies, its length, and how many copies of it
     /// follow one another.
     table_at: u64,
@@ -111,57 +149,95 @@ pub struct Fat {
     copy_at: u64,
 }
 
+/// Where the root directory lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    /// It begins in this cluster, and goes on like any other folder.
+    Cluster(u64),
+    /// It has a place of its own before the first cluster, in FAT12 and FAT16.
+    Area(ByteRange),
+}
+
 /// What a boot sector of either family states, counted in sectors.
-struct Layout {
-    kind: FsKind,
+struct BootSector {
+    /// `None` for FAT12 and FAT16, which the number of clusters tells apart.
+    kind: Option<FsKind>,
     sector_bytes: u64,
     cluster: u64,
-    /// Clusters it says there are. FAT32 leaves that to be worked out.
+    /// Clusters it says there are. FAT leaves that to be worked out.
     clusters: Option<u64>,
     table_at: u64,
     table: u64,
     tables: u64,
-    data_at: u64,
+    /// The sectors that the root has before the first cluster, in FAT12 and
+    /// FAT16. In the others it begins in the cluster `root`.
+    root_area: u64,
     root: u64,
+    data_at: u64,
     volume: u64,
     copy_at: u64,
 }
 
-impl Layout {
-    fn fat32(sector: &[u8]) -> Option<Self> {
-        let reserved = u64::from(u16_le(sector, 14)?);
+impl BootSector {
+    fn fat(sector: &[u8]) -> Option<Self> {
+        let [
+            sector_bytes,
+            reserved,
+            root_entries,
+            short_volume,
+            short_table,
+        ] = [11, 14, 17, 19, 22].map(|at| u16_le(sector, at).map(u64::from));
+        let sector_bytes = sector_bytes.filter(|bytes| *bytes > 0)?;
+        let (reserved, root_entries) = (reserved?, root_entries?);
         let tables = u64::from(*sector.get(16)?);
-        let table = u64::from(u32_le(sector, 36)?);
-        // The number of root entries is zero in FAT32 and in no other FAT.
-        if u16_le(sector, 17)? != 0 || !(1..=4).contains(&tables) || reserved == 0 || table == 0 {
+        // FAT32 sets no entries aside for the root, and its table is too long for
+        // the field that the others have for that.
+        let is_fat32 = root_entries == 0;
+        let table = if is_fat32 {
+            u64::from(u32_le(sector, 36)?)
+        } else {
+            short_table?
+        };
+        let is_medium = is_fat32 || matches!(sector.get(21)?, 0xF0 | 0xF8..);
+        if !is_medium || !(1..=4).contains(&tables) || reserved == 0 {
             return None;
         }
+        // None of the fields has more than 32 bits, so nothing here comes near the
+        // 64 that it is counted in.
+        let root_area = (root_entries * size_of::<Entry>() as u64).div_ceil(sector_bytes);
+        let volume = short_volume.filter(|sectors| *sectors > 0 && !is_fat32);
         Some(Self {
-            kind: FsKind::Fat32,
-            sector_bytes: u64::from(u16_le(sector, 11)?),
+            kind: is_fat32.then_some(FsKind::Fat32),
+            sector_bytes,
             cluster: u64::from(*sector.get(13)?),
             clusters: None,
             table_at: reserved,
             table,
             tables,
-            data_at: reserved.checked_add(tables.checked_mul(table)?)?,
+            root_area,
             root: u64::from(u32_le(sector, 44)?),
-            volume: u64::from(u32_le(sector, 32)?),
-            copy_at: u64::from(u16_le(sector, 50)?),
+            data_at: reserved + tables * table + root_area,
+            volume: volume.or(u32_le(sector, 32).map(u64::from))?,
+            copy_at: if is_fat32 {
+                u64::from(u16_le(sector, 50)?)
+            } else {
+                0
+            },
         })
     }
 
     fn exfat(sector: &[u8]) -> Option<Self> {
         Some(Self {
-            kind: FsKind::ExFat,
+            kind: Some(FsKind::ExFat),
             sector_bytes: 1_u64.checked_shl(u32::from(*sector.get(108)?))?,
             cluster: 1_u64.checked_shl(u32::from(*sector.get(109)?))?,
             clusters: Some(u64::from(u32_le(sector, 92)?)),
             table_at: u64::from(u32_le(sector, 80)?),
             table: u64::from(u32_le(sector, 84)?),
             tables: 1,
-            data_at: u64::from(u32_le(sector, 88)?),
+            root_area: 0,
             root: u64::from(u32_le(sector, 96)?),
+            data_at: u64::from(u32_le(sector, 88)?),
             volume: u64_le(sector, 72)?,
             copy_at: 12,
         })
@@ -177,7 +253,7 @@ impl Fat {
             return None;
         }
         let stated = Self::from_boot_sector(&sector, anchor)?;
-        // Both families keep a copy, and nothing in it says that it is one. The
+        // FAT32 and exFAT keep a copy, and nothing in it says that it is one. The
         // sector itself is before it, or the tables are where they must be for
         // this to be the copy.
         let copied = anchor.get().checked_sub(stated.copy_at).and_then(|start| {
@@ -200,37 +276,183 @@ impl Fat {
         if u16_le(sector, 510)? != BOOT_SIGNATURE {
             return None;
         }
-        let layout = if sector.get(3..11)? == EXFAT_NAME {
-            Layout::exfat(sector)?
+        let stated = if sector.get(3..11)? == EXFAT_NAME {
+            BootSector::exfat(sector)?
         } else {
-            Layout::fat32(sector)?
+            BootSector::fat(sector)?
         };
-        let sector_bytes = layout.sector_bytes;
+        let sector_bytes = stated.sector_bytes;
         if !(512..=4096).contains(&sector_bytes)
             || !sector_bytes.is_power_of_two()
-            || !layout.cluster.is_power_of_two()
+            || !stated.cluster.is_power_of_two()
         {
             return None;
         }
         let bytes = |sectors: u64| sectors.checked_mul(sector_bytes);
-        let table_bytes = bytes(layout.table)?;
-        let clusters = (layout.volume.checked_sub(layout.data_at)? / layout.cluster)
-            .min(layout.clusters.unwrap_or(u64::MAX))
-            .min((table_bytes / LINK_BYTES).checked_sub(2)?);
-        let volume = Self {
-            kind: layout.kind,
-            range: ByteRange::new(start, bytes(layout.volume)?),
-            cluster_bytes: bytes(layout.cluster).filter(|&bytes| bytes <= MAX_CLUSTER_BYTES)?,
-            clusters,
-            data_at: start.checked_add(bytes(layout.data_at)?)?.get(),
-            root: layout.root,
-            table_at: start.checked_add(bytes(layout.table_at)?)?.get(),
-            table_bytes,
-            tables: layout.tables,
-            copy_at: bytes(layout.copy_at)?,
+        let place = |sectors: u64| start.checked_add(bytes(sectors)?);
+        let has_room_for = stated.volume.checked_sub(stated.data_at)? / stated.cluster;
+        let kind = stated.kind.or(match has_room_for {
+            1..FAT16_CLUSTERS => Some(FsKind::Fat12),
+            FAT16_CLUSTERS..FAT32_CLUSTERS => Some(FsKind::Fat16),
+            _ => None,
+        })?;
+        let mut volume = Self {
+            kind,
+            range: ByteRange::new(start, bytes(stated.volume)?),
+            cluster_bytes: bytes(stated.cluster).filter(|&bytes| bytes <= MAX_CLUSTER_BYTES)?,
+            clusters: has_room_for.min(stated.clusters.unwrap_or(u64::MAX)),
+            data_at: place(stated.data_at)?.get(),
+            root: None,
+            table_at: place(stated.table_at)?.get(),
+            table_bytes: bytes(stated.table)?,
+            tables: stated.tables,
+            copy_at: bytes(stated.copy_at)?,
         };
         volume.range.end()?;
-        volume.numbers().contains(&volume.root).then_some(volume)
+        volume.clusters = volume
+            .clusters
+            .min(volume.links_in_table().checked_sub(FIRST_CLUSTER)?);
+        volume.root = if stated.root_area > 0 {
+            let at = place(stated.data_at - stated.root_area)?;
+            Some(Root::Area(ByteRange::new(at, bytes(stated.root_area)?)))
+        } else {
+            let is_one = volume.numbers().contains(&stated.root);
+            is_one.then_some(Root::Cluster(stated.root))
+        };
+        volume.root.is_some().then_some(volume)
+    }
+
+    /// How many entries the allocation table has.
+    const fn links_in_table(&self) -> u64 {
+        self.table_bytes * 8 / self.link_bits()
+    }
+
+    /// How many bits each of them takes.
+    const fn link_bits(&self) -> u64 {
+        match self.kind {
+            FsKind::Fat12 => 12,
+            FsKind::Fat16 => 16,
+            _ => 32,
+        }
+    }
+
+    /// The volume of `kind` with this `layout` that has lost its boot sector and
+    /// the copy of it, and that goes as far as `end` at least. `None` when no
+    /// clusters of that family have this size.
+    ///
+    /// What its folders say shows the layout: see [`Clue::layouts`]. The rest of
+    /// what the boot sector stated is looked for around that.
+    pub fn from_layout<R: Read + Seek>(
+        src: &mut R,
+        kind: FsKind,
+        layout: Layout,
+        end: ByteOffset,
+    ) -> Option<Self> {
+        let Layout {
+            start,
+            cluster_bytes,
+        } = layout;
+        let medium_len = src.seek(SeekFrom::End(0)).ok()?;
+        let held = medium_len.checked_sub(start.get())?;
+        cluster_sizes(kind).find(|bytes| *bytes == cluster_bytes)?;
+        let mut volume = Self {
+            kind,
+            range: ByteRange::new(start, end.get().saturating_sub(start.get())),
+            cluster_bytes,
+            clusters: held / cluster_bytes,
+            data_at: start.get(),
+            root: None,
+            table_at: start.get(),
+            table_bytes: 0,
+            tables: 0,
+            copy_at: 0,
+        };
+        let is_counted = volume.find_tables(src) | volume.find_root(src);
+        let end = if is_counted {
+            volume.extent(volume.numbers()).end_saturating()
+        } else {
+            end
+        };
+        let start = ByteOffset::new(volume.table_at);
+        volume.range = ByteRange::new(start, end.get().saturating_sub(start.get()));
+        Some(volume)
+    }
+
+    /// Finds the allocation tables by what is left of any part of them, and says
+    /// whether that tells how many clusters there are.
+    ///
+    /// They lie before the first cluster, and have an entry for each that is
+    /// known of. FAT32 has two, one right behind the other.
+    fn find_tables<R: Read + Seek>(&mut self, src: &mut R) -> bool {
+        let bytes_for = |clusters: u64| (clusters + FIRST_CLUSTER) * LINK_BYTES;
+        let most = bytes_for(self.clusters) * 2 + MAX_ALIGNMENT;
+        let most = most.min(MAX_TABLES_BYTES).min(self.data_at);
+        let from = (self.data_at - most).next_multiple_of(SECTOR as u64);
+        let known = bytes_for(self.range.len.div_ceil(self.cluster_bytes));
+        let mut seen = tables_in(src, from..self.data_at);
+        seen.retain(|table, _| table.saturating_add(known) <= self.data_at);
+        let best = seen
+            .iter()
+            .max_by_key(|(table, entries)| (**entries, **table));
+        let Some((&table, _)) = best else {
+            return false;
+        };
+
+        let left = self.data_at - table;
+        let as_second = table.checked_sub(left).map(|first| (first, left));
+        let as_first = (table, left / 2);
+        let mut pairs = as_second.into_iter().chain([as_first]);
+        let is_seen = |(first, len): &(u64, u64)| {
+            seen.contains_key(first) && seen.contains_key(&(first + len))
+        };
+        let pair = pairs.find(|pair| self.kind == FsKind::Fat32 && is_seen(pair));
+        self.tables = if pair.is_some() { 2 } else { 1 };
+        (self.table_at, self.table_bytes) = pair.unwrap_or((table, left));
+        let entries = self.table_bytes / LINK_BYTES;
+        self.clusters = self.clusters.min(entries.saturating_sub(FIRST_CLUSTER));
+        pair.is_some()
+    }
+
+    /// Finds the root directory, and says whether that tells how many clusters
+    /// there are.
+    ///
+    /// Every system puts the one of FAT32 in the first cluster, where nothing
+    /// names the folder itself. That of exFAT comes behind what the format keeps
+    /// for itself, and no other folder has an entry for the bitmap of the
+    /// clusters in use, which has a bit for each.
+    fn find_root<R: Read + Seek>(&mut self, src: &mut R) -> bool {
+        let is_exfat = self.kind == FsKind::ExFat;
+        let before = if is_exfat {
+            self.clusters.div_ceil(8).min(MAX_BITMAP_BYTES) + MAX_UPCASE_BYTES
+        } else {
+            0
+        };
+        // Neither of the two fills its last cluster.
+        let places = before / self.cluster_bytes + if is_exfat { 3 } else { 1 };
+        let places = self.extent(FIRST_CLUSTER..FIRST_CLUSTER + places);
+        let mut clusters = None;
+        read_pieces(src, &[self.data_at], places.len, SECTOR, |at, piece| {
+            for (at, sector) in (at..).step_by(SECTOR).zip(piece.as_chunks::<SECTOR>().0) {
+                if !at.is_multiple_of(self.cluster_bytes) {
+                    continue;
+                }
+                let entries = sector.as_chunks().0;
+                let is_root = if is_exfat {
+                    clusters = counted(entries);
+                    clusters.is_some()
+                } else {
+                    holds_entries(self.kind, sector) && self.itself(&entries[0]).is_none()
+                };
+                if is_root {
+                    let first = at / self.cluster_bytes + FIRST_CLUSTER;
+                    self.root = Some(Root::Cluster(first));
+                    return false;
+                }
+            }
+            true
+        });
+        self.clusters = self.clusters.min(clusters.unwrap_or(u64::MAX));
+        clusters.is_some()
     }
 
     /// The bytes it covers, and the units it allocates in.
@@ -245,7 +467,7 @@ impl Fat {
 
     /// The numbers of its clusters.
     const fn numbers(&self) -> Range<u64> {
-        2..self.clusters + 2
+        FIRST_CLUSTER..self.clusters + FIRST_CLUSTER
     }
 
     /// The bytes of the medium that `run` covers, or as much of it as is in the
@@ -254,13 +476,14 @@ impl Fat {
         let numbers = self.numbers();
         let first = run.start.clamp(numbers.start, numbers.end);
         let end = run.end.clamp(first, numbers.end);
-        let at = self.data_at + (first - 2) * self.cluster_bytes;
+        let at = self.data_at + (first - FIRST_CLUSTER) * self.cluster_bytes;
         ByteRange::new(ByteOffset::new(at), (end - first) * self.cluster_bytes)
     }
 
     /// The clusters that hold `extent`.
     fn run_of(&self, extent: ByteRange) -> Range<u64> {
-        let first = extent.start.get().saturating_sub(self.data_at) / self.cluster_bytes + 2;
+        let within = extent.start.get().saturating_sub(self.data_at);
+        let first = within / self.cluster_bytes + FIRST_CLUSTER;
         first..first + extent.len.div_ceil(self.cluster_bytes)
     }
 
@@ -283,7 +506,8 @@ impl Fat {
         })
     }
 
-    /// The files of this volume that are gone, and where the medium held them.
+    /// The files of this volume that are gone and those that are not, and where
+    /// the medium held them.
     ///
     /// Where an entry does not say how its file went on, the content is looked
     /// for around the clusters of other files, deleted ones included. That takes
@@ -298,19 +522,26 @@ impl Fat {
         folders: &[ByteRange],
         images: &[ByteOffset],
         whole: &mut dyn FnMut(&mut R, &[ByteRange]) -> Option<u64>,
-    ) -> Vec<DeletedFile> {
+        origin: Origin,
+    ) -> Files {
         let mut clusters = Clusters {
-            table: self.read_table(src),
+            table: self.read_table(src, origin),
             taken: Spans::default(),
             settled: Spans::default(),
         };
+        let mut listing = self.walk(src, &mut clusters);
+        let of_others = clusters.settled.runs();
+        let in_use = of_others.map(|run| self.extent(run)).collect();
+        self.add_in_use(src, listing.bitmap.as_ref(), &mut clusters);
+        let mut is_ours = self.add_stray(src, folders, origin, &mut clusters, &mut listing);
         let Listing {
             mut lost,
+            existing,
             kept,
-            bitmap,
-        } = self.walk(src, &mut clusters);
-        self.add_in_use(src, bitmap.as_ref(), &mut clusters);
-        let mut is_ours = self.add_stray(src, folders, &mut clusters.taken, &mut lost);
+            mut folders,
+            stray,
+            ..
+        } = listing;
 
         // Windows clears the upper half of the cluster number when it deletes a
         // file from FAT32. It did here when images lie past the clusters that a
@@ -330,7 +561,7 @@ impl Fat {
 
         // Moving a file leaves an entry behind as well. Half a number does not say
         // whether that is what happened.
-        let was_moved = |file: &Listed| kept.contains(&file.first);
+        let was_moved = |file: &Listed| kept.contains(&(file.first, file.size));
         lost.retain(|file| is_half(file) || !was_moved(file));
         // When several entries state one place, the last to have it is the one
         // that the image there fits best.
@@ -349,7 +580,8 @@ impl Fat {
         for _ in 0..MAX_ROUNDS {
             let before = found.len();
             if proof == 3 {
-                judge_stray(&lost, &mut is_ours, |file| {
+                let free = lost.iter().filter(|file| !clusters.settled.has(file.first));
+                judge_stray(free, &mut is_ours, |file| {
                     let place = self.content(file, file.first, &clusters)?;
                     whole(src, &place.extents)
                 });
@@ -374,7 +606,7 @@ impl Fat {
                     clusters.taken.add(self.run_of(extent));
                     clusters.settled.add(self.run_of(extent));
                 }
-                found.push(file.at(Some(place)));
+                found.push((file.at(Some(place)), file.within));
                 false
             });
             if found.len() == before {
@@ -391,27 +623,94 @@ impl Fat {
         found.extend(lost.iter().map(|file| {
             let is_known = is_known(file, &is_ours);
             let place = is_known.then(|| self.content(file, file.first, &clusters));
-            file.at(place.flatten())
+            (file.at(place.flatten()), file.within)
         }));
-        found
+
+        // A stray folder of the volume before numbers the clusters as that did, and
+        // says nothing of the folders here.
+        for folder in &stray {
+            if folder.stray.is_none_or(|index| is_ours[index]) {
+                folders.add(folder);
+            }
+        }
+        let deleted = found.into_iter().map(|(file, within)| KnownFile {
+            folder: within.and_then(|cluster| folders.path(cluster)),
+            ..file
+        });
+        let deleted = deleted.collect();
+        let existing = existing.iter().map(|file| KnownFile {
+            folder: file.within.and_then(|cluster| folders.path(cluster)),
+            ..file.at(self.held(file, &clusters.table))
+        });
+        Files {
+            deleted,
+            existing: existing.collect(),
+            in_use,
+        }
     }
 
-    /// Adds to `lost` the files in those of `folders` that nothing leads to any
-    /// more, which lie in clusters that are free. Says of each whether it is one
-    /// of this volume.
+    /// Where the content of a file lies that nobody deleted: where the `table`
+    /// says. Where that was written over, the file is taken to go on in the next
+    /// cluster, as most do.
+    fn held(&self, file: &Listed, table: &Table) -> Option<Place> {
+        if !self.numbers().contains(&file.first) {
+            return None;
+        }
+        let recorded = self.recorded(file, file.first, table);
+        let mut content = Pieces::of(file.written);
+        for run in &recorded {
+            content.push(content.len, self.extent(run.clone()));
+        }
+        let is_recorded = content.is_whole();
+        content.push(content.len, self.extent(self.behind(&recorded, file.first)));
+        Some(Place {
+            extents: content.extents,
+            is_recorded,
+        })
+    }
+
+    /// The runs of clusters that the `table` records for `file` when it begins in
+    /// cluster `first`.
+    fn recorded(&self, file: &Listed, first: u64, table: &Table) -> Vec<Range<u64>> {
+        let needed = file.written.div_ceil(self.cluster_bytes);
+        let runs = table.recorded(file, first, needed);
+        runs.take(MAX_PIECES).collect()
+    }
+
+    /// The clusters that a file from cluster `first` on can go on in, behind those
+    /// that are `recorded`: up to the first that it has already, or that the volume
+    /// does not have.
+    fn behind(&self, recorded: &[Range<u64>], first: u64) -> Range<u64> {
+        let next = recorded.last().map_or(first, |run| run.end);
+        let own = recorded.iter().map(|run| run.start);
+        let end = own.filter(|&start| start >= next).min();
+        next..end.unwrap_or(self.numbers().end)
+    }
+
+    /// Adds to the `listing` what those of `folders` list that nothing leads to any
+    /// more, and says of each whether it is one of this volume.
+    ///
+    /// They lie in `clusters` that are free. In a residual volume, they can also
+    /// lie in those that nothing is known to have: what led there is gone. In one
+    /// of today, such a folder is not lost, and was not come to.
     ///
     /// It may be older than the last format, and then it numbers the clusters as
-    /// the volume before did. A FAT32 folder states its own number.
+    /// the volume before did. A FAT folder states its own number.
     ///
     /// Whatever wrote to a cluster that still begins with entries, it was no
-    /// file. So the clusters of all `folders` join those that are `taken`.
+    /// file. So the clusters of all `folders` join those that are taken.
     fn add_stray<R: Read + Seek>(
         &self,
         src: &mut R,
         folders: &[ByteRange],
-        taken: &mut Spans,
-        lost: &mut Vec<Listed>,
+        origin: Origin,
+        clusters: &mut Clusters,
+        listing: &mut Listing,
     ) -> Vec<bool> {
+        let of_others = match origin {
+            Origin::Current => &clusters.taken,
+            Origin::Residual => &clusters.settled,
+        };
         let mut is_ours = Vec::new();
         let data: Range<u64> = self.extent(self.numbers()).into();
         let folders = folders.iter().map(|&sectors| {
@@ -422,45 +721,56 @@ impl Fat {
             while !left.is_empty() {
                 let part = left.start..left.end.min(left.start + MAX_FOLDER_BYTES);
                 left.start = part.end;
-                for (is_proven, entries) in self.folders_in(src, part, taken) {
+                for folder in self.folders_in(src, part, of_others) {
                     let stray = Some(is_ours.len());
-                    is_ours.push(is_proven);
+                    is_ours.push(folder.is_proven);
                     let entries = match self.kind {
-                        FsKind::Fat32 => past_cut_name(&entries),
-                        _ => &entries,
+                        FsKind::ExFat => folder.entries.as_slice(),
+                        _ => past_cut_name(&folder.entries),
                     };
-                    let files = self.listed(entries).into_iter();
-                    let files = files.filter(|listed| !listed.is_folder && listed.size > 0);
-                    let left = MAX_HELD.saturating_sub(lost.len());
-                    lost.extend(files.take(left).map(|file| Listed { stray, ..file }));
+                    let left = MAX_HELD.saturating_sub(listing.lost.len() + listing.stray.len());
+                    for listed in self.listed(entries).into_iter().take(left) {
+                        let listed = Listed {
+                            stray,
+                            within: Some(folder.cluster),
+                            ..listed
+                        };
+                        if listed.is_folder {
+                            listing.stray.push(listed);
+                        } else if listed.size > 0 {
+                            listing.lost.push(listed);
+                        }
+                    }
                 }
             }
         }
         // The first cluster that begins at `at` or behind it.
-        let next = |at: u64| at.saturating_sub(data.start).div_ceil(self.cluster_bytes) + 2;
+        let next = |at: u64| {
+            let within = at.saturating_sub(data.start);
+            within.div_ceil(self.cluster_bytes) + FIRST_CLUSTER
+        };
         for sectors in folders {
-            taken.add(next(sectors.start)..next(sectors.end));
+            clusters.taken.add(next(sectors.start)..next(sectors.end));
         }
         is_ours
     }
 
-    /// The entries of each folder in `sectors`, and whether it states that it
-    /// lies where it does. The clusters that are `taken` are left out.
+    /// The folders in `sectors`. The clusters `of_others` are left out.
     fn folders_in<R: Read + Seek>(
         &self,
         src: &mut R,
         sectors: Range<u64>,
-        taken: &Spans,
-    ) -> Vec<(bool, Vec<Entry>)> {
-        let mut found: Vec<(bool, Vec<Entry>)> = Vec::new();
+        of_others: &Spans,
+    ) -> Vec<Stray> {
+        let mut found: Vec<Stray> = Vec::new();
         // Whether the last folder goes on in the next sector.
         let mut goes_on = false;
         let mut from = sectors.start;
         while from < sectors.end {
-            let cluster = (from - self.data_at) / self.cluster_bytes + 2;
+            let cluster = (from - self.data_at) / self.cluster_bytes + FIRST_CLUSTER;
             let Range { start, end } = self.extent(cluster..cluster + 1).into();
             let end = end.min(sectors.end);
-            if taken.has(cluster) {
+            if of_others.has(cluster) {
                 (goes_on, from) = (false, end);
                 continue;
             }
@@ -472,15 +782,18 @@ impl Fat {
                         goes_on = false;
                         continue;
                     }
-                    let itself = Listed::itself(&entries[0]);
+                    let itself = self.itself(&entries[0]);
                     if !goes_on || itself.is_some() {
-                        let is_itself = at == start && itself == Some(cluster);
-                        found.push((is_itself, Vec::new()));
+                        found.push(Stray {
+                            cluster,
+                            is_proven: at == start && itself == Some(cluster),
+                            entries: Vec::new(),
+                        });
                     }
                     let used = entries.iter().take_while(|entry| entry[0] != 0);
                     goes_on = used.clone().count() == entries.len();
-                    if let Some((_, held)) = found.last_mut() {
-                        held.extend(used);
+                    if let Some(folder) = found.last_mut() {
+                        folder.entries.extend(used);
                     }
                 }
                 true
@@ -497,7 +810,7 @@ impl Fat {
         let images = images.iter().filter(|_| self.kind == FsKind::Fat32);
         let clusters = images.filter_map(|at| {
             let within = at.get().checked_sub(self.data_at)?;
-            let cluster = within / self.cluster_bytes + 2;
+            let cluster = within / self.cluster_bytes + FIRST_CLUSTER;
             let is_free = self.numbers().contains(&cluster) && !taken.has(cluster);
             let is_start = within.is_multiple_of(self.cluster_bytes);
             (is_start && is_free && cluster >= HALF).then_some((cluster % HALF, cluster))
@@ -514,13 +827,10 @@ impl Fat {
             taken,
             settled,
         } = clusters;
-        let end = self.numbers().end;
         if !self.numbers().contains(&first) {
             return None;
         }
-        let needed = file.written.div_ceil(self.cluster_bytes);
-        let recorded = table.recorded(file, first, needed).take(MAX_PIECES);
-        let recorded: Vec<Range<u64>> = recorded.collect();
+        let recorded = self.recorded(file, first, table);
         let mut content = Pieces::of(file.written);
 
         if taken.has(first) {
@@ -529,8 +839,8 @@ impl Fat {
                 taken.first_out(run.start) >= run.end && !settled.overlaps(run.clone())
             };
             let is_kept = recorded.iter().all(is_held);
-            for run in recorded {
-                content.push(content.len, self.extent(run));
+            for run in &recorded {
+                content.push(content.len, self.extent(run.clone()));
             }
             return (content.is_whole() && is_kept).then_some(Place {
                 extents: content.extents,
@@ -538,11 +848,10 @@ impl Fat {
             });
         }
 
-        let mut next = first;
-        for run in recorded {
-            next = run.end.min(taken.first_in(run.start));
-            content.push(content.len, self.extent(run.start..next));
-            if next < run.end {
+        for run in &recorded {
+            let end = run.end.min(taken.first_in(run.start));
+            content.push(content.len, self.extent(run.start..end));
+            if end < run.end {
                 // That cluster was given to another file, and where this one
                 // went on from there is not known.
                 return Some(Place {
@@ -552,10 +861,11 @@ impl Fat {
             }
         }
         let is_recorded = content.is_whole();
-        while !content.is_whole() && next < end && content.extents.len() < MAX_PIECES {
-            let start = taken.first_out(next);
-            next = taken.first_in(start);
-            content.push(content.len, self.extent(start..next));
+        let mut rest = self.behind(&recorded, first);
+        while !content.is_whole() && !rest.is_empty() && content.extents.len() < MAX_PIECES {
+            let start = taken.first_out(rest.start);
+            rest.start = taken.first_in(start);
+            content.push(content.len, self.extent(start..rest.start.min(rest.end)));
         }
         Some(Place {
             extents: content.extents,
@@ -563,47 +873,104 @@ impl Fat {
         })
     }
 
-    /// Reads the allocation table.
-    fn read_table<R: Read + Seek>(&self, src: &mut R) -> Table {
-        // FAT32 reserves the top four bits.
-        let bits = match self.kind {
-            FsKind::ExFat => u32::MAX,
-            _ => 0x0FFF_FFFF,
+    /// Reads the allocation table of a volume of this `origin`.
+    ///
+    /// Of a volume of today, any copy that reads has all of it. Of an earlier one
+    /// something else can be in the place of either. Then the last copy of a
+    /// sector counts that can be one of a table and says anything: formats write
+    /// to the front, and to that of the first copy.
+    fn read_table<R: Read + Seek>(&self, src: &mut R, origin: Origin) -> Table {
+        /// How much of one copy is read before the next. A hard disk goes from
+        /// one to the other for each.
+        const PIECE_BYTES: usize = 1024 * 1024;
+
+        let mut table = Table::default();
+        let copies = self.tables();
+        let bits = self.link_bits();
+        let len = (self.numbers().end * bits).div_ceil(8);
+        // An entry of FAT12 can go on in the next sector, but for the last of
+        // three. All of such a table is in the first piece.
+        let unit = if self.kind == FsKind::Fat12 {
+            3 * SECTOR
+        } else {
+            SECTOR
         };
-        let mut links: Vec<Link> = Vec::new();
-        let len = self.numbers().end * LINK_BYTES;
-        read_pieces(src, &self.tables(), len, SECTOR, |at, piece| {
-            for (cluster, next) in (at / LINK_BYTES..).zip(piece.as_chunks().0) {
-                let next = u64::from(u32::from_le_bytes(*next) & bits);
-                // Zero is a free cluster, and the first two entries are of none.
-                if next == 0 || cluster < 2 {
-                    continue;
-                }
-                match links.last_mut() {
-                    Some(link) if link.next == cluster && link.run.end == cluster => {
-                        link.run.end = cluster + 1;
-                        link.next = next;
-                    }
-                    _ => links.push(Link {
-                        run: cluster..cluster + 1,
-                        next,
-                    }),
+        if origin == Origin::Current {
+            read_pieces(src, &copies, len, unit, |at, piece| {
+                table.add(at * 8 / bits, self.links(piece));
+                table.0.len() < MAX_HELD
+            });
+            return table;
+        }
+        let mut pieces = vec![Vec::new(); copies.len()];
+        for at in (0..len).step_by(PIECE_BYTES) {
+            let wanted = (len - at).min(PIECE_BYTES as u64);
+            for (piece, copy) in pieces.iter_mut().zip(&copies) {
+                piece.clear();
+                append(src, copy.saturating_add(at), wanted, piece);
+            }
+            for (index, at) in (at..at + wanted).step_by(unit).enumerate() {
+                let first = at * 8 / bits;
+                let parts = pieces.iter().rev();
+                let mut parts = parts.filter_map(|copy| copy.chunks(unit).nth(index));
+                if let Some(entries) = parts.find(|entries| self.is_of_table(first, entries)) {
+                    table.add(first, self.links(entries));
                 }
             }
-            links.len() < MAX_HELD
-        });
-        Table(links)
+            if table.0.len() >= MAX_HELD {
+                break;
+            }
+        }
+        table
+    }
+
+    /// What the entries of the allocation table in `raw` say, the first of which
+    /// begins there. FAT32 reserves the top four bits.
+    fn links(&self, raw: &[u8]) -> impl Iterator<Item = u64> + Clone {
+        let last = self.last_link();
+        let bits = usize::try_from(self.link_bits()).unwrap_or(32);
+        (0..raw.len() * 8 / bits).map(move |index| {
+            let at = index * bits;
+            let mut entry = [0; 4];
+            for (byte, held) in entry.iter_mut().zip(&raw[at / 8..]) {
+                *byte = *held;
+            }
+            u64::from(u32::from_le_bytes(entry) >> (at % 8)) & last
+        })
+    }
+
+    /// The highest number that an entry of the allocation table can hold, which
+    /// ends a chain. A few before it are no numbers of clusters either.
+    const fn last_link(&self) -> u64 {
+        match self.kind {
+            FsKind::Fat12 => 0xFFF,
+            FsKind::Fat16 => 0xFFFF,
+            FsKind::ExFat => u32::MAX as u64,
+            _ => FAT32_LINK as u64,
+        }
+    }
+
+    /// Whether `raw` can be what the table has from the entry of cluster `first`
+    /// on, and says anything.
+    fn is_of_table(&self, first: u64, raw: &[u8]) -> bool {
+        let entries = self.links_in_table();
+        let last = self.last_link();
+        let is_link =
+            |next: u64| next == 0 || (FIRST_CLUSTER..entries).contains(&next) || next > last - 16;
+        let of_none = usize::try_from(FIRST_CLUSTER.saturating_sub(first)).unwrap_or(0);
+        let links = self.links(raw).skip(of_none);
+        links.clone().all(is_link) && links.into_iter().any(|next| next != 0)
     }
 
     /// Adds the clusters that hold something: in exFAT those that `bitmap` says,
-    /// and in FAT32 those that the table has an entry for.
+    /// and in FAT those that the table has an entry for.
     fn add_in_use<R: Read + Seek>(
         &self,
         src: &mut R,
         bitmap: Option<&Listed>,
         clusters: &mut Clusters,
     ) {
-        if self.kind == FsKind::Fat32 {
+        if self.kind != FsKind::ExFat {
             for link in &clusters.table.0 {
                 clusters.taken.add(link.run.clone());
             }
@@ -611,7 +978,7 @@ impl Fat {
         let Some(bitmap) = bitmap else { return };
         let held = self.content(bitmap, bitmap.first, clusters);
         // The cluster that the first bit of the next piece is about.
-        let mut first = 2;
+        let mut first = FIRST_CLUSTER;
         for extent in held.map(|place| place.extents).unwrap_or_default() {
             read_pieces(
                 src,
@@ -632,18 +999,26 @@ impl Fat {
     fn walk<R: Read + Seek>(&self, src: &mut R, clusters: &mut Clusters) -> Listing {
         let mut listing = Listing::default();
         let mut read = Spans::default();
-        let root = Listed::system(self.root, MAX_FOLDER_BYTES);
-        self.keep(&root, &mut listing, clusters);
+        let (mut within, mut entries) = match self.root {
+            Some(Root::Cluster(first)) => {
+                let root = Listed::system(first, MAX_FOLDER_BYTES);
+                self.keep(&root, &mut listing, clusters);
+                let entries = self.read_folder(src, &root, &clusters.table, &mut read);
+                (first, entries)
+            }
+            Some(Root::Area(area)) => {
+                let mut entries = Vec::new();
+                append_entries(src, area, &mut entries);
+                (0, entries)
+            }
+            None => return listing,
+        };
+        let root = (String::new(), within);
+        listing.folders.known.insert(within, root);
         // Breadth first, so a tree that reaches the limit still yields what lies
         // nearest the root, where a person's own folders are.
-        let mut queue = VecDeque::from([root]);
-        let mut folders = 0;
-        while folders < MAX_FOLDERS
-            && listing.lost.len() + listing.kept.len() < MAX_HELD
-            && let Some(folder) = queue.pop_front()
-        {
-            let entries = self.read_folder(src, &folder, &clusters.table, &mut read);
-            folders += 1;
+        let mut queue = VecDeque::new();
+        for _ in 0..MAX_FOLDERS {
             if self.kind == FsKind::ExFat && listing.bitmap.is_none() {
                 let mut held = entries.iter().filter(|entry| entry[0] == EXFAT_BITMAP);
                 listing.bitmap = held.next().and_then(|entry| {
@@ -653,15 +1028,32 @@ impl Fat {
                 });
             }
             for listed in self.listed(&entries) {
+                let listed = Listed {
+                    within: Some(within),
+                    ..listed
+                };
                 if !listed.is_deleted {
                     self.keep(&listed, &mut listing, clusters);
-                    if listed.is_folder && queue.len() < MAX_FOLDERS {
+                }
+                let of_its_kind = match (listed.is_folder, listed.is_deleted) {
+                    (false, true) => &mut listing.lost,
+                    (false, false) => &mut listing.existing,
+                    (true, false) if queue.len() < MAX_FOLDERS => {
+                        listing.folders.add(&listed);
                         queue.push_back(listed);
+                        continue;
                     }
-                } else if !listed.is_folder && listed.size > 0 {
-                    listing.lost.push(listed);
+                    (true, _) => continue,
+                };
+                if listed.size > 0 {
+                    of_its_kind.push(listed);
                 }
             }
+            let held = listing.lost.len() + listing.existing.len() + listing.kept.len();
+            let next = queue.pop_front().filter(|_| held < MAX_HELD);
+            let Some(folder) = next else { break };
+            within = folder.first;
+            entries = self.read_folder(src, &folder, &clusters.table, &mut read);
         }
         listing
     }
@@ -669,7 +1061,7 @@ impl Fat {
     /// Notes a file or folder that the volume still has, and that the clusters it
     /// is in are no other's.
     fn keep(&self, file: &Listed, listing: &mut Listing, clusters: &mut Clusters) {
-        listing.kept.insert(file.first);
+        listing.kept.insert((file.first, file.size));
         // It may have more than its size takes, up to where its chain ends.
         let needed = if file.is_contiguous {
             file.size.div_ceil(self.cluster_bytes)
@@ -701,7 +1093,7 @@ impl Fat {
         table: &Table,
         read: &mut Spans,
     ) -> Vec<Entry> {
-        // FAT32 states no size for a folder, and one always has a cluster.
+        // FAT states no size for a folder, and one always has a cluster.
         let stated = folder.is_contiguous.then_some(folder.written);
         let needed = stated.unwrap_or(u64::MAX).min(MAX_FOLDER_BYTES);
         let needed = needed.div_ceil(self.cluster_bytes);
@@ -714,15 +1106,7 @@ impl Fat {
                 break;
             }
             let held = self.extent(cluster..cluster + 1);
-            let mut has_ended = false;
-            read_pieces(src, &[held.start.get()], held.len, SECTOR, |_, piece| {
-                let (piece, _) = piece.as_chunks();
-                let end = piece.iter().position(|entry: &Entry| entry[0] == 0);
-                entries.extend_from_slice(&piece[..end.unwrap_or(piece.len())]);
-                has_ended = end.is_some();
-                !has_ended
-            });
-            if has_ended {
+            if append_entries(src, held, &mut entries) {
                 break;
             }
         }
@@ -731,13 +1115,45 @@ impl Fat {
 
     /// The files and folders that `entries` are about.
     fn listed(&self, entries: &[Entry]) -> Vec<Listed> {
+        if self.kind == FsKind::ExFat {
+            return exfat_sets(entries).filter_map(Listed::exfat).collect();
+        }
+        let listed = entries.iter().enumerate().filter_map(|(index, entry)| {
+            let listed = Listed::fat(&entries[..index], entry)?;
+            let first = self.number(listed.first);
+            Some(Listed { first, ..listed })
+        });
+        listed.collect()
+    }
+
+    /// The number of the cluster that a FAT folder states for itself, when
+    /// `entry` is the one that does.
+    fn itself(&self, entry: &Entry) -> Option<u64> {
+        Listed::itself(entry).map(|first| self.number(first))
+    }
+
+    /// The number of a cluster that an entry has as `stated`. What FAT32 has for
+    /// the upper half, others used for something else.
+    const fn number(&self, stated: u64) -> u64 {
         match self.kind {
-            FsKind::ExFat => exfat_sets(entries).filter_map(Listed::exfat).collect(),
-            _ => (0..entries.len())
-                .filter_map(|index| Listed::fat32(&entries[..index], &entries[index]))
-                .collect(),
+            FsKind::Fat12 | FsKind::Fat16 => stated % HALF,
+            _ => stated,
         }
     }
+}
+
+/// Adds the entries in `held` to those of its folder, up to the one that ends
+/// it, and says whether that is there.
+fn append_entries<R: Read + Seek>(src: &mut R, held: ByteRange, entries: &mut Vec<Entry>) -> bool {
+    let mut has_ended = false;
+    read_pieces(src, &[held.start.get()], held.len, SECTOR, |_, piece| {
+        let (piece, _) = piece.as_chunks();
+        let end = piece.iter().position(|entry: &Entry| entry[0] == 0);
+        entries.extend_from_slice(&piece[..end.unwrap_or(piece.len())]);
+        has_ended = end.is_some();
+        !has_ended
+    });
+    has_ended
 }
 
 /// Where the content of a file lies.
@@ -761,12 +1177,61 @@ struct Clusters {
 /// What the folders of a volume list.
 #[derive(Default)]
 struct Listing {
-    /// The files that were deleted.
+    /// The files that were deleted, and those that were not.
     lost: Vec<Listed>,
-    /// First clusters of the files and folders that still exist.
-    kept: HashSet<u64>,
+    existing: Vec<Listed>,
+    /// First cluster and size of the files and folders that still exist. A deleted
+    /// entry that states both was one of theirs, and with another size the cluster
+    /// was given to a later file.
+    kept: HashSet<(u64, u64)>,
+    /// The folders that can be reached from the root, and those listed in one that
+    /// nothing leads to.
+    folders: Folders,
+    stray: Vec<Listed>,
     /// What says which clusters are in use, in exFAT.
     bitmap: Option<Listed>,
+}
+
+/// What the folders of a volume are called and which one each is in, by their
+/// first clusters. The root of FAT12 and FAT16 has none, and counts as zero.
+#[derive(Default)]
+struct Folders {
+    known: HashMap<u64, (String, u64)>,
+    paths: Paths,
+}
+
+impl Folders {
+    /// Adds a folder, unless another is known to begin where it does.
+    ///
+    /// Where a deleted one began another folder may have been since, and Windows
+    /// clears half of that number in FAT32. So it is not added.
+    fn add(&mut self, folder: &Listed) {
+        if let (Some(name), Some(within)) = (&folder.name, folder.within)
+            && !folder.is_deleted
+        {
+            let named = || (name.clone(), within);
+            self.known.entry(folder.first).or_insert_with(named);
+        }
+    }
+
+    /// The path of the folder that begins in this cluster.
+    fn path(&mut self, first: u64) -> Option<Arc<str>> {
+        let known = &self.known;
+        self.paths.of(&first, |first| {
+            let (name, within) = known.get(first)?;
+            Some((name.as_str(), *within))
+        })
+    }
+}
+
+/// What is left of a folder that nothing leads to.
+struct Stray {
+    /// The cluster it was found in. That is of one folder alone: when one is known
+    /// to begin there it is this one, even without its first sector.
+    cluster: u64,
+    /// Whether it states that it lies where it does.
+    is_proven: bool,
+    entries: Vec<Entry>,
 }
 
 /// A file or folder, as its entries describe it.
@@ -783,6 +1248,8 @@ struct Listed {
     is_contiguous: bool,
     is_folder: bool,
     is_deleted: bool,
+    /// The first cluster of the folder that lists it, when that is known.
+    within: Option<u64>,
     /// Which of the folders that nothing leads to lists it, if one does.
     stray: Option<usize>,
 }
@@ -799,12 +1266,13 @@ impl Listed {
             is_contiguous: false,
             is_folder: false,
             is_deleted: false,
+            within: None,
             stray: None,
         }
     }
 
-    /// The number a FAT32 folder states for its own first cluster, when `entry`
-    /// is the one that does.
+    /// The number a FAT folder states for its own first cluster, when `entry` is
+    /// the one that does.
     fn itself(entry: &Entry) -> Option<u64> {
         let first = u32::from(u16_le(entry, 20)?) << 16 | u32::from(u16_le(entry, 26)?);
         entry.starts_with(FAT_ITSELF).then_some(u64::from(first))
@@ -812,17 +1280,14 @@ impl Listed {
 
     /// Whether its name is that of a picture.
     fn is_picture(&self) -> bool {
-        let name = self.name.as_deref().and_then(|name| name.rsplit_once('.'));
-        name.is_some_and(|(_, extension)| {
-            let mut formats = ["jpg", "jpeg", "png"].into_iter();
-            formats.any(|format| extension.eq_ignore_ascii_case(format))
-        })
+        let name = self.name.as_deref();
+        name.is_some_and(|name| Format::of_name(name).is_some())
     }
 
-    /// What a FAT32 entry says, given those `before` it. `None` for one that is
-    /// no file or folder: part of a long name, the label of the volume, or a way
+    /// What a FAT entry says, given those `before` it. `None` for one that is no
+    /// file or folder: part of a long name, the label of the volume, or a way
     /// back up.
-    fn fat32(before: &[Entry], entry: &Entry) -> Option<Self> {
+    fn fat(before: &[Entry], entry: &Entry) -> Option<Self> {
         let attributes = entry[11];
         if attributes & ATTR_VOLUME_ID != 0 || entry[0] == b'.' {
             return None;
@@ -871,10 +1336,11 @@ impl Listed {
 
     /// The deleted file this was, with its content at `place` when that is
     /// known.
-    fn at(&self, place: Option<Place>) -> DeletedFile {
+    fn at(&self, place: Option<Place>) -> KnownFile {
         let place = place.unwrap_or_default();
-        DeletedFile {
+        KnownFile {
             name: self.name.clone(),
+            folder: None,
             timestamps: self.timestamps,
             size: self.size,
             confidence: match place.extents.len() {
@@ -889,6 +1355,7 @@ impl Listed {
 }
 
 /// The allocation table, as the runs its chains are made of, by cluster.
+#[derive(Default)]
 struct Table(Vec<Link>);
 
 /// Clusters of which each leads to the one after it, and the last to `next`.
@@ -899,6 +1366,27 @@ struct Link {
 }
 
 impl Table {
+    /// Adds what the entries say that begin with the one of cluster `first`, which
+    /// comes behind those that are there.
+    fn add(&mut self, first: u64, links: impl Iterator<Item = u64>) {
+        for (cluster, next) in (first..).zip(links) {
+            // Zero is a free cluster, and the first two entries are of none.
+            if next == 0 || cluster < FIRST_CLUSTER {
+                continue;
+            }
+            match self.0.last_mut() {
+                Some(link) if link.next == cluster && link.run.end == cluster => {
+                    link.run.end = cluster + 1;
+                    link.next = next;
+                }
+                _ => self.0.push(Link {
+                    run: cluster..cluster + 1,
+                    next,
+                }),
+            }
+        }
+    }
+
     /// The runs of clusters that the volume records for `needed` clusters of
     /// `file` from its cluster `first` on. No file has a cluster twice, so a
     /// chain that comes back to one ends there.
@@ -923,8 +1411,8 @@ impl Table {
     }
 }
 
-/// The long name of the FAT32 file `entry` is about, from the entries before
-/// it: the nearest holds the first part.
+/// The long name of the FAT file `entry` is about, from the entries before it:
+/// the nearest holds the first part.
 ///
 /// All parts repeat a checksum of the short name. Deleting the file replaced the
 /// first character of that name, and the checksum gives it back. Parts that
@@ -950,17 +1438,17 @@ fn long_name(before: &[Entry], entry: &Entry) -> Option<String> {
         Some(letter) if letter.is_ascii_alphanumeric() => {
             char::from(first) == letter.to_ascii_uppercase()
         }
-        _ => first > b' ' && is_fat32_letter(first),
+        _ => first > b' ' && is_fat_letter(first),
     };
     is_own.then_some(name)
 }
 
-/// Whether a FAT32 entry holds a part of a long name.
+/// Whether a FAT entry holds a part of a long name.
 fn is_name_part(entry: &Entry) -> bool {
     entry[11] & 0x3F == ATTR_LONG_NAME
 }
 
-/// `entries` without a FAT32 long name at their start that may have begun before
+/// `entries` without a FAT long name at their start that may have begun before
 /// them. Its last part comes first and says that it is the last, until the file
 /// is deleted. Then only what fills it up behind the name still does.
 fn past_cut_name(entries: &[Entry]) -> &[Entry] {
@@ -976,8 +1464,8 @@ fn past_cut_name(entries: &[Entry]) -> &[Entry] {
     }
 }
 
-/// The 8.3 name of a FAT32 entry, with a `_` for the character that the mark of
-/// a deleted one replaced.
+/// The 8.3 name of a FAT entry, with a `_` for the character that the mark of a
+/// deleted one replaced.
 fn short_name(entry: &Entry) -> Option<String> {
     let mut name = [0; 11];
     name.copy_from_slice(&entry[..11]);
@@ -1008,13 +1496,16 @@ fn short_name(entry: &Entry) -> Option<String> {
 /// it lists among `lost`, and more than one, are where it says. `whole` tells how
 /// long the image there is. Otherwise a few may be there by chance, and would
 /// get the names of others.
-fn judge_stray(
-    lost: &[Listed],
+///
+/// A picture whose first cluster was given to another file is not there in
+/// either case, so `lost` has none of those.
+fn judge_stray<'a>(
+    lost: impl Iterator<Item = &'a Listed>,
     is_ours: &mut [bool],
     mut whole: impl FnMut(&Listed) -> Option<u64>,
 ) {
     let mut seen = vec![(0_usize, 0_usize); is_ours.len()];
-    for file in lost.iter().filter(|file| file.is_picture()) {
+    for file in lost.filter(|file| file.is_picture()) {
         let Some(folder) = file.stray.filter(|&folder| !is_ours[folder]) else {
             continue;
         };
@@ -1027,6 +1518,169 @@ fn judge_stray(
     for (is_ours, (pictures, there)) in is_ours.iter_mut().zip(seen) {
         *is_ours |= there > 1 && there > pictures / 2;
     }
+}
+
+/// What a folder says is in a cluster, when nothing shows its volume.
+///
+/// Where the thing itself lies tells how that volume was laid out, but for how
+/// large its clusters were, which no entry says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clue {
+    /// The family that the folder is of.
+    pub kind: FsKind,
+    /// The number of the cluster.
+    cluster: u64,
+    /// Where the folder lies, or the region of folders that it is in.
+    pub folder: ByteOffset,
+    /// Bytes of the file that begins in the cluster, or nothing when the folder
+    /// itself does. Only one of FAT32 says that.
+    pub size: Option<u64>,
+}
+
+impl Clue {
+    /// How the volume was laid out if the cluster lies at `at`, for each size that
+    /// clusters can have. It had the folder in it, so it did not begin behind
+    /// that.
+    pub fn layouts(&self, at: ByteOffset) -> impl Iterator<Item = Layout> {
+        let Self {
+            kind,
+            cluster,
+            folder,
+            ..
+        } = *self;
+        let before = cluster - FIRST_CLUSTER;
+        let layouts =
+            cluster_sizes(kind).map_while(move |bytes| Layout::of_cluster(before, bytes, at));
+        layouts.filter(move |layout| layout.start <= folder)
+    }
+}
+
+/// The sizes that the clusters of a volume of `kind` can have.
+fn cluster_sizes(kind: FsKind) -> impl Iterator<Item = u64> {
+    let largest = match kind {
+        FsKind::ExFat => MAX_CLUSTER_BYTES,
+        _ => MAX_FAT32_CLUSTER_BYTES,
+    };
+    let sizes = iter::successors(Some(SECTOR as u64), |bytes| bytes.checked_mul(2));
+    sizes.take_while(move |bytes| *bytes <= largest)
+}
+
+/// What the folders in `sectors` say of the clusters of their volumes.
+///
+/// A sweep found these sectors ([`is_folder`]). The pictures that they list go to
+/// `listed`, with where the sectors begin as the object that tells of them.
+///
+/// A deleted entry of FAT32 says nothing of clusters here. Windows clears half of
+/// its number, and files that were deleted together would all show the same wrong
+/// place.
+pub fn clues<R: Read + Seek>(
+    src: &mut R,
+    sectors: ByteRange,
+    listed: &mut Vec<KnownFile>,
+) -> Vec<Clue> {
+    let mut raw = Vec::new();
+    let len = sectors.len.min(MAX_FOLDER_BYTES);
+    append(src, sectors.start.get(), len, &mut raw);
+    let clue = |kind, cluster, folder, size| Clue {
+        kind,
+        cluster,
+        folder,
+        size,
+    };
+    let of_file = |kind, file: &Listed| {
+        let is_one = !file.is_folder && file.size > 0 && file.written == file.size;
+        let says = is_one && !(kind == FsKind::Fat32 && file.is_deleted);
+        says.then(|| clue(kind, file.first, sectors.start, Some(file.size)))
+    };
+    let mut clues = Vec::new();
+    let entries: &[Entry] = raw.as_chunks().0;
+    let mut files = Vec::new();
+    for (index, sector) in raw.as_chunks::<SECTOR>().0.iter().enumerate() {
+        if !holds_entries(FsKind::Fat32, sector) {
+            continue;
+        }
+        let at = ByteOffset::new(sectors.start.get() + (index * SECTOR) as u64);
+        let of_sector = SECTOR / size_of::<Entry>();
+        let first = index * of_sector;
+        let itself = Listed::itself(&entries[first]);
+        clues.extend(itself.map(|cluster| clue(FsKind::Fat32, cluster, at, None)));
+        for index in first..first + of_sector {
+            if entries[index][0] == 0 {
+                break;
+            }
+            // A long name can begin in the sector before.
+            let file = Listed::fat(&entries[..index], &entries[index]);
+            files.extend(file.map(|file| (FsKind::Fat32, file)));
+        }
+    }
+    let sets = exfat_sets(entries).filter_map(Listed::exfat);
+    files.extend(sets.map(|file| (FsKind::ExFat, file)));
+    clues.extend(files.iter().filter_map(|(kind, file)| of_file(*kind, file)));
+    clues.retain(|clue| clue.cluster >= FIRST_CLUSTER);
+
+    // A file that was moved leaves an entry behind that reads as deleted.
+    let kept = files.iter().filter(|(_, file)| !file.is_deleted);
+    let kept: HashSet<(u64, u64)> = kept.map(|(_, file)| (file.first, file.size)).collect();
+    for (_, file) in files {
+        let was_moved = file.is_deleted && kept.contains(&(file.first, file.size));
+        let is_one = !file.is_folder && !was_moved;
+        if is_one && file.name.as_deref().is_some_and(is_picture) {
+            listed.push(KnownFile {
+                source_object: Some(sectors.start.get()),
+                ..file.at(None)
+            });
+        }
+    }
+    clues
+}
+
+/// Where allocation tables begin of which something is left in `bytes`, and how
+/// many entries say so of each.
+fn tables_in<R: Read + Seek>(src: &mut R, bytes: Range<u64>) -> HashMap<u64, usize> {
+    let mut seen = HashMap::new();
+    let len = bytes.end.saturating_sub(bytes.start);
+    read_pieces(src, &[bytes.start], len, SECTOR, |at, piece| {
+        let places = (bytes.start + at..).step_by(SECTOR);
+        for (at, sector) in places.zip(piece.as_chunks::<SECTOR>().0) {
+            if let Some((table, entries)) = table_of(at, sector) {
+                *seen.entry(table).or_default() += entries;
+            }
+        }
+        true
+    });
+    seen
+}
+
+/// Where the allocation table begins that has the `sector` at `at`, and how many
+/// entries of it say so.
+///
+/// Most clusters lead to the one behind them, and so most entries have the
+/// number of the next. That says which entry it is, and how far the first lies
+/// before it. No other bytes say the same twice in a row but by chance.
+fn table_of(at: u64, sector: &[u8; SECTOR]) -> Option<(u64, usize)> {
+    let ends = (at..).step_by(size_of::<u32>()).skip(1);
+    let begins = sector.as_chunks().0.iter().zip(ends).map(|(entry, end)| {
+        let next = u64::from(u32::from_le_bytes(*entry) & FAT32_LINK);
+        let table = end.checked_sub(next * LINK_BYTES)?;
+        (next > FIRST_CLUSTER && table.is_multiple_of(SECTOR as u64)).then_some(table)
+    });
+    let pairs = begins.clone().zip(begins.clone().skip(1));
+    let table = pairs
+        .into_iter()
+        .find_map(|(one, other)| one.filter(|_| one == other))?;
+    let entries = begins.filter(|begin| *begin == Some(table)).count();
+    Some((table, entries))
+}
+
+/// How many clusters an exFAT volume has at most whose root has `entries`, by the
+/// one about the bitmap of those in use. `None` when they have no such entry.
+fn counted(entries: &[Entry]) -> Option<u64> {
+    let mut used = entries.iter().take_while(|entry| entry[0] != 0);
+    let bitmap = used.find(|entry| entry[0] == EXFAT_BITMAP)?;
+    let first = u64::from(u32_le(bitmap, 20)?);
+    let is_one = first >= FIRST_CLUSTER && bitmap[2..20].iter().all(|byte| *byte == 0);
+    let bytes = u64_le(bitmap, 24).filter(|bytes| is_one && *bytes > 0)?;
+    bytes.checked_mul(8)
 }
 
 /// Whether the sector that `raw` begins with is one of a folder in either
@@ -1042,7 +1696,7 @@ pub fn is_folder(raw: &[u8]) -> bool {
     let kind = sector[0] | EXFAT_IN_USE;
     let [is_file, is_stream, is_name] =
         [EXFAT_FILE, EXFAT_STREAM, EXFAT_FILE_NAME].map(|known| kind == known);
-    let is_entry = is_file | is_stream | is_name | has_fat32_flags(sector);
+    let is_entry = is_file | is_stream | is_name | has_fat_flags(sector);
     if !is_entry || sector[0] == 0 {
         return false;
     }
@@ -1056,7 +1710,7 @@ fn holds_entries(kind: FsKind, sector: &[u8]) -> bool {
     let used = entries.iter().take_while(|entry| match kind {
         _ if entry[0] == 0 => false,
         FsKind::ExFat => is_exfat(entry),
-        _ => is_fat32(entry),
+        _ => is_fat(entry),
     });
     let used = used.count();
     used > 0 && entries[used..].iter().all(|entry| entry[0] == 0)
@@ -1080,10 +1734,10 @@ fn is_exfat(entry: &Entry) -> bool {
     }
 }
 
-/// Whether `entry` can be one of a FAT32 folder, by the values its fields may
+/// Whether `entry` can be one of a FAT folder, by the values its fields may
 /// have.
-fn is_fat32(entry: &Entry) -> bool {
-    if !has_fat32_flags(entry) {
+fn is_fat(entry: &Entry) -> bool {
+    if !has_fat_flags(entry) {
         return false;
     }
     let (first, attributes) = (entry[0], entry[11]);
@@ -1105,20 +1759,20 @@ fn is_fat32(entry: &Entry) -> bool {
         name => {
             let is_marked = first == FAT_DELETED || first == FAT_E5;
             let rest = if is_marked { name.get(1..) } else { Some(name) };
-            first != b' ' && rest.is_some_and(|rest| rest.iter().all(|byte| is_fat32_letter(*byte)))
+            first != b' ' && rest.is_some_and(|rest| rest.iter().all(|byte| is_fat_letter(*byte)))
         }
     };
     is_name && is_time(14) && is_time(22) && is_date(16) && is_date(24)
 }
 
-/// Whether the attributes of the FAT32 entry `raw` begins with are ones that
+/// Whether the attributes of the FAT entry `raw` begins with are ones that
 /// exist, and the byte behind them has no bit but the two for lower case.
-const fn has_fat32_flags(raw: &[u8]) -> bool {
+const fn has_fat_flags(raw: &[u8]) -> bool {
     raw[11] & 0xC0 | raw[12] & !0x18 == 0
 }
 
-/// Whether a FAT32 short name can have this byte in it.
-fn is_fat32_letter(byte: u8) -> bool {
+/// Whether a FAT short name can have this byte in it.
+fn is_fat_letter(byte: u8) -> bool {
     byte >= b' ' && !byte.is_ascii_lowercase() && !b"\"*+,./:;<=>?[\\]|".contains(&byte)
 }
 
@@ -1169,20 +1823,10 @@ fn is_set(entries: &[Entry]) -> bool {
 /// A date of zero means none was recorded.
 ///
 /// `zone` is how far the clock was ahead of UTC, in quarters of an hour, when
-/// its top bit is set. exFAT states it. FAT32 does not, and its times are taken
-/// as UTC.
+/// its top bit is set. exFAT states it. FAT does not, and its times are taken as
+/// UTC.
 fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime> {
-    let (month, day) = (u64::from((date >> 5) & 0x0F), u64::from(date & 0x1F));
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days in the proleptic Gregorian calendar, by years that begin in March so
-    // that a leap day comes last.
-    let year = 1980 + u64::from(date >> 9) - u64::from(month <= 2);
-    let (era, year_of_era) = (year / 400, year % 400);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era;
+    let days = days_to(1980 + (date >> 9), (date >> 5) & 0x0F, date & 0x1F)?;
     let seconds = u64::from(time >> 11) * 3600
         + u64::from((time >> 5) & 0x3F) * 60
         + u64::from(time & 0x1F) * 2;
@@ -1191,7 +1835,6 @@ fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime
         0 => 0,
         _ => i64::from((zone << 1).cast_signed() >> 1) * 15 * 60,
     };
-    // 719,468 days lie between 0000-03-01 and 1970-01-01.
-    let since_epoch = ((days - 719_468) * 86_400 + seconds).checked_add_signed(-ahead)?;
+    let since_epoch = (days * 86_400 + seconds).checked_add_signed(-ahead)?;
     unix_time(Duration::from_secs(since_epoch) + Duration::from_millis(10) * u32::from(hundredths))
 }

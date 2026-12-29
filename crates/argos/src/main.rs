@@ -2,13 +2,15 @@
 //! needed for any of them (`A-CLI-FIRST`).
 //!
 //! This file defines the commands and joins each to what does its work:
-//! [`jobs`] reads media, [`results`] reads finished sessions, [`serve`] talks
-//! to a window, and [`console`] is the only one that prints.
+//! [`jobs`] reads media, [`mod@image`] is what one is copied into, [`results`]
+//! reads finished sessions, [`serve`] talks to a window, and [`console`] is the
+//! only one that prints.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod console;
+mod image;
 mod jobs;
 mod results;
 mod serve;
@@ -29,7 +31,8 @@ use clap::{Args, Parser, Subcommand};
 use mimalloc::MiMalloc;
 
 use crate::console::Status;
-use crate::jobs::{Acquisition, Graft, Request, Scan};
+use crate::jobs::{Acquisition, DEFAULT_RETRIES, Request, Scan};
+use crate::results::Filter;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -72,16 +75,6 @@ enum Command {
         /// labels are missing.
         #[arg(long)]
         no_triage: bool,
-        /// A photograph from the same batch as what is missing, whose header
-        /// is lent to fragments that have none.
-        ///
-        /// After the scan, sweeps for entropy-coded fragments no header
-        /// reaches and writes what decodes into a `grafted/` subdirectory.
-        /// Those are pixels in a header this tool supplied, not files the
-        /// medium held, which is why they land apart from the artifacts and in
-        /// no manifest. See the `graft` command.
-        #[arg(long, value_name = "IMAGE")]
-        reference: Option<PathBuf>,
         /// Scan only this byte range of the medium, as `START..END` or
         /// `START..`, decimal or hexadecimal with a `0x` prefix.
         ///
@@ -103,19 +96,27 @@ enum Command {
     /// sectors lost are lost for good. A disk worth recovering from is a disk
     /// worth reading exactly once.
     ///
-    /// The sweep skips over failing regions to get the healthy majority off
-    /// quickly, then revisits each one sector by sector. Whatever stays
-    /// unreadable is zero-filled in the image and listed at the end: those
-    /// zeroes are placeholders, never presented as data that was read.
+    /// What reads easily is read first, and what fails is searched afterwards,
+    /// down to the single sector. `q` followed by Enter stops the copy, and a
+    /// disk can drop out by itself. The same command goes on from there: a map
+    /// beside the image says what was read, and what is there is compared with
+    /// the medium first. It is the map that GNU `ddrescue` keeps, and either
+    /// program goes on with a copy of the other.
     ///
-    /// `q` followed by Enter stops the copy; what was copied so far stays.
+    /// Whatever stays unreadable is zeros in the image. A scan of the image
+    /// reads the map as well and takes them for damage, never for data.
     Acquire {
         /// Block device or image file to copy (opened read-only).
         source: PathBuf,
-        /// Path of the raw image to create. Must not already exist, must be an
-        /// ordinary file, and must not be on the source's own disk.
+        /// Path of the raw image to create, or of the one to go on with. Must be
+        /// an ordinary file, and must not be on the source's own disk. The map
+        /// is written beside it, with `.map` behind the name.
         #[arg(long)]
         to: PathBuf,
+        /// How often each sector that could not be read is tried again, after
+        /// everything else was read.
+        #[arg(long, value_name = "TIMES", default_value_t = DEFAULT_RETRIES)]
+        retries: u32,
     },
     /// Run the engine as a JSON-RPC server on stdin/stdout.
     ///
@@ -135,26 +136,41 @@ enum Command {
     /// Print what a finished scan recovered, read back from its manifest.
     ///
     /// Artifacts are listed strongest evidence first: the ones naming a camera,
-    /// then the ones carrying a capture date, then photograph-sized frames,
-    /// and last the entries found among same-sized neighbours, the layout a
-    /// thumbnail cache has. A scan of a used disk records hundreds of
-    /// thousands of artifacts, so only the head of that list is printed unless
-    /// `--all` is given; the manifest holds every one of them either way.
+    /// camera by camera and in the order in which they were taken, then the ones
+    /// carrying a capture date, then photograph-sized frames, and last the entries
+    /// found among same-sized neighbours, the layout a thumbnail cache has. A scan
+    /// of a used disk records hundreds of thousands of artifacts, so only the head
+    /// of that list is printed unless `--all` is given; the manifest holds every one
+    /// of them either way.
+    ///
+    /// In front of them stand the cameras, with the days on which each took its first
+    /// and its last picture. `--taken-from 2008 --taken-until 2008` leaves that year
+    /// alone, and `argos export` copies what the same conditions choose.
+    ///
+    /// With `--lost` it prints instead what did not come back: the pictures and
+    /// films that a file system still names, by the folder they were in. The
+    /// folders with the most bytes come first, because photographs are large.
     Report {
         /// Session directory a previous scan wrote.
         session: PathBuf,
-        /// Print every artifact rather than the head of the list.
+        #[command(flatten)]
+        choice: Choice,
+        /// Print the whole list rather than the head of it, and with `--lost`
+        /// every file.
         #[arg(long)]
         all: bool,
+        /// Print the pictures and films that did not come back.
+        #[arg(long, conflicts_with = "Choice")]
+        lost: bool,
     },
-    /// Search a previous scan's fragmentation points again, without reading
-    /// the whole medium a second time.
+    /// Search again for the pieces that a previous scan recorded, without
+    /// reading the whole medium a second time.
     ///
     /// A scan of a large disk spends its hours sweeping the surface and driving
-    /// every signature hit through a state machine. Both establish the same
-    /// fragmentation points every time, and the manifest records them, so
-    /// trying a longer budget, a lower size floor or a newer search costs
-    /// minutes rather than another overnight run.
+    /// every signature hit through a state machine. Both find the same broken
+    /// images and the same leftover data every time, and the manifest records
+    /// them, so trying a longer budget, a lower size floor, a reference or a
+    /// newer search costs minutes rather than another overnight run.
     ///
     /// The medium is still read: every extent this reports is fetched back and
     /// hashed exactly as a scan's is.
@@ -170,35 +186,6 @@ enum Command {
         out: PathBuf,
         #[command(flatten)]
         settings: Settings,
-    },
-    /// Recover pixels from JPEG fragments whose header is gone, by lending
-    /// them the header of a photograph from the same batch.
-    ///
-    /// A fragment with no header decodes against nothing: the tables and the
-    /// frame geometry live in the header. Point this at one of the photographs
-    /// the medium already gave back (same camera, same batch) and it lends
-    /// that header to fragments that have none, entering them where a restart
-    /// marker resets the decoder.
-    ///
-    /// What comes out is pixels, not files. The frame size is the reference's,
-    /// each strip's position inside it is unknown, and those bytes in that
-    /// order never lay on the medium. That is why this is its own command and
-    /// its own output directory: a scan's artifacts are files the medium held,
-    /// and these are not.
-    ///
-    /// `q` followed by Enter stops the sweep; what was written so far stays.
-    Graft {
-        /// The medium to read.
-        source: PathBuf,
-        /// A whole baseline JPEG from the same batch as what is missing.
-        #[arg(long)]
-        reference: PathBuf,
-        /// Directory to write the grafted pictures into.
-        #[arg(long)]
-        out: PathBuf,
-        /// Byte range of the medium to sweep, as `START..END`.
-        #[arg(long, value_name = "START..END", default_value = "..", value_parser = parse_range)]
-        range: Range,
     },
     /// Copy artifacts out of a session directory, verifying each hash.
     ///
@@ -216,30 +203,57 @@ enum Command {
         /// Repeatable. Exports everything when omitted.
         #[arg(long = "sha256")]
         hashes: Vec<String>,
-        /// Export only pictures at least this many pixels on their long side.
-        #[arg(long, value_name = "PIXELS")]
-        min_long_side: Option<u32>,
-        /// Export only pictures standing at least this strongly.
-        ///
-        /// In increasing order: `cache-neighbour`, `unremarkable`,
-        /// `photograph-sized`, `dated`, `camera-named`. `--standing dated`
-        /// is the narrow "pictures that say when they were taken" set;
-        /// `--standing photograph-sized` is the wide net.
-        #[arg(long, value_name = "STANDING")]
-        standing: Option<Standing>,
-        /// Export only pictures whose recorded camera make or model contains
-        /// this text, matched without regard to case.
-        #[arg(long, value_name = "TEXT")]
-        camera: Option<String>,
-        /// Export only pictures taken at or after this date, as EXIF stores it:
-        /// `YYYY:MM:DD HH:MM:SS`, or any prefix: `2009` is that whole year.
-        #[arg(long, value_name = "DATE")]
-        taken_from: Option<String>,
-        /// Export only pictures taken at or before this date, on the same
-        /// terms as `--taken-from`.
-        #[arg(long, value_name = "DATE")]
-        taken_until: Option<String>,
+        #[command(flatten)]
+        choice: Choice,
     },
+}
+
+/// Which pictures of a session are meant: those that meet every condition given.
+#[derive(Args)]
+struct Choice {
+    /// Only pictures at least this many pixels on their long side.
+    #[arg(long, value_name = "PIXELS")]
+    min_long_side: Option<u32>,
+    /// Only pictures standing at least this strongly.
+    ///
+    /// In increasing order: `cache-neighbour`, `unremarkable`, `photograph-sized`,
+    /// `dated`, `camera-named`. `--standing dated` is the narrow "pictures that say
+    /// when they were taken" set; `--standing photograph-sized` is the wide net.
+    #[arg(long, value_name = "STANDING")]
+    standing: Option<Standing>,
+    /// Only pictures whose recorded camera make or model contains this text,
+    /// matched without regard to case.
+    #[arg(long, value_name = "TEXT")]
+    camera: Option<String>,
+    /// Only pictures taken at or after this date, as EXIF stores it:
+    /// `YYYY:MM:DD HH:MM:SS`, or any prefix: `2009` is that whole year.
+    #[arg(long, value_name = "DATE")]
+    taken_from: Option<String>,
+    /// Only pictures taken at or before this date, on the same terms as
+    /// `--taken-from`.
+    #[arg(long, value_name = "DATE")]
+    taken_until: Option<String>,
+}
+
+impl Choice {
+    /// The same with the artifacts that have one of `hashes`, when any is given.
+    fn among(self, hashes: Vec<String>) -> Filter {
+        let Self {
+            min_long_side,
+            standing,
+            camera,
+            taken_from,
+            taken_until,
+        } = self;
+        Filter {
+            hashes,
+            min_long_side,
+            standing,
+            camera,
+            taken_from,
+            taken_until,
+        }
+    }
 }
 
 /// What a scan and a new search of one both let a person choose.
@@ -257,6 +271,9 @@ struct Settings {
     /// in the manifest with its extents and its dimensions, so the account of
     /// the medium stays complete and a rerun with a lower floor produces the
     /// files; what changes is what lands in the output directory.
+    ///
+    /// The thumbnail of a photograph that did not come back whole is written all
+    /// the same, when the photograph itself was large enough.
     #[arg(long, value_name = "PIXELS", default_value_t = DEFAULT_MIN_LONG_SIDE)]
     min_long_side: u32,
     /// How long fragment reassembly may search, in seconds; 0 searches every
@@ -269,6 +286,21 @@ struct Settings {
     /// implying the medium held nothing more.
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_REASSEMBLY_BUDGET.as_secs())]
     reassembly_budget: u64,
+    /// A photograph from the camera whose photographs are missing.
+    ///
+    /// A piece of a photograph whose header was written over is shown with the
+    /// header of another one, and a scan takes those of the photographs that come
+    /// back. When none of that camera does, name one that was kept elsewhere: a
+    /// JPEG as the camera wrote it, not a copy that a program saved again.
+    #[arg(long, value_name = "IMAGE")]
+    reference: Option<PathBuf>,
+    /// The map of the copy that made this image, as `argos acquire` and GNU
+    /// `ddrescue` write it. What the copy did not read then counts as damage.
+    ///
+    /// Only for a map in another place or under another name: `hd.img.map` and
+    /// `hd.map` beside `hd.img` are found without it.
+    #[arg(long, value_name = "FILE")]
+    map: Option<PathBuf>,
     /// Render a small preview of every artifact that decodes, into a
     /// `previews/` subdirectory. Previews are derived files, reproducible from
     /// the artifacts, and no part of the recovery depends on them.
@@ -277,15 +309,18 @@ struct Settings {
 }
 
 impl Settings {
-    fn config(&self) -> ScanConfigBuilder {
-        let config = ScanConfig::builder()
+    fn config(&self) -> anyhow::Result<ScanConfigBuilder> {
+        let mut config = ScanConfig::builder()
             .min_long_side(self.min_long_side)
             .reassembly_budget(jobs::budget(self.reassembly_budget))
             .previews(self.previews);
-        match self.jobs {
-            Some(jobs) => config.workers(jobs),
-            None => config,
+        if let Some(jobs) = self.jobs {
+            config = config.workers(jobs);
         }
+        if let Some(reference) = &self.reference {
+            config = config.lender(jobs::lender(reference)?);
+        }
+        Ok(config)
     }
 }
 
@@ -331,7 +366,6 @@ fn main() -> anyhow::Result<()> {
             metadata_only,
             no_reassemble,
             no_triage,
-            reference,
             range,
         } => {
             let stages = Stages {
@@ -340,7 +374,7 @@ fn main() -> anyhow::Result<()> {
                 reassembly: !metadata_only && !no_reassemble,
             };
             let config = settings
-                .config()
+                .config()?
                 .stages(stages)
                 .triage(!no_triage)
                 .range(range)
@@ -348,13 +382,17 @@ fn main() -> anyhow::Result<()> {
                 .context("invalid scan settings")?;
             scan(Request {
                 source,
+                map: settings.map,
                 out,
                 config,
-                reference,
                 resume_from: None,
             })
         }
-        Command::Acquire { source, to } => acquire(&source, &to),
+        Command::Acquire {
+            source,
+            to,
+            retries,
+        } => acquire(&source, &to, retries),
         Command::Serve => {
             serve::run();
             Ok(())
@@ -363,8 +401,18 @@ fn main() -> anyhow::Result<()> {
             console::devices();
             Ok(())
         }
-        Command::Report { session, all } => {
-            console::manifest(&results::read(&session)?, all);
+        Command::Report {
+            session,
+            choice,
+            all,
+            lost,
+        } => {
+            let manifest = results::read(&session)?;
+            if lost {
+                console::lost(&manifest, all);
+            } else {
+                console::manifest(&manifest, &choice.among(Vec::new()), all);
+            }
             Ok(())
         }
         Command::Reassemble {
@@ -372,32 +420,14 @@ fn main() -> anyhow::Result<()> {
             source,
             out,
             settings,
-        } => reassemble(&from, source, out, &settings),
-        Command::Graft {
-            source,
-            reference,
-            out,
-            range,
-        } => graft(&source, &out, &reference, range),
+        } => reassemble(&from, source, out, settings),
         Command::Export {
             from,
             to,
             hashes,
-            min_long_side,
-            standing,
-            camera,
-            taken_from,
-            taken_until,
+            choice,
         } => {
-            let filter = results::Filter {
-                hashes,
-                min_long_side,
-                standing,
-                camera,
-                taken_from,
-                taken_until,
-            };
-            let exported = results::export(&from, &to, &filter)?;
+            let exported = results::export(&from, &to, &choice.among(hashes))?;
             console::exported(&exported);
             ensure!(
                 exported.tampered.is_empty(),
@@ -424,7 +454,7 @@ fn scan(request: Request) -> anyhow::Result<()> {
         _ => {}
     });
     let status = Status::new();
-    let finished = scan.run(&status, console::graft);
+    let finished = scan.run(&status);
     status.finish();
 
     let finished = finished?;
@@ -441,16 +471,19 @@ fn reassemble(
     from: &Path,
     source: PathBuf,
     out: PathBuf,
-    settings: &Settings,
+    settings: Settings,
 ) -> anyhow::Result<()> {
-    let broken = results::read(from)?.fragmentation;
+    let earlier = results::read(from)?;
+    let broken = earlier.fragmentation.len();
+    let left = earlier.leftovers.as_ref().map_or(0, Vec::len);
     ensure!(
-        !broken.is_empty(),
-        "{} records no fragmentation points; it was written by a scan that found none, or by a \
-         version of this tool that did not record them",
+        broken + left > 0,
+        "{} records nothing to search again, neither images that break off nor data of others; \
+         it was written by a scan that found none, or by a version of this tool that did not \
+         record them",
         from.display()
     );
-    console::resuming(broken.len());
+    console::resuming(broken, left);
     let stages = Stages {
         filesystem: false,
         ..Stages::default()
@@ -459,41 +492,26 @@ fn reassemble(
         source,
         out,
         config: settings
-            .config()
+            .config()?
             .stages(stages)
             .build()
             .context("invalid scan settings")?,
-        reference: None,
-        resume_from: Some(broken),
+        map: settings.map,
+        resume_from: Some(earlier),
     })
 }
 
 /// Copies a medium into a raw image.
-fn acquire(source: &Path, to: &Path) -> anyhow::Result<()> {
-    let acquisition = Acquisition::open(source, to)?;
-    console::warnings(&acquisition.warnings);
+fn acquire(source: &Path, to: &Path, retries: u32) -> anyhow::Result<()> {
+    let acquisition = Acquisition::open(source, to, retries)?;
+    console::copying(&acquisition);
     let stop = stop_on_q();
     let status = Status::new();
-    let report = acquisition.run(|progress| status.copying(progress), &|| {
+    let copied = acquisition.run(|advance| status.copying(advance), &|| {
         stop.load(Ordering::Acquire)
     });
     status.finish();
-    console::acquired(&report?);
-    Ok(())
-}
-
-/// Lends the header of a surviving photograph to fragments that have none.
-fn graft(source: &Path, out: &Path, reference: &Path, range: Range) -> anyhow::Result<()> {
-    let config = ScanConfig::builder()
-        .range(range)
-        .build()
-        .context("invalid sweep settings")?;
-    let graft = Graft::open(source, out, reference, &config)?;
-    console::reference(graft.reference.dimensions());
-    console::warnings(&graft.warnings);
-    let stop = stop_on_q();
-    let grafts = graft.run(console::graft, &|| stop.load(Ordering::Acquire))?;
-    console::grafted(grafts);
+    console::acquired(&copied?);
     Ok(())
 }
 

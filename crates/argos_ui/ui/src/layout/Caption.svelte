@@ -36,7 +36,7 @@
   const region = $derived(drag ? '' : undefined);
 </script>
 
-<header data-tauri-drag-region={region} class:inactive>
+<header data-tauri-drag-region={region} class={{ inactive }}>
   <svelte:element this={level} {id} class="title" data-tauri-drag-region={region}>
     {title}
   </svelte:element>
@@ -47,7 +47,7 @@
     {#each buttons as button (button.icon)}
       <button
         type="button"
-        class:close={button.icon === 'close'}
+        class={{ close: button.icon === 'close' }}
         aria-label={button.label}
         onclick={button.press}
       >

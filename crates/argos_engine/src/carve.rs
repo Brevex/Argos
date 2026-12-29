@@ -20,12 +20,19 @@ use crate::finding::{ByteOffset, Format, MediumError, read_up_to};
 use reassemble::Broken;
 
 pub mod blocks;
+pub mod compose;
 pub mod decode;
 pub mod entropy;
+mod evidence;
 pub mod graft;
+pub mod join;
 pub mod jpeg;
+mod piece;
 pub mod png;
+mod raster;
 pub mod reassemble;
+pub mod rebuild;
+pub mod strands;
 
 /// Largest image carved, in bytes. Far above any photograph, so that a corrupt
 /// length or a missing end cannot make a validator walk the whole medium.
@@ -302,6 +309,11 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     #[inline]
     fn rewind(&mut self, n: usize) {
         self.idx = self.idx.saturating_sub(n);
+    }
+
+    /// Goes to `at`, in front of or behind what was read.
+    fn go_to(&mut self, at: u64) {
+        (self.buf_start, self.buf_len, self.idx) = (at, 0, 0);
     }
 
     /// Appends exactly `n` bytes to `out`. `false`, and nothing appended, when

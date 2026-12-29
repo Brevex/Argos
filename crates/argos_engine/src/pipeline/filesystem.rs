@@ -1,16 +1,22 @@
-//! Recovering deleted files from every volume the sweep located.
+//! Recovering the files that volumes know of and no longer have.
 //!
 //! File system metadata is the strongest evidence there is: it names the file,
 //! dates it and says which extents held it. So this runs before anything that
 //! has to derive those facts from the bytes.
+//!
+//! The volumes of today are read first. What they have in use is what a file of
+//! an earlier one cannot have any more. An image of today that lies in pieces is
+//! reported as well: its header is on the medium like any other, and the search
+//! for the rest of it would take hours for what its volume says at once.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
-use std::mem;
 use std::time::SystemTime;
 
+use super::inventory::Inventory;
+use super::orphans::Orphans;
 use super::sweep::Swept;
-use super::{Counter, Run, read_exact_at};
+use super::{Counter, Run, judge, read_exact_at};
 use crate::carve::reassemble::Assembled;
 use crate::carve::{self, Scratch, Verdict, jpeg};
 use crate::finding::{
@@ -20,44 +26,24 @@ use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
-use crate::fs::ntfs::{self, Ntfs};
+use crate::fs::ntfs::{Folders, Ntfs};
 use crate::fs::volumes::{self, Anchor, Sweep};
-use crate::fs::{DeletedFile, Files, FsKind, Origin, Volume};
+use crate::fs::{Files, FsKind, KnownFile, Origin, Volume};
+use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Recovers deleted files from every volume the sweep located, and from the
-    /// NTFS records a format left without a volume.
-    pub(super) fn recover_filesystems(&mut self, swept: &Swept) {
-        let found = self.recover_deleted(swept);
-        self.report
-            .coverage
-            .residue_census
-            .count_instants(&self.report.lost_files);
-        self.progress.emit(ScanEvent::StageFinished {
-            stage: Stage::Filesystem,
-            findings: found.len() as u64,
-        });
-        self.findings.extend(found);
-    }
-
-    fn recover_deleted(&mut self, swept: &Swept) -> Vec<Finding> {
+    /// Recovers the files that are gone from every volume the sweep located, and
+    /// those of the NTFS records that a format left behind and that were in one
+    /// of these. Returns the records whose volume is not known. The pictures that
+    /// all of these tell of are noted, whether or not they are found.
+    pub(super) fn recover_filesystems<'s>(&mut self, swept: &'s Swept) -> Orphans<'s> {
         let sweep = &swept.residue;
-        let has_all = self.config.stages.carving && !swept.truncated;
-        let starts = Starts {
-            found: swept.candidates.iter().map(|image| image.offset).collect(),
-            searched: has_all.then_some(self.range),
-            damage: self.damage(),
-        };
+        let starts = self.starts(swept);
         let (control, progress) = (self.control, self.progress);
-        let goes_on = || control.wait_while_paused(progress);
-
         let view = &mut self.views[0];
-        let mut volumes = confirm_volumes(view, sweep, self.medium_len);
+        let mut volumes = confirm_volumes(view, sweep, self.medium_len, self.range);
         self.report.volumes = volumes.iter().map(|located| located.volume).collect();
-
-        let mut claims = Vec::new();
-        let coverage = &mut self.report.coverage;
 
         // Counted in volumes, the only number known before they are read.
         let counter = Counter::start(
@@ -67,132 +53,102 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             volumes.len() as u64,
             Unit::Items,
         );
+        let goes_on = || {
+            counter.tick();
+            control.wait_while_paused(progress)
+        };
+        let images = Images::new(&starts, &goes_on);
+        let mut claims = Claims::new(images, &mut self.inventory);
+        let mut folders = Folders::from_entries(&sweep.ntfs_entries);
+        let coverage = &mut self.report.coverage;
         for located in &mut volumes {
             if !goes_on() {
                 break;
             }
-            let mut images = Images::new(&located.volume, &starts, &goes_on);
-            let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
             let journaled = &mut coverage.journal_deletions;
-            let files = located.recover_deleted(view, sweep, &starts.found, &mut whole, journaled);
-            located.in_use = files.in_use;
-            coverage.metadata_unconfirmed +=
-                images.confirm(view, files.deleted, &located.in_use, &mut claims);
+            claims.add_volume(view, located, sweep, &mut folders, journaled);
             counter.step();
         }
+        let census = &mut coverage.residue_census;
+        let mut orphans = Orphans::read(view, sweep, &volumes, folders, &mut claims, census);
 
-        // Orphaned `FILE` records count clusters from the start of their
-        // volume, so they are resolved against the volume they belong to.
-        for &region in &sweep.ntfs_records {
-            if !goes_on() {
-                break;
-            }
-            let census = &mut coverage.residue_census;
-            let Some((ntfs, located)) = ntfs_over(&volumes, region) else {
-                coverage.unattributed_residue += 1;
-                // Without a volume there are no extents, but a record still
-                // names its file and says its size and its times.
-                let lost = ntfs::orphan_records(view, region, census);
-                self.report.lost_files.extend(lost);
-                continue;
-            };
-            let seen = census.seen;
-            let files = ntfs.orphan_scan(view, region, census);
-            // Most regions are the table of the volume, whose records are its
-            // own and no residue.
-            coverage.attributed_residue += u64::from(census.seen > seen);
-            let images = Images::new(&located.volume, &starts, &goes_on);
-            coverage.metadata_unconfirmed +=
-                images.confirm(view, files, &located.in_use, &mut claims);
+        self.in_use = claims.today;
+        let (mut found, contradicted) = settle(claims.made);
+        coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
+        name_by_facts(&mut orphans.folders, &mut found);
+        // Any record can be that of a listed file until all have been read.
+        if goes_on() {
+            self.note_mentioned(orphans.folders.without_record());
         }
-
-        let (mut found, contradicted) = settle(claims);
-        coverage.metadata_unconfirmed += contradicted;
-        self.name_from_index_slack(sweep, &volumes, &mut found);
-        found
+        self.progress.emit(ScanEvent::StageFinished {
+            stage: Stage::Filesystem,
+            findings: found.len() as u64,
+        });
+        self.findings.extend(found);
+        orphans
     }
 
-    /// Names findings from the entries that directory indexes still have.
-    ///
-    /// An entry that was removed stays in the slack of the index buffer, so a
-    /// name can survive when the record lost its own, which it does when Linux
-    /// deletes the file. The name is that of the file whose record it numbers,
-    /// when both say the same creation time: a record has one file after
-    /// another. In the slack the number can be gone, or be something else by
-    /// now. Then the times and the size have to agree, and with one finding
-    /// only.
-    ///
-    /// A finding that has a name keeps it, because its own record is the better
-    /// evidence, and nothing here creates an extent (`A-CONFIDENCE-HONEST`).
-    fn name_from_index_slack(&mut self, sweep: &Sweep, volumes: &[Located], found: &mut [Finding]) {
-        let mut by_record = HashMap::new();
-        let mut by_facts = HashMap::new();
-        for (index, finding) in found.iter().enumerate() {
-            let times = finding.timestamps;
-            if finding.name.is_none() && times.created.is_some() {
-                by_record.insert((finding.source_object, times.created), index);
-                by_facts
-                    .entry((times.created, times.modified, finding.declared_size))
-                    .and_modify(|only| *only = None)
-                    .or_insert(Some(index));
+    /// Notes `files` of which only what mentions them is known, and where on the
+    /// medium that lies. Within a file of today it can be a part of the image of a
+    /// disk, whose files are not lost.
+    pub(super) fn note_mentioned(&mut self, files: impl IntoIterator<Item = KnownFile>) {
+        for file in files {
+            if !file.source_object.is_some_and(|at| self.in_use.has(at)) {
+                self.inventory.note(&file);
             }
         }
-        if by_record.is_empty() {
-            return;
-        }
+    }
 
-        // Of several names, one with a number goes before one without, one that
-        // is no alias before one that is, and the last the file got before the
-        // ones it had.
-        let mut names: HashMap<usize, (bool, bool, Option<SystemTime>, String)> = HashMap::new();
-        let view = &mut self.views[0];
-        let mut buf = Vec::new();
-        for &region in &sweep.ntfs_indexes {
-            if !self.control.wait_while_paused(self.progress) {
-                break;
-            }
-            buf.clear();
-            buf.resize(usize::try_from(region.len).unwrap_or(0), 0);
-            if read_exact_at(view, region.start.get(), &mut buf).is_err() {
-                continue;
-            }
-            let volume = ntfs_over(volumes, region).map(|(volume, _)| volume);
-            for entry in ntfs::indx_names(&buf) {
-                let times = entry.timestamps;
-                let numbered = volume.zip(entry.record);
-                let record = numbered.and_then(|(volume, number)| volume.record_offset(number));
-                let own = record.and_then(|_| by_record.get(&(record, times.created)));
-                let mut alike = || {
-                    let facts = (times.created, times.modified, Some(entry.size));
-                    let index = by_facts.get(&facts).copied().flatten()?;
-                    // The number may lead to another file made at that moment.
-                    let created =
-                        numbered.and_then(|(volume, number)| volume.created(view, number));
-                    (created != times.created).then_some(index)
-                };
-                if let Some(index) = own.copied().or_else(&mut alike) {
-                    let name = (own.is_some(), !entry.is_alias, entry.changed, entry.name);
-                    let held = names.entry(index).or_default();
-                    *held = mem::take(held).max(name);
-                }
-            }
+    /// Where the images begin that were `swept`.
+    pub(super) fn starts(&self, swept: &Swept) -> Starts {
+        let has_all = self.config.stages.carving && !swept.ceilings.contains(&Ceiling::Detection);
+        Starts {
+            found: swept.candidates.iter().map(|image| image.offset).collect(),
+            searched: has_all.then_some(self.range),
+            damage: self.damage(),
         }
-        for (index, (.., name)) in names {
-            found[index].name = Some(name.into_boxed_str());
+    }
+}
+
+/// Names what was `found` without one from the entries of directory indexes that
+/// have lost the number of their record, and says which of `folders` had it.
+///
+/// An entry that was removed stays in the slack of the index buffer, and the
+/// first of those lost its number to the mark of the end. So the times and the
+/// size have to agree, and with one finding only. Nothing here creates an extent
+/// (`A-CONFIDENCE-HONEST`).
+fn name_by_facts(folders: &mut Folders<'_>, found: &mut [Finding]) {
+    let mut alike: HashMap<_, Vec<&mut Finding>> = HashMap::new();
+    for finding in found.iter_mut().filter(|finding| finding.name.is_none()) {
+        let times = finding.timestamps;
+        let facts = (times.created, times.modified, finding.declared_size);
+        alike.entry(facts).or_default().push(finding);
+    }
+    for alike in alike.into_values() {
+        if let Ok([only]) = <[_; 1]>::try_from(alike)
+            && let Some(size) = only.declared_size
+            && let Some(entry) = folders.unnumbered(only.timestamps, size)
+        {
+            only.name = Some(entry.name.name.as_str().into());
+            only.folder = folders.of(entry);
         }
     }
 }
 
 /// A volume the sweep located.
-struct Located {
-    volume: Volume,
+pub(super) struct Located {
+    /// The first of the anchors that lead to it. None does when it was put
+    /// together from the rest of what it wrote.
+    anchor: Option<ByteOffset>,
+    pub(super) volume: Volume,
     reader: Reader,
-    /// Bytes that files of the volume have today. Empty until it has been read.
-    in_use: Spans,
+    /// Bytes that the files of a residual volume have which it had in the end.
+    /// Empty until it has been read.
+    pub(super) in_use: Spans,
 }
 
 /// What reads a volume.
-enum Reader {
+pub(super) enum Reader {
     Ntfs(Ntfs),
     Ext4(Ext4),
     Fat(Fat),
@@ -201,14 +157,17 @@ enum Reader {
 }
 
 impl Reader {
-    /// The volume an anchor belongs to, if there is one.
-    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor) -> Option<Self> {
+    /// The volume an anchor belongs to, if there is one. `sweep` is what else the
+    /// medium has.
+    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor, sweep: &Sweep) -> Option<Self> {
         match anchor.kind {
             FsKind::Ntfs => Ntfs::locate(view, anchor.at).map(Self::Ntfs),
             FsKind::Ext4 => Ext4::locate(view, anchor.at).map(Self::Ext4),
-            FsKind::Fat32 | FsKind::ExFat => Fat::locate(view, anchor.at).map(Self::Fat),
+            FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 | FsKind::ExFat => {
+                Fat::locate(view, anchor.at).map(Self::Fat)
+            }
             FsKind::Apfs => Apfs::locate(view, anchor.at).map(Self::Apfs),
-            FsKind::Btrfs => Btrfs::locate(view, anchor.at).map(Self::Btrfs),
+            FsKind::Btrfs => Btrfs::locate(view, anchor.at, &sweep.btrfs_blocks).map(Self::Btrfs),
         }
     }
 
@@ -221,51 +180,92 @@ impl Reader {
             Self::Btrfs(fs) => fs.volume(),
         }
     }
+
+    /// Whether `other`, which is read before, is the same volume with the size
+    /// that it has now. Its files are not lost. Of NTFS only the table tells,
+    /// which is then left to `other`.
+    fn yields_to(&mut self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ntfs(fs), Self::Ntfs(other)) => {
+                fs.yield_to(other);
+                false
+            }
+            (Self::Ext4(fs), Self::Ext4(other)) => fs.is_same(other),
+            _ => false,
+        }
+    }
 }
 
 impl Located {
+    pub(super) fn new(anchor: Option<ByteOffset>, reader: Reader, medium_len: u64) -> Self {
+        let mut volume = reader.volume();
+        let left = medium_len.saturating_sub(volume.range.start.get());
+        volume.range.len = volume.range.len.min(left);
+        Self {
+            anchor,
+            volume,
+            reader,
+            in_use: Spans::default(),
+        }
+    }
+
+    /// Whether the first anchor of the volume is there, which a later format
+    /// writes over.
+    fn has_first_anchor(&self) -> bool {
+        let Volume { kind, range, .. } = self.volume;
+        self.anchor.is_some() && self.anchor == range.start.checked_add(kind.anchor_offset())
+    }
+
     /// What the metadata of the volume still says about its files.
     ///
     /// FAT does not say where a file went on, so its reader needs to know where
     /// images begin and which extents are `whole`, and leaves out what others
     /// have itself. Of folders that nothing leads to any more, it learns from
-    /// the `sweep`, as the one of APFS does of former blocks. NTFS keeps a
-    /// journal, whose deletions are added to `journaled`.
+    /// the `sweep`, as the one of APFS does of former blocks. The one of NTFS
+    /// looks for a folder that its table does not have among `folders`. NTFS
+    /// keeps a journal as well, whose deletions are added to `journaled`.
     fn recover_deleted<V: Read + Seek>(
-        &self,
+        &mut self,
         view: &mut V,
         sweep: &Sweep,
         starts: &[ByteOffset],
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
+        folders: &mut Folders<'_>,
         journaled: &mut u64,
     ) -> Files {
-        match &self.reader {
+        let origin = self.volume.origin;
+        match &mut self.reader {
             Reader::Ntfs(fs) => {
                 let deletions = fs.change_journal(view);
                 *journaled += deletions.len() as u64;
-                fs.recover_deleted(view, &deletions)
+                fs.recover_deleted(view, &deletions, folders)
             }
-            Reader::Ext4(fs) => fs.recover_deleted(view),
-            Reader::Fat(fs) => Files {
-                deleted: fs.recover_deleted(view, &sweep.fat_folders, starts, whole),
-                in_use: Spans::default(),
-            },
+            Reader::Ext4(fs) => fs.recover_deleted(view, origin),
+            Reader::Fat(fs) => fs.recover_deleted(view, &sweep.fat_folders, starts, whole, origin),
             Reader::Apfs(fs) => fs.recover_deleted(view, &sweep.apfs_objects),
-            Reader::Btrfs(fs) => fs.recover_deleted(view),
+            Reader::Btrfs(fs) => fs.recover_deleted(view, &sweep.btrfs_blocks),
         }
     }
 }
 
-/// The NTFS volume `region` lies in, if any.
-fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Located)> {
-    volumes.iter().find_map(|located| match &located.reader {
-        Reader::Ntfs(fs) if located.volume.range.contains(region) => Some((fs, located)),
+/// The NTFS volumes among `volumes`, with what reads them.
+pub(super) fn all_ntfs(volumes: &[Located]) -> impl Iterator<Item = (&Located, &Ntfs)> {
+    volumes.iter().filter_map(|located| match &located.reader {
+        Reader::Ntfs(fs) => Some((located, fs)),
         _ => None,
     })
 }
 
-/// The volumes that the anchors of a `sweep` belong to, each once and by where
-/// it begins, with what reads them.
+/// What reads each btrfs volume among `volumes`.
+fn all_btrfs(volumes: &[Located]) -> impl Iterator<Item = &Btrfs> {
+    volumes.iter().filter_map(|located| match &located.reader {
+        Reader::Btrfs(fs) => Some(fs),
+        _ => None,
+    })
+}
+
+/// The volumes that the anchors of a `sweep` belong to, each once, with what
+/// reads them: those of today first, and either kind by where they begin.
 ///
 /// A volume has several anchors, because most systems keep copies of the first.
 /// Others are 512 bytes that happen to look like one, of which a terabyte holds
@@ -273,49 +273,246 @@ fn ntfs_over(volumes: &[Located], region: ByteRange) -> Option<(&Ntfs, &Located)
 /// an anchor says there is: without that, a scan would open and walk every
 /// coincidence, which takes hours on a terabyte (`A-CONFIDENCE-HONEST`).
 ///
-/// An APFS container keeps no copy of a superblock away from its beginning. So
-/// one without any is looked for by the rest of what it wrote.
+/// A volume can have lost all of its anchors. An APFS container keeps no copy of
+/// a superblock away from its beginning, and most formats write over both boot
+/// sectors of an NTFS volume. So one without any is looked for by the rest of
+/// what it wrote.
 ///
-/// A volume that begins where the partition table of the medium has a partition
-/// is a current one. A size is the volume's own claim, and none reaches past
-/// `medium_len`.
-fn confirm_volumes<V: Read + Seek>(view: &mut V, sweep: &Sweep, medium_len: u64) -> Vec<Located> {
-    let partitions = volumes::partition_tables(view, medium_len);
-    let anchors = sweep.anchors.iter();
-    let mut readers: Vec<_> = anchors
-        .filter_map(|&anchor| Reader::locate(view, anchor))
-        .collect();
-    let volumes = readers.iter().map(Reader::volume);
-    let containers = volumes.filter(|volume| volume.kind == FsKind::Apfs);
-    let containers: Spans = containers.map(|container| container.range).collect();
-    let without = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
-    readers.extend(without.map(Reader::Apfs));
-    let mut volumes: Vec<Located> = readers
+/// Where the partition table of the medium has a partition, one volume is of
+/// today. Of those that begin there it is the one whose first anchor is there
+/// and nearest to the beginning: every format writes that one, over what it
+/// finds, and what lies further on it may leave. A sweep of a `range` that has
+/// not that anchor can still have a copy of it. So it is read where it should
+/// be, or a volume of today would be taken for one that is gone.
+///
+/// A size is the volume's own claim, and none reaches past `medium_len`.
+fn confirm_volumes<V: Read + Seek>(
+    view: &mut V,
+    sweep: &Sweep,
+    medium_len: u64,
+    range: ByteRange,
+) -> Vec<Located> {
+    let swept = Spans::from_iter([range]);
+    let mut places = volumes::partitions(view, medium_len);
+    places.retain(|place| swept.overlaps(*place));
+    let first = places.iter();
+    let first = first.flat_map(|place| volumes::first_anchors(view, place.start));
+    let mut anchors: Vec<Anchor> = first.collect();
+    anchors.extend(&sweep.anchors);
+    anchors.sort_unstable();
+    anchors.dedup();
+    let mut volumes: Vec<Located> = anchors
         .into_iter()
-        .map(|reader| {
-            let mut volume = reader.volume();
-            let start = volume.range.start;
-            volume.range.len = volume.range.len.min(medium_len.saturating_sub(start.get()));
-            if partitions.iter().any(|partition| partition.start == start) {
-                volume.origin = Origin::Current;
-            }
-            Located {
-                volume,
-                reader,
-                in_use: Spans::default(),
-            }
+        .filter_map(|anchor| {
+            let reader = Reader::locate(view, anchor, sweep)?;
+            Some(Located::new(Some(anchor.at), reader, medium_len))
         })
         .collect();
-    volumes.sort_by_key(|located| located.volume.range);
+    volumes.sort_by_key(|located| (located.volume.range, located.anchor));
     let mut seen = HashSet::new();
-    volumes.retain(|located| seen.insert(located.volume));
-    volumes
+    volumes.retain(|located| {
+        // An anchor that an earlier format of this size left says of all that is
+        // there today that it is that volume's.
+        let formatted = None;
+        seen.insert(Volume {
+            formatted,
+            ..located.volume
+        })
+    });
+
+    let containers = volumes.iter().map(|located| located.volume);
+    let containers = containers.filter(|volume| volume.kind == FsKind::Apfs);
+    let containers: Spans = containers.map(|container| container.range).collect();
+    let container = Apfs::from_objects(view, &sweep.apfs_objects, &containers);
+    let known: Vec<_> = all_ntfs(&volumes).map(|(_, fs)| fs).collect();
+    let tables = Ntfs::from_tables(view, &sweep.ntfs_tables, &known).into_iter();
+    let known: Vec<_> = all_btrfs(&volumes).collect();
+    let starts: Vec<_> = places.iter().map(|place| place.start).collect();
+    let pools = Btrfs::from_blocks(view, &sweep.btrfs_blocks, &known, &starts).into_iter();
+    let without = container.map(Reader::Apfs).into_iter();
+    let without = without.chain(tables.map(Reader::Ntfs));
+    let without = without.chain(pools.map(Reader::Btrfs));
+    volumes.extend(without.map(|reader| Located::new(None, reader, medium_len)));
+    volumes.sort_by_key(|located| (located.volume.range, located.anchor));
+
+    for place in places {
+        let there = volumes.iter_mut().filter(|located| {
+            located.volume.range.start == place.start && located.has_first_anchor()
+        });
+        if let Some(located) = there.min_by_key(|located| located.anchor) {
+            located.volume.origin = Origin::Current;
+        }
+    }
+    volumes.sort_by_key(|located| located.volume.origin == Origin::Residual);
+    let mut known: Vec<Located> = Vec::with_capacity(volumes.len());
+    for mut located in volumes {
+        let reader = &mut located.reader;
+        if !known.iter().any(|known| reader.yields_to(&known.reader)) {
+            known.push(located);
+        }
+    }
+    known
 }
 
-/// A deleted file whose bytes begin with an image.
-struct Claim {
-    file: DeletedFile,
+/// How files were lost that a volume had.
+#[derive(Clone, Copy)]
+pub(super) enum Fate<'a> {
+    /// Somebody deleted them. The volume may have given their place to one of
+    /// those that it had in the end, which have these bytes.
+    Deleted(&'a Spans),
+    /// Their volume was lost with them. They had their places until this time at
+    /// least.
+    Formatted(Option<SystemTime>),
+    /// They are not lost: a file of today has their volume in it, as the image of
+    /// a disk does. What is in there is found all the same.
+    Kept(Option<SystemTime>),
+}
+
+/// The files that volumes have lost, as far as the bytes bear them out.
+pub(super) struct Claims<'a> {
+    pub(super) images: Images<'a>,
+    /// What each of them is noted in.
+    inventory: &'a mut Inventory,
+    /// Bytes that files have today.
+    pub(super) today: Spans,
+    pub(super) made: Vec<Claim>,
+    /// Files with the name of an image that none begins where they are said to.
+    pub(super) unconfirmed: u64,
+}
+
+impl<'a> Claims<'a> {
+    pub(super) fn new(images: Images<'a>, inventory: &'a mut Inventory) -> Self {
+        Self {
+            images,
+            inventory,
+            today: Spans::default(),
+            made: Vec::new(),
+            unconfirmed: 0,
+        }
+    }
+
+    /// Adds the files that the volume `located` has lost. What one of today still
+    /// has is noted, by its place and by its name, and added when it lies in
+    /// pieces.
+    pub(super) fn add_volume<V: Read + Seek>(
+        &mut self,
+        view: &mut V,
+        located: &mut Located,
+        sweep: &Sweep,
+        folders: &mut Folders<'_>,
+        journaled: &mut u64,
+    ) {
+        let images = &mut self.images;
+        let starts = &images.starts.found;
+        let mut whole = |view: &mut V, extents: &[ByteRange]| images.at(view, extents)?.whole;
+        let files = located.recover_deleted(view, sweep, starts, &mut whole, folders, journaled);
+        match located.volume.origin {
+            Origin::Current => self.today.unite(files.in_use),
+            Origin::Residual => located.in_use = files.in_use,
+        }
+        // What was made last on a volume says how long it was in use, and for
+        // that long it had the files it still had in the end.
+        let known = files.existing.iter().chain(&files.deleted);
+        let last = known.filter_map(|file| file.timestamps.created).max();
+        let cluster = located.volume.allocation_bytes;
+        let fate = match located.anchor {
+            Some(anchor) if self.today.has(anchor.get()) => Fate::Kept(last),
+            _ => Fate::Formatted(last),
+        };
+        self.add(view, files.deleted, cluster, Fate::Deleted(&located.in_use));
+        if located.volume.origin == Origin::Residual {
+            self.add(view, files.existing, cluster, fate);
+            return;
+        }
+        for file in files.existing {
+            self.inventory.note_today(&file);
+            self.add_in_pieces(view, file);
+        }
+    }
+
+    /// Adds a file that a volume of today has in pieces, when it is an image and
+    /// all of it is there. One that is in a single piece is found without its
+    /// volume.
+    fn add_in_pieces<V: Read + Seek>(&mut self, view: &mut V, file: KnownFile) {
+        let [first, _, ..] = file.extents[..] else {
+            return;
+        };
+        if !self.images.are_known_at(first.start) {
+            return;
+        }
+        let image = self.images.at(view, &file.extents);
+        if let Some(image) = image.filter(|image| image.len.is_some()) {
+            let last = None;
+            self.made.push(Claim { file, image, last });
+        }
+    }
+
+    /// Ends each claim, unless it is exact, before the first byte that is in
+    /// `others`.
+    pub(super) fn end_before(&mut self, others: &Spans) {
+        for claim in &mut self.made {
+            claim.end_before(others);
+        }
+    }
+
+    /// Notes each of `files`, and adds those that begin with an image, up to what
+    /// others have today or seem to have. `cluster` is the least that a file was
+    /// given.
+    ///
+    /// Metadata that survives a format can point anywhere. So the signature must
+    /// be there, and the assembled extents must pass the format's state machine,
+    /// as a carved candidate must: the strongest tier cannot be the least
+    /// checked one (`A-CONFIDENCE-HONEST`).
+    pub(super) fn add<V: Read + Seek>(
+        &mut self,
+        view: &mut V,
+        mut files: Vec<KnownFile>,
+        cluster: u64,
+        fate: Fate<'_>,
+    ) {
+        let (in_use, last) = match fate {
+            Fate::Deleted(in_use) => (Some(in_use), None),
+            Fate::Formatted(last) | Fate::Kept(last) => (None, last),
+        };
+        // A hard disk reads them sooner in its own order.
+        files.sort_by_key(|file| file.extents.first().copied());
+        for file in files {
+            let image = self.images.of(view, &file);
+            // Nobody looks for any more of them once the run was cancelled.
+            if image.is_none() && !self.images.goes_on() {
+                continue;
+            }
+            if !matches!(fate, Fate::Kept(_)) {
+                self.inventory.note(&file);
+            }
+            let Some(image) = image else {
+                self.unconfirmed += u64::from(is_named_image(&file));
+                continue;
+            };
+            let mut claim = Claim { file, image, last };
+            for others in in_use.into_iter().chain([&self.today]) {
+                claim.end_before(others);
+            }
+            if let Some(next) = self.images.next_file(&claim, cluster) {
+                claim.end_before(&Spans::from_iter([ByteRange::new(next, 1)]));
+            }
+            self.made.push(claim);
+        }
+    }
+}
+
+/// Whether the file has the name of an image that this tool recovers.
+fn is_named_image(file: &KnownFile) -> bool {
+    let name = file.name.as_deref();
+    name.is_some_and(|name| Format::of_name(name).is_some())
+}
+
+/// A file that is gone and whose bytes begin with an image.
+pub(super) struct Claim {
+    file: KnownFile,
     image: Image,
+    /// How long it had its place at least, when nobody deleted it.
+    last: Option<SystemTime>,
 }
 
 impl Claim {
@@ -335,24 +532,29 @@ impl Claim {
     }
 
     /// The greater it is, the later the file had its place. A place goes to the
-    /// next file when the one before is deleted, so what counts is when that
-    /// was. When the file was made only stands in for it: one that was moved
-    /// here from another disk keeps the time it was made there.
+    /// next file when the one before is deleted or its volume is lost, so what
+    /// counts is when that was. When the file was made only stands in for it:
+    /// one that was moved here from another disk keeps the time it was made
+    /// there.
     fn age(&self) -> (Option<SystemTime>, Timestamps, u64) {
         let times = self.file.timestamps;
-        (times.deleted, times, self.file.size)
+        (times.deleted.or(self.last), times, self.file.size)
     }
 
     /// Whole when all of the image is there. Some cameras append to their
     /// files, so what follows the image is no fault. Nor is it one that some of
     /// that is gone, which the size says. A file whose bytes are there and whose
     /// structure breaks is the partial recovery it is.
+    ///
+    /// Where the volume does not say how a file went on, the break shows that it
+    /// did not go on like that. So what lies behind is left out.
     fn into_finding(self) -> Finding {
-        let Self { file, image } = self;
+        let Self { file, image, .. } = self;
         let mut finding = Finding {
             declared_size: Some(file.size),
             timestamps: file.timestamps,
             name: file.name.map(String::into_boxed_str),
+            folder: file.folder,
             source_object: file.source_object,
             ..Finding::new(
                 image.format,
@@ -362,10 +564,26 @@ impl Claim {
             )
         };
         if image.len.is_none_or(|len| len > finding.length()) {
+            if finding.confidence < Confidence::JournalResidue {
+                finding.extents = beginning(&finding.extents, image.end).into();
+            }
             finding.confidence = Confidence::PartialOrThumbnail;
         }
         finding
     }
+}
+
+/// The first `len` bytes of what `extents` hold.
+fn beginning(extents: &[ByteRange], mut len: u64) -> Vec<ByteRange> {
+    let mut kept = Vec::with_capacity(extents.len());
+    for extent in extents {
+        let part = ByteRange::new(extent.start, extent.len.min(len));
+        len -= part.len;
+        if part.len > 0 {
+            kept.push(part);
+        }
+    }
+    kept
 }
 
 /// The findings that `claims` come to, and how many come to none.
@@ -374,7 +592,7 @@ impl Claim {
 /// holds what the last of them wrote. An exact one has its bytes, so any other
 /// ends before those. Of the others that begin at one byte only the last has
 /// what is there.
-fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
+pub(super) fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
     let exact = claims.iter().filter(|claim| claim.is_exact());
     let theirs: Spans = exact.flat_map(|claim| claim.file.extents.clone()).collect();
     let mut last = HashMap::new();
@@ -396,7 +614,7 @@ fn settle(mut claims: Vec<Claim>) -> (Vec<Finding>, u64) {
 }
 
 /// Where the images of the medium begin.
-struct Starts {
+pub(super) struct Starts {
     /// Those that the sweep found, ascending.
     found: Vec<ByteOffset>,
     /// Where it looked and kept all it found, but for the damage.
@@ -405,6 +623,11 @@ struct Starts {
 }
 
 impl Starts {
+    /// Whether the sweep found an image at `at`.
+    fn has(&self, at: ByteOffset) -> bool {
+        self.found.binary_search(&at).is_ok()
+    }
+
     /// Whether an image can begin at `at`. The sweep found one there, or could
     /// not tell.
     fn can_be_at(&self, at: ByteOffset) -> bool {
@@ -412,17 +635,15 @@ impl Starts {
         let was_searched = self
             .searched
             .is_some_and(|range| range.contains(signature) && !self.damage.overlaps(signature));
-        !was_searched || self.found.binary_search(&at).is_ok()
+        !was_searched || self.has(at)
     }
 }
 
-/// What the extents of the files of one volume hold.
+/// What the extents of files hold.
 ///
 /// It keeps the answers, so that a file its reader asked about is not decoded
 /// again to be confirmed.
-struct Images<'a> {
-    /// Bytes of a cluster, the least a file is given.
-    cluster: u64,
+pub(super) struct Images<'a> {
     starts: &'a Starts,
     /// Waits while the run is paused, and says whether it goes on.
     goes_on: &'a dyn Fn() -> bool,
@@ -432,7 +653,7 @@ struct Images<'a> {
 
 /// The image that some extents begin with.
 #[derive(Clone)]
-struct Image {
+pub(super) struct Image {
     format: Format,
     /// Its length, when all of it is there.
     len: Option<u64>,
@@ -442,13 +663,12 @@ struct Image {
     listed: Vec<u64>,
     /// Where the last of these ends, or it does itself when that is not all
     /// there. `None` when it is not either.
-    whole: Option<u64>,
+    pub(super) whole: Option<u64>,
 }
 
 impl<'a> Images<'a> {
-    fn new(volume: &Volume, starts: &'a Starts, goes_on: &'a dyn Fn() -> bool) -> Self {
+    pub(super) fn new(starts: &'a Starts, goes_on: &'a dyn Fn() -> bool) -> Self {
         Self {
-            cluster: volume.allocation_bytes,
             starts,
             goes_on,
             known: HashMap::new(),
@@ -456,43 +676,56 @@ impl<'a> Images<'a> {
         }
     }
 
-    /// Adds each of `files` that begins with an image to `claims`, up to what is
-    /// `in_use` by others or seems to be, and returns how many do not.
-    ///
-    /// Metadata that survives a format can point anywhere. So the signature must
-    /// be there, and the assembled extents must pass the format's state machine,
-    /// as a carved candidate must: the strongest tier cannot be the least
-    /// checked one (`A-CONFIDENCE-HONEST`).
-    fn confirm<V: Read + Seek>(
-        mut self,
-        view: &mut V,
-        files: Vec<DeletedFile>,
-        in_use: &Spans,
-        claims: &mut Vec<Claim>,
-    ) -> u64 {
-        let mut unconfirmed = 0;
-        for file in files {
-            let Some(image) = self.at(view, &file.extents) else {
-                // Nobody looked for it when the run was cancelled before.
-                unconfirmed += u64::from((self.goes_on)());
-                continue;
+    /// Waits while the run is paused, and says whether it goes on.
+    pub(super) fn goes_on(&self) -> bool {
+        (self.goes_on)()
+    }
+
+    /// Takes in images that were `carved` whole, so that none is read again.
+    pub(super) fn know(&mut self, carved: Vec<&Finding>) {
+        for finding in carved {
+            let len = finding.length();
+            let image = Image {
+                format: finding.format,
+                len: Some(len),
+                end: len,
+                listed: Vec::new(),
+                whole: Some(len),
             };
-            let mut claim = Claim { file, image };
-            claim.end_before(in_use);
-            if let Some(next) = self.next_file(&claim) {
-                claim.end_before(&Spans::from_iter([ByteRange::new(next, 1)]));
-            }
-            claims.push(claim);
+            self.known.insert(finding.extents.to_vec(), Some(image));
         }
-        unconfirmed
+    }
+
+    /// Whether the sweep found an image at `at`.
+    pub(super) fn are_known_at(&self, at: ByteOffset) -> bool {
+        self.starts.has(at)
+    }
+
+    /// Whether an image can begin at `at`.
+    pub(super) fn can_be_at(&self, at: ByteOffset) -> bool {
+        self.starts.can_be_at(at)
+    }
+
+    /// The image that `file` begins with, if it does with one.
+    ///
+    /// Where the sweep could not tell, only the name of a file can say that it
+    /// is worth to go there. A system has hundreds of thousands of others.
+    fn of<V: Read + Seek>(&mut self, view: &mut V, file: &KnownFile) -> Option<Image> {
+        let first = file.extents.first()?.start;
+        let is_worth_it = file.name.is_none() || is_named_image(file) || self.starts.has(first);
+        if is_worth_it {
+            self.at(view, &file.extents)
+        } else {
+            None
+        }
     }
 
     /// Where in the extents of `claim` a file begins that left no metadata.
     ///
-    /// An image that begins on a cluster, behind the one of the claim, is the
+    /// An image that begins on a `cluster`, behind the one of the claim, is the
     /// first of another file. Cameras append images to their files as well, but
     /// list them in the first.
-    fn next_file(&self, claim: &Claim) -> Option<ByteOffset> {
+    fn next_file(&self, claim: &Claim, cluster: u64) -> Option<ByteOffset> {
         let starts = &self.starts.found;
         let mut before = 0_u64;
         for extent in &claim.file.extents {
@@ -502,8 +735,8 @@ impl<'a> Images<'a> {
             for &start in &starts[first..after] {
                 let within = start.get() - extent.start.get();
                 let at = before.saturating_add(within);
-                let is_behind = at > 0 && at.saturating_add(self.cluster) > claim.image.end;
-                let is_first = within.is_multiple_of(self.cluster) && is_behind;
+                let is_behind = at > 0 && at.saturating_add(cluster) > claim.image.end;
+                let is_first = within.is_multiple_of(cluster) && is_behind;
                 if is_first && !claim.image.listed.contains(&at) {
                     return Some(start);
                 }
@@ -515,11 +748,20 @@ impl<'a> Images<'a> {
 
     /// The image that `extents` begin with, if they do with one. A run that was
     /// cancelled looks no further than what it knows.
-    fn at<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
+    pub(super) fn at<V: Read + Seek>(
+        &mut self,
+        view: &mut V,
+        extents: &[ByteRange],
+    ) -> Option<Image> {
+        // Most files are no picture, and there can be hundreds of thousands of
+        // them. A hard disk needs about ten milliseconds to go to each.
+        if !self.starts.can_be_at(extents.first()?.start) {
+            return None;
+        }
         if let Some(image) = self.known.get(extents) {
             return image.clone();
         }
-        if !(self.goes_on)() {
+        if !self.goes_on() {
             return None;
         }
         let image = self.look(view, extents);
@@ -529,11 +771,6 @@ impl<'a> Images<'a> {
 
     fn look<V: Read + Seek>(&mut self, view: &mut V, extents: &[ByteRange]) -> Option<Image> {
         let start = extents.first()?.start;
-        // Most deleted files are no picture, and there can be a hundred thousand
-        // of them. A hard disk needs about ten milliseconds to go to each.
-        if !self.starts.can_be_at(start) {
-            return None;
-        }
         let mut prefix = [0_u8; carve::MAX_SIGNATURE_BYTES];
         read_exact_at(view, start.get(), &mut prefix).ok()?;
         let format = carve::identify(&prefix)?;
@@ -541,11 +778,13 @@ impl<'a> Images<'a> {
         let scratch = &mut self.scratch;
         let mut bytes = Assembled::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
-        let verdict = carve::validate(format, &mut bytes, start, limit, scratch);
+        let sound = self.starts.damage.before(extents);
+        let sound = sound.iter().map(|extent| extent.len).sum();
+        let (verdict, _) = judge(format, &mut bytes, start, limit, sound, scratch);
         let (len, end) = match verdict {
-            Ok(Verdict::Whole(length)) => (Some(length), length),
-            Ok(Verdict::Broken(broken)) => (None, broken.decoded_end.get()),
-            Ok(Verdict::Nothing) | Err(_) => (None, 0),
+            Verdict::Whole(length) => (Some(length), length),
+            Verdict::Broken(broken) => (None, broken.decoded_end.get()),
+            Verdict::Nothing => (None, 0),
         };
         let mut image = Image {
             format,

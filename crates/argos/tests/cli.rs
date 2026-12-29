@@ -10,10 +10,11 @@ use std::process::{Command, Output, Stdio};
 
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
-    Disk, Jpeg, fragmented, icon_png, photo_jpeg, photo_jpeg_with_restarts, png, truncated,
+    Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png, truncated,
 };
+use argos_engine::fixture::volumes::{NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_indx, ntfs_name};
 use argos_engine::triage::RULES_VERSION;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// A folder for one test, with the image of a medium in it.
@@ -205,7 +206,7 @@ fn a_scan_that_cannot_be_right_is_refused_before_it_creates_anything() {
         &["--range", "notarange"],
         &["--range", "10..abc"],
         &["--carve-only", "--metadata-only"],
-        // The sweep that needs the reference comes after a scan of hours.
+        // What a reference is for comes after a sweep of hours.
         &["--reference", drawing.to_str().expect("a name in UTF-8")],
     ] {
         refusal(case.scan("out").args(settings));
@@ -236,6 +237,24 @@ fn a_scan_that_fails_on_the_way_says_why_and_leaves_a_manifest() {
     assert!(!case.at("out/000000.jpg").exists(), "a part of a picture");
 }
 
+/// Whoever reads that no picture came back would give up a disk that still has
+/// one.
+#[test]
+fn a_scan_that_reaches_a_limit_says_which() {
+    // A worker keeps four thousand of them.
+    let anchors = NtfsVolume::new(1 << 20).into_bytes()[..512].repeat(5_000);
+    let case = Case::of(Disk::filled(4 << 20).with(0, &anchors));
+
+    let (printed, _) = run(case.scan("out").args(["--jobs", "1"]));
+
+    let capped = printed.lines().find(|line| line.starts_with("capped"));
+    let says_what = capped.is_some_and(|line| line.contains("records of file systems"));
+    assert!(says_what, "{printed}");
+    let manifest = manifest_of(&case.at("out"));
+    let reached = &manifest["coverage"]["ceilings"];
+    assert_eq!(*reached, json!(["metadata cap"]));
+}
+
 /// The writing of the manifest is the last stretch of a run of hours, and one
 /// that says nothing looks like a run that has stopped.
 #[test]
@@ -259,14 +278,84 @@ fn acquire_copies_a_medium_and_the_copy_scans_to_the_same_images() {
     let photograph = Jpeg::new().build();
     let case = Case::of(Disk::filled(512 * 1024).with(20_000, &photograph));
     let copy = case.at("copy.img");
+    let acquire = || run(argos("acquire").arg(case.image()).arg("--to").arg(&copy)).0;
+    let digest = |printed: &str| {
+        let line = printed.lines().find(|line| line.starts_with("sha256"));
+        line.expect("the digest of the copy").to_owned()
+    };
 
-    run(argos("acquire").arg(case.image()).arg("--to").arg(&copy));
+    let first = acquire();
+    assert_eq!(read(&copy), read(case.image()));
+    // The same command again goes on with it, and finds nothing left to read.
+    let again = acquire();
+    assert!(again.contains("read by an earlier copy"), "{again}");
+    assert_eq!(digest(&again), digest(&first));
     assert_eq!(read(&copy), read(case.image()));
 
     let mut scan = argos("scan");
     scan.arg(&copy).arg("--out").arg(case.at("out"));
-    run(scan.args(["--min-long-side", "0"]));
+    let (printed, _) = run(scan.args(["--min-long-side", "0"]));
     assert_eq!(read(case.at("out/000000.jpg")), photograph);
+    assert!(!printed.contains("warning"), "{printed}");
+}
+
+/// Whatever stands in an image where its medium was not read is no data. The
+/// map of the copy is the only thing that says where that is.
+#[test]
+fn what_a_copy_did_not_read_is_damage_to_a_scan_of_its_image() {
+    let photograph = photo_jpeg(320, 240, 0x5EED_0001);
+    let case = Case::of(Disk::filled(1 << 20).with(3 << 16, &photograph));
+    // The copy ended in front of the last quarter, and a stretch right behind
+    // the first sectors of the photograph did not read.
+    let map = "# Mapfile. Created by GNU ddrescue version 1.30\n\
+               0xC0000 ? 1\n\
+               0x00000 0x31000 +\n\
+               0x31000 0x01000 -\n\
+               0x32000 0x8E000 +\n\
+               0xC0000 0x40000 ?\n";
+    let named = case.at("saved.txt");
+    std::fs::write(&named, map).expect("room for a map");
+    let unreadable = |session: &str| {
+        let manifest = manifest_of(&case.at(session));
+        let ranges = manifest["unreadable"].as_array().expect("a list").clone();
+        let is_whole = |artifact: &Value| artifact["confidence"] == "contiguous-carve";
+        let whole = artifacts(&manifest)
+            .iter()
+            .filter(|artifact| is_whole(artifact));
+        (whole.count(), ranges)
+    };
+
+    // Nothing says of an image by itself that parts of it were never read.
+    run(&mut case.scan("trusting"));
+    assert_eq!(unreadable("trusting"), (1, vec![]));
+
+    // One that is named, and then the one that lies beside the image.
+    let mut scan = case.scan("named");
+    let (told, _) = run(scan.arg("--map").arg(&named));
+    std::fs::rename(&named, case.at("medium.map")).expect("the map lies beside the image");
+    let (beside, _) = run(&mut case.scan("beside"));
+    for (session, printed) in [("named", told), ("beside", beside)] {
+        let (whole, ranges) = unreadable(session);
+        assert_eq!(whole, 0, "{session}: it would hold what nobody read");
+        let hole = json!({ "offset": 0x3_1000, "length": 0x1000 });
+        let rest = json!({ "offset": 0xC_0000, "length": 0x4_0000 });
+        assert_eq!(ranges, [hole, rest], "{session}");
+        assert!(
+            printed.contains("266240 bytes of this image were never read"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("`argos acquire` goes on with it"),
+            "{printed}"
+        );
+    }
+
+    // The map of another medium says nothing of this one.
+    let other = case.at("other.map");
+    std::fs::write(&other, "# Mapfile.\n0 + 1\n0 0x200000 +\n").expect("room for a map");
+    let mut scan = case.scan("refused");
+    let (_, why) = refusal(scan.arg("--map").arg(&other));
+    assert!(why.contains("does not go with the image"), "{why}");
 }
 
 /// The earlier copy may be all that is left of a medium.
@@ -467,35 +556,167 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
     };
     refusal(&mut again(&first));
 
+    // An earlier version did not say where the data of photographs is left.
+    let old = case.at("old");
+    std::fs::create_dir(&old).expect("a folder");
+    let mut without = manifest.clone();
+    let fields = without.as_object_mut().expect("an object");
+    let left = fields.remove("leftovers").expect("where to look");
+    assert_ne!(left.as_array().map(Vec::len), Some(0));
+    std::fs::write(old.join("manifest.json"), without.to_string()).expect("room");
+    let mut from_old = argos("reassemble");
+    from_old.arg("--from").arg(&old).arg(case.image());
+    from_old.arg("--out").arg(case.at("from-old"));
+    run(from_old.args(["--min-long-side", "0"]));
+    assert_eq!(read(case.at("from-old/000000.jpg")), photograph);
+
     let second = case.at("second");
     run(&mut again(&second));
     assert_eq!(read(second.join("000000.jpg")), photograph);
+
+    // What came back is not looked for again.
+    let mut third = argos("reassemble");
+    third.arg("--from").arg(&second).arg(case.image());
+    third.arg("--out").arg(case.at("third"));
+    run(third.args(["--min-long-side", "0"]));
+    let third = manifest_of(&case.at("third"));
+    assert_eq!(artifacts(&third).len(), 0);
+    assert_eq!(third["coverage"]["reassembly_attempted"], 0);
+    assert_eq!(third["coverage"]["reassembly_skipped_known"], 1);
+
     let manifest = manifest_of(&second);
     assert_eq!(manifest["coverage"]["bytes_swept"], 0);
+    assert_eq!(manifest["coverage"]["balance"], Value::Null);
     let record = &artifacts(&manifest)[0];
     assert_eq!(record["confidence"], "reassembled");
     assert_eq!(record["extents"].as_array().map(Vec::len), Some(2));
 }
 
-/// During a scan or without one, and never among the files the medium held.
+/// Two shots of a scene that were written in turns lie so that the middle two of
+/// their four pieces are an image to every decoder. A scan that searched for
+/// nothing has them as that, and says that its pixels are torn.
 #[test]
-fn a_photograph_lends_its_header_to_a_fragment_that_lost_its_own() {
-    let photograph = photo_jpeg_with_restarts(1024, 768, 0x6E4F, 2);
-    let fragment = &photograph[photograph.len() / 2..];
-    let case = Case::of(Disk::noisy(4 << 20, 0x6E50).with(1 << 20, fragment));
+fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
+    let shots = [(0, 0), (2, 0)].map(|moved| {
+        Camera::PHONE.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000, moved)
+    });
+    let held = 33 * BLOCK;
+    let [(first, rest), (second, last)] = shots.each_ref().map(|shot| shot.split_at(held));
+    let glued = [second, rest].concat();
+    let (begins, at) = (4 * BLOCK, 4 * BLOCK + held);
+    let behind = (at + glued.len()).next_multiple_of(BLOCK);
+    let alone = Disk::noisy(200 * BLOCK, 0x5EED_0010).with(at, &glued);
+    let in_turns = alone.clone().with(begins, first).with(behind, last);
+
+    let found_later = |disk: Disk| {
+        let case = Case::of(disk);
+        run(case.scan("first").arg("--no-reassemble"));
+        let manifest = manifest_of(&case.at("first"));
+        let whole = artifacts(&manifest).iter();
+        let whole = whole.filter(|found| found["confidence"] == "contiguous-carve");
+        let lengths: Vec<_> = whole.map(|found| found["length"].as_u64()).collect();
+        assert_eq!(lengths, [Some(glued.len() as u64)]);
+
+        let mut again = argos("reassemble");
+        again.arg("--from").arg(case.at("first")).arg(case.image());
+        again.arg("--out").arg(case.at("second"));
+        run(again.args(["--min-long-side", "0"]));
+        let found = manifest_of(&case.at("second"));
+        let names = artifacts(&found).iter().map(|found| found["name"].clone());
+        let names = names.map(|name| name.as_str().expect("it is written").to_owned());
+        let images = names.map(|name| read(case.at("second").join(name)));
+        images.collect::<Vec<_>>()
+    };
+    let mut apart = found_later(in_turns);
+    apart.sort_by_key(|image| *image == shots[1]);
+    assert!(apart == shots, "both of them and nothing else");
+    // Where nothing else goes on, the first session has all there is.
+    assert_eq!(found_later(alone).len(), 0);
+}
+
+/// The scan knew the name of the photograph and had none for these pieces, and
+/// the search that puts them together reads no file system.
+#[test]
+fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
+    // An index has it as written at 12:26:40 in UTC.
+    let photograph = Camera::COMPACT.picture(640, 480, "2019:08:11 09:26:35", 0x5E56);
+    let listed = ntfs_name("beach.jpg", NTFS_CREATED, photograph.len() as u64);
+    let pieces = [8 * BLOCK, 60 * BLOCK];
+    let layout = fragmented(512 * BLOCK, &photograph, &pieces, BLOCK);
+    let case = Case::of(
+        Disk::filled(layout.disk.len())
+            .with(0, &layout.disk)
+            .with(200 * BLOCK, &ntfs_indx(&[(900, listed)], &[])),
+    );
+
+    run(&mut case.scan_above("4000", "first"));
+    let first = manifest_of(&case.at("first"));
+    let lost = first["lost_files"].as_array().expect("a list");
+    assert_eq!(lost.len(), 1);
+    assert!(
+        artifacts(&first)
+            .iter()
+            .all(|found| found.get("probable_file").is_none())
+    );
+
+    let mut again = argos("reassemble");
+    again.arg("--from").arg(case.at("first")).arg(case.image());
+    again.arg("--out").arg(case.at("second"));
+    run(again.args(["--min-long-side", "0"]));
+
+    let second = manifest_of(&case.at("second"));
+    let [found] = artifacts(&second) else {
+        panic!("one photograph, not {second}");
+    };
+    assert_eq!(found["probable_file"], lost[0]);
+    assert_eq!(found["probable_file"]["name"], "beach.jpg");
+    assert_eq!(
+        found.get("recovered_name"),
+        None,
+        "nothing says so for sure"
+    );
+    assert_eq!(second.get("lost_files"), None);
+
+    let (printed, _) = run(argos("report").arg(case.at("second")));
+    assert!(printed.contains("  probably /beach.jpg"), "{printed}");
+}
+
+/// During a scan, or later for what one has left without it, and again for what one has
+/// shown: that can still be a piece of something. Each says what the picture is and that its
+/// header is of no image on the medium.
+#[test]
+fn a_photograph_lends_its_header_to_a_piece_that_lost_its_own() {
+    let [lost, kept] = [0x6E4F, 0x6E50]
+        .map(|seed| Camera::UNCOMMON.picture(1024, 768, "2008:07:12 15:30:00", seed));
+    let case = Case::of(Disk::noisy(4 << 20, 0x6E51).with(1 << 20, &lost[5 * BLOCK..]));
     let reference = case.at("reference.jpg");
-    std::fs::write(&reference, &photograph).expect("room for a reference");
+    std::fs::write(&reference, &kept).expect("room for a reference");
 
-    run(case.scan("scan").arg("--reference").arg(&reference));
-    let mut graft = argos("graft");
-    graft.arg(case.image()).arg("--reference").arg(&reference);
-    let (printed, _) = run(graft.arg("--out").arg(case.at("alone")));
+    run(&mut case.scan("without"));
+    assert_eq!(artifacts(&manifest_of(&case.at("without"))).len(), 0);
+    run(case.scan("during").arg("--reference").arg(&reference));
+    for (from, to) in [("without", "later"), ("during", "again")] {
+        let mut search = argos("reassemble");
+        search.arg("--from").arg(case.at(from)).arg(case.image());
+        search.arg("--out").arg(case.at(to));
+        search.args(["--min-long-side", "0"]);
+        let (printed, _) = run(search.arg("--reference").arg(&reference));
+        let line = printed.lines().find(|line| line.starts_with("grafted"));
+        assert!(line.is_some_and(|line| line.contains(" 1 ")), "{printed}");
+    }
 
-    let pictures = contents(&case.at("alone"));
-    assert!(!pictures.is_empty(), "{printed}");
-    assert_eq!(contents(&case.at("scan/grafted")), pictures);
-    assert_eq!(artifacts(&manifest_of(&case.at("scan"))).len(), 0);
-    assert!(printed.contains("not files the medium held"), "{printed}");
+    let [during, later, again] = ["during", "later", "again"].map(|name| {
+        let manifest = manifest_of(&case.at(name));
+        let [piece] = artifacts(&manifest) else {
+            panic!("{name}: one picture, not {manifest}");
+        };
+        assert_eq!(piece["confidence"], "grafted", "{name}");
+        assert_eq!(piece["rests"].as_array().map(Vec::len), Some(1), "{name}");
+        assert_eq!(piece.get("header_of"), None, "{name}");
+        assert_eq!(manifest["coverage"]["grafted"], 1, "{name}");
+        read(case.at(name).join("000000.jpg"))
+    });
+    assert!(later == during && again == during, "one picture each time");
 }
 
 #[test]
@@ -512,6 +733,156 @@ fn report_reads_back_every_artifact_the_scan_recorded() {
     ] {
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
+}
+
+/// A disk that was written over would pass for one that never held anything.
+#[test]
+fn what_did_not_come_back_is_reported_by_folder() {
+    let mut volume = NtfsVolume::new(1 << 20);
+    volume.add(NtfsRecord::deleted("party.jpg").stream("", &[(40, 3)], 9000));
+    let case = Case::of(Disk::filled(2 << 20).with(0, &volume.into_bytes()));
+
+    let (summed_up, _) = run(&mut case.scan("out"));
+    let session = case.at("out");
+    let (reported, _) = run(argos("report").arg(&session));
+    let (listed, _) = run(argos("report").arg(&session).arg("--lost"));
+    let (all, _) = run(argos("report").arg(&session).args(["--lost", "--all"]));
+
+    for (printed, says_how) in [
+        (&summed_up, "`argos report --lost`"),
+        (&reported, "`--lost`"),
+    ] {
+        let line = printed.lines().find(|line| line.starts_with("lost"));
+        let line = line.unwrap_or_else(|| panic!("nothing is lost in:\n{printed}"));
+        assert!(line.contains(" 1 pictures and films"), "{line}");
+        assert!(line.contains(says_how), "{line}");
+    }
+    let folder = "       1 file      8.7 KiB  2019-08-11                /";
+    assert!(listed.lines().any(|line| line == folder), "{listed}");
+    assert!(!listed.contains("party.jpg"), "{listed}");
+    assert!(all.lines().any(|line| line == folder), "{all}");
+    let file = "                   8.7 KiB  2019-08-11                  party.jpg";
+    assert!(all.lines().any(|line| line == file), "{all}");
+}
+
+#[test]
+fn what_did_not_come_back_is_listed_the_most_bytes_first() {
+    let (_case, session) = scanned(&[]);
+    let (printed, _) = run(argos("report").arg(&session).arg("--lost"));
+    assert!(
+        printed.contains("no file system that this run read"),
+        "{printed}"
+    );
+
+    // One folder more than are shown. The names are as a medium can have them.
+    let file = |folder: &str, name: &str, size: u64, modified: i64| json!({ "folder": folder, "name": name, "size": size, "modified_unix": modified });
+    let mut lost: Vec<Value> = (0..37)
+        .map(|index| file(&format!("/{index}"), "a.jpg", 1000 + index, 0))
+        .collect();
+    lost.extend([
+        file("/", "small.jpg", 1, 0),
+        file("2008/Natal", "a.jpg", 5 << 20, 1_230_076_800),
+        file("2008/Natal", "b.jpg", 5 << 20, 1_230_336_000),
+        file(
+            "/\u{1B}[2J",
+            "a\u{202E}gpj.exe",
+            u64::MAX,
+            i64::from(i32::MIN),
+        ),
+        json!({ "name": "c.jpg", "size": 1 << 20, "created_unix": 0, "deleted_unix": 86_400 }),
+        json!({ "size": 1 << 20, "record_at": 512 }),
+    ]);
+    let mut manifest = manifest_of(&session);
+    manifest["lost_files"] = lost.into();
+    manifest["coverage"]["ceilings"] = json!(["metadata cap", "detection cap"]);
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+    let listed = |settings: &[&str]| {
+        let (printed, _) = run(argos("report").arg(&session).arg("--lost").args(settings));
+        assert!(printed.contains("metadata cap reached"), "{printed}");
+        assert!(!printed.contains("detection cap"), "{printed}");
+        let is_shown = |letter: char| letter == '\n' || !letter.is_control();
+        assert!(printed.chars().all(is_shown), "{printed:?}");
+        let lines = printed.lines().map(str::trim_start);
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let printed = listed(&[]);
+    let ceiling = printed.iter().position(|line| line.starts_with("ceiling"));
+    let first = ceiling.expect("the limit is said first") + 1;
+    let end = printed.len() - 2;
+    let folders = &printed[first..end];
+    assert_eq!(folders.len(), 40);
+    assert_eq!(
+        folders[..4],
+        [
+            "1 file   16777215.9 TiB  1901-12-13                /\u{FFFD}[2J",
+            "2 files    10.0 MiB  2008-12-24 to 2008-12-27  …/2008/Natal",
+            "2 files     2.0 MiB  1970-01-01                (folder unknown)",
+            "1 file      1.0 KiB  1970-01-01                /36",
+        ]
+    );
+    assert_eq!(printed[end], "… and 1 more in 1 other folders");
+
+    let printed = listed(&["--all"]);
+    for line in [
+        "5.0 MiB  2008-12-27                  b.jpg",
+        "16777215.9 TiB  1901-12-13                  a\u{FFFD}gpj.exe",
+        "1.0 MiB  1970-01-01                  c.jpg  deleted 1970-01-02",
+        "1.0 MiB  undated                     (name unknown)",
+        "1 bytes  1970-01-01                  small.jpg",
+    ] {
+        assert!(
+            printed.iter().any(|one| one == line),
+            "no {line:?} in {printed:#?}"
+        );
+    }
+}
+
+/// What a disk was formatted with and when says between which two formats a
+/// picture was lost.
+#[test]
+fn report_says_when_each_volume_was_formatted() {
+    let (_case, session) = scanned(&[]);
+    let mut manifest = manifest_of(&session);
+    manifest["volumes"] = json!([
+        { "kind": "ext4", "origin": "current", "offset": 1 << 20, "length": 500_000_000_000_u64,
+          "allocation_bytes": 4096, "formatted_unix": 1_577_880_000 },
+        { "kind": "ntfs", "origin": "residual", "offset": 1 << 20, "length": 400_000_000_000_u64,
+          "allocation_bytes": 4096, "formatted_unix": 1_230_076_800 },
+        { "kind": "fat32", "origin": "residual", "offset": 1 << 20, "length": 300_000_000_000_u64,
+          "allocation_bytes": 32_768 },
+    ]);
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+
+    let (printed, _) = run(argos("report").arg(&session));
+
+    for line in [
+        "ext4   current  at 1048576, 500000000000 bytes, 4096 per allocation unit, formatted 2020-01-01",
+        "ntfs   residual at 1048576, 400000000000 bytes, 4096 per allocation unit, formatted 2008-12-24",
+        "fat32  residual at 1048576, 300000000000 bytes, 32768 per allocation unit",
+    ] {
+        let is_there = printed.lines().any(|printed| printed.trim() == line);
+        assert!(is_there, "no {line:?} in:\n{printed}");
+    }
+}
+
+/// A photograph is told by the folder it was in and the day it went, long before
+/// anybody opens it.
+#[test]
+fn report_says_what_a_file_was_called_and_when_it_was_deleted() {
+    let (_case, session) = scanned(&[]);
+    let mut manifest = manifest_of(&session);
+    let record = &mut manifest["artifacts"][0];
+    record["recovered_folder"] = "/Trips/2008".into();
+    record["recovered_name"] = "beach\u{7}.jpg".into();
+    record["deleted_unix"] = 1_230_076_800.into();
+    record["taken"] = "2008\u{1B}".into();
+    std::fs::write(session.join("manifest.json"), manifest.to_string()).expect("write it");
+
+    let (printed, _) = run(argos("report").arg(&session));
+
+    let expected = "taken 2008\u{FFFD}  was /Trips/2008/beach\u{FFFD}.jpg  deleted 2008-12-24";
+    assert!(printed.contains(expected), "{printed}");
 }
 
 #[test]
@@ -590,6 +961,76 @@ fn export_refuses_an_artifact_whose_bytes_changed_since_the_scan() {
     // One damaged file does not deny the others.
     assert!(to.join("000001.png").is_file());
     assert_eq!(artifacts(&manifest_of(&to)).len(), 1);
+}
+
+/// A camera and the days of its pictures lead to those of one year, among hundreds of
+/// thousands of others.
+#[test]
+fn a_report_goes_by_camera_and_by_date() {
+    let mut place = 0;
+    let mut disk = Disk::filled(1 << 20);
+    for (make, model, taken) in [
+        ("NIKON CORPORATION", "NIKON D80", "2009:07:14 16:31:40"),
+        ("SONY", "DSC-W55", "2008:12:24 21:00:00"),
+        ("NIKON CORPORATION", "NIKON D80", "2008:02:01 10:00:00"),
+        ("NIKON CORPORATION", "NIKON D80", "2009:07:14 16:22:05"),
+    ] {
+        place += 200_000;
+        let image = Jpeg::new()
+            .with_capture(make, model, taken, (3872, 2592))
+            .with_entropy_bytes(3000 + place / 1000);
+        disk = disk.with(place, &image.build());
+    }
+    let case = Case::of(disk.with(100_000, &Jpeg::new().build()));
+    run(&mut case.scan("out"));
+    let report = |settings: &[&str]| {
+        let (printed, _) = run(argos("report").arg(case.at("out")).args(settings));
+        let first = printed.lines().position(|line| line.starts_with("cameras"));
+        let lines = printed
+            .lines()
+            .skip(first.expect("a line with the cameras"));
+        let lines: Vec<String> = lines.map(str::to_owned).collect();
+        (printed, lines)
+    };
+
+    let (printed, lines) = report(&[]);
+    assert!(printed.contains("recorded  5 artifacts"), "{printed}");
+    assert!(lines[0].starts_with("cameras   2 took 4 of the pictures"));
+    assert_eq!(
+        lines[1..3],
+        [
+            "             3  2008:02:01 to 2009:07:14  NIKON D80",
+            "             1  2008:12:24                SONY DSC-W55",
+        ]
+    );
+    let taken = |line: &String| Some(line.split_once("taken ")?.1.get(..19)?.to_owned());
+    let listed: Vec<String> = lines[3..].iter().filter_map(taken).collect();
+    assert_eq!(
+        listed,
+        [
+            "2008:02:01 10:00:00",
+            "2009:07:14 16:22:05",
+            "2009:07:14 16:31:40",
+            "2008:12:24 21:00:00",
+        ]
+    );
+    assert_eq!(lines.len(), 8, "{printed}");
+
+    let (printed, lines) = report(&["--taken-from", "2008", "--taken-until", "2008"]);
+    assert!(
+        printed.contains("chosen    2 of the 5 artifacts"),
+        "{printed}"
+    );
+    assert!(!printed.contains("recorded  "), "{printed}");
+    assert_eq!(lines.len(), 5, "{printed}");
+    let (printed, lines) = report(&["--camera", "sony"]);
+    assert_eq!(lines.len(), 3, "{printed}");
+
+    refusal(
+        argos("report")
+            .arg(case.at("out"))
+            .args(["--lost", "--camera", "sony"]),
+    );
 }
 
 /// Anybody can edit a manifest, and a session can come from somebody else.

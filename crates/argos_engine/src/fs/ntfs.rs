@@ -1,11 +1,13 @@
-//! NTFS: deleted files from the `$MFT`, from orphaned records, from directory
-//! index slack and from the change journal.
+//! NTFS: files that are gone, from the `$MFT`, from orphaned records, from
+//! directory index slack and from the change journal.
 //!
 //! The `$MFT` of a volume that still describes itself yields every record
-//! marked deleted. A record outlives the volume it belonged to, so the surface
-//! of a re-formatted disk yields **orphaned** ones as well. A directory index
-//! keeps the names of entries it removed, and the change journal keeps when
-//! each file was deleted; neither says where any content lay.
+//! marked deleted. A format marks none: it writes a new table over the first
+//! records of the old one and leaves the rest. So what the table of a residual
+//! volume has is all lost, marked or not, and so is what **orphaned** records
+//! describe, which are in no table any more. A directory index keeps the names
+//! of entries it removed, and the change journal keeps when each file was
+//! deleted; neither says where any content lay.
 //!
 //! A compressed file comes back up to where the compression begins. A list of
 //! attributes that outgrew its own record is not read, so of a file in some
@@ -15,21 +17,22 @@
 //! file records, update sequences, run lists, `INDX` buffers and
 //! `USN_RECORD_V2`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::iter;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DeletedFile, Files, FsKind, Pieces, SECTOR, Volume, array, each_once, read_at, read_pieces,
-    u16_le, u32_le, u64_le, utf16le_name,
+    Files, FsKind, KnownFile, Layout, MAX_FILES, MAX_HELD, Paths, Pieces, SECTOR, Volume, append,
+    array, each_once, is_picture, keep, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, unix_seconds};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, unix_seconds};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -56,8 +59,21 @@ const ATTRIBUTE_LIST_ENTRY_BYTES: usize = 26;
 /// Name of the stream that is a file's content.
 const CONTENT: &str = "";
 
-/// Number of the record of the `$MFT` itself.
+/// Numbers of the record of the `$MFT` itself, of that of the folder which all
+/// others are in, of that of the file that keeps the bad clusters, and of the
+/// first that is not one of the files the system keeps for itself.
 const TABLE_RECORD: u64 = 0;
+const ROOT_RECORD: u64 = 5;
+const BAD_CLUSTERS_RECORD: u64 = 8;
+const FIRST_FILE: u64 = 24;
+
+/// Names of the first two files: the `$MFT` and the copy of its beginning.
+const TABLE_FILE: &str = "$MFT";
+const MIRROR_FILE: &str = "$MFTMirr";
+
+/// The stream of [`BAD_CLUSTERS_RECORD`] that is as long as the volume. Each
+/// cluster that is not bad is a hole in it.
+const BAD_CLUSTERS_STREAM: &str = "$Bad";
 
 /// The file whose stream [`JOURNAL_STREAM`] is the change journal.
 const JOURNAL_FILE: &str = "$UsnJrnl";
@@ -85,6 +101,22 @@ const MAX_RECORD_BYTES: u64 = 4096;
 /// Longest name of a file, in UTF-16 units.
 const MAX_NAME_CHARS: usize = 255;
 
+/// The bit of the attributes in a name that says it is a folder's.
+const ATTRIBUTE_FOLDER: u32 = 0x1000_0000;
+
+/// Bytes of a directory index buffer. Every Windows makes them of this size,
+/// whatever size its clusters have.
+const INDEX_BUFFER_BYTES: usize = 4096;
+
+/// Where such a buffer says how long its list of entries is, the second of four
+/// bytes from here. The list ends that many bytes behind this place.
+const INDEX_LIST_AT: usize = 24;
+
+/// Most places of a volume that are tried for a table without a boot sector
+/// (`A-BOUNDED-ALLOC`). A disk has had few volumes, and each is tried twice for
+/// every copy of the first record of its table.
+const MAX_TRIED: usize = 256;
+
 /// Most of a change journal that is read, from its end.
 ///
 /// Windows keeps tens of megabytes and trims the front. The newest entries,
@@ -95,22 +127,30 @@ const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 /// 1970-01-01.
 const UNIX_EPOCH_TICKS: i128 = 11_644_473_600 * 10_000_000;
 
+/// When a computer can have made a file, in seconds since 1970: from 1980, the
+/// first year that FAT can state, to 2100. Text and the marks of an index read as
+/// times from 1601 to 1710.
+const FILE_TIMES: Range<i64> = 315_532_800..4_102_444_800;
+
 /// An NTFS volume, as its boot sector and the first record of its `$MFT`
 /// describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ntfs {
-    /// Where the volume begins on the medium.
-    start: ByteOffset,
+    layout: Layout,
     /// Bytes of the sectors it counts, which the copy of its boot sector is
     /// not one of.
     bytes: u64,
-    cluster_bytes: u64,
     record_bytes: usize,
     /// First cluster of the `$MFT` and of `$MFTMirr`, which has a copy of its
     /// first records.
     tables: [u64; 2],
     /// Where the `$MFT` lies.
     mft: Vec<ByteRange>,
+    /// When the volume was formatted, which is when its `$MFT` was made. That
+    /// is known when the place of the table is.
+    formatted: Option<SystemTime>,
+    /// When the file of each record was made, once the table was read.
+    made: Vec<Option<SystemTime>>,
 }
 
 impl Ntfs {
@@ -130,22 +170,23 @@ impl Ntfs {
             count @ 0..=128 => cluster_bytes.checked_mul(count.into())?,
             power => two_to_minus(power)?,
         };
-        for (bytes, most) in [
-            (sector_bytes, 4096),
-            (cluster_bytes, MAX_CLUSTER_BYTES),
-            (record_bytes, MAX_RECORD_BYTES),
-        ] {
-            if !(SECTOR as u64..=most).contains(&bytes) || !bytes.is_power_of_two() {
-                return None;
-            }
+        let is_one = is_unit(sector_bytes, 4096)
+            && is_unit(cluster_bytes, MAX_CLUSTER_BYTES)
+            && is_unit(record_bytes, MAX_RECORD_BYTES);
+        if !is_one {
+            return None;
         }
         Some(Self {
-            start,
+            layout: Layout {
+                start,
+                cluster_bytes,
+            },
             bytes: u64_le(sector, 40)?.checked_mul(sector_bytes)?,
-            cluster_bytes,
             record_bytes: usize::try_from(record_bytes).ok()?,
             tables: [u64_le(sector, 48)?, u64_le(sector, 56)?],
             mft: Vec::new(),
+            formatted: None,
+            made: Vec::new(),
         })
     }
 
@@ -167,7 +208,10 @@ impl Ntfs {
         let first = Self::from_boot_sector(&sector, anchor)?;
         let start = anchor.get().checked_sub(first.bytes);
         let copy = start.map(|start| Self {
-            start: ByteOffset::new(start),
+            layout: Layout {
+                start: ByteOffset::new(start),
+                ..first.layout
+            },
             ..first.clone()
         });
         iter::once(first)
@@ -175,10 +219,102 @@ impl Ntfs {
             .find_map(|volume| volume.with_table(src))
     }
 
+    /// The volumes that have lost both of their boot sectors, by the first record
+    /// of their tables. `places` are where the sweep found such a record, and
+    /// `known` the volumes that still have a boot sector.
+    ///
+    /// The record says which cluster of its volume it is in and how large one
+    /// is, and so where the volume begins. But the mirror has a copy of it, and
+    /// the snapshots of a volume keep former blocks. So each is tried as the
+    /// first of the table and as that of the mirror, and counts when records of
+    /// files are where the table then has them. All that one format made have
+    /// one time. Of these the reading with most of such records is the volume,
+    /// and none is when one of `known` has that time.
+    pub fn from_tables<R: Read + Seek>(
+        src: &mut R,
+        places: &[ByteOffset],
+        known: &[&Self],
+    ) -> Vec<Self> {
+        let tables: Spans = known.iter().flat_map(|volume| volume.records()).collect();
+        let mut found: Vec<(usize, Self)> = Vec::new();
+        let mut left = MAX_TRIED;
+        for &at in places.iter().filter(|at| !tables.has(at.get())) {
+            let Some(first) = Self::from_first_records(src, at) else {
+                continue;
+            };
+            if known.iter().any(|known| first.is_of_format(known)) {
+                continue;
+            }
+            for table in first.tables {
+                let layout = Layout::of_cluster(table, first.layout.cluster_bytes, at);
+                let Some(layout) = layout.filter(|_| left > 0) else {
+                    continue;
+                };
+                left -= 1;
+                let volume = Self {
+                    layout,
+                    ..first.clone()
+                };
+                let Some(volume) = volume.with_table(src) else {
+                    continue;
+                };
+                let records = volume.count_records(src);
+                let mut others = found.iter_mut();
+                match others.find(|(_, other)| volume.is_of_format(other)) {
+                    Some(best) if best.0 < records => *best = (records, volume),
+                    None if records > 0 => found.push((records, volume)),
+                    _ => {}
+                }
+            }
+        }
+        let volumes = found.into_iter().map(|(_, volume)| volume);
+        let volumes = volumes.map(|volume| Self {
+            bytes: volume.measure(src),
+            ..volume
+        });
+        volumes.collect()
+    }
+
+    /// What the first two records of an `$MFT`, or a copy of them, say of their
+    /// volume when they lie at `at`. Where it begins is not among that.
+    fn from_first_records<R: Read + Seek>(src: &mut R, at: ByteOffset) -> Option<Self> {
+        let mut raw = Vec::new();
+        append(src, at.get(), 2 * MAX_RECORD_BYTES, &mut raw);
+        let record_bytes = record_len(&raw)?;
+        let mut records = raw
+            .chunks_mut(record_bytes)
+            .map(|record| Record::parse(record, at.get(), CONTENT));
+        let first = records.next()?.filter(Record::is_table)?;
+        let second = records.next()?;
+        let second = second.filter(|record| record.is_called(MIRROR_FILE));
+        let stated = first.cluster_bytes();
+        let table = first.first_cluster()?;
+        let mirror = second.as_ref().and_then(Record::first_cluster);
+        Some(Self {
+            layout: Layout {
+                start: at,
+                cluster_bytes: stated.or_else(|| second.as_ref()?.cluster_bytes())?,
+            },
+            bytes: 0,
+            record_bytes,
+            tables: [table, mirror.unwrap_or(table)],
+            mft: Vec::new(),
+            formatted: first.timestamps.created,
+            made: Vec::new(),
+        })
+    }
+
     /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
-        Volume::residual(FsKind::Ntfs, self.start, self.bytes, self.cluster_bytes)
+        let Layout {
+            start,
+            cluster_bytes,
+        } = self.layout;
+        Volume {
+            formatted: self.formatted,
+            ..Volume::residual(FsKind::Ntfs, start, self.bytes, cluster_bytes)
+        }
     }
 
     /// The volume with the place of its `$MFT`; `None` when no file record is
@@ -187,39 +323,78 @@ impl Ntfs {
     /// The place stays empty when neither says it. What the volume is laid out
     /// like is known all the same, and orphaned records can be resolved.
     fn with_table<R: Read + Seek>(mut self, src: &mut R) -> Option<Self> {
-        let first = self.cluster_at(self.tables[0])?;
+        let first = self.layout.cluster_at(self.tables[0])?;
         let mut is_there = false;
         for table in self.tables {
-            let Some(at) = self.cluster_at(table) else {
+            let Some(at) = self.layout.cluster_at(table) else {
                 continue;
             };
             let Some(mut mft) = self.read_record(src, at.get(), CONTENT) else {
                 continue;
             };
             is_there = true;
+            self.formatted = mft.timestamps.created;
             // The run list of a table in many pieces goes on in records that
             // its first pieces hold.
             let parts = mem::take(&mut mft.parts);
-            self.mft = mft.extents(&self);
+            self.mft = mft.extents(self.layout);
             for part in parts {
                 if !self.go_on(src, &mut mft, TABLE_RECORD, part, CONTENT) {
                     break;
                 }
-                self.mft = mft.extents(&self);
+                self.mft = mft.extents(self.layout);
             }
             if self.mft.first().is_some_and(|extent| extent.start == first) {
                 self.mft = each_once(src, mem::take(&mut self.mft));
                 return Some(self);
             }
             self.mft.clear();
+            self.formatted = None;
         }
         is_there.then_some(self)
     }
 
-    /// Where `cluster` begins on the medium.
-    fn cluster_at(&self, cluster: u64) -> Option<ByteOffset> {
-        self.start
-            .checked_add(cluster.checked_mul(self.cluster_bytes)?)
+    /// Whether one format made both, by the time of it. Where the table lies says
+    /// nothing: whoever resizes a volume can move it, and leaves the former one.
+    fn is_of_format(&self, other: &Self) -> bool {
+        let made = |volume: &Self| (volume.formatted, volume.layout.cluster_bytes);
+        self.formatted.is_some() && made(self) == made(other)
+    }
+
+    /// How many records of files are where the table has them, of a sample of
+    /// those.
+    fn count_records<R: Read + Seek>(&self, src: &mut R) -> usize {
+        /// A table of which a tenth is left has some of them.
+        const SAMPLE: u64 = 64;
+
+        let table: u64 = self.mft.iter().map(|extent| extent.len).sum();
+        let records = table / self.record_bytes as u64;
+        let step = records.saturating_sub(FIRST_FILE).div_ceil(SAMPLE).max(1);
+        let step = usize::try_from(step).unwrap_or(usize::MAX);
+        let is_there = |number: &u64| {
+            let at = self.record_offset(*number);
+            let record = at.and_then(|at| self.read_record(src, at, CONTENT));
+            record.is_some_and(|record| record.is_at(*number))
+        };
+        (FIRST_FILE..records).step_by(step).filter(is_there).count()
+    }
+
+    /// Bytes of the clusters it has. One of its files is as long as all of them.
+    /// When its record is gone, they reach as far as the table does.
+    fn measure<R: Read + Seek>(&self, src: &mut R) -> u64 {
+        let at = self.record_offset(BAD_CLUSTERS_RECORD);
+        let record = at.and_then(|at| self.read_record(src, at, BAD_CLUSTERS_STREAM));
+        let clusters = match record.map(|record| record.content) {
+            Some(Content::Clusters(stream)) => stream.covers.end,
+            _ => 0,
+        };
+        let table = self.mft.iter().map(|extent| extent.end_saturating());
+        let Layout {
+            start,
+            cluster_bytes,
+        } = self.layout;
+        let table = table.max().unwrap_or(start).get() - start.get();
+        clusters.saturating_mul(cluster_bytes).max(table)
     }
 
     /// Where the record numbered `number` lies on the medium, which is what a
@@ -237,10 +412,33 @@ impl Ntfs {
         None
     }
 
-    /// When the file that has the record numbered `number` was made.
-    pub fn created<R: Read + Seek>(&self, src: &mut R, number: u64) -> Option<SystemTime> {
-        let at = self.record_offset(number)?;
-        self.read_record(src, at, CONTENT)?.timestamps.created
+    /// When the file that has the record numbered `number` was made. Nothing is
+    /// known of it before [`Ntfs::recover_deleted`] has read the table.
+    #[must_use]
+    pub fn created(&self, number: u64) -> Option<SystemTime> {
+        let number = usize::try_from(number).ok()?;
+        self.made.get(number).copied().flatten()
+    }
+
+    /// Where the records of its table lie, and the copies in the mirror.
+    pub fn records(&self) -> impl Iterator<Item = ByteRange> {
+        // The mirror has the first four, in whole clusters.
+        let cluster_bytes = self.layout.cluster_bytes;
+        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(cluster_bytes);
+        let mirror = self.layout.cluster_at(self.tables[1]);
+        let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
+        self.mft.iter().copied().chain(mirror)
+    }
+
+    /// Leaves the table to `other` when that has it. A volume that was made
+    /// smaller or larger, and one that a format replaced with one of another
+    /// size, have left the copy of their boot sector where they ended. It leads
+    /// to the table of the volume that is there now.
+    pub fn yield_to(&mut self, other: &Self) {
+        let first = |volume: &Self| volume.mft.first().map(|extent| extent.start);
+        if first(self) == first(other) {
+            self.mft.clear();
+        }
     }
 
     /// The record at `at`, with the stream called `stream` as its content.
@@ -266,37 +464,94 @@ impl Ntfs {
         part == own || read().is_some_and(|part| record.absorb(part, own))
     }
 
-    /// Every file the `$MFT` marks deleted, and the clusters of the others.
-    /// Those that one of `deletions` is about, which are what
-    /// [`Ntfs::change_journal`] returns, say when it was.
-    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, deletions: &[UsnDeletion]) -> Files {
+    /// The files that are gone and those that are not, but for what the system
+    /// keeps for itself.
+    ///
+    /// The table marks those that were deleted. One of `deletions`, which are
+    /// what [`Ntfs::change_journal`] returns, says when. The folder of a file is
+    /// in the table too, or one of `folders`, to which those of the table are
+    /// added. These also name a file whose record lost its name.
+    pub fn recover_deleted<R: Read + Seek>(
+        &mut self,
+        src: &mut R,
+        deletions: &[UsnDeletion],
+        folders: &mut Folders<'_>,
+    ) -> Files {
         // A record has one file after another, and describes the last of them.
-        let last: HashMap<u64, &UsnDeletion> = deletions
+        let of_record: HashMap<u64, &UsnDeletion> = deletions
             .iter()
             .map(|deletion| (deletion.record, deletion))
             .collect();
-        let mut files = Files::default();
-        self.each_file(src, CONTENT, |number, record| {
-            // What a record holds itself lies in the clusters of the table.
-            if !record.is_deleted
-                && number != TABLE_RECORD
-                && let Content::Clusters(stream) = &record.content
+        let record_bytes = self.record_bytes as u64;
+        let mut in_use = Spans::default();
+        let (mut deleted, mut existing) = (Vec::new(), Vec::new());
+        let mut own = HashMap::new();
+        let mut made = Vec::new();
+        self.each_file(src, CONTENT, |number, mut record| {
+            if let Ok(number) = usize::try_from(number)
+                && number < MAX_HELD
             {
-                let held = stream.pieces(self, stream.written).into_iter();
-                files.in_use.extend(held.map(|(_, piece)| piece));
+                made.resize(number, None);
+                made.push(record.timestamps.created);
             }
-            if record.is_deleted && record.is_of_a_file() {
-                let deletion = last.get(&number);
+            // A record can hold the content of its file itself. So of the table
+            // only the records of the others are in use.
+            if !record.is_deleted {
+                let itself = ByteRange::new(ByteOffset::new(record.position), record_bytes);
+                in_use.extend([itself]);
+                if number != TABLE_RECORD
+                    && let Content::Clusters(stream) = &record.content
+                {
+                    let held = stream.pieces(self.layout, stream.written).into_iter();
+                    in_use.extend(held.map(|(_, piece)| piece));
+                }
+            }
+            if record.is_folder && record.is_deleted {
+                folders.add(number, record);
+                return true;
+            } else if record.is_folder {
+                let reference = Reference::new(number, record.sequence);
+                own.extend(record.into_folder().map(|folder| (reference, folder)));
+                return own.len() < MAX_HELD;
+            } else if !record.is_of_a_file() {
+                return true;
+            }
+            folders.meet(number, &mut record);
+            let mut within = record.within();
+            let extents = record.extents(self.layout);
+            if record.is_deleted {
+                let deletion = of_record.get(&number);
                 let deletion = deletion.filter(|deletion| record.was_deleted_by(deletion));
-                let mut file = record.into_deleted_file(self);
+                let mut file = record.into_file(extents);
                 if let Some(deletion) = deletion {
                     file.timestamps.deleted = deletion.timestamp;
-                    file.name.get_or_insert_with(|| deletion.name.clone());
+                    if file.name.is_none() {
+                        file.name = Some(deletion.name.clone());
+                        within = Some(Within {
+                            folder: deletion.folder,
+                            since: file.timestamps.created,
+                            until: deletion.timestamp,
+                        });
+                    }
                 }
-                files.deleted.push(file);
+                deleted.push((file, within));
+            } else if number >= FIRST_FILE && existing.len() < MAX_FILES {
+                existing.push((record.into_file(extents), within));
             }
-            true
+            deleted.len() < MAX_FILES
         });
+        self.made = made;
+
+        let mut within_its_folder = |(file, within): (KnownFile, Option<Within>)| KnownFile {
+            folder: within.and_then(|within| folders.path(&own, within)),
+            ..file
+        };
+        let files = Files {
+            deleted: deleted.into_iter().map(&mut within_its_folder).collect(),
+            existing: existing.into_iter().map(within_its_folder).collect(),
+            in_use,
+        };
+        folders.extend(own);
         files
     }
 
@@ -320,7 +575,9 @@ impl Ntfs {
             let Some(mut record) = Record::parse(raw, at, stream) else {
                 return true;
             };
-            if record.base.is_some() {
+            // Where a later volume has written its own table, its records lie,
+            // and those state other numbers.
+            if record.base.is_some() || !record.is_at(own) {
                 return true;
             }
             // Without the rest of its run list, a file comes back cut short,
@@ -335,41 +592,6 @@ impl Ntfs {
         });
     }
 
-    /// The deleted files that the orphaned records in `range` describe, resolved
-    /// against this volume, which must be the one they belonged to.
-    ///
-    /// The records of its own `$MFT` and of the mirror are no orphans. `census`
-    /// accumulates what the pass saw, reported or not.
-    pub fn orphan_scan<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        range: ByteRange,
-        census: &mut Census,
-    ) -> Vec<DeletedFile> {
-        orphans(src, self.outside_table(range), census, |record| {
-            record.into_deleted_file(self)
-        })
-    }
-
-    /// The parts of `range` that neither the `$MFT` nor its mirror covers.
-    fn outside_table(&self, range: ByteRange) -> Vec<ByteRange> {
-        // The mirror has the first four records, in whole clusters.
-        let mirrored = (4 * self.record_bytes as u64).next_multiple_of(self.cluster_bytes);
-        let mirror = self.cluster_at(self.tables[1]);
-        let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
-        let table: Spans = self.mft.iter().copied().chain(mirror).collect();
-        let mut outside = Vec::new();
-        let Range { start: mut at, end } = range.into();
-        while at < end {
-            let from = table.first_out(at).min(end);
-            at = table.first_in(from).min(end);
-            if from < at {
-                outside.push(ByteRange::new(ByteOffset::new(from), at - from));
-            }
-        }
-        outside
-    }
-
     /// The deletions this volume's change journal recorded, the oldest first;
     /// none when it has no journal.
     ///
@@ -380,10 +602,11 @@ impl Ntfs {
     pub fn change_journal<R: Read + Seek>(&self, src: &mut R) -> Vec<UsnDeletion> {
         let mut journal = Vec::new();
         self.each_file(src, JOURNAL_STREAM, |_, record| {
-            let is_journal = record.name.is_some_and(|name| name.name == JOURNAL_FILE);
+            let is_journal = record.is_called(JOURNAL_FILE);
             if is_journal && let Content::Clusters(stream) = record.content {
                 // Its front is a hole, because Windows trims the oldest events.
-                let pieces = stream.pieces(self, stream.readable(self)).into_iter();
+                let end = stream.readable(self.layout);
+                let pieces = stream.pieces(self.layout, end).into_iter();
                 journal = pieces.map(|(_, piece)| piece).collect();
             }
             !is_journal
@@ -391,6 +614,19 @@ impl Ntfs {
         let journal = each_once(src, journal);
         usn_deletions(&read_tail(src, &journal))
     }
+}
+
+/// Whether a sector, a cluster or a record can have `bytes`, when `most` is the
+/// largest.
+fn is_unit(bytes: u64, most: u64) -> bool {
+    (SECTOR as u64..=most).contains(&bytes) && bytes.is_power_of_two()
+}
+
+/// The number that a record with its update sequence at `sequence_at` states for
+/// itself; zero when it states none.
+fn stated_number(record: &[u8], sequence_at: usize) -> u64 {
+    let number = u32_le(record, RECORD_NUMBER_AT).filter(|_| sequence_at > RECORD_NUMBER_AT);
+    number.unwrap_or(0).into()
 }
 
 /// The power of two that a boot sector states as how far below 256 it is, for
@@ -412,22 +648,6 @@ fn read_tail<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Vec<u8> {
         append(src, extent.start.get() + from, extent.len - from, &mut tail);
     }
     tail
-}
-
-/// Appends the `len` bytes at `at` to `buf`, with zeros for what does not read.
-fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
-    let start = buf.len();
-    buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
-    let new = &mut buf[start..];
-    read_pieces(src, &[at], len, SECTOR, |from, piece| {
-        let from = usize::try_from(from).unwrap_or(usize::MAX);
-        if let Some(rest) = new.get_mut(from..)
-            && let Some(place) = rest.get_mut(..piece.len())
-        {
-            place.copy_from_slice(piece);
-        }
-        true
-    });
 }
 
 /// Hands every record in `extents` to `take`, with where it lies, until `take`
@@ -466,49 +686,165 @@ fn each_record<R: Read + Seek>(
     }
 }
 
-/// Reads what every orphaned file record in `range` says about its file, with
-/// no volume to resolve it against.
+/// A file record that is in the table of no volume that is known.
 ///
-/// A re-format leaves records on the surface long after the boot sector that
-/// gave their volume its geometry is gone. A record's identity does not depend
-/// on that geometry, so what comes back names files and dates them, and locates
-/// nothing.
+/// It says as much of its file as any other. Only the clusters that the content
+/// is in mean nothing without the volume, because they count from where that
+/// began.
+pub struct Orphan {
+    record: Record,
+    /// Where record zero would lie, were its table in one piece.
+    piece: u64,
+}
+
+impl Orphan {
+    /// Which piece of a table it comes from. The records of one piece were in
+    /// one volume, and all of them say the same here.
+    #[must_use]
+    pub const fn piece(&self) -> u64 {
+        self.piece
+    }
+
+    /// Whether the table of `volume` has a record of the same file. Then this is
+    /// a former copy of that one: Windows moves a table to defragment it, and
+    /// keeps what the blocks of a volume held for its snapshots.
+    #[must_use]
+    pub fn is_copy_in(&self, volume: &Ntfs) -> bool {
+        let Record {
+            number, timestamps, ..
+        } = self.record;
+        let created = timestamps.created.filter(|_| number > 0);
+        created.is_some() && volume.created(number) == created
+    }
+
+    /// Whether its name is that of a picture or a film.
+    #[must_use]
+    pub fn is_picture(&self) -> bool {
+        self.record.is_picture()
+    }
+
+    /// The format that its name says, if it is one that this tool finds.
+    #[must_use]
+    pub fn format(&self) -> Option<Format> {
+        let name = self.record.name.as_ref()?;
+        Format::of_name(&name.name)
+    }
+
+    /// Whether the content is in clusters of the volume, and not in the record
+    /// itself.
+    #[must_use]
+    pub const fn is_in_clusters(&self) -> bool {
+        matches!(self.record.content, Content::Clusters(_))
+    }
+
+    /// Bytes of the content.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.record.size()
+    }
+
+    /// How its volume was laid out if the content begins at `at`. Nothing says
+    /// it when the content is not in clusters, or the record does not say how
+    /// large these are. A volume has its records in it, so none began behind
+    /// this one.
+    #[must_use]
+    pub fn layout_from(&self, at: ByteOffset) -> Option<Layout> {
+        let cluster = self.record.first_cluster()?;
+        let layout = Layout::of_cluster(cluster, self.record.cluster_bytes()?, at);
+        layout.filter(|layout| layout.start.get() <= self.record.position)
+    }
+
+    /// Where the content lies if its volume had this `layout`: nowhere when the
+    /// record says that the clusters have another size.
+    #[must_use]
+    pub fn extents(&self, layout: Layout) -> Vec<ByteRange> {
+        let stated = self.record.cluster_bytes();
+        if stated.is_some_and(|bytes| bytes != layout.cluster_bytes) {
+            return Vec::new();
+        }
+        self.record.extents(layout)
+    }
+
+    /// The file, in one of `folders`. Where its content lies is only known when
+    /// the `layout` of its volume is.
+    #[must_use]
+    pub fn into_file(self, layout: Option<Layout>, folders: &mut Folders<'_>) -> KnownFile {
+        let within = self.record.within();
+        let extents = layout.map(|layout| self.extents(layout));
+        KnownFile {
+            folder: within.and_then(|within| folders.path(&HashMap::new(), within)),
+            ..self.record.into_file(extents.unwrap_or_default())
+        }
+    }
+}
+
+/// Redacts the name, as [`KnownFile`] does.
+impl fmt::Debug for Orphan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Orphan")
+            .field("position", &self.record.position)
+            .field("number", &self.record.number)
+            .field("piece", &self.piece)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads the file records in `range`, which lies outside of every table, and
+/// hands `take` each that describes a file. Those of folders go to `folders`,
+/// which name a file whose record lost its name.
 ///
-/// `census` accumulates what the pass saw, reported or not.
-pub fn orphan_records<R: Read + Seek>(
+/// Whether a record is marked deleted makes no difference. It outlives its
+/// volume, and what that still had is as lost as what it had deleted. `census`
+/// accumulates what the pass saw, those that describe no file included.
+pub fn orphans<R: Read + Seek>(
     src: &mut R,
     range: ByteRange,
     census: &mut Census,
-) -> Vec<LostFile> {
-    orphans(src, vec![range], census, Record::into_lost_file)
-}
-
-/// Counts every file record in `ranges` and returns what `keep` makes of those
-/// of deleted files.
-///
-/// A record still marked in use is not a deleted file, whatever became of its
-/// volume, so it is counted and never reported.
-fn orphans<R: Read + Seek, T>(
-    src: &mut R,
-    ranges: Vec<ByteRange>,
-    census: &mut Census,
-    keep: impl Fn(Record) -> T,
-) -> Vec<T> {
-    let ranges = each_once(src, ranges);
-    let mut found = Vec::new();
-    each_record(src, &ranges, None, |_, at, raw| {
-        if raw.starts_with(FILE_MAGIC) {
-            census.seen += 1;
-            if let Some(record) = Record::parse(raw, at, CONTENT) {
-                census.observe(&record);
-                if record.is_deleted && record.is_of_a_file() {
-                    found.push(keep(record));
-                }
-            }
+    folders: &mut Folders<'_>,
+    mut take: impl FnMut(Orphan),
+) {
+    // As in a table, no more are read as parts than there can be records.
+    let mut parts_left = range.len / SECTOR as u64;
+    each_record(src, &[range], None, |src, at, raw| {
+        if !raw.starts_with(FILE_MAGIC) {
+            return true;
         }
+        census.seen += 1;
+        let record_bytes = raw.len();
+        let Some(mut record) = Record::parse(raw, at, CONTENT) else {
+            return true;
+        };
+        census.observe(&record);
+        if record.is_folder {
+            folders.add(record.number, record);
+            return true;
+        } else if !record.is_of_a_file() {
+            return true;
+        }
+        let before = |number: u64| number.wrapping_mul(record_bytes as u64);
+        let own = record.number;
+        folders.meet(own, &mut record);
+        let piece = at.wrapping_sub(before(own));
+        // The rest of its runs is in records that lie as far from this one as
+        // their numbers are apart, unless the table went on elsewhere.
+        for part in mem::take(&mut record.parts) {
+            if part == own {
+                continue;
+            }
+            let at = piece.wrapping_add(before(part));
+            let mut raw = Vec::new();
+            let goes_on = parts_left > 0
+                && read_at(src, at, record_bytes, &mut raw)
+                && Record::parse(&mut raw, at, CONTENT)
+                    .is_some_and(|other| other.number == part && record.absorb(other, own));
+            if !goes_on {
+                break;
+            }
+            parts_left -= 1;
+        }
+        take(Orphan { record, piece });
         true
     });
-    found
 }
 
 /// The length of the file record that `raw` begins with, when there is one and
@@ -524,6 +860,17 @@ pub fn record_len(raw: &[u8]) -> Option<usize> {
     let (_, sectors) = verify_fixups(raw)?;
     let len = sectors * SECTOR;
     (len.is_power_of_two() && len as u64 <= MAX_RECORD_BYTES).then_some(len)
+}
+
+/// Whether `record` is the first of an `$MFT`, or a copy of that.
+///
+/// The sweep asks it of every record on the medium. The number that nearly all
+/// of them state is enough to say no.
+pub(super) fn is_table(record: &[u8]) -> bool {
+    let sequence_at = u16_le(record, 4).map_or(0, usize::from);
+    let is_first = stated_number(record, sequence_at) == TABLE_RECORD;
+    let read = || Record::parse(&mut record.to_vec(), 0, CONTENT);
+    is_first && read().is_some_and(|record| record.is_table())
 }
 
 /// Whether `raw` begins with a directory index buffer.
@@ -543,40 +890,25 @@ pub struct Census {
     pub seen: u64,
     /// Of those, records that verified and parsed.
     pub valid: u64,
-    /// Valid records still marked in use, which are not reported.
+    /// Of those, the ones still marked in use: what their volume had when a
+    /// format took its place.
     pub in_use: u64,
-    /// Deleted records holding their content themselves, which needs no volume
+    /// Valid records holding their content themselves, which needs no volume
     /// geometry to reach.
     pub resident: u64,
-    /// Deleted records whose run list maps at least one run: what a candidate
+    /// Valid records whose run list maps at least one run: what a candidate
     /// geometry can be tested against.
     pub non_resident: u64,
-    /// Deleted records naming a file with an image extension.
+    /// Valid records naming a picture or a film.
     pub image_named: u64,
     /// Runs per run list over [`Census::non_resident`], as 1, 2, 3, 4, 5–8,
     /// 9–16, 17–64, 65 or more.
     #[serde(deserialize_with = "read_buckets")]
     pub runs: [u64; RUN_BUCKETS],
-    /// Distinct creation instants among the records no volume claimed.
-    pub distinct_instants: u64,
-    /// Most of those records created within one minute: a batch of files
-    /// written in one action shows up here.
-    pub largest_minute: u64,
 }
 
 /// Buckets of [`Census::runs`].
 const RUN_BUCKETS: usize = 8;
-
-/// Seconds the creation instants of one batch may span, for
-/// [`Census::largest_minute`]: more than a copy of a folder of photographs takes
-/// to create its records, and less than the pause between two such copies.
-const BATCH_WINDOW_SECS: i64 = 60;
-
-/// File-name extensions counted as images. Wider than what this tool carves,
-/// because the census measures what the medium still names.
-const IMAGE_EXTENSIONS: [&str; 13] = [
-    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "cr2", "nef", "arw", "dng",
-];
 
 /// The buckets of a histogram, from a list that may be shorter: the export of
 /// a session older than the census holds an empty one.
@@ -589,37 +921,10 @@ fn read_buckets<'de, D: Deserializer<'de>>(from: D) -> Result<[u64; RUN_BUCKETS]
 }
 
 impl Census {
-    /// Counts the creation instants of `lost`, the records no volume claimed.
-    ///
-    /// Both figures are about those records as one set, so they are taken once,
-    /// when every region has been read.
-    pub fn count_instants(&mut self, lost: &[LostFile]) {
-        let mut instants: Vec<i64> = lost
-            .iter()
-            .filter_map(|file| file.timestamps.created)
-            .map(unix_seconds)
-            .collect();
-        instants.sort_unstable();
-        let mut widest = 0;
-        let mut low = 0;
-        for (high, &at) in instants.iter().enumerate() {
-            while at.saturating_sub(instants[low]) >= BATCH_WINDOW_SECS {
-                low += 1;
-            }
-            widest = widest.max(high - low + 1);
-        }
-        instants.dedup();
-        self.distinct_instants = instants.len() as u64;
-        self.largest_minute = widest as u64;
-    }
-
     /// Counts one record that parsed.
     fn observe(&mut self, record: &Record) {
         self.valid += 1;
-        if !record.is_deleted {
-            self.in_use += 1;
-            return;
-        }
+        self.in_use += u64::from(!record.is_deleted);
         match &record.content {
             Content::Resident(_) => self.resident += 1,
             Content::Clusters(stream) if stream.runs.iter().any(|run| run.lcn.is_some()) => {
@@ -635,65 +940,7 @@ impl Census {
             }
             Content::None | Content::Clusters(_) => {}
         }
-        let name = record.name.as_ref().map(|name| name.name.as_str());
-        if let Some((_, extension)) = name.and_then(|name| name.rsplit_once('.'))
-            && IMAGE_EXTENSIONS
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        {
-            self.image_named += 1;
-        }
-    }
-}
-
-/// A deleted file an orphaned record still describes, whose content could not be
-/// placed because nothing says where its volume began.
-///
-/// Evidence that the file existed, and never a claim about any bytes
-/// (`A-CONFIDENCE-HONEST`). The run list is kept whole because it is what makes
-/// a candidate geometry testable: a cluster size is right when the runs resolve
-/// to the file the record names.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LostFile {
-    /// File name, when one survived.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Content length in bytes the record claims.
-    pub size: u64,
-    /// Where the record itself lay on the medium.
-    pub record_at: u64,
-    /// Timestamps the record carries.
-    #[serde(flatten)]
-    pub timestamps: Timestamps,
-    /// The number the record states for itself. Consecutive ones give the stride
-    /// between records, and with it where the first record would have been.
-    #[serde(default)]
-    pub record_number: u64,
-    /// First cluster the run list maps, when it maps one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_cluster: Option<u64>,
-    /// Clusters the run list accounts for, sparse runs included.
-    pub clusters: u64,
-    /// The run list, in file order. Empty when the record held the content
-    /// itself or no run list survived.
-    #[serde(default, skip_serializing_if = "<[Run]>::is_empty")]
-    pub runs: Box<[Run]>,
-}
-
-/// Redacts the name, and renders the run list, which can hold thousands of
-/// runs, as its length.
-impl fmt::Debug for LostFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LostFile")
-            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
-            .field("size", &self.size)
-            .field("record_at", &self.record_at)
-            .field("timestamps", &self.timestamps)
-            .field("record_number", &self.record_number)
-            .field("first_cluster", &self.first_cluster)
-            .field("clusters", &self.clusters)
-            .field("runs", &self.runs.len())
-            .finish()
+        self.image_named += u64::from(record.is_picture());
     }
 }
 
@@ -705,6 +952,8 @@ struct Record {
     position: u64,
     /// The number the record states for itself; zero when it states none.
     number: u64,
+    /// How many files have had it.
+    sequence: u16,
     /// The record that this one goes on with.
     base: Option<u64>,
     name: Option<FileName>,
@@ -738,37 +987,37 @@ struct Stream {
     written: u64,
     /// How many clusters are compressed as one, when they are.
     unit: Option<u64>,
+    /// Bytes of a cluster, as the bytes allotted to all of the value say.
+    cluster_bytes: Option<u64>,
 }
 
 /// One entry of a run list, in the volume's own cluster units.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Run {
+struct Run {
     /// First cluster of the run; `None` for a sparse run, which maps no bytes of
     /// the medium but still covers bytes of the file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lcn: Option<u64>,
+    lcn: Option<u64>,
     /// Clusters the run covers.
-    pub clusters: u64,
+    clusters: u64,
 }
 
 impl Stream {
     /// Bytes of the value that the medium holds as they are, from its start.
-    fn readable(&self, volume: &Ntfs) -> u64 {
-        let plain = self.plain().saturating_mul(volume.cluster_bytes);
+    fn readable(&self, layout: Layout) -> u64 {
+        let plain = self.plain().saturating_mul(layout.cluster_bytes);
         self.size.min(self.written).min(plain)
     }
 
     /// Where the value lies on the medium up to `end`, holes left out, each
     /// piece with where it begins in the value.
-    fn pieces(&self, volume: &Ntfs, end: u64) -> Vec<(u64, ByteRange)> {
+    fn pieces(&self, layout: Layout, end: u64) -> Vec<(u64, ByteRange)> {
         let mut pieces = Vec::with_capacity(self.runs.len());
         let mut cluster = self.covers.start;
         for run in &self.runs {
-            let at = cluster.saturating_mul(volume.cluster_bytes);
-            let len = run.clusters.saturating_mul(volume.cluster_bytes);
+            let at = cluster.saturating_mul(layout.cluster_bytes);
+            let len = run.clusters.saturating_mul(layout.cluster_bytes);
             let len = len.min(end.saturating_sub(at));
             if len > 0
-                && let Some(start) = run.lcn.and_then(|lcn| volume.cluster_at(lcn))
+                && let Some(start) = run.lcn.and_then(|lcn| layout.cluster_at(lcn))
             {
                 pieces.push((at, ByteRange::new(start, len)));
             }
@@ -808,13 +1057,13 @@ impl Record {
         let raw = raw.get(..used)?;
         let flags = u16_le(raw, 22)?;
         let base = u64_le(raw, 32)?;
-        let number = u32_le(raw, RECORD_NUMBER_AT).filter(|_| sequence_at > RECORD_NUMBER_AT);
         let mut record = Self {
             is_deleted: flags & 0x01 == 0,
             is_folder: flags & 0x02 != 0,
             position,
-            number: number.unwrap_or(0).into(),
-            base: (base != 0).then(|| record_number(base)),
+            number: stated_number(raw, sequence_at),
+            sequence: u16_le(raw, 16)?,
+            base: (base != 0).then(|| Reference(base).number()),
             name: None,
             timestamps: Timestamps::default(),
             changed: None,
@@ -865,6 +1114,13 @@ impl Record {
         {
             record.timestamps = name.timestamps;
         }
+        // Of a value in several records the first says how much all of it has,
+        // and only its own clusters.
+        if (record.base.is_some() || record.parts.len() > 1)
+            && let Content::Clusters(stream) = &mut record.content
+        {
+            stream.cluster_bytes = None;
+        }
         Some(record)
     }
 
@@ -895,6 +1151,42 @@ impl Record {
         says_something && !self.is_folder && self.base.is_none()
     }
 
+    /// Whether it is that of the `$MFT`, which is the first in it.
+    fn is_table(&self) -> bool {
+        self.is_at(TABLE_RECORD) && self.base.is_none() && self.is_called(TABLE_FILE)
+    }
+
+    /// Whether it can be the one numbered `number`. Many state no number.
+    fn is_at(&self, number: u64) -> bool {
+        [0, number].contains(&self.number)
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        self.name.as_ref().is_some_and(|held| held.name == name)
+    }
+
+    /// The cluster that the content begins in.
+    fn first_cluster(&self) -> Option<u64> {
+        match &self.content {
+            Content::Clusters(stream) => stream.runs.first()?.lcn,
+            Content::None | Content::Resident(_) => None,
+        }
+    }
+
+    /// Bytes of a cluster of its volume, when the record says it.
+    fn cluster_bytes(&self) -> Option<u64> {
+        match &self.content {
+            Content::Clusters(stream) => stream.cluster_bytes,
+            Content::None | Content::Resident(_) => None,
+        }
+    }
+
+    /// Whether the name is that of a picture or a film.
+    fn is_picture(&self) -> bool {
+        let name = self.name.as_ref();
+        name.is_some_and(|name| is_picture(&name.name))
+    }
+
     /// Whether `deletion` is that of the file it describes: nothing changed the
     /// record later, and it has no other name.
     fn was_deleted_by(&self, deletion: &UsnDeletion) -> bool {
@@ -911,13 +1203,13 @@ impl Record {
     }
 
     /// Where the content lies on the medium, as far as the record says.
-    fn extents(&self, volume: &Ntfs) -> Vec<ByteRange> {
+    fn extents(&self, layout: Layout) -> Vec<ByteRange> {
         match &self.content {
             Content::None => Vec::new(),
             Content::Resident(pieces) => pieces.clone(),
             Content::Clusters(stream) => {
                 let mut content = Pieces::of(stream.size);
-                for (at, piece) in stream.pieces(volume, stream.readable(volume)) {
+                for (at, piece) in stream.pieces(layout, stream.readable(layout)) {
                     content.push(at, piece);
                 }
                 content.extents
@@ -925,34 +1217,32 @@ impl Record {
         }
     }
 
-    fn into_deleted_file(self, volume: &Ntfs) -> DeletedFile {
-        DeletedFile {
-            extents: self.extents(volume),
+    /// The folder it is in, if it has a name.
+    fn within(&self) -> Option<Within> {
+        let name = self.name.as_ref()?;
+        Some(Within {
+            until: name.changed.max(self.changed),
+            ..name.within()
+        })
+    }
+
+    /// The folder it describes, if it has a name.
+    fn into_folder(self) -> Option<Folder> {
+        let within = self.within().filter(|_| self.base.is_none())?;
+        let name = self.name?.name;
+        Some(Folder { name, within })
+    }
+
+    /// The file it describes, with its content in `extents`.
+    fn into_file(self, extents: Vec<ByteRange>) -> KnownFile {
+        KnownFile {
+            extents,
             size: self.size(),
             name: self.name.map(|name| name.name),
+            folder: None,
             timestamps: self.timestamps,
             confidence: Confidence::FsMetadata,
             source_object: Some(self.position),
-        }
-    }
-
-    fn into_lost_file(self) -> LostFile {
-        let size = self.size();
-        let runs = match self.content {
-            Content::Clusters(stream) => stream.runs.into_boxed_slice(),
-            Content::None | Content::Resident(_) => Box::default(),
-        };
-        LostFile {
-            name: self.name.map(|name| name.name),
-            size,
-            record_at: self.position,
-            timestamps: self.timestamps,
-            record_number: self.number,
-            first_cluster: runs.iter().find_map(|run| run.lcn),
-            clusters: runs
-                .iter()
-                .fold(0, |sum: u64, run| sum.saturating_add(run.clusters)),
-            runs,
         }
     }
 }
@@ -986,7 +1276,7 @@ fn parts(list: &[u8], stream: &str) -> Vec<u64> {
         && let Some((entry, after)) = rest.split_at_checked(len)
     {
         if u32_le(entry, 0) == Some(ATTR_DATA) && says(entry, entry[7].into(), entry[6], stream) {
-            parts.extend(u64_le(entry, 16).map(record_number));
+            parts.extend(u64_le(entry, 16).map(|part| Reference(part).number()));
         }
         rest = after;
     }
@@ -1003,10 +1293,246 @@ fn says(raw: &[u8], at: usize, chars: u8, name: &str) -> bool {
     })
 }
 
-/// The record number in a file reference, without the count of files that had
-/// the record before, which fills its top 16 bits.
-const fn record_number(reference: u64) -> u64 {
-    reference & 0x0000_FFFF_FFFF_FFFF
+/// Which record a file or a folder has. The top 16 bits say how many have had
+/// that one, so it tells one of them from the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Reference(u64);
+
+impl Reference {
+    /// That of the `sequence`th file that has the record with this number.
+    #[must_use]
+    pub const fn new(number: u64, sequence: u16) -> Self {
+        Self(number | (sequence as u64) << 48)
+    }
+
+    /// Number of the record.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        self.0 & 0x0000_FFFF_FFFF_FFFF
+    }
+}
+
+/// The folder that a file or a folder is in, and the first and the last time at
+/// which it is known to have been.
+#[derive(Clone, Copy)]
+struct Within {
+    folder: Reference,
+    since: Option<SystemTime>,
+    until: Option<SystemTime>,
+}
+
+/// A folder of an NTFS volume.
+struct Folder {
+    name: String,
+    within: Within,
+}
+
+/// The folders of NTFS volumes and what is in them, as file records and directory
+/// indexes describe them.
+///
+/// A file says which record its folder has, and so does each folder. All volumes
+/// give the same references, and a later Windows gives those of an earlier one
+/// again. So outside of the table that has the file, a folder counts when no
+/// other with its reference was there while the file was.
+#[derive(Default)]
+pub struct Folders<'a> {
+    /// By reference and when they were made, as they were when last known.
+    known: BTreeMap<(Reference, Option<SystemTime>), (Option<SystemTime>, Folder)>,
+    /// The files that indexes list, by the number of the record and when they
+    /// were made.
+    listed: BTreeMap<(u64, SystemTime), Listed<'a>>,
+    /// Those whose entry has lost the number, by when they were made and last
+    /// written, and their size.
+    unnumbered: BTreeMap<(SystemTime, Option<SystemTime>, u64), Listed<'a>>,
+    paths: Paths,
+}
+
+/// A file that an index lists.
+struct Listed<'a> {
+    /// Of several entries for it, the one that names it best.
+    entry: &'a IndexEntry,
+    /// Whether a file record was read that is its own.
+    has_record: bool,
+}
+
+/// Prints how many there are: their names are identifying content.
+impl fmt::Debug for Folders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folders")
+            .field("known", &self.known.len())
+            .field("listed", &self.listed.len())
+            .field("unnumbered", &self.unnumbered.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Folders<'a> {
+    /// Those that directory indexes name, and the files that these list.
+    #[must_use]
+    pub fn from_entries(entries: &'a [IndexEntry]) -> Self {
+        let mut folders = Self::default();
+        for entry in entries {
+            let IndexEntry { record, name, .. } = entry;
+            let Timestamps {
+                created, modified, ..
+            } = name.timestamps;
+            match (record, created) {
+                (Some(record), _) if name.is_folder && !name.is_alias => {
+                    let folder = Folder {
+                        name: name.name.clone(),
+                        within: entry.within(),
+                    };
+                    folders.extend([(*record, folder)]);
+                }
+                _ if name.is_folder => {}
+                (Some(record), Some(created)) => {
+                    list(&mut folders.listed, (record.number(), created), entry);
+                }
+                (None, Some(created)) => {
+                    let facts = (created, modified, name.size);
+                    list(&mut folders.unnumbered, facts, entry);
+                }
+                (_, None) => {}
+            }
+        }
+        folders
+    }
+
+    /// Notes that the file of `record`, which is numbered `number`, has one, and
+    /// names it when that has no name any more and an index has it.
+    ///
+    /// A record has one file after another, so the entry has to say the same
+    /// creation time.
+    fn meet(&mut self, number: u64, record: &mut Record) {
+        let Some(created) = record.timestamps.created else {
+            return;
+        };
+        if let Some(listed) = self.listed.get_mut(&(number, created)) {
+            listed.has_record = true;
+            let name = &mut record.name;
+            name.get_or_insert_with(|| listed.entry.name.clone());
+        }
+        let of_time = self.unnumbered.range_mut((created, None, 0)..);
+        let of_time = of_time.take_while(|((at, ..), _)| *at == created);
+        for (_, listed) in of_time {
+            listed.has_record = true;
+        }
+    }
+
+    /// The entry of a file with these `times` and this `size` that has lost the
+    /// number of its record.
+    #[must_use]
+    pub fn unnumbered(&self, times: Timestamps, size: u64) -> Option<&'a IndexEntry> {
+        let facts = (times.created?, times.modified, size);
+        self.unnumbered.get(&facts).map(|listed| listed.entry)
+    }
+
+    /// The files that indexes list and of which no file record is left among those
+    /// read so far, each in its folder. Nothing says where their content lay.
+    ///
+    /// An entry that lost its number is of the same file as any other that states
+    /// its creation time.
+    pub fn without_record(&mut self) -> Vec<KnownFile> {
+        let of_numbers = self
+            .listed
+            .iter()
+            .map(|((_, created), listed)| (*created, listed));
+        let numbered: HashSet<SystemTime> = of_numbers.clone().map(|(at, _)| at).collect();
+        let others = self.unnumbered.iter();
+        let others = others.map(|((created, ..), listed)| (*created, listed));
+        // In the order of their times, so that the last one to be written stays.
+        let others: BTreeMap<_, _> = others.filter(|(at, _)| !numbered.contains(at)).collect();
+        let left = of_numbers.chain(others).map(|(_, listed)| listed);
+        let left = left.filter(|listed| !listed.has_record);
+        let left: Vec<&IndexEntry> = left.map(|listed| listed.entry).collect();
+        let files = left.into_iter().map(|entry| KnownFile {
+            name: Some(entry.name.name.clone()),
+            folder: self.of(entry),
+            timestamps: entry.name.timestamps,
+            size: entry.name.size,
+            extents: Vec::new(),
+            confidence: Confidence::FsMetadata,
+            source_object: Some(entry.at.get()),
+        });
+        files.collect()
+    }
+
+    /// Adds the one that `record` describes, which is numbered `number`.
+    ///
+    /// Windows counts a file when it is deleted, and one driver of Linux not
+    /// before another has the record. So a folder that was deleted can have been
+    /// the last with this record or the one before that.
+    fn add(&mut self, number: u64, record: Record) {
+        let (is_deleted, sequence) = (record.is_deleted, record.sequence);
+        let Some(folder) = record.into_folder().filter(|_| number > 0) else {
+            return;
+        };
+        if let Some(before) = sequence.checked_sub(1).filter(|_| is_deleted) {
+            let same = Folder {
+                name: folder.name.clone(),
+                ..folder
+            };
+            self.extend([(Reference::new(number, before), same)]);
+        }
+        self.extend([(Reference::new(number, sequence), folder)]);
+    }
+
+    /// The path of the one that had the file of an index `entry`.
+    #[must_use]
+    pub fn of(&mut self, entry: &IndexEntry) -> Option<Arc<str>> {
+        self.path(&HashMap::new(), entry.within())
+    }
+
+    fn extend(&mut self, folders: impl IntoIterator<Item = (Reference, Folder)>) {
+        for (reference, folder) in folders {
+            let Within { since, until, .. } = folder.within;
+            keep(&mut self.known, (reference, since), until, folder);
+        }
+    }
+
+    /// The path of the folder that a file is `within`. Those in `own` are in the
+    /// table that has the file.
+    fn path(&mut self, own: &HashMap<Reference, Folder>, within: Within) -> Option<Arc<str>> {
+        /// Most folders with one reference that are looked at. A medium has had
+        /// fewer volumes (`A-BOUNDED-ALLOC`).
+        const MAX_ALIKE: usize = 64;
+
+        let elsewhere = |within: &Within| {
+            let Within {
+                folder,
+                since,
+                until,
+            } = *within;
+            let alike = self.known.range((folder, None)..=(folder, until));
+            let there = alike
+                .take(MAX_ALIKE)
+                .filter(|(_, (last, _))| *last >= since);
+            let mut there = there.map(|(_, (_, folder))| folder);
+            let is_same = |one: &Folder, other: &Folder| {
+                (&one.name, one.within.folder) == (&other.name, other.within.folder)
+            };
+            let first = there.next()?;
+            there.all(|other| is_same(first, other)).then_some(first)
+        };
+        self.paths.of(&within, |within| {
+            if within.folder.number() == ROOT_RECORD {
+                return Some(("", *within));
+            }
+            let folder = own.get(&within.folder).or_else(|| elsewhere(within))?;
+            Some((folder.name.as_str(), folder.within))
+        })
+    }
+}
+
+/// Keeps `entry` for `key`, unless what is there names the file better.
+fn list<'a, K: Ord>(files: &mut BTreeMap<K, Listed<'a>>, key: K, entry: &'a IndexEntry) {
+    let held = files.entry(key).or_insert(Listed {
+        entry,
+        has_record: false,
+    });
+    if held.entry.name.rank() < entry.name.rank() {
+        held.entry = entry;
+    }
 }
 
 /// One attribute of a file record, at least [`ATTRIBUTE_HEADER_BYTES`] long.
@@ -1042,12 +1568,17 @@ impl<'a> Attribute<'a> {
         // The lower half of the flags says how it is compressed, and the unit is
         // given as a power of two.
         let unit = 1_u64.checked_shl(u16_le(self.0, 34)?.into());
+        let allotted = u64_le(self.0, 40)?;
+        let cluster_bytes = allotted.checked_div(end).filter(|bytes| {
+            first == 0 && bytes * end == allotted && is_unit(*bytes, MAX_CLUSTER_BYTES)
+        });
         Some(Stream {
             runs,
             covers: first..end,
             size: u64_le(self.0, 48)?,
             written: u64_le(self.0, 56)?,
             unit: unit.filter(|_| self.0[12] != 0),
+            cluster_bytes,
         })
     }
 }
@@ -1061,14 +1592,16 @@ pub struct FileName {
     pub name: String,
     /// Whether this is the DOS 8.3 name of a file that has a longer one.
     pub is_alias: bool,
+    /// Whether it is that of a folder.
+    pub is_folder: bool,
+    /// The folder it is in.
+    pub folder: Reference,
     /// Times of the file, as they were when this was written.
     pub timestamps: Timestamps,
     /// When the file's record had last changed, which a new name makes it do.
     pub changed: Option<SystemTime>,
     /// Bytes of the file, as many as there were.
     pub size: u64,
-    /// Number of the file's record, where an index entry gives it.
-    pub record: Option<u64>,
 }
 
 impl fmt::Debug for FileName {
@@ -1076,18 +1609,16 @@ impl fmt::Debug for FileName {
         f.debug_struct("FileName")
             .field("name", &"<redacted>")
             .field("is_alias", &self.is_alias)
+            .field("is_folder", &self.is_folder)
+            .field("folder", &self.folder)
             .field("timestamps", &self.timestamps)
             .field("changed", &self.changed)
             .field("size", &self.size)
-            .field("record", &self.record)
             .finish()
     }
 }
 
 impl FileName {
-    /// Bytes of an index entry before the name.
-    const ENTRY_HEADER_BYTES: usize = 16;
-
     /// Reads the value of a `$FILE_NAME` attribute, which indexes copy.
     fn parse(value: &[u8]) -> Option<Self> {
         let [chars, namespace] = array(value, 64)?;
@@ -1098,25 +1629,71 @@ impl FileName {
         Some(Self {
             name: whole_name(name)?,
             is_alias: namespace == 2,
+            is_folder: u32_le(value, 56)? & ATTRIBUTE_FOLDER != 0,
+            folder: Reference(u64_le(value, 0)?),
             timestamps: times(value, 8),
             changed: u64_le(value, 24).and_then(filetime),
             size: u64_le(value, 48)?,
-            record: None,
         })
     }
 
-    /// The name in the index entry that `raw` begins with, and the length of
-    /// that entry; `None` when its lengths do not agree with the name.
-    fn in_entry(raw: &[u8]) -> Option<(Self, usize)> {
+    /// Of several names that a file had, the greatest is the one to call it by:
+    /// no alias, and of the others the last that it got.
+    fn rank(&self) -> (bool, Option<SystemTime>, &str) {
+        (!self.is_alias, self.changed, &self.name)
+    }
+
+    /// The folder it is in, as far as it says itself.
+    const fn within(&self) -> Within {
+        Within {
+            folder: self.folder,
+            since: self.timestamps.created,
+            until: self.changed,
+        }
+    }
+}
+
+/// An entry of a directory index, one that was removed included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexEntry {
+    /// Where it lies on the medium.
+    pub at: ByteOffset,
+    /// The record of what it names, unless something was written over that.
+    pub record: Option<Reference>,
+    /// The name, and what the index knows of what has it.
+    pub name: FileName,
+    /// The last time at which its folder is known to have had it.
+    pub until: Option<SystemTime>,
+}
+
+impl IndexEntry {
+    /// Bytes of an entry before the name.
+    const HEADER_BYTES: usize = 16;
+
+    const fn within(&self) -> Within {
+        Within {
+            until: self.until,
+            ..self.name.within()
+        }
+    }
+
+    /// The entry that `raw` begins with, which lies at `at`, and its length;
+    /// `None` when its lengths do not agree with the name.
+    fn parse(raw: &[u8], at: ByteOffset) -> Option<(Self, usize)> {
         let (len, key_len): (usize, usize) = (u16_le(raw, 8)?.into(), u16_le(raw, 10)?.into());
-        let key = raw.get(Self::ENTRY_HEADER_BYTES..len)?.get(..key_len)?;
+        let key = raw.get(Self::HEADER_BYTES..len)?.get(..key_len)?;
         // What follows the name fills eight bytes up, and may give the place of
         // a further buffer in eight more.
         let fits = key_len == 66 + 2 * usize::from(*key.get(64)?)
-            && len - key_len < Self::ENTRY_HEADER_BYTES + 16;
-        let name = Self::parse(key).filter(|_| fits)?;
-        let record = Some(record_number(u64_le(raw, 0)?));
-        Some((Self { record, ..name }, len))
+            && len - key_len < Self::HEADER_BYTES + 16;
+        let name = FileName::parse(key).filter(|_| fits)?;
+        let entry = Self {
+            at,
+            record: Some(Reference(u64_le(raw, 0)?)),
+            until: name.changed,
+            name,
+        };
+        Some((entry, len))
     }
 }
 
@@ -1195,35 +1772,55 @@ fn int_le(raw: &[u8]) -> i64 {
     (uint_le(raw) << unused).cast_signed() >> unused
 }
 
-/// Every name in a directory index buffer, those of removed entries included.
+/// Every entry of the directory index buffer that `raw` begins with and that
+/// lies at `at`, those that were removed included.
 ///
 /// An entry is removed by moving the ones behind it over it. So the last ones
 /// stay as they were past the new end, whose mark took the header of the first
 /// of them, and a name is looked for wherever one could begin.
 ///
-/// What is left of older entries can read as a name that no file had. One is
-/// only a file's when its creation time is the file's own too.
+/// What is left of older entries can read as a name that no file had. So a name
+/// without the header of its entry counts only with a time at which a file can
+/// have been made.
 #[must_use]
-pub fn indx_names(raw: &[u8]) -> Vec<FileName> {
-    let mut buf = raw.to_vec();
-    if !is_index(raw) || apply_fixups(&mut buf).is_none() {
+pub fn index_entries(raw: &[u8], at: ByteOffset) -> Vec<IndexEntry> {
+    let len = verify_fixups(raw).map_or(0, |(_, sectors)| sectors * SECTOR);
+    let mut buf = raw.get(..len).unwrap_or_default().to_vec();
+    if !is_index(raw) || len > INDEX_BUFFER_BYTES || apply_fixups(&mut buf).is_none() {
         return Vec::new();
     }
-    let mut names = Vec::new();
-    let mut rest = buf.as_slice();
-    while !rest.is_empty() {
+    let mut entries = Vec::new();
+    let mut from = 0;
+    while let Some(rest) = buf.get(from..).filter(|rest| !rest.is_empty()) {
+        let at = ByteOffset::new(at.get().saturating_add(from as u64));
         let mut step = ENTRY_ALIGNMENT;
-        if let Some((name, len)) = FileName::in_entry(rest) {
-            names.push(name);
+        if let Some((entry, len)) = IndexEntry::parse(rest, at) {
+            entries.push(entry);
             step = len.max(step);
         } else if let Some(name) = FileName::parse(rest)
-            && name.timestamps.created.is_some()
+            && let Some(created) = name.timestamps.created
+            && FILE_TIMES.contains(&unix_seconds(created))
         {
-            names.push(name);
+            entries.push(IndexEntry {
+                at,
+                record: None,
+                until: name.changed,
+                name,
+            });
         }
-        rest = rest.get(step..).unwrap_or_default();
+        from += step;
     }
-    names
+
+    // All that the list still has was there when the buffer was last written,
+    // which was after the last change of any of them.
+    let len = u32_le(&buf, INDEX_LIST_AT + 4).map_or(0, u64::from);
+    let end = at.get().saturating_add(INDEX_LIST_AT as u64 + len);
+    let listed = entries.partition_point(|entry| entry.at.get() < end);
+    let last = entries[..listed].iter().map(|entry| entry.until).max();
+    for entry in &mut entries[..listed] {
+        entry.until = last.flatten();
+    }
+    entries
 }
 
 /// A deletion the change journal recorded.
@@ -1231,6 +1828,8 @@ pub fn indx_names(raw: &[u8]) -> Vec<FileName> {
 pub struct UsnDeletion {
     /// Name of the file.
     pub name: String,
+    /// The folder it was in.
+    pub folder: Reference,
     /// Number of the file's record.
     pub record: u64,
     /// When it was deleted.
@@ -1241,6 +1840,7 @@ impl fmt::Debug for UsnDeletion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UsnDeletion")
             .field("name", &"<redacted>")
+            .field("folder", &self.folder)
             .field("record", &self.record)
             .field("timestamp", &self.timestamp)
             .finish()
@@ -1258,7 +1858,8 @@ impl UsnDeletion {
         let raw = entry.get(name_at..)?.get(..name_bytes)?;
         Some(Self {
             name: whole_name(raw)?,
-            record: record_number(u64_le(entry, 8)?),
+            folder: Reference(u64_le(entry, 16)?),
+            record: Reference(u64_le(entry, 8)?).number(),
             timestamp: filetime(u64_le(entry, 32)?),
         })
     }

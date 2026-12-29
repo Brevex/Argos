@@ -11,7 +11,7 @@ exclude = ["crates/argos_ui"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 publish = false
 license = "MIT"
 
@@ -20,24 +20,24 @@ argos_device = { path = "crates/argos_device", version = "0.1.0" }
 argos_engine = { path = "crates/argos_engine", version = "0.1.0" }
 argos_ipc = { path = "crates/argos_ipc", version = "0.1.0" }
 
-anyhow = "1.0.104"
-clap = { version = "4.6.6", features = ["derive"] }
-crc32fast = "1.5.1"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+crc32fast = "1.5.6"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
-crossbeam-channel = "0.5.16"
-libc = "0.2.189"
-memchr = "2.8.3"
-mimalloc = "0.1.52"
+crossbeam-channel = "0.5.17"
+libc = "0.2.192"
+memchr = "2.8.4"
+mimalloc = "3.7.3"
 miniz_oxide = "0.9.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sha2 = "0.11.0"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 ts-rs = { version = "12.0.1", default-features = false }
-windows-sys = { version = "0.61.2", default-features = false }
-zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
-zune-png = { version = "0.5.2", default-features = false, features = ["std"] }
+windows-sys = { version = "0.101.0", default-features = false }
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std"] }
+zune-png = { version = "0.5.4", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

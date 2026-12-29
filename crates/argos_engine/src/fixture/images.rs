@@ -15,11 +15,14 @@
     reason = "every builder here panics on what it cannot build, as the module says"
 )]
 
+use std::io::Cursor;
+use std::ops::Range;
+
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-use crate::carve::PNG_SIGNATURE;
-use crate::carve::blocks::{BLOCK_BYTES, classify};
-use crate::finding::{ByteOffset, ByteRange, PixelImage};
+use crate::carve::decode::decode_rgba;
+use crate::carve::{self, PNG_SIGNATURE, Scratch, Verdict};
+use crate::finding::{ByteOffset, ByteRange, Format, PixelImage};
 use crate::triage::TriageLabel;
 
 /// A small JPEG that decodes: noise in grey, with what a file may carry beside
@@ -443,7 +446,6 @@ pub fn exif_capture(make: &str, model: &str, taken: &str, pixels: (u32, u32)) ->
     const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
     const TAG_PIXEL_WIDTH: u16 = 0xA002;
     const TAG_PIXEL_HEIGHT: u16 = 0xA003;
-    const TYPE_ASCII: u16 = 2;
     const TYPE_LONG: u16 = 4;
 
     // The texts come after both directories, so that their offsets are known
@@ -491,11 +493,32 @@ pub fn exif_capture(make: &str, model: &str, taken: &str, pixels: (u32, u32)) ->
     tiff.extend_from_slice(&make_bytes);
     tiff.extend_from_slice(&model_bytes);
     tiff.extend_from_slice(&taken_bytes);
-    let _ = TYPE_ASCII;
 
     let mut payload = b"Exif\0\0".to_vec();
     payload.extend_from_slice(&tiff);
     payload
+}
+
+/// `capture`, which [`exif_capture`] made, with `thumbnail` in a second
+/// directory at its end.
+fn with_thumbnail(mut capture: Vec<u8>, thumbnail: &[u8]) -> Vec<u8> {
+    /// Before the first byte that offsets count from.
+    const PREFIX: usize = b"Exif\0\0".len();
+    /// Where the first directory, of three entries, says where the next is.
+    const NEXT: usize = PREFIX + 8 + 2 + 3 * 12;
+    const DIRECTORY: usize = 2 + 2 * 12 + 4;
+
+    let offset = |at: usize| u32::try_from(at - PREFIX).expect("an EXIF segment is small");
+    capture.resize(capture.len().next_multiple_of(2), 0);
+    let directory = capture.len();
+    capture[NEXT..NEXT + 4].copy_from_slice(&offset(directory).to_le_bytes());
+    capture.extend_from_slice(&2_u16.to_le_bytes());
+    ifd_entry(&mut capture, 0x0201, 4, offset(directory + DIRECTORY));
+    let len = u32::try_from(thumbnail.len()).expect("a thumbnail is small");
+    ifd_entry(&mut capture, 0x0202, 4, len);
+    capture.extend_from_slice(&0_u32.to_le_bytes());
+    capture.extend_from_slice(thumbnail);
+    capture
 }
 
 /// Appends one 12-byte IFD entry whose `ASCII` value sits out of line.
@@ -569,6 +592,38 @@ pub fn with_appended(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) 
     out
 }
 
+/// `image` with another bit somewhere in `within`, from which on the picture is a
+/// little brighter or darker.
+#[must_use]
+pub fn a_little_off(image: &[u8], within: Range<usize>) -> Vec<u8> {
+    // How bright the picture is on the whole, when `image` is all of one.
+    let brightness = |image: &[u8]| {
+        let (src, end) = (&mut Cursor::new(image), image.len() as u64);
+        let verdict = carve::validate(
+            Format::Jpeg,
+            src,
+            ByteOffset::new(0),
+            end,
+            &mut Scratch::new(),
+        );
+        let is_whole = matches!(verdict, Ok(Verdict::Whole(length)) if length == end);
+        let picture = is_whole.then(|| decode_rgba(Format::Jpeg, image))??;
+        let sum: u64 = picture.rgba().iter().map(|value| u64::from(*value)).sum();
+        Some(sum * 100 / picture.rgba().len() as u64)
+    };
+    let before = brightness(image).expect("a photograph");
+    let mut others = within.map(|at| {
+        let mut other = image.to_vec();
+        other[at] ^= 1;
+        other
+    });
+    let other = others.find(|other| {
+        let is_near = |after: u64| (1..15).contains(&after.abs_diff(before));
+        brightness(other).is_some_and(is_near)
+    });
+    other.expect("a bit that changes the rest a little")
+}
+
 /// A fragmented image on a disk, and the answer to check a recovery against.
 #[derive(Clone, Debug)]
 pub struct Fragmented {
@@ -597,17 +652,6 @@ impl Fragmented {
             out.extend_from_slice(&self.disk[start..start + len]);
         }
         out
-    }
-
-    /// The blocks that could hold image data, as a walk is offered them.
-    #[must_use]
-    pub fn candidates(&self) -> Vec<ByteOffset> {
-        (0..)
-            .step_by(BLOCK_BYTES)
-            .zip(self.disk.chunks(BLOCK_BYTES))
-            .filter(|(_, block)| classify(block).class.can_hold_image_data())
-            .map(|(at, _)| ByteOffset::new(at))
-            .collect()
     }
 }
 
@@ -767,6 +811,324 @@ fn encoded_rgb(
     encoder
         .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
         .expect("encoding a fixture photo must succeed");
+    out
+}
+
+/// A camera, by what all of its files have in common.
+///
+/// Two pictures of one camera have the same tables and the same sampling, so
+/// that the data of one decodes behind the beginning of the other.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub make: &'static str,
+    pub model: &'static str,
+    quality: u8,
+    /// How many blocks of the brightness there are for one of each colour.
+    sampling: jpeg_encoder::SamplingFactor,
+    /// MCUs between two restart markers, and none for zero.
+    restarts: u16,
+}
+
+impl Camera {
+    /// A compact camera of about 2008.
+    pub const COMPACT: Self = Self {
+        make: "Argos",
+        model: "Compact",
+        quality: 92,
+        sampling: jpeg_encoder::SamplingFactor::F_2_1,
+        restarts: 0,
+    };
+
+    /// Another one, which puts a restart marker behind every four units. One in
+    /// eight did.
+    pub const MARKED: Self = Self {
+        model: "Marked",
+        restarts: 4,
+        ..Self::COMPACT
+    };
+
+    /// One that turns the pictures it took upright. The two blocks of a unit then lie one
+    /// below the other. One in eight did.
+    pub const TURNED: Self = Self {
+        model: "Turned",
+        sampling: jpeg_encoder::SamplingFactor::F_1_2,
+        ..Self::COMPACT
+    };
+
+    /// One whose restart markers are as far apart as those of no other. So nothing but the
+    /// header of one of its photographs reads the data of another.
+    pub const UNCOMMON: Self = Self {
+        model: "Uncommon",
+        restarts: 24,
+        ..Self::COMPACT
+    };
+
+    /// A telephone of some years later.
+    pub const PHONE: Self = Self {
+        make: "Argos",
+        model: "Phone",
+        quality: 88,
+        sampling: jpeg_encoder::SamplingFactor::F_2_2,
+        restarts: 0,
+    };
+
+    /// The same one with its pictures set to another `quality`. Only its quantizers are others
+    /// then, so the data of either reads with the header of the other.
+    #[must_use]
+    pub const fn set_to(self, quality: u8) -> Self {
+        Self { quality, ..self }
+    }
+
+    /// The file it writes for a picture of `width` x `height`, `taken` at a date
+    /// as EXIF has it. What is in the picture follows from `seed`.
+    ///
+    /// The EXIF comes first and holds a thumbnail. So what it takes to decode
+    /// the picture lies some clusters into the file.
+    #[must_use]
+    pub fn picture(&self, width: u16, height: u16, taken: &str, seed: u64) -> Vec<u8> {
+        self.picture_moved(width, height, taken, seed, (0, 0))
+    }
+
+    /// The file it writes for the same scene a moment later, when whoever holds
+    /// the camera has `moved` it by so many pixels to the right and down.
+    ///
+    /// The noise of the sensor is another one unless nothing moved.
+    #[must_use]
+    pub fn picture_moved(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        moved: (usize, usize),
+    ) -> Vec<u8> {
+        let pixels = scene(width.into(), height.into(), seed, moved);
+        self.file(&pixels, (width, height), taken)
+    }
+
+    /// The file of a picture that has a black bar above and one below, both of `rows`
+    /// pixels.
+    #[must_use]
+    pub fn picture_in_bars(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        rows: u16,
+    ) -> Vec<u8> {
+        let mut pixels = scene(width.into(), height.into(), seed, (0, 0));
+        let bar = usize::from(width) * usize::from(rows) * 3;
+        let below = pixels.len() - bar;
+        pixels[..bar].fill(0);
+        pixels[below..].fill(0);
+        self.file(&pixels, (width, height), taken)
+    }
+
+    /// The file of a picture whose thumbnail shows more of the scene than it does: so many
+    /// `rows` of pixels above and below, and as much more on both sides.
+    ///
+    /// Sensors have more pixels than the pictures of a camera, and it makes the thumbnail
+    /// from what it likes.
+    #[must_use]
+    pub fn picture_within(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        rows: u16,
+    ) -> Vec<u8> {
+        let beside = u32::from(rows) * u32::from(width) / u32::from(height);
+        let beside = u16::try_from(beside).expect("as many as the rows, about");
+        let all = (width + 2 * beside, height + 2 * rows);
+        let around = scene(all.0.into(), all.1.into(), seed, (0, 0));
+        let lines = around.chunks_exact(usize::from(all.0) * 3);
+        let lines = lines.skip(rows.into()).take(height.into());
+        let own = usize::from(beside) * 3..usize::from(beside + width) * 3;
+        let pixels: Vec<u8> = lines.flat_map(|line| &line[own.clone()]).copied().collect();
+        self.file_with(&pixels, (width, height), taken, (&around, all))
+    }
+
+    /// The file it writes for `pixels`, three bytes each.
+    fn file(&self, pixels: &[u8], size: (u16, u16), taken: &str) -> Vec<u8> {
+        self.file_with(pixels, size, taken, (pixels, size))
+    }
+
+    /// The same with a thumbnail of what is `shown`, which is as large as that says.
+    fn file_with(
+        &self,
+        pixels: &[u8],
+        size: (u16, u16),
+        taken: &str,
+        (shown, shown_size): (&[u8], (u16, u16)),
+    ) -> Vec<u8> {
+        /// The size of the thumbnail in the EXIF of every camera. One of another shape
+        /// has bars beside it.
+        const THUMBNAIL: (u16, u16) = (160, 120);
+
+        let small = framed(shown, shown_size, THUMBNAIL);
+        let thumbnail = self.encoded(&small, THUMBNAIL);
+        let stated = (u32::from(size.0), u32::from(size.1));
+        let exif = exif_capture(self.make, self.model, taken, stated);
+        let exif = with_thumbnail(exif, &thumbnail);
+
+        // Where others have the segment of JFIF, a camera has its EXIF.
+        let bare = self.encoded(pixels, size);
+        assert_eq!(bare[2..4], [0xFF, 0xE0], "the encoder begins with JFIF");
+        let jfif = 2 + usize::from(u16::from_be_bytes([bare[4], bare[5]]));
+        let segment = u16::try_from(exif.len() + 2).expect("a small thumbnail");
+        let mut out = bare[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&segment.to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&bare[2 + jfif..]);
+        out
+    }
+
+    fn encoded(&self, pixels: &[u8], (width, height): (u16, u16)) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, self.quality);
+        encoder.set_sampling_factor(self.sampling);
+        if self.restarts > 0 {
+            encoder.set_restart_interval(self.restarts);
+        }
+        encoder
+            .encode(pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .expect("encoding a fixture photo must succeed");
+        out
+    }
+}
+
+/// What a camera sees outdoors: a plain sky, ground with texture of every size,
+/// things with edges in front of both, and the noise of its sensor.
+///
+/// These take different numbers of bytes, and the horizon is a line across the
+/// whole picture, as a wrong join is. The camera has `moved` by so many pixels to
+/// the right and down.
+fn scene(width: usize, height: usize, seed: u64, moved: (usize, usize)) -> Vec<u8> {
+    /// Something in front: where it is, its colour, and how rough it is.
+    struct Thing {
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+        colour: [i64; 3],
+        grain: i64,
+    }
+    let colour = |noise: &mut Noise, from: i64| {
+        [(); 3].map(|()| from + i64::try_from(noise.below(90)).unwrap_or(0))
+    };
+
+    let mut noise = Noise::new(seed);
+    let sky = colour(&mut noise, 130);
+    let ground = colour(&mut noise, 50);
+    let horizon = height * (30 + noise.below(40)) / 100;
+    let things: Vec<Thing> = (0..3 + noise.below(5))
+        .map(|_| {
+            let (left, top) = (noise.below(width), noise.below(height));
+            let across = width / 12 + noise.below(width / 4);
+            let down = height / 12 + noise.below(height / 3);
+            Thing {
+                columns: left..left + across,
+                rows: top..top + down,
+                colour: colour(&mut noise, 40),
+                grain: i64::try_from(noise.below(3)).unwrap_or(0),
+            }
+        })
+        .collect();
+    if moved != (0, 0) {
+        noise = Noise::new(!seed);
+    }
+
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for y in moved.1..moved.1 + height {
+        // The sky is brighter towards the horizon.
+        let shade = i64::try_from(y * 40 / height).unwrap_or(0);
+        let behind = if y < horizon {
+            (sky.map(|level| level + shade), 0)
+        } else {
+            (ground, 2)
+        };
+        for x in moved.0..moved.0 + width {
+            let covers = |thing: &&Thing| thing.rows.contains(&y) && thing.columns.contains(&x);
+            let in_front = things.iter().rfind(covers);
+            let (colour, grain) = in_front.map_or(behind, |thing| (thing.colour, thing.grain));
+            // Clouds everywhere, and what is rough at three sizes besides.
+            let mut level = texture(seed, x, y, 8) / 8;
+            if grain > 0 {
+                let layers = [(5, 5), (3, 5), (1, 6)];
+                let layers = layers.map(|(size, part)| part * texture(seed, x, y, size));
+                level += grain * layers.iter().sum::<i64>() / 48;
+            }
+            pixels.extend(colour.map(|colour| clamp_channel(colour + level + noise.jitter(5))));
+        }
+    }
+    pixels
+}
+
+/// Smooth noise from -128 to 127: a random value at every corner of a grid of
+/// `1 << size` pixels, and in between what lies between them.
+fn texture(seed: u64, x: usize, y: usize, size: u32) -> i64 {
+    let cell = 1_usize << size;
+    let corner = |right: usize, down: usize| {
+        let place = ((y >> size) + down) << 32 | ((x >> size) + right);
+        i64::from(filler_word(seed, place as u64).to_le_bytes()[0]) - 128
+    };
+    let (across, down) = (x % cell, y % cell);
+    let weigh = |near: i64, far: i64, at: usize| {
+        let at = i64::try_from(at).unwrap_or(0);
+        near * ((1 << size) - at) + far * at
+    };
+    let above = weigh(corner(0, 0), corner(1, 0), across);
+    let below = weigh(corner(0, 1), corner(1, 1), across);
+    weigh(above, below, down) >> (2 * size)
+}
+
+/// `pixels`, three bytes each, reduced from one size to what fits into another, in
+/// the middle of black bars where that has another shape.
+fn framed(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+    let [width, height, across, down] = [from.0, from.1, to.0, to.1].map(u32::from);
+    let within = |size: u32, most: u16| u16::try_from(size).unwrap_or(most).min(most);
+    let filled = (
+        within(down * width / height, to.0),
+        within(across * height / width, to.1),
+    );
+    let small = reduced(pixels, from, filled);
+    let mut small = small.chunks_exact(usize::from(filled.0) * 3).peekable();
+    let (left, top) = ((to.0 - filled.0) / 2, (to.1 - filled.1) / 2);
+    let mut out = Vec::with_capacity(usize::from(to.0) * usize::from(to.1) * 3);
+    for y in 0..to.1 {
+        let row = small.next_if(|_| y >= top);
+        let mut line = vec![0; usize::from(to.0) * 3];
+        if let Some(row) = row {
+            line[usize::from(left) * 3..][..row.len()].copy_from_slice(row);
+        }
+        out.extend(line);
+    }
+    out
+}
+
+/// `pixels`, three bytes each, reduced from one size to another by the mean of
+/// what each new pixel stands for.
+fn reduced(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+    let [width, height, across, down] = [from.0, from.1, to.0, to.1].map(usize::from);
+    let mut out = Vec::with_capacity(across * down * 3);
+    for y in 0..down {
+        let rows = y * height / down..(y + 1) * height / down;
+        for x in 0..across {
+            let columns = x * width / across..(x + 1) * width / across;
+            let count = u32::try_from(rows.len() * columns.len())
+                .unwrap_or(1)
+                .max(1);
+            for channel in 0..3 {
+                let sum: u32 = rows
+                    .clone()
+                    .flat_map(|row| columns.clone().map(move |column| row * width + column))
+                    .map(|pixel| u32::from(pixels[pixel * 3 + channel]))
+                    .sum();
+                out.push(u8::try_from(sum / count).unwrap_or(u8::MAX));
+            }
+        }
+    }
     out
 }
 

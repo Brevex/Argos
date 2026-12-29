@@ -12,26 +12,25 @@
 
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
+use std::mem;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use argos_device::acquire::{Progress, Report};
+use argos_device::TrimState;
 use argos_device::disks::{self, NodeKind};
-use argos_device::{SectorRange, TrimState};
-use argos_engine::carve::graft::Grafted;
-use argos_engine::finding::ByteRange;
+use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
 use argos_engine::fs::{FsKind, Origin, Volume};
-use argos_engine::manifest::{Ceiling, Coverage, Manifest, TriageStatus};
+use argos_engine::manifest::{ArtifactRecord, Balance, Ceiling, Coverage, Manifest, TriageStatus};
 use argos_engine::store::PREVIEW_DIR;
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
-use crate::jobs::{Finished, Grafts, Scan};
+use crate::jobs::{Acquisition, Advance, Copied, Finished, Scan};
 use crate::lock;
-use crate::results::{self, Exported};
+use crate::results::{self, Exported, Filter};
 
-/// Artifacts and volumes listed before `--all` is needed.
+/// Artifacts, volumes and folders listed before `--all` is needed.
 ///
 /// A scan of a used disk records hundreds of thousands, and nobody reads a list
 /// that long. The head of it, strongest evidence first, answers "did my
@@ -51,7 +50,7 @@ fn count(label: &str, number: u64, text: &str) {
 }
 
 /// Prints what to know about a medium before trusting what comes from it.
-pub fn warnings(warnings: &[String]) {
+fn warnings(warnings: &[String]) {
     for warning in warnings {
         line("warning", warning);
     }
@@ -64,9 +63,13 @@ pub fn opened(scan: &Scan) {
     warnings(&scan.warnings);
 }
 
-/// Prints what a new search has to go back to.
-pub fn resuming(points: usize) {
-    line("resuming", format_args!("{points} fragmentation points"));
+/// Prints what a new search has to go back to: so many `broken` images, and so many
+/// runs of data that are `left`.
+pub fn resuming(broken: usize, left: usize) {
+    line(
+        "resuming",
+        format_args!("{broken} images that break off, {left} runs of data that nobody has"),
+    );
 }
 
 /// Prints what a scan came to, and where the record of it is.
@@ -75,38 +78,7 @@ pub fn finished(finished: &Finished) {
         Ok(report) => summary(report),
         Err(_) => line("state", "failed"),
     }
-    if let Some(graft) = &finished.graft {
-        line("warning", graft);
-    }
     line("manifest", finished.manifest.display());
-}
-
-/// Prints the frame the grafted strips are drawn in.
-pub fn reference((width, height): (u16, u16)) {
-    line("reference", format_args!("{width}x{height}"));
-}
-
-/// Prints one picture made from a fragment that had no header.
-pub fn graft(name: &str, grafted: &Grafted) {
-    let ((width, height), at) = (grafted.dimensions, grafted.at);
-    println!("  {name}  {width}x{height} entered at medium offset {at}");
-}
-
-/// Prints what a graft sweep came to, and what that is not.
-pub fn grafted(grafts: Grafts) {
-    let Grafts {
-        entered,
-        written,
-        stopped,
-    } = grafts;
-    println!("entered {entered} orphaned runs, {written} decoded to a picture");
-    if stopped {
-        println!("the sweep was stopped before the end of its range");
-    }
-    println!(
-        "these are pixels in a header this tool supplied, not files the medium held: the frame \
-         size is the reference's and each strip's position inside it is unknown"
-    );
 }
 
 /// Prints what an export copied, and what it did not.
@@ -134,32 +106,50 @@ pub fn exported(exported: &Exported) {
     }
 }
 
-/// Prints what a copy holds, and exactly what it does not.
-pub fn acquired(report: &Report) {
-    let sectors = report.sector_count();
-    line(
-        "acquired",
-        format_args!("{} of {sectors} sectors", report.recovered_sectors()),
+/// Prints what a copy is about to read, and what it goes on from.
+pub fn copying(copy: &Acquisition) {
+    line("sectors", copy.sectors);
+    count(
+        "resuming",
+        copy.copied,
+        "sectors were read by an earlier copy into the same image",
     );
-    if report.is_complete() {
+    warnings(&copy.warnings);
+}
+
+/// Prints what a copy holds, and exactly what it does not.
+pub fn acquired(copy: &Copied) {
+    let (sectors, recovered) = (copy.sectors(), copy.recovered());
+    line("acquired", format_args!("{recovered} of {sectors} sectors"));
+    if recovered == sectors {
         line("image", "every sector was read");
     }
     count(
         "stopped",
-        report.not_attempted(),
-        "sectors were never tried; the image ends before them or holds zeroes in their place",
+        copy.not_attempted(),
+        "sectors were never tried; the image ends before them or holds zeroes in their place, \
+         and the same command goes on with them",
     );
-    // Named one by one, because this is where the image holds zeroes that were
-    // never on the medium (`A-CONFIDENCE-HONEST`).
-    let unreadable: &[SectorRange] = report.unreadable();
+    // The map has every one of these. This is where the image holds zeroes that
+    // were never on the medium (`A-CONFIDENCE-HONEST`).
+    let unreadable = copy.unreadable().count();
     count(
         "damage",
-        unreadable.len() as u64,
+        unreadable as u64,
         "unreadable runs are zero-filled placeholders in the image, never read data",
     );
-    for range in unreadable {
+    for range in copy.unreadable().take(LISTED_BY_DEFAULT) {
         line("", range);
     }
+    count(
+        "",
+        unreadable.saturating_sub(LISTED_BY_DEFAULT) as u64,
+        "more are in the map",
+    );
+    if let Some(digest) = copy.digest {
+        line("sha256", digest);
+    }
+    line("map", copy.map_path.display());
 }
 
 /// Prints the media this machine exposes, and the shadow copies it holds.
@@ -231,8 +221,15 @@ fn summary(report: &ScanReport) {
     if coverage.ceilings.contains(&Ceiling::ReassemblyBudget) {
         line(
             "budget",
-            "reassembly ran out of its decode budget; candidates were left untried and the medium \
-             may hold more",
+            "reassembly ran out of its time; candidates were left untried and the medium may hold \
+             more",
+        );
+    }
+    if coverage.ceilings.contains(&Ceiling::ReassemblyMemory) {
+        line(
+            "capped",
+            "the medium holds more leftover data of photographs than one search keeps; pieces in \
+             the rest of it were not looked for",
         );
     }
     count(
@@ -254,13 +251,15 @@ fn summary(report: &ScanReport) {
     labels(report);
     metadata(report);
     shortfalls(report);
+    if let Some(found) = &coverage.balance {
+        balance(found);
+    }
 }
 
 /// Prints what the filesystems on the medium still knew.
 fn metadata(report: &ScanReport) {
     let coverage = &report.coverage;
     let census = &coverage.residue_census;
-    let lost = &report.lost_files;
     if !report.volumes.is_empty() {
         line(
             "volumes",
@@ -290,8 +289,7 @@ fn metadata(report: &ScanReport) {
         line(
             "records",
             format_args!(
-                "{} orphaned metadata records read, {} intact; of those {} still flagged in use \
-                 and not reported",
+                "{} orphaned metadata records read, {} intact, {} of these not marked as deleted",
                 census.seen, census.valid, census.in_use
             ),
         );
@@ -307,23 +305,17 @@ fn metadata(report: &ScanReport) {
     count(
         "stale",
         coverage.metadata_unconfirmed,
-        "metadata claims pointed at bytes that are not the file they name; nothing was reported \
-         for them",
+        "files with the name of an image are no longer where metadata says they were; nothing was \
+         reported for them",
     );
-    // Apart from the artifacts, because not one byte of these was read. That
-    // the medium still remembers them is worth saying: without it, a disk that
-    // was formatted again would pass for one that never held anything.
-    if !lost.is_empty() {
-        line(
-            "lost",
-            format_args!(
-                "{} deleted files are still named and dated by surviving metadata ({} with a \
-                 name); no bytes of them were recovered — see `lost_files` in the manifest",
-                lost.len(),
-                lost.iter().filter(|lost| lost.name.is_some()).count()
-            ),
-        );
-    }
+    // Without it, a disk that was written over would pass for one that never
+    // held anything.
+    count(
+        "lost",
+        report.lost_files.len() as u64,
+        "pictures and films that file systems name did not come back under their names; \
+         `argos report --lost` lists them by folder",
+    );
 }
 
 /// Prints what kept the scan from finding, or from writing, more.
@@ -333,12 +325,18 @@ fn shortfalls(report: &ScanReport) {
         &report.unreadable,
         "; their contents are unknown and nothing was recovered from them",
     );
-    if coverage.ceilings.contains(&Ceiling::Detection) {
-        line(
-            "capped",
-            "the surface held more signature or anchor matches than one scan reports; results are \
-             incomplete",
-        );
+    for (ceiling, held) in [
+        (Ceiling::Detection, "signatures of images"),
+        (Ceiling::Metadata, "records of file systems"),
+    ] {
+        if coverage.ceilings.contains(&ceiling) {
+            line(
+                "capped",
+                format_args!(
+                    "the surface held more {held} than one scan keeps; results are incomplete"
+                ),
+            );
+        }
     }
     for (label, number, text) in [
         (
@@ -347,9 +345,9 @@ fn shortfalls(report: &ScanReport) {
             "findings whose bytes could not be read back",
         ),
         (
-            "lost",
+            "cut",
             coverage.dropped_unreadable,
-            "findings run into a damaged region, and at most what lies before it was recovered",
+            "findings run into a damaged region, and what lay in it is missing from them",
         ),
         (
             "omitted",
@@ -363,10 +361,27 @@ fn shortfalls(report: &ScanReport) {
             "images were reported as the part of themselves that decodes",
         ),
         (
+            "rebuilt",
+            coverage.rebuilt,
+            "photographs were put together without a part that is gone; what it showed is grey",
+        ),
+        (
+            "grafted",
+            coverage.grafted,
+            "pieces of photographs whose header is gone are shown with that of another; their \
+             brightness, their contrast and their place in the picture are not known for sure",
+        ),
+        (
             "skipped",
             coverage.reassembly_skipped_small,
             "fragmented candidates declare a picture under the size floor and were not searched; \
              a run with a lower floor searches them",
+        ),
+        (
+            "skipped",
+            coverage.reassembly_skipped_known,
+            "fragmented candidates were not searched, because they lie in files of today or in \
+             images that came back",
         ),
     ] {
         count(label, number, text);
@@ -408,6 +423,50 @@ fn labels(report: &ScanReport) {
     );
 }
 
+/// Prints what the bytes that were read are. The last line is there even when
+/// it says zero, because it is the one that says whether to go on looking.
+fn balance(balance: &Balance) {
+    let mut label = "balance";
+    for (bytes, text) in [
+        (balance.recovered, "of what was recovered"),
+        (balance.in_use, "in use today"),
+        (balance.blank, "blank"),
+        (balance.unreadable, "that could not be read"),
+        (balance.other, "of anything else"),
+    ] {
+        if bytes > 0 {
+            line(
+                mem::take(&mut label),
+                format_args!("{} {text}", size(bytes)),
+            );
+        }
+    }
+    line(
+        label,
+        format_args!(
+            "{} of JPEG data that none of these has, which is what can be left of pictures that \
+             did not come back",
+            size(balance.orphaned_jpeg)
+        ),
+    );
+}
+
+/// `bytes` in the largest unit of which there is at least one.
+fn size(bytes: u64) -> String {
+    let (mut unit, mut below) = ("bytes", 1);
+    for larger in ["KiB", "MiB", "GiB", "TiB"] {
+        if bytes / below < 1024 {
+            break;
+        }
+        (unit, below) = (larger, below * 1024);
+    }
+    if below == 1 {
+        return format!("{bytes} {unit}");
+    }
+    let tenths = u128::from(bytes) * 10 / u128::from(below);
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
+}
+
 /// Prints how much of the medium refused to be read, and what follows from it.
 fn damage(unreadable: &[ByteRange], consequence: &str) {
     if !unreadable.is_empty() {
@@ -430,10 +489,61 @@ fn residual(volumes: &[Volume]) -> usize {
         .count()
 }
 
-/// Prints what a session recovered, read back from its manifest.
-pub fn manifest(manifest: &Manifest, all: bool) {
+/// Prints what a session recovered, read back from its manifest: all of it with an
+/// account of the run, or what `filter` admits.
+pub fn manifest(manifest: &Manifest, filter: &Filter, all: bool) {
     line("source", &manifest.source);
     line("state", &manifest.scan_state);
+    let records = results::ordered(manifest, filter);
+    if *filter == Filter::default() {
+        account(manifest);
+    } else {
+        line(
+            "chosen",
+            format_args!(
+                "{} of the {} artifacts recorded",
+                records.len(),
+                manifest.artifacts.len()
+            ),
+        );
+    }
+    let cameras = results::cameras(&records);
+    if !cameras.is_empty() {
+        let pictures: usize = cameras.iter().map(|camera| camera.pictures).sum();
+        line(
+            "cameras",
+            format_args!(
+                "{} took {pictures} of the pictures written here; `--camera`, `--taken-from` and \
+                 `--taken-until` choose among them",
+                cameras.len()
+            ),
+        );
+    }
+    let (shown, left) = cameras.split_at(listed(cameras.len(), all));
+    for camera in shown {
+        // The day is the first part of what EXIF stores.
+        let day = |taken: &str| printable(taken.split(' ').next().unwrap_or_default());
+        let days = camera.taken.as_ref().map_or_else(
+            || "undated".to_owned(),
+            |(first, last)| match (day(first), day(last)) {
+                (first, last) if first == last => first,
+                (first, last) => format!("{first} to {last}"),
+            },
+        );
+        println!(
+            "  {:>12}  {days:<24}  {}",
+            camera.pictures,
+            printable(&camera.name)
+        );
+    }
+    if !left.is_empty() {
+        println!("  … and {} more cameras", left.len());
+    }
+    pictures(&records, all);
+}
+
+/// Prints what a run did, and where it could have found more.
+fn account(manifest: &Manifest) {
     line("tool", &manifest.tool_version);
     // Two numbers, because the manifest is an account of the medium and the
     // directory is what the person asked for (`A-CONFIDENCE-HONEST`).
@@ -477,14 +587,18 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         volumes(&manifest.volumes);
         coverage(found);
     }
+    count(
+        "lost",
+        manifest.lost_files.len() as u64,
+        "pictures and films that file systems name did not come back under their names; `--lost` \
+         lists them by folder",
+    );
+}
 
-    let listed = results::ordered(manifest);
-    let shown = if all {
-        listed.len()
-    } else {
-        listed.len().min(LISTED_BY_DEFAULT)
-    };
-    for record in &listed[..shown] {
+/// Prints `records`, `all` of them or the first ones.
+fn pictures(records: &[&ArtifactRecord], all: bool) {
+    let (shown, left) = records.split_at(listed(records.len(), all));
+    for record in shown {
         print!(
             "  {:<12} {:>12} bytes  {:<16} at {}  {}",
             record.name.as_deref().unwrap_or("(not written)"),
@@ -497,10 +611,16 @@ pub fn manifest(manifest: &Manifest, all: bool) {
             print!("  {width}x{height}");
         }
         if let Some(taken) = &record.taken {
-            print!("  taken {taken}");
+            print!("  taken {}", printable(taken));
+        }
+        if let Some(name) = &record.recovered_name {
+            print!("  was {}", path(record.recovered_folder.as_deref(), name));
+        }
+        if let Some(file) = &record.probable_file {
+            print!("  probably {}", path(file.folder.as_deref(), &file.name));
         }
         if let Some(deleted) = record.deleted_unix {
-            print!("  deleted {deleted}");
+            print!("  deleted {}", day(deleted));
         }
         if let Some(label) = record.triage_label {
             print!("  {label}");
@@ -510,13 +630,174 @@ pub fn manifest(manifest: &Manifest, all: bool) {
         }
         println!();
     }
-    if shown < listed.len() {
+    if !left.is_empty() {
         println!(
             "  … and {} more, weaker evidence first onwards; `--all` lists them, and the \
              manifest records every one either way",
-            listed.len() - shown
+            left.len()
         );
     }
+}
+
+/// Prints the pictures and films that a session names and that did not come back,
+/// folder by folder.
+///
+/// A folder and the days that its files are from tell people which ones these
+/// were, long before the name that a camera gave to each does.
+pub fn lost(manifest: &Manifest, all: bool) {
+    line("source", &manifest.source);
+    line("state", &manifest.scan_state);
+    let folders = results::lost_folders(manifest);
+    if folders.is_empty() {
+        line(
+            "lost",
+            "no file system that this run read names a picture that did not come back",
+        );
+    } else {
+        let bytes = folders
+            .iter()
+            .fold(0, |sum: u64, folder| sum.saturating_add(folder.bytes));
+        line(
+            "lost",
+            format_args!(
+                "{} pictures and films did not come back under their names: {} in {} folders",
+                manifest.lost_files.len(),
+                size(bytes),
+                folders.len()
+            ),
+        );
+        line(
+            "",
+            "what one of them held can be among the artifacts that have no name",
+        );
+    }
+    let reached = manifest.coverage.iter().flat_map(|found| &found.ceilings);
+    for &reached in reached.filter(|reached| **reached == Ceiling::Metadata) {
+        ceiling(reached);
+    }
+
+    let (shown, left) = folders.split_at(listed(folders.len(), all));
+    for folder in shown {
+        println!(
+            "  {:>6} {:<5}  {:>10}  {:<24}  {}",
+            folder.files.len(),
+            if folder.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            size(folder.bytes),
+            days(folder.files.iter().filter_map(|file| written(file))),
+            folder
+                .path
+                .map_or_else(|| "(folder unknown)".to_owned(), folder_path),
+        );
+        for file in folder.files.iter().filter(|_| all) {
+            print!(
+                "  {:>24}  {:<24}    {}",
+                size(file.size),
+                days(written(file).into_iter()),
+                match file.name.as_str() {
+                    "" => "(name unknown)".to_owned(),
+                    name => printable(name),
+                }
+            );
+            if let Some(deleted) = file.timestamps.deleted {
+                print!("  deleted {}", day(unix_seconds(deleted)));
+            }
+            println!();
+        }
+    }
+    if !left.is_empty() {
+        let files: usize = left.iter().map(|folder| folder.files.len()).sum();
+        println!("  … and {files} more in {} other folders", left.len());
+    }
+    if !all && !folders.is_empty() {
+        println!("  `--all` lists every folder and every file");
+    }
+}
+
+/// How many of `len` things a list has, `all` of them or the first ones.
+fn listed(len: usize, all: bool) -> usize {
+    if all { len } else { len.min(LISTED_BY_DEFAULT) }
+}
+
+/// When `file` was last written, or else made: a copy keeps the first, and that
+/// is when a photograph was taken.
+fn written(file: &LostFile) -> Option<SystemTime> {
+    file.timestamps.modified.or(file.timestamps.created)
+}
+
+/// The days that `times` go from and to, or the one that all are in.
+fn days(times: impl Iterator<Item = SystemTime> + Clone) -> String {
+    let Some((first, last)) = times.clone().min().zip(times.max()) else {
+        return "undated".to_owned();
+    };
+    let [first, last] = [first, last].map(|time| day(unix_seconds(time)));
+    if first == last {
+        first
+    } else {
+        format!("{first} to {last}")
+    }
+}
+
+/// The day that is `seconds` after 1970 began, or before it, in UTC.
+///
+/// The time can be anything that a medium or a manifest states, so it takes no
+/// loop over years. It is `civil_from_days` of Howard Hinnant's
+/// *chrono-Compatible Low-Level Date Algorithms*: a year begins in March, which
+/// puts the leap day at its end, and 400 of them have the same days each time.
+fn day(seconds: i64) -> String {
+    /// Days in 400 years, and those from the first of March of year 0 to 1970.
+    const ERA: i64 = 146_097;
+    const TO_1970: i64 = 719_468;
+    let days = seconds.div_euclid(86_400) + TO_1970;
+    let (era, day) = (days.div_euclid(ERA), days.rem_euclid(ERA));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    format!("{:04}-{month:02}-{day:02}", 400 * era + year + next)
+}
+
+/// The path of a file from what is known of its folder on.
+fn path(folder: Option<&str>, name: &str) -> String {
+    let folder = folder.map(folder_path).unwrap_or_default();
+    let between = if folder.is_empty() || folder.ends_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    format!("{folder}{between}{}", printable(name))
+}
+
+/// The path of a folder, with a mark in front when it does not begin at the root.
+fn folder_path(path: &str) -> String {
+    let before = if path.starts_with('/') { "" } else { "…/" };
+    format!("{before}{}", printable(path))
+}
+
+/// `text` of the medium without what would do something to the terminal, or
+/// show the letters of the line in another order.
+fn printable(text: &str) -> String {
+    let is_safe = |letter: char| {
+        let is_order = matches!(letter,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        !letter.is_control() && !is_order
+    };
+    let letters = text.chars().map(|letter| {
+        if is_safe(letter) {
+            letter
+        } else {
+            char::REPLACEMENT_CHARACTER
+        }
+    });
+    letters.collect()
 }
 
 /// Prints the volumes a run located: how many of each family, then the first
@@ -546,15 +827,18 @@ fn volumes(volumes: &[Volume]) {
         line("", format_args!("{count} {kind}"));
     }
     for volume in volumes.iter().take(LISTED_BY_DEFAULT) {
+        let formatted = volume.formatted.map(unix_seconds).map(day);
+        let formatted = formatted.map(|day| format!(", formatted {day}"));
         line(
             "",
             format_args!(
-                "{:<6} {:<8} at {}, {} bytes, {} per allocation unit",
+                "{:<6} {:<8} at {}, {} bytes, {} per allocation unit{}",
                 volume.kind,
                 volume.origin,
                 volume.range.start,
                 volume.range.len,
-                volume.allocation_bytes
+                volume.allocation_bytes,
+                formatted.unwrap_or_default()
             ),
         );
     }
@@ -562,7 +846,7 @@ fn volumes(volumes: &[Volume]) {
         line(
             "",
             format_args!(
-                "… and {} more anchors, all in the manifest",
+                "… and {} more, all in the manifest",
                 volumes.len() - LISTED_BY_DEFAULT
             ),
         );
@@ -591,17 +875,18 @@ fn coverage(coverage: &Coverage) {
         ),
         (
             census.non_resident,
-            "orphaned records carry a run list — the map of a deleted file's fragments, in the \
-             lost volume's own units",
+            "orphaned records carry a run list — the map of a file's fragments, in the units of \
+             the volume it was in",
         ),
         (
             census.in_use,
-            "orphaned records are still flagged in use, so the scan did not report them",
+            "orphaned records are not marked as deleted: a format took their volume with the files \
+             in it",
         ),
         (
             coverage.metadata_unconfirmed,
-            "metadata claims pointed at bytes that are not the file they name, and nothing was \
-             reported for them",
+            "files with the name of an image are no longer where metadata says they were, and \
+             nothing was reported for them",
         ),
         (
             coverage.omitted_assets,
@@ -613,12 +898,20 @@ fn coverage(coverage: &Coverage) {
             "images were reported as the part of themselves that decodes",
         ),
         (
+            coverage.rebuilt,
+            "photographs were put together without a part that is gone; what it showed is grey",
+        ),
+        (
+            coverage.grafted,
+            "pieces of photographs whose header is gone are shown with that of another",
+        ),
+        (
             coverage.reassembly_skipped_small,
             "fragmented candidates declare a picture under the size floor and were not searched",
         ),
         (
             coverage.dropped_unreadable,
-            "findings run into a damaged region, and at most what lies before it was recovered",
+            "findings run into a damaged region, and what lay in it is missing from them",
         ),
         (
             coverage.unrecoverable,
@@ -637,12 +930,20 @@ fn coverage(coverage: &Coverage) {
             coverage.reassembled, coverage.reassembly_attempted
         );
     }
-    for ceiling in &coverage.ceilings {
-        line(
-            "ceiling",
-            format_args!("{ceiling} reached; the run looked at less than it set out to"),
-        );
+    for &reached in &coverage.ceilings {
+        ceiling(reached);
     }
+    if let Some(found) = &coverage.balance {
+        balance(found);
+    }
+}
+
+/// Prints that a run reached a limit.
+fn ceiling(reached: Ceiling) {
+    line(
+        "ceiling",
+        format_args!("{reached} reached; the run looked at less than it set out to"),
+    );
 }
 
 /// Shortest time between two drawings of the status line. Ten a second read as
@@ -674,7 +975,7 @@ struct Shown {
 impl Shown {
     /// Writes a line that stays, over the status line if there is one.
     fn say(&mut self, text: impl Display) {
-        let width = std::mem::take(&mut self.width);
+        let width = mem::take(&mut self.width);
         let start = if width > 0 { "\r" } else { "" };
         eprintln!("{start}  {:<width$}", text.to_string());
     }
@@ -698,24 +999,21 @@ impl Status {
     /// a line of its own.
     pub fn finish(&self) {
         let mut shown = lock(&self.shown);
-        if std::mem::take(&mut shown.width) > 0 {
+        if mem::take(&mut shown.width) > 0 {
             eprintln!();
         }
     }
 
-    /// Shows how far a pass of a copy is.
-    pub fn copying(&self, progress: Progress) {
-        let (pass, done, total) = match progress {
-            Progress::Swept { done, total } => ("sweep", done, total),
-            Progress::Refined { done, total } => ("refine", done, total),
-        };
+    /// Shows how far a part of a copy is.
+    pub fn copying(&self, advance: Advance) {
+        let Advance { part, done, total } = advance;
         let mut shown = lock(&self.shown);
         if done == total {
-            shown.say(format_args!("{pass} done, {total} sectors"));
+            shown.say(format_args!("{part} done, {total} sectors"));
         } else {
             self.draw(&mut shown, |_| {
                 let percent = percent(done, total);
-                format!("{pass}{percent}   {done} of {total} sectors")
+                format!("{part}{percent}   {done} of {total} sectors")
             });
         }
     }
@@ -841,7 +1139,7 @@ pub fn on_key(act: impl Fn(&str) + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::clock;
+    use super::{clock, day, path, printable, size};
 
     /// A budget and what is gone of it are read side by side, so both take the
     /// same form.
@@ -858,5 +1156,80 @@ mod tests {
         assert_eq!(clock(3661), "1h01m");
         assert_eq!(clock(7200), "2h00m");
         assert_eq!(clock(86_399), "23h59m");
+    }
+
+    #[test]
+    fn a_size_is_never_rounded_up_to_more_than_there_is() {
+        assert_eq!(size(0), "0 bytes");
+        assert_eq!(size(1023), "1023 bytes");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size((10 << 20) - 1), "9.9 MiB");
+        assert_eq!(size(1_000_204_886_016), "931.5 GiB");
+        assert_eq!(size(u64::MAX), "16777215.9 TiB");
+    }
+
+    #[test]
+    fn a_day_is_right_in_every_year_that_a_medium_can_state() {
+        for (seconds, expected) in [
+            (0, "1970-01-01"),
+            (-1, "1969-12-31"),
+            (86_399, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_230_076_800, "2008-12-24"),
+            // Of the years that end a century, one in four has a leap day.
+            (-2_203_977_600, "1900-02-28"),
+            (-2_203_891_200, "1900-03-01"),
+            (4_107_456_000, "2100-02-28"),
+            (4_107_542_400, "2100-03-01"),
+            // Where the times of NTFS begin.
+            (-11_644_473_600, "1601-01-01"),
+        ] {
+            assert_eq!(day(seconds), expected);
+        }
+        // Each day of 400 years is the one behind the last.
+        let mut before = (1969, 12, 31);
+        for days in 0..146_097 {
+            let text = day(days * 86_400);
+            let mut parts = text.split('-').map(|part| part.parse().expect("a number"));
+            let next = [(); 3].map(|()| parts.next().expect("three parts"));
+            let (year, month, last) = before;
+            let expected = [
+                [year, month, last + 1],
+                [year, month + 1, 1],
+                [year + 1, 1, 1],
+            ];
+            let step = expected.iter().position(|day| *day == next);
+            let step = step.unwrap_or_else(|| panic!("{next:?} is not behind {before:?}"));
+            assert!(
+                step == 0 || last >= 28,
+                "{before:?} was the last of its month"
+            );
+            before = next.into();
+        }
+        assert_eq!(before, (2369, 12, 31));
+        for seconds in [i64::MIN, i64::MAX] {
+            assert_ne!(day(seconds), "");
+        }
+    }
+
+    #[test]
+    fn a_name_of_the_medium_does_nothing_to_the_terminal() {
+        assert_eq!(printable("Ação à beira-mar.jpg"), "Ação à beira-mar.jpg");
+        assert_eq!(printable("a\u{1B}[2J\n.jpg"), "a\u{FFFD}[2J\u{FFFD}.jpg");
+        // Shown from the right to the left it would end in `.jpg`.
+        assert_eq!(printable("a\u{202E}gpj.exe"), "a\u{FFFD}gpj.exe");
+    }
+
+    #[test]
+    fn a_path_says_whether_it_begins_at_the_root() {
+        for (folder, expected) in [
+            (Some("/"), "/a.jpg"),
+            (Some("/Trips/2008"), "/Trips/2008/a.jpg"),
+            (Some("2008"), "…/2008/a.jpg"),
+            (None, "a.jpg"),
+        ] {
+            assert_eq!(path(folder, "a.jpg"), expected);
+        }
     }
 }

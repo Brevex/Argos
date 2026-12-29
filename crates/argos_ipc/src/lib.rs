@@ -110,7 +110,8 @@ pub enum Call {
     AcquireStart {
         /// Block device or image file to copy, opened read-only.
         source: String,
-        /// Path of the raw image to create. Must not already exist.
+        /// Path of the raw image to create, or of an unfinished one of this medium to go on
+        /// with. Any other file there is left as it is, and the call fails.
         to: String,
     },
 }

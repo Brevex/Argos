@@ -31,7 +31,7 @@
 
 <div class="jobs" role="radiogroup" aria-label="What to do with this drive">
   {#each JOBS as { id, name, about } (id)}
-    <label class:selected={job === id} class:disabled>
+    <label class={{ selected: job === id, disabled }}>
       <Radio name="job" value={id} checked={job === id} {disabled} onSelect={() => onChange(id)} />
       <span class="words">
         <span class="name">{name}</span>

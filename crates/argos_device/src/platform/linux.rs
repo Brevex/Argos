@@ -33,6 +33,7 @@ const BLKSSZGET: libc::c_ulong = 0x1268;
 pub(crate) struct Disk {
     file: File,
     pub(crate) geometry: Geometry,
+    pub(crate) physical_sector: SectorSize,
     pub(crate) class: DeviceClass,
     pub(crate) trim: TrimState,
     /// Where reads that bypass the page cache land, since they need memory
@@ -60,12 +61,13 @@ impl Disk {
             .ok_or_else(|| io::Error::other(format!("its sectors are of {reported} bytes")))?;
         let geometry = Geometry::new(sector_size, device_size_bytes(&file)?);
         let sysfs = sysfs_entry(Path::new("/dev"), Path::new("/sys"), path);
-        let (class, trim) = sysfs.map_or((DeviceClass::Unknown, TrimState::Unknown), |entry| {
-            class_and_trim(&entry)
-        });
+        let entry = sysfs.as_deref();
+        let (class, trim) =
+            entry.map_or((DeviceClass::Unknown, TrimState::Unknown), class_and_trim);
         Ok(Self {
             file,
             geometry,
+            physical_sector: entry.and_then(physical_sector).unwrap_or(sector_size),
             class,
             trim,
             direct,
@@ -129,6 +131,18 @@ fn class_and_trim(entry: &Path) -> (DeviceClass, TrimState) {
         DeviceClass::from_rotational(rotational),
         TrimState::from_flag(discards),
     )
+}
+
+/// The sectors that the disk of `entry` really has, which since about 2011 hold eight of
+/// those it is addressed in.
+///
+/// `None` when the kernel does not say, and for a partition that begins within one, as those of
+/// Windows XP do. Where its sectors are then does not follow from an address in it.
+fn physical_sector(entry: &Path) -> Option<SectorSize> {
+    let number = |path: PathBuf| attribute(&path)?.parse::<u32>().ok();
+    let begins_with_one = number(entry.join("alignment_offset")) == Some(0);
+    let bytes = number(disk_of(entry).join("queue/physical_block_size"));
+    bytes.filter(|_| begins_with_one).and_then(SectorSize::new)
 }
 
 /// The entry of the disk that `entry` is, or is a partition of.

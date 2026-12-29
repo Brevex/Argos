@@ -6,28 +6,46 @@
 //!    current and residual.
 //! 3. **Validation.** Every signature hit goes through its format's state
 //!    machine, in parallel, each worker with a view of the medium of its own.
+//!    The lengths of the images then show volumes that nothing else does, and
+//!    the files of these come back as well.
 //! 4. **Reassembly.** What broke in validation is searched for its missing
-//!    pieces, region by region, from memory.
-//! 5. **Report.** Findings are merged, hashed in medium order and handed to the
-//!    sink, one by one, so that two runs write the same manifest.
+//!    pieces, wherever on the medium they are.
+//! 5. **Report.** Findings are merged, hashed and handed to the sink one by one,
+//!    in an order that is theirs, so that two runs write the same manifest.
 //!
 //! One thread reads because a disk that has to seek between several is slower
 //! than any processor here.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use std::{iter, thread};
 
 use crate::ScanError;
-use crate::carve::reassemble::Broken;
-use crate::finding::{ArtifactSink, ByteRange, Finding, Spans, Stage};
+use crate::carve::blocks::Surface;
+use crate::carve::{self, Scratch, Verdict};
+use crate::finding::{
+    ArtifactSink, ByteOffset, ByteRange, Finding, Format, Spans, Stage, read_up_to,
+};
+use crate::manifest::Manifest;
 use crate::session::{Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 
+mod election;
 mod filesystem;
+mod inventory;
+mod orphans;
 mod output;
+mod photographs;
 mod reassembly;
 mod sweep;
+
+use inventory::Inventory;
+
+/// Bytes of a sector, and the smallest allocation unit of any file system.
+const SECTOR: u64 = 512;
 
 /// One scan under way: what it was asked for, what it reads, and what it has
 /// found. Each stage is a method on it, in the file named for it.
@@ -40,6 +58,18 @@ struct Run<'a, V> {
     medium_len: u64,
     /// The bytes this scan covers.
     range: ByteRange,
+    /// What the blocks of the medium look like, when this run swept it.
+    surface: Option<Surface>,
+    /// Bytes that the files of the volumes of today have, or an image that came
+    /// back in the run that this one goes on from.
+    in_use: Spans,
+    /// The pictures that are known to have been there.
+    inventory: Inventory,
+    /// Images that are whole as they lie and yet break somewhere, by where they
+    /// begin ([`photographs::torn`]).
+    torn: HashMap<ByteOffset, ByteRange>,
+    /// Where photographs begin whose header reads the data of others.
+    lenders: Vec<ByteOffset>,
     report: ScanReport,
     findings: Vec<Finding>,
 }
@@ -53,14 +83,14 @@ impl<V> Run<'_, V> {
 
 /// Runs every configured stage over `medium`.
 ///
-/// Given `broken`, the fragmentation points an earlier run located, the stages
-/// that locate them are skipped. A scan of a large medium spends hours on
-/// those.
+/// Given the manifest of an `earlier` run, only the search for missing pieces is
+/// made, from what that one found out. A scan of a large medium spends hours on
+/// the stages before it.
 pub(crate) fn run<V, S>(
     config: &ScanConfig,
     control: &Control,
     medium: Medium<V>,
-    broken: Option<&[Broken]>,
+    earlier: Option<Manifest>,
     sink: &mut S,
     progress: &dyn ProgressSink,
 ) -> Result<ScanReport, ScanError>
@@ -75,19 +105,27 @@ where
         range: config.range_within(medium.len),
         medium_len: medium.len,
         views: medium.views,
+        surface: None,
+        in_use: Spans::default(),
+        inventory: Inventory::default(),
+        torn: HashMap::new(),
+        lenders: Vec::new(),
         report: ScanReport::default(),
         findings: Vec::new(),
     };
-    if let Some(broken) = broken {
-        run.report.fragmentation = broken.to_vec();
+    if let Some(earlier) = earlier {
+        run.go_on_from(earlier);
     } else {
         let swept = run.sweep();
-        if config.stages.filesystem {
-            run.recover_filesystems(&swept);
-        }
-        if config.stages.carving {
+        let stages = config.stages;
+        let orphans = stages.filesystem.then(|| run.recover_filesystems(&swept));
+        if stages.carving {
             run.validate(&swept.candidates);
         }
+        if let Some(orphans) = orphans {
+            run.place_orphans(&swept, orphans);
+        }
+        run.surface = Some(swept.surface);
     }
     run.reassemble();
     run.write(sink)?;
@@ -97,18 +135,18 @@ where
 /// Hands `items` out to one thread per worker, until none is left or `stop`
 /// says so.
 ///
-/// What a thread learns stays in its worker, which comes back at the end. The
-/// threads share a position in the queue and nothing else (`M-THROUGHPUT`).
+/// What a thread learns stays in its worker. The threads share a position in the
+/// queue and nothing else (`M-THROUGHPUT`).
 fn share_out<T: Sync, W: Send>(
     items: &[T],
-    mut workers: Vec<W>,
+    workers: &mut [W],
     stop: impl Fn() -> bool + Sync,
     work: impl Fn(&mut W, usize, &T) + Sync,
-) -> Vec<W> {
+) {
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         let (next, stop, work) = (&next, &stop, &work);
-        for worker in &mut workers {
+        for worker in workers {
             scope.spawn(move || {
                 while !stop() {
                     let index = next.fetch_add(1, Ordering::Relaxed);
@@ -118,12 +156,189 @@ fn share_out<T: Sync, W: Send>(
             });
         }
     });
-    workers
+}
+
+/// What `work` says of each of `items`, in their order whichever thread it was.
+/// `None` is one that was not reached before the stage had to stop.
+fn answers<T: Sync, W: Send, A: Send>(
+    items: &[T],
+    workers: &mut [W],
+    counter: &Counter<'_>,
+    work: impl Fn(&mut W, &T) -> A + Sync,
+) -> Vec<Option<A>> {
+    let workers = workers.iter_mut();
+    let mut workers: Vec<_> = workers.map(|worker| (worker, Vec::new())).collect();
+    share_out(
+        items,
+        &mut workers,
+        || counter.must_stop(),
+        |(worker, given), index, item| given.push((index, work(worker, item))),
+    );
+    let mut answers: Vec<Option<A>> = iter::repeat_with(|| None).take(items.len()).collect();
+    for (index, answer) in workers.into_iter().flat_map(|(_, given)| given) {
+        answers[index] = Some(answer);
+    }
+    answers
+}
+
+/// What begins at `start` of `src`, looked at up to `limit` or up to what does not
+/// read in front of that, and which of the two it was.
+///
+/// A decoder reads ahead, so a read can fail for an image that ends before the
+/// damage, which is `known` to begin there. A sector that has stopped reading
+/// since lies behind where the failed read began.
+fn judge<R: Read + Seek>(
+    format: Format,
+    src: &mut R,
+    start: ByteOffset,
+    mut limit: u64,
+    known: u64,
+    scratch: &mut Scratch,
+) -> (Verdict, u64) {
+    loop {
+        match carve::validate(format, src, start, limit, scratch) {
+            Ok(verdict) => return (verdict, limit),
+            Err(error) if limit <= known => limit = error.offset().get(),
+            Err(_) => limit = known,
+        }
+    }
 }
 
 fn read_exact_at<V: Read + Seek>(view: &mut V, at: u64, buf: &mut [u8]) -> io::Result<()> {
     view.seek(SeekFrom::Start(at))?;
     view.read_exact(buf)
+}
+
+/// A view of the medium that keeps the blocks it read last.
+///
+/// An image is looked at more than once: whether it is one, whether its pixels
+/// agree, and where it goes on. To read from a disk takes as long as to decode a
+/// megabyte.
+struct Cached<'a, V> {
+    view: &'a mut V,
+    /// What is not worth another try, which can take a failing disk seconds.
+    damage: &'a Spans,
+    blocks: Vec<Block>,
+    /// How often one of them was asked for.
+    asked: u64,
+    at: u64,
+}
+
+struct Block {
+    start: u64,
+    /// Fewer than a whole block has where the medium ends and where damage
+    /// begins, and none when it does not read.
+    bytes: Vec<u8>,
+    /// When it was asked for last.
+    asked: u64,
+}
+
+/// Bytes of a block of a [`Cached`] view.
+const CACHED_BYTES: usize = 64 * 1024;
+
+/// Blocks that it keeps, 12 MB of them: all of an ordinary photograph, or those
+/// of what the search for photographs reads in one go, and half as many again.
+const CACHED_BLOCKS: usize = 192;
+
+impl<'a, V: Read + Seek> Cached<'a, V> {
+    fn new(view: &'a mut V, damage: &'a Spans) -> Self {
+        Self {
+            view,
+            damage,
+            blocks: Vec::new(),
+            asked: 0,
+            at: 0,
+        }
+    }
+
+    /// Reads the blocks of `range`, in their order, while no other thread does so in the
+    /// same `turn`. A disk is fastest that way.
+    fn fetch_in(&mut self, turn: &Mutex<()>, range: Range<u64>) {
+        let _its_turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.fetch(range);
+    }
+
+    /// Reads the blocks of `range`, in their order.
+    fn fetch(&mut self, range: Range<u64>) {
+        let first = range.start - range.start % CACHED_BYTES as u64;
+        for start in (first..range.end).step_by(CACHED_BYTES) {
+            self.block(start);
+        }
+    }
+
+    /// The block that begins at `start`, as far as it reads.
+    fn block(&mut self, start: u64) -> &[u8] {
+        let known = self.blocks.iter().position(|block| block.start == start);
+        let index = known.unwrap_or_else(|| self.read_block(start));
+        self.asked += 1;
+        let block = &mut self.blocks[index];
+        block.asked = self.asked;
+        &block.bytes
+    }
+
+    /// Reads the block that begins at `start`, and says which one it is now. When
+    /// there are enough, it takes the place of the one that was asked for least
+    /// lately.
+    fn read_block(&mut self, start: u64) -> usize {
+        let index = if self.blocks.len() < CACHED_BLOCKS {
+            self.blocks.push(Block {
+                start,
+                bytes: Vec::new(),
+                asked: 0,
+            });
+            self.blocks.len() - 1
+        } else {
+            let oldest = (0..CACHED_BLOCKS).min_by_key(|&index| self.blocks[index].asked);
+            oldest.unwrap_or(0)
+        };
+        let block = &mut self.blocks[index];
+        block.start = start;
+        let sound = usize::try_from(self.damage.first_in(start) - start);
+        block
+            .bytes
+            .resize(CACHED_BYTES.min(sound.unwrap_or(CACHED_BYTES)), 0);
+        let filled = read_up_to(self.view, start, &mut block.bytes).unwrap_or(0);
+        block.bytes.truncate(filled);
+        index
+    }
+}
+
+impl<V: Read + Seek> Read for Cached<'_, V> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let within = self.at % CACHED_BYTES as u64;
+        let block = self.block(self.at - within);
+        let within = usize::try_from(within).unwrap_or(usize::MAX);
+        let mut rest = block.get(within..).unwrap_or_default();
+        let mut read = rest.read(buf)?;
+        if read == 0 {
+            // The medium ends here, or what comes next lies behind damage, or in a
+            // block that does not read. Some of that may.
+            let sound = usize::try_from(self.damage.first_in(self.at) - self.at);
+            let sound = buf.len().min(sound.unwrap_or(usize::MAX));
+            if sound == 0 && !buf.is_empty() {
+                return Err(io::Error::other("these bytes did not read before"));
+            }
+            self.view.seek(SeekFrom::Start(self.at))?;
+            read = self.view.read(&mut buf[..sound])?;
+        }
+        self.at = self.at.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
+impl<V: Read + Seek> Seek for Cached<'_, V> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.at = match pos {
+            SeekFrom::Start(at) => at,
+            // Only the medium knows where it ends.
+            SeekFrom::End(_) => self.view.seek(pos)?,
+            SeekFrom::Current(delta) => {
+                let at = self.at.checked_add_signed(delta);
+                at.ok_or(io::ErrorKind::InvalidInput)?
+            }
+        };
+        Ok(self.at)
+    }
 }
 
 /// Most progress events a stage counted in items emits, so that a million
@@ -269,6 +484,12 @@ impl<'a> Counter<'a> {
         matches!(self.bound, Bound::Deadline { budget } if self.elapsed() >= budget)
     }
 
+    /// Waits while the run is paused, and says whether the stage has to end: the
+    /// run was cancelled, or its time is up.
+    fn must_stop(&self) -> bool {
+        !self.control.wait_while_paused(self.progress) || self.is_out_of_time()
+    }
+
     fn millis(&self) -> u64 {
         u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -294,12 +515,14 @@ impl<'a> Counter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
-    use super::{Counter, PROGRESS_INTERVAL_MS};
-    use crate::finding::Stage;
+    use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, PROGRESS_INTERVAL_MS};
+    use crate::finding::{Spans, Stage};
+    use crate::fixture::Reads;
     use crate::session::{Control, ProgressSink, ScanEvent, Unit};
 
     /// Counts what a stage said, for tests about when it speaks.
@@ -337,7 +560,7 @@ mod tests {
     fn a_tick_speaks_for_a_stage_that_has_not_finished_an_item() {
         let (control, sink) = (Control::default(), Spoken::default());
         let mut counter =
-            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_mins(10));
 
         // Nothing yet: the stage has only just begun and has nothing to add.
         counter.tick();
@@ -376,11 +599,11 @@ mod tests {
     fn time_spent_paused_is_not_taken_from_a_budget() {
         let (control, sink) = (Control::default(), Spoken::default());
         let mut counter =
-            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_secs(600));
-        counter.started -= Duration::from_secs(8 * 60 * 60);
+            Counter::until(&control, &sink, Stage::Reassembly, Duration::from_mins(10));
+        counter.started -= Duration::from_hours(8);
         assert!(counter.is_out_of_time(), "the premise: hours went by");
 
-        control.pretend_paused_for(Duration::from_secs(8 * 60 * 60 - 60));
+        control.pretend_paused_for(Duration::from_mins(8 * 60 - 1));
         assert!(!counter.is_out_of_time());
         counter.tick();
         let (_, done, _) = sink.last().expect("the tick reported");
@@ -405,5 +628,62 @@ mod tests {
             (10, 10),
             "a bar past its end reports a run that overshot as one still going"
         );
+    }
+
+    #[test]
+    fn a_view_that_keeps_blocks_reads_as_the_medium_does() {
+        let len = 5 * CACHED_BYTES + 777;
+        let medium: Vec<u8> = (0..len).map(|at| at.to_le_bytes()[at % 3]).collect();
+        let bad = 2 * CACHED_BYTES as u64 + 10;
+        let mut damage = Spans::default();
+        damage.add(bad..bad + 512);
+        let reads = Reads::new();
+        let mut inner = reads.watching(Cursor::new(&medium));
+        let mut view = Cached::new(&mut inner, &damage);
+
+        let mut read_at = |at: usize, len: usize| {
+            let mut bytes = vec![0; len];
+            view.seek(SeekFrom::Start(at as u64)).expect("a place");
+            let mut filled = 0;
+            while let Ok(read @ 1..) = view.read(&mut bytes[filled..]) {
+                filled += read;
+            }
+            bytes.truncate(filled);
+            bytes
+        };
+        for (at, len) in [
+            (0, 10),
+            (CACHED_BYTES - 5, 10),
+            (4 * CACHED_BYTES, 3 * CACHED_BYTES),
+        ] {
+            let end = medium.len().min(at + len);
+            assert_eq!(read_at(at, len), medium[at..end], "{len} from {at}");
+        }
+        // The medium is asked itself for what lies beside the damage.
+        assert_eq!(
+            read_at(2 * CACHED_BYTES, 10),
+            medium[2 * CACHED_BYTES..][..10]
+        );
+        let before = reads.bytes();
+        assert_eq!(read_at(20, 100), medium[20..120]);
+        assert_eq!(reads.bytes(), before, "it is kept");
+    }
+
+    #[test]
+    fn a_view_gives_up_the_block_that_was_asked_for_least_lately() {
+        let medium = vec![7; (CACHED_BLOCKS + 1) * CACHED_BYTES];
+        let (reads, damage) = (Reads::new(), Spans::default());
+        let mut inner = reads.watching(Cursor::new(&medium));
+        let mut view = Cached::new(&mut inner, &damage);
+        let start = |index: usize| (index * CACHED_BYTES) as u64;
+        view.fetch(0..start(CACHED_BLOCKS));
+        view.block(0);
+        view.block(start(CACHED_BLOCKS));
+
+        let before = reads.bytes();
+        view.block(0);
+        assert_eq!(reads.bytes(), before);
+        view.block(start(1));
+        assert_eq!(reads.bytes(), before + CACHED_BYTES as u64);
     }
 }

@@ -1,52 +1,143 @@
 //! Where the volumes are: partition tables, and what earlier formats left.
 //!
-//! [`partition_tables`] lists what the medium says it holds now. A quick format
-//! overwrites a small region and nothing else, so the anchors of the filesystem
-//! before it survive elsewhere. [`scan_window`] looks for them at every sector
-//! and judges each by **internal consistency**, never by position. The reader of
-//! its filesystem then says which volume an anchor belongs to, if any.
+//! [`partitions`] lists where the medium says that it holds something now. A
+//! quick format overwrites a small region and nothing else, so the anchors of
+//! the filesystem before it survive elsewhere. [`scan_window`] looks for them at
+//! every sector and judges each by **internal consistency**, never by position.
+//! The reader of its filesystem then says which volume an anchor belongs to, if
+//! any.
 //!
 //! Partition tables from the UEFI specification, chapter 5, which describes the
-//! older MBR as well.
+//! older MBR as well. Logical partitions as Linux reads them
+//! (`block/partitions/msdos.c`), since no standard describes those.
 
 use std::io::{Read, Seek};
 
+use super::btrfs::TreeBlock;
 use super::ext4::Ext4;
 use super::fat::{self, Fat};
-use super::ntfs::{self, Ntfs};
-use super::{FsKind, SECTOR, apfs, btrfs, read_at, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange};
+use super::ntfs::{self, IndexEntry, Ntfs};
+use super::{FsKind, SECTOR, apfs, append, btrfs, is_picture, read_at, u32_le, u64_le};
+use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
 
 /// Most entries a GPT may state, and the largest each may be. The specification
 /// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).
 const MAX_GPT_ENTRIES: usize = 1024;
 const MAX_GPT_ENTRY_BYTES: usize = 512;
 
-/// The partitions a medium of `len` bytes lists: those of its GPT when its MBR
-/// says there is one, else the four an MBR has room for.
+/// Most logical partitions followed, which is where Linux stops as well. Each
+/// leads to the next, and a crafted one could lead back.
+const MAX_LOGICAL: usize = 100;
+
+/// The places of a medium of `len` bytes that can hold a volume of today.
+///
+/// These are the partitions of its GPT when its MBR says there is one, else
+/// those that the MBR lists and the logical ones in an extended partition. A
+/// medium that lists none is one place itself, as a card and the image of a
+/// partition are. The boot sector of a volume ends like an MBR, and has code
+/// where that has its table.
 ///
 /// When the GPT header after the MBR fails its checks, the copy in the last
 /// sector is read instead.
-pub fn partition_tables<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
+pub fn partitions<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
     /// Type of the one entry that covers a disk with a GPT.
     const PROTECTIVE: u8 = 0xEE;
 
+    let start = ByteOffset::new(0);
     let mut mbr = Vec::new();
-    if !read_at(src, 0, SECTOR, &mut mbr) || !mbr.ends_with(&[0x55, 0xAA]) {
-        return Vec::new();
-    }
-    let (entries, _) = mbr[446..510].as_chunks::<16>();
-    if entries.iter().any(|entry| entry[4] == PROTECTIVE) {
+    let has_table = read_at(src, 0, SECTOR, &mut mbr) && anchor_at(&mbr, start).is_none();
+    let entries = if has_table {
+        mbr_entries(&mbr)
+    } else {
+        Vec::new()
+    };
+    let mut partitions: Vec<ByteRange> = if entries.iter().any(|entry| entry.kind == PROTECTIVE) {
         let headers = [SECTOR as u64, len.saturating_sub(SECTOR as u64)];
         let table = headers.into_iter().find_map(|at| read_gpt(src, at, len));
-        return table.unwrap_or_default();
+        table.unwrap_or_default()
+    } else {
+        let extended = entries.iter().find(|entry| entry.is_extended());
+        let logical = extended.map(|entry| logical_partitions(src, entry.first));
+        let primary = entries.iter().filter_map(|entry| entry.partition(0));
+        primary.chain(logical.unwrap_or_default()).collect()
+    };
+    if partitions.is_empty() {
+        partitions.push(ByteRange::new(start, len));
     }
-    let used = entries.iter().filter(|entry| entry[4] != 0);
-    let partitions = used.filter_map(|entry| {
-        let (first, count) = (u32_le(entry, 8)?, u32_le(entry, 12)?);
-        sectors(first.into(), count.into())
+    partitions
+}
+
+/// The anchors that lie where a volume that begins at `start` has its first one.
+///
+/// They say what is there today, also to a sweep of another part of the medium.
+pub fn first_anchors<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<Anchor> {
+    let offsets = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].map(FsKind::anchor_offset);
+    let mut raw = Vec::new();
+    let anchors = offsets.into_iter().filter_map(|offset| {
+        let at = start.checked_add(offset)?;
+        raw.clear();
+        append(src, at.get(), WINDOW_OVERLAP_BYTES as u64, &mut raw);
+        anchor_at(&raw, at)
     });
-    partitions.collect()
+    anchors.collect()
+}
+
+/// An entry of an MBR, or of a table like it. It counts in sectors.
+struct MbrEntry {
+    kind: u8,
+    first: u64,
+    count: u64,
+}
+
+impl MbrEntry {
+    /// Whether it is no partition, but the space of the logical ones: as DOS
+    /// wrote it, as Windows does, and as Linux did.
+    const fn is_extended(&self) -> bool {
+        matches!(self.kind, 0x05 | 0x0F | 0x85)
+    }
+
+    /// The partition, unless this is the extended one. `table` is the sector
+    /// that the entry counts from.
+    fn partition(&self, table: u64) -> Option<ByteRange> {
+        sectors(table + self.first, self.count).filter(|_| !self.is_extended())
+    }
+}
+
+/// The entries in use of the table that `sector` ends with, if it has one.
+fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
+    if !sector.ends_with(&[0x55, 0xAA]) {
+        return Vec::new();
+    }
+    let (entries, _) = sector.get(446..510).unwrap_or_default().as_chunks::<16>();
+    let entries = entries.iter().filter_map(|entry| {
+        Some(MbrEntry {
+            kind: entry[4],
+            first: u32_le(entry, 8)?.into(),
+            count: u32_le(entry, 12)?.into(),
+        })
+    });
+    entries.filter(|entry| entry.kind != 0).collect()
+}
+
+/// The logical partitions in the extended one that begins at sector `first`.
+///
+/// Each has a table before it, which says how far behind that it begins, and
+/// where in the extended partition the next table is.
+fn logical_partitions<R: Read + Seek>(src: &mut R, first: u64) -> Vec<ByteRange> {
+    let mut partitions = Vec::new();
+    let mut table = Vec::new();
+    let mut next = Some(first);
+    for _ in 0..MAX_LOGICAL {
+        let Some(at) = next else { break };
+        if !read_at(src, at * SECTOR as u64, SECTOR, &mut table) {
+            break;
+        }
+        let entries = mbr_entries(&table);
+        partitions.extend(entries.iter().filter_map(|entry| entry.partition(at)));
+        let link = entries.iter().find(|entry| entry.is_extended());
+        next = link.map(|link| first + link.first);
+    }
+    partitions
 }
 
 /// The partitions of the GPT whose header lies at `at`. `None` when a checksum
@@ -131,21 +222,20 @@ fn sectors(first: u64, count: u64) -> Option<ByteRange> {
 /// whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
-/// Bytes of an `INDX` buffer read for its slack: the default size of one, and
-/// the first part, where the entries are, of a larger one.
-const INDEX_BUFFER_BYTES: u64 = 4096;
-
-/// Most anchors, and most regions of each NTFS kind, one sweep reports. A disk
-/// has a handful and a crafted one an anchor in every sector
-/// (`A-BOUNDED-ALLOC`).
+/// Most that each list of a [`Sweep`] keeps, in the order it has them.
+///
+/// A disk has a handful of anchors and tables, and a crafted one has one in
+/// every sector (`A-BOUNDED-ALLOC`). The others are for a disk of terabytes:
+/// the indexes of each Windows on it name a hundred thousand pictures and
+/// folders, and each table that another format wrote over is in tens of
+/// thousands of pieces. Full lists take some 130 MiB in every worker.
 const MAX_ANCHORS: usize = 4096;
-const MAX_REGIONS: usize = 65_536;
-
-/// Most regions of FAT folders and of APFS objects one sweep keeps. A large disk
-/// can have more, and then goes without what the rest says: it is no reason to
-/// end the sweep.
+const MAX_RECORDS: usize = 1 << 18;
+const MAX_TABLES: usize = 4096;
+const MAX_ENTRIES: usize = 1 << 19;
 const MAX_FOLDERS: usize = 1 << 18;
 const MAX_OBJECTS: usize = 1 << 20;
+const MAX_BLOCKS: usize = 1 << 19;
 
 /// What reads as the boot sector or a superblock of a volume, or as a copy of
 /// one.
@@ -162,16 +252,23 @@ pub struct Anchor {
 pub struct Sweep {
     /// Anchors of volumes, current and residual.
     pub anchors: Vec<Anchor>,
-    /// Regions of NTFS file records, for [`Ntfs::orphan_scan`].
+    /// Regions of NTFS file records, for [`ntfs::orphans`].
     pub ntfs_records: Vec<ByteRange>,
-    /// NTFS index buffers, whose slack names files a directory no longer lists.
-    pub ntfs_indexes: Vec<ByteRange>,
-    /// Sectors of FAT32 and exFAT folders, for [`Fat::recover_deleted`].
+    /// Those of them that are the first of an `$MFT` or a copy of it, for
+    /// [`Ntfs::from_tables`].
+    pub ntfs_tables: Vec<ByteOffset>,
+    /// What the directory indexes of NTFS name that is a picture or a folder,
+    /// also where a directory no longer lists it.
+    pub ntfs_entries: Vec<IndexEntry>,
+    /// Sectors of FAT and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
     /// Blocks of APFS trees and of what else a container keeps about itself but
     /// for its superblocks, of today and former ones, for
     /// [`apfs::Apfs::recover_deleted`].
     pub apfs_objects: Vec<ByteRange>,
+    /// Blocks of btrfs trees, of today and former ones, for the readers in
+    /// [`btrfs::Btrfs`].
+    pub btrfs_blocks: Vec<TreeBlock>,
 }
 
 impl Sweep {
@@ -179,78 +276,88 @@ impl Sweep {
     pub fn merge(&mut self, other: Self) {
         self.anchors.extend(other.anchors);
         self.ntfs_records.extend(other.ntfs_records);
-        self.ntfs_indexes.extend(other.ntfs_indexes);
+        self.ntfs_tables.extend(other.ntfs_tables);
+        self.ntfs_entries.extend(other.ntfs_entries);
         self.fat_folders.extend(other.fat_folders);
         self.apfs_objects.extend(other.apfs_objects);
+        self.btrfs_blocks.extend(other.btrfs_blocks);
     }
 
     /// Orders every list, so that windows scanned in any order give one result,
-    /// drops what two windows both saw, and joins the regions that touch. Only
-    /// index buffers stay apart.
+    /// drops what two windows both saw, and joins the regions that touch.
     pub fn normalize(&mut self) {
         self.anchors.sort_unstable();
         self.anchors.dedup();
-        self.ntfs_indexes.sort_unstable();
-        self.ntfs_indexes.dedup();
+        self.ntfs_tables.sort_unstable();
+        self.ntfs_tables.dedup();
+        self.ntfs_entries.sort_unstable_by_key(|entry| entry.at);
+        self.ntfs_entries.dedup_by_key(|entry| entry.at);
+        self.btrfs_blocks.sort_unstable();
+        self.btrfs_blocks.dedup();
         for regions in [
             &mut self.ntfs_records,
             &mut self.fat_folders,
             &mut self.apfs_objects,
         ] {
-            regions.sort_unstable();
-            regions.dedup_by(|next, last| {
-                let touch = next.start <= last.end_saturating();
-                if touch {
-                    let end = last.end_saturating().max(next.end_saturating());
-                    last.len = end.get() - last.start.get();
-                }
-                touch
-            });
+            join_runs(regions);
         }
     }
 }
 
-/// Looks for anchors at every sector of `window`, and adds them to `out`.
+/// Looks at every sector of `window` for what file systems write, and adds it to
+/// `out`.
 ///
 /// `start` is where the window begins on the medium. Consecutive windows must
 /// share [`WINDOW_OVERLAP_BYTES`].
 ///
-/// Returns `false` once `out` is full, which means the sweep is incomplete.
+/// Returns whether `out` had room for all of it. A list that has none goes
+/// without the rest of its kind, and the others go on.
 pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
     for end in (SECTOR..=window.len()).step_by(SECTOR) {
-        if out.anchors.len() >= MAX_ANCHORS
-            || out.ntfs_records.len() >= MAX_REGIONS
-            || out.ntfs_indexes.len() >= MAX_REGIONS
-        {
-            return false;
-        }
         let sector = end - SECTOR;
         let raw = &window[sector..];
         let at = start.get().saturating_add(sector as u64);
-        if let Some(anchor) = anchor_at(raw, ByteOffset::new(at)) {
-            out.anchors.push(anchor);
+        let place = ByteOffset::new(at);
+        if let Some(anchor) = anchor_at(raw, place) {
+            if anchor.kind != FsKind::Ext4 || !Ext4::is_journal_copy(raw, place) {
+                out.anchors.push(anchor);
+            }
         } else if let Some(len) = ntfs::record_len(raw) {
             push_joined(&mut out.ntfs_records, at, len as u64);
-        } else if ntfs::is_index(raw) {
-            let buffer = ByteRange::new(ByteOffset::new(at), INDEX_BUFFER_BYTES);
-            out.ntfs_indexes.push(buffer);
-        } else if apfs::is_object(raw) {
-            if out.apfs_objects.len() < MAX_OBJECTS {
-                push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
+            if ntfs::is_table(&raw[..len]) {
+                out.ntfs_tables.push(place);
             }
-        } else if fat::is_folder(raw) && out.fat_folders.len() < MAX_FOLDERS {
+        } else if ntfs::is_index(raw) {
+            let entries = ntfs::index_entries(raw, place).into_iter();
+            let entries =
+                entries.filter(|IndexEntry { name, .. }| name.is_folder || is_picture(&name.name));
+            out.ntfs_entries.extend(entries);
+        } else if let Some(block) = TreeBlock::parse(raw, place) {
+            out.btrfs_blocks.push(block);
+        } else if apfs::is_object(raw) {
+            push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
+        } else if fat::is_folder(raw) {
             push_joined(&mut out.fat_folders, at, SECTOR as u64);
         }
     }
-    true
+    [
+        cut(&mut out.anchors, MAX_ANCHORS),
+        cut(&mut out.ntfs_records, MAX_RECORDS),
+        cut(&mut out.ntfs_tables, MAX_TABLES),
+        cut(&mut out.ntfs_entries, MAX_ENTRIES),
+        cut(&mut out.fat_folders, MAX_FOLDERS),
+        cut(&mut out.apfs_objects, MAX_OBJECTS),
+        cut(&mut out.btrfs_blocks, MAX_BLOCKS),
+    ]
+    .iter()
+    .all(|fits| *fits)
 }
 
-/// Adds `len` bytes at `at`, to the last region when they begin where that ends.
-pub(super) fn push_joined(regions: &mut Vec<ByteRange>, at: u64, len: u64) {
-    match regions.last_mut() {
-        Some(last) if last.end_saturating().get() == at => last.len += len,
-        _ => regions.push(ByteRange::new(ByteOffset::new(at), len)),
-    }
+/// Leaves no more than `most` in `list`, and returns whether it had no more.
+fn cut<T>(list: &mut Vec<T>, most: usize) -> bool {
+    let fits = list.len() <= most;
+    list.truncate(most);
+    fits
 }
 
 /// The anchor that `raw`, which lies at `at`, begins with.

@@ -71,30 +71,6 @@
       "written": true
     },
     {
-      "confidence": "partial-or-thumbnail",
-      "extents": [
-        {
-          "length": 917,
-          "offset": 1048662
-        }
-      ],
-      "format": "jpeg",
-      "height": 32,
-      "length": 917,
-      "name": "000003.jpg",
-      "parent_offset": 1048576,
-      "perceptual_hash": "c1e16f89265c5719",
-      "preview": "previews/168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820.jpg",
-      "sha256": "168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820",
-      "source_offset": 1048662,
-      "stage": "carve",
-      "standing": "unremarkable",
-      "triage_decided_by": "sensor-texture",
-      "triage_label": "photograph",
-      "width": 24,
-      "written": true
-    },
-    {
       "confidence": "contiguous-carve",
       "extents": [
         {
@@ -105,7 +81,7 @@
       "format": "png",
       "height": 48,
       "length": 592,
-      "name": "000004.png",
+      "name": "000003.png",
       "perceptual_hash": "6db6db4d24924924",
       "preview": "previews/4a94016d7e6788f45cf0245af25510af6c791c87672a593564e765c390f88fd1.jpg",
       "sha256": "4a94016d7e6788f45cf0245af25510af6c791c87672a593564e765c390f88fd1",
@@ -115,6 +91,29 @@
       "triage_decided_by": "inconclusive",
       "triage_label": "ambiguous",
       "width": 64,
+      "written": true
+    },
+    {
+      "confidence": "contiguous-carve",
+      "extents": [
+        {
+          "length": 118,
+          "offset": 4718592
+        }
+      ],
+      "format": "png",
+      "height": 32,
+      "length": 118,
+      "name": "000004.png",
+      "perceptual_hash": "0303030303030303",
+      "preview": "previews/d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2.jpg",
+      "sha256": "d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2",
+      "source_offset": 4718592,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "flat-fill",
+      "triage_label": "synthetic-asset",
+      "width": 32,
       "written": true
     },
     {
@@ -179,16 +178,40 @@
       "confidence": "partial-or-thumbnail",
       "extents": [
         {
-          "length": 8329,
+          "length": 917,
+          "offset": 1048662
+        }
+      ],
+      "format": "jpeg",
+      "height": 32,
+      "length": 917,
+      "name": "000007.jpg",
+      "parent_offset": 1048576,
+      "perceptual_hash": "c1e16f89265c5719",
+      "preview": "previews/168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820.jpg",
+      "sha256": "168bc37d19383443704de23330d7b8564e3e80279278ab94ef882bf762e14820",
+      "source_offset": 1048662,
+      "stage": "carve",
+      "standing": "unremarkable",
+      "triage_decided_by": "sensor-texture",
+      "triage_label": "photograph",
+      "width": 24,
+      "written": true
+    },
+    {
+      "confidence": "partial-or-thumbnail",
+      "extents": [
+        {
+          "length": 8192,
           "offset": 4194304
         }
       ],
       "format": "jpeg",
       "height": 480,
-      "length": 8329,
-      "name": "000007.jpg",
-      "preview": "previews/cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251.jpg",
-      "sha256": "cfbadbe3258fcaf4595dd4cd9e10bcf7ab6db688c0980a3b299da17ad701a251",
+      "length": 8192,
+      "name": "000008.jpg",
+      "preview": "previews/26de0f8c48541557e604ee07263d4875ad0d3af4cde6fed909427df302ed7216.jpg",
+      "sha256": "26de0f8c48541557e604ee07263d4875ad0d3af4cde6fed909427df302ed7216",
       "source_offset": 4194304,
       "stage": "carve",
       "standing": "photograph-sized",
@@ -196,36 +219,22 @@
       "triage_label": "ambiguous",
       "width": 640,
       "written": true
-    },
-    {
-      "confidence": "contiguous-carve",
-      "extents": [
-        {
-          "length": 118,
-          "offset": 4718592
-        }
-      ],
-      "format": "png",
-      "height": 32,
-      "length": 118,
-      "name": "000008.png",
-      "perceptual_hash": "0303030303030303",
-      "preview": "previews/d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2.jpg",
-      "sha256": "d8e51e9c8fc771af1371432175f4dc165e561dc7849eeaf9d28593d197ad52d2",
-      "source_offset": 4718592,
-      "stage": "carve",
-      "standing": "unremarkable",
-      "triage_decided_by": "flat-fill",
-      "triage_label": "synthetic-asset",
-      "width": 32,
-      "written": true
     }
   ],
   "coverage": {
     "attributed_residue": 0,
+    "balance": {
+      "blank": 0,
+      "in_use": 0,
+      "orphaned_jpeg": 0,
+      "other": 8263060,
+      "recovered": 125548,
+      "unreadable": 0
+    },
     "bytes_swept": 8388608,
     "dropped_unreadable": 0,
     "duplicates": 0,
+    "grafted": 0,
     "journal_deletions": 0,
     "metadata_unconfirmed": 0,
     "omitted_assets": 0,
@@ -233,21 +242,19 @@
     "reassembled": 2,
     "reassembly_attempted": 3,
     "reassembly_cost": {
-      "exact_bytes": 15040512,
-      "exact_decodes": 3,
-      "hypotheses": 456641,
-      "path_bytes": 2826462,
-      "path_decodes": 227,
-      "pixel_decodes": 2,
-      "pixels": 787200,
-      "probe_bytes": 74855998
+      "exact_bytes": 487467,
+      "exact_decodes": 14,
+      "hypotheses": 71,
+      "path_bytes": 164827,
+      "path_decodes": 10,
+      "probe_bytes": 205345
     },
+    "reassembly_skipped_known": 0,
     "reassembly_skipped_small": 0,
+    "rebuilt": 0,
     "residue_census": {
-      "distinct_instants": 0,
       "image_named": 0,
       "in_use": 0,
-      "largest_minute": 0,
       "non_resident": 0,
       "resident": 0,
       "runs": [
@@ -275,8 +282,7 @@
       "decoded_end": 2113710,
       "format": "jpeg",
       "offset": 2097152,
-      "required": 4800,
-      "restarts": 0
+      "required": 4800
     },
     {
       "break_at": 3166210,
@@ -286,8 +292,7 @@
       "decoded_end": 3166162,
       "format": "jpeg",
       "offset": 3145728,
-      "required": 7500,
-      "restarts": 0
+      "required": 7500
     },
     {
       "break_at": 4202635,
@@ -297,8 +302,45 @@
       "decoded_end": 4202633,
       "format": "jpeg",
       "offset": 4194304,
-      "required": 4800,
-      "restarts": 0
+      "required": 4800
+    }
+  ],
+  "leftovers": [
+    {
+      "length": 4096,
+      "offset": 2113536
+    },
+    {
+      "length": 4096,
+      "offset": 2617344
+    },
+    {
+      "length": 5641,
+      "offset": 2644471
+    },
+    {
+      "length": 4096,
+      "offset": 3166208
+    },
+    {
+      "length": 4096,
+      "offset": 3665920
+    },
+    {
+      "length": 4096,
+      "offset": 3690496
+    },
+    {
+      "length": 4096,
+      "offset": 3796992
+    },
+    {
+      "length": 3942,
+      "offset": 3825818
+    },
+    {
+      "length": 12288,
+      "offset": 4194304
     }
   ],
   "rejected_candidates": 3,

@@ -42,7 +42,7 @@
   }
 </script>
 
-<span class="spin" class:disabled>
+<span class={['spin', { disabled }]}>
   <input
     bind:this={field}
     class="number"

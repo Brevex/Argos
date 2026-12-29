@@ -28,14 +28,15 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, DEVICE_TRIM_DESCRIPTOR, DISK_EXTENT, DISK_GEOMETRY,
     GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
-    StorageDeviceTrimProperty, VOLUME_DISK_EXTENTS,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
+    StorageDeviceProperty, StorageDeviceSeekPenaltyProperty, StorageDeviceTrimProperty,
+    VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 
 use crate::disks::{
-    self, DeviceInfo, MountPoint, Mounted, NodeKind, Overlap, canonical, is_own_share,
+    self, DeviceInfo, MountPoint, Mounted, NodeKind, Overlap, canonical, is_own_share, node_kind,
     windows_drive, windows_drive_index, windows_mount_point,
 };
 use crate::source::Buffer;
@@ -48,6 +49,7 @@ use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 pub(crate) struct Disk {
     file: File,
     pub(crate) geometry: Geometry,
+    pub(crate) physical_sector: SectorSize,
     pub(crate) class: DeviceClass,
     pub(crate) trim: TrimState,
     /// Where reads land, since unbuffered ones need memory aligned to a sector.
@@ -66,8 +68,13 @@ impl Disk {
         let reported = logical_sector_bytes(&file)?;
         let sector_size = SectorSize::new(reported)
             .ok_or_else(|| io::Error::other(format!("its sectors are of {reported} bytes")))?;
+        // A volume can begin within a sector of its drive, and this would not say so.
+        let physical = physical_sector_bytes(&file)
+            .filter(|_| node_kind(path) == Some(NodeKind::WholeDisk))
+            .and_then(SectorSize::new);
         Ok(Self {
             geometry: Geometry::new(sector_size, length_bytes(&file)?),
+            physical_sector: physical.unwrap_or(sector_size),
             // Several USB bridges and every virtual disk leave these two
             // unanswered. A rotational disk has a seek penalty.
             class: DeviceClass::from_rotational(seek_penalty(&file)),
@@ -165,6 +172,20 @@ fn logical_sector_bytes(file: &File) -> io::Result<u32> {
     let at = std::mem::offset_of!(DISK_GEOMETRY, BytesPerSector);
     read_u32(&reply, at)
         .ok_or_else(|| io::Error::other("the storage driver answered a short geometry reply"))
+}
+
+/// Size of the sectors that the drive behind `file` really has, in bytes, when the driver
+/// will say and the first of them begins where the drive does.
+fn physical_sector_bytes(file: &File) -> Option<u32> {
+    let mut reply = [0_u8; size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>()];
+    let query = property_query(StorageAccessAlignmentProperty);
+    control(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
+    let offset = std::mem::offset_of!(
+        STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+        BytesOffsetForSectorAlignment
+    );
+    let size = std::mem::offset_of!(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, BytesPerPhysicalSector);
+    read_u32(&reply, size).filter(|_| read_u32(&reply, offset) == Some(0))
 }
 
 /// Whether the medium incurs a seek penalty, when the driver will say.

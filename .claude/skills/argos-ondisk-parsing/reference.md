@@ -50,6 +50,9 @@ test gives:
 - where the format has tables or trees to abuse, one input that abuses them: a table that claims
   itself, a node that names itself.
 
+The map of a copy is the one format that `argos_device` reads. Its test is in
+`crates/argos_device/tests/device.rs`, since the engine does not know that crate.
+
 The damage is the same for every reader and on every run: cuts, extreme values in every field,
 stretches copied over others, and several of these at once from fixed seeds. For any of it the
 reader returns `Ok` or `Err`, having gone over the input a few times at most and held no more memory

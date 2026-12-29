@@ -25,8 +25,9 @@ classifier is reliable enough to be given that power.</why>
   and its place in a list.
 - No function skips, omits or deletes by label. The terminal and the window may sort, group and
   narrow a view; the manifest stays complete whatever they show.
-- What is recorded and not written is settled by the declared size of the picture alone, before its
-  label is known. Its record keeps the extents, so a scan with a lower floor finds the same bytes.
+- What is recorded and not written is settled by declared sizes alone, before a label is known: that
+  of the picture, and for the thumbnail of a photograph that did not come back whole that of the
+  photograph. The record keeps the extents, so a scan with a lower floor finds the same bytes.
 - A picture that did not decode, or that no rule settles, is presented as it is. An unclear label
   must never cost evidence.
 

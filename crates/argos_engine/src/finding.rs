@@ -1,10 +1,11 @@
 //! What a recovered image is, where it lies on the medium, and how it is told.
 //!
 //! The vocabulary of the engine: positions in bytes, formats, evidence tiers,
-//! digests, and the two records made of them. A [`Finding`] is a claim about
+//! digests, and the three records made of them. A [`Finding`] is a claim about
 //! bytes on the medium, by whichever stage found it. An [`Artifact`] is that
 //! claim once the bytes were read back and hashed, on its way to an
-//! [`ArtifactSink`].
+//! [`ArtifactSink`]. A [`LostFile`] is one that was there, and of which nobody
+//! knows the bytes.
 //!
 //! This module uses nothing else of the engine, so that the readers of
 //! filesystems, the carvers and the triage share it without knowing one
@@ -17,8 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::iter;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -117,6 +120,28 @@ impl From<ByteRange> for Range<u64> {
     }
 }
 
+/// Adds the `len` bytes at `at` to `runs`, and to the last of them when they
+/// begin where that ends.
+pub(crate) fn push_joined(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
+    match runs.last_mut() {
+        Some(last) if last.end_saturating().get() == at => last.len += len,
+        _ => runs.push(ByteRange::new(ByteOffset::new(at), len)),
+    }
+}
+
+/// Puts `runs` in the order of the medium, and makes one of those that touch.
+pub(crate) fn join_runs(runs: &mut Vec<ByteRange>) {
+    runs.sort_unstable();
+    runs.dedup_by(|next, last| {
+        let touch = next.start <= last.end_saturating();
+        if touch {
+            let end = last.end_saturating().max(next.end_saturating());
+            last.len = end.get() - last.start.get();
+        }
+        touch
+    });
+}
+
 /// A set of positions, as runs that neither overlap nor touch.
 ///
 /// They count bytes of a medium or clusters of a volume. A question takes
@@ -170,6 +195,17 @@ impl Spans {
         self.add(run);
     }
 
+    /// Adds what is in `other`.
+    pub(crate) fn unite(&mut self, other: Self) {
+        if self.0.is_empty() {
+            *self = other;
+        } else {
+            for (start, end) in other.0 {
+                self.add(start..end);
+            }
+        }
+    }
+
     /// `extents` up to the first byte that is in the set.
     pub(crate) fn before(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
         let mut free = Vec::with_capacity(extents.len());
@@ -184,6 +220,21 @@ impl Spans {
             }
         }
         free
+    }
+
+    /// The runs of the set, in order.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = Range<u64>> {
+        self.0.iter().map(|(&start, &end)| start..end)
+    }
+
+    /// The parts of `run` that are not in the set, in order.
+    pub(crate) fn outside(&self, run: impl Into<Range<u64>>) -> impl Iterator<Item = Range<u64>> {
+        let Range { start: mut at, end } = run.into();
+        iter::from_fn(move || {
+            let from = self.first_out(at);
+            at = self.first_in(from).min(end);
+            (from < end).then_some(from..at)
+        })
     }
 
     /// The first position from `from` on that is in the set.
@@ -323,6 +374,22 @@ impl Format {
             Self::Png => "png",
         }
     }
+
+    /// The format that a file called `name` should have, by its extension.
+    #[must_use]
+    pub fn of_name(name: &str) -> Option<Self> {
+        let (_, extension) = name.rsplit_once('.')?;
+        let known = [
+            ("jpg", Self::Jpeg),
+            ("jpeg", Self::Jpeg),
+            ("jpe", Self::Jpeg),
+            ("jfif", Self::Jpeg),
+            ("png", Self::Png),
+        ];
+        let mut known = known.into_iter();
+        let is_its = |(known, _): &(&str, Self)| extension.eq_ignore_ascii_case(known);
+        known.find(is_its).map(|(_, format)| format)
+    }
 }
 
 /// The name a manifest records it under, as every `Display` of this vocabulary.
@@ -368,13 +435,21 @@ impl fmt::Display for Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confidence {
-    /// Bytes of the medium decoded in a header this tool supplied.
+    /// A piece of a photograph whose header is gone, read with that of another one.
     ///
-    /// A fragment without a header, entered at a restart marker and given the
-    /// header of another photograph of the same batch. The pixels are the
-    /// medium's, their arrangement is not, and it is the one tier whose
-    /// artifact is no file the medium ever held.
+    /// What it shows is the medium's. How bright that is and how strong its contrast
+    /// follow from what keeps it between black and white, and nothing says where in the
+    /// photograph it belongs. So it is no file that the medium ever held.
     Grafted,
+    /// A photograph without what is gone of it, which is grey.
+    ///
+    /// Its header and its data are the medium's own. The units of the beginning and of the
+    /// end are where they belong, because they are counted. In which row a part between two
+    /// gaps belongs is read off the thumbnail, and can be one or a few too high or too low.
+    /// How bright the part behind a gap is on the whole follows from the thumbnail too, or
+    /// from the part above it, so it is right to within a level or two. When only the front
+    /// of the header is gone, all of the picture can be there.
+    Rebuilt,
     /// A fragment or embedded thumbnail; the parent image was not recovered.
     PartialOrThumbnail,
     /// Reassembled from non-contiguous fragments by carving.
@@ -447,22 +522,42 @@ pub fn unix_seconds(at: SystemTime) -> i64 {
     }
 }
 
+/// Days from the beginning of 1970 to one of the Gregorian calendar. `None` for
+/// one before that, and for a month or a day that no calendar has.
+///
+/// It is `days_from_civil` of Howard Hinnant's *chrono-Compatible Low-Level Date
+/// Algorithms*: a year begins in March, so that a leap day comes last.
+pub(crate) fn days_to(year: u16, month: u16, day: u16) -> Option<u64> {
+    /// Days in 400 years, and those from the first of March of year 0 to 1970.
+    const ERA: u64 = 146_097;
+    const TO_1970: u64 = 719_468;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (year, month, day) = (u64::from(year), u64::from(month), u64::from(day));
+    let year = year.checked_sub(u64::from(month <= 2))?;
+    let (era, year_of_era) = (year / 400, year % 400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    (era * ERA + day_of_era).checked_sub(TO_1970)
+}
+
 /// A recorded time as [`unix_seconds`] states it.
-mod unix {
+pub(crate) mod unix {
     use std::time::{Duration, SystemTime};
 
     use serde::de::Error;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[expect(clippy::ref_option, reason = "the signature serde calls")]
-    pub(super) fn serialize<S: Serializer>(
+    pub(crate) fn serialize<S: Serializer>(
         at: &Option<SystemTime>,
         out: S,
     ) -> Result<S::Ok, S::Error> {
         at.map(crate::finding::unix_seconds).serialize(out)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         from: D,
     ) -> Result<Option<SystemTime>, D::Error> {
         let Some(seconds) = Option::<i64>::deserialize(from)? else {
@@ -664,11 +759,22 @@ impl PixelImage {
         &self.pixels
     }
 
-    /// The first `rows` rows, as an image of their own.
-    pub(crate) fn top(self, rows: u32) -> Self {
-        let mut pixels = self.pixels.into_vec();
-        pixels.truncate(self.width as usize * rows as usize * Self::BYTES_PER_PIXEL);
-        Self::new(self.width, rows, pixels)
+    /// The rows that are not `missing`, as an image of their own. Of each run of
+    /// those the first is given, and the one behind the last.
+    pub(crate) fn without(&self, missing: &[[u32; 2]]) -> Self {
+        let rows = self
+            .pixels
+            .chunks_exact(self.width as usize * Self::BYTES_PER_PIXEL);
+        let held = (0..self.height).zip(rows).filter(|(row, _)| {
+            let is_in = |[first, behind]: &[u32; 2]| (*first..*behind).contains(row);
+            !missing.iter().any(is_in)
+        });
+        let (mut height, mut pixels) = (0, Vec::with_capacity(self.pixels.len()));
+        for (_, row) in held {
+            height += 1;
+            pixels.extend_from_slice(row);
+        }
+        Self::new(self.width, height, pixels)
     }
 }
 
@@ -682,10 +788,42 @@ impl fmt::Debug for PixelImage {
     }
 }
 
+/// How a photograph goes on behind some of it that is gone.
+///
+/// The data there says of each block how much brighter it is than the one before,
+/// and that one is gone. So this says what no byte of the medium does, and with it
+/// anyone can make the file again from the extents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rest {
+    /// Which of the extents it begins with, counted from zero.
+    pub extent: u32,
+    /// The unit (MCU) of the picture that it begins with.
+    pub unit: u32,
+    /// How many bits of its first byte belong to what is gone.
+    pub skipped_bits: u8,
+    /// The DC value that the data goes on from, for each component of the scan.
+    pub dc_values: [i32; 4],
+}
+
+/// A header for the data of an image that has lost its own.
+///
+/// It has nothing but what says how the data is read, and is made for this data: the size
+/// is that of the picture, and the steps between two levels can be others than where it
+/// comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lent {
+    /// All that stands in front of the data.
+    pub header: Box<[u8]>,
+    /// Where on the medium the image begins that it comes from, or what is left of the
+    /// header of its own. `None` for one that comes from no image there.
+    pub by: Option<ByteOffset>,
+}
+
 /// One image located by some stage: these extents, in this order, are an image
 /// of this format, with this much evidence behind it.
 ///
-/// `Debug` hides [`Finding::name`] (`A-NO-CONTENT-IN-LOGS`).
+/// `Debug` hides [`Finding::name`] and [`Finding::folder`]
+/// (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Finding {
     /// Image format.
@@ -704,11 +842,24 @@ pub struct Finding {
     /// Name from filesystem metadata, when one survived: that of
     /// [`Finding::source_object`].
     pub name: Option<Box<str>>,
+    /// The folder that had the file of that name: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    pub folder: Option<Arc<str>>,
     /// Filesystem object the metadata came from: MFT record, inode or first
     /// cluster.
     pub source_object: Option<u64>,
     /// For an embedded thumbnail, the offset of the candidate it was found in.
     pub parent: Option<ByteOffset>,
+    /// Where a photograph that is not whole may go on, when it does at one of two
+    /// places and nothing says at which. Neither is among the extents.
+    pub may_go_on_at: Option<[ByteOffset; 2]>,
+    /// The parts of a photograph behind what is gone of it. The file is then not
+    /// what the extents hold one behind the other, but what
+    /// [`compose`](crate::carve::compose::compose) makes of them.
+    pub rests: Box<[Rest]>,
+    /// The header that the data is read with when its own is gone. Then all of the
+    /// extents are of [`Finding::rests`].
+    pub lent: Option<Lent>,
 }
 
 impl Finding {
@@ -728,8 +879,12 @@ impl Finding {
             declared_size: None,
             timestamps: Timestamps::default(),
             name: None,
+            folder: None,
             source_object: None,
             parent: None,
+            may_go_on_at: None,
+            rests: Box::default(),
+            lent: None,
         }
     }
 
@@ -739,6 +894,29 @@ impl Finding {
         self.extents
             .iter()
             .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
+    }
+
+    /// How long the file was that had these bytes. `None` when nothing tells.
+    ///
+    /// What is gone in the middle of a photograph lies between its parts, in a
+    /// file that lay in one piece.
+    pub(crate) fn file_length(&self) -> Option<u64> {
+        let is_whole = self.confidence > Confidence::PartialOrThumbnail;
+        if !is_whole && self.confidence != Confidence::Rebuilt {
+            return None;
+        }
+        if self.declared_size.is_some() {
+            return self.declared_size;
+        }
+        let gaps = self.rests.iter().map(|rest| {
+            let at = usize::try_from(rest.extent).ok()?;
+            let before = self.extents.get(at.checked_sub(1)?)?;
+            let behind = self.extents.get(at)?;
+            let end = before.end_saturating().get();
+            behind.start.get().checked_sub(end)
+        });
+        let gaps = gaps.sum::<Option<u64>>()?;
+        Some(self.length().saturating_add(gaps))
     }
 
     /// Bytes the metadata expected and the extents do not cover. Not zero means
@@ -793,8 +971,50 @@ impl fmt::Debug for Finding {
             .field("declared_size", &self.declared_size)
             .field("timestamps", &self.timestamps)
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("source_object", &self.source_object)
             .field("parent", &self.parent)
+            .field("may_go_on_at", &self.may_go_on_at)
+            .field("rests", &self.rests)
+            .field("lent", &self.lent.as_ref().map(|lent| lent.by))
+            .finish()
+    }
+}
+
+/// A picture or a film that was on the medium and that nothing brought back under
+/// its name.
+///
+/// It says that the file existed, and nothing about any bytes
+/// (`A-CONFIDENCE-HONEST`). `Debug` hides its name and its folder
+/// (`A-NO-CONTENT-IN-LOGS`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostFile {
+    /// File name. The first manifests that had such files left it out of one
+    /// whose record had none, which is then empty here.
+    #[serde(default)]
+    pub name: String,
+    /// The folder it was in, as [`Finding::folder`] says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Arc<str>>,
+    /// File size in bytes.
+    pub size: u64,
+    /// When it was made, last written and deleted.
+    #[serde(flatten)]
+    pub timestamps: Timestamps,
+    /// What it is known from: where its MFT record, its entry in an index or the
+    /// folder that listed it lay, its inode number or its first cluster.
+    #[serde(default, alias = "record_at", skip_serializing_if = "Option::is_none")]
+    pub source_object: Option<u64>,
+}
+
+impl fmt::Debug for LostFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LostFile")
+            .field("name", &"<redacted>")
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
+            .field("size", &self.size)
+            .field("timestamps", &self.timestamps)
+            .field("source_object", &self.source_object)
             .finish()
     }
 }
@@ -810,6 +1030,9 @@ pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
 pub struct Artifact<'a> {
     /// What was recovered, from where, and on what evidence.
     pub finding: &'a Finding,
+    /// How many bytes it has: those of its extents, or for a photograph with
+    /// [`Finding::rests`] those of the file that was made of them.
+    pub length: u64,
     /// SHA-256 of the artifact's bytes, taken when they were read.
     pub sha256: Digest,
     /// Width and height, as the picture's own header declares them: what tells
@@ -817,8 +1040,15 @@ pub struct Artifact<'a> {
     /// Absent when there is no header, or when it declares a frame out of
     /// bounds.
     pub pixels: Option<(u32, u32)>,
+    /// The rows of pixels that are grey, all or part of them, because what they
+    /// showed is gone: the first of them, and the one behind the last.
+    pub missing_rows: &'a [[u32; 2]],
     /// What the picture records about itself and the camera that made it.
     pub capture: &'a Capture,
+    /// The file that this probably was, when no file system names it. A
+    /// deduction from its size and its dates, and no evidence of what the bytes
+    /// are (`A-CONFIDENCE-HONEST`).
+    pub probable_file: Option<&'a LostFile>,
 }
 
 /// Receives validated artifacts and decides where their bytes land.
@@ -882,25 +1112,37 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     let unreadable: Spans = unreadable.iter().copied().collect();
     let mut dropped_unreadable = 0_u64;
     findings.retain_mut(|finding| {
-        let whole = finding.length();
+        let (held, whole) = (finding.length(), finding.file_length());
         finding.extents = unreadable.before(&finding.extents).into();
-        if finding.length() < whole {
+        if finding.length() < held {
             // What lies before the damage reads and is the beginning of the
             // picture. Nothing is padded, and the length the whole should have
             // states what is missing.
             dropped_unreadable += 1;
-            finding.confidence = Confidence::PartialOrThumbnail;
-            finding.declared_size.get_or_insert(whole);
+            let left = finding.extents.len();
+            let is_there = |rest: &&Rest| usize::try_from(rest.extent).is_ok_and(|at| at < left);
+            finding.rests = finding.rests.iter().filter(is_there).copied().collect();
+            if finding.rests.is_empty() {
+                finding.confidence = Confidence::PartialOrThumbnail;
+            }
+            finding.declared_size.get_or_insert(whole.unwrap_or(held));
         }
         finding.length() > 0
     });
 
+    // Of a picture that is not whole, the parts on both sides of what is gone show
+    // more than one of them does.
+    let strength = |finding: &Finding| {
+        let confidence = finding.confidence;
+        let is_whole = confidence > Confidence::PartialOrThumbnail;
+        (is_whole, confidence == Confidence::Rebuilt, confidence)
+    };
     findings.sort_by(|a, b| {
         a.start()
             .cmp(&b.start())
             // Strongest evidence first, so it is the one kept. Of two parts of a
             // picture, the file system knows where its own ends.
-            .then(b.confidence.cmp(&a.confidence))
+            .then(strength(b).cmp(&strength(a)))
             .then(a.stage.cmp(&b.stage))
             .then(b.length().cmp(&a.length()))
             .then(a.format.cmp(&b.format))
@@ -923,10 +1165,10 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
         // A name goes with the object it was read from. On another it would
         // claim what stands nowhere on the medium (`A-PROVENANCE`).
         if kept.name.is_none() && kept.source_object.is_none() {
-            kept.name = dropped.name.take();
+            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
             kept.source_object = dropped.source_object;
         } else if kept.name.is_none() && kept.source_object == dropped.source_object {
-            kept.name = dropped.name.take();
+            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
         } else if kept.source_object.is_none() && dropped.name.is_none() {
             kept.source_object = dropped.source_object;
         }
@@ -1000,7 +1242,10 @@ fn drop_parts(findings: &mut Vec<Finding>) {
 mod tests {
     use std::time::Instant;
 
-    use super::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, consolidate};
+    use super::{
+        ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, consolidate,
+        days_to, join_runs, push_joined,
+    };
 
     /// Merges findings the way a scan does.
     fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
@@ -1015,6 +1260,38 @@ mod tests {
             .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
             .collect();
         Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
+    }
+
+    #[test]
+    fn a_day_of_the_calendar_is_counted_from_1970() {
+        let mut days = 0;
+        // After four hundred years the same days come again.
+        for year in 1970_u16..2370 {
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let february = if is_leap { 29 } else { 28 };
+            let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (month, length) in (1..).zip(lengths) {
+                for day in 1..=length {
+                    assert_eq!(
+                        days_to(year, month, day),
+                        Some(days),
+                        "{year}-{month}-{day}"
+                    );
+                    days += 1;
+                }
+            }
+        }
+        let none = [
+            (1969, 12, 31),
+            (0, 1, 1),
+            (2008, 0, 1),
+            (2008, 13, 1),
+            (2008, 1, 0),
+            (2008, 1, 32),
+        ];
+        for (year, month, day) in none {
+            assert_eq!(days_to(year, month, day), None, "{year}-{month}-{day}");
+        }
     }
 
     #[test]
@@ -1045,6 +1322,44 @@ mod tests {
             }
         }
         assert_eq!(spans.0.len(), 2, "runs that touch are one");
+
+        for (start, end) in [(0, 90), (15, 45), (45, 75), (5, 10), (50, 70), (7, 7)] {
+            let parts: Vec<u64> = spans.outside(start..end).flatten().collect();
+            let free: Vec<u64> = (start..end).filter(|at| !held(at)).collect();
+            assert_eq!(parts, free, "{start}..{end}");
+        }
+    }
+
+    #[test]
+    fn two_sets_of_spans_make_the_one_with_both() {
+        let set = |runs: &[(u64, u64)]| {
+            let mut spans = Spans::default();
+            for &(start, end) in runs {
+                spans.add(start..end);
+            }
+            spans
+        };
+        let (left, right) = ([(10, 20), (40, 50)], [(0, 5), (15, 40)]);
+        for (first, second) in [(left, right), (right, left)] {
+            let mut both = set(&first);
+            both.unite(set(&second));
+            assert!(both.runs().eq([0..5, 10..50]), "{both:?}");
+        }
+        let mut both = Spans::default();
+        both.unite(set(&left));
+        assert!(both.runs().eq([10..20, 40..50]), "{both:?}");
+    }
+
+    #[test]
+    fn runs_that_touch_or_overlap_become_one() {
+        let run = |start, len| ByteRange::new(ByteOffset::new(start), len);
+        let mut runs = vec![run(40, 10), run(0, 10), run(10, 5), run(42, 3), run(12, 8)];
+        join_runs(&mut runs);
+        assert_eq!(runs, [run(0, 20), run(40, 10)]);
+
+        push_joined(&mut runs, 50, 5);
+        push_joined(&mut runs, 60, 5);
+        assert_eq!(runs, [run(0, 20), run(40, 15), run(60, 5)]);
     }
 
     #[test]
@@ -1087,6 +1402,71 @@ mod tests {
         assert_eq!(findings, [whole, head]);
     }
 
+    /// A photograph with a gap in it, behind which it goes on with its second extent.
+    fn rebuilt() -> Finding {
+        let rest = Rest {
+            extent: 1,
+            unit: 700,
+            skipped_bits: 3,
+            dc_values: [1, -2, 3, 0],
+        };
+        Finding {
+            stage: Stage::Reassembly,
+            rests: [rest].into(),
+            ..finding(Confidence::Rebuilt, &[(0, 100), (300, 50)])
+        }
+    }
+
+    #[test]
+    fn a_photograph_with_a_gap_keeps_the_part_behind_it_that_reads() {
+        for (bad, extents, confidence) in [
+            (320, &[(0, 100), (300, 20)][..], Confidence::Rebuilt),
+            (300, &[(0, 100)], Confidence::PartialOrThumbnail),
+            (40, &[(0, 40)], Confidence::PartialOrThumbnail),
+        ] {
+            let damage = [ByteRange::new(ByteOffset::new(bad), 10)];
+            let mut findings = vec![rebuilt()];
+            assert_eq!(consolidate(&mut findings, &damage), 1);
+            let left = extents.len();
+            let expected = Finding {
+                rests: rebuilt().rests[..left - 1].into(),
+                declared_size: Some(350),
+                stage: Stage::Reassembly,
+                ..finding(confidence, extents)
+            };
+            assert_eq!(findings, [expected], "{bad}");
+        }
+    }
+
+    /// The file system knows the file, and the search what is left of its picture.
+    #[test]
+    fn a_photograph_with_a_gap_has_the_name_of_the_file_that_begins_there() {
+        let named = Finding {
+            stage: Stage::Filesystem,
+            name: Some("IMG_4471.JPG".into()),
+            folder: Some("/DCIM/100CANON".into()),
+            source_object: Some(100),
+            declared_size: Some(350),
+            ..finding(Confidence::PartialOrThumbnail, &[(0, 200)])
+        };
+        let [only] = &*merged(vec![named.clone(), rebuilt()]) else {
+            panic!("one photograph");
+        };
+        assert_eq!(
+            (only.confidence, only.name.as_ref()),
+            (Confidence::Rebuilt, named.name.as_ref())
+        );
+        assert_eq!(
+            (&only.folder, only.source_object),
+            (&named.folder, Some(100))
+        );
+        assert_eq!(only.missing_bytes(), 200, "what lies between the two parts");
+
+        // All of it is more than what is left of it.
+        let whole = finding(Confidence::Reassembled, &[(0, 100), (900, 250)]);
+        assert_eq!(merged(vec![rebuilt(), whole.clone()]), [whole]);
+    }
+
     #[test]
     fn a_name_is_never_reported_against_a_different_filesystem_object() {
         // One is named, the other is not, and they come from different objects.
@@ -1112,6 +1492,30 @@ mod tests {
              name on object {:?}",
             only.source_object
         );
+    }
+
+    #[test]
+    fn a_name_comes_with_the_folder_that_had_it() {
+        let named = Finding {
+            name: Some("IMG_4471.JPG".into()),
+            folder: Some("/DCIM/100CANON".into()),
+            source_object: Some(100),
+            ..finding(Confidence::Reassembled, &[(4096, 16)])
+        };
+        // The one that stays was carved, or read from the same object.
+        for source_object in [None, Some(100)] {
+            let nameless = Finding {
+                source_object,
+                ..finding(Confidence::ContiguousCarve, &[(4096, 16)])
+            };
+            let merged = merged(vec![named.clone(), nameless]);
+            let [only] = merged.as_slice() else {
+                panic!("identical extents collapse to one finding");
+            };
+            assert_eq!(only.confidence, Confidence::ContiguousCarve);
+            assert_eq!(only.name, named.name);
+            assert_eq!(only.folder, named.folder);
+        }
     }
 
     #[test]
@@ -1164,30 +1568,28 @@ mod tests {
 
     #[test]
     fn merging_scales_with_the_findings_rather_than_their_square() {
+        // As many findings either way, on one medium or on several. Both take
+        // about as long, so a busy machine holds up one as much as the other.
+        const ALL: u64 = 32_000;
         let time = |count: u64| {
-            let findings = spanning_carve_over_named_files(count);
+            let media = (0..ALL / count).map(|_| spanning_carve_over_named_files(count));
+            let media: Vec<_> = media.collect();
             let at = Instant::now();
-            let merged = merged(findings);
-            assert_eq!(merged.len() as u64, count + 1);
+            for findings in media {
+                assert_eq!(merged(findings).len() as u64, count + 1);
+            }
             at.elapsed().as_secs_f64()
         };
+        let fastest = |count| (0..5).map(|_| time(count)).fold(f64::INFINITY, f64::min);
+        let apart = fastest(1_000).max(f64::MIN_POSITIVE);
+        let together = fastest(ALL);
 
-        // The fastest of five, because a busy machine slows down single runs.
-        let fastest = |count: u64| {
-            [(); 5]
-                .map(|()| time(count))
-                .into_iter()
-                .fold(f64::INFINITY, f64::min)
-        };
-        let small = fastest(1_000).max(f64::MIN_POSITIVE);
-        let large = fastest(32_000);
-
-        // 32 times the findings cost 32 times the work, or 1,024 times if each
-        // were compared with all the others.
-        let growth = large / small;
+        // Were each compared with all the others, there would be 32 times the
+        // work when they are together.
+        let growth = together / apart;
         assert!(
-            growth < 180.0,
-            "32 times the findings cost {growth:.0} times the work, which is the \
+            growth < 12.0,
+            "as many findings cost {growth:.0} times the work on one medium, which is the \
              shape of a quadratic search, not a linear one"
         );
     }

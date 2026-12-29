@@ -18,10 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
-    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, Stage, unix_seconds,
+    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Rest, Stage,
+    unix_seconds,
 };
 use crate::fs::Volume;
-use crate::fs::ntfs::{Census, LostFile};
+use crate::fs::ntfs::Census;
 use crate::store::{Folder, ReportError};
 use crate::triage::{Annotation, Decision, Standing, TriageLabel};
 
@@ -63,18 +64,31 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<Volume>,
     /// Images that break off and no file system could complete, whether or not
-    /// the search that followed did.
+    /// the search that followed did. One is not here when the place where it
+    /// begins has an owner: a file of today, or an image that came back.
+    ///
+    /// A photograph that is among the artifacts as a whole one is here as well
+    /// when its pixels are torn. It can be the halves of two.
     ///
     /// Finding these is what takes a scan its hours. Searching from them again,
     /// with more time or a lower floor, takes minutes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragmentation: Vec<Broken>,
-    /// Files a metadata record names and whose content the run could not place.
+    /// Where the data of JPEGs lies that nothing has, in the order of the medium:
+    /// the pieces that a later search can still find. When there are too many it
+    /// is the longest.
     ///
-    /// They are no artifacts: nothing was read and no extent is claimed. A
-    /// format destroys the boot sector that says where a volume began, and with
-    /// it the meaning of the clusters in a record. Its name, size and times
-    /// survive, and may be all that is left of a file (`A-CONFIDENCE-HONEST`).
+    /// Absent when the surface was never looked at, and in a manifest of an
+    /// earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftovers: Option<Vec<ByteRange>>,
+    /// Pictures and films that a file system had and lost, and that did not come
+    /// back under their names, folder by folder. No volume of today has one of
+    /// that name and size.
+    ///
+    /// They are no artifacts: no extent is claimed (`A-CONFIDENCE-HONEST`). What
+    /// one of them held can be among the artifacts without a name. A manifest of
+    /// an earlier version lists only those of NTFS whose volume was not found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost_files: Vec<LostFile>,
     /// Every artifact the run accounts for, those it did not write
@@ -119,19 +133,28 @@ impl Manifest {
 pub struct Coverage {
     /// Bytes of the medium the sweep covered.
     pub bytes_swept: u64,
-    /// Findings dropped because an identical content hash was already stored.
+    /// Findings dropped because the same bytes were found with more evidence, or
+    /// under a name.
     pub duplicates: u64,
     /// Findings whose bytes could not be read back, and so were not reported.
     pub unrecoverable: u64,
     /// Findings that run into bytes the medium refused. What lies before those
-    /// is reported when it can be. A high count means that damage cost
-    /// recoveries.
+    /// is reported when it can be, and of a photograph what lies behind them. A
+    /// high count means that damage cost recoveries.
     pub dropped_unreadable: u64,
     /// Artifacts recorded and not written, for being under the size floor. A
     /// run with a lower one writes them.
     pub omitted_assets: u64,
     /// Images reported as the part of themselves that decodes.
     pub partial_prefixes: u64,
+    /// Photographs put together without what is gone of them: from the parts on both
+    /// sides of that, or behind what is left of their header.
+    #[serde(default)]
+    pub rebuilt: u64,
+    /// Pieces of photographs whose header is gone, each as a picture of its own with a
+    /// header that reads it.
+    #[serde(default)]
+    pub grafted: u64,
     /// Broken candidates reassembly was offered.
     pub reassembly_attempted: u64,
     /// Images recovered by reassembling fragments.
@@ -139,17 +162,22 @@ pub struct Coverage {
     /// Broken images not searched for, because they declare a picture under the
     /// size floor.
     pub reassembly_skipped_small: u64,
+    /// Broken images not searched for, because it is known whose they are: a file
+    /// of today has the place where they begin, or one that came back.
+    #[serde(default)]
+    pub reassembly_skipped_known: u64,
     /// Deletions read from change journals: names and times, never extents.
     pub journal_deletions: u64,
-    /// Regions of leftover `FILE` records that belong to no volume found. Their
-    /// run lists say where a deleted file lay, counted from the start of a
-    /// volume nobody knows.
+    /// Regions of leftover `FILE` records of which none is known to be of a
+    /// volume that was found. Their run lists say where a file lay, counted from
+    /// the start of a volume nobody knows.
     pub unattributed_residue: u64,
-    /// Regions of leftover `FILE` records whose volume was found.
+    /// Regions of leftover `FILE` records of which some are.
     #[serde(default)]
     pub attributed_residue: u64,
-    /// Metadata claims not reported, because no signature lies where they say
-    /// the file begins.
+    /// Files with the name of an image that metadata describes and that are not
+    /// reported, because it does not say where they lay, because no image begins
+    /// there, or because what lies there is another file's.
     #[serde(default)]
     pub metadata_unconfirmed: u64,
     /// What the leftover records held. Three files back from four records and
@@ -159,9 +187,38 @@ pub struct Coverage {
     /// What the reassembly searches spent, by kind of work.
     #[serde(default)]
     pub reassembly_cost: Cost,
+    /// What became of the bytes that were swept. Absent when none were: a search
+    /// can go on from where an earlier run left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<Balance>,
     /// Limits the run reached, each of which made it look at less.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ceilings: BTreeSet<Ceiling>,
+}
+
+/// What the bytes that a run swept are. Each counts once, as the first of these
+/// that it is, so together they are [`Coverage::bytes_swept`].
+///
+/// It says how much a medium can still have to give: a photograph that was not
+/// recovered is in [`Balance::orphaned_jpeg`], or it is gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Balance {
+    /// The medium refused them.
+    pub unreadable: u64,
+    /// An artifact has them, written or not.
+    pub recovered: u64,
+    /// They are in use today, by what the file systems that were read say. Not
+    /// all that these keep for themselves is here; the rest is `other`.
+    pub in_use: u64,
+    /// They lie in blocks with one value throughout: never written, or erased.
+    pub blank: u64,
+    /// They lie in blocks that hold the data of a JPEG, and nothing above has
+    /// any of the block. Films and documents hold such data too, so this may be
+    /// more than is left of pictures. It is hardly less: only flat areas go
+    /// unnoticed.
+    pub orphaned_jpeg: u64,
+    /// Anything else.
+    pub other: u64,
 }
 
 /// A limit that, once reached, makes a run look at less than it set out to.
@@ -170,9 +227,18 @@ pub enum Ceiling {
     /// The time fragment reassembly was given ran out with candidates left.
     #[serde(rename = "reassembly decode budget")]
     ReassemblyBudget,
+    /// The medium holds more data of JPEGs that nothing has than there is room
+    /// for. No piece was looked for in the rest of it.
+    #[serde(rename = "reassembly memory cap")]
+    ReassemblyMemory,
     /// The sweep met more signatures than it keeps candidates for.
     #[serde(rename = "detection cap")]
     Detection,
+    /// The run met more of what file systems keep about themselves, or more files
+    /// that they name, than it has room for. What only the rest says is not in the
+    /// report.
+    #[serde(rename = "metadata cap")]
+    Metadata,
 }
 
 impl fmt::Display for Ceiling {
@@ -261,7 +327,10 @@ pub struct ArtifactRecord {
     pub format: Format,
     /// Absolute byte offset of the artifact's first byte in the source.
     pub source_offset: u64,
-    /// Artifact length in bytes: what was actually recovered and stored.
+    /// Artifact length in bytes: what was actually recovered and stored. It is
+    /// that of the extents together, unless there are [`rests`].
+    ///
+    /// [`rests`]: ArtifactRecord::rests
     pub length: u64,
     /// Width of the picture, as its own header declares it: what tells a
     /// photograph from the icons and cache entries a used disk is full of. An
@@ -307,6 +376,29 @@ pub struct ArtifactRecord {
     pub confidence: Confidence,
     /// Every source extent the artifact was assembled from, in file order.
     pub extents: Box<[ByteRange]>,
+    /// How the photograph goes on behind what is gone of it, when its artifact is
+    /// more than its extents one behind the other. With these it can be made again
+    /// from the extents, bit by bit
+    /// ([`compose`](crate::carve::compose::compose)).
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub rests: Box<[Rest]>,
+    /// The rows of pixels that are grey in it, all or part of them, because what
+    /// they showed is gone: the first of them, and the one behind the last.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub missing_rows: Box<[[u32; 2]]>,
+    /// Source offset of the photograph whose header the artifact is read with, because its
+    /// own is gone, or of what is left of its own. Nothing else of that other one is in it.
+    /// It is left out when the header comes from no image on the medium: from one that was
+    /// given for the scan, or from what most cameras write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_of: Option<u64>,
+    /// Two source offsets at one of which a photograph goes on that is not whole.
+    ///
+    /// What lies there tells it as surely at the one as at the other. So neither
+    /// was chosen, and nothing of them is in the artifact
+    /// (`A-CONFIDENCE-HONEST`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_go_on_at: Option<[u64; 2]>,
     /// Creation time from filesystem metadata, in seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_unix: Option<i64>,
@@ -321,11 +413,25 @@ pub struct ArtifactRecord {
     /// File name recovered from filesystem metadata, when one survived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_name: Option<String>,
+    /// The folder that had the file of that name: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_folder: Option<String>,
     /// Filesystem object the metadata came from: MFT record, inode or first
     /// cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_object: Option<u64>,
-    /// For embedded thumbnails, the source offset of the parent candidate.
+    /// The file that this probably was, when no file system names it: one that did
+    /// not come back, as long as this to the byte, and last written when this says
+    /// that it was taken or changed.
+    ///
+    /// It is a deduction. No metadata leads from that file to these bytes, so
+    /// nothing of it is in the fields above (`A-CONFIDENCE-HONEST`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probable_file: Option<LostFile>,
+    /// For embedded thumbnails, the source offset of the parent candidate. When that did
+    /// not come back whole, the thumbnail is written whatever its own size, and the camera
+    /// and the date are those of the parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_offset: Option<u64>,
     /// SHA-256 of the artifact's bytes.
@@ -379,9 +485,12 @@ impl ArtifactRecord {
     pub(crate) fn new(artifact: &Artifact<'_>, name: Option<String>) -> Self {
         let Artifact {
             finding,
+            length,
             sha256,
             pixels,
+            missing_rows,
             capture,
+            probable_file,
         } = *artifact;
         let (width, height) = pixels.unzip();
         let (declared_width, declared_height) = capture.pixels.unzip();
@@ -392,7 +501,7 @@ impl ArtifactRecord {
             stage: finding.stage,
             format: finding.format,
             source_offset: finding.extents.first().map_or(0, |first| first.start.get()),
-            length: finding.length(),
+            length,
             width,
             height,
             camera_make: capture.make.clone(),
@@ -404,11 +513,23 @@ impl ArtifactRecord {
             missing_bytes: Some(finding.missing_bytes()).filter(|missing| *missing > 0),
             confidence: finding.confidence,
             extents: finding.extents.clone(),
+            rests: finding.rests.clone(),
+            missing_rows: missing_rows.into(),
+            header_of: finding
+                .lent
+                .as_ref()
+                .and_then(|lent| lent.by)
+                .map(ByteOffset::get),
+            may_go_on_at: finding
+                .may_go_on_at
+                .map(|places| places.map(ByteOffset::get)),
             created_unix: finding.timestamps.created.map(unix_seconds),
             modified_unix: finding.timestamps.modified.map(unix_seconds),
             deleted_unix: finding.timestamps.deleted.map(unix_seconds),
             recovered_name: finding.name.as_deref().map(str::to_owned),
+            recovered_folder: finding.folder.as_deref().map(str::to_owned),
             source_object: finding.source_object,
+            probable_file: probable_file.cloned(),
             parent_offset: finding.parent.map(ByteOffset::get),
             sha256,
             triage_label: None,

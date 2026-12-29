@@ -10,17 +10,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
+use crate::carve::graft::Lender;
 use crate::carve::reassemble::Broken;
-use crate::finding::{ArtifactSink, ByteOffset, ByteRange, Stage};
+use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
-use crate::fs::ntfs::LostFile;
-use crate::manifest::{Coverage, TriageRun};
+use crate::manifest::{Coverage, Manifest, TriageRun};
 use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
 
 /// Bytes read per chunk by default: large enough for the sequential reads
-/// spinning disks are fast at, small enough to queue and to stop between.
-const DEFAULT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// spinning disks are fast at, and small enough to stop between and for several
+/// workers to have one each within [`MAX_INFLIGHT_BYTES`].
+const DEFAULT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Smallest chunk a scan may use. It has to exceed the overlap by far, or the
 /// sweep reads more than it advances.
@@ -55,7 +56,7 @@ const MIN_QUEUE_DEPTH: usize = 2;
 /// duration and not a number of decodes, because a decode costs what the image
 /// before it is long: a number that takes seconds with small ones takes hours
 /// with large ones. The report says when it ran out.
-pub const DEFAULT_REASSEMBLY_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+pub const DEFAULT_REASSEMBLY_BUDGET: Duration = Duration::from_hours(2);
 
 /// Smallest long side, in pixels, an artifact is written for by default.
 ///
@@ -91,7 +92,7 @@ impl Default for Stages {
 
 /// What a scan covers and how much of the machine it may use, validated by
 /// [`ScanConfigBuilder::build`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
     pub(crate) workers: NonZeroUsize,
     pub(crate) chunk_bytes: usize,
@@ -102,6 +103,7 @@ pub struct ScanConfig {
     pub(crate) triage: bool,
     pub(crate) min_long_side: u32,
     pub(crate) reassembly_budget: Option<Duration>,
+    pub(crate) lender: Option<Lender>,
 }
 
 impl Default for ScanConfig {
@@ -118,6 +120,7 @@ impl Default for ScanConfig {
             triage: false,
             min_long_side: DEFAULT_MIN_LONG_SIDE,
             reassembly_budget: Some(DEFAULT_REASSEMBLY_BUDGET),
+            lender: None,
         }
     }
 }
@@ -156,7 +159,7 @@ impl ScanConfig {
 }
 
 /// Chainable builder for [`ScanConfig`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanConfigBuilder {
     config: ScanConfig,
 }
@@ -182,7 +185,9 @@ impl ScanConfigBuilder {
     ///
     /// What is smaller is recorded with its extents, digest and dimensions, and
     /// a scan with a lower floor writes it. An export cannot, because it copies
-    /// files of the session.
+    /// files of the session. The thumbnail of a photograph that did not come back whole
+    /// is written all the same when the photograph is that large, because it can be all that
+    /// shows it.
     #[must_use]
     pub fn min_long_side(mut self, min_long_side: u32) -> Self {
         self.config.min_long_side = min_long_side;
@@ -195,6 +200,15 @@ impl ScanConfigBuilder {
     #[must_use]
     pub fn reassembly_budget(mut self, budget: Option<Duration>) -> Self {
         self.config.reassembly_budget = budget;
+        self
+    }
+
+    /// The header of a photograph from the camera whose photographs are missing. It
+    /// reads the data of those whose own header is gone, as those of the photographs that
+    /// come back do.
+    #[must_use]
+    pub fn lender(mut self, lender: Lender) -> Self {
+        self.config.lender = Some(lender);
         self
     }
 
@@ -432,7 +446,8 @@ impl ScanSession {
         self.run(medium, None, sink, progress)
     }
 
-    /// Runs the search alone, over the broken images an earlier run found.
+    /// Runs the search alone, over the broken images that the run of the manifest
+    /// `earlier` found. What came back then is not looked for again.
     ///
     /// A scan spends its hours finding those, and searching from them takes
     /// minutes, so the budget, the floor and the limits can be tried again. The
@@ -445,7 +460,7 @@ impl ScanSession {
     pub fn reassemble<V, S>(
         &self,
         medium: Medium<V>,
-        broken: &[Broken],
+        earlier: Manifest,
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -453,13 +468,13 @@ impl ScanSession {
         V: Read + Seek + Send,
         S: ArtifactSink,
     {
-        self.run(medium, Some(broken), sink, progress)
+        self.run(medium, Some(earlier), sink, progress)
     }
 
     fn run<V, S>(
         &self,
         medium: Medium<V>,
-        broken: Option<&[Broken]>,
+        earlier: Option<Manifest>,
         sink: &mut S,
         progress: &dyn ProgressSink,
     ) -> Result<ScanReport, ScanError>
@@ -472,7 +487,7 @@ impl ScanSession {
         progress.emit(ScanEvent::StateChanged {
             state: RunState::Running,
         });
-        let outcome = pipeline::run(config, control, medium, broken, sink, progress);
+        let outcome = pipeline::run(config, control, medium, earlier, sink, progress);
         let state = control.end();
         // A run that failed neither finished nor was cancelled. The error says
         // so.
@@ -604,7 +619,8 @@ impl Control {
     pub(crate) fn wait_while_paused(&self, progress: &dyn ProgressSink) -> bool {
         while self.state() == RunState::Paused {
             let mut pauses = lock(&self.pauses);
-            if pauses.since.is_none() {
+            // The pause can have ended while another thread held the lock.
+            if pauses.since.is_none() && self.state() == RunState::Paused {
                 pauses.since = Some(Instant::now());
                 progress.emit(ScanEvent::StateChanged {
                     state: RunState::Paused,
@@ -790,11 +806,14 @@ pub struct ScanReport {
     /// Volumes located, current and residual.
     pub volumes: Vec<Volume>,
     /// Every image that breaks off and no file system could complete, in medium
-    /// order: where [`ScanSession::reassemble`] can start from.
+    /// order: where [`ScanSession::reassemble`] can start from. The whole ones whose
+    /// pixels are torn are among them ([`Manifest::fragmentation`]).
     pub fragmentation: Vec<Broken>,
-    /// Files a leftover `FILE` record names and whose content could not be
-    /// placed. They are no artifacts: nothing was read for them and no extent
-    /// is claimed (`A-CONFIDENCE-HONEST`).
+    /// Where the data of JPEGs lies that nothing has: [`Manifest::leftovers`].
+    pub leftovers: Option<Vec<ByteRange>>,
+    /// Pictures and films that a file system had and lost, and that did not come
+    /// back under their names. They are no artifacts: no extent is claimed
+    /// (`A-CONFIDENCE-HONEST`).
     pub lost_files: Vec<LostFile>,
     /// What was learned about each stored artifact, in the order they were
     /// stored. It can remove none of them (`A-TRIAGE-NOT-VERDICT`).
@@ -820,11 +839,11 @@ impl ScanReport {
 mod tests {
     use std::hint;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
 
-    use super::{Control, Discard};
+    use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock};
 
     /// Enough to pass many times through the few nanoseconds between a thread
     /// reading that the run is paused and falling asleep.
@@ -858,6 +877,61 @@ mod tests {
             control.resume();
             let goes_on = woken.recv_timeout(Duration::from_secs(20));
             assert_eq!(goes_on, Ok(true), "round {expected} never woke up");
+        }
+    }
+
+    /// Ends a pause when it is told of it and all threads have come to it.
+    struct Impatient {
+        control: Control,
+        waiting: AtomicU32,
+        told: Mutex<Vec<RunState>>,
+    }
+
+    impl ProgressSink for Impatient {
+        fn emit(&self, event: ScanEvent) {
+            let ScanEvent::StateChanged { state } = event else {
+                return;
+            };
+            lock(&self.told).push(state);
+            if state == RunState::Paused {
+                while self.waiting.load(Ordering::Acquire) < THREADS {
+                    hint::spin_loop();
+                }
+                // Until each of them has seen that the run is paused.
+                thread::sleep(Duration::from_millis(1));
+                self.control.resume();
+            }
+        }
+    }
+
+    /// Threads that stop at the same time.
+    const THREADS: u32 = 4;
+
+    /// The first of the threads that stop says so. When the others come to it, the
+    /// pause that they saw can have ended.
+    #[test]
+    fn a_pause_is_announced_once_however_many_threads_it_stops() {
+        for round in 0..100 {
+            let listener = Impatient {
+                control: Control::default(),
+                waiting: AtomicU32::new(0),
+                told: Mutex::default(),
+            };
+            listener.control.pause();
+            thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        listener.waiting.fetch_add(1, Ordering::AcqRel);
+                        listener.control.wait_while_paused(&listener)
+                    });
+                }
+            });
+            let told = lock(&listener.told);
+            assert_eq!(
+                *told,
+                [RunState::Paused, RunState::Running],
+                "in round {round}"
+            );
         }
     }
 }

@@ -6,362 +6,472 @@
 //! results apart. The rates are measured, printed under `--nocapture`, and held
 //! to floors, so that a search that gets worse fails here.
 
-use std::io::{Read, Seek};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+use argos_engine::carve::Scratch;
 use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
-use argos_engine::carve::reassemble::{self, Assembled, Attempt, Broken, Cost, Limits};
-use argos_engine::carve::{Scratch, Verdict, jpeg};
-use argos_engine::finding::{ByteOffset, ByteRange, Spans};
-use argos_engine::fixture::images::{
-    Fragmented, fragmented, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_restarts,
-};
+use argos_engine::carve::compose::compose;
+use argos_engine::finding::{ByteOffset, ByteRange, Finding, Spans};
+use argos_engine::fixture::images::{Camera, SparseDisk, photo_jpeg};
+use argos_engine::fixture::{Collected, Collector};
+use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 const MEMORY: &str = "memory has no bad sectors";
 
-/// Where the photograph that begins at `header` stops making sense.
-fn break_of(src: &mut (impl Read + Seek), header: ByteOffset, end: u64) -> Broken {
-    match jpeg::validate(src, header, end, &mut Scratch::new()) {
-        Ok(Verdict::Broken(broken)) => broken,
-        verdict => panic!("no photograph in pieces: {verdict:?}"),
-    }
-}
-
-fn across_a_gap(src: &mut (impl Read + Seek), broken: Broken, end: u64) -> Attempt {
-    reassemble::bifragment(src, broken, end, Limits::default(), &mut Scratch::new()).expect(MEMORY)
-}
-
-fn walk(
-    src: &mut (impl Read + Seek),
-    broken: Broken,
-    blocks: &[ByteOffset],
-    claimed: &Spans,
-    end: u64,
-) -> Attempt {
-    let (limits, scratch) = (Limits::default(), &mut Scratch::new());
-    reassemble::parallel_unique_path(src, broken, blocks, claimed, end, limits, scratch)
-        .expect(MEMORY)
-}
-
-/// One way a file ends up in pieces.
+/// One way the files of a disk end up in pieces.
 struct Pattern {
     name: &'static str,
-    /// MCUs between the encoder's restart markers, zero for none.
-    restarts: u16,
-    /// Percent of the samples that have to come back.
+    /// One of its photographs.
+    photograph: fn(sample: usize) -> Vec<u8>,
+    /// Pieces that each of them is in.
+    pieces: usize,
+    /// Blocks between two pieces.
+    gap: usize,
+    /// Bytes more behind the first half of the pieces.
+    far: u64,
+    /// Sector that the volume begins at, whose clusters are of [`BLOCK`] bytes.
+    volume: u64,
+    /// The order that the pieces lie in: of each, the photograph and the place
+    /// that it has in that.
+    order: fn(photograph: usize, piece: usize) -> (usize, usize),
+    /// The piece of each photograph that something was written over.
+    lost: Option<usize>,
+    /// Percent of the photographs that have to come back whole, and of the bytes that are
+    /// left of all of them that have to be in something that comes back.
     floor: usize,
-    split: fn(&[u8], usize) -> Fragmented,
+    shown: u64,
 }
 
-/// Photographs tried for each pattern.
+/// Photographs on each disk.
 const SAMPLES: usize = 8;
 
-/// Free blocks behind the last fragment, which a search looking for one that
-/// lies before the header walks through first.
-const TRAILING: usize = 64;
+/// One photograph after the other, from its first piece to its last.
+fn forwards(photograph: usize, piece: usize) -> (usize, usize) {
+    (photograph, piece)
+}
 
-fn seed_of(sample: usize) -> u64 {
+/// From its last piece to its first.
+fn backwards(photograph: usize, piece: usize) -> (usize, usize) {
+    (photograph, usize::MAX - piece)
+}
+
+/// Behind each piece the next one of the photograph before. Without a gap a
+/// break lies in front of the middle of another photograph.
+fn mixed(photograph: usize, piece: usize) -> (usize, usize) {
+    (photograph + piece, piece)
+}
+
+/// All first pieces, then all second ones.
+fn apart(photograph: usize, piece: usize) -> (usize, usize) {
+    (piece, photograph)
+}
+
+/// The pieces in no order at all.
+fn shuffled(photograph: usize, piece: usize) -> (usize, usize) {
+    ((photograph * 5 + piece * 11 + 3) % 13, photograph)
+}
+
+/// When all of them were taken.
+const TAKEN: &str = "2008:07:12 15:30:00";
+
+fn seed(sample: usize) -> u64 {
     0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1)
 }
 
-/// One of the photographs: of the size a camera takes, because decoding a path
-/// and judging its joins cost by the size of the frame, and in either colour
-/// model.
-fn photograph(sample: usize, restarts: u16) -> Vec<u8> {
-    let (seed, colour) = (seed_of(sample), !sample.is_multiple_of(2));
-    let (width, height) = if colour { (1600, 1200) } else { (2048, 1536) };
-    match (restarts, colour) {
-        (0, false) => photo_jpeg(width, height, seed),
-        (0, true) => photo_jpeg_rgb(width, height, seed),
-        _ => photo_jpeg_with_restarts(width, height, seed, restarts),
+/// Photographs of all kinds. Half of them have a thumbnail to go by, as what a
+/// camera writes has, and of the others there is nothing but their rows.
+fn various(sample: usize) -> Vec<u8> {
+    let seed = seed(sample);
+    match sample % 4 {
+        0 => Camera::COMPACT.picture(1600, 1200, TAKEN, seed),
+        1 => without_exif(&Camera::PHONE.picture(1600, 1200, TAKEN, seed)),
+        2 => Camera::PHONE.picture(2048, 1536, TAKEN, seed),
+        _ => photo_jpeg(2048, 1536, seed),
     }
 }
 
-/// Blocks of each piece but the last, and of the last.
-fn piece_blocks(image: &[u8], pieces: usize) -> (usize, usize) {
-    let piece = image.len() / pieces / BLOCK;
-    (piece, image.len().div_ceil(BLOCK) - piece * (pieces - 1))
-}
-
-/// The pieces in the order of the file, `gaps` blocks apart.
-fn forwards(image: &[u8], gaps: &[usize]) -> Fragmented {
-    let (piece, last) = piece_blocks(image, gaps.len() + 1);
-    let mut starts = vec![4 * BLOCK];
-    let mut block = 4;
-    for gap in gaps {
-        assert!(*gap > 0, "pieces that meet are one piece");
-        block += piece + gap;
-        starts.push(block * BLOCK);
+/// The same from a camera that writes restart markers.
+fn marked(sample: usize) -> Vec<u8> {
+    let seed = seed(sample);
+    match sample % 4 {
+        0 | 1 => Camera::MARKED.picture(1600, 1200, TAKEN, seed),
+        _ => without_exif(&Camera::MARKED.picture(2048, 1536, TAKEN, seed)),
     }
-    fragmented((block + last + TRAILING) * BLOCK, image, &starts, BLOCK)
 }
 
-/// The second of two pieces before the first, `gap` blocks apart.
-fn backwards(image: &[u8], gap: usize) -> Fragmented {
-    let (piece, last) = piece_blocks(image, 2);
-    let first = 8 + last + gap;
-    let length = (first + piece + TRAILING) * BLOCK;
-    fragmented(length, image, &[first * BLOCK, 8 * BLOCK], BLOCK)
+/// Each scene twice, from a hand that moved a little in between.
+fn twice(sample: usize) -> Vec<u8> {
+    let (seed, moved) = (seed(sample / 2), [(0, 0), (6, 4)][sample % 2]);
+    let camera = [Camera::COMPACT, Camera::PHONE][sample / 2 % 2];
+    camera.picture_moved(1600, 1200, TAKEN, seed, moved)
 }
 
-/// Another photograph of the same camera between the two pieces.
-///
-/// They share their Huffman tables, so the wrong joint decodes, and only the
-/// picture tells them apart.
-fn around_another(image: &[u8], sample: usize) -> Fragmented {
-    let other = photo_jpeg(2048, 1536, !seed_of(sample));
-    let mut layout = forwards(image, &[other.len().div_ceil(BLOCK) + 8]);
-    let at = (4 + piece_blocks(image, 2).0 + 4) * BLOCK;
-    layout.disk[at..at + other.len()].copy_from_slice(&other);
-    assert_eq!(layout.planted_bytes(), image, "the other fits in the gap");
-    layout
+/// `picture` without the segment that a camera begins it with.
+fn without_exif(picture: &[u8]) -> Vec<u8> {
+    assert_eq!(picture[2..4], [0xFF, 0xE1], "the EXIF comes first");
+    let segment = usize::from(u16::from_be_bytes([picture[4], picture[5]]));
+    [&picture[..2], &picture[4 + segment..]].concat()
 }
 
-/// Puts `layout` together as the engine does: the search for one missing piece
-/// first, and the walk for what that cannot complete.
-fn reassembled(layout: &Fragmented) -> (Option<Vec<u8>>, Cost) {
-    let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
-    let broken = break_of(src, layout.extents[0].start, end);
-    let mut attempt = across_a_gap(src, broken, end);
-    if attempt.reassembly.is_none() {
-        let spent = attempt.cost;
-        attempt = walk(src, broken, &layout.candidates(), &Spans::default(), end);
-        attempt.cost.merge(spent);
+/// A photograph and where its pieces were planted.
+struct Planted {
+    image: Vec<u8>,
+    extents: Vec<ByteRange>,
+}
+
+impl Planted {
+    /// Where in the file the bytes of `extent` lie, when one of its pieces holds
+    /// them.
+    fn place_of(&self, extent: ByteRange) -> Option<usize> {
+        let mut before = 0;
+        self.extents.iter().find_map(|piece| {
+            let within = extent.start.get().checked_sub(piece.start.get());
+            let within = within.filter(|_| extent.end_saturating() <= piece.end_saturating());
+            let place = within.map(|within| before + within);
+            before += piece.len;
+            place.and_then(|place| usize::try_from(place).ok())
+        })
     }
-    let bytes = attempt.reassembly.map(|found| {
-        let mut bytes = Vec::new();
-        Assembled::new(src, &found.extents)
-            .read_to_end(&mut bytes)
-            .expect(MEMORY);
-        bytes
+
+    /// Whether nothing in what was `found`, whose extents hold these `bytes`, is of another
+    /// file. Nothing between them is left out either, unless it says so.
+    fn holds(&self, found: &Finding, bytes: &[u8]) -> bool {
+        let extents = found.extents.iter();
+        let places: Option<Vec<usize>> = extents.map(|&extent| self.place_of(extent)).collect();
+        places.is_some_and(|places| {
+            let is_run = self.image[places[0]..].starts_with(bytes);
+            is_run || !found.rests.is_empty() && places.is_sorted()
+        })
+    }
+}
+
+/// The photographs of `pattern` on a disk.
+fn planted(pattern: &Pattern) -> (SparseDisk, Vec<Planted>) {
+    let mut photographs: Vec<Planted> = (0..SAMPLES)
+        .map(|sample| Planted {
+            image: (pattern.photograph)(sample),
+            extents: vec![ByteRange::new(ByteOffset::new(0), 0); pattern.pieces],
+        })
+        .collect();
+    let mut pieces: Vec<(usize, usize)> = (0..SAMPLES)
+        .flat_map(|photograph| (0..pattern.pieces).map(move |piece| (photograph, piece)))
+        .collect();
+    pieces.sort_by_key(|&(photograph, piece)| (pattern.order)(photograph, piece));
+
+    let mut placed = Vec::new();
+    let mut at = pattern.volume * 512;
+    for (index, &(which, piece)) in pieces.iter().enumerate() {
+        if index == pieces.len() / 2 {
+            at += pattern.far;
+        }
+        let photograph = &mut photographs[which];
+        // Not all of one size, so that the count alone does not tell them apart.
+        let each = photograph.image.len() / pattern.pieces / BLOCK - which % 3;
+        let from = piece * each * BLOCK;
+        let is_last = piece + 1 == pattern.pieces;
+        let to = if is_last {
+            photograph.image.len()
+        } else {
+            from + each * BLOCK
+        };
+        photograph.extents[piece] = ByteRange::new(ByteOffset::new(at), (to - from) as u64);
+        if pattern.lost != Some(piece) {
+            placed.push((at, photograph.image[from..to].to_vec()));
+        }
+        at += ((to - from).next_multiple_of(BLOCK) + pattern.gap * BLOCK) as u64;
+    }
+    let mut disk = SparseDisk::noisy(at + 64 * BLOCK as u64, 0x5DEE_CE66_D000_0001);
+    for (at, bytes) in placed {
+        disk = disk.with(at, &bytes);
+    }
+    (disk, photographs)
+}
+
+/// What came of a disk.
+struct Measured {
+    /// Photographs that came back whole.
+    whole: usize,
+    /// Photographs that came back up to somewhere.
+    parts: usize,
+    /// Percent of the bytes that are left of the photographs that something shows.
+    shown: u64,
+    /// Artifacts that have bytes of two photographs, or others than those that they say.
+    wrong: usize,
+    took: Duration,
+}
+
+/// Scans the disk of `pattern` as `argos scan` does.
+fn measure(pattern: &Pattern) -> Measured {
+    let (disk, photographs) = planted(pattern);
+    let workers = NonZeroUsize::new(4).expect("not zero");
+    let config = ScanConfig::builder()
+        .workers(workers)
+        .min_long_side(0)
+        // What comes back does not depend on how busy the machine is.
+        .reassembly_budget(None)
+        .build()
+        .expect("a valid configuration");
+    let views = vec![disk.clone(); workers.get()];
+    let medium = Medium::new(views, disk.len()).expect("a medium");
+    let mut sink = Collector::new();
+    let began = Instant::now();
+    ScanSession::new(config)
+        .start(medium, &mut sink, &Discard)
+        .expect("a scan");
+    let took = began.elapsed();
+
+    let mut has_part = [false; SAMPLES];
+    let (mut whole, mut wrong) = (0, 0);
+    let (mut shown, scratch) = (Spans::default(), &mut Scratch::new());
+    for Collected { finding, bytes, .. } in sink.artifacts() {
+        let extents = &finding.extents;
+        let read = disk.read_extents(extents);
+        let mut owners = photographs.iter();
+        let owner = owners.position(|photograph| photograph.holds(finding, &read));
+        let is_sound = if finding.rests.is_empty() {
+            read == *bytes
+        } else {
+            let lent = finding.lent.as_ref().map(|lent| &*lent.header);
+            let made = compose(lent, &read, extents, &finding.rests, scratch);
+            made.is_some_and(|made| made.bytes == *bytes)
+        };
+        let Some(owner) = owner.filter(|_| is_sound) else {
+            wrong += 1;
+            continue;
+        };
+        shown.extend(extents.iter().copied());
+        if *bytes == photographs[owner].image {
+            whole += 1;
+        } else if extents[0].start == photographs[owner].extents[0].start {
+            has_part[owner] = true;
+        }
+    }
+    let pieces = photographs.iter().flat_map(|photograph| {
+        let pieces = photograph.extents.iter().enumerate();
+        pieces.filter(|(piece, _)| pattern.lost != Some(*piece))
     });
-    (bytes, attempt.cost)
-}
-
-/// Tries every sample of `pattern`: how many came back, how many answers were
-/// wrong, and what it all cost.
-fn measure(pattern: &Pattern) -> (usize, usize, Cost) {
-    let attempt = |sample: usize| {
-        let image = photograph(sample, pattern.restarts);
-        let (found, cost) = reassembled(&(pattern.split)(&image, sample));
-        (found.map(|bytes| bytes == image), cost)
-    };
-    let attempts: Vec<_> = std::thread::scope(|scope| {
-        let attempt = &attempt;
-        let running: Vec<_> = (0..SAMPLES)
-            .map(|sample| scope.spawn(move || attempt(sample)))
-            .collect();
-        running
-            .into_iter()
-            .map(|sample| sample.join().expect("no panic"))
-            .collect()
-    });
-    let (mut recovered, mut fabricated, mut cost) = (0, 0, Cost::default());
-    for (right, spent) in attempts {
-        recovered += usize::from(right == Some(true));
-        fabricated += usize::from(right == Some(false));
-        cost.merge(spent);
+    let (mut left, mut seen) = (0, 0);
+    for (_, piece) in pieces {
+        left += piece.len;
+        let (mut at, end) = (piece.start.get(), piece.end_saturating().get());
+        while at < end {
+            let from = shown.first_in(at).min(end);
+            at = shown.first_out(from).min(end);
+            seen += at - from;
+        }
     }
-    (recovered, fabricated, cost)
+    Measured {
+        whole,
+        parts: has_part.into_iter().filter(|has| *has).count(),
+        shown: seen * 100 / left,
+        wrong,
+        took,
+    }
 }
 
 #[test]
 fn recovery_rates_per_fragmentation_pattern() {
-    let pattern = |name, floor, split| Pattern {
+    let pattern = |name, pieces, gap, order| Pattern {
         name,
-        restarts: 0,
-        floor,
-        split,
+        photograph: various,
+        pieces,
+        gap,
+        far: 0,
+        volume: 2048,
+        order,
+        lost: None,
+        floor: 100,
+        shown: 100,
     };
-    // In three pieces or four, one photograph of the eight is lost where the
-    // walk settles on a wrong piece deeper than it reconsiders.
     let patterns = [
-        pattern("2 fragments, small gap", 100, |image, sample| {
-            forwards(image, &[1 + sample])
-        }),
-        pattern("2 fragments, large gap", 100, |image, sample| {
-            forwards(image, &[50 + sample * 4])
-        }),
-        pattern("3 fragments", 87, |image, sample| {
-            forwards(image, &[12 + sample, 20 + sample])
-        }),
-        pattern("4 fragments", 87, |image, sample| {
-            forwards(image, &[9 + sample, 21, 27])
-        }),
-        pattern("2 fragments, stored backwards", 100, |image, sample| {
-            backwards(image, 45 + sample)
-        }),
-        // A wrong piece is refused at the next marker.
+        pattern("2 pieces, small gap", 2, 1, forwards),
+        pattern("2 pieces, large gap", 2, 90, forwards),
+        pattern("2 pieces, stored backwards", 2, 9, backwards),
+        // Where every volume began up to Windows XP: between two blocks.
         Pattern {
-            restarts: 4,
-            ..pattern("4 fragments, restart markers", 100, |image, sample| {
-                forwards(image, &[9 + sample, 21, 27])
-            })
+            volume: 63,
+            ..pattern("2 pieces, volume at sector 63", 2, 0, mixed)
         },
-        pattern("2 fragments, competing photo", 100, around_another),
+        // Further than any search block by block goes.
+        Pattern {
+            far: 192 << 20,
+            ..pattern("2 pieces, far apart", 2, 9, apart)
+        },
+        pattern("2 pieces, another behind them", 2, 0, mixed),
+        pattern("3 pieces", 3, 12, forwards),
+        pattern("3 pieces, another behind them", 3, 0, mixed),
+        Pattern {
+            volume: 63,
+            ..pattern("4 pieces, in no order", 4, 5, shuffled)
+        },
+        Pattern {
+            photograph: marked,
+            ..pattern("4 pieces, restart markers", 4, 0, mixed)
+        },
+        // Behind a break goes on the other shot of the same scene.
+        Pattern {
+            photograph: twice,
+            ..pattern("2 pieces, each scene twice", 2, 0, mixed)
+        },
+        Pattern {
+            photograph: twice,
+            ..pattern("3 pieces, each scene twice", 3, 0, mixed)
+        },
+        // Two of the eight are without colours, and no camera writes a header for that.
+        Pattern {
+            lost: Some(0),
+            floor: 0,
+            shown: 75,
+            ..pattern("beginning written over", 3, 0, mixed)
+        },
+        Pattern {
+            lost: Some(1),
+            floor: 0,
+            shown: 85,
+            ..pattern("middle written over", 3, 0, mixed)
+        },
+        Pattern {
+            lost: Some(2),
+            floor: 0,
+            shown: 90,
+            ..pattern("end written over", 3, 0, mixed)
+        },
     ];
 
     println!(
-        "{:<30} {:>5} {:>6} {:>10} {:>9} {:>7} {:>8} {:>6} {:>9} {:>7} {:>8}",
-        "pattern",
-        "back",
-        "wrong",
-        "hypotheses",
-        "probe MiB",
-        "paths",
-        "path MiB",
-        "whole",
-        "whole MiB",
-        "frames",
-        "Mpixels"
+        "{:<30} {:>5} {:>5} {:>5} {:>5} {:>7}",
+        "pattern", "back", "shown", "parts", "wrong", "seconds"
     );
     for pattern in patterns {
-        let (recovered, fabricated, cost) = measure(&pattern);
-        let percent = recovered * 100 / SAMPLES;
+        let Measured {
+            whole,
+            parts,
+            shown,
+            wrong,
+            took,
+        } = measure(&pattern);
+        let percent = whole * 100 / SAMPLES;
         println!(
-            "{:<30} {percent:>4}% {fabricated:>6} {:>10} {:>9} {:>7} {:>8} {:>6} {:>9} {:>7} {:>8}",
+            "{:<30} {percent:>4}% {shown:>4}% {parts:>5} {wrong:>5} {:>7.1}",
             pattern.name,
-            cost.hypotheses,
-            cost.probe_bytes >> 20,
-            cost.path_decodes,
-            cost.path_bytes >> 20,
-            cost.exact_decodes,
-            cost.exact_bytes >> 20,
-            cost.pixel_decodes,
-            cost.pixels / 1_000_000,
+            took.as_secs_f32(),
         );
-        assert_eq!(
-            fabricated, 0,
-            "{}: bytes that never were one file",
-            pattern.name
-        );
+        assert_eq!(wrong, 0, "{}: bytes that never were one file", pattern.name);
         assert!(
             percent >= pattern.floor,
             "{}: {percent}% instead of {}%",
             pattern.name,
             pattern.floor
         );
+        assert!(
+            shown >= pattern.shown,
+            "{}: {shown}% shown instead of {}%",
+            pattern.name,
+            pattern.shown
+        );
+        // The first piece is there and says what it is.
+        if matches!(pattern.lost, Some(1..)) {
+            assert_eq!(parts, SAMPLES, "{}: beginnings", pattern.name);
+        }
     }
 }
 
-/// A disk hands the walk one extent for each file already recovered, over a
-/// million on a terabyte, and the walk asks about them for every block it
-/// considers.
-#[test]
-fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
-    let image = photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0);
-    let layout = fragmented(2048 * BLOCK, &image, &[4 * BLOCK, 20 * BLOCK], BLOCK);
-    let (blocks, end) = (layout.candidates(), layout.disk.len() as u64);
-    let elsewhere = |files: u64| -> Spans {
-        (0..files)
-            .map(|index| ByteRange::new(ByteOffset::new(end + index * 8192), 4096))
-            .collect()
-    };
+/// PNGs, which are followed from chunk to chunk within a stretch of the medium.
+mod chunks {
+    use argos_engine::carve::reassemble::{Attempt, Broken, Limits, follow_chunks};
+    use argos_engine::carve::{Scratch, Verdict, png};
+    use argos_engine::fixture::images::{Planted, photo_png, planted};
 
-    // The fastest of three, because a busy machine slows some of them.
-    let search = |claimed: &Spans| {
-        let runs = [(); 3].map(|()| {
-            let src = &mut layout.source();
-            let broken = break_of(src, layout.extents[0].start, end);
-            let began = Instant::now();
-            let attempt = walk(src, broken, &blocks, claimed, end);
-            let took = began.elapsed();
-            let found = attempt.reassembly.expect("the photograph");
-            assert_eq!(found.extents, layout.extents);
-            took
-        });
-        runs.into_iter().min().expect("three runs")
-    };
-
-    let [none, some, all] = [0, 100_000, 400_000].map(|files| search(&elsewhere(files)));
-    let unmeasurable = Duration::from_millis(50);
-    assert!(
-        all < none * 5 + unmeasurable && all < some * 2 + unmeasurable,
-        "{none:?} with nothing recovered, {some:?} with a quarter, {all:?} with all"
-    );
-}
-
-/// Distances a disk has and the layouts above have not, on media whose bytes
-/// are made as they are read.
-mod far_apart {
-    use argos_engine::carve::Scratch;
-    use argos_engine::carve::reassemble::{Limits, parallel_unique_path};
-    use argos_engine::finding::{ByteOffset, Spans};
-    use argos_engine::fixture::images::{Planted, SparseDisk, photo_jpeg, planted};
-
-    use super::{BLOCK, MEMORY, across_a_gap, break_of, walk};
+    use super::{BLOCK, ByteOffset, ByteRange, Duration, Instant, MEMORY, Spans, SparseDisk};
 
     const MIB: u64 = 1024 * 1024;
 
     fn image() -> Vec<u8> {
-        photo_jpeg(320, 240, 0x1234_5678_9ABC_DEF0)
+        photo_png(300, 200, 0x1234_5678_9ABC_DEF0, 8 << 10)
+    }
+
+    fn follow(layout: &Planted, claimed: &Spans, limits: Limits) -> Attempt {
+        let (src, end) = (&mut layout.source(), layout.disk.len());
+        let scratch = &mut Scratch::new();
+        let header = layout.extents[0].start;
+        let broken: Broken = match png::validate(src, header, end, scratch) {
+            Ok(Verdict::Broken(broken)) => broken,
+            verdict => panic!("no image in pieces: {verdict:?}"),
+        };
+        follow_chunks(src, broken, claimed, end, limits, scratch, &|| false).expect(MEMORY)
     }
 
     #[test]
-    fn a_fragment_megabytes_from_its_header_is_found_on_either_side() {
+    fn a_piece_megabytes_from_its_header_is_found_on_either_side() {
         for starts in [[8 * MIB, 32 * MIB], [40 * MIB, 8 * MIB]] {
             let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
-            let (src, end) = (&mut layout.source(), layout.disk.len());
-            let broken = break_of(src, ByteOffset::new(starts[0]), end);
-
-            let found = across_a_gap(src, broken, end).reassembly;
-
-            assert_eq!(found.expect("the photograph").extents, layout.extents);
+            let found = follow(&layout, &Spans::default(), Limits::default());
+            let found = found.reassembly.expect("the image");
+            assert_eq!(found.extents, layout.extents);
             assert_eq!(layout.planted_bytes(), image());
         }
     }
 
-    /// An allocator writes on from where it stopped, so the walk tries the
-    /// blocks nearest a header first, wherever on the medium that is.
+    /// An allocator writes on from where it stopped, so the places nearest the
+    /// break are looked at first, wherever on the medium that is.
     #[test]
-    fn the_walk_reaches_a_continuation_behind_more_blocks_than_it_may_try() {
-        let (header, rest) = (40 * MIB, 42 * MIB);
-        let layout = planted(64 * MIB, &image(), &[header, rest], BLOCK as u64);
-        let (src, end) = (&mut layout.source(), layout.disk.len());
-        let broken = break_of(src, ByteOffset::new(header), end);
-        let blocks: Vec<ByteOffset> = (0..10_000)
-            .map(|index| index * BLOCK as u64)
-            .chain([rest])
-            .map(ByteOffset::new)
-            .collect();
+    fn the_places_nearest_the_break_come_first() {
+        let starts = [40 * MIB, 42 * MIB];
+        let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
         let limits = Limits {
-            max_hypotheses: 1_000,
+            max_hypotheses: 1_100,
             ..Limits::default()
         };
-
-        let scratch = &mut Scratch::new();
-        let attempt = parallel_unique_path(
-            src,
-            broken,
-            &blocks,
-            &Spans::default(),
-            end,
-            limits,
-            scratch,
-        );
-
-        let found = attempt.expect(MEMORY).reassembly.expect("the photograph");
-        assert_eq!(found.extents, layout.extents);
+        let found = follow(&layout, &Spans::default(), limits).reassembly;
+        assert_eq!(found.expect("the image").extents, layout.extents);
     }
 
     #[test]
-    fn a_header_whose_continuation_is_not_on_the_medium_reassembles_to_nothing() {
+    fn an_image_whose_rest_is_not_on_the_medium_is_not_found() {
         let (image, header) = (image(), 8 * MIB);
+        let held = &image[..image.len() / 2];
         let layout = Planted {
-            disk: SparseDisk::noisy(64 * MIB, 0x5DEE_CE66_D000_0001)
-                .with(header, &image[..image.len() / 2]),
-            extents: Vec::new(),
+            disk: SparseDisk::noisy(64 * MIB, 0x5DEE_CE66_D000_0001).with(header, held),
+            extents: vec![ByteRange::new(ByteOffset::new(header), held.len() as u64)],
             image,
         };
-        let (src, end) = (&mut layout.source(), layout.disk.len());
-        let broken = break_of(src, ByteOffset::new(header), end);
-        let blocks: Vec<ByteOffset> = (0..4_000)
-            .map(|index| ByteOffset::new(header + 4 * MIB + index * BLOCK as u64))
-            .collect();
+        let found = follow(&layout, &Spans::default(), Limits::default());
+        assert_eq!(found.reassembly, None);
+    }
 
-        assert_eq!(across_a_gap(src, broken, end).reassembly, None);
-        let attempt = walk(src, broken, &blocks, &Spans::default(), end);
-        assert_eq!(attempt.reassembly, None);
+    /// A disk hands the search one extent for each file already recovered, over
+    /// a million on a terabyte, and it asks about them for every block it
+    /// considers.
+    #[test]
+    fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
+        let starts = [4, 1500].map(|block| (block * BLOCK) as u64);
+        let layout = planted(8 * MIB, &image(), &starts, BLOCK as u64);
+        let elsewhere = |files: u64| -> Spans {
+            (0..files)
+                .map(|index| ByteRange::new(ByteOffset::new(8 * MIB + index * 8192), 4096))
+                .collect()
+        };
+
+        // The fastest of three, because a busy machine slows some of them.
+        let search = |claimed: &Spans| {
+            let runs = [(); 3].map(|()| {
+                let began = Instant::now();
+                let attempt = follow(&layout, claimed, Limits::default());
+                let took = began.elapsed();
+                let found = attempt.reassembly.expect("the image");
+                assert_eq!(found.extents, layout.extents);
+                took
+            });
+            runs.into_iter().min().expect("three runs")
+        };
+
+        let [none, some, all] = [0, 100_000, 400_000].map(|files| search(&elsewhere(files)));
+        let unmeasurable = Duration::from_millis(50);
+        assert!(
+            all < none * 5 + unmeasurable && all < some * 2 + unmeasurable,
+            "{none:?} with nothing recovered, {some:?} with a quarter, {all:?} with all"
+        );
     }
 }
 

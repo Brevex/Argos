@@ -1,6 +1,6 @@
 ---
 name: argos-recovery-algorithms
-description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, block classification, bifragment gap carving, graph reassembly — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
+description: Use BEFORE implementing or modifying any recovery technique — residue sweep, NTFS/ext4/FAT/APFS/btrfs deleted-file recovery, JPEG/PNG validation state machines, where a piece can begin, putting photographs and PNGs together from pieces — so the implementation follows the written spec instead of improvising. Covers A-ALGORITHM-FROM-SPEC.
 ---
 
 # Recovery algorithms
@@ -21,16 +21,19 @@ exists only in code drifts, and two agents will implement it two ways.
 | --- | --- |
 | Acquisition (multi-pass imaging) | A |
 | Residue sweep (orphaned volume anchors after re-formats) | B |
+| Which volumes are of today, and the files that a format took with the others | B, C |
 | NTFS deleted and orphaned MFT records, `$I30` slack, change journal | C |
-| ext4 backup superblocks + jbd2 journal inode mining | C |
-| FAT32/exFAT deleted dirents + contiguity assumption | C |
+| ext4 backup superblocks, inode tables, jbd2 journal inode mining | C |
+| FAT/exFAT deleted dirents + contiguity assumption | C |
 | APFS former tree blocks, object maps, containers without a superblock | C |
 | btrfs backup roots, chunk map, stale copy-on-write tree blocks | C |
 | JPEG validation state machine (+ EXIF thumbnails) | D |
 | PNG validation state machine | D |
-| Block classification (entropy/histogram/JPEG-stream/zlib) | E |
-| Bifragment gap carving | E |
-| Graph reassembly (PUP) + restart-marker orphan decoding | E |
+| Where a piece of a JPEG can begin | E |
+| Evidence of the picture, index of a medium, pixels at a join, a photograph in pieces | E |
+| A photograph with a part gone | E |
+| A piece without a header | E |
+| A PNG in pieces | E |
 | Confidence tiers and finding merge/dedup | F |
 
 When implementing, also invoke `argos-ondisk-parsing` (the parsers these specs need) and

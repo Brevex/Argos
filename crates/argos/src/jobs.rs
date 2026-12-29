@@ -1,4 +1,4 @@
-//! What this program does to a medium: scan it, copy it, graft it.
+//! What this program does to a medium: scan it, and copy it.
 //!
 //! The terminal and `argos serve` run these same jobs, so a window cannot
 //! recover anything the command line does not (`A-CLI-FIRST`). Nothing here
@@ -15,28 +15,31 @@
 //! is the administrator's. It is given to the account that asked, and a
 //! destination that does not allow that is said out loud.
 
-use std::cell::OnceCell;
 use std::fmt::Display;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, TrySendError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use argos_device::acquire::{self, Progress, Report};
+use argos_device::acquire::{Passes, Progress, Step};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
-use argos_device::{DeviceClass, Source};
-use argos_engine::carve::graft::{self, Grafted, Reference};
-use argos_engine::carve::reassemble::Broken;
-use argos_engine::finding::{ByteRange, Stage};
+use argos_device::map::{Map, State};
+use argos_device::{DeviceClass, Lba, SectorRange, Source};
+use argos_engine::carve::graft::Lender;
+use argos_engine::finding::{Digest, Stage};
 use argos_engine::fs::Origin;
+use argos_engine::manifest::Manifest;
 use argos_engine::store::{self, Folder, Owner, ReportError, Store};
 use argos_engine::{
-    Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
+    Medium, ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };
 
+use crate::image::{Image, Input, Keeper, MapFile};
 use crate::lock;
 
 /// A scan, or one more search of what an earlier scan left in pieces.
@@ -44,22 +47,38 @@ use crate::lock;
 pub struct Request {
     /// Disk or image file to read.
     pub source: PathBuf,
+    /// The map of the copy that made the image, when it does not lie beside it.
+    pub map: Option<PathBuf>,
     /// Directory receiving the recovered files, the manifest and `scan.log`.
     pub out: PathBuf,
     /// What the scan covers and how hard it looks.
     pub config: ScanConfig,
-    /// A photograph from the same batch as what is missing, whose header is
-    /// lent to fragments that have none once the scan is done.
-    pub reference: Option<PathBuf>,
-    /// Fragmentation points an earlier scan recorded, to search again without
-    /// sweeping the medium: locating them is what a scan spends its hours on.
-    pub resume_from: Option<Vec<Broken>>,
+    /// What an earlier scan recorded, to search again without sweeping the
+    /// medium: finding that is what a scan spends its hours on.
+    pub resume_from: Option<Manifest>,
 }
 
 /// How long reassembly may search, from the seconds a person chose. Zero is no
 /// limit: the search ends when it runs out of candidates.
 pub fn budget(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// The header of the photograph at `path`, for the data of those that lost their own.
+///
+/// # Errors
+///
+/// Fails when it does not read, or is not one that can lend its header.
+pub fn lender(path: &Path) -> anyhow::Result<Lender> {
+    let photograph =
+        fs::read(path).with_context(|| format!("cannot read the reference {}", path.display()))?;
+    Lender::given(&photograph).with_context(|| {
+        format!(
+            "{} cannot lend its header: a reference must be a baseline or extended sequential \
+             JPEG, as cameras write them, and from the camera whose photographs are missing",
+            path.display()
+        )
+    })
 }
 
 /// A scan with everything it needs in hand.
@@ -75,8 +94,7 @@ pub struct Scan {
     medium: Medium<Source>,
     store: Store,
     log: ScanLog,
-    graft: Option<Graft>,
-    resume_from: Option<Vec<Broken>>,
+    resume_from: Option<Manifest>,
 }
 
 /// What became of a scan.
@@ -87,8 +105,6 @@ pub struct Finished {
     /// The manifest, which describes what reached the output directory either
     /// way.
     pub manifest: PathBuf,
-    /// What became of the sweep for headerless fragments, when one ran.
-    pub graft: Option<String>,
 }
 
 impl Scan {
@@ -97,34 +113,29 @@ impl Scan {
     /// # Errors
     ///
     /// Fails when the output could land on the medium or on the results of an
-    /// earlier run, when the medium or the reference cannot be used, or when
-    /// the output directory cannot be written.
+    /// earlier run, when the medium cannot be used, or when the output directory
+    /// cannot be written.
     pub fn open(request: Request) -> anyhow::Result<Self> {
         let Request {
             source,
+            map,
             out,
             config,
-            reference,
             resume_from,
         } = request;
         refuse_writing_onto_source(&source, &out)?;
         refuse_writing_onto_results(&out)?;
         let workers = config.workers();
-        let first = Source::open(&source)?;
-        let description = describe(&source, &first);
-        let mut warnings = warnings(&source, &first);
+        let input = Input::find(&source, map.as_deref())?;
+        let first = input.open()?;
+        let description = describe(&input, &first);
+        let mut warnings = warnings(&input, &first);
         let len = first.geometry().capacity_bytes();
         let mut views = vec![first];
         while views.len() < workers.get() {
-            views.push(Source::open(&source)?);
+            views.push(input.open()?);
         }
         let medium = Medium::new(views, len).context("cannot read the source")?;
-        // Now, so that a photograph that cannot lend its header is refused
-        // before the scan and not after it.
-        let graft = reference
-            .map(|reference| Graft::open(&source, &out.join("grafted"), &reference, &config))
-            .transpose()?;
-
         let mut folder = Folder::create(&out, owner())?;
         // The first file in it, which shows whether the person can have them.
         let log = ScanLog::create(&mut folder)?;
@@ -142,7 +153,6 @@ impl Scan {
             medium,
             store: Store::new(folder),
             log,
-            graft,
             resume_from,
         })
     }
@@ -151,25 +161,17 @@ impl Scan {
     /// nothing describes are bytes nobody can attribute to a sector
     /// (`A-PROVENANCE`).
     ///
-    /// `on_graft` hears of each picture made from a fragment with no header,
-    /// when the scan was asked for them.
-    ///
     /// # Errors
     ///
     /// Fails when the manifest cannot be written. What ended a scan that
     /// failed on the way is in [`Finished`], beside the manifest it left.
-    pub fn run(
-        self,
-        progress: &dyn ProgressSink,
-        on_graft: impl FnMut(&str, &Grafted),
-    ) -> anyhow::Result<Finished> {
+    pub fn run(self, progress: &dyn ProgressSink) -> anyhow::Result<Finished> {
         let Self {
             session,
             description,
             medium,
             mut store,
             log,
-            graft,
             resume_from,
             ..
         } = self;
@@ -177,8 +179,8 @@ impl Scan {
             inner: progress,
             log: &log,
         };
-        let outcome = match &resume_from {
-            Some(broken) => session.reassemble(medium, broken, &mut store, progress),
+        let outcome = match resume_from {
+            Some(earlier) => session.reassemble(medium, earlier, &mut store, progress),
             None => session.start(medium, &mut store, progress),
         };
         let manifest = write_manifest(store, outcome.as_ref().ok(), &description, progress)?;
@@ -186,36 +188,7 @@ impl Scan {
             Ok(report) => log.summary(report),
             Err(error) => log.line(format_args!("scan failed: {error}")),
         }
-
-        // A person who stopped the scan asked for the end of the run, not for
-        // another read of the whole medium.
-        let whole = matches!(&outcome, Ok(report) if report.state == RunState::Finished);
-        let graft = graft.filter(|_| whole).map(|graft| {
-            let stopped = || session.state() == RunState::Cancelled;
-            // The scan's own results are written by now, and a fault in this
-            // extra pass does not cost them.
-            match graft.run(on_graft, &stopped) {
-                Ok(Grafts {
-                    entered,
-                    written,
-                    stopped,
-                }) => format!(
-                    "grafted {written} of {entered} headerless fragments into grafted/{}: pixels \
-                     in a header this tool supplied, not files the medium held",
-                    if stopped {
-                        " before the sweep was stopped"
-                    } else {
-                        ""
-                    }
-                ),
-                Err(error) => format!("the graft sweep failed: {error:#}"),
-            }
-        });
-        Ok(Finished {
-            outcome,
-            manifest,
-            graft,
-        })
+        Ok(Finished { outcome, manifest })
     }
 }
 
@@ -246,202 +219,311 @@ fn write_manifest(
     Ok(written)
 }
 
-/// A sweep for fragments no header reaches.
+/// Shortest time between two reports of how far a copy is. It can make thousands of reads a
+/// second, and each report costs a client a redraw.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Time between two savings of the map of a copy. One that is cut off reads again what it read
+/// since the last. Each waits until the image is on the disk, so they are as far apart as the
+/// system lets data wait by itself.
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often a sector that cannot be read is tried again when nobody says otherwise.
 ///
-/// What it writes is pixels in a header this tool supplied, not files the
-/// medium held. They go to a directory of their own and into no manifest,
-/// because a listing where the two look alike leads to a wrong conclusion
-/// (`A-CONFIDENCE-HONEST`).
-pub struct Graft {
-    /// The header every picture is drawn with.
-    pub reference: Reference,
-    /// What to know about the medium before trusting the result.
-    pub warnings: Vec<String>,
-    view: Source,
-    range: ByteRange,
-    out: Folder,
+/// It is what the manual of `ddrescue` proposes for a disk. Some sectors read after all, and
+/// what the tries cost comes when nothing else is left to read, so a person can end them.
+pub const DEFAULT_RETRIES: u32 = 3;
+
+/// How far a part of a copy is, in sectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Advance {
+    /// `sweep` for the first pass, over the whole medium. `refine` for those over what it left
+    /// behind, `retry` for each one more over the bad sectors, and `checksum` for the digest of
+    /// the image.
+    pub part: &'static str,
+    pub done: u64,
+    pub total: u64,
 }
 
-/// What a graft sweep came to.
-#[derive(Clone, Copy, Debug)]
-pub struct Grafts {
-    /// Fragments a restart marker let it enter.
-    pub entered: usize,
-    /// The ones that decoded to a picture.
-    pub written: usize,
-    /// Whether it was stopped before the end of its range.
-    pub stopped: bool,
-}
-
-impl Graft {
-    /// Opens `source` to lend the header of the photograph at `reference` to
-    /// the fragments in the range `config` covers, and creates `out`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the photograph has no header to lend, when the output could
-    /// land on the medium, or when either cannot be opened.
-    pub fn open(
-        source: &Path,
-        out: &Path,
-        reference: &Path,
-        config: &ScanConfig,
-    ) -> anyhow::Result<Self> {
-        let photograph = fs::read(reference)
-            .with_context(|| format!("cannot read the reference {}", reference.display()))?;
-        let reference = Reference::read(&photograph).with_context(|| {
-            format!(
-                "{} cannot lend its header: a reference must be a whole baseline or extended \
-                 sequential JPEG, one of the photographs this medium already gave back, from the \
-                 same camera as what is missing",
-                reference.display()
-            )
-        })?;
-        refuse_writing_onto_source(source, out)?;
-        let view = Source::open(source)?;
-        let mut warnings = warnings(source, &view);
-        let out = Folder::create(out, owner())?;
-        if let Some(refusal) = out.refusal() {
-            warnings.push(stays_with_the_administrator(out.path(), refusal));
-        }
-        Ok(Self {
-            reference,
-            warnings,
-            range: config.range_within(view.geometry().capacity_bytes()),
-            view,
-            out,
-        })
-    }
-
-    /// Runs the sweep. `on_graft` hears of each picture and the name of its
-    /// file; `cancelled` is asked before every read.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a picture cannot be written.
-    pub fn run(
-        mut self,
-        mut on_graft: impl FnMut(&str, &Grafted),
-        cancelled: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Grafts> {
-        let mut written = 0;
-        // Set by the first picture that cannot be written, which ends the
-        // sweep: the ones after it would go to the same place.
-        let failure = OnceCell::new();
-        let entered = graft::sweep(
-            &mut self.view,
-            self.range,
-            &self.reference,
-            |grafted| {
-                if failure.get().is_some() {
-                    return;
-                }
-                let name = format!("grafted-{:016x}.jpg", grafted.at.get());
-                let picture = self.out.write(&name, |file| file.write_all(&grafted.bytes));
-                if let Err(error) = picture {
-                    let _ = failure.set(error);
-                    return;
-                }
-                written += 1;
-                on_graft(&name, &grafted);
-            },
-            &|| failure.get().is_some() || cancelled(),
-        );
-        if let Some(error) = failure.into_inner() {
-            return Err(error.into());
-        }
-        Ok(Grafts {
-            entered,
-            written,
-            stopped: cancelled(),
-        })
+impl From<Progress> for Advance {
+    fn from(progress: Progress) -> Self {
+        let (part, done, total) = match progress {
+            Progress::Swept { done, total } => ("sweep", done, total),
+            Progress::Refined { done, total } => ("refine", done, total),
+            Progress::Retried { done, total } => ("retry", done, total),
+        };
+        Self { part, done, total }
     }
 }
 
-/// A copy of a medium into a new raw image.
+/// A copy of a medium into a raw image, which goes on where an earlier one ended.
 ///
-/// An image can be copied as well. One made from a failing disk by another
-/// tool can have holes of its own, and a second pass maps them the same way.
+/// An image can be copied as well. What the copy that made it did not read is missing from the
+/// new one too.
 pub struct Acquisition {
     /// Sectors the medium holds.
     pub sectors: u64,
+    /// How many of them an earlier copy has read.
+    pub copied: u64,
     /// What to know about the medium before trusting the copy.
     pub warnings: Vec<String>,
-    source: Source,
-    image: File,
-    to: PathBuf,
+    sector_bytes: u64,
+    passes: Passes,
+    image: Image,
+    keeper: Keeper,
+    /// The digest of the image as it is, when that is known.
+    digest: Option<Digest>,
+    save_interval: Duration,
+}
+
+/// What a copy has of its medium when it ends.
+pub struct Copied {
+    /// What was read and what was not.
+    pub map: Map,
+    /// Where that is kept, beside the image.
+    pub map_path: PathBuf,
+    /// The SHA-256 of the image. There is none while something is left to read, and when nobody
+    /// waited for it.
+    pub digest: Option<Digest>,
+    sector_bytes: u64,
+}
+
+impl Copied {
+    /// Sectors of the medium.
+    pub fn sectors(&self) -> u64 {
+        self.map.size() / self.sector_bytes
+    }
+
+    /// Those that were read, now or by an earlier copy.
+    pub fn recovered(&self) -> u64 {
+        self.map.bytes(State::Read) / self.sector_bytes
+    }
+
+    /// Those that nobody tried by themselves. They say nothing against the medium.
+    pub fn not_attempted(&self) -> u64 {
+        self.map.left() / self.sector_bytes
+    }
+
+    /// Those that failed by themselves, in runs.
+    pub fn unreadable(&self) -> impl Iterator<Item = SectorRange> {
+        let bad = self.map.runs().filter(|(_, state)| *state == State::Bad);
+        bad.map(|(run, _)| {
+            let start = Lba::new(run.start / self.sector_bytes);
+            SectorRange::new(start, (run.end - run.start) / self.sector_bytes)
+        })
+    }
+}
+
+/// Why a copy no longer reads its medium.
+enum End {
+    Over,
+    Stopped,
+    Lost,
 }
 
 impl Acquisition {
-    /// Opens `source` and creates the image at `to`.
+    /// Opens `source`, and the image at `to`: a new one, or one that a copy of the same medium
+    /// left there. A sector that cannot be read will be tried `retries` times more.
     ///
     /// # Errors
     ///
-    /// Fails when the image could land on the medium, when `to` exists or is
-    /// not a place for an ordinary file, or when the medium cannot be opened.
-    pub fn open(source: &Path, to: &Path) -> anyhow::Result<Self> {
+    /// Fails when the image could land on the medium, when `to` is not a place for an ordinary
+    /// file or holds anything but a copy of this medium with its map, and when either cannot be
+    /// opened.
+    pub fn open(source: &Path, to: &Path, retries: u32) -> anyhow::Result<Self> {
         refuse_writing_onto_source(source, to)?;
-        // That compares disks, so it does not stop `--to` naming another one,
-        // which would be destroyed just as completely.
-        if fs::metadata(to).is_ok_and(|found| !found.is_file()) {
-            bail!(
-                "refusing to acquire into {}: an image is written to an ordinary file, and \
-                 writing to a device would overwrite it",
-                to.display()
-            );
-        }
         // Before the image is created, or a medium that does not open would
         // leave an empty one in the way of the next try.
-        let medium = Source::open(source)?;
-        let mut warnings = warnings(source, &medium);
-        // Never over an earlier image, which may be the only copy of a medium
-        // that no longer reads.
-        let image = File::options()
-            .write(true)
-            .create_new(true)
-            .open(to)
-            .with_context(|| {
-                format!(
-                    "cannot create the image {} (it must not already exist)",
-                    to.display()
-                )
-            })?;
-        if let Some(Err(refusal)) = owner().map(|owner| owner.give(&image)) {
-            warnings.push(stays_with_the_administrator(to, &refusal));
+        let input = Input::find(source, None)?;
+        let medium = input.open()?;
+        let mut warnings = warnings(&input, &medium);
+        let geometry = medium.geometry();
+        let sector_bytes = u64::from(geometry.sector_size().get());
+
+        let (image, kept) = Image::open(to, owner())?;
+        let is_new = kept.is_none();
+        let digest = kept.as_ref().and_then(|kept| kept.digest);
+        let passes = match kept {
+            None => Passes::new(medium, Map::new(geometry.capacity_bytes()), retries),
+            Some(kept) => go_on(medium, kept, &image, retries)
+                .with_context(|| format!("refusing to go on with {}", image.path.display()))?,
+        };
+        if let Err(refusal) = image.give() {
+            warnings.push(stays_with_the_administrator(&image.path, &refusal));
+        }
+        let keeper = image.keeper()?;
+        if let Err(error) = keeper.keep(passes.map(), None) {
+            if is_new {
+                // It was created a moment ago, and would be in the way of the next try.
+                let _ = fs::remove_file(&image.path);
+            }
+            return Err(error)
+                .with_context(|| format!("cannot write the map {}", image.map_path.display()));
         }
         Ok(Self {
-            sectors: medium.geometry().sector_count(),
+            sectors: geometry.sector_count(),
+            copied: passes.map().bytes(State::Read) / sector_bytes,
             warnings,
-            source: medium,
+            sector_bytes,
+            passes,
             image,
-            to: to.to_path_buf(),
+            keeper,
+            digest,
+            save_interval: SAVE_INTERVAL,
         })
     }
 
-    /// Copies the medium. `progress` hears how each pass advances, and
-    /// `cancelled` is asked before every read: what was copied before a stop
-    /// stays copied, and the report says how much was never reached.
+    /// Copies the medium. `progress` hears how each part advances, and `cancelled` is asked
+    /// before every read.
+    ///
+    /// What was read stays in the image, whatever ends the copy, and its map says what that is.
     ///
     /// # Errors
     ///
-    /// Fails when the image cannot be written.
+    /// Fails when the image or its map cannot be written, and when the medium no longer
+    /// answers.
     pub fn run(
         mut self,
-        mut progress: impl FnMut(Progress),
+        mut progress: impl FnMut(Advance),
         cancelled: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Report> {
-        acquire::run(
-            &mut self.source,
-            &mut BufWriter::new(self.image),
-            &mut progress,
-            cancelled,
-        )
-        .with_context(|| format!("cannot write the image {}", self.to.display()))
+    ) -> anyhow::Result<Copied> {
+        let mut told: Option<Instant> = None;
+        let mut progress = |advance: Advance| {
+            let is_due = told.is_none_or(|at| at.elapsed() >= TICK);
+            if is_due || advance.done == advance.total {
+                told = Some(Instant::now());
+                progress(advance);
+            }
+        };
+        let cannot_write = format!("cannot write {} and its map", self.image.path.display());
+        let read_before = self.passes.map().bytes(State::Read);
+        let ended = self.read(&mut progress, cancelled);
+
+        // Whatever ended it, what it has is kept.
+        let map = self.passes.map().clone();
+        let mut digest = self.digest;
+        digest = digest.filter(|_| map.bytes(State::Read) == read_before);
+        // The image of a medium that was gone over is as long, whatever that ends with.
+        let size = if map.left() == 0 { map.size() } else { 0 };
+        let kept = self.image.extend(size);
+        let kept = kept.and_then(|()| self.keeper.keep(&map, digest));
+        let ended = ended.with_context(|| cannot_write.clone())?;
+        kept.with_context(|| cannot_write.clone())?;
+
+        match ended {
+            End::Over if digest.is_none() => {
+                let total = map.size() / self.sector_bytes;
+                let part = "checksum";
+                let whole = self.image.digest(|done| {
+                    let done = done / self.sector_bytes;
+                    progress(Advance { part, done, total });
+                    !cancelled()
+                });
+                digest = whole.with_context(|| {
+                    format!("cannot read the image {} back", self.image.path.display())
+                })?;
+                self.keeper.keep(&map, digest).context(cannot_write)?;
+            }
+            End::Over | End::Stopped => {}
+            End::Lost if map.bytes(State::Read) == 0 => bail!(
+                "the medium gives nothing at all, wherever it is read. Check how it is connected \
+                 and powered"
+            ),
+            End::Lost => bail!(
+                "the medium stopped answering. What was copied is safe in {}: connect the medium \
+                 again and start the same copy, which goes on from there",
+                self.image.path.display()
+            ),
+        }
+        Ok(Copied {
+            map,
+            map_path: self.image.map_path,
+            digest,
+            sector_bytes: self.sector_bytes,
+        })
+    }
+
+    /// Reads what is left to read into the image, and keeps the map of it now and then.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the image or its map cannot be written.
+    fn read(
+        &mut self,
+        progress: &mut dyn FnMut(Advance),
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<End> {
+        let (passes, image) = (&mut self.passes, &mut self.image);
+        let (keeper, save_interval) = (&self.keeper, self.save_interval);
+        thread::scope(|scope| {
+            // The image has to reach the disk before its map, which can take as long as to
+            // fill it did, and the medium is read meanwhile. A map that is due before that is
+            // done is left out.
+            let (due, maps) = mpsc::sync_channel::<Map>(0);
+            let saving =
+                scope.spawn(move || maps.iter().try_for_each(|map| keeper.keep(&map, None)));
+            let mut last = Instant::now();
+            let ended = loop {
+                if cancelled() {
+                    break End::Stopped;
+                }
+                match passes.step(image)? {
+                    Step::Tried(at) => progress(at.into()),
+                    Step::Over => break End::Over,
+                    Step::Lost => break End::Lost,
+                }
+                if last.elapsed() >= save_interval {
+                    last = Instant::now();
+                    image.extend(0)?;
+                    let sent = due.try_send(passes.map().clone());
+                    if let Err(TrySendError::Disconnected(_)) = sent {
+                        // It failed to write one, and says below why.
+                        break End::Stopped;
+                    }
+                }
+            };
+            drop(due);
+            let saved = saving.join().expect("to write a file does not panic");
+            saved.map(|()| ended)
+        })
     }
 }
 
+/// The passes over what `kept` says that the copy in `image` did not read of `medium`.
+///
+/// # Errors
+///
+/// Fails when that is not the map of this image, or not the image of this medium.
+fn go_on(medium: Source, kept: MapFile, image: &Image, retries: u32) -> anyhow::Result<Passes> {
+    let geometry = medium.geometry();
+    let sector_bytes = u64::from(geometry.sector_size().get());
+    let map = kept.map.resized(geometry.capacity_bytes());
+    let map = map.context("it has more of its medium than this one holds")?;
+    ensure!(
+        map.image_len() <= image.held(),
+        "it ends before something that {} has as read",
+        kept.path.display()
+    );
+    let mut runs = map.runs();
+    let is_whole = runs.all(|(run, _)| run.start.is_multiple_of(sector_bytes));
+    ensure!(
+        is_whole,
+        "{} does not count in the sectors of this medium, of {sector_bytes} bytes",
+        kept.path.display()
+    );
+    drop(runs);
+    let mut passes = Passes::new(medium, map, retries);
+    let is_same = passes.agrees_with(&mut image.file());
+    ensure!(
+        is_same.context("it cannot be read")?,
+        "the medium does not give what the image has of it: it is another one, or it no longer \
+         reads"
+    );
+    Ok(passes)
+}
+
 /// One line naming a medium, for the manifest and whoever asked for the job.
-fn describe(path: &Path, medium: &Source) -> String {
+fn describe(input: &Input, medium: &Source) -> String {
     let kind = if medium.class() == DeviceClass::ImageFile {
         "image file"
     } else {
@@ -451,27 +533,35 @@ fn describe(path: &Path, medium: &Source) -> String {
         0 => String::new(),
         bytes => format!(", {bytes} trailing bytes not addressable"),
     };
+    let map = input.map.as_ref().map_or_else(String::new, |map| {
+        format!(", read by its map {}", map.path.display())
+    });
     format!(
-        "{} ({kind}, {} bytes){tail}",
-        path.display(),
+        "{} ({kind}, {} bytes){tail}{map}",
+        input.path.display(),
         medium.geometry().capacity_bytes()
     )
 }
 
 /// What to know about a medium before trusting what is read from it: what may
 /// be gone already, what can change meanwhile, and what is not on it.
-fn warnings(path: &Path, medium: &Source) -> Vec<String> {
+fn warnings(input: &Input, medium: &Source) -> Vec<String> {
     let mut warnings = Vec::new();
     if !medium.expects_deleted_content() {
-        warnings.push(
-            "this medium reports solid-state storage with TRIM: what was deleted is often already \
-             gone before anything can read it"
-                .to_owned(),
-        );
+        let storage = match medium.class() {
+            DeviceClass::Hdd => "a hard disk that takes TRIM, as some with shingled tracks do",
+            _ => "solid-state storage with TRIM",
+        };
+        warnings.push(format!(
+            "this medium reports {storage}: what was deleted is often already gone before anything \
+             can read it"
+        ));
     }
+    warnings.extend(input.map.as_ref().and_then(|map| unread_warning(&map.map)));
     if medium.class() == DeviceClass::ImageFile {
         return warnings;
     }
+    let path = &input.path;
     if disks::is_shadow_copy(path) {
         warnings.push(
             "this is a shadow copy: Windows keeps it on the volume it was taken from and drops it \
@@ -480,7 +570,7 @@ fn warnings(path: &Path, medium: &Source) -> Vec<String> {
         );
     }
     // A name under `/dev/disk` is a link to the node.
-    let node = disks::resolve(path).unwrap_or_else(|_unresolvable| path.to_path_buf());
+    let node = disks::resolve(path).unwrap_or_else(|_unresolvable| path.clone());
     if disks::node_kind(&node) == Some(NodeKind::Partition) {
         warnings.push(
             "this path is one partition, not the whole disk: the partition table, the space \
@@ -491,6 +581,22 @@ fn warnings(path: &Path, medium: &Source) -> Vec<String> {
     }
     warnings.extend(mount_warning(&disks::mounts(&node)));
     warnings
+}
+
+/// What it means for the image of a medium that its `map` has not all of it as read.
+fn unread_warning(map: &Map) -> Option<String> {
+    let missing = map.size() - map.bytes(State::Read);
+    if missing == 0 {
+        return None;
+    }
+    let rest = if map.left() > 0 {
+        ". The copy is not over: `argos acquire` goes on with it"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{missing} bytes of this image were never read from its medium, and count as damage{rest}"
+    ))
 }
 
 /// What it means for a medium to be mounted in all of `mounts`.
@@ -684,11 +790,6 @@ impl ScanLog {
         let coverage = &report.coverage;
         let cost = coverage.reassembly_cost;
         let census = coverage.residue_census;
-        let with_restarts = report
-            .fragmentation
-            .iter()
-            .filter(|broken| broken.restarts > 0)
-            .count();
         let residual = report
             .volumes
             .iter()
@@ -715,21 +816,13 @@ impl ScanLog {
         // not leave a log that only says how many there were.
         self.line(format_args!(
             "search cost    {} hypotheses over {} MiB, {} path decodes over {} MiB, {} exact over \
-             {} MiB, {} frames of {} Mpixels",
+             {} MiB",
             cost.hypotheses,
             cost.probe_bytes / MIB,
             cost.path_decodes,
             cost.path_bytes / MIB,
             cost.exact_decodes,
             cost.exact_bytes / MIB,
-            cost.pixel_decodes,
-            cost.pixels / 1_000_000,
-        ));
-        // Whether a frame carries restart markers is the encoder's choice, so
-        // how far entering at them can reach is measured on every medium.
-        self.line(format_args!(
-            "restart points {with_restarts} of {} fragmented candidates declare them",
-            report.fragmentation.len()
         ));
         self.line(format_args!(
             "unreadable     {} regions, {} findings run into one",
@@ -737,9 +830,15 @@ impl ScanLog {
             coverage.dropped_unreadable
         ));
         self.line(format_args!(
-            "not written    {} under the size floor, {} partial prefixes reported, {} fragmented \
-             candidates skipped as too small",
-            coverage.omitted_assets, coverage.partial_prefixes, coverage.reassembly_skipped_small
+            "not written    {} under the size floor, {} partial prefixes reported, {} photographs \
+             rebuilt around a gap, {} pieces shown with the header of another, {} fragmented \
+             candidates skipped as too small and {} because it is known whose they are",
+            coverage.omitted_assets,
+            coverage.partial_prefixes,
+            coverage.rebuilt,
+            coverage.grafted,
+            coverage.reassembly_skipped_small,
+            coverage.reassembly_skipped_known
         ));
         // Whether the metadata of an earlier format could be read at all: a
         // residual anchor is its trace, and an unattributed region is a run
@@ -769,7 +868,7 @@ impl ScanLog {
             census.runs
         ));
         self.line(format_args!(
-            "unconfirmed    {} metadata claims pointed at bytes that are not the file they name",
+            "unconfirmed    {} files with the name of an image are not where metadata says they were",
             coverage.metadata_unconfirmed
         ));
         for name in &coverage.ceilings {
@@ -796,95 +895,227 @@ impl ProgressSink for Tee<'_> {
 
 #[cfg(test)]
 mod tests {
-    use argos_device::disks::MountPoint;
+    use std::cell::Cell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::Duration;
 
-    use super::{Acquisition, Progress, mount_warning};
+    use argos_device::disks::MountPoint;
+    use argos_device::map::State;
+    use argos_device::{Lba, SectorRange};
+    use argos_engine::finding::Digest;
+    use sha2::{Digest as _, Sha256};
+
+    use super::{Acquisition, Advance, Copied, mount_warning};
+    use crate::image::MapFile;
 
     /// Sector size every fixture here is sized in multiples of.
     const SECTOR: usize = 512;
 
-    /// Sectors the fixture medium holds.
-    const SECTORS: u64 = 2048;
+    /// Sectors the fixture medium holds: eight steps of a copy.
+    const SECTORS: u64 = 16_384;
 
-    /// A medium whose every sector is distinguishable from every other, so a
-    /// copy that reorders or drops one cannot compare equal.
+    /// A medium whose every sector is distinguishable from every other near it, so a copy that
+    /// reorders or drops one cannot compare equal. It ends in zeros, as most disks do.
     fn medium() -> Vec<u8> {
-        (0..SECTORS)
-            .flat_map(|sector| {
-                let mark = u8::try_from(sector % 251).expect("the modulus fits a byte");
-                std::iter::repeat_n(mark, SECTOR)
-            })
-            .collect()
+        let mark = |sector| u8::try_from(sector % 251).expect("the modulus fits a byte");
+        let mut bytes: Vec<u8> = (0..SECTORS)
+            .flat_map(|sector| std::iter::repeat_n(mark(sector), SECTOR))
+            .collect();
+        let end = bytes.len() - 3 * 1024 * 1024;
+        bytes[end..].fill(0);
+        bytes
+    }
+
+    /// A folder with the image of a medium, `source.img`, and room for `copy.img`.
+    fn planted(medium: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = ["source.img", "copy.img"].map(|name| dir.path().join(name));
+        let [source, to] = paths;
+        fs::write(&source, medium).expect("write the source medium");
+        (dir, source, to)
+    }
+
+    /// Copies all of `source`, and hears how.
+    fn copy(source: &Path, to: &Path) -> (Copied, Vec<Advance>) {
+        let mut heard = Vec::new();
+        let copy = Acquisition::open(source, to, 1).expect("open both");
+        let copied = copy.run(|advance| heard.push(advance), &|| false);
+        (copied.expect("nothing refuses to be written"), heard)
+    }
+
+    fn sha256(bytes: &[u8]) -> Digest {
+        Digest::new(Sha256::digest(bytes).into())
+    }
+
+    /// The map that lies beside `image`.
+    fn map_of(image: &Path) -> MapFile {
+        let map = MapFile::beside(image).expect("it reads");
+        map.expect("a copy leaves a map")
     }
 
     #[test]
     fn an_acquisition_tells_its_caller_what_it_passed_and_what_it_recovered() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let source = dir.path().join("source.img");
-        let planted = medium();
-        std::fs::write(&source, &planted).expect("write the source medium");
-        let to = dir.path().join("copy.img");
+        let planted_bytes = medium();
+        let (_dir, source, to) = planted(&planted_bytes);
+        let copy_of = Acquisition::open(&source, &to, 1).expect("open a healthy image file");
+        assert_eq!((copy_of.sectors, copy_of.copied), (SECTORS, 0));
+        assert!(copy_of.warnings.is_empty(), "{:?}", copy_of.warnings);
+        drop(copy_of);
 
-        let acquisition = Acquisition::open(&source, &to).expect("open a healthy image file");
-        assert_eq!(acquisition.sectors, SECTORS);
+        let (copied, heard) = copy(&source, &to);
         assert!(
-            acquisition.warnings.is_empty(),
-            "{:?}",
-            acquisition.warnings
-        );
-        let mut passes = Vec::new();
-        let report = acquisition
-            .run(|pass| passes.push(pass), &|| false)
-            .expect("acquire a healthy image file");
-
-        assert_eq!(
-            std::fs::read(&to).expect("the acquired image"),
-            planted,
+            fs::read(&to).expect("the acquired image") == planted_bytes,
             "an acquisition that is not bit-identical is not evidence"
         );
+        let last = heard
+            .last()
+            .expect("the pass over the medium reports itself");
+        assert_eq!(
+            (last.part, last.done, last.total),
+            ("sweep", SECTORS, SECTORS)
+        );
+        assert!(heard.iter().all(|advance| advance.done <= advance.total));
 
-        assert!(
-            passes
-                .iter()
-                .any(|pass| matches!(pass, Progress::Swept { .. })),
-            "the sequential sweep must report itself: {passes:?}"
+        assert_eq!((copied.sectors(), copied.recovered()), (SECTORS, SECTORS));
+        assert_eq!(
+            (copied.not_attempted(), copied.unreadable().count()),
+            (0, 0)
         );
-        assert!(
-            passes.iter().all(|pass| match pass {
-                Progress::Swept { done, total } | Progress::Refined { done, total } =>
-                    done <= total,
-            }),
-            "no pass may report more work done than it had to do: {passes:?}"
-        );
-
-        assert_eq!(report.sector_count(), SECTORS);
-        assert_eq!(report.recovered_sectors(), SECTORS);
-        assert!(
-            report.is_complete(),
-            "a healthy image file has nothing unreadable: {:?}",
-            report.unreadable()
-        );
+        assert_eq!(copied.digest, Some(sha256(&planted_bytes)));
+        assert_eq!(map_of(&to).digest, copied.digest);
     }
 
     #[test]
-    fn acquiring_into_a_path_that_already_exists_is_refused_before_anything_is_written() {
-        // The earlier image may be the only copy of a medium that no longer
-        // reads. Nothing about this may depend on the caller noticing.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let source = dir.path().join("source.img");
-        std::fs::write(&source, medium()).expect("write the source medium");
-        let to = dir.path().join("copy.img");
-        std::fs::write(&to, b"an earlier acquisition").expect("write the existing image");
+    fn what_a_medium_refuses_is_zeros_in_its_copy_and_named_in_its_map() {
+        let mut bytes = medium();
+        let (_dir, source, to) = planted(&bytes);
+        // The image of a medium of which another copy did not get two runs refuses them too.
+        let holes = "0 + 1\n 0 0x100000 +\n 0x100000 0x600 -\n 0x100600 0x3FFA00 +\n \
+                     0x500000 0x300000 ?";
+        let text = format!("# Mapfile. Created by GNU ddrescue version 1.30\n{holes}");
+        fs::write(source.with_extension("map"), text).expect("write the map");
 
+        let (copied, heard) = copy(&source, &to);
+        let run = |start, sectors| SectorRange::new(Lba::new(start), sectors);
+        let unreadable: Vec<_> = copied.unreadable().collect();
+        assert_eq!(unreadable, [run(2_048, 3), run(10_240, 6_144)]);
+        assert_eq!(copied.recovered(), SECTORS - 3 - 6_144);
+        assert_eq!(copied.not_attempted(), 0);
+
+        bytes[0x10_0000..0x10_0600].fill(0);
+        bytes[0x50_0000..].fill(0);
         assert!(
-            Acquisition::open(&source, &to).is_err(),
-            "an existing destination must be refused"
+            fs::read(&to).expect("the copy") == bytes,
+            "only what was read, and in its place"
         );
-        assert_eq!(
-            std::fs::read(&to).expect("the earlier image"),
-            b"an earlier acquisition",
-            "the earlier acquisition must survive untouched"
+        assert_eq!(copied.digest, Some(sha256(&bytes)));
+        // Everything was tried once more, and what did not come in order was read back.
+        for part in ["sweep", "refine", "retry", "checksum"] {
+            let ended = |advance: &&Advance| advance.part == part && advance.done == advance.total;
+            assert!(
+                part == "sweep" || heard.iter().any(|advance| ended(&advance)),
+                "{part}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_stopped_goes_on_and_one_that_is_over_stays_as_it_is() {
+        let bytes = medium();
+        let (_dir, source, to) = planted(&bytes);
+        let mut copied = 0;
+        for steps in [0, 1, 2] {
+            let stopping = Acquisition::open(&source, &to, 1).expect("open both");
+            assert_eq!(stopping.copied, copied, "after {steps} steps more");
+            let asked = Cell::new(0);
+            let stopped = stopping.run(|_| {}, &|| asked.replace(asked.get() + 1) == steps);
+            let stopped = stopped.expect("a stop is no failure");
+            copied += steps * 2_048;
+            assert_eq!(stopped.recovered(), copied);
+            assert_eq!(stopped.not_attempted(), SECTORS - copied);
+            assert_eq!((stopped.unreadable().count(), stopped.digest), (0, None));
+        }
+        let (over, _) = copy(&source, &to);
+        assert!(fs::read(&to).expect("the copy") == bytes, "in three parts");
+        assert_eq!(over.digest, Some(sha256(&bytes)));
+
+        let (again, heard) = copy(&source, &to);
+        assert_eq!((again.digest, again.recovered()), (over.digest, SECTORS));
+        assert_eq!(heard, [], "there was nothing left to do");
+    }
+
+    #[test]
+    fn the_map_of_a_copy_that_goes_on_is_true_of_what_the_image_has_by_then() {
+        let bytes = medium();
+        let (_dir, source, to) = planted(&bytes);
+        let mut copy_of = Acquisition::open(&source, &to, 0).expect("open both");
+        copy_of.save_interval = Duration::ZERO;
+        let seen = Cell::new(0);
+        let look = || {
+            // What a power cut at this moment would leave.
+            let MapFile { map, digest, .. } = map_of(&to);
+            assert_eq!(digest, None);
+            let held = fs::read(&to).expect("the image");
+            for (run, _) in map.runs().filter(|(_, state)| *state == State::Read) {
+                let range = usize::try_from(run.start).expect("small")
+                    ..usize::try_from(run.end).expect("small");
+                assert!(
+                    held[range.clone()] == bytes[range],
+                    "{run:?} is not in the image"
+                );
+            }
+            seen.set(seen.get().max(map.bytes(State::Read)));
+            // Time for the other thread to write the next one.
+            thread::sleep(Duration::from_millis(20));
+            false
+        };
+        copy_of
+            .run(|_| {}, &look)
+            .expect("nothing refuses to be written");
+        assert!(seen.get() > 0, "no map was written before the end");
+    }
+
+    #[test]
+    fn nothing_is_written_over_what_is_not_a_copy_of_this_medium() {
+        let bytes = medium();
+        let (dir, source, to) = planted(&bytes);
+        let refusal = || {
+            let refused = Acquisition::open(&source, &to, 0);
+            format!("{:#}", refused.err().expect("it must be refused"))
+        };
+        let map_path = dir.path().join("copy.img.map");
+
+        // The earlier image may be the only copy of a medium that no longer reads.
+        fs::write(&to, b"an earlier acquisition").expect("write an image");
+        assert!(
+            refusal().contains("must not already exist"),
+            "{}",
+            refusal()
         );
+        // A map says that it goes on, and has more as read than there is.
+        let whole = format!("# Mapfile.\n 0 + 1\n 0 {} +\n", bytes.len());
+        fs::write(&map_path, &whole).expect("write a map");
+        assert!(refusal().contains("ends before"), "{}", refusal());
+        assert_eq!(fs::read(&to).expect("the image"), b"an earlier acquisition");
+
+        // The image of another medium of the same size.
+        let other: Vec<u8> = bytes.iter().map(|byte| byte ^ 0x5A).collect();
+        fs::write(&to, &other).expect("write an image");
+        assert!(refusal().contains("another one"), "{}", refusal());
+        assert!(
+            fs::read(&to).expect("the image") == other,
+            "it was written to"
+        );
+        assert_eq!(fs::read_to_string(&map_path).expect("the map"), whole);
+
+        // The map of a copy that is gone, and something that has only the name of a map.
+        fs::remove_file(&to).expect("remove the image");
+        assert!(refusal().contains("cannot be opened"), "{}", refusal());
+        fs::write(&map_path, "a chart of the sea").expect("write a file");
+        assert!(refusal().contains("something else"), "{}", refusal());
+        assert!(!to.exists(), "a refused copy must leave no image behind");
     }
 
     #[test]

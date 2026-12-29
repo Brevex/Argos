@@ -29,9 +29,10 @@ irreplaceable. These rules exist so neither is ever put at risk.
   (LBA ranges), source filesystem object if any, and content hash computed at recovery time.
   A result that cannot be traced to sectors is not a result.
 - `A-CONFIDENCE-HONEST` — the reported confidence tier is the evidence tier
-  (`FsMetadata > JournalResidue > ContiguousCarve > Reassembled > PartialOrThumbnail`), never
-  higher. Unreadable sectors, TRIM-erased ranges and overwritten regions are reported as
-  unrecoverable — Argos never interpolates or invents content.
+  (`FsMetadata > JournalResidue > ContiguousCarve > Reassembled > PartialOrThumbnail > Rebuilt >
+  Grafted`), never higher. Unreadable sectors, TRIM-erased ranges and overwritten regions are reported
+  as unrecoverable — Argos never interpolates or invents content. What is gone of a rebuilt photograph
+  is plain grey, and the manifest says which rows that is.
 - `A-NO-CONTENT-IN-LOGS` — logs, telemetry, error messages and panic messages never contain
   recovered content, filenames recovered from the medium, or identifying paths. Offsets, sizes,
   hashes and counts are fine.

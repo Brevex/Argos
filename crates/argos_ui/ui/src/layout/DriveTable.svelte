@@ -48,7 +48,7 @@
 </script>
 
 {#snippet row(path: string, device?: Device)}
-  <label class:selected={selected === path} class:disabled>
+  <label class={{ selected: selected === path, disabled }}>
     <Radio name="drive" value={path} checked={selected === path} {disabled} {onSelect} />
 
     <span class="name" title={device?.model ? `${path}, ${device.model}` : path}>
@@ -62,7 +62,7 @@
     <span class="size">{device ? size(device) : ''}</span>
     <span class="mounted">
       {#if device && device.mounts.length > 0}
-        <span class="seal" class:quiet={!device.writableMount} title={device.mounts.join('\n')}>
+        <span class={['seal', { quiet: !device.writableMount }]} title={device.mounts.join('\n')}>
           {device.writableMount ? 'mounted, writable' : 'mounted read-only'}
         </span>
       {/if}

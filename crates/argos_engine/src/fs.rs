@@ -16,14 +16,16 @@
 //! is missing, and nothing more. The sweep of the surface lists it in the
 //! manifest.
 
+use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to, unix};
 
 pub mod apfs;
 pub mod btrfs;
@@ -41,10 +43,24 @@ pub mod volumes;
 pub enum FsKind {
     Ntfs,
     Ext4,
+    Fat12,
+    Fat16,
     Fat32,
     ExFat,
     Apfs,
     Btrfs,
+}
+
+impl FsKind {
+    /// Bytes from the beginning of a volume to its first anchor, the one that
+    /// formatting always writes.
+    pub(crate) const fn anchor_offset(self) -> u64 {
+        match self {
+            Self::Ext4 => ext4::SUPERBLOCK_OFFSET,
+            Self::Btrfs => btrfs::MIRROR_OFFSETS[0],
+            Self::Ntfs | Self::Fat12 | Self::Fat16 | Self::Fat32 | Self::ExFat | Self::Apfs => 0,
+        }
+    }
 }
 
 impl fmt::Display for FsKind {
@@ -53,13 +69,14 @@ impl fmt::Display for FsKind {
     }
 }
 
-/// How a volume was located.
+/// Whether a volume is one of today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
-    /// Listed in the current partition table.
+    /// The last that was written where a partition begins.
     Current,
-    /// Left behind by an earlier format, and found by reading the surface.
+    /// Left behind by an earlier format, and found by reading the surface. It
+    /// has lost every file it had.
     Residual,
 }
 
@@ -85,10 +102,18 @@ pub struct Volume {
     /// The fragments of a file begin and end where such a unit does, so a
     /// search for them need not look elsewhere.
     pub allocation_bytes: u64,
-    /// Bytes from the volume's start to its first unit. Only FAT32 and exFAT
-    /// have any: they count clusters from behind their tables.
+    /// Bytes from the volume's start to its first unit. Only FAT and exFAT have
+    /// any: they count clusters from behind their tables.
     #[serde(default, skip_serializing_if = "starts_at_once")]
     pub allocation_offset: u64,
+    /// When it was formatted, when it says so. NTFS, ext4 and btrfs do.
+    #[serde(
+        rename = "formatted_unix",
+        with = "unix",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub formatted: Option<SystemTime>,
 }
 
 /// Whether the units of a volume are counted from its start, which a manifest
@@ -102,42 +127,93 @@ const fn starts_at_once(allocation_offset: &u64) -> bool {
 }
 
 impl Volume {
-    /// A volume that no partition table is known to list.
-    fn residual(kind: FsKind, start: ByteOffset, bytes: u64, allocation_bytes: u64) -> Self {
+    /// Where its clusters lie.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        let start = self.range.start.get();
+        Layout {
+            start: ByteOffset::new(start.saturating_add(self.allocation_offset)),
+            cluster_bytes: self.allocation_bytes,
+        }
+    }
+
+    /// A volume that is not known to be the one of today where it lies.
+    pub(crate) fn residual(
+        kind: FsKind,
+        start: ByteOffset,
+        bytes: u64,
+        allocation_bytes: u64,
+    ) -> Self {
         Self {
             kind,
             origin: Origin::Residual,
             range: ByteRange::new(start, bytes),
             allocation_bytes,
             allocation_offset: 0,
+            formatted: None,
         }
     }
 }
 
+/// Where the first cluster of a volume lies and how large they are. A file says
+/// which clusters it has, and this says where on the medium they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Layout {
+    /// Where the first cluster begins on the medium.
+    pub start: ByteOffset,
+    /// Bytes of a cluster.
+    pub cluster_bytes: u64,
+}
+
+impl Layout {
+    /// That of the volume with clusters of `cluster_bytes` in which the one that
+    /// has `before` others in front of it lies at `at`.
+    fn of_cluster(before: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
+        let before = before.checked_mul(cluster_bytes)?;
+        Some(Self {
+            start: ByteOffset::new(at.get().checked_sub(before)?),
+            cluster_bytes,
+        })
+    }
+
+    /// Where the cluster begins that has `before` others in front of it.
+    fn cluster_at(self, before: u64) -> Option<ByteOffset> {
+        let before = before.checked_mul(self.cluster_bytes)?;
+        self.start.checked_add(before)
+    }
+}
+
 /// What the metadata of a volume says about its files.
+///
+/// A residual volume is read as it was when a later format took its place.
 #[derive(Debug, Default)]
 pub struct Files {
-    /// Those that are deleted.
-    pub deleted: Vec<DeletedFile>,
-    /// Bytes of the medium that others have today. Where a deleted file lay, one
-    /// of these can have written since.
+    /// Those that were deleted.
+    pub deleted: Vec<KnownFile>,
+    /// Those that the volume has. A residual one lost them with that format.
+    pub existing: Vec<KnownFile>,
+    /// Bytes of the medium that the files have which are not deleted. Where a
+    /// deleted one lay, one of these can have written since.
     pub in_use: Spans,
 }
 
-/// A deleted file recovered from filesystem metadata.
+/// A file as filesystem metadata describes it, whether or not it is still there.
 ///
-/// `Debug` redacts the name: names read off a medium are identifying content
-/// (`A-NO-CONTENT-IN-LOGS`).
+/// `Debug` redacts the name and the folder: names read off a medium are
+/// identifying content (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
-pub struct DeletedFile {
+pub struct KnownFile {
     /// File name, when one survived.
     pub name: Option<String>,
+    /// The folder it was in, when that is known: a path from the root of its
+    /// volume, or without a slash in front from the first folder that is known.
+    pub folder: Option<Arc<str>>,
     /// Timestamps the metadata carries.
     pub timestamps: Timestamps,
     /// File size in bytes the metadata claims.
     pub size: u64,
-    /// Content extents, absolute in the medium, in file order. Empty when only
-    /// the name survived.
+    /// Content extents, absolute in the medium, in file order. Empty when nothing
+    /// says where it lies.
     pub extents: Vec<ByteRange>,
     /// Evidence tier of this recovery.
     pub confidence: Confidence,
@@ -146,10 +222,11 @@ pub struct DeletedFile {
     pub source_object: Option<u64>,
 }
 
-impl fmt::Debug for DeletedFile {
+impl fmt::Debug for KnownFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeletedFile")
+        f.debug_struct("KnownFile")
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
+            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
             .field("timestamps", &self.timestamps)
             .field("size", &self.size)
             .field("extents", &self.extents)
@@ -157,6 +234,25 @@ impl fmt::Debug for DeletedFile {
             .field("source_object", &self.source_object)
             .finish()
     }
+}
+
+/// How the names of pictures end, and in the last row those of films. It is more
+/// than this tool brings back: that a picture was there is worth knowing even when
+/// its bytes are not found.
+const PICTURES: [&str; 35] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", //
+    "heic", "heif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", //
+    "orf", "raf", "rw2", "pef", "srw", //
+    "avi", "mov", "mp4", "m4v", "mpg", "mpeg", "wmv", "3gp", "3g2", "m2ts",
+];
+
+/// Whether `name` is that of a picture or a film.
+pub(crate) fn is_picture(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        let mut known = PICTURES.iter();
+        known.any(|known| extension.eq_ignore_ascii_case(known))
+    })
 }
 
 /// The finest step a structure can begin at, and the least that a medium reads.
@@ -180,6 +276,57 @@ const MAX_FOLLOWED: usize = 1 << 17;
 const MAX_WAITING: usize = 1 << 20;
 const MAX_LOST: usize = 1 << 20;
 const MAX_PIECES: usize = 4096;
+
+/// Most files that are held of one volume (`A-BOUNDED-ALLOC`). A system that was
+/// used for years has less than half of that.
+const MAX_FILES: usize = 1 << 22;
+
+/// Most folders that one can be in, and longest path of one in bytes
+/// (`A-BOUNDED-ALLOC`). Nearly every program for Windows ends at 260 characters.
+const MAX_DEPTH: usize = 64;
+const MAX_PATH_BYTES: usize = 1024;
+
+/// The paths of folders, each held once however many files are in it.
+#[derive(Default)]
+struct Paths(HashSet<Arc<str>>);
+
+impl Paths {
+    /// The path of `folder`. `up` says what a folder is called and which one it is
+    /// in, if that is known. A root is called nothing.
+    ///
+    /// A path that begins at a root has a slash in front, and any other begins at
+    /// the first folder that is known. There is none when nothing is known of
+    /// `folder` itself, and none that goes on for ever (`A-UNTRUSTED-ONDISK`).
+    fn of<'a, K>(
+        &mut self,
+        folder: &K,
+        up: impl Fn(&K) -> Option<(&'a str, K)>,
+    ) -> Option<Arc<str>> {
+        let mut names = Vec::new();
+        let mut bytes = 0;
+        let mut next = up(folder);
+        while let Some((name, within)) = next {
+            names.push(name);
+            bytes += name.len() + 1;
+            if names.len() > MAX_DEPTH || bytes > MAX_PATH_BYTES {
+                return None;
+            }
+            next = up(&within).filter(|_| !name.is_empty());
+        }
+        names.reverse();
+        let path = match names.as_slice() {
+            [] => return None,
+            [""] => "/".to_owned(),
+            names => names.join("/"),
+        };
+        if let Some(held) = self.0.get(path.as_str()) {
+            return Some(Arc::clone(held));
+        }
+        let path: Arc<str> = path.into();
+        self.0.insert(Arc::clone(&path));
+        Some(path)
+    }
+}
 
 /// Reads exactly `len` bytes at absolute `offset` into the reused `buf`, and
 /// says whether it has them.
@@ -231,6 +378,53 @@ fn read_pieces<R: Read + Seek>(
                 return;
             }
         }
+    }
+}
+
+/// Appends the `len` bytes at `at` to `buf`, with zeros for what does not read.
+fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
+    let start = buf.len();
+    buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
+    let new = &mut buf[start..];
+    read_pieces(src, &[at], len, SECTOR, |from, piece| {
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        if let Some(rest) = new.get_mut(from..)
+            && let Some(place) = rest.get_mut(..piece.len())
+        {
+            place.copy_from_slice(piece);
+        }
+        true
+    });
+}
+
+/// Hands `take` the blocks of `len` bytes at `places`, which ascend, each with
+/// where it lies. What does not read is zero.
+///
+/// Those that lie near one another are read at once: a hard disk takes as long
+/// to go to a block as to read on for a megabyte.
+fn read_blocks<R: Read + Seek>(
+    src: &mut R,
+    places: &[ByteOffset],
+    len: usize,
+    mut take: impl FnMut(ByteOffset, &[u8]),
+) {
+    const NEAR_BYTES: u64 = 1024 * 1024;
+
+    let mut buf = Vec::new();
+    let mut left = places;
+    while let Some(first) = left.first() {
+        let is_near = |at: &ByteOffset| at.get() - first.get() < NEAR_BYTES;
+        let (near, after) = left.split_at(left.partition_point(is_near));
+        let last = near.last().unwrap_or(first).get();
+        buf.clear();
+        append(src, first.get(), last - first.get() + len as u64, &mut buf);
+        for &at in near {
+            let skip = usize::try_from(at.get() - first.get()).unwrap_or(usize::MAX);
+            if let Some(block) = buf.get(skip..).and_then(|rest| rest.get(..len)) {
+                take(at, block);
+            }
+        }
+        left = after;
     }
 }
 
@@ -368,9 +562,65 @@ fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Arc;
 
-    use super::{Pieces, each_once};
+    use super::{MAX_DEPTH, MAX_PATH_BYTES, Paths, Pieces, each_once};
     use crate::finding::{ByteOffset, ByteRange};
+
+    /// The path of `folder` among `known` ones, each a number, a name and the
+    /// number of the folder it is in.
+    fn path(paths: &mut Paths, known: &[(usize, &str, usize)], folder: usize) -> Option<Arc<str>> {
+        paths.of(&folder, |number| {
+            let mut known = known.iter();
+            let (_, name, within) = known.find(|(known, ..)| known == number)?;
+            Some((*name, *within))
+        })
+    }
+
+    #[test]
+    fn a_path_begins_at_the_root_or_at_the_first_folder_that_is_known() {
+        let known = [
+            (1, "", 1),
+            (2, "Photos", 1),
+            (3, "2008", 2),
+            (5, "Beach", 4),
+            (6, "Morning", 5),
+        ];
+        let paths = &mut Paths::default();
+        for (folder, expected) in [
+            (1, Some("/")),
+            (2, Some("/Photos")),
+            (3, Some("/Photos/2008")),
+            (4, None),
+            (5, Some("Beach")),
+            (6, Some("Beach/Morning")),
+        ] {
+            assert_eq!(path(paths, &known, folder).as_deref(), expected);
+        }
+
+        // However many files are in one, its path is held once.
+        let [one, other] = [3, 3].map(|folder| path(paths, &known, folder).expect("a path"));
+        assert!(Arc::ptr_eq(&one, &other));
+    }
+
+    #[test]
+    fn folders_that_are_in_each_other_have_no_path() {
+        let paths = &mut Paths::default();
+        assert_eq!(path(paths, &[(1, "itself", 1)], 1), None);
+        assert_eq!(path(paths, &[(1, "one", 2), (2, "other", 1)], 1), None);
+        // Nor have more of them, or longer names, than there can be.
+        let deep = |folders| {
+            let known: Vec<_> = (0..folders)
+                .map(|folder| (folder, "a", folder + 1))
+                .collect();
+            path(&mut Paths::default(), &known, 0)
+        };
+        assert!(deep(MAX_DEPTH).is_some());
+        assert_eq!(deep(MAX_DEPTH + 1), None);
+        let long = "a".repeat(MAX_PATH_BYTES);
+        assert!(path(paths, &[(1, &long[1..], 2)], 1).is_some());
+        assert_eq!(path(paths, &[(1, &long, 2)], 1), None);
+    }
 
     #[test]
     fn a_file_ends_before_its_first_gap_and_at_its_size() {

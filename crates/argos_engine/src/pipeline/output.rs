@@ -4,27 +4,39 @@
 //! bytes hashed. One that does not fit is read twice, and the second read must
 //! repeat the first, or the scan ends with [`ScanError::unstable_medium`].
 //!
+//! The header of a photograph shows it small. When the photograph did not come back whole,
+//! that picture can be all that shows it. So it is written whatever its own size.
+//!
+//! Once it is known which bytes came back, those that were swept are balanced:
+//! what looks like the data of a JPEG and belongs to nothing is what a scan can
+//! have missed.
+//!
 //! A thread of its own works out what describes an artifact, its preview and
 //! its label, from bytes the sink has already taken. They come back as an
 //! [`Annotation`], and no decision here reads one (`A-TRIAGE-NOT-VERDICT`).
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Seek};
+use std::ops::Range;
 use std::{mem, thread};
 
 use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
 use super::Run;
+use super::inventory::Inventory;
 use crate::ScanError;
+use crate::carve::blocks::BLOCK_BYTES;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
 use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
+use crate::carve::{Scratch, compose::compose};
 use crate::finding::{
-    self, Artifact, ArtifactSink, Capture, Digest, Finding, Format, PixelImage, Stage,
-    clears_floor, over_white,
+    self, Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding,
+    Format, PixelImage, Spans, Stage, clears_floor, over_white,
 };
-use crate::manifest::TriageRun;
+use crate::manifest::{Balance, Ceiling, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 
@@ -33,19 +45,49 @@ use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 /// (`M-SHRINK-TO-FIT`).
 const KEEP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bytes of a photograph that say when it was taken and with what. The EXIF is its first
+/// segment, or the one behind that of JFIF, and none is longer than 64 KiB.
+const HEADER_BYTES: u64 = 2 * 64 * 1024;
+
 /// Bytes read per step when hashing an artifact too large to hold.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 impl<V: Read + Seek + Send> Run<'_, V> {
-    /// Merges the findings, hashes them in medium order and hands them to
-    /// `sink`.
+    /// Merges the findings, hashes them and hands them to `sink`.
     ///
     /// One after the other, because this is the order of the manifest, and it
-    /// must not depend on how many workers the machine has.
+    /// must not depend on how many workers the machine has. Of several with the
+    /// same bytes the first is kept. So those come first that a file system
+    /// names, then those with the most evidence, and those with as much in medium
+    /// order. The last are the thumbnails that are written whatever their size: one
+    /// of a photograph that came back elsewhere is not needed.
     pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
         let mut findings = mem::take(&mut self.findings);
+        let mut inventory = mem::take(&mut self.inventory);
+        // Of several names for one image it keeps one, and all of them came back.
+        // The broken ones wait: what is there may be another file's.
+        for finding in &findings {
+            if finding.confidence > Confidence::PartialOrThumbnail {
+                inventory.strike(finding);
+            }
+        }
         self.report.coverage.dropped_unreadable +=
             finding::consolidate(&mut findings, &self.report.unreadable);
+        for finding in &findings {
+            inventory.strike(finding);
+        }
+        let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
+        let whole = findings.iter().filter(is_whole).map(Finding::start);
+        let whole: HashSet<ByteOffset> = whole.collect();
+        findings.sort_by_key(|finding| {
+            let evidence = Reverse(finding.confidence);
+            let is_last = lost_photograph(finding, &whole).is_some();
+            (finding.name.is_none(), evidence, is_last, finding.start())
+        });
+        if inventory.is_full {
+            let ceilings = &mut self.report.coverage.ceilings;
+            ceilings.insert(Ceiling::Metadata);
+        }
 
         // Cancelling means to stop searching and write what was found, which on
         // a large medium took hours. A second request, made while the writing
@@ -63,7 +105,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         });
 
         let config = self.config;
-        thread::scope(|scope| {
+        let recovered = thread::scope(|scope| {
             // One artifact waits beside the one being looked at: the thread
             // stays busy, and memory stays bounded (`A-BOUNDED-ALLOC`).
             let (jobs, queue) = crossbeam_channel::bounded(1);
@@ -77,13 +119,17 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 sink,
                 progress: self.progress,
                 report: &mut self.report,
+                inventory: &mut inventory,
                 min_long_side: config.min_long_side,
+                whole_photographs: &whole,
                 jobs: wanted.then_some(jobs),
                 described,
                 seen: HashSet::with_capacity(findings.len()),
                 whole: Vec::new(),
                 spare: Vec::new(),
+                scratch: Scratch::new(),
                 stored_bytes: 0,
+                recovered: Spans::default(),
                 evidence: Vec::new(),
             };
             let mut done = 0_u64;
@@ -102,9 +148,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     total,
                 });
             }
-            writer.finish();
-            Ok(())
+            Ok::<_, ScanError>(writer.finish())
         })?;
+        self.report.coverage.balance = self.balance(&recovered);
+        self.report.lost_files = inventory.into_lost_files();
 
         if config.triage {
             let rows = &self.report.annotations;
@@ -118,6 +165,50 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         });
         Ok(())
     }
+
+    /// What the bytes that were swept are, of which some were `recovered`.
+    fn balance(&self, recovered: &Spans) -> Option<Balance> {
+        let surface = self.surface.as_ref()?;
+        let len = |run: Range<u64>| run.end - run.start;
+        let swept = self.report.coverage.bytes_swept;
+        let start = self.range.start.get();
+        let mut owned = Spans::default();
+        let mut claim = |run: Range<u64>| -> u64 {
+            let run = run.start.max(start)..run.end.min(start.saturating_add(swept));
+            let new = owned.outside(run.clone()).map(len).sum();
+            owned.add(run);
+            new
+        };
+        let unreadable = self.report.unreadable.iter();
+        let unreadable = unreadable.map(|&run| claim(run.into())).sum();
+        let recovered = recovered.runs().map(&mut claim).sum();
+        let in_use = self.in_use.runs().map(&mut claim).sum();
+
+        let free = |runs: &[ByteRange], least: u64| -> u64 {
+            let runs = runs.iter().flat_map(|&run| owned.outside(run));
+            runs.map(len).filter(|len| *len >= least).sum()
+        };
+        let blank = free(&surface.blank, 1);
+        // Less than a block is what lies behind the end of somebody's picture.
+        let orphaned_jpeg = free(&surface.jpeg, BLOCK_BYTES as u64);
+        let orphaned_jpeg = orphaned_jpeg.saturating_add(surface.unlisted);
+        let known = [unreadable, recovered, in_use, blank, orphaned_jpeg];
+        let known = known.into_iter().fold(0, u64::saturating_add);
+        Some(Balance {
+            unreadable,
+            recovered,
+            in_use,
+            blank,
+            orphaned_jpeg,
+            other: swept.saturating_sub(known),
+        })
+    }
+}
+
+/// Where the photograph begins that `finding` is the thumbnail of, when it is not among those
+/// that came back `whole`.
+fn lost_photograph(finding: &Finding, whole: &HashSet<ByteOffset>) -> Option<ByteOffset> {
+    finding.parent.filter(|parent| !whole.contains(parent))
 }
 
 /// What the writing stage carries from one finding to the next.
@@ -126,7 +217,11 @@ struct Writer<'a, V, S> {
     sink: &'a mut S,
     progress: &'a dyn ProgressSink,
     report: &'a mut ScanReport,
+    /// What says which file an image without a name was.
+    inventory: &'a mut Inventory,
     min_long_side: u32,
+    /// Where those photographs begin that came back whole.
+    whole_photographs: &'a HashSet<ByteOffset>,
     /// Stored artifacts on their way to be described, if anybody asked for
     /// that.
     jobs: Option<Sender<Described>>,
@@ -139,8 +234,12 @@ struct Writer<'a, V, S> {
     whole: Vec<u8>,
     /// Buffers to be `whole` again, once what they held has been described.
     spare: Vec<Vec<u8>>,
+    /// Buffers for the decoder of an image that has to be made of its parts.
+    scratch: Scratch,
     /// Bytes handed to the sink so far.
     stored_bytes: u64,
+    /// Where the findings lie that could be read back, stored or not.
+    recovered: Spans,
     /// Where each stored artifact starts and what is known about it, one for
     /// each of the report's annotations.
     evidence: Vec<(u64, Evidence)>,
@@ -160,16 +259,25 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             .ok()
             .filter(|length| *length <= MAX_DECODE_BYTES);
         let bytes = Assembled::new(self.view, &finding.extents);
-        let digest = match held {
+        let mut digest = match held {
             Some(length) => read_whole(bytes, length, &mut self.whole),
             None => digest_of(bytes, length),
         };
+        let mut missing_rows = None;
+        if !finding.rests.is_empty() {
+            // The file is what is made of these bytes.
+            let is_held = digest.is_some() && held.is_some();
+            let composed = is_held.then(|| self.compose(finding)).flatten();
+            (digest, missing_rows) = composed.unzip();
+        }
+        let missing_rows = missing_rows.unwrap_or_default();
         let coverage = &mut self.report.coverage;
         let Some(sha256) = digest else {
             // The bytes cannot be read back, so nothing is reported.
             coverage.unrecoverable += 1;
             return Ok(());
         };
+        self.recovered.extend(finding.extents.iter().copied());
         if !self.seen.insert(sha256) {
             coverage.duplicates += 1;
             return Ok(());
@@ -177,23 +285,38 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
         // Both come from the header. An artifact too large to hold has none
         // read, and nothing is said about its picture.
-        let (pixels, capture) = if held.is_some() {
+        let (pixels, mut capture) = if held.is_some() {
             let pixels = decode::dimensions(finding.format, &self.whole);
             (pixels, jpeg::metadata(&self.whole))
         } else {
             (None, Capture::default())
         };
+        let mut is_wanted = clears_floor(pixels, self.min_long_side);
+        if let Some(photograph) = lost_photograph(finding, self.whole_photographs) {
+            let size;
+            (size, capture) = self.header_at(photograph);
+            is_wanted |= clears_floor(size, self.min_long_side);
+        }
+        let probable_file = self.inventory.probable(finding, &capture);
+        let length = if finding.rests.is_empty() {
+            length
+        } else {
+            self.whole.len() as u64
+        };
         let artifact = Artifact {
             finding,
+            length,
             sha256,
             pixels,
+            missing_rows: &missing_rows,
             capture: &capture,
+            probable_file: probable_file.as_ref(),
         };
         // Settled before anything is written. What is left out is recorded with
         // its extents, and a scan with a lower floor finds the same bytes.
-        if !clears_floor(pixels, self.min_long_side) {
+        if !is_wanted {
             self.sink.omit(&artifact).map_err(ScanError::sink)?;
-            coverage.omitted_assets += 1;
+            self.report.coverage.omitted_assets += 1;
             return Ok(());
         }
 
@@ -220,10 +343,13 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
         let at = self.report.annotations.len();
         self.report.annotations.push(Annotation::new(sha256));
+        // What lies in a photograph is no entry of a cache, however many of its size there
+        // are around.
+        let pixels = pixels.filter(|_| finding.parent.is_none());
         self.evidence
             .push((finding.start().get(), Evidence::measured(pixels, &capture)));
         if held.is_some() {
-            self.send(at, finding.format);
+            self.send(at, finding.format, missing_rows);
         }
 
         self.report.artifacts += 1;
@@ -235,14 +361,37 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         Ok(())
     }
 
+    /// Makes the file that `finding` is of its parts, which are held. This gives back its
+    /// digest and the rows of it that show nothing.
+    fn compose(&mut self, finding: &Finding) -> Option<(Digest, Vec<[u32; 2]>)> {
+        let lent = finding.lent.as_ref().map(|lent| &*lent.header);
+        let (extents, rests) = (&finding.extents, &finding.rests);
+        let composed = compose(lent, &self.whole, extents, rests, &mut self.scratch)?;
+        self.whole = composed.bytes;
+        let digest = Digest::new(Sha256::digest(&self.whole).into());
+        Some((digest, composed.missing_rows))
+    }
+
+    /// How large the photograph is that begins at `start`, and when and with what it was
+    /// taken, as far as what is left of its header says it.
+    fn header_at(&mut self, start: ByteOffset) -> (Option<(u32, u32)>, Capture) {
+        let header = ByteRange::new(start, HEADER_BYTES);
+        let mut bytes = Vec::new();
+        // What lies in front of a place that does not read is kept.
+        let _ = Assembled::new(self.view, &[header]).read_to_end(&mut bytes);
+        let size = decode::dimensions(Format::Jpeg, &bytes);
+        (size, jpeg::metadata(&bytes))
+    }
+
     /// Sends the artifact just stored to be described, with the buffer that
     /// holds it, and takes in what has come back.
-    fn send(&mut self, at: usize, format: Format) {
+    fn send(&mut self, at: usize, format: Format, missing_rows: Vec<[u32; 2]>) {
         let Some(jobs) = &self.jobs else { return };
         let job = Described {
             at,
             row: self.report.annotations[at],
             format,
+            missing_rows,
             bytes: mem::replace(&mut self.whole, self.spare.pop().unwrap_or_default()),
             preview: None,
         };
@@ -269,18 +418,23 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
     /// Waits for what is still being described, then gives every artifact its
     /// standing. It depends on the artifacts around it, so it is known only
-    /// now.
-    fn finish(mut self) {
+    /// now. Returns where the medium held what was recovered.
+    fn finish(mut self) -> Spans {
         if self.jobs.take().is_some() {
             while let Ok(described) = self.described.recv() {
                 self.take_in(described);
             }
         }
-        triage::count_neighbours(&mut self.evidence);
-        for (row, (_, evidence)) in self.report.annotations.iter_mut().zip(&self.evidence) {
+        let rows = self.report.annotations.iter_mut().zip(self.evidence);
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_by_key(|(_, (at, _))| *at);
+        let (rows, mut evidence): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        triage::count_neighbours(&mut evidence);
+        for (row, (_, evidence)) in rows.into_iter().zip(&evidence) {
             row.same_size_neighbours = evidence.same_size_neighbours;
             row.standing = triage::standing(evidence);
         }
+        self.recovered
     }
 }
 
@@ -350,6 +504,8 @@ struct Described {
     at: usize,
     row: Annotation,
     format: Format,
+    /// Its rows of pixels that show nothing.
+    missing_rows: Vec<[u32; 2]>,
     /// The bytes it was stored from.
     bytes: Vec<u8>,
     /// Its preview, encoded, once rendered.
@@ -369,12 +525,16 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
             }
             if config.triage {
                 let held = decode::rows_held(artifact.format, &image);
-                if held == image.height() {
+                let missing = &mut artifact.missing_rows;
+                if held < image.height() {
+                    missing.push([held, image.height()]);
+                }
+                if missing.is_empty() {
                     groups.describe(&mut artifact.row, &image);
                 } else {
                     // What it lost is no part of the picture. Nor can what is
                     // left be told from the top of another: skies look alike.
-                    artifact.row.score = Some(triage::decide(&image.top(held)));
+                    artifact.row.score = Some(triage::decide(&image.without(missing)));
                 }
             }
         }

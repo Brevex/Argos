@@ -25,19 +25,26 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::graft::Reference;
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Limits, Reassembly};
+use argos_engine::carve::blocks::Surface;
+use argos_engine::carve::compose::compose;
+use argos_engine::carve::graft::{self, Lender};
+use argos_engine::carve::join::{self, Ground, Photograph};
+use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Grids, Limits};
+use argos_engine::carve::rebuild::{self, Rebuilt};
+use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
-use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, Rest, Spans};
 use argos_engine::fixture::volumes::{
-    self, ApfsContainer, BtrfsVolume, FatVolume, FilePlan, NtfsLayout, NtfsRecord, NtfsVolume,
+    self, ApfsContainer, BtrfsVolume, Ext4Volume, FatVolume, FilePlan, NtfsLayout, NtfsRecord,
+    NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
-use argos_engine::fs::{self, DeletedFile, apfs, btrfs, ext4, fat, ntfs};
+use argos_engine::fs::ntfs::Folders;
+use argos_engine::fs::{self, Files, KnownFile, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
@@ -46,32 +53,51 @@ const START: ByteOffset = ByteOffset::new(0);
 
 // Filesystems
 
-/// What holds of the files any filesystem reader reports: a medium has room
+/// ext4, FAT and exFAT are read in a different way when a volume is one of today.
+const ORIGINS: [Origin; 2] = [Origin::Current, Origin::Residual];
+
+/// What holds of the files that any filesystem reader reports: a medium has room
 /// for so many descriptions, and a file for so many pieces.
-fn check_files(files: &[DeletedFile], medium: &[u8]) {
+fn check_files(files: &Files, medium: &[u8]) {
     /// The shortest description of a file in any of these formats, which is a
     /// FAT directory entry, and the shortest run of bytes any of them allots.
     const ENTRY_BYTES: usize = 32;
     const SECTOR_BYTES: usize = 512;
 
+    let Files {
+        deleted, existing, ..
+    } = files;
+    let count = deleted.len() + existing.len();
     let room = medium.len() / ENTRY_BYTES;
-    assert!(
-        files.len() <= room,
-        "{} files where {room} fit",
-        files.len()
-    );
+    assert!(count <= room, "{count} files where {room} fit");
     let room = medium.len() / SECTOR_BYTES;
-    for file in files {
+    for file in deleted.iter().chain(existing) {
         let pieces = file.extents.len();
         assert!(pieces <= room, "a file of {pieces} pieces where {room} fit");
+        check_folder(file.folder.as_deref());
     }
+}
+
+/// What holds of files of which only what mentions them is known: that does not
+/// say where they lay.
+fn check_mentioned(files: &[KnownFile]) {
+    for file in files {
+        assert!(file.name.is_some() && file.extents.is_empty(), "{file:?}");
+        check_folder(file.folder.as_deref());
+    }
+}
+
+/// A path has an end, also where folders are in each other.
+fn check_folder(folder: Option<&str>) {
+    let names = folder.map_or(0, |folder| folder.split('/').count());
+    assert!(names <= 65, "a folder {names} deep");
 }
 
 fn read_partitions(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let partitions = fs::volumes::partition_tables(src, medium.len() as u64);
+    let partitions = fs::volumes::partitions(src, medium.len() as u64);
     assert!(partitions.len() <= 1024, "more slots than are read");
-    assert!(partitions.iter().all(|partition| partition.len > 0));
+    assert!(partitions.iter().all(|partition| partition.len > 0) || medium.is_empty());
 }
 
 #[test]
@@ -81,48 +107,101 @@ fn partition_tables() {
         bytes: volumes::gpt_image(128 * 1024, &layout),
         seals: vec![(512..34 * 512, volumes::gpt_reseal)],
     };
-    let mbr = volumes::mbr(64, 128, 0x07);
-    withstands(read_partitions, 1, [gpt, mbr.into()]);
+    // Three partitions, two of them logical ones.
+    let tables = [
+        [(6, 1, 0x07), (1, 5, 0x05)],
+        [(1, 1, 0x83), (2, 2, 0x05)],
+        [(1, 1, 0x83), (0, 0, 0)],
+    ];
+    let mbr = [0, 1, 3].iter().zip(&tables);
+    let mbr = mbr.fold(
+        volumes::Image::new(7 * volumes::SECTOR),
+        |disk, (at, table)| disk.with(at * volumes::SECTOR, &volumes::mbr_with(table)),
+    );
+    withstands(read_partitions, 1, [gpt, mbr.into_bytes().into()]);
 }
 
 fn read_ntfs(medium: &[u8]) {
-    // A volume so large that its own records are not on this medium.
-    static LARGE: LazyLock<ntfs::Ntfs> = LazyLock::new(|| {
-        let boot = NtfsVolume::new(1 << 20).into_bytes();
-        ntfs::Ntfs::from_boot_sector(&boot, START).expect("a boot sector")
-    });
     let src = &mut Metered::new(medium);
     let whole = ByteRange::new(START, medium.len() as u64);
     assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
-    assert!(ntfs::indx_names(medium).len() <= medium.len() / 8);
+    let entries = ntfs::index_entries(medium, START);
+    assert!(entries.len() <= medium.len() / 8);
+    let mut folders = Folders::from_entries(&entries);
+    for entry in &entries {
+        check_folder(folders.of(entry).as_deref());
+    }
+    let listed = folders.without_record();
+    assert!(listed.len() <= entries.len(), "two files of one entry");
+    check_mentioned(&listed);
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
-    let mut census = ntfs::Census::default();
-    let orphans = LARGE.orphan_scan(src, whole, &mut census);
-    check_files(&orphans, medium);
-    let lost = ntfs::orphan_records(src, whole, &mut census);
-    assert_eq!(
-        lost.len(),
-        orphans.len(),
-        "one pass saw what the other missed"
-    );
-    assert!(census.seen >= census.valid && census.valid >= census.in_use);
+    let (mut census, mut described) = (ntfs::Census::default(), 0);
+    ntfs::orphans(src, whole, &mut census, &mut folders, |orphan| {
+        described += 1;
+        // A run takes three bytes of a record at least.
+        let layout = Layout {
+            start: START,
+            cluster_bytes: 4096,
+        };
+        let pieces = orphan.extents(layout);
+        let count = pieces.len();
+        assert!(3 * count <= medium.len(), "a file of {count} pieces");
+        // Where it begins by a layout says that it is that layout.
+        let first = pieces.first().map(|first| orphan.layout_from(first.start));
+        let same = first.flatten();
+        assert!(same.is_none_or(|same| same == layout), "{same:?}");
+        let last = orphan.layout_from(ByteOffset::new(u64::MAX));
+        assert_eq!(last, None, "a volume has its records in it");
+    });
+    assert!(census.valid >= census.in_use.max(described));
+    assert!(census.seen >= census.valid);
+    assert!(census.seen <= medium.len() as u64 / 512);
 
-    let Some(volume) = ntfs::Ntfs::locate(src, START) else {
+    // Its table begins in the fifth cluster, and the mirror lies in the last but
+    // one.
+    let cluster = volumes::NTFS_CLUSTER as u64;
+    let mirror = (medium.len() as u64 / cluster).saturating_sub(2);
+    let places = [4, mirror].map(|first| ByteOffset::new(first * cluster));
+    let volume = ntfs::Ntfs::locate(src, START);
+    for known in [Vec::new(), volume.iter().collect()] {
+        let src = &mut Metered::new(medium);
+        for mut volume in ntfs::Ntfs::from_tables(src, &places, &known) {
+            check_files(&volume.recover_deleted(src, &[], &mut folders), medium);
+        }
+    }
+
+    let Some(mut volume) = volume else {
         return;
     };
     let deletions = volume.change_journal(src);
-    let _ = volume.created(src, volumes::NTFS_FILE);
-    let files = volume.recover_deleted(src, &deletions).deleted;
+    let files = volume.recover_deleted(src, &deletions, &mut folders);
     check_files(&files, medium);
-    let records: BTreeSet<_> = files.iter().map(|file| file.source_object).collect();
-    assert_eq!(records.len(), files.len(), "one record reported twice");
+    let files = || files.deleted.iter().chain(&files.existing);
+    let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
+    assert_eq!(records.len(), files().count(), "one record reported twice");
+    let _ = volume.created(volumes::NTFS_FILE);
+    volume.yield_to(&volume.clone());
+    let files = volume.recover_deleted(src, &deletions, &mut folders);
+    assert!(files.deleted.is_empty() && files.existing.is_empty());
+    assert!(volume.records().count() <= 1, "more than the mirror");
 }
 
-/// Two names in a directory index, the second of which was taken out.
+/// Two names in a directory index, the second of which was taken out, and those of
+/// two folders that are in each other.
 fn ntfs_index() -> Vec<u8> {
     let name = |name| volumes::ntfs_name(name, volumes::NTFS_CREATED, 8192);
-    volumes::ntfs_indx(&[(24, name("seed.jpg")), (25, name("other.jpg"))], &[25])
+    let folder = |within, name| {
+        let times = volumes::NTFS_CREATED..volumes::NTFS_WRITTEN;
+        volumes::ntfs_folder(volumes::ntfs_reference(within, 1), name, times)
+    };
+    let entries = [
+        (40, folder(41, "one")),
+        (41, folder(40, "other")),
+        (24, name("seed.jpg")),
+        (25, name("other.jpg")),
+    ];
+    volumes::ntfs_indx(&entries, &[25])
 }
 
 /// Two deletions in a change journal.
@@ -132,7 +211,9 @@ fn ntfs_journal() -> Vec<u8> {
 }
 
 /// An NTFS volume with a deleted file split across two records, one held in its
-/// record, a change journal, a directory index, and a table in four pieces.
+/// record, one that exists and has a cluster of the first, a folder that is in
+/// itself and has the last two, a change journal, a directory index, and a table in
+/// four pieces.
 fn ntfs_volume() -> Vec<u8> {
     let layout = NtfsLayout {
         table: vec![(4, 3), (8, 2), (7, 1), (10, 2)],
@@ -142,11 +223,17 @@ fn ntfs_volume() -> Vec<u8> {
     let first = NtfsRecord::deleted("seed.jpg").list("", &[(0, 24), (1, 25)]);
     volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
     volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
-    volume.add(NtfsRecord::deleted("small.png").attribute(0x80, &[7; 600]));
+    let folder = volumes::ntfs_reference(29, 1);
+    let small = NtfsRecord::deleted("small.png").within(folder);
+    volume.add(small.attribute(0x80, &[7; 600]));
+    let kept = NtfsRecord::live("kept.jpg").within(folder);
+    volume.add(kept.stream("", &[(13, 1), (3, 1)], 8000));
     let journal = ntfs_journal();
     let runs = [(volumes::NTFS_HOLE, 3), volume.write(1, &journal)];
     let size = 3 * volumes::NTFS_CLUSTER + journal.len();
     volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
+    let folder = NtfsRecord::live("folder").folder().within(folder);
+    assert_eq!(volume.add(folder), 29);
     volume.write(2, &ntfs_index());
     volume.into_bytes()
 }
@@ -189,8 +276,11 @@ fn ntfs_volumes_and_records() {
 
 fn read_ext4(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(volume) = ext4::Ext4::locate(src, ByteOffset::new(1024)) {
-        check_files(&volume.recover_deleted(src).deleted, medium);
+    let Some(volume) = ext4::Ext4::locate(src, ByteOffset::new(1024)) else {
+        return;
+    };
+    for origin in ORIGINS {
+        check_files(&volume.recover_deleted(src, origin), medium);
     }
 }
 
@@ -234,6 +324,43 @@ fn ext4_shared_tree(blocks: u32) -> Vec<u8> {
     volume
 }
 
+/// An ext4 volume with files that exist, one of them in more pieces than an
+/// inode has room for, and in a folder.
+fn ext4_files() -> Vec<u8> {
+    const BLOCK: usize = volumes::EXT4_BLOCK;
+    let at = |block| volumes::EXT4_DATA_AT + block * BLOCK;
+    let mut volume = Ext4Volume::new(at(12));
+    let folder = volume.folder(volumes::EXT4_ROOT, "DCIM");
+    let scattered = [0, 2, 4, 6, 8].map(|block| (at(block), BLOCK));
+    volume.add(folder, &blank(&scattered));
+    volume.add(volumes::EXT4_ROOT, &blank(&[(at(10), 2 * BLOCK)]));
+    volume.into_bytes()
+}
+
+/// The same with the file in two folders that are in each other. Nothing leads to
+/// them from the root.
+fn ext4_looping_folders() -> Vec<u8> {
+    const BLOCK: usize = volumes::EXT4_BLOCK;
+    let mut volume = Ext4Volume::new(volumes::EXT4_DATA_AT + BLOCK);
+    let one = volume.folder(volumes::EXT4_ROOT, "one");
+    let other = volume.folder(one, "other");
+    volume.add(other, &blank(&[(volumes::EXT4_DATA_AT, BLOCK)]));
+    let mut bytes = volume.into_bytes();
+    let directory = |own: usize| {
+        let begin = [u32::try_from(own).expect("a small number"), 0x0201_000C];
+        let begin: Vec<u8> = begin.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let mut blocks = bytes.as_chunks::<BLOCK>().0.iter();
+        let block = blocks.position(|block| block.starts_with(&begin));
+        block.expect("a directory") * BLOCK
+    };
+    let [root, other] = [volumes::EXT4_ROOT, other].map(directory);
+    bytes[root..root + BLOCK].fill(0);
+    // Behind the entry of itself comes that of the one it is in.
+    assert_eq!(&bytes[other + 12 + 8..][..2], b"..");
+    put(&mut bytes, other + 12 + 8, b"up");
+    bytes
+}
+
 #[test]
 fn ext4_volumes() {
     const BLOCK: usize = volumes::EXT4_BLOCK;
@@ -245,29 +372,30 @@ fn ext4_volumes() {
         volume.into()
     });
     withstands(read_ext4, 1, inputs);
-    withstands(
-        read_ext4,
-        0,
-        [0, 1].map(|blocks| ext4_shared_tree(blocks).into()),
-    );
+    withstands(read_ext4, 1, [ext4_files().into()]);
+    let [none, one] = [0, 1].map(ext4_shared_tree);
+    let crafted = [none, one, ext4_looping_folders()];
+    withstands(read_ext4, 0, crafted.map(Input::from));
 }
 
 fn read_fat(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    if let Some(volume) = fat::Fat::locate(src, START) {
-        // Every place it asks about is said to hold an image, of the length
-        // the bytes there give, so that it goes on from each.
-        let images: Vec<ByteOffset> = (0..medium.len() as u64)
-            .step_by(4096)
-            .map(ByteOffset::new)
-            .collect();
-        // And all of the medium to be folders.
-        let folders = [ByteRange::new(START, medium.len() as u64)];
-        let files = volume.recover_deleted(src, &folders, &images, &mut |_, extents| {
-            extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
-        });
+    let Some(volume) = fat::Fat::locate(src, START) else {
+        return;
+    };
+    // Every place it asks about is said to hold an image, of the length the
+    // bytes there give, so that it goes on from each.
+    let places = (0..medium.len() as u64).step_by(4096);
+    let images: Vec<ByteOffset> = places.map(ByteOffset::new).collect();
+    let mut whole = |_: &mut Metered<_>, extents: &[ByteRange]| {
+        extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
+    };
+    // And all of the medium to be folders.
+    let folders = [ByteRange::new(START, medium.len() as u64)];
+    for origin in ORIGINS {
+        let files = volume.recover_deleted(src, &folders, &images, &mut whole, origin);
         check_files(&files, medium);
-        for file in &files {
+        for file in files.deleted.iter().chain(&files.existing) {
             let mut seen = Spans::default();
             let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.add(extent);
             assert!(
@@ -278,8 +406,50 @@ fn read_fat(medium: &[u8]) {
     }
 }
 
-/// A FAT32 or exFAT volume of `len` bytes with one deleted file of `content`,
-/// in two pieces and in a folder.
+/// Reads a volume of either family by its layout alone, as one that lost its
+/// boot sectors is.
+fn read_card(medium: &[u8]) {
+    let whole = ByteRange::new(START, medium.len() as u64);
+    let mut listed = Vec::new();
+    let clues = fat::clues(&mut Metered::new(medium), whole, &mut listed);
+    // An entry says one thing, and can be one of either family.
+    let room = medium.len() / 32 * 2;
+    assert!(clues.len() <= room, "{} clues", clues.len());
+    assert!(listed.len() <= room, "{} files", listed.len());
+    check_mentioned(&listed);
+    for clue in &clues {
+        for at in [START, clue.folder, whole.end_saturating()] {
+            let is_there = |layout: Layout| layout.start <= clue.folder;
+            assert!(clue.layouts(at).all(is_there), "the folder was in it");
+        }
+    }
+
+    // Where the clusters begin in a [`fat_volume`] of FAT32, and in one of exFAT.
+    let sector = volumes::SECTOR;
+    let begins = [
+        volumes::FAT32_TABLE_AT + 2 * sector,
+        volumes::EXFAT_TABLE_AT + sector,
+    ];
+    for (kind, start) in [fs::FsKind::Fat32, fs::FsKind::ExFat].iter().zip(begins) {
+        let layout = Layout {
+            start: ByteOffset::new(start as u64),
+            cluster_bytes: volumes::FAT_CLUSTER as u64,
+        };
+        let src = &mut Metered::new(medium);
+        let Some(volume) = fat::Fat::from_layout(src, *kind, layout, layout.start) else {
+            continue;
+        };
+        let range = volume.volume().range;
+        assert!(range.end_saturating() <= whole.end_saturating(), "{range}");
+        let mut none = |_: &mut Metered<_>, _: &[ByteRange]| None;
+        let origin = Origin::Residual;
+        let files = volume.recover_deleted(src, &[whole], &[], &mut none, origin);
+        check_files(&files, medium);
+    }
+}
+
+/// An empty `volume` of FAT or exFAT, and one deleted file of `content` in two
+/// pieces and in a folder.
 fn fat_volume(mut volume: FatVolume, content: &[u8]) -> Vec<u8> {
     let folder = volume.folder(FatVolume::ROOT, "DCIM", 1);
     let gap = volume.write(folder, "gap.txt", &[0]);
@@ -313,12 +483,40 @@ fn fat_looping_directory() -> Vec<u8> {
     volume
 }
 
+/// A FAT32 volume with a deleted file in two folders that are in each other.
+/// Nothing leads to them since a quick format.
+fn fat_looping_folders() -> Vec<u8> {
+    let mut volume = FatVolume::fat32(96 * 1024, volumes::FAT_CLUSTER);
+    let one = volume.folder(FatVolume::ROOT, "one", 1);
+    let other = volume.folder(one, "other", 1);
+    volume.write(other, "seed.jpg", &[0; 9000]);
+    let up = volume.offset_of(other) + 32;
+    let mut bytes = volume.formatted(volumes::FAT_CLUSTER).into_bytes();
+    assert_eq!(&bytes[up..up + 3], b".. ");
+    put(&mut bytes, up, b"UP ");
+    bytes
+}
+
 #[test]
 fn fat_and_exfat_volumes() {
-    let families = [FatVolume::fat32, FatVolume::exfat];
+    let families = [FatVolume::fat16, FatVolume::fat32, FatVolume::exfat];
     let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 9000]).into());
     withstands(read_fat, 1, inputs);
-    withstands(read_fat, 0, [fat_looping_directory().into()]);
+    let crafted = [fat_looping_directory(), fat_looping_folders()];
+    withstands(read_fat, 0, crafted.map(Input::from));
+    // With so many clusters it is one of FAT16, all but the first of which the
+    // medium has lost.
+    let mut long = fat_volume(FatVolume::fat16(4500 * 512, 512), &[0; 1500]);
+    long.truncate(48 * 1024);
+    withstands(read_fat, 3, [long.into()]);
+}
+
+#[test]
+fn fat_and_exfat_volumes_without_a_boot_sector() {
+    let families = [FatVolume::fat32, FatVolume::exfat];
+    let inputs = families.map(|empty| fat_volume(empty(96 * 1024, 4096), &[0; 13_000]).into());
+    withstands(read_card, 1, inputs);
+    withstands(read_card, 0, [fat_looping_directory().into()]);
 }
 
 fn read_apfs(medium: &[u8]) {
@@ -328,20 +526,24 @@ fn read_apfs(medium: &[u8]) {
     let located = apfs::Apfs::locate(src, START);
     let without = apfs::Apfs::from_objects(src, &objects, &Spans::default());
     for container in [located, without].into_iter().flatten() {
-        check_files(&container.recover_deleted(src, &objects).deleted, medium);
+        check_files(&container.recover_deleted(src, &objects), medium);
     }
 }
 
 /// An APFS container with a snapshot and a second volume, from which a file in
-/// two leaves is deleted. And where its objects lie.
+/// two leaves is deleted. It was in two folders that are in each other. And where
+/// its objects lie.
 fn apfs_container() -> (Vec<u8>, Vec<usize>) {
     const BLOCK: usize = volumes::APFS_BLOCK;
     let at = volumes::APFS_DATA_AT;
     let mut container = ApfsContainer::new(at + 8 * BLOCK);
-    let gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
+    let mut gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
     let kept = container.add(&blank(&[(at + BLOCK, BLOCK)]));
+    let [mut one, mut other] = ["one", "other"].map(|name| container.folder(name));
+    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
     let (first, rest) = gone.split(1);
-    container.write(volumes::APFS_VOLUME, &[&[&first], &[&rest, &kept]]);
+    let leaf = [&rest, &kept, &one, &other];
+    container.write(volumes::APFS_VOLUME, &[&[&first], &leaf]);
     container.write(volumes::APFS_VOLUME + 1, &[&[&kept]]);
     container.snapshot(volumes::APFS_VOLUME);
     container.commit();
@@ -367,22 +569,29 @@ fn apfs_containers() {
 }
 
 fn read_btrfs(medium: &[u8]) {
+    let mut found = fs::volumes::Sweep::default();
+    fs::volumes::scan_window(medium, START, &mut found);
+    found.normalize();
+    let blocks = &found.btrfs_blocks;
     let src = &mut Metered::new(medium);
     let anchor = ByteOffset::new(volumes::BTRFS_SUPERBLOCK_AT as u64);
-    let Some(volume) = btrfs::Btrfs::locate(src, anchor) else {
-        return;
-    };
-    check_files(&volume.recover_deleted(src).deleted, medium);
+    let located = btrfs::Btrfs::locate(src, anchor, blocks);
+    let without = btrfs::Btrfs::from_blocks(src, blocks, &[], &[]);
+    for volume in located.into_iter().chain(without) {
+        check_files(&volume.recover_deleted(src, blocks), medium);
+    }
 }
 
-/// A btrfs volume with a snapshot, from which a file in two pieces is deleted.
-/// And where its tree blocks lie.
+/// A btrfs volume with a snapshot, from which a file in two pieces is deleted. It
+/// was in two folders that are in each other. And where its tree blocks lie.
 fn btrfs_volume() -> (Vec<u8>, Vec<usize>) {
     let at = volumes::BTRFS_DATA_AT;
     let mut volume = BtrfsVolume::new(at + 32 * 1024);
-    let gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
+    let mut gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
     let kept = volume.add(&blank(&[(at + 4096, 4096)]));
-    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept]]);
+    let [mut one, mut other] = ["one", "other"].map(|name| volume.folder(name));
+    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
+    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept, &one, &other]]);
     volume.snapshot(256, volumes::BTRFS_FILES);
     volume.commit();
     volume.write(volumes::BTRFS_FILES, &[&[&kept]]);
@@ -414,7 +623,8 @@ fn read_residue(medium: &[u8]) {
     fs::volumes::scan_window(medium, START, &mut found);
     found.normalize();
     let sectors = medium.len() / 512;
-    assert!(found.anchors.len() <= sectors && found.ntfs_indexes.len() <= sectors);
+    assert!(found.anchors.len() <= sectors && found.ntfs_tables.len() <= sectors);
+    assert!(found.ntfs_entries.len() <= medium.len() / 8);
 }
 
 #[test]
@@ -422,6 +632,7 @@ fn residue_of_earlier_formats() {
     let file = blank(&[(80 * 1024, 4096)]);
     let inputs = [
         volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat16(128 * 1024, 4096), &[0; 4096]),
         fat_volume(FatVolume::fat32(128 * 1024, 4096), &[0; 4096]),
         fat_volume(FatVolume::exfat(128 * 1024, 4096), &[0; 4096]),
         ntfs_volume(),
@@ -454,8 +665,8 @@ fn read_jpeg(bytes: &[u8]) {
     assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
 
     let _ = jpeg::metadata(bytes);
-    if let Ok(reference) = Reference::read(bytes) {
-        assert!(reference.graft(bytes).len() >= reference.prefix().len());
+    if let Some(lender) = Lender::given(bytes) {
+        assert!(lender.header(scratch).is_some(), "it reads nothing");
     }
 }
 
@@ -566,7 +777,6 @@ fn read_pixels(bytes: &[u8]) {
     let declared = decode::dimensions(format, bytes);
     let (width, height) = declared.unwrap_or_default();
     let pixels = u64::from(width) * u64::from(height);
-    let _ = decode::decode_jpeg_luma(bytes);
     if (LARGE..=decode::MAX_RGBA_PIXELS).contains(&pixels) {
         return;
     }
@@ -597,22 +807,58 @@ fn a_sixteen_bit_png_decodes() {
     assert_eq!((image.width(), image.height()), (6, 5));
 }
 
-fn read_block(block: &[u8]) {
-    let profile = blocks::classify(block);
-    assert!((0.0..=1.0).contains(&profile.score), "{profile:?}");
-    assert!((0.0..=8.0).contains(&profile.entropy), "{profile:?}");
+/// What a medium looks like is the same however it was read. A block of it is
+/// what a look at that block alone says, or could be a smooth part of the
+/// picture beside it.
+fn read_surface(medium: &[u8]) {
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    // The medium goes on in front of what is given, and not by whole blocks.
+    let start = 5 * BLOCK - 700;
+    let mut whole = Surface::default();
+    whole.scan(medium, ByteOffset::new(start as u64));
+    whole.normalize();
+    let mut parts = Surface::default();
+    for from in (0..medium.len()).step_by(3 * BLOCK + 512).rev() {
+        let end = medium.len().min(from + 4 * BLOCK + 512);
+        let mut part = Surface::default();
+        part.scan(&medium[from..end], ByteOffset::new((start + from) as u64));
+        parts.merge(part);
+    }
+    parts.normalize();
+    assert_eq!(parts, whole);
+
+    let has = |runs: &[ByteRange], at: usize| {
+        let block = ByteRange::new(ByteOffset::new((start + at) as u64), BLOCK as u64);
+        runs.iter().any(|run| run.contains(block))
+    };
+    let blocks = medium.get(700..).unwrap_or_default().as_chunks::<BLOCK>().0;
+    for (index, block) in blocks.iter().enumerate() {
+        let at = 700 + index * BLOCK;
+        let mut alone = Surface::default();
+        alone.scan(block, START);
+        if has(&whole.jpeg, at) {
+            assert!(!alone.jpeg.is_empty() || !block.contains(&0xFF), "{at}");
+        } else {
+            assert_eq!(alone.jpeg, [], "{at}");
+        }
+        let is_blank = block.iter().all(|byte| *byte == block[0]);
+        assert_eq!(has(&whole.blank, at), is_blank, "{at}");
+    }
 }
 
 #[test]
-fn blocks_of_anything() {
-    use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
+fn surfaces_of_anything() {
+    use argos_engine::fixture::images::{Disk, photo_jpeg, photo_jpeg_with_restarts};
+    // Blocks of a scan, which begin 700 bytes in.
+    let photograph = photo_jpeg(320, 240, 0x51ED_2A11);
+    let restarted = photo_jpeg_with_restarts(320, 240, 0x51ED_2A12, 8);
     let inputs = [
-        photo_jpeg(64, 48, 0x51ED_2A11),
-        noisy_png(32, 32, 0xF00D_BEEF),
-        Disk::noisy(4096, 0x2468_ACE0).into_bytes(),
-        vec![0; 4096],
+        photograph[1000..10_000].to_vec(),
+        restarted[2000..7000].to_vec(),
+        Disk::noisy(5000, 0x2468_ACE0).into_bytes(),
+        [[0; 5000], [0xFF; 5000]].concat(),
     ];
-    withstands(read_block, 7, inputs.map(Input::from));
+    withstands(read_surface, 31, inputs.map(Input::from));
 }
 
 /// Looks for every signature, then for the rest of whatever breaks.
@@ -647,53 +893,85 @@ fn read_fragments(medium: &[u8]) {
             declared: None,
             decoded: 0,
             required: 0,
-            restarts: 0,
             decoded_end: break_at,
         });
     }
-    let candidates: Vec<ByteOffset> = (0..medium.len() / blocks::BLOCK_BYTES)
-        .map(|index| ByteOffset::new((index * blocks::BLOCK_BYTES) as u64))
-        .collect();
-    for header in broken {
+    for header in &broken {
         let src = &mut Metered::new(medium);
-        let gap = reassemble::bifragment(src, header, len, limits, scratch);
-        let src = &mut Metered::new(medium);
-        let none = &Spans::default();
-        let walk =
-            reassemble::parallel_unique_path(src, header, &candidates, none, len, limits, scratch);
-        let (Ok(gap), Ok(walk)) = (gap, walk) else {
+        let nobody = Spans::default();
+        let found =
+            reassemble::follow_chunks(src, *header, &nobody, len, limits, scratch, &|| false);
+        let Ok(found) = found else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
         };
-        for found in gap.reassembly.iter().chain(&walk.reassembly) {
-            check_reassembly(found, header.format, medium);
+        if let Some(found) = found.reassembly {
+            check_whole(&found.extents, Format::Png, medium);
+        }
+    }
+    let headers = broken.iter().map(|broken| broken.header).collect();
+    read_photographs(medium, &headers);
+}
+
+/// Puts every photograph together that begins at one of `headers`.
+fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let nobody = Spans::default();
+    for &header in headers {
+        let src = &mut Metered::new(medium);
+        let photograph = Photograph::read(src, header, len, Grid::default(), scratch);
+        let Some(photograph) = photograph.expect("read") else {
+            continue;
+        };
+        let (beginning, _) = join::begin(src, &photograph, &nobody, len, scratch);
+        check_once(&[beginning.range], medium);
+        let src = &mut Metered::new(medium);
+        if let Some(broken) = join::torn(src, &photograph, len, scratch) {
+            check_verdict(&Verdict::Broken(broken), header, len);
+        }
+        let mut strands = Strands::default();
+        let src = &mut Metered::new(medium);
+        let read = strands.read(src, photograph.header(), 0..len, len, scratch);
+        read.expect("read");
+        let ground = Ground {
+            strands: &strands,
+            taken: &nobody,
+            medium_len: len,
+        };
+        // It goes back to a few places again and again, for each of its joins.
+        let src = &mut Cursor::new(medium);
+        let (path, _) = join::assemble(src, &photograph, ground, scratch, &|| false);
+        let path = path.expect("nothing stopped it");
+        if path.is_whole {
+            check_whole(&path.extents, Format::Jpeg, medium);
+        } else {
+            check_once(&path.extents, medium);
         }
     }
 }
 
-/// An image put together from pieces takes no byte of the medium twice, and is
-/// a whole image.
-fn check_reassembly(found: &Reassembly, format: Format, medium: &[u8]) {
+/// Pieces lie on the medium, and no byte of it is in two of them.
+fn check_once(extents: &[ByteRange], medium: &[u8]) {
     let mut held = vec![false; medium.len()];
-    for extent in &found.extents {
+    for extent in extents {
         let start = usize::try_from(extent.start.get()).expect("an offset");
         let len = usize::try_from(extent.len).expect("a length");
         for held in &mut held[start..][..len] {
-            assert!(!std::mem::replace(held, true), "{found:?}");
+            assert!(!std::mem::replace(held, true), "{extents:?}");
         }
     }
+}
+
+/// The same, and they are a whole image.
+fn check_whole(extents: &[ByteRange], format: Format, medium: &[u8]) {
+    check_once(extents, medium);
+    let total: u64 = extents.iter().map(|extent| extent.len).sum();
     let mut src = Cursor::new(medium);
-    let mut joined = Assembled::new(&mut src, &found.extents);
-    let verdict = carve::validate(
-        format,
-        &mut joined,
-        START,
-        found.length,
-        &mut Scratch::new(),
-    );
+    let mut joined = Assembled::new(&mut src, extents);
+    let verdict = carve::validate(format, &mut joined, START, total, &mut Scratch::new());
     assert!(
-        matches!(verdict, Ok(Verdict::Whole(length)) if length == found.length),
-        "{found:?} is not a whole {format}"
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == total),
+        "{extents:?} is not a whole {format}"
     );
 }
 
@@ -713,6 +991,178 @@ fn fragmented_images() {
     withstands(read_fragments, 1_999, inputs.map(Input::from));
 }
 
+/// Puts the photograph that begins on `medium` together around what is gone of it. This gives
+/// back how many parts it goes on with.
+fn put_around_gaps(medium: &[u8]) -> usize {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let src = &mut Metered::new(medium);
+    let photograph = Photograph::read(src, START, len, Grid::default(), scratch);
+    let Some(photograph) = photograph.expect("read") else {
+        return 0;
+    };
+    let (beginning, _) = join::begin(src, &photograph, &Spans::default(), len, scratch);
+    let mut strands = Strands::default();
+    let read = strands.read(src, photograph.header(), 0..len, len, scratch);
+    read.expect("read");
+    let (src, head) = (&mut Metered::new(medium), [beginning.range]);
+    let taken: Spans = head.into_iter().collect();
+    let (endings, strays) = (strands.endings(), strands.strays(&taken));
+    let (rebuilt, _) = rebuild::around(src, &photograph, &head, &endings, &strays, &taken, scratch);
+    let Some(Rebuilt {
+        beginning, parts, ..
+    }) = &rebuilt
+    else {
+        return 0;
+    };
+    assert!(*beginning <= head[0].len, "{rebuilt:?}");
+    let own = [ByteRange::new(START, *beginning)].into_iter();
+    let extents: Vec<ByteRange> = own.chain(parts.iter().map(|part| part.range)).collect();
+    check_once(&extents, medium);
+    let data = bytes_in(&extents, medium);
+    let rests: Vec<Rest> = parts.iter().map(|part| part.rest).collect();
+    let is_one = is_image_of(None, &data, &extents, &rests);
+    assert!(is_one, "{rebuilt:?} is no photograph");
+
+    // The same as somebody could have written it into a manifest.
+    let (&rest, before) = rests.split_last().expect("a part");
+    let units = [0, 1, rest.unit - 1, rest.unit + 1, u32::MAX];
+    let units = units.map(|unit| Rest { unit, ..rest });
+    let skipped = (0..=9).chain([u8::MAX]);
+    let skipped = skipped.map(|skipped_bits| Rest {
+        skipped_bits,
+        ..rest
+    });
+    let values = [i32::MIN, -2048, 2047, i32::MAX];
+    let values = values.map(|value| Rest {
+        dc_values: [value; 4],
+        ..rest
+    });
+    let extent = [0, 2, 3, u32::MAX].map(|extent| Rest { extent, ..rest });
+    let changed = units.into_iter().chain(skipped).chain(values).chain(extent);
+    for rest in changed {
+        is_image_of(None, &data, &extents, &[before, &[rest]].concat());
+    }
+    parts.len()
+}
+
+fn read_around_gaps(medium: &[u8]) {
+    put_around_gaps(medium);
+}
+
+/// Whether `extents`, which hold `data`, can be one photograph that goes on with
+/// `rests` behind what is gone, when its header is the first of them or was `lent`. What is
+/// made of them is a whole image then.
+fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rests: &[Rest]) -> bool {
+    let scratch = &mut Scratch::new();
+    let Some(made) = compose(lent, data, extents, rests, scratch) else {
+        return false;
+    };
+    let (bytes, len) = (&mut Cursor::new(&made.bytes), made.bytes.len() as u64);
+    let verdict = carve::validate(Format::Jpeg, bytes, START, len, scratch);
+    assert!(
+        matches!(verdict, Ok(Verdict::Whole(length)) if length == len),
+        "{rests:?} make no whole image: {verdict:?}"
+    );
+    let (_, height) = decode::dimensions(Format::Jpeg, &made.bytes).expect("a size");
+    for [first, behind] in made.missing_rows {
+        let is_inside = first < behind && behind <= height;
+        assert!(is_inside, "rows {first} to {behind} of {height}");
+    }
+    true
+}
+
+#[test]
+fn photographs_with_gaps() {
+    use argos_engine::fixture::images::Camera;
+    let inputs = [
+        (Camera::COMPACT, (320, 240), 0x0D0A_0003, &[3][..], 1),
+        (Camera::MARKED, (320, 240), 0x0D0A_0008, &[3], 1),
+        (Camera::COMPACT, (400, 300), 0x0D0A_0001, &[3, 7], 2),
+        // Less than a row of it is gone.
+        (Camera::COMPACT, (3072, 96), 0x0D0A_000E, &[5, 10], 2),
+    ];
+    let inputs = inputs.map(|(camera, size, seed, gone, parts)| {
+        let input = with_gaps(camera, size, seed, gone);
+        assert_eq!(put_around_gaps(&input), parts, "{} {gone:?}", camera.model);
+        input
+    });
+    withstands(read_around_gaps, 99_991, inputs.map(Input::from));
+}
+
+/// A small photograph with something else in place of the blocks that are `gone`.
+fn with_gaps(camera: images::Camera, size: (u16, u16), seed: u64, gone: &[usize]) -> Vec<u8> {
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    let image = camera.picture(size.0, size.1, "2008:07:12 15:30:00", seed);
+    let noise = images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001).into_bytes();
+    let mut disk = images::Disk::filled(image.len()).with(0, &image);
+    for block in gone {
+        let of_it = block * BLOCK..(block + 1) * BLOCK;
+        disk = disk.with(of_it.start, &noise[of_it]);
+    }
+    disk.into_bytes()
+}
+
+/// Shows the pieces of photographs that `medium` has, by the header that it begins with and
+/// by one that no photograph lends. This gives back how many.
+fn show_pieces(medium: &[u8]) -> usize {
+    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let mut shown = 0;
+    let own = Lender::read(&mut Metered::new(medium), START, len, scratch);
+    let typical = Lender::typical().swap_remove(0);
+    let grids = Grids::from(Grid::of_blocks(0));
+    for lender in own.expect("read").into_iter().chain([typical]) {
+        let src = &mut Metered::new(medium);
+        let header = lender.header(scratch).expect("it reads nothing");
+        let mut strands = Strands::default();
+        let read = strands.read(src, &header, 0..len, len, scratch);
+        read.expect("read");
+        for stray in strands.strays(&Spans::default()) {
+            let src = &mut Metered::new(medium);
+            let lenders = std::slice::from_ref(&lender);
+            let (grafts, _) = graft::pieces(src, stray, lenders, &grids, scratch, &|| false);
+            let ranges: Vec<ByteRange> = grafts.iter().map(|graft| graft.range).collect();
+            check_once(&ranges, medium);
+            for graft in &grafts {
+                let extents = [graft.range];
+                let data = bytes_in(&extents, medium);
+                let lent = Some(&*graft.lent.header);
+                assert!(
+                    is_image_of(lent, &data, &extents, &[graft.rest]),
+                    "{graft:?}"
+                );
+            }
+            shown += grafts.len();
+        }
+    }
+    shown
+}
+
+fn read_pieces(medium: &[u8]) {
+    show_pieces(medium);
+}
+
+#[test]
+fn pieces_of_photographs() {
+    use argos_engine::fixture::images::{Camera, Disk};
+    const BLOCK: usize = blocks::BLOCK_BYTES;
+    // Of its data some is gone, or the front of its header.
+    let inputs = [
+        (Camera::COMPACT, 3 * BLOCK..4 * BLOCK),
+        (Camera::MARKED, 3 * BLOCK..4 * BLOCK),
+        (Camera::TURNED, 0..1024),
+    ];
+    let inputs = inputs.map(|(camera, gone)| {
+        let image = camera.picture(656, 160, "2008:07:12 15:30:00", 0x0D0A_0003);
+        let disk = Disk::noisy(image.len(), 0x9A11_0000_0000_0001);
+        let disk = disk.with(0, &image[..gone.start]);
+        disk.with(gone.end, &image[gone.end..]).into_bytes()
+    });
+    for input in &inputs {
+        assert!(show_pieces(input) > 0, "nothing goes that far");
+    }
+    withstands(read_pieces, 19_997, inputs.map(Input::from));
+}
+
 // What surrounds the readers
 
 /// A whole scan: what it reports is what the medium holds where it says.
@@ -729,14 +1179,26 @@ fn read_everything(medium: &[u8]) {
         .start(source.expect("a medium"), &mut sink, &Discard)
         .expect("a scan that ends");
     for artifact in sink.artifacts() {
-        let mut held = Vec::new();
-        for extent in &artifact.finding.extents {
-            let start = usize::try_from(extent.start.get()).expect("an offset");
-            let len = usize::try_from(extent.len).expect("a length");
-            held.extend_from_slice(&medium[start..][..len]);
+        let (extents, rests) = (&artifact.finding.extents, &artifact.finding.rests);
+        let mut held = bytes_in(extents, medium);
+        if !rests.is_empty() {
+            let lent = artifact.finding.lent.as_ref().map(|lent| &*lent.header);
+            let made = compose(lent, &held, extents, rests, &mut Scratch::new());
+            held = made.expect("the parts of one image").bytes;
         }
         assert_eq!(held, artifact.bytes, "reported bytes are not on the medium");
     }
+}
+
+/// The bytes of `medium` in `extents`, one behind the other.
+fn bytes_in(extents: &[ByteRange], medium: &[u8]) -> Vec<u8> {
+    let mut held = Vec::new();
+    for extent in extents {
+        let start = usize::try_from(extent.start.get()).expect("an offset");
+        let len = usize::try_from(extent.len).expect("a length");
+        held.extend_from_slice(&medium[start..][..len]);
+    }
+    held
 }
 
 #[test]
@@ -751,10 +1213,12 @@ fn whole_scans() {
     let inputs = [
         volumes::ntfs_volume(128 * 1024, &file),
         volumes::ext4_volume(128 * 1024, &file),
+        fat_volume(FatVolume::fat16(128 * 1024, 512), &photo),
         fat_volume(FatVolume::fat32(128 * 1024, 512), &photo),
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
         volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),
         volumes::btrfs_volume(btrfs_at + 64 * 1024, &on_btrfs),
+        with_gaps(images::Camera::COMPACT, (400, 300), 0x0D0A_0001, &[3, 7]),
     ];
     withstands(read_everything, 9_973, inputs.map(Input::from));
 }

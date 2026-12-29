@@ -78,8 +78,8 @@ crates/argos_engine/  all recovery, over `impl Read + Seek`: `fs` reads file sys
                       `pipeline` joins the three. `session`, `store` and `manifest` are what a
                       caller uses; `finding` is the vocabulary
 crates/argos_device/  the disks and files holding the image of one, read-only: `Source`, `disks`,
-                      `acquire`, and a file per system in `platform/`. The only crate allowed to
-                      contain unsafe
+                      `acquire` with the `map` of a copy, and a file per system in `platform/`. The
+                      only crate allowed to contain unsafe
 crates/argos_ipc/     what the engine process and its clients say to each other
 crates/argos_ui/      the window: Tauri in `src/`, Svelte 5 and TypeScript in `ui/`. A workspace
                       of its own

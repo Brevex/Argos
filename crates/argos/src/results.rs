@@ -1,5 +1,5 @@
-//! Reading a finished session back: which of its pictures come first, and
-//! copying the chosen ones out.
+//! Reading a finished session back: which of its pictures come first, which did
+//! not come back, and copying the chosen ones out.
 //!
 //! An export is where recovered evidence leaves the tool, so it verifies
 //! instead of trusting: each picture is hashed again while it is copied, and
@@ -8,14 +8,15 @@
 //! manifest is a file anybody can edit, and one naming `../x` must not make an
 //! export write outside its destination.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
-use argos_engine::finding::Digest;
+use argos_engine::finding::{Digest, LostFile};
 use argos_engine::manifest::{ArtifactRecord, Manifest};
 use argos_engine::store::{Folder, PREVIEW_DIR};
 use argos_engine::triage::{self, Evidence, Standing};
@@ -47,14 +48,14 @@ pub struct Exported {
     pub tampered: Vec<String>,
 }
 
-/// Which of a session's artifacts to export: all that meet every criterion
-/// given.
+/// Which of a session's artifacts to list or to export: all that meet every
+/// criterion given.
 ///
 /// A scan of a used disk finds hundreds of thousands of pictures, and a hash
 /// only helps whoever already knows which one they want. The rest are the
 /// questions of someone looking for their own: which camera, what year, how
 /// large.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Hashes, or prefixes no two artifacts share.
     pub hashes: Vec<String>,
@@ -166,10 +167,11 @@ pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exporte
     // What describes the run stays true of a part of it: whoever reads the
     // export still has to know that the scan left eleven thousand artifacts
     // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
-    // Fragmentation points and lost files are places on the medium and no file
-    // at all, so they stay with the session.
+    // Fragmentation points and leftovers are places on the medium, and of a lost
+    // file nothing is here, so all of these stay with the session.
     Manifest {
         fragmentation: Vec::new(),
+        leftovers: None,
         lost_files: Vec::new(),
         artifacts: kept,
         ..manifest
@@ -279,17 +281,124 @@ fn long_side(record: &ArtifactRecord) -> u32 {
     .unwrap_or(0)
 }
 
-/// Every artifact of a session, the strongest evidence first: by standing, by
-/// size of the picture, by length. The hash comes last, so that no two are ever
+/// A folder with files that did not come back.
+pub struct LostFolder<'a> {
+    /// What the manifest calls it, unless nothing says which one it was.
+    pub path: Option<&'a str>,
+    /// The files, in the order of the manifest.
+    pub files: Vec<&'a LostFile>,
+    /// Bytes of all of them.
+    pub bytes: u64,
+}
+
+/// The folders with files that did not come back, those with the most bytes
+/// first.
+pub fn lost_folders(manifest: &Manifest) -> Vec<LostFolder<'_>> {
+    let mut folders: BTreeMap<Option<&str>, Vec<&LostFile>> = BTreeMap::new();
+    for file in &manifest.lost_files {
+        folders
+            .entry(file.folder.as_deref())
+            .or_default()
+            .push(file);
+    }
+    let folders = folders.into_iter().map(|(path, files)| LostFolder {
+        path,
+        bytes: files
+            .iter()
+            .fold(0, |sum: u64, file| sum.saturating_add(file.size)),
+        files,
+    });
+    let mut folders: Vec<LostFolder<'_>> = folders.collect();
+    folders.sort_by_key(|folder| Reverse(folder.bytes));
+    folders
+}
+
+/// The artifacts of a session that `filter` admits, whatever hashes it has, the
+/// strongest evidence first.
+///
+/// They go by standing. Those that name a camera then go by that, as [`cameras`] has
+/// them, and by when they were taken, as do those that only say when. The others go by
+/// the size of the picture and by length. The hash comes last, so that no two are ever
 /// equal and the same session always lists the same way.
-pub fn ordered(manifest: &Manifest) -> Vec<&ArtifactRecord> {
-    let mut records: Vec<&ArtifactRecord> = manifest.artifacts.iter().collect();
-    records.sort_by(|left, right| {
-        standing_of(right)
-            .cmp(&standing_of(left))
-            .then(long_side(right).cmp(&long_side(left)))
-            .then(right.length.cmp(&left.length))
-            .then(left.sha256.cmp(&right.sha256))
+pub fn ordered<'a>(manifest: &'a Manifest, filter: &Filter) -> Vec<&'a ArtifactRecord> {
+    let records = manifest.artifacts.iter();
+    let mut records: Vec<&ArtifactRecord> = records.filter(|one| filter.admits(one)).collect();
+    let places = cameras(&records).into_iter().map(|camera| camera.name);
+    let places: HashMap<String, usize> = places.zip(0..).collect();
+    records.sort_by_cached_key(|record| {
+        let camera = camera_of(record).and_then(|name| places.get(&name).copied());
+        let taken = record.taken.as_ref();
+        (
+            Reverse(standing_of(record)),
+            camera.unwrap_or(usize::MAX),
+            (taken.is_none(), taken.cloned()),
+            Reverse((long_side(record), record.length)),
+            record.sha256,
+        )
     });
     records
+}
+
+/// A camera, and what it took of some pictures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Camera {
+    /// What it is called in them.
+    pub name: String,
+    /// How many of them it took.
+    pub pictures: usize,
+    /// When it took the first and the last of those that say it, as EXIF stores it.
+    pub taken: Option<(String, String)>,
+}
+
+/// The cameras that the written ones of `records` name, those with the most pictures
+/// first. What was not written nobody can look at.
+pub fn cameras(records: &[&ArtifactRecord]) -> Vec<Camera> {
+    let mut cameras: BTreeMap<String, Camera> = BTreeMap::new();
+    for record in records.iter().filter(|record| record.written) {
+        let Some(name) = camera_of(record) else {
+            continue;
+        };
+        let camera = cameras.entry(name.clone()).or_insert(Camera {
+            name,
+            pictures: 0,
+            taken: None,
+        });
+        camera.pictures += 1;
+        if let Some(taken) = &record.taken {
+            let (first, last) = camera
+                .taken
+                .get_or_insert_with(|| (taken.clone(), taken.clone()));
+            if taken < first {
+                first.clone_from(taken);
+            }
+            if taken > last {
+                last.clone_from(taken);
+            }
+        }
+    }
+    let mut cameras: Vec<Camera> = cameras.into_values().collect();
+    cameras.sort_by_key(|camera| Reverse(camera.pictures));
+    cameras
+}
+
+/// What the camera is called that took `record`, when that names one.
+///
+/// Most models have the name of the company in front, and that says it well enough:
+/// `NIKON D80`, of the `NIKON CORPORATION`.
+fn camera_of(record: &ArtifactRecord) -> Option<String> {
+    let name = |text: &Option<String>| {
+        let text = text.as_deref()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let (make, model) = (name(&record.camera_make), name(&record.camera_model));
+    let Some((make, model)) = make.as_deref().zip(model.as_deref()) else {
+        return make.or(model);
+    };
+    let first = model.split_whitespace().next().unwrap_or_default();
+    let mut words = make.split_whitespace();
+    if words.any(|word| word.eq_ignore_ascii_case(first)) {
+        Some(model.to_owned())
+    } else {
+        Some(format!("{make} {model}"))
+    }
 }

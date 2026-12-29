@@ -20,35 +20,83 @@ other: the `argos` program joins them.
    [`Source`](../crates/argos_device/src/source.rs). It opens one per worker
    and hands them to a
    [`ScanSession`](../crates/argos_engine/src/session.rs), which can be paused
-   and cancelled.
+   and cancelled. A failing disk is copied first, with `argos acquire`: it reads
+   what is easy before what is not, and notes in a map beside the image what it
+   has ([acquire.rs](../crates/argos_device/src/acquire.rs)). The copy goes on
+   from there after any stop. The scan of an image takes from the map what the
+   copy did not read, so that it counts as damage and not as zeros.
 2. **Sweep.** One thread reads the medium from end to end, once. Workers look
    in what it read for the signatures of images
    ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
    file systems, earlier ones included
-   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)).
-3. **File systems.** Each volume is asked for the files it has deleted
-   ([fs/](../crates/argos_engine/src/fs)). This is the best evidence there is:
-   it gives the name, the dates and every piece of the file.
+   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)). They also note
+   where it is blank and where it holds the data of a JPEG
+   ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
+3. **File systems.** Each volume is asked for the files that are gone
+   ([fs/](../crates/argos_engine/src/fs)). Of one of today these are the files
+   it has deleted. Of one that a format took the place of, they are all it had.
+   This is the best evidence there is: it gives the name, the folder, the dates
+   and every piece of the file. What the volumes of today have in use is asked
+   first, since no earlier file can have those bytes any more.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
-   [png.rs](../crates/argos_engine/src/carve/png.rs)).
-5. **Reassembly.** The medium is searched for the missing pieces of each broken
-   image ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)). An
-   assembly counts only if it decodes to the end and shows no seam. When none
-   does, the part of a JPEG before the break is kept, and reported as partial.
-6. **Report.** Findings of the same bytes become one, the best evidence first.
-   Each is read again, hashed, labelled
+   [png.rs](../crates/argos_engine/src/carve/png.rs)). Of some volumes only
+   folders or the records of files are left, and nothing that says where they
+   began. Once the length of every image is known, the files that have these
+   lengths say it
+   ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
+5. **Reassembly.** The JPEG data that nothing has is read once, and what every
+   place of it shows is kept in memory
+   ([strands.rs](../crates/argos_engine/src/carve/strands.rs)). Each photograph
+   that breaks off is held against all of these places, at any distance and in
+   any order ([join.rs](../crates/argos_engine/src/carve/join.rs)). The decoder
+   cannot tell two photographs of one camera apart, so the picture has to: the
+   thumbnail in the header and the row above say what comes next
+   ([evidence.rs](../crates/argos_engine/src/carve/evidence.rs)). Two shots of
+   one scene are alike in that, and the pixels on both sides of a join tell them
+   apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
+   places tell as much, neither is taken and the manifest names both. Of a
+   photograph that does not get whole, the part that is sure is kept. When some
+   of it was written over, the rest is put around that, with grey for what is
+   gone ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The end is
+   counted back from the last unit. The thumbnail says that it is the
+   photograph's own, and so does the number of bytes in between. Where less than
+   a row is gone, the lines above and below the hole say how much. The place of
+   any other piece between two holes is where the thumbnail shows it. Where such
+   a piece begins and ends its pixels say
+   ([piece.rs](../crates/argos_engine/src/carve/piece.rs)). With nothing behind
+   the first hole the beginning is reported as partial. What nobody has then are
+   pieces of photographs whose header is gone. Each is shown as a picture of its
+   own, with the header of another photograph or the one that most cameras write
+   ([graft.rs](../crates/argos_engine/src/carve/graft.rs)). The halves of two
+   photographs that lie one behind the other can pass for a whole one, so those
+   that validated are asked for their pixels too, and searched for like the
+   others when these are torn. The chunks of a PNG prove their joins by checksum
+   ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)).
+6. **Report.** Findings of the same bytes become one: the one with a name, or
+   else the one with the best evidence. Each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
    [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
-   in `manifest.json`
-   ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
+   in `manifest.json` ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
+   Small ones are not written, but for the thumbnail of a photograph that did
+   not come back whole, which can be all that shows it. A balance there says
+   what every byte of the disk is. The JPEG data in it that belongs to nothing
+   is what can be left of pictures that did not come back. An inventory lists
+   which ones these are, by the folder they were in: file systems name far more
+   files than they left the bytes of
+   ([inventory.rs](../crates/argos_engine/src/pipeline/inventory.rs)). It also
+   says which file a picture without a name probably was: the one of its size
+   that was written when the camera took it. The volumes that were found are
+   there with the days they were formatted, as far as they say it, which is the
+   history of the disk.
 
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. Their code is beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
-in `sweep.rs`, and the others in `filesystem.rs`, `reassembly.rs` and
-`output.rs`.
+in `sweep.rs`, the file systems in `filesystem.rs`, `orphans.rs` and
+`election.rs`, the reassembly in `reassembly.rs` and `photographs.rs`, and the
+report in `output.rs` and `inventory.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
@@ -67,11 +115,12 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/reassemble.rs` and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
 | offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
+| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads, `argos_device/src/map.rs` for what is known of each byte, `argos/src/image.rs` for the two files |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
 
@@ -94,7 +143,10 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
-| No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs` |
+| What a disk did not give passes for nothing else | `argos/tests/cli.rs` scans an image with its map, and `argos_engine/tests/pipeline.rs` a medium with bad sectors |
+| A copy that was stopped goes on with the same disk only, and to the same end | `argos_device/tests/device.rs`, with media that fail, drop out and are taken for each other |
+| No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
+| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
@@ -106,8 +158,64 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 
 ## What it cannot do
 
-A file whose bytes were written over is gone, and so is one on an SSD that has
-erased the blocks it was told are free (TRIM). An encrypted volume is noise,
-unless the unlocked device is what gets scanned. A photograph in pieces that no
-file system remembers comes back only when each piece lies within 64 MiB of the
-one before it.
+A file whose bytes were written over is gone. A full format by Windows writes
+over all of a volume. So is a file on an SSD that has erased the blocks it was
+told are free (TRIM), and some hard disks with shingled tracks do that too. An
+encrypted volume is noise, unless the unlocked device is what gets scanned.
+
+With a sector that does not read a scan loses the block of 4 KiB that it is in. A
+copy tries the bad sectors again, as often as it is told to, so a disk with bad
+sectors is copied first.
+
+A photograph in pieces that no file system remembers comes back from anywhere on
+the disk, but not always. Its header must be whole, and it must be a JPEG that is
+not progressive. What lies behind a break must show that it belongs there, which
+a clear sky does not, and a last piece of under 256 bytes hardly ever does. The
+next piece of a PNG is looked for within 64 MiB.
+
+Of a photograph of which some was written over, what is left comes back in one
+picture, with grey for what is gone. Where a row of the picture or more is gone,
+that takes a thumbnail in the header that shows it. Without one the photograph
+ends there. The thumbnail is small, so a part between two such gaps can be a row
+or a few too high or too low, and one of less than two rows has no place at all.
+A file with grey in it is not the one that the camera wrote, so it is reported
+as `rebuilt`.
+
+What gets no place in its photograph comes back as a picture of its own, and so
+does what is left of one whose header is gone. Nothing says where in the
+photograph such a piece belongs, or when that was taken. Its brightness and its
+contrast are what keeps it between black and white, so they can be wrong. It is
+reported as `grafted`, when it shows at least a twentieth of a picture. Seven of
+97 cameras wrote their data in a way that only their own header reads. For these
+a photograph of the camera has to be on the disk, or to be named with
+`--reference`.
+
+Two shots of one scene between which the camera hardly moved can be taken for
+each other. When both are broken after as many units of the picture, one can come
+back with the end of the other. That is one photograph in 1,200 of such pairs. Two
+halves that also lie one behind the other are reported as one photograph when the
+pixels do not tell, or when nothing else on the disk belongs to them. In the second
+case the manifest lists it under `fragmentation` as well.
+
+A quick format takes few pictures and many names. ext4 empties the tables of an
+ext4 volume that was there before, so its pictures come back without one. So do
+those of an earlier volume when nothing is left that says where it began. Of NTFS,
+FAT and exFAT a few pictures that are whole say it, when their records or their
+folders are left. Of btrfs only a block of the two trees that map it does.
+
+A picture comes back with the path of its folder, as far up as the file system
+says it. A file that was deleted from ext4 has none, because the journal keeps
+names and not the folders above them. In FAT and exFAT a deleted folder has lost
+its name, and the path of what it held begins below it. The volumes of one APFS
+container number their folders alike, and a number that two gave names neither.
+
+A logical volume of LVM looks like one that an earlier format left, because
+nothing reads what describes it. The pictures that it still has are reported as
+well, with their names.
+
+`argos report --lost` lists the pictures that file systems name and that did not
+come back, but for those that a volume of today has. It does not know whether one
+of that name and size is on another disk. And not every name is found. ext4 keeps
+names apart from the files, and one whose file is gone too is not listed. Nor are
+those of a btrfs volume without its map, and of a small NTFS folder, whose list
+lies in its own record.

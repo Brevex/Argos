@@ -7,8 +7,11 @@ Argos opens the storage medium read-only and never writes to it. Every recovered
 It supports:
 
 * JPEG and PNG carving directly from the raw storage surface
-* Recovery from NTFS, ext2/3/4, FAT32, exFAT, APFS and btrfs metadata
+* Recovery from NTFS, ext2/3/4, FAT12/16/32, exFAT, APFS and btrfs metadata
 * Reassembly of photographs stored in fragmented pieces
+* Rebuilding of photographs that were overwritten in places, with grey for what is gone
+* Showing pieces of photographs whose header was overwritten, with the header of another one
+* Copying a failing disk into an image, sector by sector where it has to be, going on after a stop from a map that GNU `ddrescue` reads and writes too
 
 ![Argos](docs/images/argos.png)
 
@@ -20,8 +23,8 @@ How the code is organised is on one page, in [docs/ARCHITECTURE.md](docs/ARCHITE
 
 | Dependency | Version       |
 | ---------- | ------------- |
-| Rust       | stable, 1.89+ |
-| Node.js    | 24            |
+| Rust       | stable, 1.94+ |
+| Node.js    | 24+           |
 
 ### Debian, Ubuntu and Mint
 
