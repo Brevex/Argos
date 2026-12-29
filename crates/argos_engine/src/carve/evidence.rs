@@ -1233,6 +1233,13 @@ impl Shown {
 }
 
 impl Guide<'_> {
+    /// What the thumbnail shows for every window of the photograph. `None` when there is none.
+    pub(super) fn overview(&self) -> Option<Overview> {
+        let (sketch, _) = self.sketch.as_ref()?;
+        let shown = (0..sketch.levels.len()).map(|at| self.shown_at(at));
+        shown.collect::<Option<_>>().map(Overview)
+    }
+
     /// How far back `looks` show the photograph when they are its last units, the
     /// first of them unit `first`. `None` when no thumbnail says so.
     ///
@@ -1248,12 +1255,7 @@ impl Guide<'_> {
             .map(|at| Some(minus(self.shown_at(first + at)?.0, mean_at(looks, at))))
             .collect();
         let offs = offs.filter(|offs| !offs.is_empty())?;
-        let off_by = |windows: usize| {
-            std::array::from_fn(|component| {
-                let offs = offs[..windows].iter();
-                median(&mut offs.map(|off| off[component]).collect::<Vec<_>>())
-            })
-        };
+        let off_by = |windows: usize| middle_of(&offs[..windows].iter().copied());
         let shown_with = |windows: usize| self.reach_back(looks, first, off_by(windows));
         let more = |windows: &usize| (*windows < offs.len()).then(|| windows * 2);
         let tries = std::iter::successors(Some(FEW), more);
@@ -1336,6 +1338,48 @@ impl Guide<'_> {
     }
 }
 
+/// What a thumbnail shows for the window from each unit of a photograph on, and how far off
+/// that is taken to be.
+pub(super) struct Overview(Vec<(Level, Level)>);
+
+impl Overview {
+    /// The same of a thumbnail that shows everything so many units further to the left.
+    pub(super) fn moved(&self, aside: isize) -> Self {
+        let last = self.0.len().saturating_sub(1);
+        let from = |unit: usize| unit.saturating_add_signed(aside).min(last);
+        Self((0..self.0.len()).map(|unit| self.0[from(unit)]).collect())
+    }
+
+    /// How well it shows some windows with these `levels`, and by how much they have to be
+    /// raised for that. The first of them begins with unit `first`, and each lies so many
+    /// units `apart` from the next. `None` when it shows nothing there.
+    ///
+    /// Of the rows it says nothing, which go on from each other wherever the data belongs.
+    /// So two places of the same data can be held against each other by it, and data of two
+    /// pictures cannot.
+    pub(super) fn fit(&self, levels: &[Level], apart: usize, first: usize) -> Option<(f32, Level)> {
+        let offs = levels.iter().enumerate().map(|(window, level)| {
+            let (shown, tolerance) = self.0.get(first + window * apart)?;
+            Some((minus(*shown, *level), *tolerance))
+        });
+        let offs: Vec<(Level, Level)> = offs.collect::<Option<_>>()?;
+        if offs.is_empty() {
+            return None;
+        }
+        let raised = middle_of(&offs.iter().map(|(off, _)| *off));
+        let fits = offs.iter().map(|(off, tolerance)| {
+            let likely = likelihood(minus(*off, raised), *tolerance);
+            likely.max(TINY).ln()
+        });
+        Some((fits.sum(), raised))
+    }
+}
+
+/// The levels of the windows of `looks`, from the first unit on.
+pub(super) fn levels_of(looks: &[Look]) -> Vec<Level> {
+    windows(looks, 0).map(|at| mean_at(looks, at)).collect()
+}
+
 /// Where the windows of `looks` begin from the last one back.
 fn windows_back(looks: &[Look]) -> impl Iterator<Item = usize> + use<> {
     let last = looks.len();
@@ -1401,6 +1445,14 @@ fn mean_at(looks: &[Look], at: usize) -> Level {
     mean_of(looks[at..at + WINDOW_UNITS].iter().map(|look| look.level))
 }
 
+/// The medians of the components of `levels`.
+fn middle_of(levels: &(impl Iterator<Item = Level> + Clone)) -> Level {
+    std::array::from_fn(|component| {
+        let values = levels.clone().map(|level| level[component]);
+        median(&mut values.collect::<Vec<f32>>())
+    })
+}
+
 /// The median of `values`, which are put out of order. Zero when there is none.
 pub(super) fn median(values: &mut [f32]) -> f32 {
     if values.is_empty() {
@@ -1417,6 +1469,16 @@ pub(super) fn median(values: &mut [f32]) -> f32 {
 )]
 pub(super) fn real(count: usize) -> f32 {
     count as f32
+}
+
+/// The whole part of a number that is not negative.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the callers keep it from being negative, and a cast saturates"
+)]
+pub(super) fn whole(number: f32) -> usize {
+    number as usize
 }
 
 /// The same for pixels.

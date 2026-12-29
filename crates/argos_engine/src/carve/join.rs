@@ -78,7 +78,7 @@ const WORTH_TAKING: f32 = 15.0;
 /// without. Of 100 right joins 99 tell more than 47 with one, and more than 36
 /// without.
 const SURE: f32 = 30.0;
-const SURE_BY_ROWS: f32 = 15.0;
+pub(super) const SURE_BY_ROWS: f32 = 15.0;
 
 /// The most that the pixels count for a last piece within one block, of which the
 /// picture tells little.

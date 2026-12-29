@@ -4672,6 +4672,60 @@ fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
     assert_eq!(report.lost_files, [], "it is no file that is missing");
 }
 
+/// Years of small writes left holes all over a photograph. All that lies between them is in
+/// the one file that comes back, and none of it is a picture besides.
+#[test]
+fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
+    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0002);
+    let at = 4 * BLOCK;
+    let mut disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB5).with(at, &photograph);
+    let holes = [10..16, 24..28, 40..42].map(|hole| hole.start * BLOCK..hole.end * BLOCK);
+    for hole in &holes {
+        let written = images::Disk::noisy(hole.len(), hole.start as u64).into_bytes();
+        disk = disk.with(at + hole.start, &written);
+    }
+    let disk = disk.into_bytes();
+
+    let (artifacts, report) = scan(&disk);
+    let photographs = artifacts.iter();
+    let mut found = photographs.filter(|found| found.finding.parent.is_none());
+    let (Some(rebuilt), None) = (found.next(), found.next()) else {
+        panic!("one photograph, not {artifacts:?}");
+    };
+    let finding = &rebuilt.finding;
+    assert_eq!(finding.confidence, Confidence::Rebuilt);
+    assert_eq!((report.coverage.rebuilt, report.coverage.grafted), (1, 0));
+    let parts = finding.rests.iter().map(|rest| rest.extent);
+    assert_eq!(parts.collect::<Vec<_>>(), [1, 2, 3], "{finding:?}");
+
+    let [first, second, third] = &holes;
+    let left = [
+        first.end..second.start,
+        second.end..third.start,
+        third.end..photograph.len(),
+    ];
+    let mut data = Vec::new();
+    for (extent, left) in finding
+        .extents
+        .iter()
+        .zip(iter::once(&(0..first.start)).chain(&left))
+    {
+        let [start, end] = [extent.start, extent.end_saturating()]
+            .map(|end| usize::try_from(end.get()).expect("a place in memory") - at);
+        assert!(
+            left.start <= start && end <= left.end,
+            "{extent} of {left:?}"
+        );
+        assert!((end - start) * 10 >= left.len() * 7, "{extent} of {left:?}");
+        data.extend_from_slice(&disk[at + start..at + end]);
+    }
+    let scratch = &mut Scratch::new();
+    let made = compose(None, &data, &finding.extents, &finding.rests, scratch);
+    let is_same = made.expect("a photograph").bytes == rebuilt.bytes;
+    assert!(is_same, "the parts make another file: {finding:?}");
+}
+
 /// Of two shots of a scene one was written over the middle of the other, and then its
 /// own middle was. Either thumbnail shows the end that is left, and by the bytes in
 /// between it could be of either. It is that of the nearer one.

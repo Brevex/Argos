@@ -325,7 +325,12 @@ pub fn wander<R: Read + Seek>(
                 continue;
             }
             let is_end = marker == Some(jpeg::EOI) && (interval == 0 || expected.is_some());
-            each(if is_end { Met::End } else { Met::Fault }, at);
+            if is_end {
+                each(Met::End, at);
+            } else {
+                reader.settle();
+                each(Met::Fault, reader.broke_at());
+            }
             break;
         }
         match reader.halt {
@@ -1710,8 +1715,17 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         let Halt::Marker(code) = self.halt else {
             return None;
         };
-        let began = self.bytes.pos().saturating_sub(self.fill + 2);
-        (began == at).then_some(code)
+        (self.broke_at() == at).then_some(code)
+    }
+
+    /// The byte behind what was read of data that does not go on: its position, or
+    /// where the marker began that ended it.
+    fn broke_at(&self) -> u64 {
+        let marker = match self.halt {
+            Halt::Marker(_) => self.fill + 2,
+            Halt::None | Halt::Ended => 0,
+        };
+        self.bytes.pos().saturating_sub(marker)
     }
 
     /// Goes to the next sector, to read whatever is there as data.

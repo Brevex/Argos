@@ -34,7 +34,7 @@ use argos_engine::carve::compose::compose;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Grids, Limits};
-use argos_engine::carve::rebuild;
+use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Rest, Spans};
@@ -991,32 +991,40 @@ fn fragmented_images() {
     withstands(read_fragments, 1_999, inputs.map(Input::from));
 }
 
-/// Puts the photograph that begins on `medium` together around what is gone of it.
-fn read_around_a_gap(medium: &[u8]) {
+/// Puts the photograph that begins on `medium` together around what is gone of it. This gives
+/// back how many parts it goes on with.
+fn put_around_gaps(medium: &[u8]) -> usize {
     let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
     let src = &mut Metered::new(medium);
     let photograph = Photograph::read(src, START, len, Grid::default(), scratch);
     let Some(photograph) = photograph.expect("read") else {
-        return;
+        return 0;
     };
-    let nobody = Spans::default();
-    let (beginning, _) = join::begin(src, &photograph, &nobody, len, scratch);
+    let (beginning, _) = join::begin(src, &photograph, &Spans::default(), len, scratch);
     let mut strands = Strands::default();
     let read = strands.read(src, photograph.header(), 0..len, len, scratch);
     read.expect("read");
-    let src = &mut Metered::new(medium);
-    let (head, endings) = ([beginning.range], strands.endings());
-    let (tail, _) = rebuild::tail(src, &photograph, &head, &endings, &nobody, scratch);
-    let Some(tail) = tail else { return };
-    assert!(tail.beginning <= beginning.range.len, "{tail:?}");
-    let extents = [ByteRange::new(START, tail.beginning), tail.range];
+    let (src, head) = (&mut Metered::new(medium), [beginning.range]);
+    let taken: Spans = head.into_iter().collect();
+    let (endings, strays) = (strands.endings(), strands.strays(&taken));
+    let (rebuilt, _) = rebuild::around(src, &photograph, &head, &endings, &strays, &taken, scratch);
+    let Some(Rebuilt {
+        beginning, parts, ..
+    }) = &rebuilt
+    else {
+        return 0;
+    };
+    assert!(*beginning <= head[0].len, "{rebuilt:?}");
+    let own = [ByteRange::new(START, *beginning)].into_iter();
+    let extents: Vec<ByteRange> = own.chain(parts.iter().map(|part| part.range)).collect();
     check_once(&extents, medium);
     let data = bytes_in(&extents, medium);
-    let is_one = is_image_of(None, &data, &extents, tail.rest);
-    assert!(is_one, "{tail:?} is the end of nothing");
+    let rests: Vec<Rest> = parts.iter().map(|part| part.rest).collect();
+    let is_one = is_image_of(None, &data, &extents, &rests);
+    assert!(is_one, "{rebuilt:?} is no photograph");
 
-    // The same end as somebody could have written it into a manifest.
-    let rest = tail.rest;
+    // The same as somebody could have written it into a manifest.
+    let (&rest, before) = rests.split_last().expect("a part");
     let units = [0, 1, rest.unit - 1, rest.unit + 1, u32::MAX];
     let units = units.map(|unit| Rest { unit, ..rest });
     let skipped = (0..=9).chain([u8::MAX]);
@@ -1032,23 +1040,28 @@ fn read_around_a_gap(medium: &[u8]) {
     let extent = [0, 2, 3, u32::MAX].map(|extent| Rest { extent, ..rest });
     let changed = units.into_iter().chain(skipped).chain(values).chain(extent);
     for rest in changed {
-        is_image_of(None, &data, &extents, rest);
+        is_image_of(None, &data, &extents, &[before, &[rest]].concat());
     }
+    parts.len()
+}
+
+fn read_around_gaps(medium: &[u8]) {
+    put_around_gaps(medium);
 }
 
 /// Whether `extents`, which hold `data`, can be one photograph that goes on with
-/// `rest` behind what is gone, when its header is the first of them or was `lent`. What is
+/// `rests` behind what is gone, when its header is the first of them or was `lent`. What is
 /// made of them is a whole image then.
-fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rest: Rest) -> bool {
+fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rests: &[Rest]) -> bool {
     let scratch = &mut Scratch::new();
-    let Some(made) = compose(lent, data, extents, &[rest], scratch) else {
+    let Some(made) = compose(lent, data, extents, rests, scratch) else {
         return false;
     };
     let (bytes, len) = (&mut Cursor::new(&made.bytes), made.bytes.len() as u64);
     let verdict = carve::validate(Format::Jpeg, bytes, START, len, scratch);
     assert!(
         matches!(verdict, Ok(Verdict::Whole(length)) if length == len),
-        "{rest:?} makes no whole image: {verdict:?}"
+        "{rests:?} make no whole image: {verdict:?}"
     );
     let (_, height) = decode::dimensions(Format::Jpeg, &made.bytes).expect("a size");
     for [first, behind] in made.missing_rows {
@@ -1059,21 +1072,34 @@ fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rest: Re
 }
 
 #[test]
-fn photographs_with_a_gap() {
+fn photographs_with_gaps() {
     use argos_engine::fixture::images::Camera;
-    let plain = with_a_gap(Camera::COMPACT, 0x0D0A_0003);
-    let marked = with_a_gap(Camera::MARKED, 0x0D0A_0008);
-    withstands(read_around_a_gap, 9_973, [plain, marked].map(Input::from));
+    let inputs = [
+        (Camera::COMPACT, (320, 240), 0x0D0A_0003, &[3][..], 1),
+        (Camera::MARKED, (320, 240), 0x0D0A_0008, &[3], 1),
+        (Camera::COMPACT, (400, 300), 0x0D0A_0001, &[3, 7], 2),
+        // Less than a row of it is gone.
+        (Camera::COMPACT, (3072, 96), 0x0D0A_000E, &[5, 10], 2),
+    ];
+    let inputs = inputs.map(|(camera, size, seed, gone, parts)| {
+        let input = with_gaps(camera, size, seed, gone);
+        assert_eq!(put_around_gaps(&input), parts, "{} {gone:?}", camera.model);
+        input
+    });
+    withstands(read_around_gaps, 99_991, inputs.map(Input::from));
 }
 
-/// A small photograph with something else in place of its fourth block.
-fn with_a_gap(camera: images::Camera, seed: u64) -> Vec<u8> {
+/// A small photograph with something else in place of the blocks that are `gone`.
+fn with_gaps(camera: images::Camera, size: (u16, u16), seed: u64, gone: &[usize]) -> Vec<u8> {
     const BLOCK: usize = blocks::BLOCK_BYTES;
-    let image = camera.picture(320, 240, "2008:07:12 15:30:00", seed);
-    images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001)
-        .with(0, &image[..3 * BLOCK])
-        .with(4 * BLOCK, &image[4 * BLOCK..])
-        .into_bytes()
+    let image = camera.picture(size.0, size.1, "2008:07:12 15:30:00", seed);
+    let noise = images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001).into_bytes();
+    let mut disk = images::Disk::filled(image.len()).with(0, &image);
+    for block in gone {
+        let of_it = block * BLOCK..(block + 1) * BLOCK;
+        disk = disk.with(of_it.start, &noise[of_it]);
+    }
+    disk.into_bytes()
 }
 
 /// Shows the pieces of photographs that `medium` has, by the header that it begins with and
@@ -1100,7 +1126,10 @@ fn show_pieces(medium: &[u8]) -> usize {
                 let extents = [graft.range];
                 let data = bytes_in(&extents, medium);
                 let lent = Some(&*graft.lent.header);
-                assert!(is_image_of(lent, &data, &extents, graft.rest), "{graft:?}");
+                assert!(
+                    is_image_of(lent, &data, &extents, &[graft.rest]),
+                    "{graft:?}"
+                );
             }
             shown += grafts.len();
         }
@@ -1189,7 +1218,7 @@ fn whole_scans() {
         fat_volume(FatVolume::exfat(128 * 1024, 512), &photo),
         volumes::apfs_container(apfs_at + 64 * 1024, &on_apfs),
         volumes::btrfs_volume(btrfs_at + 64 * 1024, &on_btrfs),
-        with_a_gap(images::Camera::COMPACT, 0x0D0A_0003),
+        with_gaps(images::Camera::COMPACT, (400, 300), 0x0D0A_0001, &[3, 7]),
     ];
     withstands(read_everything, 9_973, inputs.map(Input::from));
 }

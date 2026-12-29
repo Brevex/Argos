@@ -17,7 +17,9 @@ use std::ops::Range;
 use super::Scratch;
 use super::blocks::BLOCK_BYTES;
 use super::entropy::{self, Edge, HALVES, Header, LEVELS, Level, Line, MIDDLE_LEVEL, Met, Sums};
-use super::evidence::{Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real};
+use super::evidence::{
+    Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real, whole,
+};
 use super::reassemble::Grid;
 use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
 
@@ -1008,16 +1010,6 @@ impl Hope {
             (false, true) => by_above,
         }
     }
-}
-
-/// The whole part of a number that is not negative.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the callers keep it from being negative, and a cast saturates"
-)]
-fn whole(number: f32) -> usize {
-    number as usize
 }
 
 #[cfg(test)]

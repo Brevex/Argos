@@ -27,6 +27,7 @@ mod evidence;
 pub mod graft;
 pub mod join;
 pub mod jpeg;
+mod piece;
 pub mod png;
 mod raster;
 pub mod reassemble;

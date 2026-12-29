@@ -463,6 +463,40 @@ fn a_piece_that_begins_with_a_row_is_shown() {
     }
 }
 
+/// Clusters end wherever the data of something else begins, and nothing in front of there is
+/// lost. That is a marker, with fill in front of it or without, or codes that no table has.
+#[test]
+fn a_piece_goes_on_to_the_byte_at_which_its_data_breaks() {
+    let codes = [[0xFF, 0x00].repeat(4), vec![0x55; 8]].concat();
+    let image = picture(Camera::COMPACT, 0x0C_0001);
+    let header = lender(&image).header(&mut Scratch::new());
+    let header = header.expect("a header");
+    // A last byte of the data that begins a marker is taken for fill.
+    let cuts = 20 * BLOCK..20 * BLOCK + 64;
+    let cuts: Vec<usize> = cuts.filter(|cut| image[cut - 1] != 0xFF).collect();
+    assert!(cuts.len() > 32, "{cuts:?}");
+    for (what, written, most) in [
+        ("a marker", &[0xFF, 0xD8, 0xFF, 0xE1][..], 0),
+        ("fill", &[0xFF, 0xFF, 0xFF, 0xD8], 0),
+        ("no code", &codes, 8),
+    ] {
+        for &cut in &cuts {
+            let mut image = image.clone();
+            image[cut..cut + written.len()].copy_from_slice(written);
+            let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
+            let mut strands = Strands::default();
+            let read = strands.read(src, &header, 0..end, end, &mut Scratch::new());
+            read.expect(MEMORY);
+            let strays = strands.strays(&Spans::default()).into_iter();
+            let ends = strays.map(|stray| stray.range.end_saturating().get());
+            let end = ends.min_by_key(|end| end.abs_diff(cut as u64));
+            let end = end.expect("a piece of the photograph");
+            let breaks = cut as u64..=(cut + most) as u64;
+            assert!(breaks.contains(&end), "{what} at {cut}: {end}");
+        }
+    }
+}
+
 /// A decoder reads zeroes as units, and goes on in what lies behind them. No image has as
 /// many in its data.
 #[test]

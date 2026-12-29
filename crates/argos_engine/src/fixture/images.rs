@@ -872,6 +872,13 @@ impl Camera {
         restarts: 0,
     };
 
+    /// The same one with its pictures set to another `quality`. Only its quantizers are others
+    /// then, so the data of either reads with the header of the other.
+    #[must_use]
+    pub const fn set_to(self, quality: u8) -> Self {
+        Self { quality, ..self }
+    }
+
     /// The file it writes for a picture of `width` x `height`, `taken` at a date
     /// as EXIF has it. What is in the picture follows from `seed`.
     ///
@@ -918,13 +925,49 @@ impl Camera {
         self.file(&pixels, (width, height), taken)
     }
 
+    /// The file of a picture whose thumbnail shows more of the scene than it does: so many
+    /// `rows` of pixels above and below, and as much more on both sides.
+    ///
+    /// Sensors have more pixels than the pictures of a camera, and it makes the thumbnail
+    /// from what it likes.
+    #[must_use]
+    pub fn picture_within(
+        &self,
+        width: u16,
+        height: u16,
+        taken: &str,
+        seed: u64,
+        rows: u16,
+    ) -> Vec<u8> {
+        let beside = u32::from(rows) * u32::from(width) / u32::from(height);
+        let beside = u16::try_from(beside).expect("as many as the rows, about");
+        let all = (width + 2 * beside, height + 2 * rows);
+        let around = scene(all.0.into(), all.1.into(), seed, (0, 0));
+        let lines = around.chunks_exact(usize::from(all.0) * 3);
+        let lines = lines.skip(rows.into()).take(height.into());
+        let own = usize::from(beside) * 3..usize::from(beside + width) * 3;
+        let pixels: Vec<u8> = lines.flat_map(|line| &line[own.clone()]).copied().collect();
+        self.file_with(&pixels, (width, height), taken, (&around, all))
+    }
+
     /// The file it writes for `pixels`, three bytes each.
     fn file(&self, pixels: &[u8], size: (u16, u16), taken: &str) -> Vec<u8> {
+        self.file_with(pixels, size, taken, (pixels, size))
+    }
+
+    /// The same with a thumbnail of what is `shown`, which is as large as that says.
+    fn file_with(
+        &self,
+        pixels: &[u8],
+        size: (u16, u16),
+        taken: &str,
+        (shown, shown_size): (&[u8], (u16, u16)),
+    ) -> Vec<u8> {
         /// The size of the thumbnail in the EXIF of every camera. One of another shape
         /// has bars beside it.
         const THUMBNAIL: (u16, u16) = (160, 120);
 
-        let small = framed(pixels, size, THUMBNAIL);
+        let small = framed(shown, shown_size, THUMBNAIL);
         let thumbnail = self.encoded(&small, THUMBNAIL);
         let stated = (u32::from(size.0), u32::from(size.1));
         let exif = exif_capture(self.make, self.model, taken, stated);

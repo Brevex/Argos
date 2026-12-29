@@ -41,7 +41,7 @@ use crate::carve::entropy::Header;
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::reassemble::{Broken, Cost};
-use crate::carve::rebuild::{self, Tail};
+use crate::carve::rebuild::{self, Rebuilt};
 use crate::carve::strands::{Endings, Strands, Stray};
 use crate::carve::{MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
@@ -132,8 +132,8 @@ struct Wanted {
     as_it_lies: Option<ByteRange>,
     /// As far as it is put together.
     path: Path,
-    /// Its end, when what lies between is gone.
-    tail: Option<Tail>,
+    /// What it goes on with behind what is gone of it.
+    rebuilt: Option<Rebuilt>,
     /// Whether it is whole and has its bytes.
     is_settled: bool,
 }
@@ -256,7 +256,7 @@ fn begin<V: Read + Seek + Send>(
                 undecided: None,
             },
             beginning,
-            tail: None,
+            rebuilt: None,
             as_it_lies: setting.whole.get(&header).copied(),
             is_settled: false,
         };
@@ -406,18 +406,12 @@ fn search<V: Read + Seek + Send>(
         }
     }
 
-    let endings: Vec<Endings<'_>> = index.iter().map(Strands::endings).collect();
-    let of_coding = codings.iter().zip(&endings);
-    let mut broken: Vec<(usize, &Endings<'_>)> = of_coding
-        .flat_map(|((_, coding), endings)| {
-            coding
-                .photographs
-                .iter()
-                .map(move |&which| (which, endings))
-        })
+    let of_coding = codings.iter().enumerate();
+    let mut broken: Vec<(usize, usize)> = of_coding
+        .flat_map(|(of, (_, coding))| coding.photographs.iter().map(move |&which| (which, of)))
         .collect();
     most_first(&mut broken, wanted, |(which, _)| *which);
-    let known = go_around(broken, wanted, workers, taken, setting, outcome);
+    let known = go_around(broken, &index, wanted, workers, taken, setting, outcome);
 
     // Data that reads as that of two codings is there for each of them.
     let mut alike: BTreeMap<Box<[u8]>, (&Strands, Vec<Lender>)> = BTreeMap::new();
@@ -472,13 +466,15 @@ fn show<V: Read + Seek + Send>(
     }
 }
 
-/// Looks for the ends of those of the `broken` photographs whose middle is gone,
-/// each among the `Endings` of its coding.
+/// Looks for what is left of the `broken` photographs behind what is gone of them,
+/// each in the data of its coding, of which it has the place in the `index`.
 ///
-/// Of two that come to the same end it is that of the one nearest to it. The
-/// other looks again. Returns what is `taken` then, with what is known of all.
+/// Of two that come to the same bytes those are the ones of the photograph that they lie
+/// nearest to. The other looks again. Returns what is `taken` then, with what is known of
+/// all.
 fn go_around<V: Read + Seek + Send>(
-    mut broken: Vec<(usize, &Endings<'_>)>,
+    mut broken: Vec<(usize, usize)>,
+    index: &[Strands],
     wanted: &mut [Wanted],
     workers: &mut [Worker<'_, V>],
     taken: &mut Spans,
@@ -501,10 +497,13 @@ fn go_around<V: Read + Seek + Send>(
         photograph.keep_free(&known);
         known.extend(photograph.path.extents.iter().copied());
     }
+    let endings: Vec<Endings<'_>> = index.iter().map(Strands::endings).collect();
     for round in 0..MAX_ROUNDS {
         let mut claimed = taken.clone();
         claimed.unite(known.clone());
-        let found = answers(&broken, workers, counter, |worker, &(which, endings)| {
+        let strays = index.iter().map(|strands| strands.strays(&claimed));
+        let strays: Vec<Vec<Stray>> = strays.collect();
+        let found = answers(&broken, workers, counter, |worker, &(which, of)| {
             if round == 0 {
                 counter.step();
             }
@@ -514,26 +513,33 @@ fn go_around<V: Read + Seek + Send>(
             }
             let photograph = worker.photograph(wanted.header, setting)?;
             let Worker { view, scratch } = worker;
-            let head = &wanted.path.extents;
-            let found = rebuild::tail(view, &photograph, head, endings, &claimed, scratch);
-            Some(found)
+            let (head, endings, strays) = (&wanted.path.extents, &endings[of], &strays[of]);
+            Some(rebuild::around(
+                view,
+                &photograph,
+                head,
+                endings,
+                strays,
+                &claimed,
+                scratch,
+            ))
         });
-        let mut tails = Vec::new();
+        let mut all = Vec::new();
         for (&(which, _), found) in broken.iter().zip(found) {
-            let Some((tail, cost)) = found.flatten() else {
+            let Some((rebuilt, cost)) = found.flatten() else {
                 continue;
             };
             outcome.cost.merge(cost);
-            tails.extend(tail.map(|tail| (which, tail)));
+            all.extend(rebuilt.map(|rebuilt| (which, rebuilt)));
         }
-        tails.sort_by_key(|(which, tail)| (tail.gap, *which));
+        all.sort_by_key(|(which, rebuilt)| (rebuilt.gap, *which));
         let (mut new, mut refused) = (Spans::default(), HashSet::new());
-        for (which, tail) in tails {
-            if new.overlaps(tail.range) {
+        for (which, rebuilt) in all {
+            if rebuilt.parts.iter().any(|part| new.overlaps(part.range)) {
                 refused.insert(which);
             } else {
-                new.extend([tail.range]);
-                wanted[which].tail = Some(tail);
+                new.extend(rebuilt.parts.iter().map(|part| part.range));
+                wanted[which].rebuilt = Some(rebuilt);
             }
         }
         taken.unite(new);
@@ -585,7 +591,7 @@ impl Wanted {
         self.path.extents = free;
         // These were found behind all of it.
         self.path.undecided = None;
-        self.tail = None;
+        self.rebuilt = None;
     }
 
     /// Whether it can turn out otherwise now that `new` bytes have an owner: some of
@@ -644,32 +650,39 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
     for mut photograph in wanted {
         photograph.keep_free(taken);
         let Wanted {
-            total, path, tail, ..
+            total,
+            path,
+            rebuilt,
+            ..
         } = photograph;
         let mut extents = path.extents;
-        let behind = tail.map_or(0, |tail| total.saturating_sub(tail.rest.unit));
-        let there = f64::from(path.units) + f64::from(behind);
+        let behind = rebuilt.iter().flat_map(|rebuilt| &rebuilt.parts);
+        let behind: f64 = behind.map(|part| f64::from(part.units)).sum();
+        let there = f64::from(path.units) + behind;
         if there < MIN_PART * f64::from(total) || extents.is_empty() {
             continue;
         }
         taken.extend(extents.iter().copied());
-        let (stage, confidence) = match tail {
+        let (stage, confidence) = match rebuilt {
             Some(_) => (Stage::Reassembly, Confidence::Rebuilt),
             None if extents.len() > 1 => (Stage::Reassembly, Confidence::PartialOrThumbnail),
             None => (Stage::Carve, Confidence::PartialOrThumbnail),
         };
-        let rests: Vec<Rest> = tail
-            .iter()
-            .map(|tail| {
-                extents = first_bytes(&extents, tail.beginning);
+        let mut rests = Vec::new();
+        if let Some(Rebuilt {
+            beginning, parts, ..
+        }) = &rebuilt
+        {
+            extents = first_bytes(&extents, *beginning);
+            for part in parts {
                 let extent = u32::try_from(extents.len()).unwrap_or(u32::MAX);
-                extents.push(tail.range);
-                Rest {
+                extents.push(part.range);
+                rests.push(Rest {
                     extent,
-                    ..tail.rest
-                }
-            })
-            .collect();
+                    ..part.rest
+                });
+            }
+        }
         parts.push(Finding {
             may_go_on_at: path.undecided,
             rests: rests.into(),
@@ -875,10 +888,11 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Beginning, NEAR_BYTES, Path, Rest, STRETCH_BYTES, Tail, Wanted, free_of, leftovers,
+        Beginning, NEAR_BYTES, Path, Rebuilt, Rest, STRETCH_BYTES, Wanted, free_of, leftovers,
         most_first, parts_of, range_of, stretches,
     };
     use crate::carve::blocks::{BLOCK_BYTES, Surface};
+    use crate::carve::rebuild::Part;
     use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 
     const BLOCK: u64 = BLOCK_BYTES as u64;
@@ -977,7 +991,7 @@ mod tests {
                 weakest,
                 undecided: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
             },
-            tail: None,
+            rebuilt: None,
             as_it_lies: None,
             is_settled: false,
         }
@@ -1056,24 +1070,28 @@ mod tests {
         assert_eq!(count(100, &[14..30]), 0);
     }
 
-    /// An end was found by where the beginning ends. So it is reported behind that, and
-    /// not at all when somebody else has some of it.
+    /// What lies behind a hole was found by where the beginning ends. So it is reported
+    /// behind that, and not at all when somebody else has some of the beginning.
     #[test]
-    fn an_end_goes_with_the_beginning_that_it_was_found_by() {
+    fn what_was_found_by_a_beginning_goes_with_it() {
         let parts = |units, taken: &[Range<u64>]| {
-            let tail = Tail {
-                range: blocks(&[60..70])[0],
+            let part = |run: Range<u64>, unit, units| Part {
+                range: blocks(&[run])[0],
                 rest: Rest {
                     extent: 0,
-                    unit: 970,
+                    unit,
                     skipped_bits: 3,
                     dc_values: [7, 0, 0, 0],
                 },
-                gap: 38 * BLOCK,
+                units,
+            };
+            let rebuilt = Rebuilt {
                 beginning: 6 * BLOCK,
+                gap: 18 * BLOCK,
+                parts: [part(40..44, 600, 10), part(60..70, 980, 20)].into(),
             };
             let photograph = Wanted {
-                tail: Some(tail),
+                rebuilt: Some(rebuilt),
                 ..left(&[10..14, 20..24], units, 31.0)
             };
             parts_of(
@@ -1084,12 +1102,11 @@ mod tests {
         let [part] = &*parts(20, &[]) else {
             panic!("50 units of 1,000 are enough");
         };
-        assert_eq!(*part.extents, blocks(&[10..14, 20..22, 60..70]));
+        assert_eq!(*part.extents, blocks(&[10..14, 20..22, 40..44, 60..70]));
         assert_eq!(part.confidence, Confidence::Rebuilt);
-        let [rest] = *part.rests else {
-            panic!("one end: {:?}", part.rests);
-        };
-        assert_eq!((rest.extent, rest.unit, rest.skipped_bits), (2, 970, 3));
+        let rests = part.rests.iter();
+        let rests = rests.map(|rest| (rest.extent, rest.unit, rest.skipped_bits));
+        assert_eq!(rests.collect::<Vec<_>>(), [(2, 600, 3), (3, 980, 3)]);
         assert_eq!(parts(19, &[]), []);
 
         let [part] = &*parts(500, &[22..30]) else {

@@ -142,7 +142,11 @@ pub fn compose(
     })
 }
 
+/// Rows of units that say how many bytes one takes beside them.
+const RATED_ROWS: usize = 4;
+
 /// Units that were decoded one after the other from bytes in memory.
+#[derive(Clone)]
 pub(super) struct Units {
     pub(super) looks: Vec<Look>,
     pub(super) spreads: Vec<Spread>,
@@ -234,8 +238,18 @@ impl Units {
         self.len() - self.places[1..].partition_point(is_before)
     }
 
+    /// Bytes to a unit in the first rows of a picture that has so many `across`.
+    pub(super) fn first_rate(&self, across: usize) -> Option<f32> {
+        self.rate(0..RATED_ROWS * across)
+    }
+
+    /// The same in its last rows.
+    pub(super) fn last_rate(&self, across: usize) -> Option<f32> {
+        self.rate(self.len().saturating_sub(RATED_ROWS * across)..self.len())
+    }
+
     /// Bytes to a unit over those in `units`, as many as there are.
-    pub(super) fn rate(&self, units: Range<usize>) -> Option<f32> {
+    fn rate(&self, units: Range<usize>) -> Option<f32> {
         let units = units.start..units.end.min(self.len());
         let bits = self.places.get(units.end)?.bit() - self.places.get(units.start)?.bit();
         let bytes = real(usize::try_from(bits / 8).ok()?);
@@ -244,6 +258,7 @@ impl Units {
 }
 
 /// Data that was entered somewhere, and the units that it has from there to its end.
+#[derive(Clone)]
 pub(super) struct Entered<'a> {
     /// Where on the medium the bytes lie.
     pub(super) start: u64,
@@ -351,6 +366,11 @@ impl<'a> Entered<'a> {
     /// The same as a place of the medium.
     pub(super) fn begins_at(&self) -> Option<u64> {
         Some(self.start + self.begins()?.0 as u64)
+    }
+
+    /// Where on the medium the last of the units ends.
+    pub(super) fn ends_at(&self) -> u64 {
+        self.start + self.from as u64 + self.units.last().at()
     }
 
     /// The picture that the units show alone when they go on from `values` and the first

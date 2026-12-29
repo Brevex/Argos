@@ -443,10 +443,12 @@ pub enum Confidence {
     Grafted,
     /// A photograph without what is gone of it, which is grey.
     ///
-    /// Its header and its data are the medium's own, and each unit is where it belongs. How
-    /// bright the part behind a gap is on the whole follows from the thumbnail, so it is
-    /// right to within a level or two. When only the front of the header is gone, all of
-    /// the picture can be there.
+    /// Its header and its data are the medium's own. The units of the beginning and of the
+    /// end are where they belong, because they are counted. In which row a part between two
+    /// gaps belongs is read off the thumbnail, and can be one or a few too high or too low.
+    /// How bright the part behind a gap is on the whole follows from the thumbnail too, or
+    /// from the part above it, so it is right to within a level or two. When only the front
+    /// of the header is gone, all of the picture can be there.
     Rebuilt,
     /// A fragment or embedded thumbnail; the parent image was not recovered.
     PartialOrThumbnail,

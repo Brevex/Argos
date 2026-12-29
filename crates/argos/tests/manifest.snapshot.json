@@ -244,10 +244,10 @@
     "reassembly_cost": {
       "exact_bytes": 487467,
       "exact_decodes": 14,
-      "hypotheses": 70,
+      "hypotheses": 71,
       "path_bytes": 164827,
       "path_decodes": 10,
-      "probe_bytes": 197089
+      "probe_bytes": 205345
     },
     "reassembly_skipped_known": 0,
     "reassembly_skipped_small": 0,

@@ -8,9 +8,10 @@
 //!
 //! No pixel may come back that is not the picture's own, and no file of today
 //! may be said to be lost. How bright the end of a picture is whose middle is gone
-//! is what its thumbnail tells, and may be a little off. How much does come back is
-//! printed under `--nocapture` and held to floors, so that a scan that gets worse
-//! fails here.
+//! is what its thumbnail tells, and may be a little off. That says to within a row
+//! where in the picture something belongs that has a hole on either side, and little
+//! may lie in the wrong one. How much does come back is printed under `--nocapture`
+//! and held to floors, so that a scan that gets worse fails here.
 
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -48,9 +49,26 @@ const FILES: Range<usize> = 3 * MIB..VOLUME - 2 * MIB;
 const NTFS_TABLE: usize = 2 * MIB;
 const MKNTFS_TABLE: usize = 4 * CLUSTER;
 
+/// How far two decodes of the same data may differ.
+const TOLERANCE: i32 = 2;
+
 /// What ext4 has at the start of every group.
 const GROUP: usize = EXT4_GROUP * EXT4_BLOCK;
 const TABLES: usize = EXT4_DATA_AT;
+
+/// How many percent of the units that are left may come back a row too high or too low.
+const MOST_BESIDE: usize = 2;
+
+/// What an artifact shows of a picture.
+#[derive(Default)]
+struct Shown {
+    /// For each unit of the picture whether it is there as that has it.
+    own: Vec<bool>,
+    /// Units that show what the picture has one row further up or down, and those that
+    /// show something else. What a decoder puts where nothing was is no picture.
+    beside: usize,
+    foreign: usize,
+}
 
 /// A picture, as it was before anything happened to it.
 struct Photo {
@@ -129,64 +147,86 @@ impl Photo {
         left.collect()
     }
 
-    /// Which units `artifact` has as this picture has them, and how many it has of
-    /// something else. What a decoder puts where nothing was is no picture. `None`
-    /// when it is an image of another size, as the thumbnail of this one is, or too
-    /// little of one to show anything.
-    fn compare(&self, artifact: &Collected) -> Option<(Vec<bool>, usize)> {
-        /// How far two decodes of the same data may differ.
-        const TOLERANCE: i32 = 2;
+    /// What `artifact` shows of this picture. `None` when it is an image of another size,
+    /// as the thumbnail of this one is, or too little of one to show anything.
+    fn compare(&self, artifact: &Collected) -> Option<Shown> {
         /// How far off the levels are at the most that a thumbnail tells. Of 859
         /// photographs that real cameras took, one was off by more.
         const TOLD: i32 = 6;
-        /// By how much they are off by different amounts within one unit, because each of
-        /// its three colours is rounded.
-        const ROUNDED: i32 = 6;
-        /// The colours at the edge of a unit depend on the one next to it.
-        const EDGE: u32 = 2;
 
         let picture = decode_rgba(artifact.finding.format, &artifact.bytes)?;
         let size = |picture: &PixelImage| (picture.width(), picture.height());
         if size(&picture) != size(&self.pixels) {
             return None;
         }
-        let told = match artifact.finding.confidence {
-            Confidence::Rebuilt => TOLD,
-            _ => 0,
-        };
-        let mut foreign = 0;
+        let is_rebuilt = artifact.finding.confidence == Confidence::Rebuilt;
+        let told = if is_rebuilt { TOLD } else { 0 };
         let count = u32::try_from(self.unit_count()).expect("a small picture");
-        let same = (0..count).map(|index| {
-            let (columns, rows) = self.unit;
-            let (left, top) = (index % self.across * columns, index / self.across * rows);
-            let inside = |edge, size| edge + EDGE..edge + size - EDGE;
-            let places = inside(top, rows)
-                .flat_map(|row| inside(left, columns).map(move |column| (row, column)))
-                .map(|(row, column)| (row * picture.width() + column) as usize * 4);
-            let places: Vec<usize> = places.collect();
-            let is_same = (0..4).all(|channel| {
-                let value = |of: &PixelImage, at: usize| i32::from(of.rgba()[at + channel]);
-                let pairs =
-                    || (places.iter()).map(|at| (value(&self.pixels, *at), value(&picture, *at)));
-                // Nothing is brighter than white, so at both ends of the scale it does
-                // not show how far a level is off.
-                let shows = |value: i32| (1..255).contains(&value);
-                let off = pairs().filter(|(was, is)| shows(*was) && shows(*is));
-                let off = off.map(|(was, is)| is - was);
-                let spread = off.clone().max().zip(off.min());
-                let is_near = |(was, is): (i32, i32)| (is - was).abs() <= told + TOLERANCE;
-                spread.is_none_or(|(most, least)| most - least <= ROUNDED) && pairs().all(is_near)
-            });
-            let first = &picture.rgba()[places[0]..][..4];
-            let is_blank = places.iter().all(|at| {
-                let own = picture.rgba()[*at..].iter().zip(first);
-                own.into_iter()
-                    .all(|(own, first)| i32::from(own.abs_diff(*first)) <= TOLERANCE)
-            });
-            foreign += usize::from(!is_same && !is_blank);
-            is_same
+        let mut shown = Shown::default();
+        for index in 0..count {
+            let is_own = self.is_shown(index, &picture, index, told);
+            shown.own.push(is_own);
+            if is_own || self.is_blank(&picture, index) {
+                continue;
+            }
+            let rows = [index.checked_sub(self.across), Some(index + self.across)];
+            let mut rows = rows.into_iter().flatten().filter(|own| *own < count);
+            if is_rebuilt && rows.any(|own| self.is_shown(own, &picture, index, told)) {
+                shown.beside += 1;
+            } else {
+                shown.foreign += 1;
+            }
+        }
+        Some(shown)
+    }
+
+    /// Whether unit `index` of `picture`, whose levels can be off by what is `told`, shows
+    /// what unit `own` of this one does.
+    fn is_shown(&self, own: u32, picture: &PixelImage, index: u32, told: i32) -> bool {
+        /// By how much the levels are off by different amounts within one unit, because
+        /// each of its three colours is rounded.
+        const ROUNDED: i32 = 6;
+
+        (0..4).all(|channel| {
+            let value = |of: &PixelImage, at: usize| i32::from(of.rgba()[at + channel]);
+            let pairs = || {
+                let pairs = self.inside(own).zip(self.inside(index));
+                pairs.map(|(own, at)| (value(&self.pixels, own), value(picture, at)))
+            };
+            // Nothing is brighter than white, so at both ends of the scale it does not show
+            // how far a level is off.
+            let shows = |value: i32| (1..255).contains(&value);
+            let off = pairs().filter(|(was, is)| shows(*was) && shows(*is));
+            let off = off.map(|(was, is)| is - was);
+            let spread = off.clone().max().zip(off.min());
+            let is_near = |(was, is): (i32, i32)| (is - was).abs() <= told + TOLERANCE;
+            spread.is_none_or(|(most, least)| most - least <= ROUNDED) && pairs().all(is_near)
+        })
+    }
+
+    /// Whether unit `index` of `picture` has one colour alone.
+    fn is_blank(&self, picture: &PixelImage, index: u32) -> bool {
+        let mut pixels = self.inside(index).map(|at| &picture.rgba()[at..at + 4]);
+        let first = pixels.next().expect("a unit has pixels");
+        pixels.all(|pixel| {
+            let mut pairs = pixel.iter().zip(first);
+            pairs.all(|(own, first)| i32::from(own.abs_diff(*first)) <= TOLERANCE)
+        })
+    }
+
+    /// Where the pixels of unit `index` lie in a picture of this size. Those at its edge
+    /// are left out, whose colours depend on the unit next to it.
+    fn inside(&self, index: u32) -> impl Iterator<Item = usize> + Clone + use<> {
+        const EDGE: u32 = 2;
+
+        let ((columns, rows), width) = (self.unit, self.pixels.width());
+        let (left, top) = (index % self.across * columns, index / self.across * rows);
+        let inside = |edge, size| edge + EDGE..edge + size - EDGE;
+        let places = inside(top, rows).flat_map(move |row| {
+            let columns = inside(left, columns);
+            columns.map(move |column| (row, column))
         });
-        Some((same.collect(), foreign))
+        places.map(move |(row, column)| (row * width + column) as usize * 4)
     }
 }
 
@@ -454,10 +494,11 @@ struct Outcome {
     whole_left: usize,
     whole: usize,
     named: usize,
-    /// Units that are left, those that came back, and those of a picture that
-    /// are not its own.
+    /// Units that are left, those that came back, those that did a row too high or too low,
+    /// and those of a picture that are not its own.
     units_left: usize,
     units: usize,
+    beside: usize,
     foreign: usize,
     /// Files of today that are said to be lost, and images with the name of a
     /// file that was somewhere else.
@@ -532,8 +573,10 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
             .iter()
             .find(|photo| photo.bytes.starts_with(&file.content))
         {
-            let foreign = theirs.filter_map(|artifact| Some(photo.compare(artifact)?.1));
-            outcome.foreign += foreign.sum::<usize>();
+            for shown in theirs.filter_map(|artifact| photo.compare(artifact)) {
+                outcome.beside += shown.beside;
+                outcome.foreign += shown.foreign;
+            }
         }
     }
     for (photo, plan) in album.iter().zip(&plans) {
@@ -548,13 +591,14 @@ fn live(history: &History, album: &[Photo], others: &[Photo]) -> Outcome {
             if !has(plan, at) || today.iter().any(|file| has(file, at)) {
                 continue;
             }
-            let Some((same, foreign)) = photo.compare(artifact) else {
+            let Some(shown) = photo.compare(artifact) else {
                 continue;
             };
-            outcome.foreign += foreign;
+            outcome.beside += shown.beside;
+            outcome.foreign += shown.foreign;
             back.iter_mut()
-                .zip(same)
-                .for_each(|(back, same)| *back |= same);
+                .zip(shown.own)
+                .for_each(|(back, own)| *back |= own);
             if artifact.bytes == photo.bytes {
                 whole = Some(artifact);
             }
@@ -628,11 +672,12 @@ fn written_into(written: &Written, album: &[Photo], others: &[Vec<u8>]) -> (usiz
         let mut its = artifacts
             .iter()
             .filter(|artifact| artifact.finding.start().get() == *start as u64);
-        let back = its.find_map(|artifact| photo.compare(artifact));
-        let (back, wrong) = back.unwrap_or_default();
+        let shown = its.find_map(|artifact| photo.compare(artifact));
+        let shown = shown.unwrap_or_default();
         units_left += left.iter().filter(|is| **is).count();
-        units += back.iter().filter(|is| **is).count();
-        foreign += wrong;
+        units += shown.own.iter().filter(|is| **is).count();
+        // One hole leaves nothing with one on either side.
+        foreign += shown.foreign + shown.beside;
     }
     (units * 100 / units_left, foreign)
 }
@@ -715,14 +760,14 @@ fn histories() -> [History; 18] {
             Ntfs,
             Ntfs,
             (10, MIB / 16),
-            [11, 11, 91],
+            [11, 11, 94],
         ),
         history(
             "NTFS twice, 25% in 64 KiB",
             Ntfs,
             Ntfs,
             (25, MIB / 16),
-            [3, 3, 51],
+            [3, 3, 59],
         ),
         history(
             "ext4, NTFS, 25% in 256 KiB",
@@ -736,7 +781,7 @@ fn histories() -> [History; 18] {
             Fat32,
             Ntfs,
             (5, MIB / 16),
-            [11, 0, 84],
+            [11, 0, 92],
         ),
         history(
             "exFAT, ext4, 10% in 64 KiB",
@@ -758,20 +803,30 @@ fn what_is_left_of_an_album_after_a_format() {
     });
 
     println!(
-        "{:<28} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>8}",
-        "history", "whole", "back", "named", "% left", "% back", "foreign", "accused", "misnamed"
+        "{:<28} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}",
+        "history",
+        "whole",
+        "back",
+        "named",
+        "% left",
+        "% back",
+        "beside",
+        "foreign",
+        "accused",
+        "misnamed"
     );
     for (history, outcome) in histories.iter().zip(&outcomes) {
         let units: usize = album.iter().map(Photo::unit_count).sum();
         let percent = |part: usize, of: usize| part * 100 / of.max(1);
         println!(
-            "{:<28} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>8}",
+            "{:<28} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}",
             history.name,
             outcome.whole_left,
             outcome.whole,
             outcome.named,
             percent(outcome.units_left, units),
             percent(outcome.units, outcome.units_left),
+            outcome.beside,
             outcome.foreign,
             outcome.accused,
             outcome.misnamed,
@@ -779,6 +834,8 @@ fn what_is_left_of_an_album_after_a_format() {
     }
     for (history, outcome) in histories.iter().zip(&outcomes) {
         assert_eq!(outcome.foreign, 0, "{}: {outcome:?}", history.name);
+        let is_beside = outcome.beside * 100 > outcome.units_left * MOST_BESIDE;
+        assert!(!is_beside, "{}: {outcome:?}", history.name);
         assert_eq!(outcome.accused, 0, "{}: {outcome:?}", history.name);
         assert_eq!(outcome.misnamed, 0, "{}: {outcome:?}", history.name);
         let back = [

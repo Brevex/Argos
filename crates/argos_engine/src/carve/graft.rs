@@ -25,30 +25,25 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
 use super::compose::{Entered, Units, compose};
-use super::entropy::{DcValues, Header, LEVELS, MIDDLE_LEVEL};
-use super::evidence::{Look, count, mean, real};
+use super::entropy::{DcValues, Header, LEVELS};
+use super::evidence::{Look, count, real};
 use super::join::{self, Photograph};
+use super::piece::{
+    APART, Border, MOST_ASKED, WINDOW, across_of, from_the_end, shown_in, values_of,
+};
 use super::raster::Raster;
 use super::reassemble::{Assembled, Cost, Grids};
-use super::rebuild::Border;
 use super::strands::Stray;
-use super::{Bytes, SECTOR_BYTES, Scratch, Verdict, jpeg};
+use super::{Bytes, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Lent, MediumError, Rest, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is
 /// read (`A-BOUNDED-ALLOC`). Those of a camera have less than one kilobyte.
 const MAX_HEADER_BYTES: usize = 1 << 16;
 
-/// Bytes of a stray that are read at a time, its last ones. No piece of a photograph
-/// is longer.
-const READ_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Most units of a piece, as many as a photograph of 16 megapixels has. A longer one is
 /// shown in parts.
 const MAX_UNITS: usize = 1 << 16;
-
-/// Units that are asked at the most how wide their picture is.
-const MOST_ASKED: usize = 1 << 15;
 
 /// Pixel columns that the picture of a piece has at the least. Smaller ones are those of
 /// web pages and thumbnails, and a part of one shows nothing.
@@ -447,8 +442,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         /// whole ones.
         const WIDEST_UNIT: u32 = 32;
 
-        let Range { mut start, mut end } = stray.range.into();
-        let mut is_end = stray.is_end;
+        let Range { mut start, end } = stray.range.into();
         let mut grafts = Vec::new();
         let front = self.front(start);
         let cut = front.as_ref().filter(|front| !front.is_whole);
@@ -456,20 +450,19 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             start = own.range.end_saturating().get();
             grafts.push(own);
         }
-        while !is_stopped() {
-            // What the decoder got to in front of a fault is something else's from the last
-            // end of a cluster on.
-            if !is_end {
-                end = self.grids.floor(end);
-            }
-            let Some((begins, graft)) = self.last(start, end, is_end) else {
-                break;
-            };
-            grafts.extend(graft);
-            is_end = false;
-            // Nothing is looked at twice.
-            end = begins.min(end - 1);
-        }
+        let read = |search: &mut Self, range| {
+            let is_wanted = !is_stopped();
+            is_wanted.then(|| search.read(range)).flatten()
+        };
+        let (range, is_end, grids) = (start..end, stray.is_end, self.grids);
+        grafts.extend(from_the_end(
+            self,
+            range,
+            is_end,
+            grids,
+            read,
+            Self::last_of,
+        ));
         // Behind a header that is whole lies the picture of an image of which it is known
         // where it begins, and why nobody has it.
         let is_of = |front: &Front| {
@@ -579,22 +572,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.is_image(&own, &bytes).then_some(own)
     }
 
-    /// Where the last piece of the data between `start` and `end` begins, and that piece
-    /// when it shows enough. When nothing says what the last of the data is, it is where
-    /// that begins. `None` when there is none.
-    fn last(&mut self, start: u64, end: u64, is_end: bool) -> Option<(u64, Option<Graft>)> {
-        let start = start.max(end.saturating_sub(READ_BYTES));
-        let bytes = self.read(start..end)?;
-        let written = last_written(&bytes, start);
-        if written.end < bytes.len() {
-            return Some((start + written.end as u64, None));
-        }
-        let (start, bytes) = (start + written.start as u64, &bytes[written]);
-        Some(self.last_of(start, bytes, is_end).unwrap_or((start, None)))
-    }
-
-    /// The same of `bytes`, which lie at `start` of the medium. `None` when they are no data
-    /// of an image.
+    /// Where the last piece of `bytes` begins, which lie at `start` of the medium, and that
+    /// piece when it shows enough. When nothing says what the last of them is, it is where
+    /// that begins. `None` when they are no data of an image.
     fn last_of(&mut self, start: u64, bytes: &[u8], is_end: bool) -> Option<(u64, Option<Graft>)> {
         let any = self.lenders.first()?.header(self.scratch)?;
         let mut enter = |at| Entered::up_to_the_end(&any, start, bytes, at, is_end, self.scratch);
@@ -630,13 +610,15 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let (first, sure) = (start.saturating_sub(NEAR), (start + NEAR).min(end));
         entered.units.cut(first);
         let drawn = self.drawn(&mut entered, seen, sure - first)?;
-        let borders = Border::all(&drawn.photograph, &entered, &drawn.raster, drawn.end)?;
-        let at = Border::begin(&borders)?;
-        // Behind a border the first units are garbled, until the decoder is in step.
-        let header = drawn.photograph.header();
-        let Entered { start, bytes, .. } = entered;
-        let mut piece = Entered::up_to_the_end(header, start, bytes, at, is_end, self.scratch)?;
-        let begins = start.saturating_add(at as u64).min(piece.begins_at()?);
+        let Drawn {
+            photograph,
+            raster,
+            end,
+            ..
+        } = &drawn;
+        let borders = Border::all(photograph, &entered, raster, *end)?;
+        let header = photograph.header();
+        let (begins, mut piece) = Border::cut(&borders, header, &entered, is_end, self.scratch)?;
         // A plain bar goes on in rows of any width, and shows nothing.
         let across = seen.across;
         let is_one = across_of(&piece.units.looks, across + 1) == Some(across);
@@ -804,9 +786,8 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         } else {
             // The piece can begin in front of what was drawn, so its first unit is counted
             // from the end, but for whole rows.
-            let seams = (drawn.raster).seams(drawn.end.saturating_sub(units)..drawn.end);
-            let shown = drawn.end + units * (across - 1);
-            let tells = |first: usize| seams[(shown + across - first % across - 1) % across];
+            let columns = drawn.raster.columns(units, drawn.end);
+            let tells = |first: usize| columns[first % across];
             // Of those that say the same it takes the last, and the first is what is asked for.
             let firsts = firsts.rev();
             firsts.max_by(|one, other| tells(*one).total_cmp(&tells(*other)))?
@@ -893,28 +874,6 @@ impl<R: Seek> Seek for Headed<'_, R> {
     }
 }
 
-/// The last of `bytes`, which lie at `start` of the medium, that have no sector of zeroes
-/// among them. A decoder goes on through one, but no image has it in its data.
-fn last_written(bytes: &[u8], start: u64) -> Range<usize> {
-    let into = usize::try_from(start % SECTOR_BYTES as u64).unwrap_or(0);
-    let first = (SECTOR_BYTES - into) % SECTOR_BYTES;
-    let sectors = bytes.get(first..).unwrap_or_default();
-    let (sectors, rest) = sectors.as_chunks::<SECTOR_BYTES>();
-    let is_written = |sector: &[u8; SECTOR_BYTES]| sector.iter().any(|byte| *byte != 0);
-    let end = |sectors: usize| first + sectors * SECTOR_BYTES;
-    let (last, behind) = if rest.iter().any(|byte| *byte != 0) {
-        (sectors.len(), bytes.len())
-    } else {
-        let last = sectors.iter().rposition(is_written);
-        let last = last.map_or(0, |last| last + 1);
-        (last, end(last))
-    };
-    let blank = sectors[..last]
-        .iter()
-        .rposition(|sector| !is_written(sector));
-    blank.map_or(0, |blank| end(blank + 1))..behind.min(bytes.len())
-}
-
 /// The units of a picture that data can begin with whose first one is `unit` by what the
 /// data says of it, for each column of units the first that it can be.
 ///
@@ -932,175 +891,6 @@ fn first_units(
     };
     // As many as there are columns come to each that any comes to.
     (0..across).map(move |turn| first + turn * round)
-}
-
-/// The DC values from which `units` go on as a picture that is neither darker than black nor
-/// brighter than white. The first of them that cannot be of one picture with the others are
-/// left out.
-///
-/// Its brightness is the middle of what leaves it so, and its colours are none on the whole.
-/// Behind a restart marker the data says it itself.
-fn values_of(header: &Header, units: &mut Units) -> Option<DcValues> {
-    if header.restart_interval() > 0 {
-        return Some(DcValues::default());
-    }
-    let (unfit, room) = header.room(&units.spreads)?;
-    units.cut(unfit);
-    let levels: Vec<_> = units.looks.iter().map(|look| look.level).collect();
-    let (level, steps) = (mean(&levels)?, header.steps());
-    let mut values = units.first().values();
-    for (component, (least, most)) in room.into_iter().enumerate() {
-        let raised = if component == 0 {
-            least.midpoint(most)
-        } else if steps[component] > 0.0 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a few thousand steps at the most"
-            )]
-            let raised = ((MIDDLE_LEVEL - level[component]) / steps[component]).round() as i32;
-            raised.clamp(least, most)
-        } else {
-            0
-        };
-        values[component] = values[component].wrapping_add(raised);
-    }
-    Some(values)
-}
-
-/// How many units a row of the picture has that the last of `looks` show: `most` at the
-/// most. `None` when nothing says it.
-///
-/// The first line of a unit goes on from the last line of the one above it, and that is as
-/// many units before. With any other width it goes on from it no better than it does from
-/// its own unit.
-///
-/// The last twentieth of a photograph said it right for all of 94 cameras, and with the
-/// quantizers of another one in all of 264 cases.
-fn across_of(looks: &[Look], most: usize) -> Option<usize> {
-    /// Units that are asked, at first and at the most. They double in between.
-    const FIRST: usize = 512;
-    const MOST: usize = MOST_ASKED;
-    /// The narrowest picture, and how much more than any other width the right one tells.
-    const LEAST_ACROSS: usize = 8;
-    const MARGIN: f32 = 20.0;
-
-    let lines = Lines::of(&looks[looks.len().saturating_sub(MOST)..]);
-    let mut asked = FIRST;
-    loop {
-        let windows = (asked / WINDOW).min(lines.own.len());
-        let (mut best, mut second) = ((0.0, None), 0.0);
-        for across in LEAST_ACROSS..=most.min(windows * WINDOW / 2) {
-            // Data that is of no such picture tells against every width.
-            let tells = lines.tell_of(across).take(windows);
-            let tells: f32 = tells.map(|told| told.max(0.0)).sum();
-            if tells > best.0 {
-                second = best.0;
-                best = (tells, Some(across));
-            } else if tells > second {
-                second = tells;
-            }
-        }
-        if best.0 >= second + MARGIN {
-            return best.1;
-        }
-        if windows * WINDOW < asked || asked >= MOST {
-            return None;
-        }
-        asked *= 2;
-    }
-}
-
-/// Which of `looks` show a picture with `across` units in a row, the last ones that do, and
-/// how much they tell for it.
-///
-/// Data of another width, or that was written with other tables, tells against it wherever
-/// it has any detail.
-fn shown_in(looks: &[Look], across: usize) -> (Range<usize>, f32) {
-    /// How much a window of a picture tells against its width at the most, on the whole.
-    const ORDINARY: f32 = 16.0;
-    /// How much has to tell against it for the picture to end: what a row of others does.
-    const ENOUGH: f32 = 100.0;
-
-    let lines = Lines::of(looks);
-    let (mut sum, mut from) = (0.0_f32, 0);
-    let (mut most, mut windows) = (0.0, 0..0);
-    for (window, told) in lines.tell_of(across).enumerate() {
-        if sum <= 0.0 {
-            (sum, from) = (0.0, window);
-        }
-        sum += told + ORDINARY;
-        if sum > most {
-            (most, windows) = (sum, from..window + 1);
-        } else if most > ENOUGH && sum < most - ENOUGH {
-            break;
-        }
-    }
-    // The first row has none above it to be held against.
-    let last = looks.len() - windows.start * WINDOW;
-    let first = looks.len() - windows.end * WINDOW;
-    let is_first = windows.end == lines.tell_of(across).count();
-    let shown = if is_first { 0 } else { first }..last;
-    (shown, most)
-}
-
-/// Units whose lines are compared together.
-const WINDOW: usize = 32;
-
-/// How far apart two lines are that touch, as a logarithm.
-const APART: f32 = 9.0;
-
-/// The lines at which units touch those above and below them, each in two halves.
-struct Lines {
-    upper: Vec<[f32; 2]>,
-    lower: Vec<[f32; 2]>,
-    /// For each window, from the last one on, how far the first lines of its units are from
-    /// the levels of these.
-    own: Vec<f32>,
-}
-
-impl Lines {
-    fn of(looks: &[Look]) -> Self {
-        let upper = looks.iter().map(|look| look.edges.upper.halves);
-        let upper: Vec<[f32; 2]> = upper.collect();
-        let levels: Vec<[f32; 2]> = looks.iter().map(|look| [look.level[0]; 2]).collect();
-        let windows = upper.rchunks_exact(WINDOW);
-        Self {
-            own: windows
-                .zip(levels.rchunks_exact(WINDOW))
-                .map(|(upper, own)| apart(upper, own))
-                .collect(),
-            lower: looks.iter().map(|look| look.edges.lower.halves).collect(),
-            upper,
-        }
-    }
-
-    /// How much each window tells for a picture with `across` units in a row, from the last
-    /// one on: by how much better the first line of a unit goes on from the unit so many
-    /// before it than from the level of its own.
-    fn tell_of(&self, across: usize) -> impl Iterator<Item = f32> {
-        let above = &self.lower[..self.lower.len().saturating_sub(across)];
-        let windows = self.upper.rchunks_exact(WINDOW);
-        let windows = windows.zip(above.rchunks_exact(WINDOW)).zip(&self.own);
-        windows.map(|((upper, above), own)| 0.5 * (own - apart(upper, above)))
-    }
-}
-
-/// How far each of `lines`, those of a window, is from the one of `others` at the same place,
-/// all together: the logarithms of a distribution that has some far off.
-fn apart(lines: &[[f32; 2]], others: &[[f32; 2]]) -> f32 {
-    /// What a distance that is larger is taken for, so that a product of eight is a number.
-    const FURTHEST: f32 = 1.0e4;
-
-    // One logarithm of a product takes the time of many products.
-    let mut products = [1.0_f32; 8];
-    for (lines, others) in lines.chunks(4).zip(others.chunks(4)) {
-        let pairs = lines.as_flattened().iter().zip(others.as_flattened());
-        for (product, (line, other)) in products.iter_mut().zip(pairs) {
-            let off = line - other;
-            *product *= 1.0 + (off * off / APART).min(FURTHEST);
-        }
-    }
-    products.iter().map(|product| product.ln()).sum()
 }
 
 /// How far the lines are apart where the units of `looks` touch those above them, as a part of

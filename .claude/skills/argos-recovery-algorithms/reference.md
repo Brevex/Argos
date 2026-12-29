@@ -1256,18 +1256,17 @@ the beginning that is there, and none has less than 97%.
 
 ## Spec: a photograph with a part gone
 
-Of a photograph whose middle was written over, the beginning says what it is and the end is still its
-data. Both go into one file, with grey for what is gone.
+Of a photograph of which some was written over, the beginning says what it is and the rest is still its
+data. All of it goes into one file, with grey for what is gone.
 
 1. **The units of the end are counted from the last one back.** The header states how many there are, so
    each unit of the end has its place in the picture, whatever became of those in between. The index says
    where on the medium an image of the coding ends, and how many units lie in front of that.
 2. **Which end it is** is for two things to say that know nothing of each other.
    - **The bytes.** The rows above what is gone and those below it say how many bytes a unit takes there.
-     Between the two parts lie as many as the missing units take, within `MOST_EXCESS` and
-     `LEAST_EXCESS`. The end of the next file lies behind all of that one as well. Of 22,236 holes these
-     limits refuse 63. Of 7,054 with the end of a neighbour of the same size behind them they let none
-     pass.
+     Between the two parts lie as many as the missing units take, within `MOST_EXCESS` and `LEAST_EXCESS`.
+     The end of the next file lies behind all of that one as well. Of 22,236 holes these limits refuse 63.
+     Of 7,054 with the end of a neighbour of the same size behind them they let none pass.
    - **The thumbnail.** The evidence is asked from the last unit back, where the row below foretells a
      window as the row above does elsewhere. It has to tell `LEAST_TOLD`, and more by the square of how
      far the bytes are from what is expected.
@@ -1276,8 +1275,8 @@ data. Both go into one file, with grey for what is gone.
      white, because the end of any dark picture looks like that of another.
    - Another shot of the scene shows the same as the photograph does, and only the bytes refuse its end.
      The ends are asked in the order of how well their bytes fit, and the first that passes is taken. Of
-     several photographs that come to one end, the one has it from which least is gone, and the others look
-     again.
+     several photographs that come to one end, the one has it from which least is gone, and the others
+     look again.
    - **The beginning says how the thumbnail lies over the picture.** When it does not, the end has to, as
      the photograph stands.
    - A beginning of less than two rows is not believed but for its header: only a fault says there that
@@ -1303,20 +1302,65 @@ data. Both go into one file, with grey for what is gone.
    - Data that decodes from further than `ENTERED` behind the end of a cluster on began as something else.
      Up to the next end it counts only when the picture goes on there.
    - Clusters of two volumes can end a sector apart, and nothing tells two such ends from each other. Of
-     those within `ENTERED` the last is taken.
+     those within `ENTERED` data begins at the last, and what lies in front of a hole ends at the first.
 4. **How bright it is.** The data says by how much each block is brighter than the one before it, and that
    one is gone. So all levels are off by the same, and the thumbnail says by how much: the median over all
    windows. No block of a picture leaves what lies between black and white, which can move them further.
    Units at the beginning for which that leaves no room are garbled, and left out. Behind a restart marker
    the levels are the photograph's own, so a thumbnail that is off by more than `MOST_OFF` is of another.
-5. **When less than a row is gone** the rows above and below touch, and are asked as at a join (`TORN`).
-   The end of another shot can have so many units that hardly any seem to be missing.
-6. **The file** has the header and the data as the medium has them, bit by bit. What is gone is written as
-   the shortest codes there are for grey, and the last of these leads up to the level of the end. The data
-   behind that begins at any bit, so its bytes are others than those of the medium. The manifest says from
-   which bits they were made (`rests`), and which rows show nothing (`missing_rows`). The file has to be a
-   whole image like any other, and to open in the decoder that draws it, which asks more of a header than
-   the data does.
+5. **Where less than a row is gone the two sides touch**, and no thumbnail is needed. A row of a large
+   photograph takes 16 to 50 KB, so this is so behind a bad sector and behind a small file.
+   - With each number of units up to a row, other units of the last row above the hole lie over the first
+     ones below it. The lines at which they touch tell for a number by how much nearer they are to each
+     other than the line below is to the level of its own unit, with the brightness of the second part
+     taken so that half of them are above and half below. They are summed as in "a piece without a
+     header", 4, and the bytes of the hole are added (6).
+   - The lines have to tell `LEAST`, and all together `LEAD` more than any other number, also one of more
+     than a row, of which only the bytes tell. Of 1,544 holes 1,414 are told to the unit, three by up to
+     two units off, and three by more. The rest is not told: in a plain sky every number is as good.
+   - So the parts are a **chain**: from the beginning each goes on from the one in front of it, up to
+     where the lines say nothing. An image ends only with the last unit, so for one that does only one
+     number is open.
+   - The pixels are asked at the end as at a join (`TORN`), here as behind any hole of less than a row.
+     The end of another shot can have so many units that hardly any seem to be missing.
+6. **What lies between two holes** is counted from neither side.
+   - The pieces are taken out of the leftovers as those without a header are, 3 to 5, but as wide as the
+     photograph. One of less than `LEAST_ROWS` says too little.
+   - **Data of another photograph in one of them would get into this one.** So a piece begins behind the
+     last end of a cluster at which the row above tells less than 4 for the one below it, also where the
+     pixels say nothing because both are plain. It told less at 175 of 177 borders between the data of two
+     photographs, and at one of 1,600 ends of clusters within one.
+   - A photograph as wide that was written with finer steps has the same rows, and more contrast than
+     there is between black and white. Where a piece does, and the row above says that it goes on in front
+     of that, all of it is such a one, back to where this row tells less than 4.
+   - Pieces that touch (5) have one place together. When the last of them touches the end, that counts it.
+     When an image ends with it they are the end of the photograph, and are asked for in that place alone.
+   - **The column** in which one begins is where the left side of the picture meets the right one, and
+     what a restart marker leaves. The thumbnail shows it to a unit or two.
+   - **The row** is for the thumbnail and the bytes to say. The thumbnail is held against the piece in
+     bands of `HEIGHT` rows, each as bright as it likes. The logarithm of how many bytes a unit of the
+     hole has against those around it follows Student's t with four degrees of freedom. Of 2,007 holes
+     half are off by 1.6% where both sides take as many, and by 17.5% where one takes half as many again.
+   - **How the thumbnail lies.** Cameras make it from more or less than the picture. It is off by a part
+     of one of its pixels in the middle, and by up to three rows at the top or the bottom, in one of a
+     hundred by more than six. It lies up to two units too far to one side. So all ways are asked in which
+     it can lie, in steps of a quarter of a row, and in each every piece gets its best place behind the
+     one in front of it. The parts whose place is known say it with them.
+   - The thumbnail has to tell `LEAST_TOLD` for it at the best place, like for an end, which has only one.
+     It has to tell more by the logarithm of how many places are compared, because one of many tells more
+     by chance. On the same disks up to 0.8% of the units were in a wrong place without that, and up to
+     0.2% with it.
+   - A piece has a place when that is likelier than all others together, with none among them. None is as
+     likely as something that speaks by `NO_PLACE` against the best. What has none may still be the
+     photograph's, so its units may count for the hole that it lies in.
+   - It is as bright as the thumbnail that lies so, and the chain goes on from the last one that has a
+     place. Parts of which the pixels say that they are not of one picture are left out.
+7. **The file** has the header and the data as the medium has them, bit by bit. What is gone is written as
+   the shortest codes there are for grey, and the last of these leads up to the level of what comes next.
+   The data behind that begins at any bit, so its bytes are others than those of the medium. The manifest
+   says from which bits they were made (`rests`), and which rows show nothing (`missing_rows`). The file
+   has to be a whole image like any other, and to open in the decoder that draws it, which asks more of a
+   header than the data does.
 
 Its tier is `Rebuilt`. A photograph that a file system named keeps its name and its dates.
 
@@ -1327,22 +1371,33 @@ and then a tenth of it 64 KiB at a time.
 
 | What became of the photographs | Still there | Of that in front of the first hole | Of that back |
 | --- | --- | --- | --- |
-| one hole, of 64 KiB up to two thirds of the file | 76% | 52% | 97% |
-| a second life of the volume | 55% | 41% | 58% |
-| a quarter of the medium written over, 64 KiB at a time | 75% | 30% | 44% |
+| one hole, of 64 KiB up to two thirds of the file | 76% | 51% | 97% |
+| a second life of the volume | 56% | 43% | 72% |
+| a quarter of the medium written over, 64 KiB at a time | 75% | 30% | 75% |
 
-- None of 1,773 rebuilt photographs has a unit of another one, and none has garbled ones. The brightness
-  is off by one level of 255 at the most in 1,583 of them, and by nine in the worst.
-- Of 6,104 photographs with nothing but the ends of others behind them none got one of these. Of 1,280
-  among them that was the end of another shot of the same scene.
+- With three sectors of each that do not read 97% of what is left comes back, and with eight 95 to 96%. Of
+  photographs without a thumbnail that is 82 and 66%.
+- Of what lies between two holes and has two rows, 81 to 89% are in their place to the unit, and 3 to 10%
+  are a row too high or too low. Up to 0.6% are further off, and the rest has no place.
+- The brightness is off by one level of 255 at the most in 1,734 of 1,982 rebuilt photographs, and by 14
+  in the worst.
+- One of the 1,982 has units of another photograph, which is another shot of its scene.
+- Of 6,104 photographs with nothing but the ends of others behind them one got such an end. Of 1,280 among
+  them that was the end of another shot of the same scene.
 
-**What gets no place in the picture.** What lies between two holes: only the beginning and the last part
-have one. The end of a photograph that has no thumbnail, or one that shows something else, or that shows
-as little as a plain wall does. These are shown by themselves ("a piece without a header").
+**What gets no place in the picture.** What lies behind a hole of a row or more when the photograph has no
+thumbnail, or one that shows something else, or that shows as little as a plain wall does. A piece of less
+than two rows between two holes, at which the chain ends as well. What is large enough of these is shown
+by itself ("a piece without a header").
 
-**What cannot be told.** Data of another photograph in the hole that has exactly as many units as are
-missing. That was so of one in a thousand holes that held data of the same coding. The validation takes
-the photograph for whole, and its pixels say that it is torn.
+**What cannot be told.**
+
+- Data of another photograph in the hole that has exactly as many units as are missing. That was so of one
+  in a thousand holes that held data of the same coding. The validation takes the photograph for whole,
+  and its pixels say that it is torn.
+- Another shot of the scene in a hole of more than a row, when it lies in the same place of the picture.
+- A photograph as wide with finer steps whose plain parts look like those of this one. Of 684 disks made
+  to deceive in this way some of it got into the other photograph on five.
 
 ## Spec: a piece without a header
 
@@ -1372,8 +1427,8 @@ the piece is.
    - When no picture opens with it because it is damaged, the data is a piece like any other.
 3. **The last piece of the data is taken first**, and then those in front of it. The data of one
    photograph goes on into that of another without a fault. A sector of zeroes ends a piece. So does the
-   last end of a cluster in front of a fault, because what the decoder got to behind that is something
-   else's.
+   last end of a cluster in front of the byte at which the data breaks, because what the decoder got to
+   behind that is something else's. Of two ends that lie a sector apart it is the first.
 4. **How wide the picture is.** The first line of a unit goes on from the last line of the one above it.
    - Each width is asked from the last unit back, `WINDOW` units at a time: how much better that line fits
      the unit so many before than the level of its own unit. The logarithm of a Cauchy distribution lets
@@ -1477,8 +1532,9 @@ proves that join by itself, so the pieces are found one after the other and noth
   (`A-CONFIDENCE-HONEST`).
 - **The last two are no files that the medium ever held.** Every tier above them reports bytes that lay
   on the medium in the order reported.
-  - A `Rebuilt` photograph has grey in place of what is gone, and how bright its end is was read off
-    its thumbnail. Its header is its own, or the end of that is, and all of its data once lay behind it.
+  - A `Rebuilt` photograph has grey in place of what is gone. How bright it is behind that was read off its
+    thumbnail or off the part in front, and in which row a part between two holes belongs off the
+    thumbnail. Its header is its own, or the end of that is, and all of its data once lay behind it.
   - A `Grafted` piece has medium bytes behind a header this tool supplied, with a size that it read off the
     data. The pixels are evidence and the container is not. So it is the floor.
 - Merge: findings of all stages are compared by the bytes of the medium they hold, then by content

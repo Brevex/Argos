@@ -121,14 +121,25 @@ impl Raster {
         speaks
     }
 
+    /// How much the pixels speak for each column of units to be the one that the first of
+    /// the last `units` in front of `end` belongs in.
+    ///
+    /// A picture that is drawn with its rows cut at the wrong unit goes on across the edges
+    /// of the drawing, and not at its own.
+    pub(super) fn columns(&self, units: usize, end: usize) -> Vec<f32> {
+        let seams = self.seams(end.saturating_sub(units)..end);
+        // The column that it was drawn in, but for whole rows.
+        let drawn = end + units * (self.across - 1);
+        let last = |first: usize| (drawn + self.across - first - 1) % self.across;
+        (0..self.across).map(|first| seams[last(first)]).collect()
+    }
+
     /// How much the pixels speak against going on from a unit to the one behind it, for
     /// each column of units in the rows that lie in `units` as a whole. The last unit
     /// of a row goes on with the first of the next.
     ///
-    /// It is the same as [`Raster::torn`] asks, of columns of pixels: a picture that is
-    /// drawn with its rows cut at the wrong unit goes on across the edges of the drawing,
-    /// and not at its own.
-    pub(super) fn seams(&self, units: Range<usize>) -> Vec<f32> {
+    /// It is the same as [`Raster::torn`] asks, of columns of pixels.
+    fn seams(&self, units: Range<usize>) -> Vec<f32> {
         /// Lines that are compared at a time.
         const LINES: usize = 32;
 
