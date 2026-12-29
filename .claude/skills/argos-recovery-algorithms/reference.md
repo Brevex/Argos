@@ -58,10 +58,14 @@ Says what a scan does with what its medium does not give.
   (`<image>.map`, and the name of the image with `.map` in place of its extension), or is named (`--map`).
   One that is there and cannot be read ends the scan before it begins, because the zeros would pass for
   what the disk held.
-- **What is damage.** A read of the sweep that fails is made again `RETRY_SPAN_BYTES` at a time. Each
-  stretch of what fails then is tried from both ends, a block of 4 KiB at a time, up to the first that
-  does not read. A disk made since about 2011 loses such a block at once. So a stretch costs two failed
-  reads more, however long it is. What still reads between two bad blocks of it is for a copy to find.
+- **What is damage.** A read of the sweep that fails is made again `RETRY_SPAN_BYTES` at a time, and what
+  fails then a block of 4 KiB at a time, because a disk made since about 2011 loses such a block at once.
+  Behind a block that fails the next one is tried, then the one two further, then the one four further.
+  From the first that reads it goes back to where the damage ends. So a stretch of `n` bad blocks costs
+  at most `log2(n) + 2` failed reads, each of which can take a disk seconds.
+- **What reads between two bad places is read**, unless it is shorter than the first of the two. With
+  eight bad sectors in each photograph of 96 cameras, 7 in 100 of the bytes that are left of them lie
+  between two that are near each other.
 - It is told of once and recorded as one range, however many chunks of the sweep it lies in. It counts as
   zeros there, and no stage asks the medium for it again. What lies in front of it and behind it is read
   by itself.

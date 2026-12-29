@@ -2941,21 +2941,25 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
     );
 }
 
-/// The clusters beside a bad sector are as good as any others, and a dead stretch
-/// that is wider than a chunk is one. Each read that fails can take a disk seconds.
+/// The clusters beside a bad sector are as good as any others, also between two of
+/// them, and a dead stretch that is wider than a chunk is one. Each read that fails
+/// can take a disk seconds.
 #[test]
 fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
     const BLOCK: u64 = carve::blocks::BLOCK_BYTES as u64;
     const SPAN: u64 = 64 * 1024;
     let mut noise = images::Noise::new(0x5EED_0BAD_5EC7_000B);
     let len = 24 * CHUNK;
-    for round in 0..60 {
+    for round in 0..120 {
         let chunk = CHUNK << noise.below(4);
+        // Anywhere on the medium, or a few blocks from each other.
+        let within = [len / 512, 1 + noise.below(600)][noise.below(2)];
+        let from = noise.below(len / 512 - within + 1);
         let bad: Vec<Range<u64>> = (0..=noise.below(5))
             .map(|_| {
                 let sectors = [1, 1, 1 + noise.below(200), 1 + noise.below(900)];
                 let sectors = sectors[noise.below(4)];
-                let first = noise.below(len / 512 - sectors);
+                let first = (from + noise.below(within)).min(len / 512 - sectors);
                 first as u64 * 512..(first + sectors) as u64 * 512
             })
             .collect();
@@ -3002,25 +3006,30 @@ fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
                 "{case}: {range:?}"
             );
             assert!(holds(&(range.end - BLOCK..range.end)), "{case}: {range:?}");
+            // What reads in it is shorter than what lies in front of that.
+            let mut readable = 0;
+            for block in (range.start..range.end).step_by(carve::blocks::BLOCK_BYTES) {
+                readable += BLOCK;
+                if holds(&(block..block + BLOCK)) {
+                    readable = 0;
+                }
+                let before = block + BLOCK - readable - range.start;
+                assert!(readable < before, "{case}: {readable} bytes at {block}");
+            }
         }
         let damaged: Spans = report.unreadable.iter().copied().collect();
         for sector in bad.iter().flat_map(|run| run.clone().step_by(512)) {
             assert!(damaged.has(sector), "{case}: sector at {sector}");
         }
-        // One for each span, and three for each chunk and each run in it.
-        let spans: u64 = ranges
-            .iter()
-            .map(|range| (range.end - range.start) / SPAN + 2)
-            .sum();
-        let chunks: u64 = ranges
-            .iter()
-            .map(|range| (range.end - range.start) / chunk as u64 + 2)
-            .sum();
-        let failed = failed.load(Ordering::Acquire);
-        assert!(
-            failed <= spans + 3 * chunks,
-            "{case}: {failed} reads failed"
-        );
+        // At the most one for each span of a range, and in each chunk one for that, two for
+        // the ends of the range, and one more for each time that it is twice as long.
+        let most = ranges.iter().map(|range| {
+            let length = range.end - range.start;
+            let doubled = u64::from((length / BLOCK).ilog2());
+            length / SPAN + 2 + (length / chunk as u64 + 2) * (3 + doubled)
+        });
+        let (most, failed): (u64, _) = (most.sum(), failed.load(Ordering::Acquire));
+        assert!(failed <= most, "{case}: {failed} reads failed of {most}");
     }
 }
 

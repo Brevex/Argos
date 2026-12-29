@@ -159,9 +159,9 @@ over all of a volume. So is a file on an SSD that has erased the blocks it was
 told are free (TRIM), and some hard disks with shingled tracks do that too. An
 encrypted volume is noise, unless the unlocked device is what gets scanned.
 
-With a sector that does not read a scan loses the block of 4 KiB that it is in,
-and between two of them it does not search for what still reads. A copy does, so
-a disk with bad sectors is copied first.
+With a sector that does not read a scan loses the block of 4 KiB that it is in. A
+copy tries the bad sectors again, as often as it is told to, so a disk with bad
+sectors is copied first.
 
 A photograph in pieces that no file system remembers comes back from anywhere on
 the disk, but not always. Its header must be whole, and it must be a JPEG that is

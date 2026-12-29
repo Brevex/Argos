@@ -227,12 +227,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 }
             }
         }
-        for run in failed {
-            let run = trim(view, at, buf, run);
+        let failed = failed.into_iter();
+        let damage: Vec<_> = failed.flat_map(|run| unread(view, at, buf, run)).collect();
+        for run in damage {
             buf[run.clone()].fill(0);
-            if run.is_empty() {
-                continue;
-            }
             let (start, end) = (at + run.start as u64, at + run.end as u64);
             let unreadable = &mut self.report.unreadable;
             // Of the last chunk its end was read again, and what does not read
@@ -335,38 +333,49 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 /// What does not read of the `failed` part of `buf`, which lies at `at` on the
 /// medium. The rest of it is read into `buf`.
 ///
-/// It is tried from both ends, a block at a time, up to the first that fails. So
-/// damage of any length costs no more than two failed reads, each of which can
-/// take a disk seconds.
-fn trim<V: Read + Seek>(
+/// It is read a block at a time. Behind one that fails the next is tried, then the
+/// one two further, then four, and from the first that reads it goes back to where
+/// the damage ends. So a thousand bad blocks in a row cost no more than eleven failed
+/// reads, each of which can take a disk seconds. What reads between two bad places is
+/// found unless it is shorter than the first of them.
+fn unread<V: Read + Seek>(
     view: &mut V,
     at: u64,
     buf: &mut [u8],
-    mut failed: Range<usize>,
-) -> Range<usize> {
+    failed: Range<usize>,
+) -> Vec<Range<usize>> {
     // Blocks as a disk counts them, which writes and loses them whole.
     let into = usize::try_from(at % BLOCK_BYTES as u64).unwrap_or(0);
-    let mut reads =
-        |part: Range<usize>| read_exact_at(view, at + part.start as u64, &mut buf[part]).is_ok();
-    let mut first = failed.start;
-    while failed.start < failed.end {
-        first = failed
-            .end
-            .min((into + failed.start + 1).next_multiple_of(BLOCK_BYTES) - into);
-        if !reads(failed.start..first) {
-            break;
+    let start_of = |block: usize| {
+        let start = (block * BLOCK_BYTES).saturating_sub(into);
+        start.clamp(failed.start, failed.end)
+    };
+    let mut reads = |block: usize| {
+        let part = start_of(block)..start_of(block + 1);
+        read_exact_at(view, at + part.start as u64, &mut buf[part]).is_ok()
+    };
+    let end = (into + failed.end).div_ceil(BLOCK_BYTES);
+    let mut block = (into + failed.start) / BLOCK_BYTES;
+    let mut damage = Vec::new();
+    while block < end {
+        if reads(block) {
+            block += 1;
+            continue;
         }
-        failed.start = first;
-    }
-    while first < failed.end {
-        let last = (into + failed.end - 1) / BLOCK_BYTES * BLOCK_BYTES;
-        let last = last.saturating_sub(into).max(first);
-        if !reads(last..failed.end) {
-            break;
+        let (mut last, mut step) = (block, 1);
+        while last + step < end && !reads(last + step) {
+            last += step;
+            step *= 2;
         }
-        failed.end = last;
+        let ahead = end.min(last + step);
+        let mut behind = ahead;
+        while behind > last + 1 && reads(behind - 1) {
+            behind -= 1;
+        }
+        damage.push(start_of(block)..start_of(behind));
+        block = ahead + 1;
     }
-    failed
+    damage
 }
 
 /// One validating thread: its view of the medium, its working memory and what
