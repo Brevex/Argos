@@ -1,16 +1,3 @@
-//! The window of Argos: it draws, and asks the engine for everything else.
-//!
-//! This crate recovers nothing and could not: `argos_ipc`, the wire format, is
-//! all it links of the project. It starts `argos serve`, passes the window's
-//! commands to it and shows what it says. Every command is one of `argos` at a
-//! terminal as well (`A-SHELL-NO-DOMAIN`, `A-CLI-FIRST`).
-//!
-//! The process is privileged before it draws (see [`elevate`]), with a web view
-//! inside it. What contains that is the capability list and the content
-//! security policy: the page loads nothing remote, runs no program, opens no
-//! socket and reads no file.
-
-// A window needs no console behind it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod elevate;
@@ -31,28 +18,11 @@ use argos_ipc::{
 };
 use tauri::{AppHandle, Emitter, State};
 
-/// The event that carries what the engine says to the page. There is one for
-/// every kind of message, and each says which kind it is.
 const ENGINE_EVENT: &str = "argos://engine";
-
-/// Where the page's preferences are kept, in the home of whoever opened Argos.
-///
-/// The web view's own storage belongs to the administrator: everybody at this
-/// computer would share a theme chosen there, and nobody would find it.
 const PREFERENCES_PATH: &str = ".config/argos/ui.json";
-
-/// Environment variable naming the engine's program file, for a window started
-/// from a checkout. In an installed application the two are side by side.
 const ENGINE_PATH_VAR: &str = "ARGOS_ENGINE";
 
-/// How long a closing connection waits for the engine to finish by itself.
-///
-/// An engine whose input ends stops its run and writes the manifest, and files
-/// without a manifest cannot be traced to a sector (`A-PROVENANCE`). It may be
-/// halfway through an image when it is told, so the wait is generous.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
-
-/// How often a closing connection looks whether the engine has left.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn main() {
@@ -80,16 +50,12 @@ fn main() {
         .unwrap_or_else(|err| panic!("the window could not start: {err}"));
 }
 
-/// The engine the window talks to. There is one at a time, because two scans
-/// would compete for the disk.
 #[derive(Default)]
 struct EngineConnection {
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
 impl EngineConnection {
-    /// Makes one call, and has `extract` take what was asked for out of the
-    /// answer.
     async fn call<T: Send + 'static>(
         &self,
         call: Call,
@@ -105,15 +71,12 @@ impl EngineConnection {
         .await
     }
 
-    /// Makes one call that has nothing to return.
     async fn command(&self, call: Call) -> Result<(), String> {
         self.call(call, |reply| matches!(reply, Reply::Done(_)).then_some(()))
             .await
     }
 }
 
-/// Runs `work` where it may block. The engine answers at the speed of a disk,
-/// and the window has to keep drawing.
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -122,12 +85,10 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|err| format!("the call did not finish: {err}"))?
 }
 
-/// Starts an engine. One that was connected before is told to stop.
 #[tauri::command]
 async fn connect(app: AppHandle, connection: State<'_, EngineConnection>) -> Result<(), String> {
     let engine = run_blocking(move || {
         Engine::connect(move |notification| {
-            // Fails only when the window is gone, and nobody is left to tell.
             let _ = app.emit(ENGINE_EVENT, notification);
         })
     })
@@ -137,7 +98,6 @@ async fn connect(app: AppHandle, connection: State<'_, EngineConnection>) -> Res
     Ok(())
 }
 
-/// The media this machine exposes.
 #[tauri::command]
 async fn devices(connection: State<'_, EngineConnection>) -> Result<Inventory, String> {
     let extract = |reply| match reply {
@@ -147,8 +107,6 @@ async fn devices(connection: State<'_, EngineConnection>) -> Result<Inventory, S
     connection.call(Call::DevicesList, extract).await
 }
 
-/// Starts a scan. What it recovers goes to the destination folder, and the page
-/// never reads it back.
 #[tauri::command]
 async fn scan_start(
     connection: State<'_, EngineConnection>,
@@ -163,25 +121,21 @@ async fn scan_start(
         .await
 }
 
-/// Suspends the running scan, which keeps what it has.
 #[tauri::command]
 async fn scan_pause(connection: State<'_, EngineConnection>) -> Result<(), String> {
     connection.command(Call::ScanPause).await
 }
 
-/// Resumes a paused scan.
 #[tauri::command]
 async fn scan_resume(connection: State<'_, EngineConnection>) -> Result<(), String> {
     connection.command(Call::ScanResume).await
 }
 
-/// Stops the running scan or copy, which keeps what it has.
 #[tauri::command]
 async fn scan_cancel(connection: State<'_, EngineConnection>) -> Result<(), String> {
     connection.command(Call::ScanCancel).await
 }
 
-/// Copies a disk into an image file, for scans to read instead of the disk.
 #[tauri::command]
 async fn acquire_start(
     connection: State<'_, EngineConnection>,
@@ -197,35 +151,24 @@ async fn acquire_start(
         .await
 }
 
-/// The folder a file dialog should open in, or nothing when that is not known.
-/// Only the dialog uses it: the page itself cannot read a folder.
 #[tauri::command]
 fn invoker_home() -> String {
     elevate::invoker_home().unwrap_or_default()
 }
 
-/// The preferences last stored, as the page wrote them. Nothing when there are
-/// none, or none that can be read: a window without a preference still draws.
 #[tauri::command]
 fn preferences_read() -> String {
     elevate::home::read(PREFERENCES_PATH).unwrap_or_default()
 }
 
-/// Replaces the stored preferences. Those that cannot be stored last as long as
-/// the window.
 #[tauri::command]
 fn preferences_write(text: &str) -> Result<(), String> {
     elevate::home::write(PREFERENCES_PATH, text)
         .map_err(|err| format!("cannot write {PREFERENCES_PATH}: {err}"))
 }
 
-/// The calls without an answer yet, by request id.
-///
-/// `None` once the connection is over, so that a call made too late fails
-/// instead of waiting for ever.
 type PendingCalls = Mutex<Option<HashMap<u64, SyncSender<Outcome>>>>;
 
-/// A running engine.
 struct Engine {
     child: Mutex<Child>,
     pending_calls: Arc<PendingCalls>,
@@ -233,24 +176,12 @@ struct Engine {
 }
 
 impl Engine {
-    /// Starts the engine and agrees with it on the wire format. What it says
-    /// without being asked goes to `on_notification`.
-    ///
-    /// The engine inherits this process' privileges, which are the ones a raw
-    /// disk needs (see [`elevate`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails when the engine cannot be found or started, and when it speaks
-    /// another [`SCHEMA_VERSION`]: two builds that disagree about the format
-    /// would misread each other.
     fn connect(on_notification: impl Fn(Notification) + Send + 'static) -> Result<Self, String> {
         let mut command = Command::new(locate_engine()?);
         command.arg("serve");
         Self::start(command, on_notification)
     }
 
-    /// Runs `command` as the engine and shakes hands with it.
     fn start(
         mut command: Command,
         on_notification: impl Fn(Notification) + Send + 'static,
@@ -284,12 +215,6 @@ impl Engine {
         }
     }
 
-    /// Makes `call` and waits for its answer.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the engine cannot be reached or leaves before it answers.
-    /// When it refuses the call, the message is the engine's own.
     fn call(&self, call: Call) -> Result<Reply, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let line = argos_ipc::to_line(&Request::new(id, call))
@@ -318,7 +243,6 @@ impl Drop for Engine {
     fn drop(&mut self) {
         lock_ignoring_poison(&self.pending_calls).take();
         let child = self.child.get_mut().unwrap_or_else(PoisonError::into_inner);
-        // The end of its input is what tells the engine to stop.
         drop(child.stdin.take());
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while Instant::now() < deadline {
@@ -328,21 +252,11 @@ impl Drop for Engine {
                 Err(_) => break,
             }
         }
-        // Worse than letting it finish, and better than a privileged process
-        // reading a disk for a window that is gone.
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
-/// Passes on what the engine says until it says no more.
-///
-/// A line that is neither an answer nor a notification comes from another
-/// version and is dropped: a meaning invented for it would be worse.
-///
-/// An end that this side did not ask for is told too, in the engine's own words.
-/// An engine that was killed says nothing, and the window would show a run under
-/// way for ever.
 fn dispatch_messages(
     output: impl BufRead,
     pending_calls: &PendingCalls,
@@ -370,7 +284,6 @@ fn dispatch_messages(
     }
 }
 
-/// Where the engine's program file is.
 fn locate_engine() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os(ENGINE_PATH_VAR) {
         return Ok(path.into());
@@ -388,8 +301,6 @@ fn locate_engine() -> Result<PathBuf, String> {
         })
 }
 
-/// Locks `mutex` even after a panic elsewhere: what these guard is whole
-/// between two statements, and one failed call must not end the connection.
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -434,7 +345,6 @@ mod tests {
             "a call made after the end would wait for ever"
         );
 
-        // An end that was asked for is not news.
         dispatch_messages(&b""[..], &pending_calls, |notification| {
             told.borrow_mut().push(notification);
         });
@@ -443,8 +353,6 @@ mod tests {
 
     #[test]
     fn a_program_that_is_not_the_engine_is_refused_and_not_waited_for() {
-        // This test's own binary: it prints lines that are no messages, and
-        // leaves.
         let mut stranger = Command::new(std::env::current_exe().expect("own path"));
         stranger.arg("--list");
         let refused = Engine::start(stranger, |_said| {});
