@@ -1,5 +1,4 @@
-# target-cpu floor chosen so release builds vectorize signature scanning while still
-# running on any x86-64 CPU from ~2009 onward (M-TARGET-CPU); revisit per M-HOTPATH data.
+# With this the search for signatures is vectorized, and it runs on any CPU since 2009.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v2"]
 

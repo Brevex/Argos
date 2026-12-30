@@ -7,8 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# `fixture`: synthetic disks and pictures, for the tests of this crate and of
-# those that use it. No program can reach it.
+# The module `fixture`, for tests.
 test-util = []
 
 [dependencies]

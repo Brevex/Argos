@@ -7,11 +7,9 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# `Source::in_memory`, a disk that exists only in memory. No program can reach it.
+# `Source::in_memory`, for tests.
 test-util = []
 
-# Each system pulls in only what its own syscalls need, and nothing specific to
-# one reaches the rest of the workspace (`M-OOBE`).
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

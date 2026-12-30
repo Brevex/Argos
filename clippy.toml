@@ -1,4 +1,2 @@
-# Two versions of these are in the tree for as long as `rustix`, `tempfile` and
-# what `clap` uses for the console stay behind `argos_device`. They declare
-# what Windows offers and hold no code of their own.
+# `rustix`, `tempfile` and `clap` use older versions of these, which hold no code.
 allowed-duplicate-crates = ["windows-link", "windows-sys"]

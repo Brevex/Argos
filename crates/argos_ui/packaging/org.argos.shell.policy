@@ -3,14 +3,9 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
 <!--
-  Installed to /usr/share/polkit-1/actions/ by the .deb and .rpm, which name
-  it under bundle.linux.{deb,rpm}.files in tauri.conf.json (A-SUPPORT-DECLARED).
-
-  It is what `pkexec` shows when Argos restarts itself with the privileges
-  reading a device needs. Without it the request reads "Authentication is
-  required to run /usr/bin/argos-shell", which tells the person authenticating
-  nothing about what they are authorising. The authorisation itself is
-  unchanged: auth_admin is what pkexec applies by default.
+  What `pkexec` shows when Argos asks for the privileges to read devices. The .deb
+  and the .rpm install it to /usr/share/polkit-1/actions/. `auth_admin` is what
+  `pkexec` applies without it.
 -->
 <policyconfig>
   <vendor>Argos</vendor>
@@ -27,11 +22,8 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
     <!--
-      There is deliberately no `allow_gui` annotation. It retains DISPLAY and
-      XAUTHORITY when set to any nonempty value — including the string "false"
-      — and Argos does not want it: it carries the session it needs through
-      arguments it checks against a closed list, and inheriting an environment
-      it did not choose is what pkexec exists to prevent.
+      No `allow_gui`: any value, even "false", keeps DISPLAY and XAUTHORITY. Argos
+      passes what it needs of the session as arguments, and checks them.
     -->
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/argos-shell</annotate>
   </action>

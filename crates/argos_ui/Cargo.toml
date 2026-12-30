@@ -7,21 +7,15 @@ publish = false
 license = "MIT"
 description = "Argos presentation shell"
 
-# Its own workspace: excluded from the engine's, so the Tauri dependency tree
-# never decides the outcome of a lint or an audit that exists for the code that
-# reads evidence.
+# See `exclude` in the root `Cargo.toml`.
 [workspace]
 
-# `argos_ipc`, the wire format, is the only thing from this project. The window
-# cannot contain recovery logic because it cannot reach any
-# (`A-SHELL-NO-DOMAIN`).
+# Of this project only `argos_ipc`: the window has no way to recover anything itself.
 [dependencies]
 argos_ipc = { path = "../argos_ipc" }
 serde_json = "1.0.157"
 tauri = { version = "2.13.1", features = [] }
-# A folder picker and nothing else. It grants the web view no filesystem
-# access: the user chooses a directory, and the path travels as a string that
-# the *engine* then validates and refuses if it would contain the source.
+# The folder picker. It gives the web view no access to files.
 tauri-plugin-dialog = "2.9.0"
 
 [build-dependencies]
@@ -39,7 +33,7 @@ perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 suspicious = { level = "warn", priority = -1 }
 allow_attributes_without_reason = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
-# The `cargo` group is deliberately absent. Its `multiple_crate_versions` lint
-# is a statement about a dependency tree one owns; this crate's tree is Tauri's
-# and is not ours to deduplicate.
+# Not the `cargo` group: the duplicate versions in this tree are those of Tauri.
