@@ -141,6 +141,62 @@ sends it the commands a terminal has, and draws what it answers.
 words everything else uses. Then `lib.rs`, `pipeline.rs`, and the stage you care
 about.
 
+## How a failing disk is copied
+
+A scan reads the whole surface, and on a disk that is failing any pass may be the
+last. A copy takes one, and is scanned as often as needed. A read that fails
+takes seconds and wears the disk, so what reads easily comes first. The passes
+are those of GNU `ddrescue` 1.30
+([acquire.rs](../crates/argos_device/src/acquire.rs)):
+
+1. Forwards, 1 MiB at a time. Behind a read that fails a stretch is left out:
+   1/32,768 of the disk and at least 64 KiB, then twice as much behind the next
+   one, up to 1/100 of the disk, until something reads.
+2. Backwards over each of these stretches, up to the first read that fails. What
+   is bad now lies between two reads that failed.
+3. The edges of those two, sector by sector, from the side that reads up to the
+   first sector that does not.
+4. What is still left out, 1 MiB at a time, and the edges of what fails there.
+5. What lies between two bad edges, sector by sector. Stretches of up to 2 MiB
+   come first: a disk that is bad in many places has more to give there than
+   under a dead head.
+6. The bad sectors again, as often as asked for, and every time in the other
+   direction.
+
+Sectors that fail together are tried together: since about 2011 a disk has eight
+addresses in one sector.
+
+A disk that dropped out of the system fails every read at once, and all of it
+would be taken for bad. So after eight failures in a row it has to give again
+what it gave before. When it does not, these eight count as not tried and the
+copy ends. One that gave nothing at all is asked in the first pass and no
+further. Disks also change their names from one start of a system to the next.
+Before a copy goes on, 64 places all over what it has are compared with the disk.
+Zeros say nothing there, and a disk that somebody went on using may differ in no
+more places than it agrees in.
+
+The map beside the image is the text that `ddrescue` writes (its manual, "Mapfile
+structure", from version 1.6 on), so either program can go on with a copy of the
+other. It is read strictly, because a map that was read wrong would have the
+zeros of a copy pass for data. For the same reason one that says that its gaps
+were filled in is refused.
+
+## Which disk a path is on
+
+To write to the disk that is read destroys what was deleted from it, so nothing
+is created before the disks under the destination are known
+([disks.rs](../crates/argos_device/src/disks.rs)). They are looked for through
+partitions, encryption, volume managers, disk images and file systems over
+several disks. When the system does not tell all of them, the answer is that
+nobody knows, and the destination is refused. What it does not say of a disk is
+not guessed either: whether it is solid state, or whether it takes TRIM.
+
+A whole disk is scanned rather than a partition, which shows neither the
+partition table, nor the space between partitions, nor what earlier formats left
+there. A disk that is mounted changes while it is read, though not by Argos. That
+is worth a warning and no refusal: to read a system that is running is at times
+all there is.
+
 ## Where to change what
 
 Paths are inside `crates/`, and in the first five rows inside
