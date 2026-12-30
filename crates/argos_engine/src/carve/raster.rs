@@ -336,10 +336,10 @@ mod tests {
     use super::{JpegHeader, Raster};
     use crate::carve::{Scratch, to_usize};
     use crate::finding::ByteOffset;
-    use crate::fixture::images::Camera;
+    use crate::fixture::images::{Camera, TAKEN};
 
     fn shot(seed: u64, moved: (usize, usize)) -> Raster {
-        let bytes = Camera::COMPACT.picture_moved(1024, 768, "2008:07:12 15:30:00", seed, moved);
+        let bytes = Camera::COMPACT.picture_moved((1024, 768), TAKEN, seed, moved);
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
         let header = JpegHeader::read(src, ByteOffset::new(0), end, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");

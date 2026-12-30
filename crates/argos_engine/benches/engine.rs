@@ -130,7 +130,7 @@ fn validation(c: &mut Criterion) {
 /// Their tables are the same, so all of it decodes.
 fn crowd() -> (Vec<u8>, ByteOffset) {
     const OTHERS: u64 = 48;
-    let picture = |seed| Camera::COMPACT.picture(1600, 1200, "2008:07:12 15:30:00", seed);
+    let picture = |seed| Camera::COMPACT.picture((1600, 1200), "2008:07:12 15:30:00", seed);
     let own = picture(0x51ED_2A11_0000_0001);
     let (held, rest) = own.split_at(own.len() / 2 / BLOCK_BYTES * BLOCK_BYTES);
     let mut disk = held.to_vec();
@@ -186,7 +186,7 @@ fn reassembly(c: &mut Criterion) {
 /// What triage costs per artifact: its statistics, its label, and its
 /// perceptual hash.
 fn triage_of_one(c: &mut Criterion) {
-    let image = sample(SampleKind::Photograph, 12_345).image;
+    let image = sample(SampleKind::Photograph, 12_345);
     let mut group = c.benchmark_group("triage");
     group.throughput(Throughput::Elements(image.pixel_count()));
     group.bench_function("features", |b| {

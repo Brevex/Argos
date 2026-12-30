@@ -20,7 +20,7 @@ use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
     Camera, Disk, Fragmented, fragmented, icon_png, idat_payload_offset, photo_jpeg,
-    photo_jpeg_quality, photo_jpeg_with_restarts, photo_png, png, update_png_checksums,
+    photo_jpeg_with_quality, photo_jpeg_with_restarts, photo_png, png, update_png_checksums,
     with_brightness_shift,
 };
 
@@ -31,7 +31,7 @@ const TAKEN: &str = "2008:07:12 15:30:00";
 
 /// What a camera takes, with a thumbnail in its EXIF: 34 blocks or more.
 fn picture(seed: u64) -> Vec<u8> {
-    Camera::COMPACT.picture(1024, 768, TAKEN, seed)
+    Camera::COMPACT.picture((1024, 768), TAKEN, seed)
 }
 
 /// `image` without the segment that a camera begins it with.
@@ -90,7 +90,7 @@ fn shots(
     held: usize,
     later: isize,
 ) -> (Vec<u8>, Vec<u8>) {
-    let [own, other] = moved.map(|moved| camera.picture_moved(1024, 768, TAKEN, seed, moved));
+    let [own, other] = moved.map(|moved| camera.picture_moved((1024, 768), TAKEN, seed, moved));
     let filled = unit_ends(&own).partition_point(|end| *end <= held * BLOCK) - 1;
     let from = filled.checked_add_signed(later).expect("a unit");
     // A cluster rarely begins where a unit does.
@@ -329,7 +329,7 @@ fn a_photograph_whose_end_is_gone_keeps_all_that_is_left() {
         (Camera::COMPACT, 0x0918_002D, false),
         (Camera::PHONE, 0x0918_002C, false),
     ] {
-        let image = camera.picture(1024, 768, TAKEN, seed);
+        let image = camera.picture((1024, 768), TAKEN, seed);
         let image = if has_exif { image } else { bare(&image) };
         let left = image.len() / BLOCK;
         let layout = split(&image[..left * BLOCK], 0, BLOCK, &[(left, 4)]);
@@ -465,8 +465,9 @@ fn a_photograph_whose_rest_is_gone_is_given_nothing_else() {
 /// all of it that nothing foretold. Neither ends the piece.
 #[test]
 fn a_bar_over_a_picture_does_not_end_it() {
-    let shown = Camera::COMPACT.letterboxed_picture(1024, 768, TAKEN, 0x0B0A_0004, 85);
-    let without_thumbnail = Camera::PHONE.letterboxed_picture(2048, 1536, TAKEN, 0x0B0A_0005, 256);
+    let shown = Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, 0x0B0A_0004, 85);
+    let without_thumbnail =
+        Camera::PHONE.letterboxed_picture((2048, 1536), TAKEN, 0x0B0A_0005, 256);
     for (image, held) in [(shown, 35), (bare(&without_thumbnail), 81)] {
         let (first, rest) = image.split_at(held * BLOCK);
         let torn = Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0002).with(4 * BLOCK, first);
@@ -548,7 +549,7 @@ fn a_cluster_of_another_photograph_behind_a_piece_is_left_out() {
         (Camera::PHONE, (2048, 512), 0x0918_0092, 43),
     ] {
         let [own, other] =
-            [seed, seed + 0x0010_0000].map(|seed| camera.picture(width, height, TAKEN, seed));
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture((width, height), TAKEN, seed));
         let layout = Fragmented {
             disk: Disk::noisy(192 * BLOCK, 0x9A11_0000_0000_0009)
                 .with(4 * BLOCK, &own[..held * BLOCK])
@@ -575,7 +576,7 @@ fn a_piece_ends_where_its_pixels_say_so_though_the_rows_go_on() {
         (false, Camera::PHONE, (1024, 768), 0x0C0A_005A, 18, 0),
     ] {
         let [own, other] = [seed, seed + 0x0010_0000].map(|seed| {
-            let image = camera.picture(width, height, TAKEN, seed);
+            let image = camera.picture((width, height), TAKEN, seed);
             if has_exif { image } else { bare(&image) }
         });
         assert_ends_behind(
@@ -595,7 +596,7 @@ fn a_piece_ends_where_only_the_thumbnail_says_so() {
         (Camera::PHONE, 0x0C0C_0087, 6, 4),
     ] {
         let [own, other] =
-            [seed, seed + 0x0010_0000].map(|seed| camera.picture(1024, 768, TAKEN, seed));
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture((1024, 768), TAKEN, seed));
         assert_ends_behind(
             4 * BLOCK,
             &own[..held * BLOCK],
@@ -608,9 +609,9 @@ fn a_piece_ends_where_only_the_thumbnail_says_so() {
 /// does not fall, or the thumbnail makes up for it, or the pixels go on.
 #[test]
 fn a_piece_goes_on_where_little_foretells_its_picture() {
-    let plain = |camera: Camera, seed| camera.picture(1024, 768, TAKEN, seed);
-    let wide = |camera: Camera, seed| camera.picture(2048, 512, TAKEN, seed);
-    let barred = |camera: Camera, seed| camera.letterboxed_picture(1024, 768, TAKEN, seed, 85);
+    let plain = |camera: Camera, seed| camera.picture((1024, 768), TAKEN, seed);
+    let wide = |camera: Camera, seed| camera.picture((2048, 512), TAKEN, seed);
+    let barred = |camera: Camera, seed| camera.letterboxed_picture((1024, 768), TAKEN, seed, 85);
     for image in [
         plain(Camera::COMPACT, 0x0C0E_0318),
         plain(Camera::COMPACT, 0x0C0E_038A),
@@ -637,7 +638,7 @@ fn a_piece_ends_where_a_cluster_of_another_volume_begins() {
         (Camera::PHONE, 0x0C0D_0004, 2048),
     ] {
         let [own, other] =
-            [seed, seed + 0x0010_0000].map(|seed| camera.picture(1024, 768, TAKEN, seed));
+            [seed, seed + 0x0010_0000].map(|seed| camera.picture((1024, 768), TAKEN, seed));
         let (start, held) = (4 * BLOCK + behind, &own[..20 * BLOCK - behind]);
         assert_ends_behind(start, held, &other[24 * BLOCK..]);
         assert_ends_behind(start, held, &text);
@@ -678,8 +679,8 @@ fn a_photograph_ends_in_front_of_another_wherever_its_pixels_are_torn() {
         (Camera::COMPACT, 0x0927_01A3, (640, 480), 0x0928_026B, 24),
         (Camera::PHONE, 0x0927_018B, (512, 384), 0x0928_018B, 23),
     ] {
-        let own = camera.picture(1024, 768, TAKEN, seed);
-        let other = camera.picture(size.0, size.1, TAKEN, other);
+        let own = camera.picture((1024, 768), TAKEN, seed);
+        let other = camera.picture(size, TAKEN, other);
         let end = &other[(other.len() / BLOCK - 8) * BLOCK..];
         let layout = Fragmented {
             disk: Disk::noisy(400 * BLOCK, 0x9A11_0000_0000_0001)
@@ -935,8 +936,8 @@ fn of_two_pieces_for_the_middle_neither_is_taken() {
 /// is read once for all photographs with the same tables of codes.
 #[test]
 fn one_reading_serves_photographs_of_every_quality() {
-    let fine = photo_jpeg_quality(1600, 1200, 0x0432_1016, 92);
-    let coarse = photo_jpeg_quality(1600, 1200, 0x0432_1017, 60);
+    let fine = photo_jpeg_with_quality(1600, 1200, 0x0432_1016, 92);
+    let coarse = photo_jpeg_with_quality(1600, 1200, 0x0432_1017, 60);
     let layout = fragmented(700 * BLOCK, &coarse, &[4 * BLOCK, 300 * BLOCK], BLOCK);
     let mut disk = layout.disk.clone();
     disk[500 * BLOCK..][..fine.len()].copy_from_slice(&fine);
@@ -1498,7 +1499,7 @@ mod rebuild {
     }
 
     fn picture(camera: Camera, seed: u64) -> Vec<u8> {
-        camera.picture(1024, 768, TAKEN, seed)
+        camera.picture((1024, 768), TAKEN, seed)
     }
 
     /// `own` with the EXIF of `other`, which holds the thumbnail.
@@ -1640,7 +1641,7 @@ mod rebuild {
     /// this one has, and when none is left the end does.
     #[test]
     fn an_end_says_how_the_thumbnail_lies_when_the_beginning_does_not() {
-        let image = Camera::COMPACT.picture(1152, 648, TAKEN, 0x0A_0011);
+        let image = Camera::COMPACT.picture((1152, 648), TAKEN, 0x0A_0011);
         let first = header_len(&image).div_ceil(BLOCK);
         let holed = Holed::new(image, first..24, &noise(2, 128 * 1024));
         holed.assert_rebuilt(&holed.rebuilt().expect("the end of the photograph"));
@@ -1699,7 +1700,7 @@ mod rebuild {
     /// an end that is nothing but bar is anyone's.
     #[test]
     fn a_bar_is_no_picture() {
-        let picture = |seed| Camera::COMPACT.letterboxed_picture(1024, 768, TAKEN, seed, 85);
+        let picture = |seed| Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, seed, 85);
         let image = picture(0x0B0A_0001);
         let holed = Holed::new(image.clone(), 12..24, &noise(1, 1 << 17));
         holed.assert_rebuilt(&holed.rebuilt().expect("the end of the photograph"));
@@ -1722,7 +1723,7 @@ mod rebuild {
         let camera = Camera::COMPACT;
         for seed in [0x0A_0001, 0x0A_0002, 0x0A_0003] {
             let image = picture(camera, seed);
-            let other = camera.picture_moved(1024, 768, TAKEN, seed, (3, 2));
+            let other = camera.picture_moved((1024, 768), TAKEN, seed, (3, 2));
             let held = 20 * BLOCK;
             let goes_on = [&image[..held], &other[held..]].concat();
             Holed::new(goes_on, 20..20, &[]).assert_without_end("right behind");
@@ -1748,7 +1749,7 @@ mod rebuild {
         ] {
             println!("{} {seed:x}, moved by {moved:?}", camera.model);
             let image = picture(camera, seed);
-            let other = camera.picture_moved(1024, 768, TAKEN, seed, moved);
+            let other = camera.picture_moved((1024, 768), TAKEN, seed, moved);
             let gone = 10..image.len() / BLOCK - 14;
             let mut written = noise(3, gone.len() * BLOCK);
             let theirs = (gone.end - 8) * BLOCK..gone.end * BLOCK;
@@ -1850,7 +1851,7 @@ mod rebuild {
             (Camera::MARKED, 0x0A_0001, 24),
         ] {
             println!("{} {seed:x}, {rows} rows more", camera.model);
-            let image = camera.picture_with_wider_thumbnail(1024, 768, TAKEN, seed, rows);
+            let image = camera.picture_with_wider_thumbnail((1024, 768), TAKEN, seed, rows);
             let gone = [6..8, 14..22, 30..36];
             let holed = Holed::with_holes(image, &gone, &noise(1, 1 << 17));
             holed.assert_rebuilt(&holed.rebuilt().expect("what is left of the photograph"));
@@ -1868,7 +1869,7 @@ mod rebuild {
             (Camera::MARKED, 0x0A_0006, 24),
         ] {
             println!("{} {seed:x}, {right} pixels beside", camera.model);
-            let beside = camera.picture_moved(1024, 768, TAKEN, seed, (right, 0));
+            let beside = camera.picture_moved((1024, 768), TAKEN, seed, (right, 0));
             let image = with_thumbnail_of(&picture(camera, seed), &beside);
             let gone = [10..20, 30..image.len().div_ceil(BLOCK)];
             let holed = Holed::with_holes(image, &gone, &noise(1, 1 << 19));
@@ -1887,7 +1888,7 @@ mod rebuild {
             (Camera::MARKED, 1024, 0x0A_0002),
             (Camera::PHONE, 1152, 0x0A_0003),
         ] {
-            let image = camera.picture(width, 768, TAKEN, seed);
+            let image = camera.picture((width, 768), TAKEN, seed);
             let (first, all) = (
                 header_len(&image).div_ceil(BLOCK),
                 image.len().div_ceil(BLOCK),
@@ -1915,7 +1916,7 @@ mod rebuild {
             let image = picture(camera, seed);
             let gone = 10..image.len() / BLOCK - 12;
             let of_it = |blocks: Range<usize>| blocks.start * BLOCK..blocks.end * BLOCK;
-            let other_shot = || camera.picture_moved(1024, 768, TAKEN, seed, (3, 2));
+            let other_shot = || camera.picture_moved((1024, 768), TAKEN, seed, (3, 2));
             for (what, theirs, at) in [
                 ("another scene", picture(camera, 0x0E_0001), 18),
                 ("one more", picture(camera, 0x0E_0002), 18),
@@ -2011,7 +2012,7 @@ mod rebuild {
             (Camera::MARKED, 0x0A_000A),
         ] {
             println!("{} {seed:x}", camera.model);
-            let image = without_thumbnail(&camera.picture(6144, 512, TAKEN, seed));
+            let image = without_thumbnail(&camera.picture((6144, 512), TAKEN, seed));
             let last = image.len() / BLOCK - 20;
             let gone = [54..55, 78..79, 114..115, last..last + 1];
             let holed = Holed::with_holes(image, &gone, &noise(1, 1 << 17));
@@ -2028,7 +2029,7 @@ mod rebuild {
             (Camera::TURNED, 0x0A_0003),
             (Camera::MARKED, 0x0A_0004),
         ] {
-            let wide = |seed| without_thumbnail(&camera.picture(6144, 512, TAKEN, seed));
+            let wide = |seed| without_thumbnail(&camera.picture((6144, 512), TAKEN, seed));
             let image = wide(seed);
             for other in [0x0E_0001, 0x0E_0002, 0x0E_0003] {
                 println!("{} {seed:x} and {other:x}", camera.model);
@@ -2048,8 +2049,8 @@ mod rebuild {
     #[test]
     fn a_short_part_has_its_place_with_the_one_that_it_touches() {
         for (camera, seed) in [(Camera::PHONE, 0x0A_0001), (Camera::TURNED, 0x0A_0003)] {
-            let picture = camera.picture(4096, 3072, TAKEN, seed);
-            let in_bars = camera.letterboxed_picture(4096, 3072, TAKEN, seed, 128);
+            let picture = camera.picture((4096, 3072), TAKEN, seed);
+            let in_bars = camera.letterboxed_picture((4096, 3072), TAKEN, seed, 128);
             let below_a_bar = with_thumbnail_of(&picture, &in_bars);
             let all = picture.len() / BLOCK;
             for (what, image, gone) in [
@@ -2078,7 +2079,7 @@ mod rebuild {
     fn a_thumbnail_that_the_beginning_speaks_against_places_nothing() {
         let camera = Camera::COMPACT;
         for seed in [0x0A_000C, 0x0A_0017] {
-            let picture = |moved| camera.picture_moved(1152, 768, TAKEN, seed, moved);
+            let picture = |moved| camera.picture_moved((1152, 768), TAKEN, seed, moved);
             let own = picture((0, 0));
             let image = with_thumbnail_of(&own, &picture((96, 0)));
             let gone = [12..20, 32..image.len().div_ceil(BLOCK)];
@@ -2200,7 +2201,7 @@ mod graft {
     ];
 
     fn picture(camera: Camera, seed: u64) -> Vec<u8> {
-        camera.picture(1024, 768, TAKEN, seed)
+        camera.picture((1024, 768), TAKEN, seed)
     }
 
     /// A disk of noise with `parts` on it, each from the block told on.
@@ -2262,7 +2263,7 @@ mod graft {
         let scratch = &mut Scratch::new();
         let mut coding =
             |lender: &HeaderDonor| lender.header(scratch).expect("a header").coding_key();
-        let own = coding(&lender(&camera.picture(64, 48, TAKEN, 1)));
+        let own = coding(&lender(&camera.picture((64, 48), TAKEN, 1)));
         let mut typical = HeaderDonor::typical();
         typical.retain(|typical| coding(typical) == own);
         typical
@@ -2505,7 +2506,7 @@ mod graft {
         let left = blocks(&image, 24, image.len());
         let disk = disk_with(&[(40, left)]);
         let own = picture(Camera::COMPACT, 0x0D_0001);
-        let wide = Camera::COMPACT.picture(1280, 960, TAKEN, 0x0D_0002);
+        let wide = Camera::COMPACT.picture((1280, 960), TAKEN, 0x0D_0002);
         // With one of these the contrast is right, and with the other one it is too strong.
         let even = with_steps(&own, |_| 3);
         let burnt = with_steps(&own, |step| step * 3);
@@ -2598,7 +2599,7 @@ mod graft {
             (1024, 768, 0x0C_0003),
         ];
         let images =
-            images.map(|(wide, high, seed)| Camera::COMPACT.picture(wide, high, TAKEN, seed));
+            images.map(|(wide, high, seed)| Camera::COMPACT.picture((wide, high), TAKEN, seed));
         let parts = [
             blocks(&images[0], 12, 45),
             blocks(&images[1], 30, 50),
@@ -2618,7 +2619,7 @@ mod graft {
     /// A plain bar says nothing itself of how wide it is, and what lies above it does.
     #[test]
     fn a_piece_is_shown_that_ends_in_a_plain_bar() {
-        let image = Camera::COMPACT.letterboxed_picture(1024, 768, TAKEN, 0x0C_0002, 160);
+        let image = Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, 0x0C_0002, 160);
         let left = blocks(&image, 14, image.len());
         let disk = disk_with(&[(40, left)]);
 
@@ -2715,7 +2716,7 @@ mod graft {
     fn a_piece_is_shown_that_lies_in_front_of_what_shows_nothing() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
         let left = blocks(&image, 20, 45);
-        let small = Camera::COMPACT.picture(320, 240, TAKEN, 0x0E_0001);
+        let small = Camera::COMPACT.picture((320, 240), TAKEN, 0x0E_0001);
         let small = blocks(&small, 3, small.len());
         for (what, behind) in [("a small picture", small), ("nothing", &[0; 4 * BLOCK])] {
             println!("{what} behind it");
@@ -2751,7 +2752,7 @@ mod graft {
     #[test]
     fn a_picture_has_no_more_columns_than_that_of_its_camera() {
         let [image, other] =
-            [0x0C_0002, 0x0D_0001].map(|seed| Camera::COMPACT.picture(1020, 765, TAKEN, seed));
+            [0x0C_0002, 0x0D_0001].map(|seed| Camera::COMPACT.picture((1020, 765), TAKEN, seed));
         let disk = disk_with(&[(40, blocks(&image, 24, image.len()))]);
         let grafts = shown_with(&disk, &[lender(&other)]);
         let widths: Vec<u32> = grafts.iter().map(|graft| graft.dimensions.0).collect();
@@ -2761,7 +2762,7 @@ mod graft {
     /// Of a small picture a part shows nothing, and web pages have thousands of them.
     #[test]
     fn a_piece_of_a_small_picture_is_not_shown() {
-        let small = Camera::COMPACT.picture(560, 420, TAKEN, 0x0C_0002);
+        let small = Camera::COMPACT.picture((560, 420), TAKEN, 0x0C_0002);
         let disk = disk_with(&[(40, blocks(&small, 3, small.len()))]);
         assert_eq!(shown_with(&disk, &[lender(&small)]), []);
 
@@ -2856,7 +2857,7 @@ mod graft {
     #[test]
     fn a_piece_is_shown_whatever_header_lies_in_front_of_it() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
-        let wide = Camera::COMPACT.picture(1280, 960, TAKEN, 0x0C_0005);
+        let wide = Camera::COMPACT.picture((1280, 960), TAKEN, 0x0C_0005);
         for (before, gap) in [(&image, 1), (&wide, 0)] {
             println!("{gap} blocks in front of it are gone");
             let data = position(before, 0xDA) / BLOCK;

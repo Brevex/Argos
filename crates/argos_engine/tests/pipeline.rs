@@ -988,7 +988,7 @@ fn a_picture_under_the_size_floor_is_not_called_lost() {
 fn a_picture_without_a_name_is_probably_the_file_of_its_size_and_date() {
     // The index says that all were written at 12:26:40 in UTC. Where the camera
     // was it was three hours earlier, and it took five seconds.
-    let photo = |taken, seed| images::Camera::COMPACT.picture(320, 240, taken, seed);
+    let photo = |taken, seed| images::Camera::COMPACT.picture((320, 240), taken, seed);
     let photos = [
         ("beach.jpg", photo("2019:08:11 09:26:35", 1)),
         ("other day.jpg", photo("2019:08:10 09:31:35", 2)),
@@ -2247,7 +2247,7 @@ fn a_picture_that_did_not_go_on_as_assumed_is_put_together() {
 #[test]
 fn a_file_of_today_in_pieces_comes_back_from_what_its_volume_says() {
     let cluster = volumes::NTFS_CLUSTER;
-    let photo = images::Camera::COMPACT.picture(320, 240, "2019:01:02 03:04:05", 0x51ED);
+    let photo = images::Camera::COMPACT.picture((320, 240), "2019:01:02 03:04:05", 0x51ED);
     let first = photo.len() / 2 / cluster * cluster;
     let runs = [(300 * cluster, first), (40 * cluster, photo.len() - first)];
     let file = volumes::FilePlan::fragmented("today.jpg", &runs).with_content(photo.clone());
@@ -2273,7 +2273,7 @@ fn a_file_of_today_in_pieces_comes_back_from_what_its_volume_says() {
 #[test]
 fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photo = |seed| images::Camera::COMPACT.picture(640, 480, "2008:07:12 15:30:00", seed);
+    let photo = |seed| images::Camera::COMPACT.picture((640, 480), "2008:07:12 15:30:00", seed);
     let (torn, other) = (photo(1), photo(2));
     let half = torn.len() / 2 / BLOCK * BLOCK;
     let (header, rest, orphan) = (4 * BLOCK, 100 * BLOCK, 200 * BLOCK);
@@ -2310,7 +2310,7 @@ fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
 #[test]
 fn a_photograph_that_may_go_on_at_two_places_says_so() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let torn = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_1015);
+    let torn = images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", 0x0432_1015);
     let half = torn.len() / 2 / BLOCK * BLOCK;
     let other = images::with_brightness_shift(&torn, half + 100..torn.len());
     let (header, one, two) = (4 * BLOCK, 100 * BLOCK, 200 * BLOCK);
@@ -2786,14 +2786,14 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
     // far away. The medium is generated as it is read, so the distances are a
     // disk's.
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_engine::carve::BLOCK_BYTES as u64;
     let header = 200 * MIB;
-    let layout = images::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
+    let starts = [header, header + 6 * MIB];
+    let layout = images::fragmented_on_sparse_disk(260 * MIB, &photo, &starts, carve::BLOCK_BYTES);
 
     let workers = 4;
     let session = ScanSession::new(config(workers));
-    let views: Vec<_> = (0..workers).map(|_| layout.source()).collect();
-    let medium = Medium::new(views, layout.disk.len()).expect("medium");
+    let views: Vec<_> = (0..workers).map(|_| layout.disk.clone()).collect();
+    let medium = Medium::new(views, layout.disk.len).expect("medium");
     let mut sink = Collector::new();
     let report = session.start(medium, &mut sink, &Discard).expect("scan");
 
@@ -3174,7 +3174,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
 #[test]
 fn a_photograph_comes_back_around_the_bad_sector_in_it() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photo = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0021);
+    let photo = images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", 0x000A_0021);
     let mut card = volumes::FatVolume::fat32(4 << 20, BLOCK);
     let file = card.write(volumes::FatVolume::ROOT, "holiday.jpg", &photo);
     card.delete(&file);
@@ -3907,9 +3907,8 @@ fn reassembly_under(
     budget: Option<std::time::Duration>,
 ) -> ((Unit, u64), Vec<ScanEvent>, ScanReport) {
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_engine::carve::BLOCK_BYTES as u64;
-    let header = 2 * MIB;
-    let layout = images::planted(8 * MIB, &photo, &[header, header + MIB], block);
+    let starts = [2 * MIB, 3 * MIB];
+    let layout = images::fragmented_on_sparse_disk(8 * MIB, &photo, &starts, carve::BLOCK_BYTES);
 
     let workers = 2;
     let config = ScanConfig::builder()
@@ -3920,8 +3919,8 @@ fn reassembly_under(
         .build()
         .expect("valid configuration");
     let session = ScanSession::new(config);
-    let views: Vec<_> = (0..workers).map(|_| layout.source()).collect();
-    let medium = Medium::new(views, layout.disk.len()).expect("medium");
+    let views: Vec<_> = (0..workers).map(|_| layout.disk.clone()).collect();
+    let medium = Medium::new(views, layout.disk.len).expect("medium");
     let mut sink = Collector::new();
     let events = Events::new();
 
@@ -4188,8 +4187,9 @@ fn header_of(image: &[u8]) -> Vec<u8> {
 /// picture that is too small itself.
 #[test]
 fn the_thumbnail_of_a_photograph_that_is_gone_is_written_whatever_its_size() {
-    let picture =
-        |(width, height), taken, seed| images::Camera::COMPACT.picture(width, height, taken, seed);
+    let picture = |(width, height), taken, seed| {
+        images::Camera::COMPACT.picture((width, height), taken, seed)
+    };
     let gone = picture((1024, 768), "2008:07:12 15:30:00", 0x7A11);
     let twice = picture((1024, 768), "2009:01:01 00:00:00", 0x7A12);
     let small = picture((256, 192), "2009:01:01 00:00:00", 0x7A13);
@@ -4228,7 +4228,7 @@ fn the_thumbnails_of_a_folder_that_is_gone_are_no_cache() {
     let mut disk = images::Disk::noisy(10 * CHUNK, 0x7A20);
     for index in 0..9 {
         let taken = format!("2008:07:12 15:30:0{index}");
-        let image = images::Camera::COMPACT.picture(1024, 768, &taken, 0x7A21 + index);
+        let image = images::Camera::COMPACT.picture((1024, 768), &taken, 0x7A21 + index);
         let at = usize::try_from(index).expect("a few") * CHUNK;
         disk = disk.with(at, &header_of(&image));
     }
@@ -4397,7 +4397,7 @@ fn the_pieces_of_one_picture_are_not_given_to_another_header() {
 #[test]
 fn a_photograph_begins_with_the_header_that_shows_it() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photo = |seed| images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", seed);
+    let photo = |seed| images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", seed);
     let (lost, torn) = (photo(0x0432_3001), photo(0x0432_3002));
     // Its EXIF comes first in either, and says how long it is behind its marker.
     let exif = usize::from(u16::from_be_bytes([torn[4], torn[5]]));
@@ -4430,7 +4430,7 @@ fn a_photograph_begins_with_the_header_that_shows_it() {
 #[test]
 fn of_two_photographs_with_one_rest_the_surer_has_it() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let sound = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_3003);
+    let sound = images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", 0x0432_3003);
     let half = sound.len() / 2 / BLOCK * BLOCK;
     let bad = images::with_brightness_shift(&sound, half / 2..half);
     assert!(bad[half..] == sound[half..], "their rests are one");
@@ -4479,7 +4479,7 @@ impl InTurns {
     /// The camera `moved` in between, and both were cut behind `held` blocks.
     fn of(camera: images::Camera, moved: (usize, usize), held: usize) -> Self {
         let shot =
-            |moved| camera.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000, moved);
+            |moved| camera.picture_moved((1024, 768), "2008:07:12 15:30:00", 0x5C0E_0000, moved);
         let shots = [shot((0, 0)), shot(moved)];
         let held = held * Self::BLOCK;
         let pieces = [&shots[0], &shots[1]].map(|shot| shot.split_at(held));
@@ -4650,7 +4650,8 @@ fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
 #[test]
 fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0001);
+    let photograph =
+        images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", 0x000A_0001);
     let gone = 10 * BLOCK..30 * BLOCK;
     let mut card = volumes::FatVolume::fat32(4 << 20, BLOCK);
     let file = card.write(volumes::FatVolume::ROOT, "holiday.jpg", &photograph);
@@ -4708,7 +4709,8 @@ fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
 #[test]
 fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0002);
+    let photograph =
+        images::Camera::COMPACT.picture((1024, 768), "2008:07:12 15:30:00", 0x000A_0002);
     let at = 4 * BLOCK;
     let mut disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB5).with(at, &photograph);
     let holes = [10..16, 24..28, 40..42].map(|hole| hole.start * BLOCK..hole.end * BLOCK);
@@ -4770,7 +4772,7 @@ fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
 fn an_end_is_that_of_the_photograph_nearest_to_it() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::COMPACT;
-    let shot = |moved| camera.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x000A_0001, moved);
+    let shot = |moved| camera.picture_moved((1024, 768), "2008:07:12 15:30:00", 0x000A_0001, moved);
     let (first, second) = (shot((0, 0)), shot((3, 2)));
     let gone = 12..36;
     let (one, other) = (4 * BLOCK, 12 * BLOCK);
@@ -4801,7 +4803,8 @@ fn an_end_is_that_of_the_photograph_nearest_to_it() {
 fn a_photograph_whose_beginning_is_gone_is_shown_with_the_header_of_another() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     const GONE: usize = 20 * BLOCK;
-    let of = |camera: images::Camera, seed| camera.picture(1280, 960, "2008:07:12 15:30:00", seed);
+    let of =
+        |camera: images::Camera, seed| camera.picture((1280, 960), "2008:07:12 15:30:00", seed);
     let whole = of(images::Camera::COMPACT, 0x000A_0011);
     let same = of(images::Camera::COMPACT, 0x000A_0012);
     // A decoder reads the data of either as that of the other.
@@ -4852,7 +4855,7 @@ fn start_of(found: &Collected) -> usize {
 fn a_photograph_that_is_given_lends_its_header() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::UNCOMMON;
-    let photograph = |seed| camera.picture(1024, 768, "2008:07:12 15:30:00", seed);
+    let photograph = |seed| camera.picture((1024, 768), "2008:07:12 15:30:00", seed);
     let (lost, given) = (photograph(0x000A_0014), photograph(0x000A_0015));
     let disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB9)
         .with(20 * BLOCK, &lost[5 * BLOCK..])
@@ -4884,7 +4887,7 @@ fn a_photograph_that_is_given_lends_its_header() {
 fn a_photograph_without_the_front_of_its_header_comes_back_with_all_of_its_picture() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::COMPACT;
-    let photograph = camera.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0016);
+    let photograph = camera.picture((1024, 768), "2008:07:12 15:30:00", 0x000A_0016);
     let at = 20 * BLOCK;
     let disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0ABA)
         .with(at + BLOCK, &photograph[BLOCK..])
@@ -4907,7 +4910,7 @@ fn a_photograph_without_the_front_of_its_header_comes_back_with_all_of_its_pictu
 #[test]
 fn a_part_of_a_photograph_is_reported_when_it_shows_something() {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let photo = images::Camera::COMPACT.picture(1600, 1200, "2008:07:12 15:30:00", 0x0432_3004);
+    let photo = images::Camera::COMPACT.picture((1600, 1200), "2008:07:12 15:30:00", 0x0432_3004);
     let blocks = photo.len() / BLOCK;
     let part_of = |held: usize| {
         let disk = images::Disk::noisy(200 * BLOCK, 0x51ED_0AB1)

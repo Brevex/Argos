@@ -892,7 +892,7 @@ mod recording {
     use argos_engine::carve::Scratch;
     use argos_engine::carve::entropy::{self, JpegHeader, ScanOutcome, ScanSource};
     use argos_engine::fixture::images::{
-        Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts,
+        Disk, photo_jpeg, photo_jpeg_rgb, photo_jpeg_with_quality, photo_jpeg_with_restarts,
     };
     use argos_engine::fixture::with_bytes;
 
@@ -920,11 +920,11 @@ mod recording {
             ),
             (
                 "quality-30".to_owned(),
-                photo_jpeg_quality(160, 120, 0x1111_0000_0000_0005, 30),
+                photo_jpeg_with_quality(160, 120, 0x1111_0000_0000_0005, 30),
             ),
             (
                 "quality-98".to_owned(),
-                photo_jpeg_quality(160, 120, 0x1111_0000_0000_0006, 98),
+                photo_jpeg_with_quality(160, 120, 0x1111_0000_0000_0006, 98),
             ),
         ];
 

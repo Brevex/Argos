@@ -1282,7 +1282,7 @@ mod tests {
     };
     use crate::carve::{Scratch, to_f32, to_usize};
     use crate::finding::ByteOffset;
-    use crate::fixture::images::Camera;
+    use crate::fixture::images::{Camera, TAKEN};
 
     const WINDOWS: usize = 800;
 
@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn an_end_at_black_or_white_tells_little_however_long_it_is() {
-        let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
+        let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
         let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
@@ -1452,7 +1452,7 @@ mod tests {
 
     #[test]
     fn a_view_that_goes_wrong_at_once_is_none_whatever_it_tells_behind() {
-        let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
+        let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
         let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");

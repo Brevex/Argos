@@ -10,8 +10,8 @@ use std::num::NonZeroUsize;
 
 use argos_engine::finding::{Capture, PixelImage};
 use argos_engine::fixture::images::{
-    Disk, Noise, SampleKind, icon_png, photo_jpeg, photo_jpeg_quality, png_from_scanlines, sample,
-    update_png_checksums,
+    Disk, Noise, SampleKind, icon_png, photo_jpeg, photo_jpeg_with_quality, png_from_scanlines,
+    sample, update_png_checksums,
 };
 use argos_engine::fixture::{Collected, Collector};
 use argos_engine::triage::{
@@ -88,7 +88,7 @@ fn every_persisted_artifact_gets_an_annotation_keyed_by_its_hash() {
 
 #[test]
 fn near_duplicates_stay_two_artifacts_and_share_one_label() {
-    let encoded = [85, 70].map(|quality| photo_jpeg_quality(160, 120, 0xD00D, quality));
+    let encoded = [85, 70].map(|quality| photo_jpeg_with_quality(160, 120, 0xD00D, quality));
     assert_ne!(encoded[0], encoded[1]);
 
     let (artifacts, report) = scan(&disk_with(&encoded), true, 0);
@@ -107,7 +107,7 @@ fn near_duplicates_stay_two_artifacts_and_share_one_label() {
 #[test]
 fn a_photograph_that_lost_its_end_is_labelled_by_what_is_left() {
     let cut = [10, 30, 60, 90].map(|part| {
-        let photo = photo_jpeg_quality(320, 240, 0xD00D ^ part as u64, 95);
+        let photo = photo_jpeg_with_quality(320, 240, 0xD00D ^ part as u64, 95);
         photo[..photo.len() * part / 100].to_vec()
     });
 
@@ -166,7 +166,7 @@ fn the_rules_keep_their_precision_and_recall() {
     for kind in SampleKind::ALL {
         let mut correct = 0;
         for index in 0..SAMPLES {
-            let score = decide(&sample(kind, index * 7 + 1).image);
+            let score = decide(&sample(kind, index * 7 + 1));
             let called = score.label == TriageLabel::Photograph;
             correct += u64::from(score.label == kind.expected_label());
             match (kind.expected_label(), called) {
@@ -265,7 +265,7 @@ fn hash_of(image: &PixelImage) -> u64 {
 #[test]
 fn a_copy_resized_or_encoded_again_hashes_near_its_original() {
     for seed in 0..10 {
-        let original = sample(SampleKind::Photograph, seed * 7 + 1).image;
+        let original = sample(SampleKind::Photograph, seed * 7 + 1);
         let (width, height) = (original.width() as usize, original.height() as usize);
         let pixels = original.rgba().as_chunks::<4>().0;
 
@@ -299,7 +299,7 @@ fn a_copy_resized_or_encoded_again_hashes_near_its_original() {
 fn pictures_that_are_no_copies_hash_far_apart() {
     let hashes = |kind, count: u64| -> Vec<u64> {
         (0..count)
-            .map(|index| hash_of(&sample(kind, index * 7 + 1).image))
+            .map(|index| hash_of(&sample(kind, index * 7 + 1)))
             .collect()
     };
     let photographs = hashes(SampleKind::Photograph, 12);
@@ -424,7 +424,7 @@ mod thresholds {
         );
         let measured = std::thread::scope(|scope| {
             let measure = |kind| {
-                let sample = move |index| sample(kind, 500_000 + index * 13).image;
+                let sample = move |index| sample(kind, 500_000 + index * 13);
                 let all = move || (0..SAMPLES).map(|index| features(&sample(index))).collect();
                 (kind, scope.spawn(all))
             };

@@ -602,7 +602,7 @@ fn a_search_can_be_run_again_from_a_session_without_reading_the_medium_twice() {
 #[test]
 fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
     let shots = [(0, 0), (2, 0)].map(|moved| {
-        Camera::PHONE.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000, moved)
+        Camera::PHONE.picture_moved((1024, 768), "2008:07:12 15:30:00", 0x5C0E_0000, moved)
     });
     let held = 33 * BLOCK;
     let [(first, rest), (second, last)] = shots.each_ref().map(|shot| shot.split_at(held));
@@ -643,7 +643,7 @@ fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
 #[test]
 fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
     // An index has it as written at 12:26:40 in UTC.
-    let photograph = Camera::COMPACT.picture(640, 480, "2019:08:11 09:26:35", 0x5E56);
+    let photograph = Camera::COMPACT.picture((640, 480), "2019:08:11 09:26:35", 0x5E56);
     let listed = ntfs_file_name("beach.jpg", NTFS_CREATED, photograph.len() as u64);
     let pieces = [8 * BLOCK, 60 * BLOCK];
     let layout = fragmented(512 * BLOCK, &photograph, &pieces, BLOCK);
@@ -691,7 +691,7 @@ fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
 #[test]
 fn a_photograph_lends_its_header_to_a_piece_that_lost_its_own() {
     let [lost, kept] = [0x6E4F, 0x6E50]
-        .map(|seed| Camera::UNCOMMON.picture(1024, 768, "2008:07:12 15:30:00", seed));
+        .map(|seed| Camera::UNCOMMON.picture((1024, 768), "2008:07:12 15:30:00", seed));
     let case = Case::of(Disk::noisy(4 << 20, 0x6E51).with(1 << 20, &lost[5 * BLOCK..]));
     let reference = case.at("reference.jpg");
     std::fs::write(&reference, &kept).expect("room for a reference");
@@ -1446,14 +1446,14 @@ mod same_as_the_baseline {
     }
 
     fn photograph(seed: u64) -> Vec<u8> {
-        Camera::PHONE.picture(640, 480, TAKEN, seed)
+        Camera::PHONE.picture((640, 480), TAKEN, seed)
     }
 
     fn every_image() -> Disk {
         const DATE_TAKEN: [u8; 2] = [0x03, 0x90];
         const DATE_CHANGED: [u8; 2] = [0x32, 0x01];
 
-        let mut edited = Camera::COMPACT.picture(320, 240, "2019:08:11 09:26:35", 0x5E56);
+        let mut edited = Camera::COMPACT.picture((320, 240), "2019:08:11 09:26:35", 0x5E56);
         let (fields, _) = edited.as_chunks_mut::<2>();
         let tag = fields.iter_mut().find(|field| **field == DATE_TAKEN);
         *tag.expect("the field of a date") = DATE_CHANGED;
@@ -1467,12 +1467,12 @@ mod same_as_the_baseline {
     fn photographs() -> Disk {
         let place = |disk: Disk, at: usize, bytes: &[u8]| disk.with(at * BLOCK, bytes);
         let shots = [(0, 0), (2, 0)]
-            .map(|moved| Camera::PHONE.picture_moved(1024, 768, TAKEN, 0x5C0E_0000, moved));
+            .map(|moved| Camera::PHONE.picture_moved((1024, 768), TAKEN, 0x5C0E_0000, moved));
         let [(first, rest), (second, last)] =
             shots.each_ref().map(|shot| shot.split_at(33 * BLOCK));
-        let whole = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E50);
-        let without_header = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E4F);
-        let with_a_hole = Camera::COMPACT.picture(1024, 768, TAKEN, 0x6E52);
+        let whole = Camera::UNCOMMON.picture((1024, 768), TAKEN, 0x6E50);
+        let without_header = Camera::UNCOMMON.picture((1024, 768), TAKEN, 0x6E4F);
+        let with_a_hole = Camera::COMPACT.picture((1024, 768), TAKEN, 0x6E52);
         let hole = with_a_hole.len() / 2 / BLOCK;
 
         let disk = Disk::noisy(10 << 20, 0x5EED_0010);
@@ -1546,7 +1546,7 @@ mod same_as_the_baseline {
     }
 
     fn with_a_photograph(case: Case) -> Case {
-        let photograph = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E50);
+        let photograph = Camera::UNCOMMON.picture((1024, 768), TAKEN, 0x6E50);
         std::fs::write(case.at("kept.jpg"), photograph).expect("room for a photograph");
         case
     }

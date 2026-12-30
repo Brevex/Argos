@@ -500,8 +500,9 @@ fn a_scan_that_fails_on_the_way_says_why_and_what_it_left() {
 #[test]
 fn a_reference_over_the_wire_lends_its_header() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let [lost, kept] = [2, 3]
-        .map(|seed| Camera::UNCOMMON.picture(1024, 768, "2008:07:12 15:30:00", 0x0A0F_0000 + seed));
+    let [lost, kept] = [2, 3].map(|seed| {
+        Camera::UNCOMMON.picture((1024, 768), "2008:07:12 15:30:00", 0x0A0F_0000 + seed)
+    });
     let reference = dir.path().join("reference.jpg");
     std::fs::write(&reference, &kept).expect("write the reference");
     // The second half of a photograph, whose header is nowhere on the medium. Nothing but

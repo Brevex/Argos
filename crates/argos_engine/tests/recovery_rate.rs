@@ -83,9 +83,9 @@ fn seed(sample: usize) -> u64 {
 fn various(sample: usize) -> Vec<u8> {
     let seed = seed(sample);
     match sample % 4 {
-        0 => Camera::COMPACT.picture(1600, 1200, TAKEN, seed),
-        1 => without_exif(&Camera::PHONE.picture(1600, 1200, TAKEN, seed)),
-        2 => Camera::PHONE.picture(2048, 1536, TAKEN, seed),
+        0 => Camera::COMPACT.picture((1600, 1200), TAKEN, seed),
+        1 => without_exif(&Camera::PHONE.picture((1600, 1200), TAKEN, seed)),
+        2 => Camera::PHONE.picture((2048, 1536), TAKEN, seed),
         _ => photo_jpeg(2048, 1536, seed),
     }
 }
@@ -94,8 +94,8 @@ fn various(sample: usize) -> Vec<u8> {
 fn marked(sample: usize) -> Vec<u8> {
     let seed = seed(sample);
     match sample % 4 {
-        0 | 1 => Camera::MARKED.picture(1600, 1200, TAKEN, seed),
-        _ => without_exif(&Camera::MARKED.picture(2048, 1536, TAKEN, seed)),
+        0 | 1 => Camera::MARKED.picture((1600, 1200), TAKEN, seed),
+        _ => without_exif(&Camera::MARKED.picture((2048, 1536), TAKEN, seed)),
     }
 }
 
@@ -103,7 +103,7 @@ fn marked(sample: usize) -> Vec<u8> {
 fn twice(sample: usize) -> Vec<u8> {
     let (seed, moved) = (seed(sample / 2), [(0, 0), (6, 4)][sample % 2]);
     let camera = [Camera::COMPACT, Camera::PHONE][sample / 2 % 2];
-    camera.picture_moved(1600, 1200, TAKEN, seed, moved)
+    camera.picture_moved((1600, 1200), TAKEN, seed, moved)
 }
 
 /// `picture` without the segment that a camera begins it with.
@@ -180,7 +180,7 @@ fn planted(pattern: &Pattern) -> (SparseDisk, Vec<Planted>) {
         }
         at += ((to - from).next_multiple_of(BLOCK) + pattern.gap * BLOCK) as u64;
     }
-    let mut disk = SparseDisk::noisy(at + 64 * BLOCK as u64, 0x5DEE_CE66_D000_0001);
+    let mut disk = SparseDisk::noisy(at + 64 * BLOCK as u64);
     for (at, bytes) in placed {
         disk = disk.with(at, &bytes);
     }
@@ -212,7 +212,7 @@ fn measure(pattern: &Pattern) -> Measured {
         .build()
         .expect("a valid configuration");
     let views = vec![disk.clone(); workers.get()];
-    let medium = Medium::new(views, disk.len()).expect("a medium");
+    let medium = Medium::new(views, disk.len).expect("a medium");
     let mut sink = Collector::new();
     let began = Instant::now();
     ScanSession::new(config)
@@ -380,7 +380,7 @@ fn recovery_rates_per_fragmentation_pattern() {
 mod chunks {
     use argos_engine::carve::png::{self, Attempt, PieceSearch, SearchLimits};
     use argos_engine::carve::{BrokenImage, Scratch, Verdict};
-    use argos_engine::fixture::images::{Planted, photo_png, planted};
+    use argos_engine::fixture::images::{Fragmented, fragmented_on_sparse_disk, photo_png};
 
     use super::{BLOCK, ByteOffset, ByteRange, Duration, Instant, MEMORY, Spans, SparseDisk};
 
@@ -390,8 +390,8 @@ mod chunks {
         photo_png(300, 200, 0x1234_5678_9ABC_DEF0, 8 << 10)
     }
 
-    fn follow(layout: &Planted, claimed: &Spans, limits: SearchLimits) -> Attempt {
-        let (src, end) = (&mut layout.source(), layout.disk.len());
+    fn follow(layout: &Fragmented<SparseDisk>, claimed: &Spans, limits: SearchLimits) -> Attempt {
+        let (src, end) = (&mut layout.disk.clone(), layout.disk.len);
         let scratch = &mut Scratch::new();
         let header = layout.extents[0].start;
         let broken: BrokenImage = match png::validate(src, header, end, scratch) {
@@ -412,11 +412,11 @@ mod chunks {
     #[test]
     fn a_piece_megabytes_from_its_header_is_found_on_either_side() {
         for starts in [[8 * MIB, 32 * MIB], [40 * MIB, 8 * MIB]] {
-            let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
+            let layout = fragmented_on_sparse_disk(64 * MIB, &image(), &starts, BLOCK);
             let found = follow(&layout, &Spans::default(), SearchLimits::default());
             let found = found.reassembly.expect("the image");
             assert_eq!(found.extents, layout.extents);
-            assert_eq!(layout.planted_bytes(), image());
+            assert_eq!(layout.disk.read_extents(&layout.extents), image());
         }
     }
 
@@ -425,7 +425,7 @@ mod chunks {
     #[test]
     fn the_places_nearest_the_break_come_first() {
         let starts = [40 * MIB, 42 * MIB];
-        let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
+        let layout = fragmented_on_sparse_disk(64 * MIB, &image(), &starts, BLOCK);
         let limits = SearchLimits {
             max_hypotheses: 1_100,
             ..SearchLimits::default()
@@ -438,8 +438,8 @@ mod chunks {
     fn an_image_whose_rest_is_not_on_the_medium_is_not_found() {
         let (image, header) = (image(), 8 * MIB);
         let held = &image[..image.len() / 2];
-        let layout = Planted {
-            disk: SparseDisk::noisy(64 * MIB, 0x5DEE_CE66_D000_0001).with(header, held),
+        let layout = Fragmented {
+            disk: SparseDisk::noisy(64 * MIB).with(header, held),
             extents: vec![ByteRange::new(ByteOffset::new(header), held.len() as u64)],
             image,
         };
@@ -453,7 +453,7 @@ mod chunks {
     #[test]
     fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
         let starts = [4, 1500].map(|block| (block * BLOCK) as u64);
-        let layout = planted(8 * MIB, &image(), &starts, BLOCK as u64);
+        let layout = fragmented_on_sparse_disk(8 * MIB, &image(), &starts, BLOCK);
         let elsewhere = |files: u64| -> Spans {
             (0..files)
                 .map(|index| ByteRange::new(ByteOffset::new(8 * MIB + index * 8192), 4096))
@@ -717,7 +717,7 @@ mod disk_history {
             };
             let taken = format!("2008:07:{:02} 15:42:07", 1 + index % 28);
             let seed = (seed + index as u64).wrapping_mul(0x51ED_2A11_0000_0001);
-            let bytes = camera.picture(width, height, &taken, seed);
+            let bytes = camera.picture((width, height), &taken, seed);
             let pixels = decode_rgba(Format::Jpeg, &bytes).expect("a picture");
 
             let (src, scratch) = (&mut Cursor::new(&bytes), &mut Scratch::new());
@@ -1343,7 +1343,11 @@ mod disk_history {
         ];
         let album = each(PICTURES, |index| Photo::take(index, 101));
         let others = each(PICTURES, |index| {
-            Camera::COMPACT.picture(2048, 1536, "2008:07:12 15:30:00", 0x0E_0001 + index as u64)
+            Camera::COMPACT.picture(
+                (2048, 1536),
+                "2008:07:12 15:30:00",
+                0x0E_0001 + index as u64,
+            )
         });
         let outcomes = each(all.len(), |index| {
             written_into(&all[index], &album, &others)

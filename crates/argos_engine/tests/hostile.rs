@@ -1135,9 +1135,9 @@ fn photographs_with_gaps() {
 }
 
 /// A small photograph with something else in place of the blocks that are `gone`.
-fn with_gaps(camera: images::Camera, size: (u16, u16), seed: u64, gone: &[usize]) -> Vec<u8> {
+fn with_gaps(camera: images::Camera, size: (usize, usize), seed: u64, gone: &[usize]) -> Vec<u8> {
     const BLOCK: usize = carve::BLOCK_BYTES;
-    let image = camera.picture(size.0, size.1, "2008:07:12 15:30:00", seed);
+    let image = camera.picture(size, "2008:07:12 15:30:00", seed);
     let noise = images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001).into_bytes();
     let mut disk = images::Disk::filled(image.len()).with(0, &image);
     for block in gone {
@@ -1206,7 +1206,7 @@ fn pieces_of_photographs() {
         (Camera::TURNED, 0..1024),
     ];
     let inputs = inputs.map(|(camera, gone)| {
-        let image = camera.picture(656, 160, "2008:07:12 15:30:00", 0x0D0A_0003);
+        let image = camera.picture((656, 160), "2008:07:12 15:30:00", 0x0D0A_0003);
         let disk = Disk::noisy(image.len(), 0x9A11_0000_0000_0001);
         let disk = disk.with(0, &image[..gone.start]);
         disk.with(gone.end, &image[gone.end..]).into_bytes()
