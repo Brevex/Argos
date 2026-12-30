@@ -51,7 +51,7 @@ other: the `argos` program joins them.
    folders or the records of files are left, and nothing that says where they
    began. Once the length of every image is known, the files that have these
    lengths say it
-   ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
+   ([filesystem.rs](../crates/argos_engine/src/pipeline/filesystem.rs)).
 5. **Reassembly.** The JPEG data that nothing has is read once, and what every
    place of it shows is kept in memory, without the quantizers. So one reading
    serves all photographs that share their Huffman tables, whatever their
@@ -106,10 +106,9 @@ other: the `argos` program joins them.
    history of the disk.
 
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
-order. Their code is beside it in
-[pipeline/](../crates/argos_engine/src/pipeline): the sweep and the validation
-in `sweep.rs`, the file systems in `filesystem.rs`, `orphans.rs` and
-`election.rs`, the reassembly in `reassembly.rs` and `photographs.rs`, and the
+order. The sweep and the validation are in it. The others are beside it in
+[pipeline/](../crates/argos_engine/src/pipeline): the file systems in
+`filesystem.rs`, the reassembly in `reassembly.rs` and `photographs.rs`, and the
 report in `output.rs` and `inventory.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
