@@ -26,14 +26,15 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use super::compose::{Composed, Entered, Units, compose};
+use super::compose::{
+    Border, Composed, Entered, Units, WINDOW, compose, from_the_end, goes_on, shown_in, values_of,
+};
 use super::entropy::{DcValues, Level};
 use super::evidence::{
     McuSample, PredictionMap, Predictor, Thumbnail, ThumbnailMatch, ThumbnailOverlay, WINDOW_MCUS,
     window_levels,
 };
 use super::join::{MAX_DISCONTINUITY, Photograph};
-use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
 use super::runs::{ImageEnd, ImageEnds, OrphanRun};
 use super::{

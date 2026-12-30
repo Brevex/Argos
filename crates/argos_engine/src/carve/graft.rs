@@ -24,13 +24,13 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
-use super::compose::{Entered, Units, compose};
+use super::compose::{
+    APART, Border, Entered, MOST_ASKED, Units, WINDOW, across_of, compose, from_the_end, shown_in,
+    values_of,
+};
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
 use super::evidence::McuSample;
 use super::join::{self, Photograph};
-use super::piece::{
-    APART, Border, MOST_ASKED, WINDOW, across_of, from_the_end, shown_in, values_of,
-};
 use super::raster::Raster;
 use super::runs::OrphanRun;
 use super::{

@@ -77,7 +77,7 @@ other: the `argos` program joins them.
    a row is gone, the lines above and below the hole say how much. The place of
    any other piece between two holes is where the thumbnail shows it. Where such
    a piece begins and ends its pixels say
-   ([piece.rs](../crates/argos_engine/src/carve/piece.rs)). With nothing behind
+   ([compose.rs](../crates/argos_engine/src/carve/compose.rs)). With nothing behind
    the first hole the beginning is reported as partial. What nobody has then are
    pieces of photographs whose header is gone. Each is shown as a picture of its
    own, with the header of another photograph or the one that most cameras write
@@ -127,7 +127,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind and how it is found in `src/fs.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/raster.rs` |
-| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/png.rs` for PNG |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/compose.rs` for where a piece of either begins and ends and for the file that they make, `src/carve/png.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
