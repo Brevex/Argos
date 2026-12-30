@@ -216,7 +216,7 @@ struct AcquireArgs {
 impl AcquireArgs {
     fn run(self) -> anyhow::Result<()> {
         let acquisition = Acquisition::open(&self.source, &self.to, self.retries)?;
-        console::copying(&acquisition);
+        console::print_copy_start(&acquisition);
         let stop = Arc::new(AtomicBool::new(false));
         let requested = Arc::clone(&stop);
         console::on_command(move |command| {
