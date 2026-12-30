@@ -675,6 +675,20 @@ fn a_map_of_ddrescue_says_the_same_here_and_there() {
 }
 
 #[test]
+fn a_map_says_how_large_the_medium_is_and_what_of_it_is_bad() {
+    let text = "
+        # current_pos  current_status  current_pass
+        0x3000         +               1
+        #  pos   size  status
+        0x0000  0x2000  +
+        0x2000  0x1000  -
+    ";
+    let map: CopyMap = text.parse().expect("it is a map");
+    assert_eq!(map.size(), 0x3000);
+    assert_eq!(map.bytes_in(RegionState::Bad), 0x1000);
+}
+
+#[test]
 fn a_text_that_is_not_the_map_of_a_copy_is_refused_at_its_line() {
     let refused = |text: &str| {
         let error = text.parse::<CopyMap>().expect_err(text);

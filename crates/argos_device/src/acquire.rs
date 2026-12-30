@@ -38,12 +38,12 @@ const MAX_READ_BYTES: u64 = 1024 * 1024;
 /// Which part of the medium is left out behind the first step that fails, and the least it can
 /// be. `ddrescue` found the share with disks that have a dead head: less takes more failed
 /// reads to get over a bad stretch, and more leaves more to be read backwards.
-const MIN_SKIP_DIVISOR: u64 = 32_768;
-/// See [`MIN_SKIP_DIVISOR`].
+const INITIAL_SKIP_DIVISOR: u64 = 32_768;
+/// See [`INITIAL_SKIP_DIVISOR`].
 const MIN_SKIP_BYTES: u64 = 64 * 1024;
 
 /// Which part of the medium is left out at most, however many steps failed in a row.
-const MAX_SKIP_DIVISOR: u64 = 100;
+const LARGEST_SKIP_DIVISOR: u64 = 100;
 
 /// Longest stretch between two bad edges that is read before the longer ones: what a step in
 /// front of and one behind a bad place leave.
@@ -59,6 +59,13 @@ const MAX_FAILURES_IN_A_ROW: usize = 8;
 ///
 /// They lie all over what was read, so that some hold data on any disk that was in use.
 const COMPARED_SAMPLES: u64 = 64;
+
+/// Most runs that a map may have.
+///
+/// They are kept in memory, and a text can name any number of them (`A-BOUNDED-ALLOC`). A
+/// disk with half a million separate bad places would need days of failed reads to show
+/// them.
+const MAX_RUNS: usize = 1 << 20;
 
 /// How far a copy has got, in sectors.
 ///
@@ -163,22 +170,22 @@ pub struct CopyPasses {
     source: Source,
     map: CopyMap,
     pass: Pass,
-    /// Where the pass goes on: with what lies behind this, or before it when it runs backwards.
     position: u64,
-    /// Bytes to leave out behind the next step that fails.
     skip_bytes: u64,
     retries: u32,
-    /// What the part of the copy that this pass belongs to had to do when it began, and in a
-    /// pass over the bad sectors what it has done.
     total_bytes: u64,
     retried_bytes: u64,
-    /// What failed since the medium last gave something, and the state it was in before.
     unconfirmed_failures: Vec<(Range<u64>, RegionState)>,
-    /// What the medium gave first and last, to be asked for again when it goes silent. The
-    /// last can lie at the edge of what is bad, and fail by itself.
-    samples: [Option<(u64, Vec<u8>)>; 2],
-    /// As long as a step. A read has the first part of it.
+    first_sample: Option<Sample>,
+    last_sample: Option<Sample>,
     buffer: Box<[u8]>,
+}
+
+/// What the medium gave at `offset`.
+#[derive(Clone, Debug)]
+struct Sample {
+    offset: u64,
+    bytes: Vec<u8>,
 }
 
 impl CopyPasses {
@@ -192,45 +199,29 @@ impl CopyPasses {
     #[must_use]
     pub fn new(source: Source, map: CopyMap, retries: u32) -> Self {
         let size = source.geometry().capacity_bytes();
-        let sector = u64::from(source.geometry().sector_size().get());
+        let sector_bytes = u64::from(source.geometry().sector_size().get());
         assert_eq!(map.size(), size, "a map of another medium");
         assert!(
-            map.runs().all(|(run, _)| run.start.is_multiple_of(sector)),
-            "a map in other sectors than those of {sector} bytes"
+            map.runs()
+                .all(|(run, _)| run.start.is_multiple_of(sector_bytes)),
+            "a map in other sectors than those of {sector_bytes} bytes"
         );
-        let at = match map.status {
-            CopyStatus {
-                position: at,
-                phase: Phase::Copying,
-                pass: 1,
-            } => at.min(size),
-            // The first pass leaves nothing out but behind what failed. The other passes find
-            // what they have to do in the states.
-            _ => map
-                .runs()
-                .map(|(run, _)| run.start)
-                .find(|&at| {
-                    map.state_at(at) == Some(RegionState::Untried)
-                        && may_be_readable(map.state_before(at))
-                })
-                .unwrap_or(size),
-        };
+        let position = resume_position(&map);
         let mut passes = Self {
             source,
-            pass: Pass::CopyForwards,
-            position: at,
             map,
+            pass: Pass::CopyForwards,
+            position: position - position % sector_bytes,
             skip_bytes: 0,
             retries,
             total_bytes: 0,
             retried_bytes: 0,
             unconfirmed_failures: Vec::with_capacity(MAX_FAILURES_IN_A_ROW),
-            samples: [None, None],
+            first_sample: None,
+            last_sample: None,
             buffer: vec![0; usize::try_from(MAX_READ_BYTES).expect("a megabyte")].into(),
         };
-        passes.skip_bytes = passes.fraction_of_medium(MIN_SKIP_DIVISOR);
-        // A map of `ddrescue` can name any byte here.
-        passes.position -= passes.position % sector;
+        passes.skip_bytes = passes.skip_for(INITIAL_SKIP_DIVISOR);
         passes
     }
 
@@ -242,51 +233,27 @@ impl CopyPasses {
 
     /// Whether `image` holds what the medium gives where the map says that it was read.
     ///
-    /// Disks change their names from one start of a system to the next. A copy that went on
-    /// from another disk would be a copy of neither. Some places are compared, the first of the
-    /// medium among them, where a partition table has a number of its own.
-    ///
     /// # Errors
     ///
     /// Fails when `image` cannot be read where the map says that it holds something.
     pub fn matches_image(&mut self, image: &mut (impl Read + Seek)) -> io::Result<bool> {
-        let unit = self.physical_sector_bytes();
-        let read = self.map.bytes_in(RegionState::Read);
-        let apart = read.div_ceil(COMPARED_SAMPLES).max(1);
-        let mut spots = Vec::new();
-        // The bytes that were read, counted without those between them.
-        let mut passed = 0;
-        for (run, _) in self
-            .map
-            .runs()
-            .filter(|(_, state)| *state == RegionState::Read)
-        {
-            while spots.len() as u64 * apart < (passed + run.end - run.start).min(read) {
-                let at = run.start + spots.len() as u64 * apart - passed;
-                let at = (at - at % unit).max(run.start);
-                spots.push(at..run.end.min(at + unit));
-            }
-            passed += run.end - run.start;
-        }
-        let (mut same, mut others) = (0, 0);
-        for spot in &spots {
-            let Some(given) = self.probe(spot.clone()) else {
+        let ranges = self.sample_ranges();
+        let (mut equal, mut different) = (0, 0);
+        for range in &ranges {
+            let Some(bytes) = self.probe(range.clone()) else {
                 continue;
             };
-            let mut held = vec![0; given.len()];
-            image.seek(SeekFrom::Start(spot.start))?;
-            image.read_exact(&mut held)?;
-            if held == given {
-                // Where neither has anything, both say as little.
-                same += u32::from(given.iter().any(|byte| *byte != 0));
-                self.samples[0].get_or_insert_with(|| (spot.start, given.clone()));
-                self.samples[1] = Some((spot.start, given));
-            } else {
-                others += 1;
+            let mut copied = vec![0; bytes.len()];
+            image.seek(SeekFrom::Start(range.start))?;
+            image.read_exact(&mut copied)?;
+            if copied != bytes {
+                different += 1;
+                continue;
             }
+            equal += u32::from(bytes.iter().any(|byte| *byte != 0));
+            self.keep_sample(range.start, bytes);
         }
-        // A disk that somebody goes on using differs in a few places.
-        Ok(spots.is_empty() || self.samples[0].is_some() && same >= others)
+        Ok(ranges.is_empty() || self.first_sample.is_some() && equal >= different)
     }
 
     /// Makes the next read, and writes what it gave into `image` at the same place.
@@ -310,123 +277,75 @@ impl CopyPasses {
             image.write_all(&self.buffer[..len])?;
             self.map.set(range.clone(), RegionState::Read);
             self.unconfirmed_failures.clear();
-            self.keep_sample(range.end, len);
+            self.sample_end_of_read(range.end, len);
         } else if !self.record_failure(range.clone()) {
             return Ok(CopyStep::MediumLost);
         }
         self.advance(range, read.is_some());
-        let (phase, pass) = self.pass.phase();
-        let at = self.position;
-        self.map.status = CopyStatus {
-            position: at,
-            phase,
-            pass,
-        };
+        self.update_status();
         Ok(CopyStep::Attempted(self.progress()))
     }
 
-    /// Reads `range` into the first part of the buffer, and says how much that is. `None` when
-    /// it fails.
-    fn read_into_buffer(&mut self, range: &Range<u64>) -> Option<usize> {
-        let len = usize::try_from(range.end - range.start).expect("no read is longer than a step");
-        let lba = self.lba(range.start);
-        let read = self.source.read_at(lba, &mut self.buffer[..len]);
-        read.is_ok().then_some(len)
-    }
-
-    /// Notes that `range` failed. `false` when that says nothing of it, because the medium is
-    /// not there.
-    fn record_failure(&mut self, range: Range<u64>) -> bool {
-        let was = self.map.state_at(range.start).expect("it is on the medium");
-        let state = match self.pass {
-            Pass::CopyForwards | Pass::CopyBackwards | Pass::SweepRest => RegionState::Untrimmed,
-            _ => RegionState::Bad,
-        };
-        self.map.set(range.clone(), state);
-        self.unconfirmed_failures.push((range, was));
-        if self.unconfirmed_failures.len() < MAX_FAILURES_IN_A_ROW {
-            return true;
-        }
-        let is_there = self.still_answers();
-        if is_there {
-            self.unconfirmed_failures.clear();
-        } else {
-            self.undo_unanswered();
-        }
-        is_there
-    }
-
-    /// What to read next, going on to the pass that has something to read.
     fn next_read(&mut self) -> Option<Range<u64>> {
         loop {
-            let (map, at) = (&self.map, self.position);
-            let step = |run: Range<u64>| {
-                run.start..run.end.min(next_multiple_after(run.start, MAX_READ_BYTES))
-            };
-            let unit = self.physical_sector_bytes();
-            let first =
-                |run: Range<u64>| run.start..run.end.min(next_multiple_after(run.start, unit));
-            let last =
-                |run: Range<u64>| run.start.max(last_multiple_before(run.end, unit))..run.end;
-            let next = match self.pass {
-                Pass::CopyForwards | Pass::SweepRest => {
-                    map.next_run_in(RegionState::Untried, at).map(step)
-                }
-                Pass::CopyBackwards => self.next_read_backwards(),
-                Pass::TrimEdges | Pass::TrimSweptEdges => self.next_untrimmed_edge(),
-                Pass::ScrapeShortRuns => self.next_short_run().map(first),
-                Pass::ScrapeLongRuns => map.next_run_in(RegionState::Unscraped, at).map(first),
-                Pass::Retry(_) if self.pass.is_backwards() => {
-                    map.previous_run_in(RegionState::Bad, at).map(last)
-                }
-                Pass::Retry(_) => map.next_run_in(RegionState::Bad, at).map(first),
-            };
+            let next = self.next_read_in_pass();
             if next.is_some() {
                 return next;
             }
-            let is_bad = self.map.bytes_in(RegionState::Bad) > 0;
-            self.pass = self.pass.next(if is_bad { self.retries } else { 0 })?;
-            let size = self.map.size();
-            self.position = if self.pass.is_backwards() { size } else { 0 };
-            match self.pass {
-                Pass::CopyBackwards => self.total_bytes = self.map.unresolved_bytes(),
-                Pass::Retry(_) => {
-                    (self.total_bytes, self.retried_bytes) =
-                        (self.map.bytes_in(RegionState::Bad), 0);
-                }
-                _ => {}
-            }
+            let has_bad = self.map.bytes_in(RegionState::Bad) > 0;
+            let next_pass = self.pass.next(if has_bad { self.retries } else { 0 })?;
+            self.begin_pass(next_pass);
         }
     }
 
-    /// The end of the last stretch before here that was left out, when what comes next was
-    /// read. The end of the medium speaks against it as little.
+    fn next_read_in_pass(&mut self) -> Option<Range<u64>> {
+        let sector_bytes = self.physical_sector_bytes();
+        let next_run = |state| self.map.next_run_in(state, self.position);
+        match self.pass {
+            Pass::CopyForwards | Pass::SweepRest => {
+                next_run(RegionState::Untried).map(|run| first_block(run, MAX_READ_BYTES))
+            }
+            Pass::CopyBackwards => self.next_read_backwards(),
+            Pass::TrimEdges | Pass::TrimSweptEdges => self.next_untrimmed_edge(),
+            Pass::ScrapeShortRuns => self
+                .next_short_run()
+                .map(|run| first_block(run, sector_bytes)),
+            Pass::ScrapeLongRuns => {
+                next_run(RegionState::Unscraped).map(|run| first_block(run, sector_bytes))
+            }
+            Pass::Retry(_) if self.pass.is_backwards() => self
+                .map
+                .previous_run_in(RegionState::Bad, self.position)
+                .map(|run| last_block(run, sector_bytes)),
+            Pass::Retry(_) => next_run(RegionState::Bad).map(|run| first_block(run, sector_bytes)),
+        }
+    }
+
     fn next_read_backwards(&mut self) -> Option<Range<u64>> {
         while let Some(run) = self
             .map
             .previous_run_in(RegionState::Untried, self.position)
         {
             if may_be_readable(self.map.state_at(run.end)) {
-                return Some(run.start.max(last_multiple_before(run.end, MAX_READ_BYTES))..run.end);
+                return Some(last_block(run, MAX_READ_BYTES));
             }
             self.position = run.start;
         }
         None
     }
 
-    /// The next sector at an edge of what failed, on the side of which everything reads.
     fn next_untrimmed_edge(&mut self) -> Option<Range<u64>> {
-        let unit = self.physical_sector_bytes();
+        let sector_bytes = self.physical_sector_bytes();
         while let Some(run) = self.map.next_run_in(RegionState::Untrimmed, self.position) {
-            let around = [self.map.state_before(run.start), self.map.state_at(run.end)];
-            if may_be_readable(around[0]) {
-                return Some(run.start..run.end.min(next_multiple_after(run.start, unit)));
+            let before = self.map.state_before(run.start);
+            let after = self.map.state_at(run.end);
+            if may_be_readable(before) {
+                return Some(first_block(run, sector_bytes));
             }
-            if may_be_readable(around[1]) {
-                return Some(run.start.max(last_multiple_before(run.end, unit))..run.end);
+            if may_be_readable(after) {
+                return Some(last_block(run, sector_bytes));
             }
-            // What nobody tried yet beside it can turn out to read.
-            if !around.contains(&Some(RegionState::Untried)) {
+            if ![before, after].contains(&Some(RegionState::Untried)) {
                 self.map.set(run.clone(), RegionState::Unscraped);
             }
             self.position = run.end;
@@ -434,7 +353,6 @@ impl CopyPasses {
         None
     }
 
-    /// The next stretch between two bad edges that is a short one.
     fn next_short_run(&mut self) -> Option<Range<u64>> {
         while let Some(run) = self.map.next_run_in(RegionState::Unscraped, self.position) {
             if run.end - run.start <= MAX_SHORT_RUN_BYTES {
@@ -445,42 +363,68 @@ impl CopyPasses {
         None
     }
 
-    /// Goes on behind `range`, or before it, after it was read or failed to be.
+    fn begin_pass(&mut self, pass: Pass) {
+        self.pass = pass;
+        self.position = if pass.is_backwards() {
+            self.map.size()
+        } else {
+            0
+        };
+        match pass {
+            Pass::CopyBackwards => self.total_bytes = self.map.unresolved_bytes(),
+            Pass::Retry(_) => {
+                self.total_bytes = self.map.bytes_in(RegionState::Bad);
+                self.retried_bytes = 0;
+            }
+            _ => {}
+        }
+    }
+
     fn advance(&mut self, range: Range<u64>, is_read: bool) {
         match self.pass {
-            Pass::CopyForwards => {
+            Pass::CopyForwards if is_read => {
                 self.position = range.end;
-                if is_read {
-                    self.skip_bytes = self.fraction_of_medium(MIN_SKIP_DIVISOR);
-                } else {
-                    let end = range.end.saturating_add(self.skip_bytes);
-                    self.position = end.min(self.map.size());
-                    self.skip_bytes =
-                        (self.skip_bytes * 2).min(self.fraction_of_medium(MAX_SKIP_DIVISOR));
-                }
+                self.skip_bytes = self.skip_for(INITIAL_SKIP_DIVISOR);
+            }
+            Pass::CopyForwards => {
+                let end = range.end.saturating_add(self.skip_bytes);
+                self.position = end.min(self.map.size());
+                self.skip_bytes = (self.skip_bytes * 2).min(self.skip_for(LARGEST_SKIP_DIVISOR));
             }
             Pass::CopyBackwards => {
-                // Behind a step that fails lies what is bad, and nothing says how far.
-                let rest = self.map.previous_run_in(RegionState::Untried, range.start);
-                let rest = rest.filter(|run| !is_read && run.end == range.start);
-                self.position = rest.map_or(range.start, |run| run.start);
+                self.position = self
+                    .map
+                    .previous_run_in(RegionState::Untried, range.start)
+                    .filter(|run| !is_read && run.end == range.start)
+                    .map_or(range.start, |rest| rest.start);
             }
-            // These find their next place in the states around it.
             Pass::TrimEdges | Pass::TrimSweptEdges => {}
             Pass::SweepRest | Pass::ScrapeShortRuns | Pass::ScrapeLongRuns => {
                 self.position = range.end;
             }
             Pass::Retry(_) => {
                 self.retried_bytes += range.end - range.start;
-                let is_backwards = self.pass.is_backwards();
-                self.position = if is_backwards { range.start } else { range.end };
+                self.position = if self.pass.is_backwards() {
+                    range.start
+                } else {
+                    range.end
+                };
             }
         }
     }
 
+    fn update_status(&mut self) {
+        let (phase, pass) = self.pass.phase();
+        self.map.status = CopyStatus {
+            position: self.position,
+            phase,
+            pass,
+        };
+    }
+
     fn progress(&self) -> CopyProgress {
-        let sector = u64::from(self.source.geometry().sector_size().get());
-        let sectors = |bytes: u64| bytes / sector;
+        let sector_bytes = u64::from(self.source.geometry().sector_size().get());
+        let sectors = |bytes: u64| bytes / sector_bytes;
         match self.pass {
             Pass::CopyForwards => CopyProgress::Swept {
                 done: sectors(self.position),
@@ -497,91 +441,144 @@ impl CopyPasses {
         }
     }
 
-    /// Keeps the last sector of the `len` bytes that were just read, which end at `end`.
-    fn keep_sample(&mut self, end: u64, len: usize) {
-        let unit = usize::try_from(self.physical_sector_bytes()).unwrap_or(usize::MAX);
-        let last = &self.buffer[len.saturating_sub(unit)..len];
-        let last = Some((end - last.len() as u64, last.to_vec()));
-        if self.samples[0].is_none() {
-            self.samples[0].clone_from(&last);
-        }
-        self.samples[1] = last;
+    fn read_into_buffer(&mut self, range: &Range<u64>) -> Option<usize> {
+        let len = usize::try_from(range.end - range.start).expect("no read is longer than a step");
+        let lba = self.lba(range.start);
+        let read = self.source.read_at(lba, &mut self.buffer[..len]);
+        read.is_ok().then_some(len)
     }
 
-    /// Whether the medium still gives what it gave before.
-    ///
-    /// One that gave nothing yet is asked in more than a hundred places by the first pass, and
-    /// after that no other pass will get anything from it.
-    fn still_answers(&mut self) -> bool {
-        let known: Vec<_> = self.samples.iter().flatten().cloned().collect();
-        let mut gives = |(at, bytes): &(u64, Vec<u8>)| {
-            let range = *at..at + bytes.len() as u64;
-            self.probe(range).is_some_and(|given| given == *bytes)
-        };
-        known.iter().any(&mut gives) || known.is_empty() && self.pass == Pass::CopyForwards
-    }
-
-    /// What the medium gives at `range`.
     fn probe(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
         let mut bytes = vec![0; usize::try_from(range.end - range.start).ok()?];
         let read = self.source.read_at(self.lba(range.start), &mut bytes);
         read.ok().map(|()| bytes)
     }
 
-    /// Forgets what failed while the medium was not there.
-    fn undo_unanswered(&mut self) {
-        for (range, was) in self.unconfirmed_failures.drain(..).rev() {
+    /// Notes that `range` failed, and says whether the medium still answers.
+    fn record_failure(&mut self, range: Range<u64>) -> bool {
+        let state_before = self.map.state_at(range.start).expect("it is on the medium");
+        let state = match self.pass {
+            Pass::CopyForwards | Pass::CopyBackwards | Pass::SweepRest => RegionState::Untrimmed,
+            _ => RegionState::Bad,
+        };
+        self.map.set(range.clone(), state);
+        self.unconfirmed_failures.push((range, state_before));
+        if self.unconfirmed_failures.len() < MAX_FAILURES_IN_A_ROW {
+            return true;
+        }
+        if self.still_answers() {
+            self.unconfirmed_failures.clear();
+            return true;
+        }
+        self.undo_unconfirmed_failures();
+        false
+    }
+
+    fn still_answers(&mut self) -> bool {
+        let (Some(first), Some(last)) = (self.first_sample.clone(), self.last_sample.clone())
+        else {
+            return self.pass == Pass::CopyForwards;
+        };
+        [first, last].into_iter().any(|sample| {
+            let range = sample.offset..sample.offset + sample.bytes.len() as u64;
+            self.probe(range) == Some(sample.bytes)
+        })
+    }
+
+    fn undo_unconfirmed_failures(&mut self) {
+        while let Some((range, state_before)) = self.unconfirmed_failures.pop() {
             if self.pass == Pass::CopyForwards {
                 self.position = range.start;
             }
-            self.map.set(range, was);
+            self.map.set(range, state_before);
         }
-        let (phase, pass) = self.pass.phase();
-        self.map.status = CopyStatus {
-            position: self.position,
-            phase,
-            pass,
-        };
+        self.update_status();
     }
 
-    /// One part in `share` of the medium, to be left out.
-    fn fraction_of_medium(&self, share: u64) -> u64 {
-        let part = (self.map.size() / share).max(MIN_SKIP_BYTES);
-        part.next_multiple_of(self.physical_sector_bytes())
+    /// Ranges of one sector each, spread evenly over the bytes that were read.
+    fn sample_ranges(&self) -> Vec<Range<u64>> {
+        let sector_bytes = self.physical_sector_bytes();
+        let spacing = self
+            .map
+            .bytes_in(RegionState::Read)
+            .div_ceil(COMPARED_SAMPLES);
+        let mut ranges = Vec::new();
+        let (mut passed_bytes, mut next_sample) = (0, 0);
+        let runs = self.map.runs();
+        for (run, _) in runs.filter(|(_, state)| *state == RegionState::Read) {
+            let run_bytes = run.end - run.start;
+            while next_sample < passed_bytes + run_bytes {
+                let at = run.start + (next_sample - passed_bytes);
+                let start = (at - at % sector_bytes).max(run.start);
+                ranges.push(start..run.end.min(start + sector_bytes));
+                next_sample += spacing;
+            }
+            passed_bytes += run_bytes;
+        }
+        ranges
     }
 
-    /// Bytes that fail together, and are tried together when it comes to single sectors.
+    fn sample_end_of_read(&mut self, end: u64, len: usize) {
+        let sector_bytes = usize::try_from(self.physical_sector_bytes()).unwrap_or(usize::MAX);
+        let bytes = self.buffer[len.saturating_sub(sector_bytes)..len].to_vec();
+        self.keep_sample(end - bytes.len() as u64, bytes);
+    }
+
+    fn keep_sample(&mut self, offset: u64, bytes: Vec<u8>) {
+        let sample = Sample { offset, bytes };
+        self.first_sample.get_or_insert_with(|| sample.clone());
+        self.last_sample = Some(sample);
+    }
+
+    fn skip_for(&self, divisor: u64) -> u64 {
+        (self.map.size() / divisor)
+            .max(MIN_SKIP_BYTES)
+            .next_multiple_of(self.physical_sector_bytes())
+    }
+
     fn physical_sector_bytes(&self) -> u64 {
         u64::from(self.source.physical_sector().get())
     }
 
-    fn lba(&self, at: u64) -> Lba {
-        Lba::new(at / u64::from(self.source.geometry().sector_size().get()))
+    fn lba(&self, offset: u64) -> Lba {
+        Lba::new(offset / u64::from(self.source.geometry().sector_size().get()))
     }
+}
+
+/// Where the first pass goes on: where it was, or at the first stretch that no failure left out.
+fn resume_position(map: &CopyMap) -> u64 {
+    if let CopyStatus {
+        position,
+        phase: Phase::Copying,
+        pass: 1,
+    } = map.status
+    {
+        return position.min(map.size());
+    }
+    map.runs()
+        .find(|(run, state)| {
+            *state == RegionState::Untried && may_be_readable(map.state_before(run.start))
+        })
+        .map_or(map.size(), |(run, _)| run.start)
 }
 
 /// Whether what lies on this side of a stretch says that it may read. Past either end of the
 /// medium nothing says otherwise.
-fn may_be_readable(side: Option<RegionState>) -> bool {
-    matches!(side, None | Some(RegionState::Read))
+fn may_be_readable(neighbour: Option<RegionState>) -> bool {
+    matches!(neighbour, None | Some(RegionState::Read))
 }
 
-/// The first multiple of `unit` behind `at`.
-fn next_multiple_after(at: u64, unit: u64) -> u64 {
-    (at - at % unit).saturating_add(unit)
+/// The part of `run` that lies in the first block of `block_bytes` it touches.
+fn first_block(run: Range<u64>, block_bytes: u64) -> Range<u64> {
+    let block_end = (run.start - run.start % block_bytes).saturating_add(block_bytes);
+    run.start..run.end.min(block_end)
 }
 
-/// The last multiple of `unit` before `end`, which is not zero.
-fn last_multiple_before(end: u64, unit: u64) -> u64 {
-    (end - 1) / unit * unit
+/// The part of `run`, which is not empty, that lies in the last block of `block_bytes`.
+fn last_block(run: Range<u64>, block_bytes: u64) -> Range<u64> {
+    let block_start = (run.end - 1) / block_bytes * block_bytes;
+    run.start.max(block_start)..run.end
 }
-
-/// Most runs that a map may have.
-///
-/// They are kept in memory, and a text can name any number of them (`A-BOUNDED-ALLOC`). A
-/// disk with half a million separate bad places would need days of failed reads to show
-/// them.
-const MAX_RUNS: usize = 1 << 20;
 
 /// What is known of a run of bytes, the least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -671,22 +668,6 @@ pub(crate) struct CopyStatus {
 /// The text is what the manual of `ddrescue` describes under "Mapfile structure": a `#`
 /// begins a comment, the first line says what the copy was doing and where, and every other
 /// line names a run of bytes, in order and with no gap between them.
-///
-/// ```
-/// use argos_device::acquire::{CopyMap, RegionState};
-///
-/// let map: CopyMap = "
-///     ## current_pos  current_status  current_pass
-///     0x3000         +               1
-///     ##  pos   size  status
-///     0x0000  0x2000  +
-///     0x2000  0x1000  -
-/// "
-/// .parse()?;
-/// assert_eq!(map.size(), 0x3000);
-/// assert_eq!(map.bytes_in(RegionState::Bad), 0x1000);
-/// # Ok::<(), argos_device::acquire::CopyMapError>(())
-/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyMap {
     /// Where each run begins, and its state. It ends where the next one begins, which is
@@ -778,6 +759,26 @@ impl CopyMap {
         self.size += bytes;
     }
 
+    /// Adds the run of bytes that a line of the text names.
+    fn append_line(&mut self, words: &[&str]) -> Result<(), &'static str> {
+        let (start, size, state) = parse_run(words).ok_or("it names no run of bytes")?;
+        if start.checked_add(size).is_none() {
+            return Err("it ends past the largest number there is");
+        }
+        if self.size == 0 {
+            // A copy of a part of a medium begins behind the start.
+            self.append(start, RegionState::Untried);
+        }
+        if start != self.size {
+            return Err("it does not begin where the line before it ends");
+        }
+        self.append(size, state);
+        if self.runs.len() > MAX_RUNS {
+            return Err("it is one more run of bytes than a map may have");
+        }
+        Ok(())
+    }
+
     /// Puts the bytes of `range` into `state`, whatever they were in.
     pub(crate) fn set(&mut self, range: Range<u64>, state: RegionState) {
         assert!(
@@ -852,12 +853,16 @@ impl CopyMap {
 impl fmt::Display for CopyMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let CopyStatus {
-            position: at,
+            position,
             phase,
             pass,
         } = self.status;
         writeln!(f, "# current_pos  current_status  current_pass")?;
-        writeln!(f, "0x{at:08X}     {}               {pass}", phase.mark())?;
+        writeln!(
+            f,
+            "0x{position:08X}     {}               {pass}",
+            phase.mark()
+        )?;
         writeln!(f, "#      pos        size  status")?;
         for (run, state) in self.runs() {
             let size = run.end - run.start;
@@ -876,9 +881,10 @@ impl FromStr for CopyMap {
 
     fn from_str(text: &str) -> Result<Self, CopyMapError> {
         let mut lines = text.lines().zip(1_usize..).filter_map(|(line, number)| {
-            let words = line.split_whitespace();
-            // Behind a `#` that begins a word stands a comment.
-            let words: Vec<&str> = words.take_while(|word| !word.starts_with('#')).collect();
+            let words: Vec<&str> = line
+                .split_whitespace()
+                .take_while(|word| !word.starts_with('#'))
+                .collect();
             (!words.is_empty()).then_some((number, words))
         });
 
@@ -887,30 +893,9 @@ impl FromStr for CopyMap {
         })?;
         let mut map = Self::new(0);
         map.status = parse_status(&words).map_err(|what| CopyMapError::at(number, what))?;
-
         for (number, words) in lines {
-            let (start, size, state) = parse_run(&words)
-                .ok_or_else(|| CopyMapError::at(number, "it names no run of bytes"))?;
-            let end = start.checked_add(size).ok_or_else(|| {
-                CopyMapError::at(number, "it ends past the largest number there is")
-            })?;
-            if map.size == 0 {
-                // A copy of a part of a medium begins behind the start.
-                map.append(start, RegionState::Untried);
-            }
-            if start != map.size {
-                return Err(CopyMapError::at(
-                    number,
-                    "it does not begin where the line before it ends",
-                ));
-            }
-            map.append(end - start, state);
-            if map.runs.len() > MAX_RUNS {
-                return Err(CopyMapError::at(
-                    number,
-                    "it is one more run of bytes than a map may have",
-                ));
-            }
+            map.append_line(&words)
+                .map_err(|what| CopyMapError::at(number, what))?;
         }
         Ok(map)
     }
@@ -918,27 +903,28 @@ impl FromStr for CopyMap {
 
 /// What the first line of a map says, or what is wrong with it.
 fn parse_status(words: &[&str]) -> Result<CopyStatus, &'static str> {
-    let (at, mark, pass) = match *words {
+    const UNREADABLE: &str = "it does not say how far the copy was";
+    let (position, mark, pass) = match *words {
         // Older versions do not say which pass it was.
-        [at, mark] => (at, mark, "1"),
-        [at, mark, pass] => (at, mark, pass),
-        _ => return Err("it does not say how far the copy was"),
+        [position, mark] => (position, mark, "1"),
+        [position, mark, pass] => (position, mark, pass),
+        _ => return Err(UNREADABLE),
     };
     let phase = match mark {
         // What was filled in later is marked like what was read.
         "F" => return Err("it says that the copy was filled in, so nothing tells what was read"),
         // A map that was made from the copy tells the same as any other.
-        "G" => Some(Phase::Finished),
-        _ => Phase::ALL.into_iter().find(|phase| phase.mark() == mark),
+        "G" => Phase::Finished,
+        _ => Phase::ALL
+            .into_iter()
+            .find(|phase| phase.mark() == mark)
+            .ok_or(UNREADABLE)?,
     };
-    let work = || {
-        Some(CopyStatus {
-            position: parse_number(at)?,
-            phase: phase?,
-            pass: pass.parse().ok()?,
-        })
-    };
-    work().ok_or("it does not say how far the copy was")
+    Ok(CopyStatus {
+        position: parse_number(position).ok_or(UNREADABLE)?,
+        phase,
+        pass: pass.parse().map_err(|_not_a_number| UNREADABLE)?,
+    })
 }
 
 /// The run of bytes that a line names: where it begins, how long it is, and its state.
