@@ -493,7 +493,7 @@ impl<V: Read + Seek> FileRecovery<'_, '_, V> {
         self.add_files(files.deleted, cluster, LossReason::Deleted { in_use });
         if is_current {
             for file in files.existing {
-                self.inventory.note_today(&file);
+                self.inventory.note_current(&file);
                 self.add_in_pieces(file);
             }
             return;

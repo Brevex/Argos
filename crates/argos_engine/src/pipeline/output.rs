@@ -52,11 +52,11 @@ use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 /// Largest capacity the read buffer keeps between findings. Most artifacts are
 /// small, and one large one must not hold its memory for the rest of the run
 /// (`M-SHRINK-TO-FIT`).
-const KEEP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bytes of a photograph that say when it was taken and with what. The EXIF is its first
 /// segment, or the one behind that of JFIF, and none is longer than 64 KiB.
-const HEADER_BYTES: u64 = 2 * 64 * 1024;
+const MAX_HEADER_BYTES: u64 = 2 * 64 * 1024;
 
 /// Bytes read per step when hashing an artifact too large to hold.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -77,20 +77,20 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         // The broken ones wait: what is there may be another file's.
         for finding in &findings {
             if finding.confidence > Confidence::PartialOrThumbnail {
-                inventory.strike(finding);
+                inventory.mark_recovered(finding);
             }
         }
         self.report.coverage.dropped_unreadable +=
             consolidate(&mut findings, &self.report.unreadable);
         for finding in &findings {
-            inventory.strike(finding);
+            inventory.mark_recovered(finding);
         }
         let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
         let whole = findings.iter().filter(is_whole).map(Finding::start);
         let whole: HashSet<ByteOffset> = whole.collect();
         findings.sort_by_key(|finding| {
             let evidence = Reverse(finding.confidence);
-            let is_last = lost_photograph(finding, &whole).is_some();
+            let is_last = unrecovered_parent(finding, &whole).is_some();
             (finding.name.is_none(), evidence, is_last, finding.start())
         });
         if inventory.is_full {
@@ -121,21 +121,21 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             let (out, described) = crossbeam_channel::unbounded();
             let wanted = config.previews || config.triage;
             if wanted {
-                scope.spawn(move || describe(&queue, &out, config));
+                scope.spawn(move || annotate_artifacts(&queue, &out, config));
             }
-            let mut writer = Writer {
+            let mut writer = ArtifactWriter {
                 view: &mut self.medium.views[0],
                 sink,
                 progress,
                 report: &mut self.report,
                 inventory: &mut inventory,
                 min_long_side: config.min_long_side,
-                whole_photographs: &whole,
-                jobs: wanted.then_some(jobs),
-                described,
-                seen: HashSet::with_capacity(findings.len()),
-                whole: Vec::new(),
-                spare: Vec::new(),
+                whole_starts: &whole,
+                to_annotate: wanted.then_some(jobs),
+                annotated: described,
+                stored_digests: HashSet::with_capacity(findings.len()),
+                content: Vec::new(),
+                spare_buffers: Vec::new(),
                 scratch: Scratch::new(),
                 stored_bytes: 0,
                 recovered: Spans::default(),
@@ -148,7 +148,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 if control.stops_requested() > asked_before {
                     break;
                 }
-                writer.dispose(finding)?;
+                writer.store_or_omit(finding)?;
                 done = done.saturating_add(finding.length());
                 stage.report(done);
             }
@@ -208,12 +208,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
 
 /// Where the photograph begins that `finding` is the thumbnail of, when it is not among those
 /// that came back `whole`.
-fn lost_photograph(finding: &Finding, whole: &HashSet<ByteOffset>) -> Option<ByteOffset> {
+fn unrecovered_parent(finding: &Finding, whole: &HashSet<ByteOffset>) -> Option<ByteOffset> {
     finding.parent.filter(|parent| !whole.contains(parent))
 }
 
 /// What the writing stage carries from one finding to the next.
-struct Writer<'a, V, S> {
+struct ArtifactWriter<'a, V, S> {
     view: &'a mut V,
     sink: &'a mut S,
     progress: &'a dyn ProgressSink,
@@ -222,19 +222,19 @@ struct Writer<'a, V, S> {
     inventory: &'a mut Inventory,
     min_long_side: u32,
     /// Where those photographs begin that came back whole.
-    whole_photographs: &'a HashSet<ByteOffset>,
+    whole_starts: &'a HashSet<ByteOffset>,
     /// Stored artifacts on their way to be described, if anybody asked for
     /// that.
-    jobs: Option<Sender<Described>>,
+    to_annotate: Option<Sender<AnnotationJob>>,
     /// The same artifacts, coming back.
-    described: Receiver<Described>,
+    annotated: Receiver<AnnotationJob>,
     /// Digests already stored, so one file recovered twice is stored once.
-    seen: HashSet<Digest>,
+    stored_digests: HashSet<Digest>,
     /// One whole artifact, read once for its digest, its size in pixels and the
     /// sink.
-    whole: Vec<u8>,
+    content: Vec<u8>,
     /// Buffers to be `whole` again, once what they held has been described.
-    spare: Vec<Vec<u8>>,
+    spare_buffers: Vec<Vec<u8>>,
     /// Buffers for the decoder of an image that has to be made of its parts.
     scratch: Scratch,
     /// Bytes handed to the sink so far.
@@ -246,13 +246,13 @@ struct Writer<'a, V, S> {
     evidence: Vec<(u64, Evidence)>,
 }
 
-impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
+impl<V: Read + Seek, S: ArtifactSink> ArtifactWriter<'_, V, S> {
     /// Settles one finding: stores it, records it unwritten or drops it, and
     /// counts which.
     ///
     /// Fails when the sink refuses or the medium changed under the run. Both
     /// end the scan.
-    fn dispose(&mut self, finding: &Finding) -> Result<(), ScanError> {
+    fn store_or_omit(&mut self, finding: &Finding) -> Result<(), ScanError> {
         let length = finding.length();
         // Whether it fits in memory. The bound is the engine's own and not a
         // length the medium gives (`A-BOUNDED-ALLOC`).
@@ -261,7 +261,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             .filter(|length| *length <= MAX_DECODE_BYTES);
         let bytes = ExtentReader::new(self.view, &finding.extents);
         let mut digest = match held {
-            Some(length) => read_whole(bytes, length, &mut self.whole),
+            Some(length) => read_whole(bytes, length, &mut self.content),
             None => digest_of(bytes, length),
         };
         let mut missing_rows = None;
@@ -279,7 +279,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             return Ok(());
         };
         self.recovered.extend(finding.extents.iter().copied());
-        if !self.seen.insert(sha256) {
+        if !self.stored_digests.insert(sha256) {
             coverage.duplicates += 1;
             return Ok(());
         }
@@ -287,22 +287,22 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         // Both come from the header. An artifact too large to hold has none
         // read, and nothing is said about its picture.
         let (pixels, mut capture) = if held.is_some() {
-            let pixels = raster::dimensions(finding.format, &self.whole);
-            (pixels, jpeg::metadata(&self.whole))
+            let pixels = raster::dimensions(finding.format, &self.content);
+            (pixels, jpeg::metadata(&self.content))
         } else {
             (None, Capture::default())
         };
         let mut is_wanted = meets_min_long_side(pixels, self.min_long_side);
-        if let Some(photograph) = lost_photograph(finding, self.whole_photographs) {
+        if let Some(photograph) = unrecovered_parent(finding, self.whole_starts) {
             let size;
-            (size, capture) = self.header_at(photograph);
+            (size, capture) = self.read_photograph_header(photograph);
             is_wanted |= meets_min_long_side(size, self.min_long_side);
         }
-        let probable_file = self.inventory.probable(finding, &capture);
+        let probable_file = self.inventory.find_probable_file(finding, &capture);
         let length = if finding.resume_points.is_empty() {
             length
         } else {
-            self.whole.len() as u64
+            self.content.len() as u64
         };
         let artifact = Artifact {
             finding,
@@ -324,19 +324,19 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         if held.is_some() {
             // The very bytes the digest was taken over.
             self.sink
-                .accept(&artifact, &mut Cursor::new(&self.whole))
+                .accept(&artifact, &mut Cursor::new(&self.content))
                 .map_err(ScanError::sink)?;
         } else {
-            let mut again = Repeat {
+            let mut again = VerifyingReader {
                 inner: ExtentReader::new(self.view, &finding.extents),
                 hasher: Sha256::new(),
                 expected: sha256,
-                differed: false,
+                has_differed: false,
             };
             let taken = self.sink.accept(&artifact, &mut again);
             // A medium that gives other bytes the second time cannot be trusted
             // with anything, so the run stops.
-            if again.differed || (taken.is_ok() && !again.matches()) {
+            if again.has_differed || (taken.is_ok() && !again.matches()) {
                 return Err(ScanError::UnstableMedium(finding.start()));
             }
             taken.map_err(ScanError::sink)?;
@@ -350,7 +350,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         self.evidence
             .push((finding.start().get(), Evidence::measured(pixels, &capture)));
         if held.is_some() {
-            self.send(at, finding.format, missing_rows);
+            self.queue_for_annotation(at, finding.format, missing_rows);
         }
 
         self.report.artifacts += 1;
@@ -367,16 +367,16 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
     fn compose(&mut self, finding: &Finding) -> Option<(Digest, Vec<[u32; 2]>)> {
         let lent = finding.donated_header.as_ref().map(|lent| &*lent.bytes);
         let (extents, rests) = (&finding.extents, &finding.resume_points);
-        let composed = compose(lent, &self.whole, extents, rests, &mut self.scratch)?;
-        self.whole = composed.bytes;
-        let digest = Digest::new(Sha256::digest(&self.whole).into());
+        let composed = compose(lent, &self.content, extents, rests, &mut self.scratch)?;
+        self.content = composed.bytes;
+        let digest = Digest::new(Sha256::digest(&self.content).into());
         Some((digest, composed.missing_rows))
     }
 
     /// How large the photograph is that begins at `start`, and when and with what it was
     /// taken, as far as what is left of its header says it.
-    fn header_at(&mut self, start: ByteOffset) -> (Option<(u32, u32)>, Capture) {
-        let header = ByteRange::new(start, HEADER_BYTES);
+    fn read_photograph_header(&mut self, start: ByteOffset) -> (Option<(u32, u32)>, Capture) {
+        let header = ByteRange::new(start, MAX_HEADER_BYTES);
         let mut bytes = Vec::new();
         // What lies in front of a place that does not read is kept.
         let _ = ExtentReader::new(self.view, &[header]).read_to_end(&mut bytes);
@@ -386,29 +386,34 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 
     /// Sends the artifact just stored to be described, with the buffer that
     /// holds it, and takes in what has come back.
-    fn send(&mut self, at: usize, format: Format, missing_rows: Vec<[u32; 2]>) {
-        let Some(jobs) = &self.jobs else { return };
-        let job = Described {
-            at,
-            row: self.report.annotations[at],
+    fn queue_for_annotation(&mut self, at: usize, format: Format, missing_rows: Vec<[u32; 2]>) {
+        let Some(jobs) = &self.to_annotate else {
+            return;
+        };
+        let job = AnnotationJob {
+            index: at,
+            annotation: self.report.annotations[at],
             format,
             missing_rows,
-            bytes: mem::replace(&mut self.whole, self.spare.pop().unwrap_or_default()),
+            bytes: mem::replace(
+                &mut self.content,
+                self.spare_buffers.pop().unwrap_or_default(),
+            ),
             preview: None,
         };
         // A thread that is gone panicked, and the scope that owns it says so.
         let _ = jobs.send(job);
-        while let Ok(described) = self.described.try_recv() {
-            self.take_in(described);
+        while let Ok(described) = self.annotated.try_recv() {
+            self.record_annotation(described);
         }
     }
 
     /// Records what the pixels of one artifact said, and stores its preview.
-    fn take_in(&mut self, described: Described) {
-        self.report.annotations[described.at] = described.row;
-        self.spare.push(described.bytes);
+    fn record_annotation(&mut self, described: AnnotationJob) {
+        self.report.annotations[described.index] = described.annotation;
+        self.spare_buffers.push(described.bytes);
         if let Some(jpeg) = described.preview {
-            match self.sink.preview(described.row.sha256, &jpeg) {
+            match self.sink.preview(described.annotation.sha256, &jpeg) {
                 Ok(()) => self.report.previews_written += 1,
                 // The artifact is stored and recorded. Only its preview is
                 // lost.
@@ -421,9 +426,9 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
     /// standing. It depends on the artifacts around it, so it is known only
     /// now. Returns where the medium held what was recovered.
     fn finish(mut self) -> Spans {
-        if self.jobs.take().is_some() {
-            while let Ok(described) = self.described.recv() {
-                self.take_in(described);
+        if self.to_annotate.take().is_some() {
+            while let Ok(described) = self.annotated.recv() {
+                self.record_annotation(described);
             }
         }
         let rows = self.report.annotations.iter_mut().zip(self.evidence);
@@ -445,7 +450,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
 /// finding describes something that is not there.
 fn read_whole(mut bytes: impl Read, length: usize, buf: &mut Vec<u8>) -> Option<Digest> {
     buf.clear();
-    buf.shrink_to(KEEP_BUFFER_BYTES.max(length));
+    buf.shrink_to(MAX_IDLE_BUFFER_BYTES.max(length));
     buf.reserve(length);
     bytes.read_to_end(buf).ok()?;
     (buf.len() == length).then(|| Digest::new(Sha256::digest(&*buf).into()))
@@ -471,26 +476,26 @@ fn digest_of(mut bytes: impl Read, length: u64) -> Option<Digest> {
 ///
 /// It fails otherwise, so a sink never keeps a file that its digest does not
 /// describe.
-struct Repeat<R> {
+struct VerifyingReader<R> {
     inner: R,
     hasher: Sha256,
     expected: Digest,
     /// Whether the bytes ended without being the ones expected.
-    differed: bool,
+    has_differed: bool,
 }
 
-impl<R> Repeat<R> {
+impl<R> VerifyingReader<R> {
     fn matches(&self) -> bool {
         Digest::new(self.hasher.clone().finalize().into()) == self.expected
     }
 }
 
-impl<R: Read> Read for Repeat<R> {
+impl<R: Read> Read for VerifyingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
         self.hasher.update(&buf[..read]);
         if read == 0 && !buf.is_empty() && !self.matches() {
-            self.differed = true;
+            self.has_differed = true;
             return Err(io::Error::other(
                 "the medium returned different bytes the second time",
             ));
@@ -500,10 +505,10 @@ impl<R: Read> Read for Repeat<R> {
 }
 
 /// One stored artifact, on its way to be described and back.
-struct Described {
+struct AnnotationJob {
     /// Its row in the report's annotations, by position and as it stands.
-    at: usize,
-    row: Annotation,
+    index: usize,
+    annotation: Annotation,
     format: Format,
     /// Its rows of pixels that show nothing.
     missing_rows: Vec<[u32; 2]>,
@@ -517,7 +522,11 @@ struct Described {
 ///
 /// One that does not decode goes back as it came. It is still an artifact, and
 /// the manifest says that it was not scored.
-fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanConfig) {
+fn annotate_artifacts(
+    queue: &Receiver<AnnotationJob>,
+    out: &Sender<AnnotationJob>,
+    config: &ScanConfig,
+) {
     let mut groups = Groups::default();
     for mut artifact in queue {
         if let Some(image) = raster::decode_rgba(artifact.format, &artifact.bytes) {
@@ -531,11 +540,11 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
                     missing.push([held, image.height()]);
                 }
                 if missing.is_empty() {
-                    groups.describe(&mut artifact.row, &image);
+                    groups.describe(&mut artifact.annotation, &image);
                 } else {
                     // What it lost is no part of the picture. Nor can what is
                     // left be told from the top of another: skies look alike.
-                    artifact.row.score = Some(triage::decide(&image.without_rows(missing)));
+                    artifact.annotation.score = Some(triage::decide(&image.without_rows(missing)));
                 }
             }
         }
@@ -547,10 +556,10 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
 
 /// Longest edge of a preview, in pixels: enough to recognise a photograph, and
 /// thousands of them cost less than one recovered image.
-const MAX_EDGE: u32 = 256;
+const MAX_PREVIEW_EDGE: u32 = 256;
 
 /// JPEG quality of a preview. At this size more of it cannot be seen.
-const QUALITY: u8 = 80;
+const PREVIEW_QUALITY: u8 = 80;
 
 /// Channels in the encoder's input.
 const RGB_CHANNELS: usize = 3;
@@ -561,7 +570,7 @@ const RGB_CHANNELS: usize = 3;
 /// would look like an overwritten region.
 fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
     let (width, height) = (image.width(), image.height());
-    let (target_width, target_height) = fit(width, height)?;
+    let (target_width, target_height) = preview_size(width, height)?;
 
     let mut rgb = vec![
         0_u8;
@@ -573,7 +582,7 @@ fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
     resample(image, target_width, target_height, &mut rgb);
 
     let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, QUALITY)
+    jpeg_encoder::Encoder::new(&mut out, PREVIEW_QUALITY)
         .encode(
             &rgb,
             u16::try_from(target_width).ok()?,
@@ -584,21 +593,21 @@ fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `width`×`height` scaled to fit [`MAX_EDGE`], never enlarged and never zero.
+/// `width`×`height` scaled to fit [`MAX_PREVIEW_EDGE`], never enlarged and never zero.
 /// `None` for an image with no pixels.
-fn fit(width: u32, height: u32) -> Option<(u32, u32)> {
+fn preview_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width == 0 || height == 0 {
         return None;
     }
     let longest = width.max(height);
-    if longest <= MAX_EDGE {
+    if longest <= MAX_PREVIEW_EDGE {
         return Some((width, height));
     }
     // In `u64`: the medium gives these numbers, and their product can exceed
     // `u32` (`A-UNTRUSTED-ONDISK`).
     let scale = |edge: u32| -> u32 {
-        let scaled = u64::from(edge) * u64::from(MAX_EDGE) / u64::from(longest);
-        u32::try_from(scaled).unwrap_or(MAX_EDGE).max(1)
+        let scaled = u64::from(edge) * u64::from(MAX_PREVIEW_EDGE) / u64::from(longest);
+        u32::try_from(scaled).unwrap_or(MAX_PREVIEW_EDGE).max(1)
     };
     Some((scale(width), scale(height)))
 }
@@ -613,9 +622,9 @@ fn resample(image: &PixelImage, target_width: u32, target_height: u32, out: &mut
     let stride = usize::try_from(width).unwrap_or(0) * PixelImage::BYTES_PER_PIXEL;
 
     for ty in 0..target_height {
-        let (top, bottom) = box_edges(ty, target_height, height);
+        let (top, bottom) = source_span(ty, target_height, height);
         for tx in 0..target_width {
-            let (left, right) = box_edges(tx, target_width, width);
+            let (left, right) = source_span(tx, target_width, width);
 
             let (mut red, mut green, mut blue, mut count) = (0_u64, 0_u64, 0_u64, 0_u64);
             for y in top..bottom {
@@ -651,7 +660,7 @@ fn resample(image: &PixelImage, target_width: u32, target_height: u32, out: &mut
 
 /// The half-open part of a source of `source_len` pixels that pixel `at` of
 /// `target_len` covers. Never empty, never past the source.
-fn box_edges(at: u32, target_len: u32, source_len: u32) -> (u32, u32) {
+fn source_span(at: u32, target_len: u32, source_len: u32) -> (u32, u32) {
     let span = |index: u64| -> u32 {
         let scaled = index * u64::from(source_len) / u64::from(target_len.max(1));
         u32::try_from(scaled).unwrap_or(source_len).min(source_len)
@@ -665,20 +674,20 @@ fn box_edges(at: u32, target_len: u32, source_len: u32) -> (u32, u32) {
 
 /// Most files that are noted, and most of those that are there today
 /// (`A-BOUNDED-ALLOC`). A disk that was in use for years has had fewer pictures.
-const MAX_NOTED: usize = 1 << 20;
+const MAX_NOTED_FILES: usize = 1 << 20;
 
 /// Steps between the times that the clock of FAT can state, in seconds. It drops
 /// what is less, so a file can seem a little older than its picture.
-const CLOCK_STEP: i64 = 2;
+const FAT_CLOCK_STEP_SECONDS: i64 = 2;
 
 /// Longest that a camera takes from a picture to the end of its file, in seconds.
 /// The last of a burst waits for all others to be written.
-const TO_WRITE: i64 = 60;
+const MAX_WRITE_DELAY_SECONDS: i64 = 60;
 
 /// What the clocks of two places differ by is a whole number of these, in
 /// seconds, and it is no more than fourteen hours.
-const ZONE_STEP: i64 = 15 * 60;
-const FARTHEST_ZONE: i64 = 14 * 60 * 60;
+const TIME_ZONE_STEP_SECONDS: i64 = 15 * 60;
+const MAX_TIME_ZONE_SECONDS: i64 = 14 * 60 * 60;
 
 /// The pictures and films that file systems say were on the medium.
 ///
@@ -686,51 +695,51 @@ const FARTHEST_ZONE: i64 = 14 * 60 * 60;
 /// of the same one, and people keep a photograph in several folders.
 #[derive(Default)]
 pub(super) struct Inventory {
-    noted: BTreeMap<Key, Noted>,
+    files: BTreeMap<FileKey, NotedFile>,
     /// Those that a volume of today has.
-    today: HashSet<Key>,
+    current: HashSet<FileKey>,
     /// Whether there were more than there is room for.
     pub(super) is_full: bool,
 }
 
 /// What tells one file from the next: its size, and its name in lower case. Those
 /// of one size are side by side.
-type Key = (u64, Box<str>);
+type FileKey = (u64, Box<str>);
 
 /// A file that was there.
-struct Noted {
+struct NotedFile {
     file: LostFile,
     /// Whether some finding is of it.
-    is_back: bool,
+    is_recovered: bool,
 }
 
 impl Inventory {
     /// What an earlier run had not found, for a search that goes on from it.
-    pub(super) fn of(lost: &[LostFile]) -> Self {
+    pub(super) fn from_lost_files(lost: &[LostFile]) -> Self {
         let mut inventory = Self::default();
         for file in lost {
-            inventory.hold(key(&file.name, file.size), file.clone());
+            inventory.insert(file_key(&file.name, file.size), file.clone());
         }
         inventory
     }
 
     /// Notes that a volume of today has `file`. Then it is not lost, wherever else
     /// it was.
-    pub(super) fn note_today(&mut self, file: &KnownFile) {
-        let Some((_, key)) = picture(file) else {
+    pub(super) fn note_current(&mut self, file: &KnownFile) {
+        let Some((_, key)) = media_name_and_key(file) else {
             return;
         };
-        if self.today.len() < MAX_NOTED {
-            self.today.insert(key);
+        if self.current.len() < MAX_NOTED_FILES {
+            self.current.insert(key);
         } else {
-            self.is_full |= !self.today.contains(&key);
+            self.is_full |= !self.current.contains(&key);
         }
     }
 
     /// Notes that `file` was there, unless it was no picture and no film, or had
     /// no content.
     pub(super) fn note(&mut self, file: &KnownFile) {
-        let Some((name, key)) = picture(file) else {
+        let Some((name, key)) = media_name_and_key(file) else {
             return;
         };
         let file = LostFile {
@@ -740,20 +749,23 @@ impl Inventory {
             timestamps: file.timestamps,
             source_object: file.source_object,
         };
-        self.hold(key, file);
+        self.insert(key, file);
     }
 
-    fn hold(&mut self, key: Key, file: LostFile) {
-        let is_full = self.noted.len() >= MAX_NOTED;
-        match self.noted.entry(key) {
+    fn insert(&mut self, key: FileKey, file: LostFile) {
+        let is_full = self.files.len() >= MAX_NOTED_FILES;
+        match self.files.entry(key) {
             Entry::Vacant(_) if is_full => self.is_full = true,
             Entry::Vacant(free) => {
                 let is_back = false;
-                free.insert(Noted { file, is_back });
+                free.insert(NotedFile {
+                    file,
+                    is_recovered: is_back,
+                });
             }
             Entry::Occupied(held) => {
                 let held = &mut held.into_mut().file;
-                if rank(held) < rank(&file) {
+                if informativeness(held) < informativeness(&file) {
                     *held = file;
                 }
             }
@@ -761,11 +773,11 @@ impl Inventory {
     }
 
     /// Strikes off the file that `finding` is.
-    pub(super) fn strike(&mut self, finding: &Finding) {
+    pub(super) fn mark_recovered(&mut self, finding: &Finding) {
         if let (Some(name), Some(size)) = (finding.name.as_deref(), finding.declared_size)
-            && let Some(noted) = self.noted.get_mut(&key(name, size))
+            && let Some(noted) = self.files.get_mut(&file_key(name, size))
         {
-            noted.is_back = true;
+            noted.is_recovered = true;
         }
     }
 
@@ -776,26 +788,31 @@ impl Inventory {
     /// the image says that it was taken or changed, by the clock of some place. An
     /// image that states no date gets no name, because the size alone would be too
     /// little on a disk with thousands of both.
-    pub(super) fn probable(&mut self, finding: &Finding, capture: &Capture) -> Option<LostFile> {
+    pub(super) fn find_probable_file(
+        &mut self,
+        finding: &Finding,
+        capture: &Capture,
+    ) -> Option<LostFile> {
         if finding.name.is_some() {
             return None;
         }
         let size = finding.file_length()?;
         let stated = [&capture.taken, &capture.modified].into_iter().flatten();
-        let stated = stated.filter_map(|text| calendar_seconds(text));
+        let stated = stated.filter_map(|text| parse_calendar_seconds(text));
         let own = finding.timestamps.modified.map(unix_seconds);
         let times: Vec<i64> = stated.chain(own).collect();
 
         let mut best: Option<&LostFile> = None;
-        let of_size = self.noted.range_mut((size, Box::default())..);
+        let of_size = self.files.range_mut((size, Box::default())..);
         for (_, noted) in of_size.take_while(|((held, _), _)| *held == size) {
             let file = &noted.file;
             let is_named_for_it = Format::of_name(&file.name) == Some(finding.format);
             let written = file.timestamps.modified;
-            let is_of_its_time = |&time: &i64| written.is_some_and(|at| is_of_time(at, time));
+            let is_of_its_time =
+                |&time: &i64| written.is_some_and(|at| matches_capture_time(at, time));
             if is_named_for_it && times.iter().any(is_of_its_time) {
-                noted.is_back = true;
-                if best.is_none_or(|best| rank(best) < rank(file)) {
+                noted.is_recovered = true;
+                if best.is_none_or(|best| informativeness(best) < informativeness(file)) {
                     best = Some(file);
                 }
             }
@@ -806,12 +823,16 @@ impl Inventory {
     /// What is left, folder by folder. Those of which no folder is known come
     /// last.
     pub(super) fn into_lost_files(self) -> Vec<LostFile> {
-        let Self { noted, today, .. } = self;
+        let Self {
+            files: noted,
+            current: today,
+            ..
+        } = self;
         let lost = noted
             .into_iter()
-            .filter(|(key, noted)| !noted.is_back && !today.contains(key));
+            .filter(|(key, noted)| !noted.is_recovered && !today.contains(key));
         let mut lost: Vec<LostFile> = lost.map(|(_, noted)| noted.file).collect();
-        lost.sort_unstable_by(|one, other| place(one).cmp(&place(other)));
+        lost.sort_unstable_by(|one, other| listing_order(one).cmp(&listing_order(other)));
         lost
     }
 }
@@ -819,15 +840,18 @@ impl Inventory {
 /// Whether a file last written at `written` can be of a picture that was taken, or
 /// changed, at `time`. That is in seconds from 1970 by the clock of the camera,
 /// which may be in any time zone.
-fn is_of_time(written: SystemTime, time: i64) -> bool {
+fn matches_capture_time(written: SystemTime, time: i64) -> bool {
     let after = unix_seconds(written).saturating_sub(time);
-    let within = -FARTHEST_ZONE - CLOCK_STEP..=FARTHEST_ZONE + TO_WRITE;
-    within.contains(&after) && (after + CLOCK_STEP).rem_euclid(ZONE_STEP) <= CLOCK_STEP + TO_WRITE
+    let within = -MAX_TIME_ZONE_SECONDS - FAT_CLOCK_STEP_SECONDS
+        ..=MAX_TIME_ZONE_SECONDS + MAX_WRITE_DELAY_SECONDS;
+    within.contains(&after)
+        && (after + FAT_CLOCK_STEP_SECONDS).rem_euclid(TIME_ZONE_STEP_SECONDS)
+            <= FAT_CLOCK_STEP_SECONDS + MAX_WRITE_DELAY_SECONDS
 }
 
 /// The seconds from 1970 to a moment stated as `YYYY:MM:DD HH:MM:SS`, by the clock
 /// that states it. `None` for anything else, and for a date before 1970.
-fn calendar_seconds(text: &str) -> Option<i64> {
+fn parse_calendar_seconds(text: &str) -> Option<i64> {
     // Some cameras have a blank where others have a zero.
     let parts = text.split(|letter: char| !letter.is_ascii_digit());
     let mut parts = parts.filter(|part| !part.is_empty());
@@ -841,19 +865,19 @@ fn calendar_seconds(text: &str) -> Option<i64> {
 
 /// The name and the key of `file`, when it is a picture or a film with any
 /// content.
-fn picture(file: &KnownFile) -> Option<(&str, Key)> {
+fn media_name_and_key(file: &KnownFile) -> Option<(&str, FileKey)> {
     let name = file.name.as_deref().filter(|name| is_media_name(name))?;
-    (file.size > 0).then(|| (name, key(name, file.size)))
+    (file.size > 0).then(|| (name, file_key(name, file.size)))
 }
 
 /// Windows does not tell letters by their case, and an old copy of a name can have
 /// others.
-fn key(name: &str, size: u64) -> Key {
+fn file_key(name: &str, size: u64) -> FileKey {
     (size, name.to_lowercase().into_boxed_str())
 }
 
 /// Where a file stands in a list of all.
-fn place(file: &LostFile) -> (bool, Option<&str>, &str, u64) {
+fn listing_order(file: &LostFile) -> (bool, Option<&str>, &str, u64) {
     let folder = file.folder.as_deref();
     (folder.is_none(), folder, &file.name, file.size)
 }
@@ -861,7 +885,7 @@ fn place(file: &LostFile) -> (bool, Option<&str>, &str, u64) {
 /// Of what is known of one file, the greatest says most: a path from the root,
 /// then the longest, then one with times. The rest only makes two runs choose the
 /// same.
-fn rank(file: &LostFile) -> (bool, usize, &str, Timestamps, Option<u64>, &str) {
+fn informativeness(file: &LostFile) -> (bool, usize, &str, Timestamps, Option<u64>, &str) {
     let folder = file.folder.as_deref().unwrap_or_default();
     (
         folder.starts_with('/'),
@@ -875,12 +899,12 @@ fn rank(file: &LostFile) -> (bool, usize, &str, Timestamps, Option<u64>, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_EDGE, encode_preview, fit};
+    use super::{MAX_PREVIEW_EDGE, encode_preview, preview_size};
     use crate::finding::PixelImage;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{Inventory, MAX_NOTED};
+    use super::{Inventory, MAX_NOTED_FILES};
     use crate::finding::{
         ByteOffset, ByteRange, Capture, Confidence, Finding, Format, ResumePoint, Stage, Timestamps,
     };
@@ -894,24 +918,27 @@ mod tests {
     #[test]
     fn a_preview_never_enlarges_a_small_image() {
         // More pixels than the artifact has would say something false about it.
-        assert_eq!(fit(32, 32), Some((32, 32)));
-        assert_eq!(fit(MAX_EDGE, MAX_EDGE), Some((MAX_EDGE, MAX_EDGE)));
+        assert_eq!(preview_size(32, 32), Some((32, 32)));
+        assert_eq!(
+            preview_size(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE),
+            Some((MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE))
+        );
     }
 
     #[test]
     fn a_large_image_keeps_its_aspect_ratio() {
-        assert_eq!(fit(4000, 3000), Some((256, 192)));
-        assert_eq!(fit(3000, 4000), Some((192, 256)));
+        assert_eq!(preview_size(4000, 3000), Some((256, 192)));
+        assert_eq!(preview_size(3000, 4000), Some((192, 256)));
         // An extreme panorama still has a visible edge rather than none.
-        let (width, height) = fit(100_000, 10).expect("a panorama has pixels");
-        assert_eq!(width, MAX_EDGE);
+        let (width, height) = preview_size(100_000, 10).expect("a panorama has pixels");
+        assert_eq!(width, MAX_PREVIEW_EDGE);
         assert!(height >= 1, "an edge must not round away to nothing");
     }
 
     #[test]
     fn an_empty_image_has_no_preview() {
-        assert_eq!(fit(0, 100), None);
-        assert_eq!(fit(100, 0), None);
+        assert_eq!(preview_size(0, 100), None);
+        assert_eq!(preview_size(100, 0), None);
         assert!(encode_preview(&solid(0, 0, [0; 4])).is_none());
     }
 
@@ -1015,7 +1042,7 @@ mod tests {
             let mut inventory = Inventory::default();
             inventory.note(&written("beach.jpg", 900));
 
-            let file = inventory.probable(&image(), &taken(text));
+            let file = inventory.find_probable_file(&image(), &taken(text));
 
             let expected = is_its.then_some("beach.jpg");
             assert_eq!(file.as_ref().map(|file| &*file.name), expected, "{text}");
@@ -1083,7 +1110,7 @@ mod tests {
                 inventory.note(&written("near.jpg", size));
             }
 
-            let file = inventory.probable(&finding, &capture);
+            let file = inventory.find_probable_file(&finding, &capture);
 
             assert_eq!(file.is_some(), is_its, "{case}");
             let expected = if is_its { 2 } else { 3 };
@@ -1121,7 +1148,7 @@ mod tests {
                 )
             };
 
-            let file = inventory.probable(&finding, &taken("2008:07:12 12:33:15"));
+            let file = inventory.find_probable_file(&finding, &taken("2008:07:12 12:33:15"));
 
             assert_eq!(file.is_some(), is_its, "{case}");
         }
@@ -1150,7 +1177,7 @@ mod tests {
 
         // And again, for one with the same date and other bytes.
         for _ in 0..2 {
-            let file = inventory.probable(&image(), &taken("2008:07:12 12:33:15"));
+            let file = inventory.find_probable_file(&image(), &taken("2008:07:12 12:33:15"));
             let file = file.expect("one of them");
             assert_eq!(file.name, "beach.jpg");
             assert_eq!(file.folder.as_deref(), Some("/Photos/2008"));
@@ -1161,25 +1188,25 @@ mod tests {
     #[test]
     fn an_inventory_that_is_full_says_so_and_keeps_what_it_has() {
         let mut inventory = Inventory::default();
-        for size in 1..=MAX_NOTED as u64 {
+        for size in 1..=MAX_NOTED_FILES as u64 {
             inventory.note(&file("a.jpg", size));
         }
         inventory.note(&file("A.JPG", 1));
         assert!(!inventory.is_full, "it has that one");
         inventory.note(&file("b.jpg", 1));
         assert!(inventory.is_full);
-        assert_eq!(inventory.into_lost_files().len(), MAX_NOTED);
+        assert_eq!(inventory.into_lost_files().len(), MAX_NOTED_FILES);
     }
 
     #[test]
     fn one_that_is_full_of_what_is_there_today_says_so_as_well() {
         let mut inventory = Inventory::default();
-        for size in 1..=MAX_NOTED as u64 {
-            inventory.note_today(&file("a.jpg", size));
+        for size in 1..=MAX_NOTED_FILES as u64 {
+            inventory.note_current(&file("a.jpg", size));
         }
-        inventory.note_today(&file("A.JPG", 1));
+        inventory.note_current(&file("A.JPG", 1));
         assert!(!inventory.is_full, "it has that one");
-        inventory.note_today(&file("b.jpg", 1));
+        inventory.note_current(&file("b.jpg", 1));
         assert!(inventory.is_full);
     }
 

@@ -85,7 +85,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             donors: donor_starts(images()),
         };
         self.in_use = claimed_bytes(images(), &earlier.fragmentation);
-        self.inventory = Inventory::of(&earlier.lost_files);
+        self.inventory = Inventory::from_lost_files(&earlier.lost_files);
 
         let report = &mut self.report;
         let mut broken = earlier.fragmentation;
