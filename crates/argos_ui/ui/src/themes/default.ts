@@ -1,4 +1,4 @@
-import type { ThemeModule } from './contract';
+import type { ThemeModule } from './index.svelte';
 
 /**
  * The theme the window opens with: a darkroom.

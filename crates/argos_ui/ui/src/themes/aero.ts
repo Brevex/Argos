@@ -1,4 +1,4 @@
-import type { ThemeModule } from './contract';
+import type { ThemeModule } from './index.svelte';
 
 /**
  * Aero: the glass desktop.

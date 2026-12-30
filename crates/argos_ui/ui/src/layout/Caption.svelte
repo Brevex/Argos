@@ -3,8 +3,7 @@
    * The strip across the top of a window: its name and the buttons that act on
    * it. The main window and every dialog wear the same one.
    */
-  import type { ThemeIcon } from '../themes/contract';
-  import { active } from '../themes/index.svelte';
+  import { active, type ThemeIcon } from '../themes/index.svelte';
 
   interface CaptionButton {
     icon: Extract<ThemeIcon, 'minimise' | 'maximise' | 'close'>;
