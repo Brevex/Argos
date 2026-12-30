@@ -32,6 +32,14 @@ use serde::{Deserialize, Serialize};
 use crate::jobs::{self, Acquisition, AcquisitionProgress, DEFAULT_RETRIES, Scan};
 use crate::lock_ignoring_poison;
 
+/// Shortest time between two cumulative messages: often enough to read as
+/// live, seldom enough that no client falls behind.
+const MIN_NOTIFICATION_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Longest a run goes without saying anything. A stage with nothing to report
+/// must still be told from an engine that stopped.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Answers requests until the client goes away, then stops the job running and
 /// waits for it.
 ///
@@ -60,21 +68,6 @@ pub fn run() {
         let _ = job.worker.join();
     }
 }
-
-/// Writes one message as one line.
-///
-/// Holding stdout keeps two threads from mixing theirs. A failure is dropped:
-/// it means the client is gone, which the loop reading its calls is about to
-/// learn, and there is nobody left to tell.
-fn send(message: &impl Serialize) {
-    if let Ok(line) = argos_ipc::line(message) {
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
-    }
-}
-
-/// Why a call failed, and the words for it.
-type Refusal = (ErrorCode, String);
 
 /// One connection.
 #[derive(Default)]
@@ -108,6 +101,9 @@ impl Control {
         }
     }
 }
+
+/// Why a call failed, and the words for it.
+type Refusal = (ErrorCode, String);
 
 /// Just enough of a request to refuse it when the rest makes no sense.
 #[derive(Deserialize)]
@@ -190,12 +186,8 @@ impl Engine {
         self.refuse_if_busy()?;
         let scan = to_job_request(request)
             .and_then(Scan::open)
-            .map_err(to_refusal)?;
-        scan.warnings
-            .iter()
-            .cloned()
-            .map(warning_notification)
-            .for_each(|warning| send(&warning));
+            .map_err(|error| to_refusal(&error))?;
+        send_warnings(&scan.warnings);
 
         let started = dto::ScanStarted {
             source: scan.description.clone(),
@@ -204,17 +196,16 @@ impl Engine {
         let session = PathBuf::from(&request.out);
         self.start_job(Control::Scan(scan.session.clone()), move || {
             let finished = run_throttled(|progress| scan.run(progress))?;
-            let mut last: Vec<Notification> = Vec::new();
-            if let Err(error) = finished.outcome {
-                last.extend(failure_notifications(&error.into()));
-            }
+            let mut last = match finished.outcome {
+                Ok(_) => Vec::new(),
+                Err(error) => failure_notifications(&error.into()),
+            };
             // Read back, so the client is told what any other reader of that
             // directory would find.
             match jobs::read_manifest(&session) {
                 Ok(manifest) => {
-                    last.push(Notification::Finished(Box::new(summarize(
-                        &manifest, &session,
-                    ))));
+                    let summary = summarize(&manifest, &session);
+                    last.push(Notification::Finished(Box::new(summary)));
                 }
                 Err(error) => last.extend(failure_notifications(&error)),
             }
@@ -226,13 +217,9 @@ impl Engine {
     /// Starts a copy of a medium into a raw image.
     fn start_copy(&mut self, source: String, to: String) -> Result<Reply, Refusal> {
         self.refuse_if_busy()?;
-        let copy = Acquisition::open(Path::new(&source), Path::new(&to), DEFAULT_RETRIES);
-        let copy = copy.map_err(to_refusal)?;
-        copy.warnings
-            .iter()
-            .cloned()
-            .map(warning_notification)
-            .for_each(|warning| send(&warning));
+        let copy = Acquisition::open(Path::new(&source), Path::new(&to), DEFAULT_RETRIES)
+            .map_err(|error| to_refusal(&error))?;
+        send_warnings(&copy.warnings);
 
         let started = dto::AcquireStarted {
             source,
@@ -241,7 +228,7 @@ impl Engine {
         };
         let stop = Arc::new(AtomicBool::new(false));
         self.start_job(Control::Copy(Arc::clone(&stop)), move || {
-            let copied = copy.run(|advance| send(&to_copy_notification(advance)), &|| {
+            let copied = copy.run(|progress| send(&to_copy_notification(progress)), &|| {
                 stop.load(Ordering::Acquire)
             })?;
             Ok(vec![Notification::Acquired(dto::Acquired {
@@ -280,42 +267,24 @@ impl Engine {
         if let Some(job) = self.job.take() {
             let _ = job.worker.join();
         }
-        let over = Arc::new(AtomicBool::new(false));
-        let ending = Arc::clone(&over);
+        let has_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&has_ended);
         let worker = thread::spawn(move || {
             let last = work().unwrap_or_else(|error| failure_notifications(&error));
-            ending.store(true, Ordering::Release);
+            ended.store(true, Ordering::Release);
             last.iter().for_each(send);
         });
         self.job = Some(Job {
             control,
-            has_ended: over,
+            has_ended,
             worker,
         });
     }
 }
 
 /// The refusal of a job that could not begin.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "this is what `map_err` hands over"
-)]
-fn to_refusal(error: anyhow::Error) -> Refusal {
+fn to_refusal(error: &anyhow::Error) -> Refusal {
     (ErrorCode::ScanFailed, format!("{error:#}"))
-}
-
-fn warning_notification(text: String) -> Notification {
-    Notification::Warning(dto::Warning { text })
-}
-
-/// Why a job that began could not go on, and that it ended. The reason alone
-/// would leave a client waiting for the end.
-fn failure_notifications(error: &anyhow::Error) -> Vec<Notification> {
-    let state = "failed".to_owned();
-    vec![
-        warning_notification(format!("{error:#}")),
-        Notification::State(dto::State { state }),
-    ]
 }
 
 /// The scan a request asks for.
@@ -386,38 +355,49 @@ fn list_devices() -> dto::Inventory {
 /// What was recorded and not written is counted apart: no figure may call
 /// recovered a file that is not on disk (`A-CONFIDENCE-HONEST`).
 fn summarize(manifest: &Manifest, session: &Path) -> dto::Summary {
-    let (mut artifacts, mut bytes) = (0, 0_u64);
-    for record in manifest.artifacts.iter().filter(|record| record.written) {
-        artifacts += 1;
-        bytes = bytes.saturating_add(record.length);
-    }
+    let written_lengths: Vec<u64> = manifest
+        .artifacts
+        .iter()
+        .filter(|record| record.written)
+        .map(|record| record.length)
+        .collect();
     dto::Summary {
         state: manifest.scan_state.clone(),
         source: manifest.source.clone(),
-        artifacts,
-        bytes,
-        omitted: manifest.artifacts.len() as u64 - artifacts,
+        artifacts: written_lengths.len() as u64,
+        bytes: written_lengths.iter().copied().fold(0, u64::saturating_add),
+        omitted: (manifest.artifacts.len() - written_lengths.len()) as u64,
         rejected_candidates: manifest.rejected_candidates,
         unreadable_regions: manifest.unreadable.len() as u64,
         unreadable_bytes: manifest
             .unreadable
             .iter()
-            .fold(0_u64, |sum, range| sum.saturating_add(range.len)),
+            .map(|range| range.len)
+            .fold(0, u64::saturating_add),
         session: session.display().to_string(),
     }
 }
 
+fn warning(text: String) -> Notification {
+    Notification::Warning(dto::Warning { text })
+}
+
+/// Why a job that began could not go on, and that it ended. The reason alone
+/// would leave a client waiting for the end.
+fn failure_notifications(error: &anyhow::Error) -> Vec<Notification> {
+    let state = "failed".to_owned();
+    vec![
+        warning(format!("{error:#}")),
+        Notification::State(dto::State { state }),
+    ]
+}
+
 /// How far a copy is, as a client is told.
-fn to_copy_notification(advance: AcquisitionProgress) -> Notification {
-    let AcquisitionProgress {
-        phase: part,
-        done,
-        total,
-    } = advance;
+fn to_copy_notification(progress: AcquisitionProgress) -> Notification {
     Notification::AcquireProgress(dto::AcquireProgress {
-        pass: part.to_owned(),
-        done,
-        total,
+        pass: progress.phase.to_owned(),
+        done: progress.done,
+        total: progress.total,
     })
 }
 
@@ -457,14 +437,6 @@ fn to_notification(event: ScanEvent) -> Option<Notification> {
     })
 }
 
-/// Shortest time between two cumulative messages: often enough to read as
-/// live, seldom enough that no client falls behind.
-const MIN_NOTIFICATION_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Longest a run goes without saying anything. A stage with nothing to report
-/// must still be told from an engine that stopped.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Runs `job`, sending its events at a rate a client can keep up with.
 fn run_throttled<T>(job: impl FnOnce(&dyn ProgressSink) -> T) -> T {
     let throttle = &ProgressThrottle {
@@ -476,14 +448,15 @@ fn run_throttled<T>(job: impl FnOnce(&dyn ProgressSink) -> T) -> T {
         scope.spawn(move || {
             // Until the job ends and drops the other half.
             while over.recv_timeout(MIN_NOTIFICATION_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-                throttle.send(|pending, silence| pending.drain(silence >= HEARTBEAT_INTERVAL));
+                throttle
+                    .send_pending(|pending, silence| pending.drain(silence >= HEARTBEAT_INTERVAL));
             }
         });
         let outcome = job(throttle);
         drop(running);
         outcome
     });
-    throttle.send(|pending, _| pending.drain(false));
+    throttle.send_pending(|pending, _| pending.drain(false));
     outcome
 }
 
@@ -504,7 +477,7 @@ struct ProgressThrottle {
 
 impl ProgressThrottle {
     /// Sends what `take` takes, given how long the client has heard nothing.
-    fn send(&self, take: impl FnOnce(&mut PendingEvents, Duration) -> Vec<Notification>) {
+    fn send_pending(&self, take: impl FnOnce(&mut PendingEvents, Duration) -> Vec<Notification>) {
         let mut last_sent = lock_ignoring_poison(&self.last_sent);
         let messages = take(
             &mut lock_ignoring_poison(&self.pending),
@@ -520,7 +493,7 @@ impl ProgressThrottle {
 impl ProgressSink for ProgressThrottle {
     fn emit(&self, event: ScanEvent) {
         if !lock_ignoring_poison(&self.pending).try_hold(event) {
-            self.send(|pending, _| {
+            self.send_pending(|pending, _| {
                 let mut messages = pending.drain(false);
                 messages.extend(to_notification(event));
                 messages
@@ -586,6 +559,24 @@ impl PendingEvents {
             messages.extend(self.last_progress.and_then(to_notification));
         }
         messages
+    }
+}
+
+fn send_warnings(warnings: &[String]) {
+    for text in warnings {
+        send(&warning(text.clone()));
+    }
+}
+
+/// Writes one message as one line.
+///
+/// Holding stdout keeps two threads from mixing theirs. A failure is dropped:
+/// it means the client is gone, which the loop reading its calls is about to
+/// learn, and there is nobody left to tell.
+fn send(message: &impl Serialize) {
+    if let Ok(line) = argos_ipc::line(message) {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
     }
 }
 
