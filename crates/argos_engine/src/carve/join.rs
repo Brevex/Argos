@@ -595,8 +595,7 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         }
         (self.unexplained_drops).retain(|drop| drop.mcu_index <= first);
         let cuts = self.prefix.cuts.iter();
-        self.inner_cuts
-            .extend(cuts.take_while(|cut| cut.mcu_index() < first));
+        (self.inner_cuts).extend(cuts.take_while(|cut| cut.mcu_index() < first));
         self.decoder.joins.push(join);
         self.read_last_piece();
         self.end_incomplete_at_discontinuity();
@@ -714,14 +713,13 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     /// many: to the end of the image from the last one, and from any other to where the next piece
     /// begins.
     fn check_rivals(&mut self) {
+        let mcu_count = self.decoder.photograph.mcu_count();
         for index in 0..self.decoder.joins.len() {
             let join = self.decoder.joins[index];
             let Some(offset) = join.rival else { continue };
             let next = self.decoder.joins.get(index + 1).map(|next| next.cut);
             // One more goes across the end of the piece.
-            let end = next.map_or(self.decoder.photograph.mcu_count(), |next| {
-                next.mcu_index() + 1
-            });
+            let end = next.map_or(mcu_count, |next| next.mcu_index() + 1);
             let start = Continuation {
                 cut: join.cut,
                 offset,
@@ -792,17 +790,14 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         let count_makes_up =
             is_complete && missing <= count_evidence(self.decoder.photograph.mcu_count());
 
-        let weak = weak.into_iter().filter(|_| !count_makes_up);
         let ambiguous = (joins.clone()).find(|(_, join)| join.is_rival_complete);
         let bare = joins
             .filter(|(_, join)| !is_complete && join.discontinuity > MAX_SEAMLESS_DISCONTINUITY);
-        (weak.map(|(position, _)| position))
-            .chain(
-                ambiguous
-                    .into_iter()
-                    .chain(bare)
-                    .map(|(position, _)| position),
-            )
+        let doubtful_joins = ambiguous.into_iter().chain(bare);
+        (weak.into_iter())
+            .filter(|_| !count_makes_up)
+            .map(|(position, _)| position)
+            .chain(doubtful_joins.map(|(position, _)| position))
             .min_by_key(|position| position.mcu_index)
     }
 
