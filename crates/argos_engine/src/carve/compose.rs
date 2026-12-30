@@ -13,7 +13,7 @@ use std::ops::{ControlFlow, Range};
 
 use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanSource, ScanStop};
 use super::evidence::McuSample;
-use super::join::MAX_UNITS;
+use super::join::MAX_MCUS;
 use super::raster::Raster;
 use super::{Cost, SECTOR_BYTES, Scratch, Verdict, jpeg, raster, to_f32, to_usize};
 use crate::finding::{ByteOffset, ByteRange, Format, ResumePoint};
@@ -67,7 +67,7 @@ pub fn compose(
     let (src, end) = (&mut Cursor::new(own), own.len() as u64);
     let (header, first) = JpegHeader::read(src, ByteOffset::new(0), end, scratch).ok()??;
     let interval = u32::from(header.restart_interval());
-    if to_usize(header.mcu_count()) > MAX_UNITS {
+    if to_usize(header.mcu_count()) > MAX_MCUS {
         return None;
     }
     let mut file = BitWriter::behind(own.get(..usize::try_from(first.byte_offset()).ok()?)?);
@@ -203,7 +203,7 @@ impl Units {
                 level: level(&unit.dc_sums),
                 edge_rows: unit.edge_rows,
             });
-            if units.looks.len() < MAX_UNITS || unit.next.mcu_index() == header.mcu_count() {
+            if units.looks.len() < MAX_MCUS || unit.next.mcu_index() == header.mcu_count() {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())

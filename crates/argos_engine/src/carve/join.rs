@@ -26,7 +26,7 @@
 //!
 //! The right number comes out by chance as well, once in so many units. So the
 //! pixels of an image that has it are asked too, and where they are torn it is
-//! asked what else goes on there ([`torn`]).
+//! asked what else goes on there ([`find_break`]).
 
 use std::io::{Read, Seek};
 use std::ops::ControlFlow;
@@ -46,24 +46,24 @@ use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 /// Most units a photograph has that is put together: 67 million pixels of the
 /// smallest units there are. Their levels are in memory at once
 /// (`A-BOUNDED-ALLOC`).
-pub(super) const MAX_UNITS: usize = 1 << 20;
+pub(super) const MAX_MCUS: usize = 1 << 20;
 
 /// Units that a place is judged by, and those by which the best few are
 /// weighed. A sky tells little, and what comes behind it more.
-const TRIAL_UNITS: usize = 512;
-const WEIGHED_UNITS: usize = 4096;
+const TRIAL_MCUS: usize = 512;
+const LONG_TRIAL_MCUS: usize = 4096;
 
 /// Places tried behind each end: at the least, one more for each so many there
 /// are, and at the most. On a hard disk each is a movement of its head.
 ///
 /// Among 35,000 places sixteen find what forty-eight do, but for one photograph
 /// in nine hundred. The right one stands behind more others the more there are.
-const TRIED_PLACES: usize = 16;
-const ONE_MORE_IN: usize = 1 << 15;
-const MOST_TRIED_PLACES: usize = 64;
+const MIN_TRIED_PLACES: usize = 16;
+const CLUSTERS_PER_EXTRA_PLACE: usize = 1 << 15;
+const MAX_TRIED_PLACES: usize = 64;
 
 /// Places of those that are weighed.
-const WEIGHED_PLACES: usize = 4;
+const MAX_LONG_TRIALS: usize = 4;
 
 /// What a place has to tell more than going on where the data does, to be
 /// weighed and to be taken.
@@ -71,8 +71,8 @@ const WEIGHED_PLACES: usize = 4;
 /// Of a million places in photographs of other scenes ten tell the latter by
 /// chance, and a large disk holds more than that. A photograph is not to be
 /// followed into each of them.
-const WORTH_WEIGHING: f32 = 6.0;
-const WORTH_TAKING: f32 = 15.0;
+const MIN_PLAUSIBLE_EVIDENCE: f32 = 6.0;
+const MIN_JOIN_EVIDENCE: f32 = 15.0;
 
 /// What a join has to tell to stand, with a thumbnail and by the row above
 /// alone.
@@ -81,24 +81,24 @@ const WORTH_TAKING: f32 = 15.0;
 /// 343,000 places of 1,700 photographs of other scenes with a thumbnail, nor 15
 /// without. Of 100 right joins 99 tell more than 47 with one, and more than 36
 /// without.
-const SURE: f32 = 30.0;
-pub(super) const SURE_BY_ROWS: f32 = 15.0;
+const MIN_SURE_EVIDENCE: f32 = 30.0;
+pub(super) const MIN_SURE_ROW_EVIDENCE: f32 = 15.0;
 
 /// The most that the pixels count for a last piece within one block, of which the
 /// picture tells little.
 ///
 /// Little speaks for a wrong one as well. Of 51,000 such ends of other
 /// photographs, each with exactly the units that were missing, none had more than
-/// 13.4 for it with this and 10.6 without. So [`SURE_BY_ROWS`] is enough, with a
+/// 13.4 for it with this and 10.6 without. So [`MIN_SURE_ROW_EVIDENCE`] is enough, with a
 /// thumbnail too.
-const MOST_BY_PIXELS: f32 = 10.0;
+const MAX_PIXEL_EVIDENCE: f32 = 10.0;
 
 /// What a join has to tell more than the best other place behind the same
 /// pieces, unless that has the same data.
 ///
 /// The evidence is a logarithm, so this is 22,000 to one. Another photograph of
 /// the same scene can come nearer than that, and then neither is taken.
-const CLEAR: f32 = 10.0;
+const MIN_RIVAL_MARGIN: f32 = 10.0;
 
 /// What the pixels have to say against a join to refuse it, and what for one that
 /// stands without the count of units ([`Raster::discontinuity`](super::raster)).
@@ -107,23 +107,23 @@ const CLEAR: f32 = 10.0;
 /// None of these says more than 5 against itself, and 99 in 100 say 30 for
 /// themselves. Of the joins between two shots that lie 0.2% to 2% of the picture
 /// apart 94 in 100 are refused, and one says 30 for itself.
-pub(super) const TORN: f32 = 10.0;
-const SEAMLESS: f32 = -30.0;
+pub(super) const MAX_DISCONTINUITY: f32 = 10.0;
+const MAX_SEAMLESS_DISCONTINUITY: f32 = -30.0;
 
 /// Whether another picture begins where the pixels say so much against going on, and
-/// the row above tells so much for it ([`Photograph::goes_on`]).
+/// the row above tells so much for it ([`Photograph::row_evidence`]).
 ///
 /// A program that made a photograph smaller and wrote it anew leaves its own lines in
 /// it, and a wall or a page has some too. In 1,774 whole pictures the pixels say more
-/// than [`TORN`] at 201 of 347,000 ends of clusters. Weighed like this they do at three,
+/// than [`MAX_DISCONTINUITY`] at 201 of 347,000 ends of clusters. Weighed like this they do at three,
 /// all of them in a page of text. Where the data of another photograph begins the row
 /// above tells nothing. Between shots that lie up to 2% of the picture apart the pixels
 /// say it at 682 of 792 joins, and the row above outweighs 19 of these.
-pub(super) fn is_torn(speaks: f32, goes_on: impl FnOnce() -> f32) -> bool {
+pub(super) fn is_discontinuous(speaks: f32, goes_on: impl FnOnce() -> f32) -> bool {
     /// How many times what the row above tells the pixels have to say.
     const OUTWEIGHED: f32 = 6.0;
 
-    speaks > TORN && goes_on() < WORTH_WEIGHING.max(speaks / OUTWEIGHED)
+    speaks > MAX_DISCONTINUITY && goes_on() < MIN_PLAUSIBLE_EVIDENCE.max(speaks / OUTWEIGHED)
 }
 
 /// How far below nothing what follows a fall of the evidence may stay, with how
@@ -133,20 +133,20 @@ pub(super) fn is_torn(speaks: f32, goes_on: impl FnOnce() -> f32) -> bool {
 /// Of 4,976 falls where the data of another photograph began 21 would pass by the first
 /// alone, and four do by both. Plain data says little against any picture, and nothing
 /// for it.
-const UNEXPLAINED: f32 = -10.0;
-const RISES_AGAIN: f32 = 4.0;
+const MIN_EVIDENCE_AFTER_DROP: f32 = -10.0;
+const MIN_RISE_AFTER_DROP: f32 = 4.0;
 
 /// The most that such a fall counts for in a photograph that has all its units.
 /// One whole photograph in a hundred has one.
-const UNUSUAL: f32 = 5.0;
+const MAX_COMPLETE_DROP_PENALTY: f32 = 5.0;
 
 /// Falls of the evidence that nothing explained before a photograph is given up.
 /// One with more has a thumbnail of another picture.
-const MAX_UNEXPLAINED: usize = 24;
+const MAX_UNEXPLAINED_DROPS: usize = 24;
 
 /// How often one photograph is asked where it goes on. The bound keeps a
 /// crafted medium from driving the search.
-const MAX_TURNS: usize = 400;
+const MAX_SEARCH_STEPS: usize = 400;
 
 /// A JPEG whose pieces are looked for.
 #[derive(Clone, Debug)]
@@ -154,7 +154,7 @@ pub struct Photograph {
     header: JpegHeader,
     start: u64,
     /// Where its data begins.
-    data: DecoderPosition,
+    data_start: DecoderPosition,
     thumbnail: Option<Thumbnail>,
     grids: ClusterGrids,
 }
@@ -179,7 +179,7 @@ impl Photograph {
         let Some((header, data)) = JpegHeader::read(src, start, limit, scratch)? else {
             return Ok(None);
         };
-        if to_usize(header.mcu_count()) > MAX_UNITS {
+        if to_usize(header.mcu_count()) > MAX_MCUS {
             return Ok(None);
         }
         let thumbnail = match jpeg::thumbnail(src, start, limit, scratch)? {
@@ -195,7 +195,7 @@ impl Photograph {
         Ok(Some(Self {
             header,
             start: start.get(),
-            data,
+            data_start: data,
             thumbnail,
             grids: grids.into(),
         }))
@@ -208,11 +208,11 @@ impl Photograph {
     }
 
     /// Units in a row of it, and in all of it.
-    pub(super) fn across(&self) -> usize {
+    pub(super) fn mcus_per_row(&self) -> usize {
         to_usize(self.header.mcus_per_row())
     }
 
-    pub(super) fn total(&self) -> usize {
+    pub(super) fn mcu_count(&self) -> usize {
         to_usize(self.header.mcu_count())
     }
 
@@ -226,28 +226,28 @@ impl Photograph {
     }
 
     /// Where its data begins, counted from its first byte.
-    pub(super) fn data_place(&self) -> DecoderPosition {
-        self.data
-            .rebased(self.data.byte_offset().saturating_sub(self.start))
+    pub(super) fn data_start_in_file(&self) -> DecoderPosition {
+        self.data_start
+            .rebased(self.data_start.byte_offset().saturating_sub(self.start))
     }
 
     /// Where its first piece begins to say what it shows.
-    fn behind_header(&self) -> Mark {
-        Mark {
-            at: self.data.byte_offset(),
-            place: self.data,
+    fn header_cut(&self) -> CutPoint {
+        CutPoint {
+            offset: self.data_start.byte_offset(),
+            boundary: self.data_start,
         }
     }
 
     /// Its bytes up to `end`, when nothing else lies between them.
-    fn up_to(&self, end: u64) -> ByteRange {
+    fn range_up_to(&self, end: u64) -> ByteRange {
         ByteRange::new(ByteOffset::new(self.start), end.saturating_sub(self.start))
     }
 
     /// What foretells it, when `known` is known of it and it is asked about from
     /// unit `from` on.
-    fn guide<'a>(&self, known: &'a Known, from: usize) -> Predictor<'a> {
-        Predictor::new(&self.header, known.sketch.as_ref(), &known.looks, from)
+    fn predictor<'a>(&self, known: &'a DecodedPrefix, from: usize) -> Predictor<'a> {
+        Predictor::new(&self.header, known.overlay.as_ref(), &known.samples, from)
     }
 
     /// What the row above tells for data that shows `looks` to go on behind unit
@@ -255,11 +255,11 @@ impl Photograph {
     ///
     /// It is the most that it gets to, for a piece ends where a cluster does. What
     /// speaks against the photograph behind units of its own is something in the
-    /// picture. It tells [`SURE_BY_ROWS`] of 998 in 1,000 clusters within a photograph,
+    /// picture. It tells [`MIN_SURE_ROW_EVIDENCE`] of 998 in 1,000 clusters within a photograph,
     /// and of 5 in a million that begin with anything else.
-    pub(super) fn goes_on(&self, looks: &[McuSample], from: usize) -> f32 {
+    pub(super) fn row_evidence(&self, looks: &[McuSample], from: usize) -> f32 {
         let guide = Predictor::new(&self.header, None, looks, from);
-        let end = looks.len().min(from + self.across());
+        let end = looks.len().min(from + self.mcus_per_row());
         highest(&guide.evidence_curve(&looks[..end], from, RowsAbove::BeforeData))
     }
 
@@ -273,19 +273,24 @@ impl Photograph {
     ///
     /// It is so at none of 82,000 ends of clusters where a photograph goes on, at four of
     /// 8,800 in pictures with bars, and at 998 of 1,000 where another one begins.
-    fn is_left_at(&self, sketch: &ThumbnailOverlay, looks: &[McuSample], from: usize) -> bool {
+    fn other_picture_begins_at(
+        &self,
+        sketch: &ThumbnailOverlay,
+        looks: &[McuSample],
+        from: usize,
+    ) -> bool {
         const FALLS: f32 = 8.0;
         const MAKES_UP: f32 = 10.0;
         /// Rows in which it falls, and in which it is made up for.
         const FALLS_IN: usize = 2;
         const MADE_UP_IN: usize = 8;
 
-        if from < self.across() {
+        if from < self.mcus_per_row() {
             return false;
         }
         let guide = Predictor::new(&self.header, Some(sketch), looks, from);
         let curve = |rows_behind: usize, rows: RowsAbove| {
-            let end = looks.len().min(from + rows_behind * self.across());
+            let end = looks.len().min(from + rows_behind * self.mcus_per_row());
             guide.evidence_curve(&looks[..end], from, rows)
         };
         let mut most = 0.0_f32;
@@ -299,53 +304,53 @@ impl Photograph {
 
 /// A place where a piece may end, and how to go on from there.
 #[derive(Clone, Copy, Debug)]
-struct Mark {
+struct CutPoint {
     /// The end of a cluster.
-    at: u64,
+    offset: u64,
     /// The last place between two units in front of that.
-    place: DecoderPosition,
+    boundary: DecoderPosition,
 }
 
-impl Mark {
-    fn unit(&self) -> usize {
-        to_usize(self.place.mcu_index())
+impl CutPoint {
+    fn mcu_index(&self) -> usize {
+        to_usize(self.boundary.mcu_index())
     }
 }
 
 /// How a run of the decoder ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
+enum PieceEnd {
     /// Behind the last unit, with the end of the image at this byte.
-    Whole(u64),
+    Complete(u64),
     /// At the end of an image that came too soon.
     Short,
     /// Where the data was no longer of this coding, or none was left.
     Broke,
     /// After as many units as were asked for.
-    Open,
+    LimitReached,
     /// Where the pixels say that something else begins.
-    Torn,
+    Discontinuity,
 }
 
 /// The first piece of a photograph, as far as its evidence goes.
 #[derive(Clone, Copy, Debug)]
-pub struct Beginning {
+pub struct FirstPiece {
     /// The bytes of the piece, from the first of the header on.
     pub range: ByteRange,
     /// How many of them the header has. They are the photograph's whatever else
     /// they are, as its thumbnail is.
     pub header_len: u64,
     /// Units of the image in the others.
-    pub units: u32,
+    pub mcus: u32,
     /// Whether the thumbnail in the header shows that image.
-    pub is_shown: bool,
+    pub matches_thumbnail: bool,
 }
 
 /// What a photograph is put together from.
 #[derive(Clone, Copy, Debug)]
-pub struct Ground<'a> {
+pub struct SearchArea<'a> {
     /// What lies on the medium of data with its coding.
-    pub strands: &'a DecodableRuns,
+    pub runs: &'a DecodableRuns,
     /// Bytes of which it is known what they are. No piece holds any of them.
     pub taken: &'a Spans,
     /// Where the medium ends.
@@ -354,53 +359,53 @@ pub struct Ground<'a> {
 
 /// A photograph as far as it was put together.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Path {
+pub struct Assembly {
     /// Its pieces in the order of the file, up to the end of the image when it
     /// is whole.
     pub extents: Vec<ByteRange>,
     /// Units of the image in them, to within a cluster.
-    pub units: u32,
+    pub mcus: u32,
     /// Whether that is all of it.
     pub is_whole: bool,
     /// What its weakest join tells. Less than nothing when it is whole as it lies
     /// and its pixels are torn.
-    pub weakest: f32,
+    pub certainty: f32,
     /// Two places where it may go on, when it ends because they tell as much. Once
     /// one of them is another's it is no longer in doubt.
-    pub undecided: Option<[ByteOffset; 2]>,
+    pub possible_continuations: Option<[ByteOffset; 2]>,
 }
 
 /// Follows the first piece of `photograph`, and says how far it goes.
-pub fn begin<R: Read + Seek>(
+pub fn follow_first_piece<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
     taken: &Spans,
     medium_len: u64,
     scratch: &mut Scratch,
-) -> (Beginning, Cost) {
-    let mut decoder = Decoder::new(src, photograph, taken, medium_len, scratch);
+) -> (FirstPiece, Cost) {
+    let mut decoder = PieceDecoder::new(src, photograph, taken, medium_len, scratch);
     let mut known = decoder.first_piece();
-    if let Some((until, units)) = asked_up_to(known.end, &known.marks, known.looks.len()) {
-        let pieces = [photograph.up_to(until)];
-        let looks = &known.looks[..units];
-        if let Some((torn, _)) = decoder.tear(&known.marks, looks, &pieces, false) {
-            known.ends_at(known.marks[torn]);
+    if let Some((until, units)) = decodable_end(known.end, &known.cuts, known.samples.len()) {
+        let pieces = [photograph.range_up_to(until)];
+        let looks = &known.samples[..units];
+        if let Some((torn, _)) = decoder.locate_discontinuity(&known.cuts, looks, &pieces, false) {
+            known.truncate_at(known.cuts[torn]);
         }
     }
-    let until = known.marks.last().map_or(0, |mark| mark.at);
-    if let Some(mark) = decoder.left_at(&known, &[photograph.up_to(until)]) {
-        known.ends_at(mark);
+    let until = known.cuts.last().map_or(0, |mark| mark.offset);
+    if let Some(mark) = decoder.find_other_picture(&known, &[photograph.range_up_to(until)]) {
+        known.truncate_at(mark);
     }
-    let last = known.marks[..decoder.owned(&known)].last();
-    let end = last.map_or(photograph.data.byte_offset(), |mark| mark.at);
-    let beginning = Beginning {
-        range: photograph.up_to(end),
+    let last = known.cuts[..decoder.own_cut_count(&known)].last();
+    let end = last.map_or(photograph.data_start.byte_offset(), |mark| mark.offset);
+    let beginning = FirstPiece {
+        range: photograph.range_up_to(end),
         header_len: photograph
-            .data
+            .data_start
             .byte_offset()
             .saturating_sub(photograph.start),
-        units: last.map_or(0, |mark| mark.place.mcu_index()),
-        is_shown: known.sketch.is_some(),
+        mcus: last.map_or(0, |mark| mark.boundary.mcu_index()),
+        matches_thumbnail: known.overlay.is_some(),
     };
     (beginning, decoder.cost)
 }
@@ -411,29 +416,32 @@ pub fn begin<R: Read + Seek>(
 /// number of units together. Who opens the file sees two pictures. It breaks where
 /// its pixels say most that another shot begins, or where its levels leave what a
 /// picture has. `None` when neither says so.
-pub fn torn<R: Read + Seek>(
+pub fn find_break<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
     end: u64,
     scratch: &mut Scratch,
 ) -> Option<BrokenImage> {
     let nobody = Spans::default();
-    let mut decoder = Decoder::new(src, photograph, &nobody, end, scratch);
+    let mut decoder = PieceDecoder::new(src, photograph, &nobody, end, scratch);
     let mut looks = Vec::new();
-    let track = decoder.track(
-        &photograph.behind_header(),
-        photograph.data.byte_offset(),
+    let track = decoder.decode(
+        &photograph.header_cut(),
+        photograph.data_start.byte_offset(),
         usize::MAX,
         &mut looks,
     );
-    let (until, units) = asked_up_to(track.end, &track.marks, looks.len())?;
-    let pieces = [photograph.up_to(until)];
-    let index = match decoder.tear(&track.marks, &looks[..units], &pieces, true) {
+    let (until, units) = decodable_end(track.end, &track.cuts, looks.len())?;
+    let pieces = [photograph.range_up_to(until)];
+    let index = match decoder.locate_discontinuity(&track.cuts, &looks[..units], &pieces, true) {
         Some((index, _)) => index,
-        None if matches!(track.end, End::Whole(_)) => return None,
-        None => track.marks.len() - 1,
+        None if matches!(track.end, PieceEnd::Complete(_)) => return None,
+        None => track.cuts.len() - 1,
     };
-    let Mark { at, place } = track.marks[index];
+    let CutPoint {
+        offset: at,
+        boundary: place,
+    } = track.cuts[index];
     let header = &photograph.header;
     Some(BrokenImage {
         start: ByteOffset::new(photograph.start),
@@ -452,50 +460,50 @@ pub fn torn<R: Read + Seek>(
 pub fn assemble<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
-    ground: Ground<'_>,
+    ground: SearchArea<'_>,
     scratch: &mut Scratch,
     stop: &dyn Fn() -> bool,
-) -> (Option<Path>, Cost) {
-    let mut search = Search {
-        decoder: Decoder::new(src, photograph, ground.taken, ground.medium_len, scratch),
-        ground,
-        stop,
+) -> (Option<Assembly>, Cost) {
+    let mut search = JoinSearch {
+        decoder: PieceDecoder::new(src, photograph, ground.taken, ground.medium_len, scratch),
+        area: ground,
+        must_stop: stop,
         joins: Vec::new(),
-        within: Vec::new(),
-        falls: Vec::new(),
-        refused: Vec::new(),
+        inner_cuts: Vec::new(),
+        unexplained_drops: Vec::new(),
+        rejected: Vec::new(),
     };
-    let path = search.run().ok().map(|path| search.decoder.confirmed(path));
+    let path = search.run().ok().map(|path| search.decoder.confirm(path));
     (path, search.decoder.cost)
 }
 
 /// What is known of a photograph, up to where its last piece decodes.
 #[derive(Clone, Debug)]
-struct Known {
+struct DecodedPrefix {
     /// Of every unit from the first on.
-    looks: Vec<McuSample>,
+    samples: Vec<McuSample>,
     /// The view of the thumbnail that foretells them.
-    sketch: Option<ThumbnailOverlay>,
+    overlay: Option<ThumbnailOverlay>,
     /// The places where the last piece may end, and how it does.
-    marks: Vec<Mark>,
-    end: End,
+    cuts: Vec<CutPoint>,
+    end: PieceEnd,
     /// The unit up to which the evidence goes, and whether it falls there. It
     /// goes to the last one that decoded otherwise.
-    kept: usize,
-    fell: bool,
+    evidence_end: usize,
+    has_dropped: bool,
 }
 
-impl Known {
+impl DecodedPrefix {
     /// Ends the last piece at `torn`, one of its marks, where the pixels say that
     /// something else begins.
-    fn ends_at(&mut self, torn: Mark) {
-        let kept = self.marks.partition_point(|mark| mark.at <= torn.at);
-        self.marks.truncate(kept);
-        self.looks.truncate(torn.unit());
-        self.end = End::Torn;
+    fn truncate_at(&mut self, torn: CutPoint) {
+        let kept = self.cuts.partition_point(|mark| mark.offset <= torn.offset);
+        self.cuts.truncate(kept);
+        self.samples.truncate(torn.mcu_index());
+        self.end = PieceEnd::Discontinuity;
         // Where the evidence fell before that, it still did.
-        if !self.fell || self.kept > torn.unit() {
-            (self.kept, self.fell) = (torn.unit(), false);
+        if !self.has_dropped || self.evidence_end > torn.mcu_index() {
+            (self.evidence_end, self.has_dropped) = (torn.mcu_index(), false);
         }
     }
 
@@ -505,16 +513,21 @@ impl Known {
     /// When the evidence `fell` there, the piece ends near by. Otherwise the
     /// decoder failed, which it does soon behind the end, but not always in the
     /// same cluster.
-    fn ends(&self, kept: usize, fell: bool, own: ClusterGrid) -> impl Iterator<Item = &Mark> {
+    fn likely_ends(
+        &self,
+        kept: usize,
+        fell: bool,
+        own: ClusterGrid,
+    ) -> impl Iterator<Item = &CutPoint> {
         /// Most ends that are looked at.
         const MOST: usize = 4;
 
-        let marks: Vec<&Mark> = self
-            .marks
+        let marks: Vec<&CutPoint> = self
+            .cuts
             .iter()
-            .filter(|mark| own.contains(mark.at))
+            .filter(|mark| own.contains(mark.offset))
             .collect();
-        let near = marks.partition_point(|mark| mark.unit() < kept);
+        let near = marks.partition_point(|mark| mark.mcu_index() < kept);
         let last = marks.len().checked_sub(1);
         let before =
             |index: Option<usize>, by: usize| index.and_then(|index| index.checked_sub(by));
@@ -538,52 +551,52 @@ impl Known {
         let marks = (0..order.len())
             .filter(is_new)
             .filter_map(move |place| marks.get(order[place]?).copied());
-        marks.filter(|mark| mark.unit() > 0).take(MOST)
+        marks.filter(|mark| mark.mcu_index() > 0).take(MOST)
     }
 }
 
 /// What a photograph tells of a place where it may go on.
 #[derive(Clone, Copy, Debug, Default)]
-struct Trial {
+struct CandidateScore {
     /// What the picture does.
-    by_picture: f32,
+    picture: f32,
     /// What the number of units does, when the image ends there with the last
     /// one of the photograph. One end in so many does by chance.
-    by_count: f32,
+    count: f32,
     /// Units up to where the picture tells most.
-    units: usize,
+    mcus: usize,
     /// Bytes from the place on that were read for it.
     bytes: u64,
 }
 
-impl Trial {
-    fn all(self) -> f32 {
-        self.by_picture + self.by_count
+impl CandidateScore {
+    fn total(self) -> f32 {
+        self.picture + self.count
     }
 }
 
 /// Decodes a photograph along the medium.
-struct Decoder<'a, R> {
+struct PieceDecoder<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
     photograph: &'a Photograph,
     taken: &'a Spans,
     medium_len: u64,
     /// Where each of its pieces begins, in the order of the file.
-    starts: Vec<u64>,
+    piece_starts: Vec<u64>,
     cost: Cost,
 }
 
 /// What the decoder met along a piece.
-struct Track {
+struct DecodedPiece {
     /// The places where the piece may end.
-    marks: Vec<Mark>,
-    end: End,
+    cuts: Vec<CutPoint>,
+    end: PieceEnd,
     /// Bytes that it read.
     bytes: u64,
 }
 
-impl<'a, R: Read + Seek> Decoder<'a, R> {
+impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
     fn new(
         src: &'a mut R,
         photograph: &'a Photograph,
@@ -597,7 +610,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             photograph,
             taken,
             medium_len,
-            starts: vec![photograph.start],
+            piece_starts: vec![photograph.start],
             cost: Cost::default(),
         }
     }
@@ -608,33 +621,43 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// It ends in front of the next bytes that somebody has, or the photograph
     /// itself. A place that cannot be read ends it too, as data does that does
     /// not decode.
-    fn track(&mut self, mark: &Mark, at: u64, most: usize, looks: &mut Vec<McuSample>) -> Track {
-        self.track_by(&self.photograph.header, mark, at, most, looks)
-    }
-
-    /// The same for data that is read with `header`.
-    fn track_by(
+    fn decode(
         &mut self,
-        header: &JpegHeader,
-        mark: &Mark,
+        mark: &CutPoint,
         at: u64,
         most: usize,
         looks: &mut Vec<McuSample>,
-    ) -> Track {
+    ) -> DecodedPiece {
+        self.decode_with(&self.photograph.header, mark, at, most, looks)
+    }
+
+    /// The same for data that is read with `header`.
+    fn decode_with(
+        &mut self,
+        header: &JpegHeader,
+        mark: &CutPoint,
+        at: u64,
+        most: usize,
+        looks: &mut Vec<McuSample>,
+    ) -> DecodedPiece {
         /// How far in front of the end of a cluster the data can fail and still
         /// have been the photograph's: a code that goes across it is met whole.
         const AHEAD: u64 = 8;
 
         let photograph = self.photograph;
-        let own = self.starts.iter().copied().filter(|start| *start > at);
+        let own = self
+            .piece_starts
+            .iter()
+            .copied()
+            .filter(|start| *start > at);
         let until = own
             .chain([self.taken.next_covered(at), self.medium_len])
             .min();
         let until = until.unwrap_or(at);
         // What is left of the piece before, whose last unit goes across.
-        let tail = mark.at.saturating_sub(mark.place.byte_offset());
+        let tail = mark.offset.saturating_sub(mark.boundary.byte_offset());
         let extents = [
-            ByteRange::new(ByteOffset::new(mark.place.byte_offset()), tail),
+            ByteRange::new(ByteOffset::new(mark.boundary.byte_offset()), tail),
             ByteRange::new(ByteOffset::new(at), until.saturating_sub(at)),
         ];
         let on_medium = |place: u64| {
@@ -653,7 +676,10 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         // would follow it.
         let mut mark_before = |place: u64, last: Option<DecoderPosition>| {
             while next < place {
-                marks.extend(last.map(|place| Mark { at: next, place }));
+                marks.extend(last.map(|place| CutPoint {
+                    offset: next,
+                    boundary: place,
+                }));
                 next = photograph.grids.next(next);
             }
         };
@@ -664,7 +690,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             limit,
             scratch: self.scratch,
         };
-        let outcome = source.follow(mark.place, sector_at, |unit| {
+        let outcome = source.follow(mark.boundary, sector_at, |unit| {
             if let Some(place) = on_medium(unit.next.byte_offset()) {
                 mark_before(place, last);
                 last = Some(unit.next.rebased(place));
@@ -682,79 +708,85 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             }
         });
         let Ok(outcome) = outcome else {
-            return Track {
-                marks,
-                end: End::Broke,
+            return DecodedPiece {
+                cuts: marks,
+                end: PieceEnd::Broke,
                 bytes: 0,
             };
         };
         let stopped = on_medium(outcome.end.get()).unwrap_or(at);
         let end = match outcome.stop {
-            ScanStop::Complete => End::Whole(stopped),
-            ScanStop::StoppedByCaller => End::Open,
-            ScanStop::Short => End::Short,
-            ScanStop::Broke | ScanStop::Long | ScanStop::Unsupported => End::Broke,
+            ScanStop::Complete => PieceEnd::Complete(stopped),
+            ScanStop::StoppedByCaller => PieceEnd::LimitReached,
+            ScanStop::Short => PieceEnd::Short,
+            ScanStop::Broke | ScanStop::Long | ScanStop::Unsupported => PieceEnd::Broke,
         };
-        if matches!(end, End::Short | End::Broke) {
+        if matches!(end, PieceEnd::Short | PieceEnd::Broke) {
             let ahead = stopped.saturating_add(AHEAD).min(until);
             mark_before(ahead.saturating_add(1), last);
         }
-        Track {
-            marks,
+        DecodedPiece {
+            cuts: marks,
             end,
             bytes: outcome.end.get(),
         }
     }
 
     /// The end of the first cluster of a piece that `track` went along.
-    fn first_own<'t>(&self, track: &'t Track) -> Option<&'t Mark> {
+    fn first_cluster_end<'t>(&self, track: &'t DecodedPiece) -> Option<&'t CutPoint> {
         let own = self.photograph.grids.own();
-        track.marks.iter().find(|mark| own.contains(mark.at))
+        track.cuts.iter().find(|mark| own.contains(mark.offset))
     }
 
     /// Decodes the first piece, and says how far it goes.
-    fn first_piece(&mut self) -> Known {
-        let mark = self.photograph.behind_header();
-        self.piece(&mark, mark.at, Vec::new())
+    fn first_piece(&mut self) -> DecodedPrefix {
+        let mark = self.photograph.header_cut();
+        self.read_piece(&mark, mark.offset, Vec::new())
     }
 
     /// Decodes the piece at `at` behind `mark` to its end, and says how far it
     /// goes. `looks` are those of the units before it.
-    fn piece(&mut self, mark: &Mark, at: u64, mut looks: Vec<McuSample>) -> Known {
-        let from = mark.unit();
-        let mut track = self.track(mark, at, usize::MAX, &mut looks);
-        track.marks.retain(|mark| mark.unit() > from);
+    fn read_piece(&mut self, mark: &CutPoint, at: u64, mut looks: Vec<McuSample>) -> DecodedPrefix {
+        let from = mark.mcu_index();
+        let mut track = self.decode(mark, at, usize::MAX, &mut looks);
+        track.cuts.retain(|mark| mark.mcu_index() > from);
         self.cost.add_path_decode(track.bytes);
-        let by_rows = Known {
-            looks,
-            sketch: None,
-            marks: track.marks,
+        let by_rows = DecodedPrefix {
+            samples: looks,
+            overlay: None,
+            cuts: track.cuts,
             end: track.end,
-            kept: from,
-            fell: false,
+            evidence_end: from,
+            has_dropped: false,
         };
-        let known = self.judged(by_rows, from);
+        let known = self.measure_evidence(by_rows, from);
         let Some(thumbnail) = &self.photograph.thumbnail else {
             return known;
         };
         // The thumbnail is held to what the rows say is one picture.
         let header = &self.photograph.header;
         let Some(sketch) =
-            ThumbnailOverlay::best_match(thumbnail, header, &known.looks, known.kept)
+            ThumbnailOverlay::best_match(thumbnail, header, &known.samples, known.evidence_end)
         else {
             return known;
         };
         let sketch = Some(sketch);
-        self.judged(Known { sketch, ..known }, from)
+        self.measure_evidence(
+            DecodedPrefix {
+                overlay: sketch,
+                ..known
+            },
+            from,
+        )
     }
 
     /// The same with how far the evidence goes from unit `from` on.
-    fn judged(&self, mut known: Known, from: usize) -> Known {
+    fn measure_evidence(&self, mut known: DecodedPrefix, from: usize) -> DecodedPrefix {
         let (mut highest, mut kept, mut fell) = (0.0, from, false);
-        let guide = self.photograph.guide(&known, from);
-        for (sum, unit) in guide.walk_evidence(&known.looks, from, RowsAbove::All) {
+        let guide = self.photograph.predictor(&known, from);
+        for (sum, unit) in guide.walk_evidence(&known.samples, from, RowsAbove::All) {
             let has_dropped = highest - sum > MAX_EVIDENCE_DROP;
-            fell = has_dropped && !self.is_within(&known, kept, unit);
+            fell = has_dropped && !self.is_drop_within_own_cluster(&known, kept, unit);
             if fell {
                 break;
             }
@@ -762,7 +794,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
                 (highest, kept) = (sum, unit);
             }
         }
-        (known.kept, known.fell) = (kept, fell);
+        (known.evidence_end, known.has_dropped) = (kept, fell);
         known
     }
 
@@ -772,23 +804,28 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     ///
     /// The first cluster of a piece is the photograph's by what led there, which
     /// is the header or a join. Of any other its beginning has to say so.
-    fn is_within(&self, known: &Known, kept: usize, at: usize) -> bool {
-        let next = known.marks.partition_point(|mark| mark.unit() <= kept);
-        let is_one = known.marks.get(next).is_some_and(|next| at <= next.unit());
-        is_one && self.begins_cluster(known, next, kept)
+    fn is_drop_within_own_cluster(&self, known: &DecodedPrefix, kept: usize, at: usize) -> bool {
+        let next = known.cuts.partition_point(|mark| mark.mcu_index() <= kept);
+        let is_one = known
+            .cuts
+            .get(next)
+            .is_some_and(|next| at <= next.mcu_index());
+        is_one && self.cluster_continues_picture(known, next, kept)
     }
 
     /// Whether the units up to `kept` say that the cluster which ends at the mark
     /// of index `next` begins as the photograph's.
-    fn begins_cluster(&self, known: &Known, next: usize, kept: usize) -> bool {
-        let first = next.checked_sub(1).map(|first| known.marks[first].unit());
+    fn cluster_continues_picture(&self, known: &DecodedPrefix, next: usize, kept: usize) -> bool {
+        let first = next
+            .checked_sub(1)
+            .map(|first| known.cuts[first].mcu_index());
         first.is_none_or(|first| {
-            if rests_across(&known.looks[..kept], first) {
+            if is_flat_across(&known.samples[..kept], first) {
                 return true;
             }
-            let guide = self.photograph.guide(known, first);
-            highest(&guide.evidence_curve(&known.looks[..kept], first, RowsAbove::BeforeData))
-                >= WORTH_WEIGHING
+            let guide = self.photograph.predictor(known, first);
+            highest(&guide.evidence_curve(&known.samples[..kept], first, RowsAbove::BeforeData))
+                >= MIN_PLAUSIBLE_EVIDENCE
         })
     }
 
@@ -799,20 +836,23 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// Something else can also have taken the place of its last cluster alone. So
     /// the row above says whether the units behind that cluster are of the image
     /// before it. Of 4,500 that are, 7 told less than nothing, and of 3,200 that
-    /// are not none told [`WORTH_WEIGHING`].
-    fn off(&mut self, known: &Known) -> Option<f32> {
-        let mark = known.marks.last()?;
-        let from = mark.unit();
-        let (mut looks, mut end) = (known.looks.clone(), known.end);
-        if end == End::Broke {
+    /// are not none told [`MIN_PLAUSIBLE_EVIDENCE`].
+    fn foreign_piece_evidence(&mut self, known: &DecodedPrefix) -> Option<f32> {
+        let mark = known.cuts.last()?;
+        let from = mark.mcu_index();
+        let (mut looks, mut end) = (known.samples.clone(), known.end);
+        if end == PieceEnd::Broke {
             looks.truncate(from);
             let header = self.photograph.header.without_limits();
-            let track = self.track_by(&header, mark, mark.at, TRIAL_UNITS, &mut looks);
+            let track = self.decode_with(&header, mark, mark.offset, TRIAL_MCUS, &mut looks);
             self.cost.add_probe_bytes(track.bytes);
-            if looks.len() <= known.looks.len() {
+            if looks.len() <= known.samples.len() {
                 return None;
             }
-            looks.truncate(self.first_own(&track).map_or(looks.len(), Mark::unit));
+            looks.truncate(
+                self.first_cluster_end(&track)
+                    .map_or(looks.len(), CutPoint::mcu_index),
+            );
             end = track.end;
         }
         let guide = Predictor::new(&self.photograph.header, None, &looks, from);
@@ -822,7 +862,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         {
             Some(tells) => (*tells >= 0.0).then_some(*tells),
             // Other data rarely ends as an image does.
-            None => (end == End::Short).then_some(0.0),
+            None => (end == PieceEnd::Short).then_some(0.0),
         }
     }
 
@@ -832,15 +872,15 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// Clusters of two volumes can end within one block, and a decoder gets over the bytes
     /// in between whatever they are: over 512 of noise in 2 of 100 cases, and of text in
     /// 58. So these have to show that they are the photograph's.
-    fn owned(&self, known: &Known) -> usize {
-        let (marks, kept) = (&known.marks, known.kept);
-        let within = marks.partition_point(|mark| mark.unit() <= kept);
-        let has_next = within < marks.len() && self.begins_cluster(known, within, kept);
+    fn own_cut_count(&self, known: &DecodedPrefix) -> usize {
+        let (marks, kept) = (&known.cuts, known.evidence_end);
+        let within = marks.partition_point(|mark| mark.mcu_index() <= kept);
+        let has_next = within < marks.len() && self.cluster_continues_picture(known, within, kept);
         let mut owned = within + usize::from(has_next);
-        let last = marks[..owned].last().map_or(0, |mark| mark.at);
+        let last = marks[..owned].last().map_or(0, |mark| mark.offset);
         while owned > 1
-            && last - marks[owned - 2].at < BLOCK_BYTES as u64
-            && !self.begins_cluster(known, owned - 1, kept)
+            && last - marks[owned - 2].offset < BLOCK_BYTES as u64
+            && !self.cluster_continues_picture(known, owned - 1, kept)
         {
             owned -= 1;
         }
@@ -852,72 +892,74 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     ///
     /// `looks` are those of the units up to the mark, and of others behind them
     /// that no longer count.
-    fn trial(
+    fn score(
         &mut self,
         guide: &Predictor<'_>,
-        mark: &Mark,
+        mark: &CutPoint,
         at: u64,
         most: usize,
         looks: &mut Vec<McuSample>,
-    ) -> Trial {
+    ) -> CandidateScore {
         /// Windows in front of the last unit that show whatever comes there.
         const LAST_WINDOWS: usize = 16;
 
-        let (from, total) = (mark.unit(), self.photograph.total());
+        let (from, total) = (mark.mcu_index(), self.photograph.mcu_count());
         looks.truncate(from);
-        let track = self.track(mark, at, most, looks);
+        let track = self.decode(mark, at, most, looks);
         self.cost.add_hypothesis(track.bytes);
         let has_all = looks.len() >= total;
-        looks.truncate(from + WEIGHED_UNITS);
-        let first = match (self.first_own(&track), track.end) {
-            (Some(next), _) => next.unit() - from,
-            (None, End::Whole(_) | End::Open) => looks.len() - from,
+        looks.truncate(from + LONG_TRIAL_MCUS);
+        let first = match (self.first_cluster_end(&track), track.end) {
+            (Some(next), _) => next.mcu_index() - from,
+            (None, PieceEnd::Complete(_) | PieceEnd::LimitReached) => looks.len() - from,
             // No piece ends before its first cluster does.
-            (None, End::Short | End::Broke | End::Torn) => return Trial::default(),
+            (None, PieceEnd::Short | PieceEnd::Broke | PieceEnd::Discontinuity) => {
+                return CandidateScore::default();
+            }
         };
         let curve = guide.evidence_curve(looks, from, RowsAbove::BeforeData);
-        let (by_picture, units) = reached(&curve, first);
-        let mut told = Trial {
-            by_picture,
-            by_count: 0.0,
-            units,
+        let (by_picture, units) = highest_before_drop(&curve, first);
+        let mut told = CandidateScore {
+            picture: by_picture,
+            count: 0.0,
+            mcus: units,
             bytes: track
                 .bytes
-                .saturating_sub(mark.at - mark.place.byte_offset()),
+                .saturating_sub(mark.offset - mark.boundary.byte_offset()),
         };
         if !has_all {
             return told;
         }
-        if matches!(track.end, End::Whole(_)) {
-            told.by_count = by_count(total);
+        if matches!(track.end, PieceEnd::Complete(_)) {
+            told.count = count_evidence(total);
             return told;
         }
         // What tells the photograph up to its last unit and does not end there
         // is another one. The evidence fell before that where a piece ended.
         let last = curve.last();
-        if last.is_some_and(|last| told.by_picture - last < MAX_EVIDENCE_DROP) {
-            told.by_picture = 0.0;
+        if last.is_some_and(|last| told.picture - last < MAX_EVIDENCE_DROP) {
+            told.picture = 0.0;
             return told;
         }
         let before_last = &curve[..curve.len().saturating_sub(LAST_WINDOWS)];
-        (told.by_picture, told.units) = reached(before_last, first);
+        (told.picture, told.mcus) = highest_before_drop(before_last, first);
         told
     }
 
     /// Whether two joins behind `known` lead to the same data, as those to two
     /// copies of one photograph do.
-    fn lead_to_the_same(&mut self, known: &Known, one: &Join, other: &Join) -> bool {
+    fn lead_to_same_data(&mut self, known: &DecodedPrefix, one: &Join, other: &Join) -> bool {
         /// Units behind both joins that are compared.
         const COMPARED_UNITS: usize = 256;
 
-        let units = [one.mark.unit(), other.mark.unit()];
+        let units = [one.cut.mcu_index(), other.cut.mcu_index()];
         let (first, last) = (units[0].min(units[1]), units[0].max(units[1]));
         let [one, other] = [one, other].map(|join| {
-            let unit = join.mark.unit();
-            let mut looks = known.looks[first..unit].to_vec();
-            let track = self.track(
-                &join.mark,
-                join.at,
+            let unit = join.cut.mcu_index();
+            let mut looks = known.samples[first..unit].to_vec();
+            let track = self.decode(
+                &join.cut,
+                join.offset,
                 last - unit + COMPARED_UNITS,
                 &mut looks,
             );
@@ -934,7 +976,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
 
     /// The pixels of the photograph in `pieces`. `None` when these cannot be read,
     /// or nothing here decodes them.
-    fn raster(&mut self, pieces: &[ByteRange]) -> Option<Raster> {
+    fn decode_raster(&mut self, pieces: &[ByteRange]) -> Option<Raster> {
         let mut stream = ExtentReader::new(self.src, pieces);
         let length = usize::try_from(stream.len()).ok()?;
         if length > raster::MAX_DECODE_BYTES {
@@ -955,50 +997,59 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     ///
     /// The row above may outweigh them, unless it is known that something `is_off`. They
     /// say some of it at each mark in the row before the right one, and most of it there.
-    fn tear(
+    fn locate_discontinuity(
         &mut self,
-        marks: &[Mark],
+        marks: &[CutPoint],
         looks: &[McuSample],
         pieces: &[ByteRange],
         is_off: bool,
     ) -> Option<(usize, f32)> {
-        let raster = self.raster(pieces)?;
+        let raster = self.decode_raster(pieces)?;
         let mut torn = marks
             .iter()
             .enumerate()
-            .map(|(index, mark)| (index, raster.discontinuity(mark.unit()..looks.len())))
+            .map(|(index, mark)| (index, raster.discontinuity(mark.mcu_index()..looks.len())))
             .filter(|(index, speaks)| {
-                let goes_on = || self.photograph.goes_on(looks, marks[*index].unit());
-                is_torn(*speaks, || if is_off { 0.0 } else { goes_on() })
+                let goes_on = || {
+                    self.photograph
+                        .row_evidence(looks, marks[*index].mcu_index())
+                };
+                is_discontinuous(*speaks, || if is_off { 0.0 } else { goes_on() })
             });
         let first = torn.next()?;
-        let row_end = marks[first.0].unit() + self.photograph.across();
-        let near = torn.take_while(|(index, _)| marks[*index].unit() < row_end);
+        let row_end = marks[first.0].mcu_index() + self.photograph.mcus_per_row();
+        let near = torn.take_while(|(index, _)| marks[*index].mcu_index() < row_end);
         near.chain([first]).max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     /// The first mark in the last of the `pieces` of `known` where neither the pixels nor
     /// the row above say that the photograph goes on, and the thumbnail says that it does
     /// not.
-    fn left_at(&mut self, known: &Known, pieces: &[ByteRange]) -> Option<Mark> {
-        let (sketch, units) = (known.sketch.as_ref()?, known.marks.last()?.unit());
-        let (photograph, looks) = (self.photograph, &known.looks[..units]);
-        let is_left = |mark: &&Mark| photograph.is_left_at(sketch, looks, mark.unit());
-        let left: Vec<Mark> = known.marks.iter().filter(is_left).copied().collect();
+    fn find_other_picture(
+        &mut self,
+        known: &DecodedPrefix,
+        pieces: &[ByteRange],
+    ) -> Option<CutPoint> {
+        let (sketch, units) = (known.overlay.as_ref()?, known.cuts.last()?.mcu_index());
+        let (photograph, looks) = (self.photograph, &known.samples[..units]);
+        let is_left =
+            |mark: &&CutPoint| photograph.other_picture_begins_at(sketch, looks, mark.mcu_index());
+        let left: Vec<CutPoint> = known.cuts.iter().filter(is_left).copied().collect();
         if left.is_empty() {
             return None;
         }
-        let raster = self.raster(pieces);
-        let says = |mark: &Mark| {
-            let torn = |raster: &Raster| raster.discontinuity(mark.unit()..units);
+        let raster = self.decode_raster(pieces);
+        let says = |mark: &CutPoint| {
+            let torn = |raster: &Raster| raster.discontinuity(mark.mcu_index()..units);
             raster.as_ref().map_or(0.0, torn)
         };
-        left.into_iter().find(|mark| says(mark) > SEAMLESS)
+        left.into_iter()
+            .find(|mark| says(mark) > MAX_SEAMLESS_DISCONTINUITY)
     }
 
     /// The same path, which is whole only when the bytes are an image to who
     /// reads them from the first on.
-    fn confirmed(&mut self, mut path: Path) -> Path {
+    fn confirm(&mut self, mut path: Assembly) -> Assembly {
         if path.is_whole {
             let mut stream = ExtentReader::new(self.src, &path.extents);
             let length = stream.len();
@@ -1014,105 +1065,105 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
 #[derive(Clone, Copy, Debug)]
 struct Join {
     /// Where the piece before ends.
-    mark: Mark,
+    cut: CutPoint,
     /// How far that goes by what it shows itself, when the join does not stand.
-    own_end: Mark,
+    own_end: CutPoint,
     /// Where the next one begins.
-    at: u64,
+    offset: u64,
     /// The unit up to which that tells the photograph, as far as it was looked
     /// at, and the bytes from there on that were read for it.
-    until: usize,
-    bytes: u64,
+    checked_until: usize,
+    checked_bytes: u64,
     /// What that tells more than going on where the data does.
-    worth: f32,
+    evidence_gain: f32,
     /// How much more the picture would have to tell for the join to stand by
     /// that.
-    lacks: f32,
+    missing_evidence: f32,
     /// A place that does not tell clearly less, and has other data.
     rival: Option<u64>,
     /// Whether the photograph has as many units by way of that place, so that
     /// their number does not tell the two apart.
-    has_twin: bool,
+    is_rival_complete: bool,
     /// What the pixels say against it.
-    torn: f32,
+    discontinuity: f32,
 }
 
 /// A place in a photograph as far as it is put together.
 #[derive(Clone, Copy, Debug)]
-struct Spot {
+struct Position {
     /// Which piece it lies in.
     piece: usize,
-    unit: usize,
+    mcu_index: usize,
     /// The end of the last cluster before it.
-    at: u64,
+    offset: u64,
 }
 
 /// Whoever waits for the search has told it to stop.
-struct Stopped;
+struct Cancelled;
 
 /// The search for the pieces of one photograph, as it stands.
-struct Search<'a, R> {
-    decoder: Decoder<'a, R>,
-    ground: Ground<'a>,
-    stop: &'a dyn Fn() -> bool,
+struct JoinSearch<'a, R> {
+    decoder: PieceDecoder<'a, R>,
+    area: SearchArea<'a>,
+    must_stop: &'a dyn Fn() -> bool,
     /// How each piece but the last goes on.
     joins: Vec<Join>,
     /// The ends of clusters within those pieces.
-    within: Vec<Mark>,
+    inner_cuts: Vec<CutPoint>,
     /// Where the evidence fell and nothing behind made up for it.
-    falls: Vec<Spot>,
+    unexplained_drops: Vec<Position>,
     /// Places that led to something else, each behind the piece of that number.
-    refused: Vec<(usize, u64)>,
+    rejected: Vec<(usize, u64)>,
 }
 
-impl<R: Read + Seek> Search<'_, R> {
-    fn run(&mut self) -> Result<Path, Stopped> {
+impl<R: Read + Seek> JoinSearch<'_, R> {
+    fn run(&mut self) -> Result<Assembly, Cancelled> {
         let mut known = self.decoder.first_piece();
-        self.ends_where_torn(&mut known);
+        self.end_incomplete_at_discontinuity(&mut known);
         // The photograph as it had all its units and pixels that were torn.
-        let mut torn: Option<Path> = None;
+        let mut torn: Option<Assembly> = None;
         // The units where the last piece may have ended before, once nothing goes
         // on behind it.
         let mut earlier: Option<Vec<usize>> = None;
-        for _ in 0..MAX_TURNS {
-            self.ask()?;
-            if let End::Whole(end) = known.end {
-                self.find_twins();
-                let path = self.path(&known, Some(end));
+        for _ in 0..MAX_SEARCH_STEPS {
+            self.check_cancelled()?;
+            if let PieceEnd::Complete(end) = known.end {
+                self.check_rivals();
+                let path = self.assembly(&known, Some(end));
                 let speaks = torn
                     .is_none()
-                    .then(|| self.tears(&mut known, true))
+                    .then(|| self.end_at_discontinuity(&mut known, true))
                     .flatten();
                 let Some(speaks) = speaks else {
                     return Ok(path);
                 };
-                torn = Some(Path {
-                    weakest: path.weakest.min(-speaks),
+                torn = Some(Assembly {
+                    certainty: path.certainty.min(-speaks),
                     ..path
                 });
             }
             // Where the evidence may have fallen and the piece have ended.
             let place = match &mut earlier {
-                None => Some((known.kept, known.fell)),
+                None => Some((known.evidence_end, known.has_dropped)),
                 Some(units) => units.pop().map(|unit| (unit, true)),
             };
             let Some((kept, fell)) = place else {
-                if !self.goes_back(&mut known) {
+                if !self.undo_wrong_join(&mut known) {
                     break;
                 }
                 earlier = None;
                 continue;
             };
-            if self.decoder.starts.len() >= MAX_FRAGMENTS {
+            if self.decoder.piece_starts.len() >= MAX_FRAGMENTS {
                 break;
             }
             if let Some(join) = self.best_join(&known, kept, fell)? {
-                known = self.gone_on(&known, join);
+                known = self.follow(&known, join);
                 earlier = None;
-            } else if !known.fell {
-                earlier.get_or_insert_with(|| self.falls_of(&known));
-            } else if self.falls.len() < MAX_UNEXPLAINED {
-                known = self.gone_past(known);
+            } else if !known.has_dropped {
+                earlier.get_or_insert_with(|| self.deepest_drops(&known));
+            } else if self.unexplained_drops.len() < MAX_UNEXPLAINED_DROPS {
+                known = self.skip_drop(known);
             } else {
                 break;
             }
@@ -1122,42 +1173,46 @@ impl<R: Read + Seek> Search<'_, R> {
         if let Some(path) = torn.filter(|path| path.is_whole) {
             return Ok(path);
         }
-        let until = known.marks.last().map_or(0, |mark| mark.at);
-        let pieces: Vec<_> = self.pieces(until).collect();
-        if let Some(mark) = self.decoder.left_at(&known, &pieces) {
-            self.ends_at(&mut known, mark);
+        let until = known.cuts.last().map_or(0, |mark| mark.offset);
+        let pieces: Vec<_> = self.piece_ranges(until).collect();
+        if let Some(mark) = self.decoder.find_other_picture(&known, &pieces) {
+            self.end_at(&mut known, mark);
         }
-        Ok(self.path(&known, None))
+        Ok(self.assembly(&known, None))
     }
 
     /// Fails when the search has been told to stop.
-    fn ask(&self) -> Result<(), Stopped> {
-        if (self.stop)() { Err(Stopped) } else { Ok(()) }
+    fn check_cancelled(&self) -> Result<(), Cancelled> {
+        if (self.must_stop)() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether the evidence fell in the last piece, and nothing made up for it.
-    fn has_fallen(&self) -> bool {
-        let last = self.falls.last();
+    fn has_unexplained_drop(&self) -> bool {
+        let last = self.unexplained_drops.last();
         last.is_some_and(|fall| fall.piece == self.joins.len())
     }
 
     /// The unit that the last piece begins with.
-    fn first_unit(&self) -> usize {
-        self.joins.last().map_or(0, |join| join.mark.unit())
+    fn first_mcu(&self) -> usize {
+        self.joins.last().map_or(0, |join| join.cut.mcu_index())
     }
 
     /// How far the last piece goes by what it shows itself. That is where it
     /// begins when it shows nothing.
-    fn own_end(&self, known: &Known) -> Mark {
-        let last = known.marks[..self.decoder.owned(known)].last();
+    fn own_end(&self, known: &DecodedPrefix) -> CutPoint {
+        let last = known.cuts[..self.decoder.own_cut_count(known)].last();
         last.copied().unwrap_or_else(|| {
             let photograph = self.decoder.photograph;
-            let begins = |join: &Join| Mark {
-                at: join.at,
-                ..join.mark
+            let begins = |join: &Join| CutPoint {
+                offset: join.offset,
+                ..join.cut
             };
             let join = self.joins.last();
-            join.map_or_else(|| photograph.behind_header(), begins)
+            join.map_or_else(|| photograph.header_cut(), begins)
         })
     }
 
@@ -1165,35 +1220,40 @@ impl<R: Read + Seek> Search<'_, R> {
     /// unit `kept`. `None` when none is worth more than what follows there.
     fn best_join(
         &mut self,
-        known: &Known,
+        known: &DecodedPrefix,
         kept: usize,
         fell: bool,
-    ) -> Result<Option<Join>, Stopped> {
+    ) -> Result<Option<Join>, Cancelled> {
         let mut joins: Vec<Join> = Vec::new();
         let own = self.decoder.photograph.grids.own();
-        for mark in known.ends(kept, fell, own) {
-            self.look_behind(mark, known, fell, &mut joins)?;
+        for mark in known.likely_ends(kept, fell, own) {
+            self.find_joins_behind(mark, known, fell, &mut joins)?;
         }
-        joins.sort_by(|a, b| b.worth.total_cmp(&a.worth));
+        joins.sort_by(|a, b| b.evidence_gain.total_cmp(&a.evidence_gain));
         let mut best: Option<Join> = None;
         for join in joins {
             let Some(best) = &mut best else {
-                if join.worth < WORTH_TAKING {
+                if join.evidence_gain < MIN_JOIN_EVIDENCE {
                     break;
                 }
-                let torn = self.torn(&join);
-                best = (torn <= TORN).then_some(Join { torn, ..join });
+                let torn = self.discontinuity_at(&join);
+                best = (torn <= MAX_DISCONTINUITY).then_some(Join {
+                    discontinuity: torn,
+                    ..join
+                });
                 continue;
             };
-            if best.worth - join.worth >= CLEAR {
+            if best.evidence_gain - join.evidence_gain >= MIN_RIVAL_MARGIN {
                 break;
             }
-            let is_rival = join.at != best.at
-                && !self.decoder.lead_to_the_same(known, best, &join)
-                && self.torn(&join) <= TORN;
+            let is_rival = join.offset != best.offset
+                && !self.decoder.lead_to_same_data(known, best, &join)
+                && self.discontinuity_at(&join) <= MAX_DISCONTINUITY;
             if is_rival {
-                best.lacks = best.lacks.max(CLEAR - (best.worth - join.worth));
-                best.rival = Some(join.at);
+                best.missing_evidence = best
+                    .missing_evidence
+                    .max(MIN_RIVAL_MARGIN - (best.evidence_gain - join.evidence_gain));
+                best.rival = Some(join.offset);
                 break;
             }
         }
@@ -1202,32 +1262,32 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// What the pixels say against `join`, which is nothing when no decoder has
     /// them.
-    fn torn(&mut self, join: &Join) -> f32 {
-        let next = ByteRange::new(ByteOffset::new(join.at), join.bytes);
-        let pieces: Vec<_> = self.pieces(join.mark.at).chain([next]).collect();
-        let raster = self.decoder.raster(&pieces);
+    fn discontinuity_at(&mut self, join: &Join) -> f32 {
+        let next = ByteRange::new(ByteOffset::new(join.offset), join.checked_bytes);
+        let pieces: Vec<_> = self.piece_ranges(join.cut.offset).chain([next]).collect();
+        let raster = self.decoder.decode_raster(&pieces);
         raster.map_or(0.0, |raster| {
-            raster.discontinuity(join.mark.unit()..join.until)
+            raster.discontinuity(join.cut.mcu_index()..join.checked_until)
         })
     }
 
     /// The pieces so far, the last of which ends at `end`.
-    fn pieces(&self, end: u64) -> impl Iterator<Item = ByteRange> {
-        let ends = self.joins.iter().map(|join| join.mark.at).chain([end]);
-        let pieces = self.decoder.starts.iter().zip(ends);
+    fn piece_ranges(&self, end: u64) -> impl Iterator<Item = ByteRange> {
+        let ends = self.joins.iter().map(|join| join.cut.offset).chain([end]);
+        let pieces = self.decoder.piece_starts.iter().zip(ends);
         pieces
             .map(|(&start, end)| ByteRange::new(ByteOffset::new(start), end.saturating_sub(start)))
     }
 
     /// Adds to `joins` the places that tell enough more behind `mark` than going
     /// on there does.
-    fn look_behind(
+    fn find_joins_behind(
         &mut self,
-        mark: &Mark,
-        known: &Known,
+        mark: &CutPoint,
+        known: &DecodedPrefix,
         fell: bool,
         joins: &mut Vec<Join>,
-    ) -> Result<(), Stopped> {
+    ) -> Result<(), Cancelled> {
         /// What the data itself can tell more than the index of it does.
         const FINER: f32 = 16.0;
         /// Share of what the units far behind a join tell that counts for it,
@@ -1237,81 +1297,83 @@ impl<R: Read + Seek> Search<'_, R> {
         const MOST_FAR: f32 = 30.0;
 
         let photograph = self.decoder.photograph;
-        let is_last = known.marks.last().map(Mark::unit) == Some(mark.unit());
+        let is_last = known.cuts.last().map(CutPoint::mcu_index) == Some(mark.mcu_index());
         // No piece ends there. Nothing is known of what follows the last one.
-        if !is_last && photograph.goes_on(&known.looks, mark.unit()) >= SURE_BY_ROWS {
+        if !is_last
+            && photograph.row_evidence(&known.samples, mark.mcu_index()) >= MIN_SURE_ROW_EVIDENCE
+        {
             return Ok(());
         }
-        let guide = photograph.guide(known, mark.unit());
-        let before = &known.looks[..mark.unit()];
+        let guide = photograph.predictor(known, mark.mcu_index());
+        let before = &known.samples[..mark.mcu_index()];
         let places = self.propose(mark, before, &guide);
 
         let mut looks = before.to_vec();
-        let mut trial = |at, most| self.decoder.trial(&guide, mark, at, most, &mut looks);
-        let near = if is_last && known.end == End::Torn {
+        let mut trial = |at, most| self.decoder.score(&guide, mark, at, most, &mut looks);
+        let near = if is_last && known.end == PieceEnd::Discontinuity {
             0.0
         } else {
-            trial(mark.at, TRIAL_UNITS).all()
+            trial(mark.offset, TRIAL_MCUS).total()
         };
         let going_on = if fell {
-            near.max(trial(mark.at, WEIGHED_UNITS).all())
+            near.max(trial(mark.offset, LONG_TRIAL_MCUS).total())
         } else {
             near
         };
-        let mut good: Vec<(Proposal, Trial)> = Vec::new();
+        let mut good: Vec<(Proposal, CandidateScore)> = Vec::new();
         let mut most = 0.0_f32;
         for place in places {
-            if good.len() >= WEIGHED_PLACES && place.evidence + FINER < most {
+            if good.len() >= MAX_LONG_TRIALS && place.evidence + FINER < most {
                 break;
             }
-            if (self.stop)() {
-                return Err(Stopped);
+            if (self.must_stop)() {
+                return Err(Cancelled);
             }
             let units = if place.ends_image {
                 usize::MAX
             } else {
-                TRIAL_UNITS
+                TRIAL_MCUS
             };
             let mut told = trial(place.offset, units);
-            told.by_picture -= place.distance_penalty;
-            if told.all() < near + WORTH_WEIGHING {
+            told.picture -= place.distance_penalty;
+            if told.total() < near + MIN_PLAUSIBLE_EVIDENCE {
                 continue;
             }
-            most = most.max(told.all());
+            most = most.max(told.total());
             good.push((place, told));
         }
-        good.sort_by(|a, b| b.1.all().total_cmp(&a.1.all()));
-        for (place, mut told) in good.into_iter().take(WEIGHED_PLACES) {
+        good.sort_by(|a, b| b.1.total().total_cmp(&a.1.total()));
+        for (place, mut told) in good.into_iter().take(MAX_LONG_TRIALS) {
             let decoder = &mut self.decoder;
-            let mut far = decoder.trial(&guide, mark, place.offset, WEIGHED_UNITS, &mut looks);
-            far.by_picture = (far.by_picture - place.distance_penalty).max(told.by_picture);
-            told.by_count = told.by_count.max(far.by_count);
+            let mut far = decoder.score(&guide, mark, place.offset, LONG_TRIAL_MCUS, &mut looks);
+            far.picture = (far.picture - place.distance_penalty).max(told.picture);
+            told.count = told.count.max(far.count);
             let mut join = Join {
-                mark: *mark,
+                cut: *mark,
                 own_end: *mark,
-                at: place.offset,
-                until: mark.unit() + far.units,
-                bytes: far.bytes,
-                worth: 0.0,
-                lacks: 0.0,
+                offset: place.offset,
+                checked_until: mark.mcu_index() + far.mcus,
+                checked_bytes: far.bytes,
+                evidence_gain: 0.0,
+                missing_evidence: 0.0,
                 rival: None,
-                has_twin: false,
-                torn: 0.0,
+                is_rival_complete: false,
+                discontinuity: 0.0,
             };
-            let mut sure = sure_of(known);
-            if told.by_count > 0.0 && far.bytes <= BLOCK_BYTES as u64 {
-                let by_pixels = (-self.torn(&join)).clamp(0.0, MOST_BY_PIXELS);
-                far.by_picture += by_pixels;
-                told.by_picture += by_pixels;
-                sure = SURE_BY_ROWS;
+            let mut sure = required_evidence(known);
+            if told.count > 0.0 && far.bytes <= BLOCK_BYTES as u64 {
+                let by_pixels = (-self.discontinuity_at(&join)).clamp(0.0, MAX_PIXEL_EVIDENCE);
+                far.picture += by_pixels;
+                told.picture += by_pixels;
+                sure = MIN_SURE_ROW_EVIDENCE;
             }
-            if far.by_picture + told.by_count - going_on < WORTH_TAKING {
+            if far.picture + told.count - going_on < MIN_JOIN_EVIDENCE {
                 continue;
             }
-            told.by_picture += (FAR_SHARE * (far.by_picture - told.by_picture)).min(MOST_FAR);
-            told.by_picture -= near;
-            join.worth = told.all();
-            join.lacks = (sure - told.by_picture).max(0.0);
+            told.picture += (FAR_SHARE * (far.picture - told.picture)).min(MOST_FAR);
+            told.picture -= near;
+            join.evidence_gain = told.total();
+            join.missing_evidence = (sure - told.picture).max(0.0);
             joins.push(join);
         }
         Ok(())
@@ -1319,58 +1381,61 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The best places to go on behind `mark` by what the index says, when
     /// `before` is known of the units in front of it.
-    fn propose(&self, mark: &Mark, before: &[McuSample], guide: &Predictor<'_>) -> Vec<Proposal> {
+    fn propose(
+        &self,
+        mark: &CutPoint,
+        before: &[McuSample],
+        guide: &Predictor<'_>,
+    ) -> Vec<Proposal> {
         let photograph = self.decoder.photograph;
         // Going on where the data does is no join.
-        let own: Spans = self.pieces(mark.at.saturating_add(1)).collect();
+        let own: Spans = self.piece_ranges(mark.offset.saturating_add(1)).collect();
         let piece = self.joins.len();
         let expected = ExpectedMcus::new(&photograph.header, guide, before);
         let grid = photograph.grids.own();
-        let mut places = (self.ground.strands).propose(&expected, mark.at, grid, |at| {
-            self.ground.taken.contains(at)
-                || own.contains(at)
-                || self.refused.contains(&(piece, at))
+        let mut places = (self.area.runs).propose(&expected, mark.offset, grid, |at| {
+            self.area.taken.contains(at) || own.contains(at) || self.rejected.contains(&(piece, at))
         });
-        let more = self.ground.strands.cluster_count(grid) / ONE_MORE_IN;
-        places.truncate((TRIED_PLACES + more).min(MOST_TRIED_PLACES));
+        let more = self.area.runs.cluster_count(grid) / CLUSTERS_PER_EXTRA_PLACE;
+        places.truncate((MIN_TRIED_PLACES + more).min(MAX_TRIED_PLACES));
         places
     }
 
     /// What is known when the photograph goes on at `join`.
-    fn gone_on(&mut self, known: &Known, mut join: Join) -> Known {
-        let unit = join.mark.unit();
+    fn follow(&mut self, known: &DecodedPrefix, mut join: Join) -> DecodedPrefix {
+        let unit = join.cut.mcu_index();
         let own_end = self.own_end(known);
-        if own_end.unit() < unit {
+        if own_end.mcu_index() < unit {
             join.own_end = own_end;
         }
-        self.falls.retain(|fall| fall.unit <= unit);
-        let within = known.marks.iter().take_while(|mark| mark.unit() < unit);
-        self.within.extend(within);
+        self.unexplained_drops.retain(|fall| fall.mcu_index <= unit);
+        let within = known.cuts.iter().take_while(|mark| mark.mcu_index() < unit);
+        self.inner_cuts.extend(within);
         self.joins.push(join);
-        self.decoder.starts.push(join.at);
-        let mut known = self.last_piece(known);
-        self.ends_where_torn(&mut known);
+        self.decoder.piece_starts.push(join.offset);
+        let mut known = self.reread_last_piece(known);
+        self.end_incomplete_at_discontinuity(&mut known);
         known
     }
 
     /// The same when the photograph goes only up to the piece of that number.
-    fn back_to(&mut self, piece: usize, known: &Known) -> Known {
+    fn go_back_to(&mut self, piece: usize, known: &DecodedPrefix) -> DecodedPrefix {
         self.joins.truncate(piece);
-        self.decoder.starts.truncate(piece + 1);
-        let unit = self.first_unit();
-        self.within.retain(|mark| mark.unit() < unit);
-        self.falls.retain(|fall| fall.piece < piece);
-        self.refused.retain(|(before, _)| *before <= piece);
-        self.last_piece(known)
+        self.decoder.piece_starts.truncate(piece + 1);
+        let unit = self.first_mcu();
+        self.inner_cuts.retain(|mark| mark.mcu_index() < unit);
+        self.unexplained_drops.retain(|fall| fall.piece < piece);
+        self.rejected.retain(|(before, _)| *before <= piece);
+        self.reread_last_piece(known)
     }
 
     /// The last piece once more, when `known` holds the units before it.
-    fn last_piece(&mut self, known: &Known) -> Known {
+    fn reread_last_piece(&mut self, known: &DecodedPrefix) -> DecodedPrefix {
         let Some(join) = self.joins.last() else {
             return self.decoder.first_piece();
         };
-        let looks = known.looks[..join.mark.unit()].to_vec();
-        self.decoder.piece(&join.mark, join.at, looks)
+        let looks = known.samples[..join.cut.mcu_index()].to_vec();
+        self.decoder.read_piece(&join.cut, join.offset, looks)
     }
 
     /// Goes back to where the photograph went wrong, when nothing goes on behind
@@ -1382,25 +1447,32 @@ impl<R: Read + Seek> Search<'_, R> {
     /// same scene. That began where the pixels say so, or else at the join for
     /// which least speaks. One across which they go on is wrong only when that end
     /// is surely the piece's own.
-    fn goes_back(&mut self, known: &mut Known) -> bool {
-        if known.fell || self.has_fallen() || !matches!(known.end, End::Short | End::Broke) {
+    fn undo_wrong_join(&mut self, known: &mut DecodedPrefix) -> bool {
+        if known.has_dropped
+            || self.has_unexplained_drop()
+            || !matches!(known.end, PieceEnd::Short | PieceEnd::Broke)
+        {
             return false;
         }
-        let Some(off) = self.decoder.off(known) else {
+        let Some(off) = self.decoder.foreign_piece_evidence(known) else {
             return false;
         };
-        if self.tears(known, true).is_some() {
+        if self.end_at_discontinuity(known, true).is_some() {
             return true;
         }
         let joins = self.joins.iter().enumerate();
-        let joins = joins.filter(|(_, join)| off >= WORTH_WEIGHING || join.torn > SEAMLESS);
-        let Some((index, join)) = joins.min_by(|a, b| a.1.worth.total_cmp(&b.1.worth)) else {
+        let joins = joins.filter(|(_, join)| {
+            off >= MIN_PLAUSIBLE_EVIDENCE || join.discontinuity > MAX_SEAMLESS_DISCONTINUITY
+        });
+        let Some((index, join)) =
+            joins.min_by(|a, b| a.1.evidence_gain.total_cmp(&b.1.evidence_gain))
+        else {
             return false;
         };
-        let at = join.at;
-        *known = self.back_to(index, known);
-        self.refused.push((index, at));
-        self.ends_where_torn(known);
+        let at = join.offset;
+        *known = self.go_back_to(index, known);
+        self.rejected.push((index, at));
+        self.end_incomplete_at_discontinuity(known);
         true
     }
 
@@ -1410,9 +1482,9 @@ impl<R: Read + Seek> Search<'_, R> {
     ///
     /// The evidence can go on there. The rows of another photograph foretell each
     /// other as well as those of this one, once there is one of them.
-    fn ends_where_torn(&mut self, known: &mut Known) {
-        if !matches!(known.end, End::Whole(_)) {
-            self.tears(known, false);
+    fn end_incomplete_at_discontinuity(&mut self, known: &mut DecodedPrefix) {
+        if !matches!(known.end, PieceEnd::Complete(_)) {
+            self.end_at_discontinuity(known, false);
         }
     }
 
@@ -1420,42 +1492,45 @@ impl<R: Read + Seek> Search<'_, R> {
     /// that something else begins, and returns how much they do. `None` when they
     /// do so nowhere. The row above may outweigh them, unless it is known that the
     /// photograph `is_off` somewhere.
-    fn tears(&mut self, known: &mut Known, is_off: bool) -> Option<f32> {
-        let (end, units) = asked_up_to(known.end, &known.marks, known.looks.len())?;
-        let pieces: Vec<_> = self.pieces(end).collect();
-        let marks = [&*self.within, &known.marks].concat();
-        let looks = &known.looks[..units];
-        let (index, speaks) = self.decoder.tear(&marks, looks, &pieces, is_off)?;
+    fn end_at_discontinuity(&mut self, known: &mut DecodedPrefix, is_off: bool) -> Option<f32> {
+        let (end, units) = decodable_end(known.end, &known.cuts, known.samples.len())?;
+        let pieces: Vec<_> = self.piece_ranges(end).collect();
+        let marks = [&*self.inner_cuts, &known.cuts].concat();
+        let looks = &known.samples[..units];
+        let (index, speaks) = self
+            .decoder
+            .locate_discontinuity(&marks, looks, &pieces, is_off)?;
         let torn = marks[index];
-        let before = |join: &Join| join.mark.unit() <= torn.unit();
+        let before = |join: &Join| join.cut.mcu_index() <= torn.mcu_index();
         let piece = self.joins.partition_point(before);
         if piece < self.joins.len() {
-            *known = self.back_to(piece, known);
+            *known = self.go_back_to(piece, known);
         }
-        self.ends_at(known, torn);
+        self.end_at(known, torn);
         Some(speaks)
     }
 
     /// Ends the last piece at `mark`. What the evidence did behind that no longer counts.
-    fn ends_at(&mut self, known: &mut Known, mark: Mark) {
-        known.ends_at(mark);
-        self.falls.retain(|fall| fall.unit <= mark.unit());
+    fn end_at(&mut self, known: &mut DecodedPrefix, mark: CutPoint) {
+        known.truncate_at(mark);
+        self.unexplained_drops
+            .retain(|fall| fall.mcu_index <= mark.mcu_index());
     }
 
     /// The units where the evidence of the last piece fell most and rose again,
     /// the deepest fall last.
-    fn falls_of(&self, known: &Known) -> Vec<usize> {
+    fn deepest_drops(&self, known: &DecodedPrefix) -> Vec<usize> {
         /// Falls that are asked about, and how deep one is at the least.
         const DEEPEST: usize = 4;
         const SHALLOWEST: f32 = 5.0;
         /// Rows after which what follows a fall is looked at by itself.
         const ROWS: usize = 2;
 
-        let (from, across) = (self.first_unit(), self.decoder.photograph.across());
+        let (from, across) = (self.first_mcu(), self.decoder.photograph.mcus_per_row());
         let (mut top, mut at, mut depth) = (0.0_f32, from, 0.0_f32);
         let mut falls: Vec<(f32, usize)> = Vec::new();
-        let guide = self.decoder.photograph.guide(known, from);
-        for (sum, unit) in guide.walk_evidence(&known.looks, from, RowsAbove::All) {
+        let guide = self.decoder.photograph.predictor(known, from);
+        for (sum, unit) in guide.walk_evidence(&known.samples, from, RowsAbove::All) {
             depth = depth.max(top - sum);
             if sum >= top || unit - at > ROWS * across {
                 if depth > SHALLOWEST {
@@ -1472,53 +1547,56 @@ impl<R: Read + Seek> Search<'_, R> {
     /// What is known when the evidence is taken up again a row behind where it
     /// fell. Unless what follows makes up for that, the fall is noted. Less than a
     /// row never does: the decoder fails there because the piece has ended.
-    fn gone_past(&mut self, mut known: Known) -> Known {
+    fn skip_drop(&mut self, mut known: DecodedPrefix) -> DecodedPrefix {
         let photograph = self.decoder.photograph;
-        let (fell_at, units) = (known.kept, known.looks.len());
-        let looks = &known.looks[..units.min(fell_at + WEIGHED_UNITS)];
-        let guide = photograph.guide(&known, fell_at);
+        let (fell_at, units) = (known.evidence_end, known.samples.len());
+        let looks = &known.samples[..units.min(fell_at + LONG_TRIAL_MCUS)];
+        let guide = photograph.predictor(&known, fell_at);
         let tells = guide.evidence_curve(looks, fell_at, RowsAbove::BeforeData);
         let fallen = guide.evidence_curve(looks, fell_at, RowsAbove::All);
         let fallen = fallen.into_iter().fold(0.0, f32::min);
-        let is_made_up_for =
-            highest(&tells) + fallen >= UNEXPLAINED && rises_again(&tells) >= RISES_AGAIN;
-        let next = fell_at + photograph.across().next_multiple_of(WINDOW_MCUS);
+        let is_made_up_for = highest(&tells) + fallen >= MIN_EVIDENCE_AFTER_DROP
+            && highest_rise(&tells) >= MIN_RISE_AFTER_DROP;
+        let next = fell_at + photograph.mcus_per_row().next_multiple_of(WINDOW_MCUS);
         if next >= units || !is_made_up_for {
-            self.falls.push(Spot {
+            self.unexplained_drops.push(Position {
                 piece: self.joins.len(),
-                unit: fell_at,
-                at: self.own_end(&known).at,
+                mcu_index: fell_at,
+                offset: self.own_end(&known).offset,
             });
         }
         if next < units {
-            return self.decoder.judged(known, next);
+            return self.decoder.measure_evidence(known, next);
         }
-        (known.kept, known.fell) = (units, false);
+        (known.evidence_end, known.has_dropped) = (units, false);
         known
     }
 
     /// Finds out which joins of a photograph that has all its units have a rival
     /// that leads on to as many: to the end of the image from the last one, and
     /// from any other to where the next piece begins.
-    fn find_twins(&mut self) {
-        let total = self.decoder.photograph.total();
+    fn check_rivals(&mut self) {
+        let total = self.decoder.photograph.mcu_count();
         for index in 0..self.joins.len() {
             let Join {
-                mark, at, rival, ..
+                cut: mark,
+                offset: at,
+                rival,
+                ..
             } = self.joins[index];
             let Some(rival) = rival else { continue };
-            let next = self.joins.get(index + 1).map(|join| join.mark);
-            let units = next.map_or(total, |next| next.unit()) - mark.unit();
+            let next = self.joins.get(index + 1).map(|join| join.cut);
+            let units = next.map_or(total, |next| next.mcu_index()) - mark.mcu_index();
             // One more goes across the end of the piece.
             let units = units + usize::from(next.is_some());
-            let track = self.decoder.track(&mark, rival, units, &mut Vec::new());
+            let track = self.decoder.decode(&mark, rival, units, &mut Vec::new());
             let cost = &mut self.decoder.cost;
             cost.add_path_decode(track.bytes);
-            self.joins[index].has_twin = match next {
-                None => matches!(track.end, End::Whole(_)),
-                Some(next) => track.marks.iter().any(|mark| {
-                    mark.unit() == next.unit()
-                        && mark.at.checked_sub(rival) == next.at.checked_sub(at)
+            self.joins[index].is_rival_complete = match next {
+                None => matches!(track.end, PieceEnd::Complete(_)),
+                Some(next) => track.cuts.iter().any(|mark| {
+                    mark.mcu_index() == next.mcu_index()
+                        && mark.offset.checked_sub(rival) == next.offset.checked_sub(at)
                 }),
             };
         }
@@ -1526,71 +1604,83 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The photograph as far as every join is sure, and as far as every fall of
     /// the evidence is made up for. It is whole when it ends at `end` then.
-    fn path(&self, known: &Known, end: Option<u64>) -> Path {
+    fn assembly(&self, known: &DecodedPrefix, end: Option<u64>) -> Assembly {
         let photograph = self.decoder.photograph;
         let last = self.joins.len();
-        let ends = |piece: usize, mark: Mark| Spot {
+        let ends = |piece: usize, mark: CutPoint| Position {
             piece,
-            unit: mark.unit(),
-            at: mark.at,
+            mcu_index: mark.mcu_index(),
+            offset: mark.offset,
         };
         let of_join = |(piece, join): (usize, &Join)| ends(piece, join.own_end);
         let joins = self.joins.iter().enumerate();
         let furthest = end.map_or_else(
             || ends(last, self.own_end(known)),
-            |at| Spot {
+            |at| Position {
                 piece: last,
-                unit: photograph.total(),
-                at,
+                mcu_index: photograph.mcu_count(),
+                offset: at,
             },
         );
 
         // The right number of units speaks for all pieces together, so it makes up
         // for what the picture lacks at one place or another. But not where another
         // place has the right number as well.
-        let twin = joins.clone().find(|(_, join)| join.has_twin).map(of_join);
-        let weak = joins.map(|(piece, join)| (of_join((piece, join)), join.lacks));
-        let falls = self.falls.iter();
-        let falls = falls.map(|fall| (*fall, self.lacks_behind(known, fall, end.is_some())));
-        let weak: Vec<(Spot, f32)> = weak
+        let twin = joins
+            .clone()
+            .find(|(_, join)| join.is_rival_complete)
+            .map(of_join);
+        let weak = joins.map(|(piece, join)| (of_join((piece, join)), join.missing_evidence));
+        let falls = self.unexplained_drops.iter();
+        let falls = falls.map(|fall| {
+            (
+                *fall,
+                self.missing_evidence_behind(known, fall, end.is_some()),
+            )
+        });
+        let weak: Vec<(Position, f32)> = weak
             .chain(falls)
             .filter(|(_, lacks)| *lacks > 0.0)
             .collect();
         let lacking: f32 = weak.iter().map(|(_, lacks)| lacks).sum();
-        let is_counted = end.is_some() && lacking <= by_count(photograph.total());
+        let is_counted = end.is_some() && lacking <= count_evidence(photograph.mcu_count());
         // Without that number the picture may tell as much of another shot of the
         // scene, unless the pixels go on there.
         let joins = self.joins.iter().enumerate();
-        let bare = joins.filter(|(_, join)| end.is_none() && join.torn > SEAMLESS);
+        let bare = joins
+            .filter(|(_, join)| end.is_none() && join.discontinuity > MAX_SEAMLESS_DISCONTINUITY);
         let doubtful = weak
             .into_iter()
             .map(|(spot, _)| spot)
             .filter(|_| !is_counted)
             .chain(twin)
             .chain(bare.map(of_join));
-        let doubtful = doubtful.min_by_key(|spot| spot.unit);
+        let doubtful = doubtful.min_by_key(|spot| spot.mcu_index);
         let reached = doubtful
-            .filter(|spot| spot.unit <= furthest.unit)
+            .filter(|spot| spot.mcu_index <= furthest.mcu_index)
             .unwrap_or(furthest);
         let next = self
             .joins
             .get(reached.piece)
-            .filter(|join| join.own_end.unit() == reached.unit);
-        let undecided = next.and_then(|join| join.rival.map(|rival| [join.at, rival]));
+            .filter(|join| join.own_end.mcu_index() == reached.mcu_index);
+        let undecided = next.and_then(|join| join.rival.map(|rival| [join.offset, rival]));
 
         let certain = &self.joins[..reached.piece];
-        let ends = certain.iter().map(|join| join.mark.at).chain([reached.at]);
-        let pieces = self.decoder.starts.iter().zip(ends);
+        let ends = certain
+            .iter()
+            .map(|join| join.cut.offset)
+            .chain([reached.offset]);
+        let pieces = self.decoder.piece_starts.iter().zip(ends);
         let extents = pieces
             .filter(|(start, end)| *start < end)
             .map(|(&start, end)| ByteRange::new(ByteOffset::new(start), end - start));
-        let worths = certain.iter().map(|join| join.worth);
-        Path {
+        let worths = certain.iter().map(|join| join.evidence_gain);
+        Assembly {
             extents: extents.collect(),
-            units: u32::try_from(reached.unit).unwrap_or(u32::MAX),
+            mcus: u32::try_from(reached.mcu_index).unwrap_or(u32::MAX),
             is_whole: end.is_some() && doubtful.is_none(),
-            weakest: worths.fold(f32::MAX, f32::min),
-            undecided: undecided.map(|places| places.map(ByteOffset::new)),
+            certainty: worths.fold(f32::MAX, f32::min),
+            possible_continuations: undecided.map(|places| places.map(ByteOffset::new)),
         }
     }
 
@@ -1599,31 +1689,44 @@ impl<R: Read + Seek> Search<'_, R> {
     ///
     /// Nothing in the last piece of one that `is_whole`: with all its units and
     /// its end, that is the photograph's up to there.
-    fn lacks_behind(&self, known: &Known, fall: &Spot, is_whole: bool) -> f32 {
-        let next = self.joins.get(fall.piece).map(|join| join.mark.unit());
+    fn missing_evidence_behind(
+        &self,
+        known: &DecodedPrefix,
+        fall: &Position,
+        is_whole: bool,
+    ) -> f32 {
+        let next = self.joins.get(fall.piece).map(|join| join.cut.mcu_index());
         if is_whole && next.is_none() {
             return 0.0;
         }
         let until = next
-            .unwrap_or(known.kept)
-            .clamp(fall.unit, known.looks.len());
+            .unwrap_or(known.evidence_end)
+            .clamp(fall.mcu_index, known.samples.len());
         // The tones of the thumbnail are those it had up to the fall. Fitted to
         // what follows they would come near to other data as well.
-        let guide = self.decoder.photograph.guide(known, fall.unit);
-        let curve = guide.evidence_curve(&known.looks[..until], fall.unit, RowsAbove::BeforeData);
-        let lacks = (sure_of(known) - highest(&curve)).max(0.0);
-        if is_whole { lacks.min(UNUSUAL) } else { lacks }
+        let guide = self.decoder.photograph.predictor(known, fall.mcu_index);
+        let curve = guide.evidence_curve(
+            &known.samples[..until],
+            fall.mcu_index,
+            RowsAbove::BeforeData,
+        );
+        let lacks = (required_evidence(known) - highest(&curve)).max(0.0);
+        if is_whole {
+            lacks.min(MAX_COMPLETE_DROP_PENALTY)
+        } else {
+            lacks
+        }
     }
 }
 
 /// How far the pixels of a photograph are asked whose last piece has these `marks`
 /// and ended at `end`, with so many `units` in all: up to which byte, and up to
 /// which unit. `None` when that has no cluster.
-fn asked_up_to(end: End, marks: &[Mark], units: usize) -> Option<(u64, usize)> {
+fn decodable_end(end: PieceEnd, marks: &[CutPoint], units: usize) -> Option<(u64, usize)> {
     let last = marks.last()?;
     Some(match end {
-        End::Whole(end) => (end, units),
-        _ => (last.at, last.unit()),
+        PieceEnd::Complete(end) => (end, units),
+        _ => (last.offset, last.mcu_index()),
     })
 }
 
@@ -1633,7 +1736,7 @@ fn asked_up_to(end: End, marks: &[Mark], units: usize) -> Option<(u64, usize)> {
 /// Where a piece ends the data of something else goes on in the middle of a unit, and
 /// the decoder makes something of both. So that is no such place, though a picture that
 /// rests on one level tells nothing of whose it is.
-fn rests_across(looks: &[McuSample], first: usize) -> bool {
+fn is_flat_across(looks: &[McuSample], first: usize) -> bool {
     /// Units behind it that have to be like it.
     const UNITS: usize = 16;
 
@@ -1644,16 +1747,16 @@ fn rests_across(looks: &[McuSample], first: usize) -> bool {
 }
 
 /// What a join has to tell to stand, in a photograph of which `known` is known.
-fn sure_of(known: &Known) -> f32 {
-    if known.sketch.is_some() {
-        SURE
+fn required_evidence(known: &DecodedPrefix) -> f32 {
+    if known.overlay.is_some() {
+        MIN_SURE_EVIDENCE
     } else {
-        SURE_BY_ROWS
+        MIN_SURE_ROW_EVIDENCE
     }
 }
 
 /// What it tells that an image ends with the last of `total` units.
-fn by_count(total: usize) -> f32 {
+fn count_evidence(total: usize) -> f32 {
     to_f32(total).ln()
 }
 
@@ -1663,7 +1766,7 @@ fn highest(curve: &[f32]) -> f32 {
 }
 
 /// By how much the evidence rises behind the lowest that it gets to.
-fn rises_again(curve: &[f32]) -> f32 {
+fn highest_rise(curve: &[f32]) -> f32 {
     let (mut lowest, mut rises) = (0.0_f32, 0.0_f32);
     for sum in curve {
         if *sum < lowest {
@@ -1679,7 +1782,7 @@ fn rises_again(curve: &[f32]) -> f32 {
 ///
 /// It counts from where the `first` units end. They are its first cluster, and all
 /// of that is the photograph's or nothing of the piece is.
-fn reached(curve: &[f32], first: usize) -> (f32, usize) {
+fn highest_before_drop(curve: &[f32], first: usize) -> (f32, usize) {
     let windows = (first / WINDOW_MCUS).clamp(1, curve.len().max(1));
     let (mut most, mut until) = (f32::NEG_INFINITY, windows);
     for (window, sum) in curve.iter().enumerate().skip(windows - 1) {
@@ -1698,8 +1801,8 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        ByteOffset, ByteRange, ClusterGrid, Decoder, MAX_EVIDENCE_DROP, Path, Photograph, Scratch,
-        Spans, WINDOW_MCUS, reached,
+        Assembly, ByteOffset, ByteRange, ClusterGrid, MAX_EVIDENCE_DROP, Photograph, PieceDecoder,
+        Scratch, Spans, WINDOW_MCUS, highest_before_drop,
     };
     use crate::fixture::images::photo_jpeg;
 
@@ -1714,19 +1817,19 @@ mod tests {
             Photograph::read(src, start, len, ClusterGrid::default(), &mut Scratch::new());
         let photograph = photograph.expect("memory").expect("a header");
         let scratch = &mut Scratch::new();
-        let mut decoder = Decoder::new(src, &photograph, &taken, len, scratch);
+        let mut decoder = PieceDecoder::new(src, &photograph, &taken, len, scratch);
         let mut is_whole = |pieces: &[(u64, u64)]| {
             let pieces = pieces.iter();
-            let path = Path {
+            let path = Assembly {
                 extents: pieces
                     .map(|&(from, to)| ByteRange::new(ByteOffset::new(from), to - from))
                     .collect(),
-                units: photograph.header.mcu_count(),
+                mcus: photograph.header.mcu_count(),
                 is_whole: true,
-                weakest: 40.0,
-                undecided: None,
+                certainty: 40.0,
+                possible_continuations: None,
             };
-            decoder.confirmed(path).is_whole
+            decoder.confirm(path).is_whole
         };
         let half = len / 2;
         assert!(is_whole(&[(0, half), (half, len)]));
@@ -1744,15 +1847,15 @@ mod tests {
     fn evidence_counts_from_the_end_of_the_first_cluster() {
         let first = 4 * WINDOW_MCUS;
         let falls = [9.0, 25.0, 12.0, -20.0, -60.0, -90.0];
-        assert!(reached(&falls, first).0 <= 0.0);
+        assert!(highest_before_drop(&falls, first).0 <= 0.0);
         let goes_on = [9.0, 25.0, 12.0, 20.0, 31.0, 18.0];
-        let (most, units) = reached(&goes_on, first);
+        let (most, units) = highest_before_drop(&goes_on, first);
         assert!((most - 31.0).abs() < 1e-6 && units == 5 * WINDOW_MCUS);
         // Behind that it counts up to where the piece would have ended.
         let ends = [5.0, 9.0, 16.0, 22.0, 22.0 - MAX_EVIDENCE_DROP - 1.0, 80.0];
-        assert!((reached(&ends, first).0 - 22.0).abs() < 1e-6);
+        assert!((highest_before_drop(&ends, first).0 - 22.0).abs() < 1e-6);
         // A cluster that is not there to its end says what there is of it.
-        assert!((reached(&[3.0, 8.0], first).0 - 8.0).abs() < 1e-6);
-        assert!(reached(&[], first).0 <= 0.0);
+        assert!((highest_before_drop(&[3.0, 8.0], first).0 - 8.0).abs() < 1e-6);
+        assert!(highest_before_drop(&[], first).0 <= 0.0);
     }
 }

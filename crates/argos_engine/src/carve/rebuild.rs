@@ -32,7 +32,7 @@ use super::evidence::{
     McuSample, PredictionMap, Predictor, Thumbnail, ThumbnailMatch, ThumbnailOverlay, WINDOW_MCUS,
     window_levels,
 };
-use super::join::{Photograph, TORN};
+use super::join::{MAX_DISCONTINUITY, Photograph};
 use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
 use super::runs::{ImageEnd, ImageEnds, OrphanRun};
@@ -283,7 +283,7 @@ impl<R: Read + Seek> Search<'_, R> {
     ) -> Option<Rebuilt> {
         let mut head = self.head(extents)?;
         self.go_on(&mut head, strays);
-        if head.front.units < self.photograph.total()
+        if head.front.units < self.photograph.mcu_count()
             && let Some(thumbnail) = self.photograph.thumbnail()
         {
             let (parts, counted) = self.shown_by(thumbnail, &head, endings, strays);
@@ -364,13 +364,16 @@ impl<R: Read + Seek> Search<'_, R> {
     /// Up to where the second row shows whose data it is nothing but a fault does.
     /// So of a beginning that ends before that nothing counts but the header.
     fn head(&mut self, extents: &[ByteRange]) -> Option<Head> {
-        let (header, first) = (self.photograph.header(), self.photograph.data_place());
+        let (header, first) = (
+            self.photograph.header(),
+            self.photograph.data_start_in_file(),
+        );
         let start = extents.first()?.start;
         let mut extents = extents.to_vec();
         let mut bytes = self.read(&extents)?;
         self.cost.add_path_decode(bytes.len() as u64);
         let mut units = Units::read(&bytes, header, first, start.get(), self.scratch)?;
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         if units.len() < LEAST_ROWS * across {
             bytes.truncate(usize::try_from(first.byte_offset()).ok()?);
             extents = vec![ByteRange::new(start, first.byte_offset())];
@@ -418,7 +421,7 @@ impl<R: Read + Seek> Search<'_, R> {
         /// Places of an ending at which it is asked.
         const PLACES: u32 = 16;
 
-        let missing = self.photograph.total() - front.units;
+        let missing = self.photograph.mcu_count() - front.units;
         let most = u32::try_from(missing.saturating_sub(1)).unwrap_or(u32::MAX);
         let near = endings.within(front.end..self.furthest(front));
         let mut near: Vec<(f32, ImageEnd)> = near
@@ -451,7 +454,7 @@ impl<R: Read + Seek> Search<'_, R> {
         /// Bytes to a unit that any photograph may have.
         const LEAST_RATE: f32 = 16.0;
 
-        let missing = to_f32(self.photograph.total() - front.units);
+        let missing = to_f32(self.photograph.mcu_count() - front.units);
         let reach = missing * front.rate_up_to(0.0).max(LEAST_RATE) * BUSIER;
         front.end.saturating_add(floor_to_usize(reach) as u64)
     }
@@ -477,7 +480,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The most units that the end of the photograph can have. One is gone at least.
     fn most(&self, front: &Front) -> usize {
-        self.photograph.total() - front.units - 1
+        self.photograph.mcu_count() - front.units - 1
     }
 
     /// The part of `ending` that is the end of the photograph, when one is by any of
@@ -534,9 +537,9 @@ impl<R: Read + Seek> Search<'_, R> {
         /// beginning ends. Nothing lies between the two then.
         const SLACK: f32 = 0.4;
 
-        let first = self.photograph.total().checked_sub(back.units.len())?;
+        let first = self.photograph.mcu_count().checked_sub(back.units.len())?;
         let raster = self.alone(head, back, first, values)?;
-        let borders = Border::all(self.photograph, back, &raster, self.photograph.total())?;
+        let borders = Border::all(self.photograph, back, &raster, self.photograph.mcu_count())?;
         let says = |index: usize| {
             let Border { own, torn, .. } = borders[index];
             shown.evidence_of_last(own) + SLACK * to_f32(own / WINDOW_MCUS) + torn / ALIKE
@@ -559,7 +562,10 @@ impl<R: Read + Seek> Search<'_, R> {
         first: usize,
         values: DcValues,
     ) -> Option<Raster> {
-        let (header, data) = (self.photograph.header(), self.photograph.data_place());
+        let (header, data) = (
+            self.photograph.header(),
+            self.photograph.data_start_in_file(),
+        );
         let known = head
             .bytes
             .get(..usize::try_from(data.byte_offset()).ok()?)?;
@@ -568,7 +574,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// What `looks` show when they are the last units of the photograph.
     fn shown(&self, guide: &Predictor<'_>, looks: &[McuSample]) -> Option<ThumbnailMatch> {
-        let first = self.photograph.total().checked_sub(looks.len())?;
+        let first = self.photograph.mcu_count().checked_sub(looks.len())?;
         guide.match_from_end(looks, first)
     }
 
@@ -600,7 +606,7 @@ impl<R: Read + Seek> Search<'_, R> {
         values: DcValues,
         tells: f32,
     ) -> Option<Candidate> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
+        let (total, across) = (self.photograph.mcu_count(), self.photograph.mcus_per_row());
         let first = total.checked_sub(back.units.len())?;
         let missing = first.checked_sub(front.units)?;
         // By less than a row nobody can tell how many bytes a unit takes there.
@@ -706,14 +712,14 @@ impl<R: Read + Seek> Search<'_, R> {
             parts.remove(torn - usize::from(other));
         }
         head.parts.append(&mut parts);
-        head.front = head.last(self.photograph.across());
+        head.front = head.last(self.photograph.mcus_per_row());
     }
 
     /// The first part of the photograph in `composed` of which the pixels say that it does
     /// not go on with what is in front of it. What is below a hole touches what is above it
     /// when less than a row is gone.
     fn torn(&self, composed: &Composed) -> Option<usize> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
+        let (total, across) = (self.photograph.mcu_count(), self.photograph.mcus_per_row());
         let missing = &composed.missing;
         let is_near = |gone: &Range<usize>| gone.len() < across;
         if !missing.iter().any(is_near) {
@@ -723,7 +729,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let raster = raster.map(|raster| raster.without_mcus(missing));
         let is_torn = |part: Range<usize>| {
             let raster = raster.as_ref();
-            raster.is_none_or(|raster| raster.discontinuity(part) > TORN)
+            raster.is_none_or(|raster| raster.discontinuity(part) > MAX_DISCONTINUITY)
         };
         let ends = missing.iter().skip(1).map(|gone| gone.start);
         let mut holes = missing.iter().zip(ends.chain([total]));
@@ -753,7 +759,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// Adds to those of `head` the parts of the photograph that go on from the last of them,
     /// one after the other.
     fn go_on(&mut self, head: &mut Head, strays: &[OrphanRun]) {
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let before = head.parts.len();
         while let Some(next) = self.next(head, strays) {
             head.front = next.front(across);
@@ -778,7 +784,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// goes on from the last of these.
     fn next(&mut self, head: &Head, strays: &[OrphanRun]) -> Option<Candidate> {
         let front = head.front;
-        if front.units >= self.photograph.total() {
+        if front.units >= self.photograph.mcu_count() {
             return None;
         }
         let reach = front.end.saturating_add(self.reach(front.rate?));
@@ -812,7 +818,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let gap = piece.range.start.get().checked_sub(head.front.end)?;
         let (gone, off) = self.gone(above, &piece.units, gap, |gone| {
             let behind = first(gone) + piece.units.len();
-            let left = self.photograph.total().checked_sub(behind);
+            let left = self.photograph.mcu_count().checked_sub(behind);
             let is_counted = left.is_some_and(|left| (left == 0) == piece.is_end);
             is_counted && self.is_place_of(piece, first(gone))
         })?;
@@ -822,7 +828,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// The `pieces`, each together with those that touch it. They are in the order of the
     /// medium, which is that of the photograph.
     fn runs(&self, pieces: Vec<Piece>) -> Vec<Run> {
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let mut runs: Vec<Run> = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let place = runs.last().and_then(|run| self.in_run(run, &piece));
@@ -844,7 +850,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let gap = piece.range.start.get().saturating_sub(run.end);
         let (gone, off) = self.gone(units, &piece.units, gap, |gone| {
             let behind = run.units + gone + piece.units.len();
-            behind < self.photograph.total() && self.is_place_of(piece, unit(gone))
+            behind < self.photograph.mcu_count() && self.is_place_of(piece, unit(gone))
         })?;
         Some((run.units + gone, sum(last.raised, off)))
     }
@@ -897,7 +903,7 @@ impl<R: Read + Seek> Search<'_, R> {
         const LEAST: f32 = 5.0;
         const LEAD: f32 = 5.0;
 
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let rates = (above.last_rate(across), below.first_rate(across));
         let rate = rates.0?.midpoint(rates.1?);
         let is_near = |gone: &usize| {
@@ -927,7 +933,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The most bytes that less than a row takes where one unit takes so many.
     fn reach(&self, rate: f32) -> u64 {
-        floor_to_usize(to_f32(self.photograph.across()) * rate * MOST_EXCESS.exp()) as u64
+        floor_to_usize(to_f32(self.photograph.mcus_per_row()) * rate * MOST_EXCESS.exp()) as u64
     }
 
     /// By how much the levels of `part` are raised to be those of the photograph.
@@ -962,7 +968,7 @@ impl<R: Read + Seek> Search<'_, R> {
         runs: Vec<Run>,
     ) -> Vec<Candidate> {
         let end = behind.first();
-        let last = end.map_or(self.photograph.total(), |end| end.first);
+        let last = end.map_or(self.photograph.mcu_count(), |end| end.first);
         let mut known = vec![(0, window_levels(&head.units.looks))];
         let parts = head.parts.iter().chain(behind);
         known.extend(parts.map(|part| (part.first, window_levels(&part.units.looks))));
@@ -1017,7 +1023,7 @@ impl<R: Read + Seek> Search<'_, R> {
         /// The most. That is a pixel of the thumbnail, or two.
         const ASIDE: isize = 2;
 
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let best = found.iter().filter_map(|(run, places)| {
             let best = |one: &&Place, other: &&Place| one.best().total_cmp(&other.best());
             Some((*run, places.all.iter().max_by(best)?.first))
@@ -1069,7 +1075,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// The pieces in what `stray` has behind the parts of `head` and in front of the byte
     /// `until` of the medium.
     fn pieces_of(&mut self, head: &Head, stray: &OrphanRun, until: u64) -> Vec<Piece> {
-        if to_usize(stray.mcus) < LEAST_ROWS * self.photograph.across() {
+        if to_usize(stray.mcus) < LEAST_ROWS * self.photograph.mcus_per_row() {
             return Vec::new();
         }
         let Range { start, end } = stray.range.into();
@@ -1104,7 +1110,7 @@ impl<R: Read + Seek> Search<'_, R> {
     ) -> Option<(u64, Option<Piece>)> {
         let header = self.photograph.header();
         let back = Entered::up_to_the_end(header, start, bytes, 0, is_end, self.scratch)?;
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let too_many = back.units.len().saturating_sub(self.most(&head.front));
         let (shown, _) = shown_in(&back.units.looks[too_many..], across);
         if shown.is_empty() {
@@ -1131,7 +1137,7 @@ impl<R: Read + Seek> Search<'_, R> {
         is_end: bool,
     ) -> Option<(u64, Option<Piece>)> {
         let photograph = self.photograph;
-        let (header, across) = (photograph.header(), photograph.across());
+        let (header, across) = (photograph.header(), photograph.mcus_per_row());
         let mut fit = back.clone();
         fit.units.cut(first);
         let shown = fit.units.len();
@@ -1140,7 +1146,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let first = if header.restart_interval() > 0 {
             to_usize(fit.units.first().mcu_index())
         } else {
-            across.min(photograph.total() - fit.units.len())
+            across.min(photograph.mcu_count() - fit.units.len())
         };
         let drawn = self.alone(head, &fit, first, values)?;
         let end = first + fit.units.len();
@@ -1195,7 +1201,7 @@ impl<R: Read + Seek> Search<'_, R> {
         const ASKED: usize = 20;
         const NOWHERE: f32 = -1.0e9;
 
-        let (known, across) = (front.units, self.photograph.across());
+        let (known, across) = (front.units, self.photograph.mcus_per_row());
         let gap = run.start.checked_sub(front.end)?;
         let gap = to_f32(usize::try_from(gap).ok()?) / front.rate_up_to(run.rates.0).max(1.0);
         let from = known + 1 + floor_to_usize(gap * (-MOST_EXCESS).exp());
@@ -1290,7 +1296,7 @@ impl<R: Read + Seek> Search<'_, R> {
         /// enough to say how.
         const HEIGHT: usize = 8;
 
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let in_a_band = (HEIGHT * across / WINDOW_MCUS).max(1);
         let many = (levels.len() / in_a_band).max(1);
         let mut places: Vec<Vec<Band>> = Vec::new();
@@ -1327,7 +1333,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// Where in the picture `unit` lies: nought at the top, and one at the bottom.
     fn down(&self, unit: usize) -> f32 {
-        to_f32(unit) / to_f32(self.photograph.total())
+        to_f32(unit) / to_f32(self.photograph.mcu_count())
     }
 
     /// The first unit of each of the runs that were `found`, and how the thumbnail lies over
@@ -1344,7 +1350,7 @@ impl<R: Read + Seek> Search<'_, R> {
         known: &[Band],
         found: &[(&Run, &Places)],
     ) -> Vec<Option<(usize, Lie)>> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
+        let (total, across) = (self.photograph.mcu_count(), self.photograph.mcus_per_row());
         let mut ways: Vec<(f32, Lie, Vec<Option<usize>>)> = Vec::new();
         for lie in Lie::all() {
             let mut told = lie.usual(total / across) + lie.told(known) / ALIKE;
@@ -1406,7 +1412,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// `first`, for the longest to be as bright as the `view` of the thumbnail shows it that
     /// lies so.
     fn brightness(&self, view: &PredictionMap, lie: Lie, run: &Run, first: usize) -> Option<Level> {
-        let across = self.photograph.across();
+        let across = self.photograph.mcus_per_row();
         let longest = run.longest()?;
         let (piece, first) = (&longest.piece, first + longest.behind);
         let row = lie.row(self.down(first + piece.units.len() / 2)) + to_f32(ROWS_OFF);

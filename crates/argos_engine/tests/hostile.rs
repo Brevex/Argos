@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::entropy::ScanSource;
 use argos_engine::carve::graft::{self, Lender};
-use argos_engine::carve::join::{self, Ground, Photograph};
+use argos_engine::carve::join::{self, Photograph, SearchArea};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::runs::DecodableRuns;
@@ -935,10 +935,10 @@ fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
         let Some(photograph) = photograph.expect("read") else {
             continue;
         };
-        let (beginning, _) = join::begin(src, &photograph, &nobody, len, scratch);
+        let (beginning, _) = join::follow_first_piece(src, &photograph, &nobody, len, scratch);
         check_once(&[beginning.range], medium);
         let src = &mut Metered::new(medium);
-        if let Some(broken) = join::torn(src, &photograph, len, scratch) {
+        if let Some(broken) = join::find_break(src, &photograph, len, scratch) {
             check_verdict(&Verdict::Broken(broken), header, len);
         }
         let mut strands = DecodableRuns::default();
@@ -950,8 +950,8 @@ fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
             scratch,
         };
         strands.read(source, 0..len).expect("read");
-        let ground = Ground {
-            strands: &strands,
+        let ground = SearchArea {
+            runs: &strands,
             taken: &nobody,
             medium_len: len,
         };
@@ -1017,7 +1017,8 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     let Some(photograph) = photograph.expect("read") else {
         return 0;
     };
-    let (beginning, _) = join::begin(src, &photograph, &Spans::default(), len, scratch);
+    let (beginning, _) =
+        join::follow_first_piece(src, &photograph, &Spans::default(), len, scratch);
     let mut strands = DecodableRuns::default();
     let source = ScanSource {
         src,

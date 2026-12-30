@@ -9,7 +9,7 @@ use std::num::NonZero;
 use std::ops::ControlFlow;
 
 use argos_engine::carve::entropy::{JpegHeader, ScanSource};
-use argos_engine::carve::join::{self, Ground, Path, Photograph};
+use argos_engine::carve::join::{self, Assembly, Photograph, SearchArea};
 use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::runs::DecodableRuns;
@@ -169,7 +169,7 @@ fn join_until(
     claimed: &[ByteRange],
     grid: ClusterGrid,
     stop: &dyn Fn() -> bool,
-) -> (Option<Path>, Cost) {
+) -> (Option<Assembly>, Cost) {
     let (taken, end): (Spans, _) = (claimed.iter().copied().collect(), len as u64);
     let scratch = &mut Scratch::new();
     let photograph = Photograph::read(src, header, end, grid, scratch);
@@ -182,8 +182,8 @@ fn join_until(
         scratch,
     };
     strands.read(source, 0..end).expect(MEMORY);
-    let ground = Ground {
-        strands: &strands,
+    let ground = SearchArea {
+        runs: &strands,
         taken: &taken,
         medium_len: end,
     };
@@ -191,11 +191,11 @@ fn join_until(
 }
 
 /// Puts the photograph of `layout` together, from all that nobody has `claimed`.
-fn joined(layout: &Fragmented, claimed: &[ByteRange]) -> Path {
+fn joined(layout: &Fragmented, claimed: &[ByteRange]) -> Assembly {
     joined_on(layout, claimed, ClusterGrid::default())
 }
 
-fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: ClusterGrid) -> Path {
+fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: ClusterGrid) -> Assembly {
     let (src, len) = (&mut layout.source(), layout.disk.len());
     let header = layout.extents[0].start;
     let (path, _) = join_until(src, len, header, claimed, grid, &|| false);
@@ -204,7 +204,7 @@ fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: ClusterGrid) -> P
 
 /// Asserts that `path` is all of the photograph of `layout`, from where it was
 /// planted.
-fn assert_joined(path: &Path, layout: &Fragmented) {
+fn assert_joined(path: &Assembly, layout: &Fragmented) {
     assert!(path.is_whole, "{path:?}");
     assert_eq!(path.extents, layout.extents);
     assert_eq!(layout.planted_bytes(), layout.image);
@@ -663,7 +663,8 @@ fn assert_ends_behind(start: usize, held: &[u8], other: &[u8]) {
     let scratch = &mut Scratch::new();
     let photograph = Photograph::read(src, first.start, end, grid, scratch);
     let photograph = photograph.expect(MEMORY).expect("a header that says all");
-    let (beginning, _) = join::begin(src, &photograph, &Spans::default(), end, scratch);
+    let (beginning, _) =
+        join::follow_first_piece(src, &photograph, &Spans::default(), end, scratch);
     assert_eq!(beginning.range, first);
 }
 
@@ -820,7 +821,7 @@ fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
         );
         let photograph = Photograph::read(src, start, end, ClusterGrid::default(), scratch);
         let photograph = photograph.expect(MEMORY).expect("a header that says all");
-        join::torn(src, &photograph, end, scratch)
+        join::find_break(src, &photograph, end, scratch)
     };
     for (seed, moved, held) in [(0x5C0E_0004, (2, 0), 19), (0x5C0E_000C, (0, 2), 19)] {
         let (own, other) = shots(Camera::COMPACT, seed, [(0, 0), moved], held, 0);
@@ -840,7 +841,7 @@ fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
         };
         let path = joined(&layout, &[]);
         assert_joined(&path, &layout);
-        assert!(path.weakest < 0.0, "{seed:x}: {path:?}");
+        assert!(path.certainty < 0.0, "{seed:x}: {path:?}");
     }
 }
 
@@ -895,14 +896,17 @@ fn of_two_places_that_tell_as_much_neither_is_taken() {
     let path = joined(&torn, &[]);
     assert!(!path.is_whole, "{path:?}");
     assert_eq!(path.extents, layout.extents[..1]);
-    let mut places = path.undecided.expect("two places");
+    let mut places = path.possible_continuations.expect("two places");
     places.sort_unstable();
     assert_eq!(places, [layout.extents[1].start, there.start]);
 
     // One of them is another file's, or both have the same bytes.
     assert_joined(&joined(&torn, &[there]), &layout);
     let path = joined(&with(&image[held..]), &[]);
-    assert!(path.is_whole && path.undecided.is_none(), "{path:?}");
+    assert!(
+        path.is_whole && path.possible_continuations.is_none(),
+        "{path:?}"
+    );
 }
 
 /// The same of a piece in the middle, behind which the photograph goes on alike.
@@ -919,7 +923,7 @@ fn of_two_pieces_for_the_middle_neither_is_taken() {
     let path = joined(&layout, &[]);
     assert!(!path.is_whole, "{path:?}");
     assert_eq!(path.extents, layout.extents[..1]);
-    let mut places = path.undecided.expect("two places");
+    let mut places = path.possible_continuations.expect("two places");
     places.sort_unstable();
     let there = range(500 * BLOCK, middle);
     assert_eq!(places, [layout.extents[1].start, there.start]);
@@ -960,8 +964,8 @@ fn one_reading_serves_photographs_of_every_quality() {
         scratch,
     };
     strands.read(source, 0..end).expect(MEMORY);
-    let ground = Ground {
-        strands: &strands,
+    let ground = SearchArea {
+        runs: &strands,
         taken: &taken,
         medium_len: end,
     };

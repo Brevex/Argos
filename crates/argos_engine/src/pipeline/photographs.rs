@@ -38,7 +38,7 @@ use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::entropy::{JpegHeader, ScanSource};
 use crate::carve::graft::{self, Lender};
-use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
+use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
 use crate::carve::rebuild::{self, Rebuilt};
 use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
 use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, Cost, MAX_IMAGE_BYTES, Scratch};
@@ -126,11 +126,11 @@ struct Wanted {
     header: ByteOffset,
     /// Units that all of it has.
     total: u32,
-    beginning: Beginning,
+    beginning: FirstPiece,
     /// All of it, when it is whole as it lies.
     as_it_lies: Option<ByteRange>,
     /// As far as it is put together.
-    path: Path,
+    path: Assembly,
     /// What it goes on with behind what is gone of it.
     rebuilt: Option<Rebuilt>,
     /// Whether it is whole and has its bytes.
@@ -205,7 +205,7 @@ pub(super) fn put_together<V: Read + Seek + Send>(
     outcome
 }
 
-/// Where the JPEG that is whole as `image` breaks all the same ([`join::torn`]).
+/// Where the JPEG that is whole as `image` breaks all the same ([`join::find_break`]).
 /// One smaller than `floor` on its long side is not looked at.
 pub(super) fn torn<V: Read + Seek>(
     view: &mut V,
@@ -219,7 +219,7 @@ pub(super) fn torn<V: Read + Seek>(
     if !meets_min_long_side(Some(photograph.header().dimensions()), floor) {
         return None;
     }
-    join::torn(view, &photograph, end, scratch)
+    join::find_break(view, &photograph, end, scratch)
 }
 
 /// Follows the first piece of each photograph, and groups them by the coding of
@@ -243,16 +243,17 @@ fn begin<V: Read + Seek + Send>(
             return None;
         };
         let Worker { view, scratch } = worker;
-        let (beginning, cost) = join::begin(view, &photograph, taken, setting.end, scratch);
+        let (beginning, cost) =
+            join::follow_first_piece(view, &photograph, taken, setting.end, scratch);
         let mut wanted = Wanted {
             header,
             total: photograph.header().mcu_count(),
-            path: Path {
+            path: Assembly {
                 extents: vec![beginning.range],
-                units: beginning.units,
+                mcus: beginning.mcus,
                 is_whole: false,
-                weakest: f32::MAX,
-                undecided: None,
+                certainty: f32::MAX,
+                possible_continuations: None,
             },
             beginning,
             rebuilt: None,
@@ -275,14 +276,14 @@ fn begin<V: Read + Seek + Send>(
         known.lenders.extend(lender);
         // One that breaks off before its first cluster ends was cut short as a file,
         // and has nowhere to go on. What decodes of it is all that is said.
-        if photograph.beginning.units > 0 {
+        if photograph.beginning.mcus > 0 {
             outcome.begun.insert(photograph.header);
         }
         outcome.cost.merge(cost);
         let data = photograph.header.get() + photograph.beginning.header_len;
-        let is_better = of_data
-            .get(&data)
-            .is_none_or(|(outer, _)| photograph.beginning.is_shown && !outer.beginning.is_shown);
+        let is_better = of_data.get(&data).is_none_or(|(outer, _)| {
+            photograph.beginning.matches_thumbnail && !outer.beginning.matches_thumbnail
+        });
         if is_better {
             of_data.insert(data, (photograph, coding));
         }
@@ -330,7 +331,7 @@ fn most_first<T>(items: &mut [T], wanted: &[Wanted], which: impl Fn(&T) -> usize
     items.sort_unstable_by_key(|item| {
         let which = which(item);
         let photograph = &wanted[which];
-        let units = photograph.beginning.units;
+        let units = photograph.beginning.mcus;
         (photograph.as_it_lies.is_some(), Reverse(units), which)
     });
 }
@@ -371,8 +372,8 @@ fn search<V: Read + Seek + Send>(
                 counter.step();
             }
             let photograph = worker.photograph(wanted[which].header, setting)?;
-            let ground = Ground {
-                strands,
+            let ground = SearchArea {
+                runs: strands,
                 taken,
                 medium_len: setting.end,
             };
@@ -486,7 +487,7 @@ fn go_around<V: Read + Seek + Send>(
     let mut surest: Vec<usize> = (0..wanted.len()).collect();
     surest.retain(|which| !wanted[*which].path.is_whole);
     surest.sort_by(|one, other| {
-        let [one, other] = [one, other].map(|which| wanted[*which].path.weakest);
+        let [one, other] = [one, other].map(|which| wanted[*which].path.certainty);
         other.total_cmp(&one)
     });
     let mut known = Spans::default();
@@ -558,13 +559,13 @@ impl Wanted {
         let Some(image) = self.as_it_lies.filter(|_| !self.path.is_whole) else {
             return;
         };
-        let path = Path {
+        let path = Assembly {
             extents: vec![image],
-            units: self.total,
+            mcus: self.total,
             is_whole: true,
             // It would not be here if nothing spoke against it.
-            weakest: f32::MIN,
-            undecided: None,
+            certainty: f32::MIN,
+            possible_continuations: None,
         };
         if self.is_free(&path, taken) {
             self.path = path;
@@ -572,7 +573,7 @@ impl Wanted {
     }
 
     /// Whether nobody has any of the bytes that `path` gives it.
-    fn is_free(&self, path: &Path, taken: &Spans) -> bool {
+    fn is_free(&self, path: &Assembly, taken: &Spans) -> bool {
         free_of(&path.extents, self.beginning.header_len, taken) == path.extents
     }
 
@@ -585,21 +586,23 @@ impl Wanted {
         if left == held {
             return;
         }
-        let units = u128::from(self.path.units) * u128::from(left) / u128::from(held);
-        self.path.units = u32::try_from(units).unwrap_or(self.path.units);
+        let units = u128::from(self.path.mcus) * u128::from(left) / u128::from(held);
+        self.path.mcus = u32::try_from(units).unwrap_or(self.path.mcus);
         self.path.extents = free;
         // These were found behind all of it.
-        self.path.undecided = None;
+        self.path.possible_continuations = None;
         self.rebuilt = None;
     }
 
     /// Whether it can turn out otherwise now that `new` bytes have an owner: some of
     /// its own, or one of two places between which it could not choose.
     fn is_open_after(&self, new: &Spans) -> bool {
-        let Path {
-            extents, undecided, ..
+        let Assembly {
+            extents,
+            possible_continuations,
+            ..
         } = &self.path;
-        let mut places = undecided.iter().flatten();
+        let mut places = possible_continuations.iter().flatten();
         let has_changed = extents.iter().any(|&extent| new.overlaps(extent))
             || places.any(|place| new.contains(place.get()));
         !self.is_settled && has_changed
@@ -611,7 +614,7 @@ impl Wanted {
 /// stays as it is.
 fn settle(mut whole: Vec<usize>, wanted: &mut [Wanted], outcome: &mut Outcome) -> Spans {
     whole.sort_by(|&one, &other| {
-        let [a, b] = [one, other].map(|which| wanted[which].path.weakest);
+        let [a, b] = [one, other].map(|which| wanted[which].path.certainty);
         b.total_cmp(&a).then(one.cmp(&other))
     });
     let mut new = Spans::default();
@@ -644,7 +647,7 @@ fn settle(mut whole: Vec<usize>, wanted: &mut [Wanted], outcome: &mut Outcome) -
 /// them.
 fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
     // The sort is stable, so those that are as sure stay in the order of the medium.
-    wanted.sort_by(|one, other| other.path.weakest.total_cmp(&one.path.weakest));
+    wanted.sort_by(|one, other| other.path.certainty.total_cmp(&one.path.certainty));
     let mut parts = Vec::new();
     for mut photograph in wanted {
         photograph.keep_free(taken);
@@ -657,7 +660,7 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
         let mut extents = path.extents;
         let behind = rebuilt.iter().flat_map(|rebuilt| &rebuilt.parts);
         let behind: f64 = behind.map(|part| f64::from(part.units)).sum();
-        let there = f64::from(path.units) + behind;
+        let there = f64::from(path.mcus) + behind;
         if there < MIN_PART * f64::from(total) || extents.is_empty() {
             continue;
         }
@@ -683,7 +686,7 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
             }
         }
         parts.push(Finding {
-            possible_continuations: path.undecided,
+            possible_continuations: path.possible_continuations,
             resume_points: rests.into(),
             ..Finding::new(Format::Jpeg, stage, confidence, extents)
         });
@@ -898,7 +901,7 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Beginning, NEAR_BYTES, Path, Rebuilt, ResumePoint, STRETCH_BYTES, Wanted, free_of,
+        Assembly, FirstPiece, NEAR_BYTES, Rebuilt, ResumePoint, STRETCH_BYTES, Wanted, free_of,
         leftovers, most_first, parts_of, range_of, stretches,
     };
     use crate::carve::rebuild::Part;
@@ -988,18 +991,18 @@ mod tests {
         Wanted {
             header,
             total: 1000,
-            beginning: Beginning {
+            beginning: FirstPiece {
                 range: extents[0],
                 header_len: 100,
-                units,
-                is_shown: true,
+                mcus: units,
+                matches_thumbnail: true,
             },
-            path: Path {
+            path: Assembly {
                 extents,
-                units,
+                mcus: units,
                 is_whole: false,
-                weakest,
-                undecided: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
+                certainty: weakest,
+                possible_continuations: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
             },
             rebuilt: None,
             as_it_lies: None,

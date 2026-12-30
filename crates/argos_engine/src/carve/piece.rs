@@ -15,7 +15,7 @@ use std::ops::Range;
 use super::compose::{Entered, Units};
 use super::entropy::{DcValues, JpegHeader, Level, MID_LEVEL, RowLevel};
 use super::evidence::{McuSample, mean_level};
-use super::join::{self, Photograph, SURE_BY_ROWS};
+use super::join::{self, MIN_SURE_ROW_EVIDENCE, Photograph};
 use super::raster::Raster;
 use super::{ClusterGrids, SECTOR_BYTES, Scratch, median};
 
@@ -135,8 +135,8 @@ impl Border {
         }
         // Where the picture is torn something else ends.
         let is_torn = |border: &Self| {
-            let goes_on = || photograph.goes_on(&units.looks, units.len() - border.own);
-            join::is_torn(border.torn, goes_on)
+            let goes_on = || photograph.row_evidence(&units.looks, units.len() - border.own);
+            join::is_discontinuous(border.torn, goes_on)
         };
         if let Some(last) = borders.iter().rposition(is_torn) {
             borders.drain(..last);
@@ -169,7 +169,7 @@ impl Border {
         let units = &back.units;
         let tells =
             |own: usize| told_by_row(photograph, &units.looks, units.len().saturating_sub(own));
-        tells(own).filter(|tells| *tells >= SURE_BY_ROWS)?;
+        tells(own).filter(|tells| *tells >= MIN_SURE_ROW_EVIDENCE)?;
         let ends = Self::ends(photograph.grids(), back)?;
         let ends: Vec<(usize, usize)> = ends.take_while(|(_, behind)| *behind > own).collect();
         let is_first = |behind: usize| tells(behind).is_none_or(|tells| tells < LEAST_TOLD);
@@ -241,10 +241,10 @@ fn told_by_row(photograph: &Photograph, looks: &[McuSample], front: usize) -> Op
     /// Rows in front that say how much one tells of the next. All of them say the same.
     const ROWS: usize = 4;
 
-    let across = photograph.across();
+    let across = photograph.mcus_per_row();
     let is_told = front >= across && looks.len() >= front + WINDOW;
     let known = front.min(ROWS * across);
-    is_told.then(|| photograph.goes_on(&looks[front - known..], known))
+    is_told.then(|| photograph.row_evidence(&looks[front - known..], known))
 }
 
 /// The last of `bytes`, which lie at `start` of the medium, that have no sector of zeroes

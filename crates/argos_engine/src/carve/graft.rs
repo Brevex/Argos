@@ -540,16 +540,17 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         };
         let photograph = Photograph::read(src, start, end, self.grids.clone(), self.scratch);
         let photograph = photograph.ok()??;
-        let (header, across) = (photograph.header(), photograph.across());
+        let (header, across) = (photograph.header(), photograph.mcus_per_row());
         let verdict = jpeg::validate(src, start, end, self.scratch).ok()?;
         let (until, units) = if let Verdict::Whole(length) = verdict {
             // With the data of another in it, it would not end behind its last unit.
-            (start.get().saturating_add(length), photograph.total())
+            (start.get().saturating_add(length), photograph.mcu_count())
         } else {
             let nobody = Spans::default();
-            let (own, cost) = join::begin(src, &photograph, &nobody, end, self.scratch);
+            let (own, cost) =
+                join::follow_first_piece(src, &photograph, &nobody, end, self.scratch);
             self.cost.merge(cost);
-            (own.range.end_saturating().get(), to_usize(own.units))
+            (own.range.end_saturating().get(), to_usize(own.mcus))
         };
         let rows = u32::try_from(units / across).ok()?;
         if !is_worth_a_file(
@@ -780,7 +781,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// shows too little.
     fn graft(&mut self, drawn: &Drawn, piece: &mut Entered<'_>, is_end: bool) -> Option<Graft> {
         let header = drawn.photograph.header();
-        let across = drawn.photograph.across();
+        let across = drawn.photograph.mcus_per_row();
         let mut values = values_of(header, &mut piece.units)?;
         let units = piece.units.len();
         let mut firsts = first_units(header, piece.units.first().mcu_index(), across);

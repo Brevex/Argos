@@ -10,7 +10,7 @@
 use std::io::Cursor;
 
 use argos_engine::carve::entropy::ScanSource;
-use argos_engine::carve::join::{self, Ground, Photograph};
+use argos_engine::carve::join::{self, Photograph, SearchArea};
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{self, BLOCK_BYTES, BlockMap, ClusterGrid, Detector, Scratch};
 use argos_engine::finding::{ByteOffset, Format, Spans};
@@ -168,8 +168,8 @@ fn reassembly(c: &mut Criterion) {
 
     let strands = index(scratch);
     let taken = Spans::default();
-    let ground = Ground {
-        strands: &strands,
+    let ground = SearchArea {
+        runs: &strands,
         taken: &taken,
         medium_len: len,
     };
