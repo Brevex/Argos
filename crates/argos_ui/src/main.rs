@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use std::{env, thread};
 
 use argos_ipc::{
     AcquireStarted, Call, Inventory, Notification, Outcome, Reply, Request, Response,
@@ -39,6 +40,45 @@ const ENGINE_EVENT: &str = "argos://engine";
 /// The web view's own storage belongs to the administrator: everybody at this
 /// computer would share a theme chosen there, and nobody would find it.
 const PREFERENCES_PATH: &str = ".config/argos/ui.json";
+
+/// Environment variable naming the engine's program file, for a window started
+/// from a checkout. In an installed application the two are side by side.
+const ENGINE_PATH_VAR: &str = "ARGOS_ENGINE";
+
+/// How long a closing connection waits for the engine to finish by itself.
+///
+/// An engine whose input ends stops its run and writes the manifest, and files
+/// without a manifest cannot be traced to a sector (`A-PROVENANCE`). It may be
+/// halfway through an image when it is told, so the wait is generous.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+
+/// How often a closing connection looks whether the engine has left.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn main() {
+    match elevate::acquire_privileges() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(reason) => return elevate::show_error(&reason),
+    }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(EngineConnection::default())
+        .invoke_handler(tauri::generate_handler![
+            connect,
+            devices,
+            scan_start,
+            scan_pause,
+            scan_resume,
+            scan_cancel,
+            acquire_start,
+            invoker_home,
+            preferences_read,
+            preferences_write,
+        ])
+        .run(tauri::generate_context!())
+        .unwrap_or_else(|err| panic!("the window could not start: {err}"));
+}
 
 /// The engine the window talks to. There is one at a time, because two scans
 /// would compete for the disk.
@@ -63,6 +103,12 @@ impl EngineConnection {
                 .ok_or_else(|| "the engine answered with an unexpected shape".to_owned())
         })
         .await
+    }
+
+    /// Makes one call that has nothing to return.
+    async fn command(&self, call: Call) -> Result<(), String> {
+        self.call(call, |reply| matches!(reply, Reply::Done(_)).then_some(()))
+            .await
     }
 }
 
@@ -117,6 +163,24 @@ async fn scan_start(
         .await
 }
 
+/// Suspends the running scan, which keeps what it has.
+#[tauri::command]
+async fn scan_pause(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.command(Call::ScanPause).await
+}
+
+/// Resumes a paused scan.
+#[tauri::command]
+async fn scan_resume(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.command(Call::ScanResume).await
+}
+
+/// Stops the running scan or copy, which keeps what it has.
+#[tauri::command]
+async fn scan_cancel(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.command(Call::ScanCancel).await
+}
+
 /// Copies a disk into an image file, for scans to read instead of the disk.
 #[tauri::command]
 async fn acquire_start(
@@ -131,32 +195,6 @@ async fn acquire_start(
     connection
         .call(Call::AcquireStart { source, to }, extract)
         .await
-}
-
-/// Suspends the running scan, which keeps what it has.
-#[tauri::command]
-async fn scan_pause(connection: State<'_, EngineConnection>) -> Result<(), String> {
-    connection.call(Call::ScanPause, done).await
-}
-
-/// Resumes a paused scan.
-#[tauri::command]
-async fn scan_resume(connection: State<'_, EngineConnection>) -> Result<(), String> {
-    connection.call(Call::ScanResume, done).await
-}
-
-/// Stops the running scan or copy, which keeps what it has.
-#[tauri::command]
-async fn scan_cancel(connection: State<'_, EngineConnection>) -> Result<(), String> {
-    connection.call(Call::ScanCancel, done).await
-}
-
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "`EngineConnection::call` hands every reader the answer itself; this one has nothing to take"
-)]
-fn done(reply: Reply) -> Option<()> {
-    matches!(reply, Reply::Done(_)).then_some(())
 }
 
 /// The folder a file dialog should open in, or nothing when that is not known.
@@ -180,45 +218,6 @@ fn preferences_write(text: &str) -> Result<(), String> {
     elevate::home::write(PREFERENCES_PATH, text)
         .map_err(|err| format!("cannot write {PREFERENCES_PATH}: {err}"))
 }
-
-fn main() {
-    match elevate::acquire_privileges() {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(reason) => return elevate::show_error(&reason),
-    }
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .manage(EngineConnection::default())
-        .invoke_handler(tauri::generate_handler![
-            connect,
-            devices,
-            scan_start,
-            scan_pause,
-            scan_resume,
-            scan_cancel,
-            acquire_start,
-            invoker_home,
-            preferences_read,
-            preferences_write,
-        ])
-        .run(tauri::generate_context!())
-        .unwrap_or_else(|err| panic!("the window could not start: {err}"));
-}
-
-/// Environment variable naming the engine's program file, for a window started
-/// from a checkout. In an installed application the two are side by side.
-const ENGINE_PATH_VAR: &str = "ARGOS_ENGINE";
-
-/// How long a closing connection waits for the engine to finish by itself.
-///
-/// An engine whose input ends stops its run and writes the manifest, and files
-/// without a manifest cannot be traced to a sector (`A-PROVENANCE`). It may be
-/// halfway through an image when it is told, so the wait is generous.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
-
-/// How often a closing connection looks whether the engine has left.
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The calls without an answer yet, by request id.
 ///
@@ -269,7 +268,7 @@ impl Engine {
             pending_calls: Arc::clone(&pending_calls),
             next_id: AtomicU64::new(0),
         };
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             dispatch_messages(BufReader::new(output), &pending_calls, on_notification);
         });
 
@@ -325,7 +324,7 @@ impl Drop for Engine {
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(SHUTDOWN_POLL_INTERVAL),
+                Ok(None) => thread::sleep(SHUTDOWN_POLL_INTERVAL),
                 Err(_) => break,
             }
         }
@@ -373,11 +372,11 @@ fn dispatch_messages(
 
 /// Where the engine's program file is.
 fn locate_engine() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os(ENGINE_PATH_VAR) {
+    if let Some(path) = env::var_os(ENGINE_PATH_VAR) {
         return Ok(path.into());
     }
-    let name = format!("argos{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
+    let name = format!("argos{}", env::consts::EXE_SUFFIX);
+    env::current_exe()
         .ok()
         .map(|program| program.with_file_name(&name))
         .filter(|path| path.is_file())

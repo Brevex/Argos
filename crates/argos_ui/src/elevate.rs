@@ -201,10 +201,10 @@ mod privileged_copy {
 
     /// What this process has to say of [`FORWARDED_VARIABLES`], as `NAME=VALUE`.
     pub fn session_variables() -> Vec<String> {
-        let user_and_group = user_and_group();
+        let invoker = user_and_group();
         let value = |name| match name {
-            INVOKER_UID => user_and_group.map(|(user, _)| user.to_string()),
-            INVOKER_GID => user_and_group.map(|(_, group)| group.to_string()),
+            INVOKER_UID => invoker.map(|(user, _)| user.to_string()),
+            INVOKER_GID => invoker.map(|(_, group)| group.to_string()),
             INVOKER_HOME => std::env::var("HOME").ok(),
             other => std::env::var(other).ok(),
         };
@@ -232,11 +232,11 @@ mod privileged_copy {
     /// Asks a program that every Unix has.
     #[cfg(any(target_os = "macos", test))]
     pub fn query_id_program() -> Option<(u32, u32)> {
-        let ask = |what| {
-            let said = Command::new("/usr/bin/id").arg(what).output().ok()?;
-            String::from_utf8(said.stdout).ok()?.trim().parse().ok()
+        let query = |option| {
+            let output = Command::new("/usr/bin/id").arg(option).output().ok()?;
+            String::from_utf8(output.stdout).ok()?.trim().parse().ok()
         };
-        Some((ask("-u")?, ask("-g")?))
+        Some((query("-u")?, query("-g")?))
     }
 
     /// The program file to start again.
@@ -460,21 +460,21 @@ mod platform {
             session.join(" "),
             shell_quote(&program_path()?.to_string_lossy())
         );
-        let asked = run_osascript(&format!(
+        let output = run_osascript(&format!(
             "do shell script {} with administrator privileges",
             applescript_quote(&command)
         ))
         .map_err(|err| format!("Argos could not ask for administrator privileges: {err}"))?;
-        let said = String::from_utf8_lossy(&asked.stderr);
-        if asked.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
             Ok(())
         // What `osascript` says when the person dismisses the request.
-        } else if said.contains("-128") {
+        } else if message.contains("-128") {
             Err(DISMISSED_MESSAGE.to_owned())
         } else {
             Err(format!(
                 "Argos could not obtain administrator privileges: {}",
-                said.trim()
+                message.trim()
             ))
         }
     }
