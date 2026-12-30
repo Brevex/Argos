@@ -597,7 +597,7 @@ pub mod exif {
                 return None;
             }
             let count = self.usize_at(entry + COUNT_AT)?;
-            if count == 0 || count > MAX_TEXT_BYTES {
+            if count > MAX_TEXT_BYTES {
                 return None;
             }
             let at = if count <= INLINE_VALUE_BYTES {
