@@ -22,8 +22,8 @@ use argos_engine::fs::{FsKind, Origin};
 use argos_engine::manifest::{Balance, Ceiling, Coverage};
 use argos_engine::triage::Standing;
 use argos_engine::{
-    Discard, Medium, ProgressSink, RunState, ScanConfig, ScanEvent, ScanReport, ScanSession,
-    Stages, Unit,
+    Discard, Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport,
+    ScanSession, Stages, Unit,
 };
 
 /// The smallest chunk a scan may use, so that a small medium still has many of
@@ -3787,7 +3787,7 @@ fn a_sink_that_refuses_an_artifact_stops_the_scan() {
         .start(medium, &mut sink, &events)
         .expect_err("a sink failure must not be swallowed");
 
-    assert!(err.is_sink());
+    assert!(matches!(err, ScanError::Sink(_)));
     assert!(
         !events.seen().contains(&ScanEvent::StateChanged {
             state: RunState::Finished

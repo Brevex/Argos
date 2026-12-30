@@ -10,10 +10,7 @@
 //! The manifest may name a recovered file. Messages never do
 //! (`A-NO-CONTENT-IN-LOGS`).
 
-use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
@@ -223,62 +220,27 @@ fn stream(bytes: &mut dyn Read, file: &mut File, buf: &mut Vec<u8>, length: u64)
 }
 
 /// A session directory could not be written, or read back.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("cannot {verb} {path}: {cause}")]
 pub struct ReportError {
     /// What was being done to the path, as the message says it.
     verb: &'static str,
     path: PathBuf,
-    source: io::Error,
-    backtrace: Backtrace,
+    cause: io::Error,
 }
 
 impl ReportError {
-    pub(crate) fn reading(path: &Path, source: io::Error) -> Self {
-        Self::new("read", path, source)
+    pub(crate) fn reading(path: &Path, cause: io::Error) -> Self {
+        Self::new("read", path, cause)
     }
 
-    pub(crate) fn writing(path: &Path, source: io::Error) -> Self {
-        Self::new("write", path, source)
+    pub(crate) fn writing(path: &Path, cause: io::Error) -> Self {
+        Self::new("write", path, cause)
     }
 
-    fn new(verb: &'static str, path: &Path, source: io::Error) -> Self {
-        Self {
-            verb,
-            path: path.to_path_buf(),
-            source,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    /// The path the failure concerns.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Backtrace captured where the failure was detected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for ReportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            verb, path, source, ..
-        } = self;
-        write!(f, "cannot {verb} {}: {source}", path.display())?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for ReportError {
-    /// What is under the cause, which the message already gives.
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.source()
+    fn new(verb: &'static str, path: &Path, cause: io::Error) -> Self {
+        let path = path.to_owned();
+        Self { verb, path, cause }
     }
 }
 

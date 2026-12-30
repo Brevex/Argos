@@ -2,7 +2,7 @@
 //!
 //! An artifact that fits in memory is read once, so the bytes stored are the
 //! bytes hashed. One that does not fit is read twice, and the second read must
-//! repeat the first, or the scan ends with [`ScanError::unstable_medium`].
+//! repeat the first, or the scan ends with [`ScanError::UnstableMedium`].
 //!
 //! The header of a photograph shows it small. When the photograph did not come back whole,
 //! that picture can be all that shows it. So it is written whatever its own size.
@@ -336,7 +336,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             // A medium that gives other bytes the second time cannot be trusted
             // with anything, so the run stops.
             if again.differed || (taken.is_ok() && !again.matches()) {
-                return Err(ScanError::unstable_medium(finding.start()));
+                return Err(ScanError::UnstableMedium(finding.start()));
             }
             taken.map_err(ScanError::sink)?;
         }

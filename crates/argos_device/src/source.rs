@@ -1,7 +1,5 @@
 //! The medium being read: a disk, or a file holding the image of one.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
-use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -121,7 +119,7 @@ impl Source {
         } else {
             Self::open_image(path, None)
         };
-        opened.map_err(|source| OpenError::new(path, source))
+        opened.map_err(|cause| OpenError::new(path, cause))
     }
 
     /// Opens the image file at `path`, of which `map` says what its medium gave.
@@ -135,7 +133,7 @@ impl Source {
     /// ends before something that the map has as read. It is then the map of another copy.
     pub fn open_copy(path: impl AsRef<Path>, map: &Map) -> Result<Self, OpenError> {
         let path = path.as_ref();
-        Self::open_image(path, Some(map)).map_err(|source| OpenError::new(path, source))
+        Self::open_image(path, Some(map)).map_err(|cause| OpenError::new(path, cause))
     }
 
     fn open_disk(path: &Path) -> io::Result<Self> {
@@ -282,11 +280,7 @@ impl Source {
                 format!("the medium has {} sectors", self.geometry.sector_count()),
             )),
         };
-        read.map_err(|source| ReadError {
-            range,
-            source,
-            backtrace: Backtrace::capture(),
-        })
+        read.map_err(|cause| ReadError { range, cause })
     }
 }
 
@@ -402,20 +396,17 @@ impl fmt::Debug for Buffer {
 }
 
 /// A medium could not be opened.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("cannot open {path} read-only: {cause}")]
 pub struct OpenError {
     path: PathBuf,
-    source: io::Error,
-    backtrace: Backtrace,
+    cause: io::Error,
 }
 
 impl OpenError {
-    fn new(path: &Path, source: io::Error) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            source,
-            backtrace: Backtrace::capture(),
-        }
+    fn new(path: &Path, cause: io::Error) -> Self {
+        let path = path.to_owned();
+        Self { path, cause }
     }
 
     /// What was to be opened.
@@ -423,37 +414,14 @@ impl OpenError {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    /// Backtrace captured where the open failed.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { path, source, .. } = self;
-        write!(f, "cannot open {} read-only: {source}", path.display())?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for OpenError {
-    /// What is under the cause, which the message already gives.
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.source()
-    }
 }
 
 /// Sectors could not be read.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read {range}: {cause}")]
 pub struct ReadError {
     range: SectorRange,
-    source: io::Error,
-    backtrace: Backtrace,
+    cause: io::Error,
 }
 
 impl ReadError {
@@ -461,29 +429,6 @@ impl ReadError {
     #[must_use]
     pub fn range(&self) -> SectorRange {
         self.range
-    }
-
-    /// Backtrace captured where the read failed.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { range, source, .. } = self;
-        write!(f, "cannot read {range}: {source}")?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for ReadError {
-    /// What is under the cause, which the message already gives.
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.source()
     }
 }
 

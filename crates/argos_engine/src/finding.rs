@@ -12,7 +12,6 @@
 //! another. What its types serialize to is what a manifest holds: a name or an
 //! order of fields changed here changes files people already have.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -286,48 +285,22 @@ impl FromIterator<ByteRange> for Spans {
 
 /// The medium could not be read. A damaged structure is no such error: it fails
 /// its own parse, and the scan goes on past it.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read the medium at byte {offset}: {source}")]
 pub struct MediumError {
     offset: ByteOffset,
     source: io::Error,
-    backtrace: Backtrace,
 }
 
 impl MediumError {
     pub(crate) fn new(offset: ByteOffset, source: io::Error) -> Self {
-        Self {
-            offset,
-            source,
-            backtrace: Backtrace::capture(),
-        }
+        Self { offset, source }
     }
 
     /// Where the read that failed began.
     #[must_use]
     pub fn offset(&self) -> ByteOffset {
         self.offset
-    }
-
-    /// Backtrace captured where the failure was detected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for MediumError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { offset, source, .. } = self;
-        write!(f, "cannot read the medium at byte {offset}: {source}")?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for MediumError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
     }
 }
 

@@ -26,9 +26,7 @@
 //! # Ok::<(), argos_device::map::MapError>(())
 //! ```
 
-use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
@@ -306,9 +304,9 @@ impl FromStr for Map {
             (!words.is_empty()).then_some((number, words))
         });
 
-        let (number, words) = lines
-            .next()
-            .ok_or_else(|| MapError::new("there is no line that says how far the copy was"))?;
+        let (number, words) = lines.next().ok_or_else(|| {
+            MapError("there is no line that says how far the copy was".to_owned())
+        })?;
         let mut map = Self::new(0);
         map.work = work(&words).map_err(|what| MapError::at(number, what))?;
 
@@ -389,52 +387,15 @@ fn number(word: &str) -> Option<u64> {
 }
 
 /// A text is not the map of a copy.
-#[derive(Debug)]
-pub struct MapError {
-    /// The line that is wrong, when it is a line.
-    line: Option<usize>,
-    what: &'static str,
-    backtrace: Backtrace,
-}
+#[derive(Debug, thiserror::Error)]
+#[error("this is not the map of a copy: {0}")]
+pub struct MapError(String);
 
 impl MapError {
-    fn new(what: &'static str) -> Self {
-        Self {
-            line: None,
-            what,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    fn at(line: usize, what: &'static str) -> Self {
-        Self {
-            line: Some(line),
-            ..Self::new(what)
-        }
-    }
-
-    /// Backtrace captured where the text was refused.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
+    fn at(line: usize, what: &str) -> Self {
+        Self(format!("line {line}: {what}"))
     }
 }
-
-impl fmt::Display for MapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { line, what, .. } = self;
-        write!(f, "this is not the map of a copy: ")?;
-        if let Some(line) = line {
-            write!(f, "line {line}: ")?;
-        }
-        f.write_str(what)?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for MapError {}
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,5 @@
 //! The driving port: a scan you can configure, start, watch, pause and stop.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
-use std::error::Error;
 use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
@@ -268,80 +266,37 @@ impl ScanConfigBuilder {
             stages,
             ..
         } = self.config;
-        let problem = if !(MIN_CHUNK_BYTES..=MAX_CHUNK_BYTES).contains(&chunk_bytes) {
-            ConfigProblem::ChunkSize { chunk_bytes }
+        if !(MIN_CHUNK_BYTES..=MAX_CHUNK_BYTES).contains(&chunk_bytes) {
+            Err(ConfigError::ChunkSize { chunk_bytes })
         } else if let Some(end) = end.filter(|end| *end <= start) {
-            ConfigProblem::EmptyRange { start, end }
+            Err(ConfigError::EmptyRange { start, end })
         } else if !stages.filesystem && !stages.carving {
-            ConfigProblem::NoStages
+            Err(ConfigError::NoStages)
         } else if stages.reassembly && !stages.carving {
-            ConfigProblem::ReassemblyNeedsCarving
+            Err(ConfigError::ReassemblyNeedsCarving)
         } else {
-            return Ok(self.config);
-        };
-        Err(ConfigError::new(problem))
+            Ok(self.config)
+        }
     }
 }
 
 /// A scan could not be configured as asked.
-#[derive(Debug)]
-pub struct ConfigError {
-    problem: ConfigProblem,
-    backtrace: Backtrace,
-}
-
-#[derive(Debug)]
-enum ConfigProblem {
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("chunk size {chunk_bytes} bytes is outside {MIN_CHUNK_BYTES}..={MAX_CHUNK_BYTES}")]
     ChunkSize { chunk_bytes: usize },
+    #[error("scan range {start}..{end} covers no bytes")]
     EmptyRange { start: u64, end: u64 },
+    #[error("a scan with neither filesystem recovery nor carving finds nothing")]
     NoStages,
+    #[error("a scan needs at least one read-only view of the medium")]
     NoViews,
+    #[error(
+        "reassembly works on the candidates carving could not complete, so it cannot run with \
+         carving disabled"
+    )]
     ReassemblyNeedsCarving,
 }
-
-impl ConfigError {
-    fn new(problem: ConfigProblem) -> Self {
-        Self {
-            problem,
-            backtrace: Backtrace::capture(),
-        }
-    }
-
-    /// Backtrace captured where the configuration was rejected.
-    pub fn backtrace(&self) -> &Backtrace {
-        &self.backtrace
-    }
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.problem {
-            ConfigProblem::ChunkSize { chunk_bytes } => write!(
-                f,
-                "chunk size {chunk_bytes} bytes is outside {MIN_CHUNK_BYTES}..={MAX_CHUNK_BYTES}"
-            ),
-            ConfigProblem::EmptyRange { start, end } => {
-                write!(f, "scan range {start}..{end} covers no bytes")
-            }
-            ConfigProblem::NoStages => {
-                f.write_str("a scan with neither filesystem recovery nor carving finds nothing")
-            }
-            ConfigProblem::NoViews => {
-                f.write_str("a scan needs at least one read-only view of the medium")
-            }
-            ConfigProblem::ReassemblyNeedsCarving => f.write_str(
-                "reassembly works on the candidates carving could not complete, so it cannot \
-                 run with carving disabled",
-            ),
-        }?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for ConfigError {}
 
 /// Independent read-only views of one medium.
 ///
@@ -364,7 +319,7 @@ impl<V: Read + Seek + Send> Medium<V> {
     /// Fails when `views` is empty.
     pub fn new(views: Vec<V>, len: u64) -> Result<Self, ConfigError> {
         if views.is_empty() {
-            return Err(ConfigError::new(ConfigProblem::NoViews));
+            return Err(ConfigError::NoViews);
         }
         Ok(Self { views, len })
     }
