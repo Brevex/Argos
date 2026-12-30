@@ -134,8 +134,9 @@ order. The sweep and the validation are in it. The others are beside it in
 `filesystem.rs`, the reassembly in `reassembly.rs`, and the report in `output.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
-sends it the commands a terminal has, and draws what it answers. Every scan
-writes `scan.log` beside what it recovers, line by line as it goes: its stages,
+sends it the commands a terminal has, and draws what it answers
+([below](#what-the-engine-and-the-window-say-to-each-other)). Every scan writes
+`scan.log` beside what it recovers, line by line as it goes: its stages,
 its counts and the limits it reached, and nothing that was recovered. So a run
 of hours can be followed, and one that was killed still tells how far it came.
 
@@ -143,6 +144,39 @@ of hours can be followed, and one that was killed still tells how far it came.
 [finding.rs](../crates/argos_engine/src/finding.rs) first, because it holds the
 words everything else uses. Then `lib.rs`, `pipeline.rs`, and the stage you care
 about.
+
+## What the engine and the window say to each other
+
+`argos serve` ([serve.rs](../crates/argos/src/serve.rs)) reads one JSON-RPC 2.0
+request from each line of its standard input, and writes replies and
+notifications to its standard output, one to a line. The first call agrees on
+the version of the format, `SCHEMA_VERSION` in
+[lib.rs](../crates/argos_ipc/src/lib.rs). It goes up whenever a window of the
+version before could misread this one, which a new optional field does not cause.
+
+One job runs at a time, in a thread of its own, so that the next line can pause
+or stop it. Two readers at once would double the wear on a disk that may be
+failing.
+
+Progress is pushed, and no call asks for it. To store small pictures makes more
+than ten thousand events a second, and a window that has to draw each of them
+stops drawing. So a figure waits up to a tenth of a second and gives its place to
+a newer one, which says all that it did, because all figures count from the
+beginning. The beginning and the end of a stage go out at once. After a second
+of silence the last figure is said again, or a long stage would look like an
+engine that stopped.
+
+An engine that fails ends its process: a window sees a pipe that closes, and
+cannot tell a silence from work. When the window goes away the job is stopped,
+and a scan still writes its manifest.
+
+Three things that a terminal can ask for are not offered. The scan of a range
+could be taken for that of the whole disk, a new search starts from the folder of
+an earlier scan, and the map of an image is found beside it.
+
+No message carries recovered bytes: pictures and previews are files in the
+folder of the scan. Numbers are exact up to 2^53, which takes a disk of nine
+petabytes, and the manifest has them exactly in any case.
 
 ## How a failing disk is copied
 
@@ -337,7 +371,8 @@ session: they are places on the medium, and files that are not there.
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
 | It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |
-| Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs` |
+| Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs`. There results go to the standard output, and what a job shows while it runs to the standard error, so that a result can be sent to a file |
+| What a medium holds does nothing to the terminal | names, cameras and dates pass through `sanitize` in `argos/src/console.rs`, which takes out control characters and those that turn the order of the letters around |
 | `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
 | What is written goes to the account that asked, and never through a link that somebody left | `Folder` in `argos_engine/src/store.rs`, and the tests of links in `argos_engine/tests/store.rs`. The window, `sudo` and `pkexec` say who asked, each in its own variables (`invoking_user` in `argos/src/jobs.rs`) |
 | A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
