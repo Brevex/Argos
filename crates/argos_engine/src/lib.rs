@@ -39,12 +39,14 @@ use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{fmt, thread};
+
+use serde::Serialize;
 
 use crate::carve::BrokenImage;
 use crate::carve::graft::HeaderDonor;
-use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
+use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage, display_as_serialized};
 use crate::fs::Volume;
 use crate::pipeline::Monitor;
 use crate::store::{Coverage, Manifest, TriageRun};
@@ -188,7 +190,7 @@ impl ScanConfig {
         self.workers
             .get()
             .saturating_mul(QUEUE_DEPTH_PER_WORKER)
-            .min(MAX_INFLIGHT_BYTES / self.chunk_bytes.max(1))
+            .min(MAX_INFLIGHT_BYTES / self.chunk_bytes)
             .max(MIN_QUEUE_DEPTH)
     }
 
@@ -433,16 +435,12 @@ impl ScanSession {
     ///
     /// Fails when `sink` refuses an artifact, or when the medium answers two
     /// reads of one artifact with different bytes.
-    pub fn start<V, S>(
+    pub fn start<V: Read + Seek + Send, S: ArtifactSink>(
         &self,
         medium: Medium<V>,
         sink: &mut S,
         progress: &dyn ProgressSink,
-    ) -> Result<ScanReport, ScanError>
-    where
-        V: Read + Seek + Send,
-        S: ArtifactSink,
-    {
+    ) -> Result<ScanReport, ScanError> {
         self.run(medium, None, sink, progress)
     }
 
@@ -457,31 +455,23 @@ impl ScanSession {
     /// # Errors
     ///
     /// Fails on the same terms as [`ScanSession::start`].
-    pub fn reassemble<V, S>(
+    pub fn reassemble<V: Read + Seek + Send, S: ArtifactSink>(
         &self,
         medium: Medium<V>,
         earlier: Manifest,
         sink: &mut S,
         progress: &dyn ProgressSink,
-    ) -> Result<ScanReport, ScanError>
-    where
-        V: Read + Seek + Send,
-        S: ArtifactSink,
-    {
+    ) -> Result<ScanReport, ScanError> {
         self.run(medium, Some(earlier), sink, progress)
     }
 
-    fn run<V, S>(
+    fn run<V: Read + Seek + Send, S: ArtifactSink>(
         &self,
         medium: Medium<V>,
         earlier: Option<Manifest>,
         sink: &mut S,
         progress: &dyn ProgressSink,
-    ) -> Result<ScanReport, ScanError>
-    where
-        V: Read + Seek + Send,
-        S: ArtifactSink,
-    {
+    ) -> Result<ScanReport, ScanError> {
         let Inner { config, control } = &*self.inner;
         control.start();
         progress.emit(ScanEvent::StateChanged {
@@ -527,11 +517,7 @@ struct PauseClock {
 
 impl Control {
     fn state(&self) -> RunState {
-        let state = self.state.load(Ordering::Acquire);
-        [RunState::Paused, RunState::Cancelled, RunState::Finished]
-            .into_iter()
-            .find(|known| *known as u8 == state)
-            .unwrap_or(RunState::Running)
+        RunState::ALL[usize::from(self.state.load(Ordering::Acquire))]
     }
 
     /// Moves the run from one state to another, unless it is in a third.
@@ -590,7 +576,7 @@ impl Control {
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == RunState::Cancelled as u8
+        self.state() == RunState::Cancelled
     }
 
     /// How many stops were asked for so far. A stage that must not undo the
@@ -620,36 +606,44 @@ impl Control {
     /// the first to wake.
     pub(crate) fn wait_while_paused(&self, progress: &dyn ProgressSink) -> bool {
         while self.state() == RunState::Paused {
-            let mut pauses = lock_ignoring_poison(&self.pause_clock);
-            // The pause can have ended while another thread held the lock.
-            if pauses.paused_since.is_none() && self.state() == RunState::Paused {
-                pauses.paused_since = Some(Instant::now());
-                progress.emit(ScanEvent::StateChanged {
-                    state: RunState::Paused,
-                });
-            }
-            drop(pauses);
-
-            let mut gate = lock_ignoring_poison(&self.gate);
-            while self.state() == RunState::Paused {
-                gate = self
-                    .resumed
-                    .wait(gate)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            drop(gate);
-
-            let mut pauses = lock_ignoring_poison(&self.pause_clock);
-            if let Some(since) = pauses.paused_since.take() {
-                pauses.total = pauses.total.saturating_add(since.elapsed());
-                if !self.is_cancelled() {
-                    progress.emit(ScanEvent::StateChanged {
-                        state: RunState::Running,
-                    });
-                }
-            }
+            self.announce_pause(progress);
+            self.sleep_while_paused();
+            self.announce_resumption(progress);
         }
         !self.is_cancelled()
+    }
+
+    fn announce_pause(&self, progress: &dyn ProgressSink) {
+        let mut clock = lock_ignoring_poison(&self.pause_clock);
+        // The pause can have ended while another thread held the lock.
+        if clock.paused_since.is_none() && self.state() == RunState::Paused {
+            clock.paused_since = Some(Instant::now());
+            progress.emit(ScanEvent::StateChanged {
+                state: RunState::Paused,
+            });
+        }
+    }
+
+    fn sleep_while_paused(&self) {
+        let mut gate = lock_ignoring_poison(&self.gate);
+        while self.state() == RunState::Paused {
+            gate = self
+                .resumed
+                .wait(gate)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn announce_resumption(&self, progress: &dyn ProgressSink) {
+        let mut clock = lock_ignoring_poison(&self.pause_clock);
+        if let Some(since) = clock.paused_since.take() {
+            clock.total = clock.total.saturating_add(since.elapsed());
+            if !self.is_cancelled() {
+                progress.emit(ScanEvent::StateChanged {
+                    state: RunState::Running,
+                });
+            }
+        }
     }
 }
 
@@ -660,7 +654,8 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Lifecycle state of a scan run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RunState {
     /// Work is progressing.
     #[default]
@@ -673,20 +668,17 @@ pub enum RunState {
     Finished,
 }
 
-impl fmt::Display for RunState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Running => "running",
-            Self::Paused => "paused",
-            Self::Cancelled => "cancelled",
-            Self::Finished => "finished",
-        })
-    }
+impl RunState {
+    /// In the order of the discriminants.
+    const ALL: [Self; 4] = [Self::Running, Self::Paused, Self::Cancelled, Self::Finished];
 }
+
+display_as_serialized!(RunState, Unit);
 
 /// What a stage counts its work in, so that a display does not take candidates
 /// for bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Unit {
     /// Bytes of the medium.
     #[default]
@@ -709,17 +701,6 @@ impl Unit {
     #[must_use]
     pub const fn supports_percentage(self) -> bool {
         !matches!(self, Self::Steps)
-    }
-}
-
-impl fmt::Display for Unit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Bytes => "bytes",
-            Self::Items => "items",
-            Self::Steps => "steps",
-            Self::Seconds => "seconds",
-        })
     }
 }
 
