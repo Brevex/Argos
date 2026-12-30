@@ -1,22 +1,9 @@
-//! JPEG segments, and what makes a candidate a whole image (ITU-T T.81).
-//!
-//! [`validate`] has the picture data decoded. The markers alone cannot tell an
-//! image from one with something else in its middle: whatever holds no marker
-//! passes for picture data. They have to do for what no decoder here knows,
-//! which is above all the progressive JPEG.
-//!
-//! EXIF segments hold a [`thumbnail`], which can outlive the image around it,
-//! and what the camera wrote, which [`metadata`] reads. The grammar of segments
-//! is written once, here, for every module that walks a header.
-
 use std::io::{Cursor, Read, Seek};
 
 use super::entropy::{self, ScanStop};
 use super::{BrokenImage, ByteReader, Scratch, Verdict};
 use crate::finding::{ByteOffset, ByteRange, Capture, Format, MediumError};
 
-/// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81, Table
-/// B.1.
 pub(super) const SOF0: u8 = 0xC0;
 pub(super) const SOF1: u8 = 0xC1;
 pub(super) const DHT: u8 = 0xC4;
@@ -36,43 +23,33 @@ const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
 pub(super) const COM: u8 = 0xFE;
 
-/// A segment that holds a TIFF structure behind a header.
 struct TiffSegment {
     marker: u8,
     header: &'static [u8],
 }
 
-/// What the camera wrote. Source: EXIF 2.32 §4.7.2.
 const EXIF: TiffSegment = TiffSegment {
     marker: APP1,
     header: b"Exif\0\0",
 };
 
-/// A list of the images of the file. Source: CIPA DC-007 §5.1.
 const IMAGE_INDEX: TiffSegment = TiffSegment {
     marker: APP2,
     header: b"MPF\0",
 };
 
-/// Whether `code` opens a frame: `SOF0` to `SOF15`, except `DHT`, `JPG` and
-/// `DAC`.
 pub(super) const fn is_frame(code: u8) -> bool {
     matches!(code, 0xC0..=0xCF) && !matches!(code, DHT | JPG | DAC)
 }
 
-/// Whether a segment follows the marker `code`. The others stand alone or mean
-/// nothing. Source: T.81, Table B.1.
 pub(super) const fn has_segment(code: u8) -> bool {
     matches!(code, 0xC0..=0xCF | SOS..=COM)
 }
 
-/// Reads the `SOI` every JPEG begins with.
 pub(super) fn read_soi<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<bool, MediumError> {
     Ok(bytes.next()? == Some(0xFF) && bytes.next()? == Some(SOI))
 }
 
-/// Reads the marker that must come next. `None` when something else does, or
-/// when it is cut short.
 pub(super) fn read_marker<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u8>, MediumError> {
@@ -82,14 +59,8 @@ pub(super) fn read_marker<R: Read + Seek>(
     read_marker_code(bytes)
 }
 
-/// Most fill bytes read in front of a marker.
-///
-/// Encoders write a few, to begin the marker on an even address. A sector full
-/// of them is an erased area, which can go on for as long as the medium does.
 const MAX_FILL_BYTES: usize = 256;
 
-/// The code of a marker whose first `0xFF` has been read. More of them may
-/// follow as fill. Source: T.81 §B.1.1.2.
 pub(super) fn read_marker_code<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u8>, MediumError> {
@@ -102,8 +73,6 @@ pub(super) fn read_marker_code<R: Read + Seek>(
     Ok(None)
 }
 
-/// Reads a segment's length, which counts its own two bytes, and returns what
-/// is left for the payload. Source: T.81 §B.1.1.4.
 fn read_payload_len<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u16>, MediumError> {
@@ -111,7 +80,6 @@ fn read_payload_len<R: Read + Seek>(
     Ok(field.and_then(|len| len.checked_sub(2)))
 }
 
-/// Skips a segment whose marker has been read; `false` when it is cut short.
 pub(super) fn skip_segment<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<bool, MediumError> {
@@ -119,8 +87,6 @@ pub(super) fn skip_segment<R: Read + Seek>(
     Ok(len.is_some_and(|len| bytes.skip(u64::from(len))))
 }
 
-/// Reads the payload of a segment whose marker has been read; `false` when it
-/// is cut short. The length field bounds it at 65533 bytes.
 pub(super) fn read_segment<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
     payload: &mut Vec<u8>,
@@ -132,9 +98,6 @@ pub(super) fn read_segment<R: Read + Seek>(
     }
 }
 
-/// How many bytes the segments have that `bytes` begin with, up to the data behind them,
-/// and how many pixel columns the picture has by them. `None` when no data comes, or no
-/// frame before it.
 pub(super) fn measure_header(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, u32)> {
     let src = &mut Cursor::new(bytes);
     let mut src = ByteReader::new(src, 0, bytes.len() as u64, &mut scratch.read_buffer);
@@ -155,8 +118,6 @@ pub(super) fn measure_header(bytes: &[u8], scratch: &mut Scratch) -> Option<(usi
     None
 }
 
-/// Reads what a `DRI` segment says whose marker has been read: how many MCUs lie
-/// between two restart markers. Source: T.81 §B.2.4.4.
 pub(super) fn read_restart_interval<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u16>, MediumError> {
@@ -166,27 +127,8 @@ pub(super) fn read_restart_interval<R: Read + Seek>(
     }
 }
 
-/// Most bytes that may lie between the picture data and the end of the image.
-///
-/// None should, and none do in 1,840 images of cameras and programs. Some encoders
-/// leave a few there, and decoders pass over them. When something else in the
-/// middle was decoded in place of the picture, what is left over of that lies there
-/// as well. Measured with blocks of other photographs that is 1,300 bytes and more,
-/// but less between two shots of one scene or where the picture ends in a plain bar,
-/// for 64 bytes hold 25 MCUs of that. An image with more MCUs there is
-/// [`ScanStop::Long`].
 const MAX_PADDING_BYTES: u64 = 64;
 
-/// Validates the JPEG at `start`, reading at most `limit - start` bytes.
-///
-/// It is whole when every MCU its frame requires decodes and the image ends
-/// behind the last. Of a coding the decoder does not know, the markers have to
-/// be in order up to the end.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read. A violation of the format is no error but a
-/// [`Verdict`].
 pub fn validate<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -219,9 +161,6 @@ pub fn validate<R: Read + Seek>(
     })
 }
 
-/// Goes from `from`, inside the data of a scan, to the end of the image by its
-/// markers alone, over further scans if there are any. `None` when they are not
-/// those of an image.
 fn find_end_by_markers<R: Read + Seek>(
     src: &mut R,
     from: ByteOffset,
@@ -239,7 +178,6 @@ fn find_end_by_markers<R: Read + Seek>(
                 restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
-            // Only in a hierarchical image.
             DHP | EXP => false,
             _ => has_segment(code) && skip_segment(bytes)?,
         };
@@ -252,13 +190,10 @@ fn find_end_by_markers<R: Read + Seek>(
     Ok(None)
 }
 
-/// Skips picture data and returns the marker that ends it. `None` when the data
-/// is cut short, or holds a restart marker that does not belong there.
 fn skip_scan<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
     restart_interval: u16,
 ) -> Result<Option<u8>, MediumError> {
-    // The first says which the next has to be.
     let mut expected = None;
     while let Some(byte) = bytes.next()? {
         if byte != 0xFF {
@@ -270,7 +205,6 @@ fn skip_scan<R: Read + Seek>(
                 if restart_interval == 0 || expected.is_some_and(|expected| code != expected) {
                     return Ok(None);
                 }
-                // They cycle. Source: T.81 §B.2.1.
                 expected = Some(if code == RST7 { RST0 } else { code + 1 });
             }
             code => return Ok(code),
@@ -279,15 +213,6 @@ fn skip_scan<R: Read + Seek>(
     Ok(None)
 }
 
-/// Finds the thumbnail in the EXIF of the JPEG at `start`, reading at most
-/// `limit - start` bytes.
-///
-/// It has to be a whole image itself, however whole the EXIF that points at it
-/// is. The JPEG around it need not be.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
 pub fn thumbnail<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -310,15 +235,6 @@ pub fn thumbnail<R: Read + Seek>(
     })
 }
 
-/// Where the images begin that the JPEG at `start` says follow it in its file,
-/// counted from its own first byte.
-///
-/// Cameras append previews and further views, and list them in a segment of the
-/// first image.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
 pub fn appended_images<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
@@ -335,11 +251,6 @@ pub fn appended_images<R: Read + Seek>(
     Ok(listed.unwrap_or_default())
 }
 
-/// Reads what a recovered image records about itself and its camera.
-///
-/// Anything but a JPEG with a whole EXIF segment before its first scan records
-/// nothing. It reads the bytes of the artifact and not the medium, so that one
-/// carved whole and one put together are described the same way.
 #[must_use]
 pub fn metadata(image: &[u8]) -> Capture {
     let scratch = &mut Scratch::new();
@@ -352,8 +263,6 @@ pub fn metadata(image: &[u8]) -> Capture {
     found.ok().flatten().unwrap_or_default()
 }
 
-/// What `read` finds in the first `segment` of an image that holds it. It is
-/// given the TIFF structure in there, and where that begins.
 fn find_in_tiff<R: Read + Seek, T>(
     bytes: &mut ByteReader<'_, R>,
     payload: &mut Vec<u8>,
@@ -367,7 +276,6 @@ fn find_in_tiff<R: Read + Seek, T>(
         && code != SOS
         && has_segment(code)
     {
-        // Of the other kinds nothing is read, and the payload stays empty.
         payload.clear();
         let is_whole = if code == segment.marker {
             read_segment(bytes, payload)?
@@ -387,90 +295,53 @@ fn find_in_tiff<R: Read + Seek, T>(
 }
 
 pub mod exif {
-    //! Minimal TIFF/IFD walker for EXIF blocks (EXIF 2.32 §4.6).
-    //!
-    //! Reads exactly enough of the TIFF structure inside a JPEG `APP1` payload
-    //! to locate the thumbnail of IFD1, and to say what IFD0 and the Exif IFD
-    //! record about the picture. The index of a file with several images has the
-    //! same structure in an `APP2` payload. All offsets come from the medium and
-    //! are validated against the payload before use, and a walk visits a fixed
-    //! number of IFDs, so a crafted chain cannot loop.
-
     use std::ops::Range;
 
     use crate::carve::starts_with_jpeg;
     use crate::finding::Capture;
 
-    /// TIFF magic number following the byte-order mark. Source: TIFF 6.0 §2.
     const TIFF_MAGIC: u16 = 42;
 
-    /// Where the header holds the offset of IFD0. Source: TIFF 6.0 §2.
     const IFD0_AT: usize = 4;
 
-    /// IFD1 tags with the thumbnail's offset from the TIFF header and its
-    /// length. Source: EXIF 2.32, Table 17.
     const TAG_THUMBNAIL_OFFSET: u16 = 0x0201;
     const TAG_THUMBNAIL_LENGTH: u16 = 0x0202;
 
-    /// IFD0 tags that name the equipment and date the file. Source: EXIF 2.32,
-    /// Table 4.
     const TAG_MAKE: u16 = 0x010F;
     const TAG_MODEL: u16 = 0x0110;
     const TAG_DATETIME: u16 = 0x0132;
 
-    /// IFD0 tag pointing at the Exif private IFD. Source: EXIF 2.32, Table 4.
     const TAG_EXIF_IFD: u16 = 0x8769;
 
-    /// Exif IFD tags with when the picture was taken and its size in pixels.
-    /// Source: EXIF 2.32, Table 8.
     const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
     const TAG_PIXEL_WIDTH: u16 = 0xA002;
     const TAG_PIXEL_HEIGHT: u16 = 0xA003;
 
-    /// Index IFD tag with one row for each image of the file, the bytes of a
-    /// row, and where in it the image is said to begin. Source: CIPA DC-007
-    /// §5.2.3.
     const TAG_IMAGES: u16 = 0xB002;
     const IMAGE_BYTES: usize = 16;
     const IMAGE_PLACE_AT: usize = 8;
 
-    /// TIFF field types this walker reads. Source: TIFF 6.0 §2, Table 2.
     const TYPE_ASCII: u16 = 2;
     const TYPE_SHORT: u16 = 3;
     const TYPE_LONG: u16 = 4;
 
-    /// Bytes of an IFD entry: a tag, a type, a count and a value. Source: TIFF
-    /// 6.0 §2.
     const ENTRY_BYTES: usize = 12;
-    /// Where in an entry each of them starts, after the tag.
     const TYPE_AT: usize = 2;
     const COUNT_AT: usize = 4;
     const VALUE_AT: usize = 8;
 
-    /// Bytes of a value stored in the entry itself. For a longer one the entry
-    /// holds its offset. Source: TIFF 6.0 §2.
     const INLINE_VALUE_BYTES: usize = 4;
 
-    /// Longest text kept from a record (`A-BOUNDED-ALLOC`). A date takes twenty
-    /// bytes, and the names of cameras are short.
     const MAX_TEXT_BYTES: usize = 128;
 
-    /// IFDs one walk may visit: IFD0, the Exif IFD and one to spare. It ends a
-    /// chain that loops.
     const MAX_IFDS: usize = 3;
 
-    /// Finds the thumbnail in `tiff`, an `APP1` payload after `Exif\0\0`.
-    ///
-    /// It is the one that IFD1 states, or else the first JPEG that lies in there.
-    /// Software that turns a photograph can leave it behind and state nothing of it.
     #[must_use]
     pub fn thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let lies_at = |at: &usize| starts_with_jpeg(&tiff[*at..]);
         stated_thumbnail(tiff).or_else(|| Some((0..tiff.len()).find(lies_at)?..tiff.len()))
     }
 
-    /// The thumbnail that IFD1 states. `None` for anything malformed, out of range
-    /// or absent.
     fn stated_thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let tiff = Tiff::open(tiff)?;
         let ifd1 = tiff.next_ifd(tiff.usize_at(IFD0_AT)?)?;
@@ -487,9 +358,6 @@ pub mod exif {
         (start < end && end <= tiff.bytes.len()).then_some(start..end)
     }
 
-    /// Where the images begin that `tiff`, an `APP2` payload after `MPF\0`,
-    /// lists behind the first, counted from its own first byte. `None` when it
-    /// lists nothing.
     #[must_use]
     pub fn appended_images(tiff: &[u8]) -> Option<Vec<u32>> {
         let tiff = Tiff::open(tiff)?;
@@ -501,12 +369,9 @@ pub mod exif {
         let rows = tiff.bytes.get(rows..rows.checked_add(len)?)?;
         let rows = rows.as_chunks::<IMAGE_BYTES>().0.iter();
         let places = rows.filter_map(|row| tiff.first_u32(&row[IMAGE_PLACE_AT..]));
-        // The first image is the one the index stands in, and its place is zero.
         Some(places.filter(|place| *place > 0).collect())
     }
 
-    /// Reads what `tiff` records about the picture and the camera. Whatever is
-    /// malformed, out of range or absent stays empty.
     #[must_use]
     pub fn metadata(tiff: &[u8]) -> Capture {
         let mut found = Capture::default();
@@ -535,14 +400,12 @@ pub mod exif {
                 }
             }
         }
-        // A dimension pair is only meaningful whole.
         found.pixels = width
             .zip(height)
             .filter(|(width, height)| *width > 0 && *height > 0);
         found
     }
 
-    /// Where the entry `index` of the IFD at `ifd` starts, after its count.
     fn entry_at(ifd: usize, index: usize) -> Option<usize> {
         index
             .checked_mul(ENTRY_BYTES)?
@@ -550,14 +413,12 @@ pub mod exif {
             .checked_add(ifd)
     }
 
-    /// A TIFF block, read in the byte order it declares.
     struct Tiff<'a> {
         bytes: &'a [u8],
         little_endian: bool,
     }
 
     impl<'a> Tiff<'a> {
-        /// `None` when `bytes` does not begin as a TIFF block does.
         fn open(bytes: &'a [u8]) -> Option<Self> {
             let little_endian = match bytes.get(..2)? {
                 b"II" => true,
@@ -571,27 +432,20 @@ pub mod exif {
             (tiff.u16_at(2)? == TIFF_MAGIC).then_some(tiff)
         }
 
-        /// How many entries the IFD at `ifd` declares.
         fn entry_count(&self, ifd: usize) -> Option<usize> {
             self.u16_at(ifd).map(usize::from)
         }
 
-        /// Where each entry of the IFD at `ifd` starts.
         fn entries(&self, ifd: usize) -> Option<impl Iterator<Item = usize> + use<>> {
             let count = self.entry_count(ifd)?;
             Some((0..count).map_while(move |index| entry_at(ifd, index)))
         }
 
-        /// The IFD behind the one at `ifd`. The pointer to it stands where a further
-        /// entry would.
         fn next_ifd(&self, ifd: usize) -> Option<usize> {
             let pointer = entry_at(ifd, self.entry_count(ifd)?)?;
             self.usize_at(pointer).filter(|next| *next != 0)
         }
 
-        /// Reads an entry's `ASCII` value, without the `NUL`s at its end. It
-        /// goes into the manifest, so a value with anything unprintable in it
-        /// is no value.
         fn ascii_value(&self, entry: usize) -> Option<String> {
             if self.u16_at(entry + TYPE_AT)? != TYPE_ASCII {
                 return None;
@@ -613,7 +467,6 @@ pub mod exif {
             Some(String::from_utf8_lossy(text).into_owned())
         }
 
-        /// Reads an entry's single `SHORT` or `LONG` value.
         fn integer_value(&self, entry: usize) -> Option<u32> {
             if self.u32_at(entry + COUNT_AT)? != 1 {
                 return None;
@@ -642,7 +495,6 @@ pub mod exif {
             self.first_u32(self.bytes.get(at..)?)
         }
 
-        /// The number `bytes` begins with.
         fn first_u32(&self, bytes: &[u8]) -> Option<u32> {
             let raw = *bytes.first_chunk()?;
             Some(if self.little_endian {
