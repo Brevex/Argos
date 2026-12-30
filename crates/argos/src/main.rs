@@ -30,7 +30,7 @@ use clap::{Args, Parser, Subcommand};
 use mimalloc::MiMalloc;
 
 use crate::console::Status;
-use crate::jobs::{Acquisition, DEFAULT_RETRIES, Request, Scan};
+use crate::jobs::{Acquisition, DEFAULT_RETRIES, Scan, ScanRequest};
 use crate::results::Filter;
 
 #[global_allocator]
@@ -86,7 +86,7 @@ enum Command {
         /// The range bounds every stage: what lies outside it is not scanned,
         /// and the report counts only what was covered.
         #[arg(long, value_name = "START..END", default_value = "..", value_parser = parse_range)]
-        range: Range,
+        range: ByteBounds,
     },
     /// Copy a medium into a raw image, then scan the image instead of the disk.
     ///
@@ -311,7 +311,7 @@ impl Settings {
     fn config(&self) -> anyhow::Result<ScanConfigBuilder> {
         let mut config = ScanConfig::builder()
             .min_long_side(self.min_long_side)
-            .reassembly_budget(jobs::budget(self.reassembly_budget))
+            .reassembly_budget(jobs::reassembly_budget(self.reassembly_budget))
             .previews(self.previews);
         if let Some(jobs) = self.jobs {
             config = config.workers(jobs);
@@ -324,7 +324,7 @@ impl Settings {
 }
 
 /// The part of a medium a job covers.
-type Range = (Bound<ByteOffset>, Bound<ByteOffset>);
+type ByteBounds = (Bound<ByteOffset>, Bound<ByteOffset>);
 
 /// Parses `START..END`, where either end can be left out.
 ///
@@ -332,7 +332,7 @@ type Range = (Bound<ByteOffset>, Bound<ByteOffset>);
 /// `53_350_498_304` is where a photograph was found. Anything else is refused
 /// and never read generously, or the wrong part of a medium would be scanned
 /// and reported as the right one.
-fn parse_range(text: &str) -> anyhow::Result<Range> {
+fn parse_range(text: &str) -> anyhow::Result<ByteBounds> {
     let (start, end) = text
         .split_once("..")
         .with_context(|| format!("{text} is not a range: write it as START..END or START.."))?;
@@ -379,7 +379,7 @@ fn main() -> anyhow::Result<()> {
                 .range(range)
                 .build()
                 .context("invalid scan settings")?;
-            scan(Request {
+            scan(ScanRequest {
                 source,
                 map: settings.map,
                 out,
@@ -406,7 +406,7 @@ fn main() -> anyhow::Result<()> {
             all,
             lost,
         } => {
-            let manifest = jobs::read(&session)?;
+            let manifest = jobs::read_manifest(&session)?;
             if lost {
                 console::lost(&manifest, all);
             } else {
@@ -442,7 +442,7 @@ fn main() -> anyhow::Result<()> {
 ///
 /// `q` stops the search and lets the run write what it found; a second one,
 /// while it writes, stops that too.
-fn scan(request: Request) -> anyhow::Result<()> {
+fn scan(request: ScanRequest) -> anyhow::Result<()> {
     let scan = Scan::open(request)?;
     console::opened(&scan);
     let session = scan.session.clone();
@@ -472,7 +472,7 @@ fn reassemble(
     out: PathBuf,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let earlier = jobs::read(from)?;
+    let earlier = jobs::read_manifest(from)?;
     let broken = earlier.fragmentation.len();
     let left = earlier.leftovers.as_ref().map_or(0, Vec::len);
     ensure!(
@@ -487,7 +487,7 @@ fn reassemble(
         filesystem: false,
         ..Stages::default()
     };
-    scan(Request {
+    scan(ScanRequest {
         source,
         out,
         config: settings
@@ -529,6 +529,6 @@ fn stop_on_q() -> Arc<AtomicBool> {
 /// Locks `mutex` whatever happened to the thread that held it last. What this
 /// program protects with one is a line on a screen or the hour of a message,
 /// and a job goes on without either.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -29,8 +29,8 @@ use argos_ipc::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{self, Acquisition, Advance, DEFAULT_RETRIES, Scan};
-use crate::lock;
+use crate::jobs::{self, Acquisition, AcquisitionProgress, DEFAULT_RETRIES, Scan};
+use crate::lock_ignoring_poison;
 
 /// Answers requests until the client goes away, then stops the job running and
 /// waits for it.
@@ -208,7 +208,7 @@ impl Engine {
             }
             // Read back, so the client is told what any other reader of that
             // directory would find.
-            match jobs::read(&session) {
+            match jobs::read_manifest(&session) {
                 Ok(manifest) => {
                     last.push(Notification::Finished(Box::new(summary(
                         &manifest, &session,
@@ -321,7 +321,7 @@ fn failure(error: &anyhow::Error) -> Vec<Notification> {
 /// Three things a terminal can ask for are not on the wire. A client could take
 /// the scan of a range for the scan of the medium, a new search starts from the
 /// path of a session, and the map of an image is found beside it.
-fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
+fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::ScanRequest> {
     let mut config = ScanConfig::builder()
         .stages(Stages {
             filesystem: request.filesystem,
@@ -334,7 +334,7 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
         config = config.min_long_side(pixels);
     }
     if let Some(seconds) = request.reassembly_budget_seconds {
-        config = config.reassembly_budget(jobs::budget(seconds));
+        config = config.reassembly_budget(jobs::reassembly_budget(seconds));
     }
     if let Some(reference) = &request.reference {
         config = config.reference(jobs::read_reference(Path::new(reference))?);
@@ -343,7 +343,7 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
     if let Some(workers) = workers.and_then(NonZeroUsize::new) {
         config = config.workers(workers);
     }
-    Ok(jobs::Request {
+    Ok(jobs::ScanRequest {
         source: PathBuf::from(&request.source),
         map: None,
         out: PathBuf::from(&request.out),
@@ -409,8 +409,12 @@ fn summary(manifest: &Manifest, session: &Path) -> dto::Summary {
 }
 
 /// How far a copy is, as a client is told.
-fn advanced(advance: Advance) -> Notification {
-    let Advance { part, done, total } = advance;
+fn advanced(advance: AcquisitionProgress) -> Notification {
+    let AcquisitionProgress {
+        phase: part,
+        done,
+        total,
+    } = advance;
     Notification::AcquireProgress(dto::AcquireProgress {
         pass: part.to_owned(),
         done,
@@ -502,8 +506,11 @@ struct Pacer {
 impl Pacer {
     /// Sends what `take` takes, given how long the client has heard nothing.
     fn send(&self, take: impl FnOnce(&mut Waiting, Duration) -> Vec<Notification>) {
-        let mut last_sent = lock(&self.last_sent);
-        let messages = take(&mut lock(&self.waiting), last_sent.elapsed());
+        let mut last_sent = lock_ignoring_poison(&self.last_sent);
+        let messages = take(
+            &mut lock_ignoring_poison(&self.waiting),
+            last_sent.elapsed(),
+        );
         if !messages.is_empty() {
             messages.iter().for_each(send);
             *last_sent = Instant::now();
@@ -513,7 +520,7 @@ impl Pacer {
 
 impl ProgressSink for Pacer {
     fn emit(&self, event: ScanEvent) {
-        if !lock(&self.waiting).keep(event) {
+        if !lock_ignoring_poison(&self.waiting).keep(event) {
             self.send(|waiting, _| {
                 let mut messages = waiting.take(false);
                 messages.extend(told(event));

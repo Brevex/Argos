@@ -27,8 +27,10 @@ use argos_engine::store::{
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
-use crate::jobs::{Acquisition, Advance, Copied, Exported, Finished, Scan};
-use crate::lock;
+use crate::jobs::{
+    Acquisition, AcquisitionProgress, ExportReport, FinishedAcquisition, FinishedScan, Scan,
+};
+use crate::lock_ignoring_poison;
 use crate::results::{self, Filter};
 
 /// Artifacts, volumes and folders listed before `--all` is needed.
@@ -74,16 +76,16 @@ pub fn resuming(broken: usize, left: usize) {
 }
 
 /// Prints what a scan came to, and where the record of it is.
-pub fn finished(finished: &Finished) {
+pub fn finished(finished: &FinishedScan) {
     match &finished.outcome {
         Ok(report) => summary(report),
         Err(_) => line("state", "failed"),
     }
-    line("manifest", finished.manifest.display());
+    line("manifest", finished.manifest_path.display());
 }
 
 /// Prints what an export copied, and what it did not.
-pub fn exported(exported: &Exported) {
+pub fn exported(exported: &ExportReport) {
     line("exported", format_args!("{} artifacts", exported.copied));
     count("previews", exported.previews as u64, "copied");
     count(
@@ -112,14 +114,14 @@ pub fn copying(copy: &Acquisition) {
     line("sectors", copy.sectors);
     count(
         "resuming",
-        copy.copied,
+        copy.already_copied,
         "sectors were read by an earlier copy into the same image",
     );
     warnings(&copy.warnings);
 }
 
 /// Prints what a copy holds, and exactly what it does not.
-pub fn acquired(copy: &Copied) {
+pub fn acquired(copy: &FinishedAcquisition) {
     let (sectors, recovered) = (copy.sectors(), copy.recovered());
     line("acquired", format_args!("{recovered} of {sectors} sectors"));
     if recovered == sectors {
@@ -999,16 +1001,20 @@ impl Status {
     /// Leaves the status line, if there is one, so that what follows begins on
     /// a line of its own.
     pub fn finish(&self) {
-        let mut shown = lock(&self.shown);
+        let mut shown = lock_ignoring_poison(&self.shown);
         if mem::take(&mut shown.width) > 0 {
             eprintln!();
         }
     }
 
     /// Shows how far a part of a copy is.
-    pub fn copying(&self, advance: Advance) {
-        let Advance { part, done, total } = advance;
-        let mut shown = lock(&self.shown);
+    pub fn copying(&self, advance: AcquisitionProgress) {
+        let AcquisitionProgress {
+            phase: part,
+            done,
+            total,
+        } = advance;
+        let mut shown = lock_ignoring_poison(&self.shown);
         if done == total {
             shown.say(format_args!("{part} done, {total} sectors"));
         } else {
@@ -1034,7 +1040,7 @@ impl Status {
 
 impl ProgressSink for Status {
     fn emit(&self, event: ScanEvent) {
-        let mut shown = lock(&self.shown);
+        let mut shown = lock_ignoring_poison(&self.shown);
         match event {
             // Said at once, so that a stage with nothing to count is still seen
             // to be the one running.
