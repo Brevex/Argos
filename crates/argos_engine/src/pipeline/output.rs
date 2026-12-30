@@ -34,7 +34,7 @@ use crate::carve::reassemble::Assembled;
 use crate::carve::{Scratch, compose::compose};
 use crate::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    PixelImage, Spans, Stage, clears_floor, over_white,
+    PixelImage, Spans, Stage, composite_over_white, meets_min_long_side,
 };
 use crate::manifest::{Balance, Ceiling, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
@@ -175,8 +175,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let mut owned = Spans::default();
         let mut claim = |run: Range<u64>| -> u64 {
             let run = run.start.max(start)..run.end.min(start.saturating_add(swept));
-            let new = owned.outside(run.clone()).map(len).sum();
-            owned.add(run);
+            let new = owned.gaps_in(run.clone()).map(len).sum();
+            owned.insert(run);
             new
         };
         let unreadable = self.report.unreadable.iter();
@@ -185,7 +185,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let in_use = self.in_use.runs().map(&mut claim).sum();
 
         let free = |runs: &[ByteRange], least: u64| -> u64 {
-            let runs = runs.iter().flat_map(|&run| owned.outside(run));
+            let runs = runs.iter().flat_map(|&run| owned.gaps_in(run));
             runs.map(len).filter(|len| *len >= least).sum()
         };
         let blank = free(&surface.blank, 1);
@@ -264,7 +264,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
             None => digest_of(bytes, length),
         };
         let mut missing_rows = None;
-        if !finding.rests.is_empty() {
+        if !finding.resume_points.is_empty() {
             // The file is what is made of these bytes.
             let is_held = digest.is_some() && held.is_some();
             let composed = is_held.then(|| self.compose(finding)).flatten();
@@ -291,14 +291,14 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         } else {
             (None, Capture::default())
         };
-        let mut is_wanted = clears_floor(pixels, self.min_long_side);
+        let mut is_wanted = meets_min_long_side(pixels, self.min_long_side);
         if let Some(photograph) = lost_photograph(finding, self.whole_photographs) {
             let size;
             (size, capture) = self.header_at(photograph);
-            is_wanted |= clears_floor(size, self.min_long_side);
+            is_wanted |= meets_min_long_side(size, self.min_long_side);
         }
         let probable_file = self.inventory.probable(finding, &capture);
-        let length = if finding.rests.is_empty() {
+        let length = if finding.resume_points.is_empty() {
             length
         } else {
             self.whole.len() as u64
@@ -364,8 +364,8 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
     /// Makes the file that `finding` is of its parts, which are held. This gives back its
     /// digest and the rows of it that show nothing.
     fn compose(&mut self, finding: &Finding) -> Option<(Digest, Vec<[u32; 2]>)> {
-        let lent = finding.lent.as_ref().map(|lent| &*lent.header);
-        let (extents, rests) = (&finding.extents, &finding.rests);
+        let lent = finding.donated_header.as_ref().map(|lent| &*lent.bytes);
+        let (extents, rests) = (&finding.extents, &finding.resume_points);
         let composed = compose(lent, &self.whole, extents, rests, &mut self.scratch)?;
         self.whole = composed.bytes;
         let digest = Digest::new(Sha256::digest(&self.whole).into());
@@ -534,7 +534,7 @@ fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanC
                 } else {
                     // What it lost is no part of the picture. Nor can what is
                     // left be told from the top of another: skies look alike.
-                    artifact.row.score = Some(triage::decide(&image.without(missing)));
+                    artifact.row.score = Some(triage::decide(&image.without_rows(missing)));
                 }
             }
         }
@@ -624,7 +624,7 @@ fn resample(image: &PixelImage, target_width: u32, target_height: u32, out: &mut
                     let Some(pixel) = pixels.get(at..).and_then(|rest| rest.first_chunk()) else {
                         continue;
                     };
-                    let shown = over_white(*pixel);
+                    let shown = composite_over_white(*pixel);
                     red += u64::from(shown[0]);
                     green += u64::from(shown[1]);
                     blue += u64::from(shown[2]);

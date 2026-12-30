@@ -37,7 +37,9 @@ use super::{
     Files, FsKind, KnownFile, Layout, Origin, Paths, Pieces, SECTOR, Volume, append, is_picture,
     read_at, read_pieces, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, days_to};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, days_since_epoch,
+};
 
 /// Signature that ends a boot sector of either family.
 const BOOT_SIGNATURE: u16 = 0xAA55;
@@ -580,7 +582,9 @@ impl Fat {
         for _ in 0..MAX_ROUNDS {
             let before = found.len();
             if proof == 3 {
-                let free = lost.iter().filter(|file| !clusters.settled.has(file.first));
+                let free = lost
+                    .iter()
+                    .filter(|file| !clusters.settled.contains(file.first));
                 judge_stray(free, &mut is_ours, |file| {
                     let place = self.content(file, file.first, &clusters)?;
                     whole(src, &place.extents)
@@ -603,8 +607,8 @@ impl Fat {
                     is_ours[folder] = true;
                 }
                 for &extent in &place.extents {
-                    clusters.taken.add(self.run_of(extent));
-                    clusters.settled.add(self.run_of(extent));
+                    clusters.taken.insert(self.run_of(extent));
+                    clusters.settled.insert(self.run_of(extent));
                 }
                 found.push((file.at(Some(place)), file.within));
                 false
@@ -750,7 +754,9 @@ impl Fat {
             within.div_ceil(self.cluster_bytes) + FIRST_CLUSTER
         };
         for sectors in folders {
-            clusters.taken.add(next(sectors.start)..next(sectors.end));
+            clusters
+                .taken
+                .insert(next(sectors.start)..next(sectors.end));
         }
         is_ours
     }
@@ -770,7 +776,7 @@ impl Fat {
             let cluster = (from - self.data_at) / self.cluster_bytes + FIRST_CLUSTER;
             let Range { start, end } = self.extent(cluster..cluster + 1).into();
             let end = end.min(sectors.end);
-            if of_others.has(cluster) {
+            if of_others.contains(cluster) {
                 (goes_on, from) = (false, end);
                 continue;
             }
@@ -811,7 +817,7 @@ impl Fat {
         let clusters = images.filter_map(|at| {
             let within = at.get().checked_sub(self.data_at)?;
             let cluster = within / self.cluster_bytes + FIRST_CLUSTER;
-            let is_free = self.numbers().contains(&cluster) && !taken.has(cluster);
+            let is_free = self.numbers().contains(&cluster) && !taken.contains(cluster);
             let is_start = within.is_multiple_of(self.cluster_bytes);
             (is_start && is_free && cluster >= HALF).then_some((cluster % HALF, cluster))
         });
@@ -833,10 +839,10 @@ impl Fat {
         let recorded = self.recorded(file, first, table);
         let mut content = Pieces::of(file.written);
 
-        if taken.has(first) {
+        if taken.contains(first) {
             // Either none was ever freed, or that cluster is another file's.
             let is_held = |run: &Range<u64>| {
-                taken.first_out(run.start) >= run.end && !settled.overlaps(run.clone())
+                taken.next_uncovered(run.start) >= run.end && !settled.overlaps(run.clone())
             };
             let is_kept = recorded.iter().all(is_held);
             for run in &recorded {
@@ -849,7 +855,7 @@ impl Fat {
         }
 
         for run in &recorded {
-            let end = run.end.min(taken.first_in(run.start));
+            let end = run.end.min(taken.next_covered(run.start));
             content.push(content.len, self.extent(run.start..end));
             if end < run.end {
                 // That cluster was given to another file, and where this one
@@ -863,8 +869,8 @@ impl Fat {
         let is_recorded = content.is_whole();
         let mut rest = self.behind(&recorded, first);
         while !content.is_whole() && !rest.is_empty() && content.extents.len() < MAX_PIECES {
-            let start = taken.first_out(rest.start);
-            rest.start = taken.first_in(start);
+            let start = taken.next_uncovered(rest.start);
+            rest.start = taken.next_covered(start);
             content.push(content.len, self.extent(start..rest.start.min(rest.end)));
         }
         Some(Place {
@@ -972,7 +978,7 @@ impl Fat {
     ) {
         if self.kind != FsKind::ExFat {
             for link in &clusters.table.0 {
-                clusters.taken.add(link.run.clone());
+                clusters.taken.insert(link.run.clone());
             }
         }
         let Some(bitmap) = bitmap else { return };
@@ -986,7 +992,7 @@ impl Fat {
                 extent.len,
                 SECTOR,
                 |at, piece| {
-                    clusters.taken.add_marked(first + at * 8, 1, piece);
+                    clusters.taken.insert_bitmap(first + at * 8, 1, piece);
                     true
                 },
             );
@@ -1073,10 +1079,10 @@ impl Fat {
         let first = file.first..file.first.saturating_add(1);
         let first = runs.peek().is_none().then_some(first);
         for run in first.into_iter().chain(runs) {
-            clusters.taken.add(run.clone());
+            clusters.taken.insert(run.clone());
             // A chain that leads into another file, or back into itself, is
             // corrupt from there on.
-            if !clusters.settled.add(run) {
+            if !clusters.settled.insert(run) {
                 break;
             }
         }
@@ -1102,7 +1108,7 @@ impl Fat {
 
         let mut entries: Vec<Entry> = Vec::new();
         for cluster in clusters {
-            if !self.numbers().contains(&cluster) || !read.add(cluster..cluster + 1) {
+            if !self.numbers().contains(&cluster) || !read.insert(cluster..cluster + 1) {
                 break;
             }
             let held = self.extent(cluster..cluster + 1);
@@ -1406,7 +1412,7 @@ impl Table {
             };
             left -= run.end - run.start;
             next = after;
-            seen.add(run.clone()).then_some(run)
+            seen.insert(run.clone()).then_some(run)
         })
     }
 }
@@ -1826,7 +1832,7 @@ fn is_set(entries: &[Entry]) -> bool {
 /// its top bit is set. exFAT states it. FAT does not, and its times are taken as
 /// UTC.
 fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime> {
-    let days = days_to(1980 + (date >> 9), (date >> 5) & 0x0F, date & 0x1F)?;
+    let days = days_since_epoch(1980 + (date >> 9), (date >> 5) & 0x0F, date & 0x1F)?;
     let seconds = u64::from(time >> 11) * 3600
         + u64::from((time >> 5) & 0x3F) * 60
         + u64::from(time & 0x1F) * 2;

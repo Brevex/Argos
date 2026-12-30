@@ -240,7 +240,7 @@ impl Ntfs {
         let tables: Spans = known.iter().flat_map(|volume| volume.records()).collect();
         let mut found: Vec<(usize, Self)> = Vec::new();
         let mut left = MAX_TRIED;
-        for &at in places.iter().filter(|at| !tables.has(at.get())) {
+        for &at in places.iter().filter(|at| !tables.contains(at.get())) {
             let Some(first) = Self::from_first_records(src, at) else {
                 continue;
             };

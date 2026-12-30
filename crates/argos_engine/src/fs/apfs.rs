@@ -28,7 +28,7 @@ use super::{
     Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
     Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_joined};
+use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_coalescing};
 
 /// Bytes of a block. The format allows larger ones, but a container only has
 /// them when somebody asked `newfs_apfs` for it.
@@ -387,8 +387,8 @@ impl Apfs {
             });
         }
         let (start, agreed) = starts.into_iter().max_by_key(|(_, agreed)| *agreed)?;
-        let is_there = agreed * 2 > stated && !others.has(start);
-        let bytes = others.first_in(start) - start;
+        let is_there = agreed * 2 > stated && !others.contains(start);
+        let bytes = others.next_covered(start) - start;
         is_there.then(|| Self {
             range: ByteRange::new(ByteOffset::new(start), bytes),
             heads: Vec::new(),
@@ -574,7 +574,7 @@ impl Apfs {
             let mut places = Vec::new();
             for node in &level {
                 if let Some(place) = self.place(node.block, BLOCK_BYTES) {
-                    push_joined(&mut places, place.start.get(), BLOCK_BYTES);
+                    push_coalescing(&mut places, place.start.get(), BLOCK_BYTES);
                 }
             }
             let mut next = BTreeSet::new();
@@ -604,7 +604,7 @@ impl Apfs {
                 let theirs = theirs.filter_map(|extent| extent.place(self));
                 existing.in_use.extend(theirs);
                 if let Some(place) = self.place(node.block, BLOCK_BYTES) {
-                    push_joined(&mut existing.leaves, place.start.get(), BLOCK_BYTES);
+                    push_coalescing(&mut existing.leaves, place.start.get(), BLOCK_BYTES);
                 }
                 nodes.known.insert(node, unnamed.is_empty());
             });
@@ -637,7 +637,7 @@ impl Apfs {
             if object.is_leaf_of(FILES) && nodes.known.get(&node) != Some(&true) {
                 let place = self.place(node.block, BLOCK_BYTES);
                 if let Some(place) = place.filter(|place| !in_use.overlaps(*place)) {
-                    push_joined(&mut former, place.start.get(), BLOCK_BYTES);
+                    push_coalescing(&mut former, place.start.get(), BLOCK_BYTES);
                 }
             } else if object.is_leaf_of(MAP)
                 && node.number != node.block

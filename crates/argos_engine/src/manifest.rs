@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
-    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Rest, Stage,
+    Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, ResumePoint, Stage,
     display_as_serialized, unix_seconds,
 };
 use crate::fs::Volume;
@@ -370,7 +370,7 @@ pub struct ArtifactRecord {
     /// from the extents, bit by bit
     /// ([`compose`](crate::carve::compose::compose)).
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
-    pub rests: Box<[Rest]>,
+    pub rests: Box<[ResumePoint]>,
     /// The rows of pixels that are grey in it, all or part of them, because what
     /// they showed is gone: the first of them, and the one behind the last.
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -502,15 +502,15 @@ impl ArtifactRecord {
             missing_bytes: Some(finding.missing_bytes()).filter(|missing| *missing > 0),
             confidence: finding.confidence,
             extents: finding.extents.clone(),
-            rests: finding.rests.clone(),
+            rests: finding.resume_points.clone(),
             missing_rows: missing_rows.into(),
             header_of: finding
-                .lent
+                .donated_header
                 .as_ref()
-                .and_then(|lent| lent.by)
+                .and_then(|lent| lent.donor)
                 .map(ByteOffset::get),
             may_go_on_at: finding
-                .may_go_on_at
+                .possible_continuations
                 .map(|places| places.map(ByteOffset::get)),
             created_unix: finding.timestamps.created.map(unix_seconds),
             modified_unix: finding.timestamps.modified.map(unix_seconds),

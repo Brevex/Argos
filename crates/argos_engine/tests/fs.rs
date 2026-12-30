@@ -142,7 +142,7 @@ fn from_btrfs(image: &[u8]) -> Vec<KnownFile> {
 
 /// The units of `unit` bytes, clusters or blocks, that `files` says are in use.
 fn units_in_use(files: &Files, unit: usize, image: &[u8]) -> Vec<usize> {
-    let is_used = |index: &usize| files.in_use.has((index * unit) as u64);
+    let is_used = |index: &usize| files.in_use.contains((index * unit) as u64);
     (0..image.len() / unit).filter(is_used).collect()
 }
 
@@ -1523,9 +1523,9 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     let mirror = image.len() - 2 * NTFS_CLUSTER;
     for record in [VOLUME_AT + NTFS_FILE_AT, mirror] {
         assert_eq!(&image[record..record + 4], b"FILE");
-        assert!(tables.has(record as u64), "{record}");
+        assert!(tables.contains(record as u64), "{record}");
     }
-    assert!(!tables.has(record_at as u64));
+    assert!(!tables.contains(record_at as u64));
 }
 
 #[test]
@@ -1757,7 +1757,7 @@ fn an_ext4_file_is_deleted_when_the_volume_has_it_no_more() {
 fn ext4_blocks_in_use(image: &[u8]) -> Vec<usize> {
     let files = ext4_files(image, Origin::Current);
     let ends = (EXT4_BLOCK - 1..image.len()).step_by(EXT4_BLOCK);
-    let to_the_end = ends.map(|end| files.in_use.has(end as u64));
+    let to_the_end = ends.map(|end| files.in_use.contains(end as u64));
     let used = units_in_use(&files, EXT4_BLOCK, image);
     assert_eq!(to_the_end.filter(|is_used| *is_used).count(), used.len());
     used
@@ -2511,7 +2511,7 @@ fn what_is_in_use_in_a_fat_volume_is_what_its_files_have() {
         for extent in expect_extents(&kept.plan) {
             let end = extent.end_saturating().get();
             assert!(
-                files.in_use.first_out(extent.start.get()) >= end,
+                files.in_use.next_uncovered(extent.start.get()) >= end,
                 "{kind:?}"
             );
         }
@@ -5097,7 +5097,7 @@ fn the_content_of_a_small_btrfs_file_is_in_its_leaf() {
     assert_eq!(held(&image, &file.extents), content);
     let place = file.extents[0].start.get();
     assert!((leaf as u64..(leaf + BTRFS_NODE) as u64).contains(&place));
-    assert!(!files.in_use.has(place), "no other file can have it");
+    assert!(!files.in_use.contains(place), "no other file can have it");
 }
 
 #[test]

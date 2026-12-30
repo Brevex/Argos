@@ -16,7 +16,7 @@ use argos_engine::carve::reassemble::Grid;
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Scratch, Verdict};
-use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, Rest, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, ResumePoint, Spans};
 use argos_engine::fixture::images::{Camera, Disk, Noise};
 
 const MEMORY: &str = "memory has no bad sectors";
@@ -100,7 +100,7 @@ impl Holed {
     /// The file made of the beginning and of what the photograph goes on with.
     fn composed(&self, rebuilt: &Rebuilt) -> Composed {
         let (data, extents) = self.parts(rebuilt);
-        let rests: Vec<Rest> = rebuilt.parts.iter().map(|part| part.rest).collect();
+        let rests: Vec<ResumePoint> = rebuilt.parts.iter().map(|part| part.rest).collect();
         let composed = compose(None, &data, &extents, &rests, &mut Scratch::new());
         composed.expect("parts of a photograph")
     }
@@ -811,38 +811,39 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         let holed = Holed::new(picture(camera, 0x0A_0003), 10..30, &noise(1, 1 << 17));
         let rebuilt = holed.rebuilt().expect("the end of the photograph");
         let (data, extents) = holed.parts(&rebuilt);
-        let compose = |rests: &[Rest]| compose(None, &data, &extents, rests, &mut Scratch::new());
+        let compose =
+            |rests: &[ResumePoint]| compose(None, &data, &extents, rests, &mut Scratch::new());
         let found = rebuilt.parts[0].rest;
-        let Rest { unit, .. } = found;
+        let ResumePoint { unit, .. } = found;
         assert!(compose(&[found]).is_some(), "as it was found");
         assert!(compose(&[]).is_some(), "as one piece that breaks off");
         for (what, rest) in [
-            ("no such extent", Rest { extent: 2, ..found }),
+            ("no such extent", ResumePoint { extent: 2, ..found }),
             (
                 "no extent of all",
-                Rest {
+                ResumePoint {
                     extent: u32::MAX,
                     ..found
                 },
             ),
-            ("a unit of the beginning", Rest { unit: 0, ..found }),
+            ("a unit of the beginning", ResumePoint { unit: 0, ..found }),
             (
                 "a unit behind the last one",
-                Rest {
+                ResumePoint {
                     unit: 6144,
                     ..found
                 },
             ),
             (
                 "a unit far behind that",
-                Rest {
+                ResumePoint {
                     unit: u32::MAX,
                     ..found
                 },
             ),
             (
                 "more than a byte skipped",
-                Rest {
+                ResumePoint {
                     skipped_bits: 9,
                     ..found
                 },
@@ -853,10 +854,14 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         assert_eq!(compose(&[found; 2]), None, "the same twice");
         if has_markers {
             let unit = unit + 1;
-            assert_eq!(compose(&[Rest { unit, ..found }]), None, "no marker there");
+            assert_eq!(
+                compose(&[ResumePoint { unit, ..found }]),
+                None,
+                "no marker there"
+            );
             let skipped_bits = 1;
             assert_eq!(
-                compose(&[Rest {
+                compose(&[ResumePoint {
                     skipped_bits,
                     ..found
                 }]),

@@ -18,7 +18,7 @@ use super::ext4::Ext4;
 use super::fat::{self, Fat};
 use super::ntfs::{self, IndexEntry, Ntfs};
 use super::{FsKind, SECTOR, apfs, append, btrfs, is_picture, read_at, u32_le, u64_le};
-use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
+use crate::finding::{ByteOffset, ByteRange, push_coalescing, sort_and_coalesce};
 
 /// Most entries a GPT may state, and the largest each may be. The specification
 /// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).
@@ -299,7 +299,7 @@ impl Sweep {
             &mut self.fat_folders,
             &mut self.apfs_objects,
         ] {
-            join_runs(regions);
+            sort_and_coalesce(regions);
         }
     }
 }
@@ -323,7 +323,7 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
                 out.anchors.push(anchor);
             }
         } else if let Some(len) = ntfs::record_len(raw) {
-            push_joined(&mut out.ntfs_records, at, len as u64);
+            push_coalescing(&mut out.ntfs_records, at, len as u64);
             if ntfs::is_table(&raw[..len]) {
                 out.ntfs_tables.push(place);
             }
@@ -335,9 +335,9 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
         } else if let Some(block) = TreeBlock::parse(raw, place) {
             out.btrfs_blocks.push(block);
         } else if apfs::is_object(raw) {
-            push_joined(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
+            push_coalescing(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
         } else if fat::is_folder(raw) {
-            push_joined(&mut out.fat_folders, at, SECTOR as u64);
+            push_coalescing(&mut out.fat_folders, at, SECTOR as u64);
         }
     }
     [

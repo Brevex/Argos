@@ -78,7 +78,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // A volume that is known has read the folders in it itself, and knows which
         // of these files it still had.
         let known: Spans = self.report.volumes.iter().filter_map(fat_range).collect();
-        let is_known = |file: &KnownFile| file.source_object.is_some_and(|at| known.has(at));
+        let is_known = |file: &KnownFile| file.source_object.is_some_and(|at| known.contains(at));
         self.note_mentioned(listed.into_iter().filter(|file| !is_known(file)));
     }
 
@@ -110,7 +110,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 break;
             }
             // A file of today can be the image of a card.
-            for free in self.in_use.outside(region) {
+            for free in self.in_use.gaps_in(region) {
                 let len = free.end - free.start;
                 let free = ByteRange::new(ByteOffset::new(free.start), len);
                 clues.extend(fat::clues(view, free, &mut listed));
@@ -330,7 +330,7 @@ impl<'a> Orphans<'a> {
                 has_orphans: false,
                 is_known: false,
             };
-            for outside in tables.outside(range) {
+            for outside in tables.gaps_in(range) {
                 if !images.goes_on() {
                     break;
                 }

@@ -24,7 +24,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::{Scratch, Verdict, blocks, png};
-use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, clears_floor};
+use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, meets_min_long_side};
 
 /// Bytes between the places where a piece may begin when no volume says it: the
 /// smallest cluster in ordinary use. A larger one would pass over real
@@ -269,7 +269,7 @@ impl Broken {
     /// long side. A frame that declares nothing clears every floor.
     #[must_use]
     pub fn clears(&self, floor: u32) -> bool {
-        clears_floor(self.declared, floor)
+        meets_min_long_side(self.declared, floor)
     }
 
     /// How much of the image the decoder reached, from 0 to 1. Zero when its
@@ -469,7 +469,7 @@ impl<R: Read + Seek> Search<'_, R> {
             let end = chunk.end_for(self.src, distance, &reach, self.scratch)?;
             let next = end.and_then(|end| end.checked_add_signed(distance));
             if let Some((end, next)) = end.zip(next)
-                && !self.spoken_for.has(next)
+                && !self.spoken_for.contains(next)
             {
                 return Ok(Some((end, next)));
             }

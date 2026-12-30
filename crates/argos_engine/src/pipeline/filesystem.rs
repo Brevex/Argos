@@ -93,7 +93,10 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// disk, whose files are not lost.
     pub(super) fn note_mentioned(&mut self, files: impl IntoIterator<Item = KnownFile>) {
         for file in files {
-            if !file.source_object.is_some_and(|at| self.in_use.has(at)) {
+            if !file
+                .source_object
+                .is_some_and(|at| self.in_use.contains(at))
+            {
                 self.inventory.note(&file);
             }
         }
@@ -416,7 +419,7 @@ impl<'a> Claims<'a> {
         let last = known.filter_map(|file| file.timestamps.created).max();
         let cluster = located.volume.allocation_bytes;
         let fate = match located.anchor {
-            Some(anchor) if self.today.has(anchor.get()) => Fate::Kept(last),
+            Some(anchor) if self.today.contains(anchor.get()) => Fate::Kept(last),
             _ => Fate::Formatted(last),
         };
         self.add(view, files.deleted, cluster, Fate::Deleted(&located.in_use));
@@ -527,7 +530,7 @@ impl Claim {
     /// exact.
     fn end_before(&mut self, others: &Spans) {
         if !self.is_exact() {
-            self.file.extents = others.before(&self.file.extents);
+            self.file.extents = others.uncovered_prefix(&self.file.extents);
         }
     }
 
@@ -778,7 +781,7 @@ impl<'a> Images<'a> {
         let scratch = &mut self.scratch;
         let mut bytes = Assembled::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
-        let sound = self.starts.damage.before(extents);
+        let sound = self.starts.damage.uncovered_prefix(extents);
         let sound = sound.iter().map(|extent| extent.len).sum();
         let (verdict, _) = judge(format, &mut bytes, start, limit, sound, scratch);
         let (len, end) = match verdict {

@@ -94,7 +94,7 @@ fn file_of(disk: &[u8], graft: &Graft) -> Composed {
     let data = &disk[inside(graft.range.start)..inside(graft.range.end_saturating())];
     let scratch = &mut Scratch::new();
     let made = compose(
-        Some(&graft.lent.header),
+        Some(&graft.lent.bytes),
         data,
         &[graft.range],
         &[graft.rest],
@@ -281,7 +281,7 @@ fn a_piece_is_shown_when_no_photograph_lends_its_header() {
         let [graft] = &*grafts else {
             panic!("not one piece of {}: {grafts:?}", camera.model);
         };
-        assert_eq!(graft.lent.by, None);
+        assert_eq!(graft.lent.donor, None);
         let shown = assert_shows(graft, &image, &disk, lying(40, left));
         assert_reaches_from_black_to_white(&shown);
     }
@@ -348,7 +348,7 @@ fn the_header_is_that_of_the_camera_that_took_it() {
     let [graft] = &*grafts else {
         panic!("not one piece: {grafts:?}");
     };
-    assert_eq!(graft.lent.by, Some(ByteOffset::new(120 * BLOCK as u64)));
+    assert_eq!(graft.lent.donor, Some(ByteOffset::new(120 * BLOCK as u64)));
 }
 
 /// `image` with other numbers in its tables of steps, which are those of one byte.
@@ -600,10 +600,10 @@ fn a_photograph_that_lost_the_front_of_its_header_comes_back_as_it_was() {
             };
             assert!(graft.is_own);
             assert_eq!(graft.dimensions, (1024, 768));
-            let by = graft.lent.by.expect("a place on the medium").get();
+            let by = graft.lent.donor.expect("a place on the medium").get();
             let first = usize::try_from(by).expect("inside the disk");
             assert!((40 * BLOCK..42 * BLOCK).contains(&first), "{by}");
-            assert_eq!(graft.lent.header[2..6], disk[first..first + 4]);
+            assert_eq!(graft.lent.bytes[2..6], disk[first..first + 4]);
             assert_eq!(graft.rest.unit, 0);
 
             let made = file_of(&disk, graft);

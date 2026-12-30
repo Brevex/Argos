@@ -416,7 +416,7 @@ impl<V: Read + Seek> Validator<'_, V> {
         let is_recovered = self.whole.contains(&start);
         let before = self.found.len();
         if !is_recovered {
-            let known = self.damage.first_in(start.get());
+            let known = self.damage.next_covered(start.get());
             let (view, scratch) = (&mut self.view, &mut self.scratch);
             let (verdict, readable) = judge(format, view, start, limit, known, scratch);
             match verdict {

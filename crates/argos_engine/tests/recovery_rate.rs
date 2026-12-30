@@ -141,7 +141,7 @@ impl Planted {
         let places: Option<Vec<usize>> = extents.map(|&extent| self.place_of(extent)).collect();
         places.is_some_and(|places| {
             let is_run = self.image[places[0]..].starts_with(bytes);
-            is_run || !found.rests.is_empty() && places.is_sorted()
+            is_run || !found.resume_points.is_empty() && places.is_sorted()
         })
     }
 }
@@ -229,11 +229,11 @@ fn measure(pattern: &Pattern) -> Measured {
         let read = disk.read_extents(extents);
         let mut owners = photographs.iter();
         let owner = owners.position(|photograph| photograph.holds(finding, &read));
-        let is_sound = if finding.rests.is_empty() {
+        let is_sound = if finding.resume_points.is_empty() {
             read == *bytes
         } else {
-            let lent = finding.lent.as_ref().map(|lent| &*lent.header);
-            let made = compose(lent, &read, extents, &finding.rests, scratch);
+            let lent = finding.donated_header.as_ref().map(|lent| &*lent.bytes);
+            let made = compose(lent, &read, extents, &finding.resume_points, scratch);
             made.is_some_and(|made| made.bytes == *bytes)
         };
         let Some(owner) = owner.filter(|_| is_sound) else {
@@ -256,8 +256,8 @@ fn measure(pattern: &Pattern) -> Measured {
         left += piece.len;
         let (mut at, end) = (piece.start.get(), piece.end_saturating().get());
         while at < end {
-            let from = shown.first_in(at).min(end);
-            at = shown.first_out(from).min(end);
+            let from = shown.next_covered(at).min(end);
+            at = shown.next_uncovered(from).min(end);
             seen += at - from;
         }
     }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    LostFile, Rest, Stage, Timestamps,
+    LostFile, ResumePoint, Stage, Timestamps,
 };
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::manifest::{Ceiling, Coverage, Manifest};
@@ -218,14 +218,14 @@ fn the_file_that_an_artifact_probably_was_is_told_from_the_one_it_is() {
 fn a_photograph_with_a_gap_is_recorded_with_all_it_takes_to_make_it_again() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut store = store_in(dir.path());
-    let rest = Rest {
+    let rest = ResumePoint {
         extent: 1,
         unit: 700,
         skipped_bits: 3,
         dc_values: [12, -5, 0, 0],
     };
     let parts = Finding {
-        rests: [rest].into(),
+        resume_points: [rest].into(),
         ..finding(&[(1234, 2), (9000, 1)])
     };
     let made = Artifact {

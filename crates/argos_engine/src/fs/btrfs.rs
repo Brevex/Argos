@@ -885,9 +885,9 @@ impl Btrfs {
         let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
         for place in self.places(chunk, chunk.address) {
             let until = place.saturating_add(chunk.len).min(medium_len);
-            let mut from = swept.first_out(place);
+            let mut from = swept.next_uncovered(place);
             while from < until {
-                let end = swept.first_in(from).min(until);
+                let end = swept.next_covered(from).min(until);
                 read_pieces(src, &[from], end - from, self.node_len(), |skip, piece| {
                     let nodes = piece.chunks_exact(self.node_len());
                     for (index, raw) in (0_u64..).zip(nodes) {
@@ -898,8 +898,8 @@ impl Btrfs {
                     }
                     true
                 });
-                swept.add(from..end);
-                from = swept.first_out(end);
+                swept.insert(from..end);
+                from = swept.next_uncovered(end);
             }
         }
     }
@@ -1027,7 +1027,7 @@ impl Btrfs {
                     return;
                 }
             }
-            in_use.add(block.place);
+            in_use.insert(block.place);
             if is_leaf && block.tree == EXTENT_TREE && is_todays {
                 extents.push(block.place.start);
             }
@@ -1039,7 +1039,7 @@ impl Btrfs {
             }
         }
         let elsewhere = self.own(blocks, 0..=u64::MAX);
-        let elsewhere = elsewhere.filter(|at| !swept.has(at.get()));
+        let elsewhere = elsewhere.filter(|at| !swept.contains(at.get()));
         self.read(src, elsewhere, &mut visit);
         if read.len() >= MAX_HELD || todays.files.len() >= MAX_HELD {
             return Files::default();
@@ -1058,7 +1058,7 @@ impl Btrfs {
                 !todays.has(leaf.tree, number, inode.map(|inode| inode.made))
             });
             if !holds_content {
-                in_use.add(leaf.place);
+                in_use.insert(leaf.place);
             }
         });
         let (deleted, theirs) = deleted.into_files(&mut folders);

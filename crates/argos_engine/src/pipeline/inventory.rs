@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::SystemTime;
 
-use crate::finding::{Capture, Finding, Format, LostFile, Timestamps, days_to, unix_seconds};
+use crate::finding::{
+    Capture, Finding, Format, LostFile, Timestamps, days_since_epoch, unix_seconds,
+};
 use crate::fs::{KnownFile, is_picture};
 
 /// Most files that are noted, and most of those that are there today
@@ -183,7 +185,7 @@ fn calendar_seconds(text: &str) -> Option<i64> {
     let mut parts = parts.filter(|part| !part.is_empty());
     // In sixteen bits nothing below can overflow (`A-UNTRUSTED-ONDISK`).
     let mut next = || parts.next()?.parse::<u16>().ok();
-    let days = days_to(next()?, next()?, next()?)?;
+    let days = days_since_epoch(next()?, next()?, next()?)?;
     let [hours, minutes, seconds] = [next()?, next()?, next()?].map(i64::from);
     let days = i64::try_from(days).ok()?;
     Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
@@ -230,7 +232,7 @@ mod tests {
 
     use super::{Inventory, MAX_NOTED};
     use crate::finding::{
-        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, Rest, Stage, Timestamps,
+        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, ResumePoint, Stage, Timestamps,
     };
     use crate::fs::KnownFile;
 
@@ -404,7 +406,7 @@ mod tests {
             inventory.note(&written("beach.jpg", 900));
             let parts = [(4_096, 300), end];
             let extents = parts.map(|(at, len)| ByteRange::new(ByteOffset::new(at), len));
-            let rest = Rest {
+            let rest = ResumePoint {
                 extent: 1,
                 unit: 70,
                 skipped_bits: 0,
@@ -412,7 +414,7 @@ mod tests {
             };
             let finding = Finding {
                 declared_size,
-                rests: Box::new([rest]),
+                resume_points: Box::new([rest]),
                 ..Finding::new(
                     Format::Jpeg,
                     Stage::Reassembly,

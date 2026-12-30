@@ -615,7 +615,9 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
 
         let photograph = self.photograph;
         let own = self.starts.iter().copied().filter(|start| *start > at);
-        let until = own.chain([self.taken.first_in(at), self.medium_len]).min();
+        let until = own
+            .chain([self.taken.next_covered(at), self.medium_len])
+            .min();
         let until = until.unwrap_or(at);
         // What is left of the piece before, whose last unit goes across.
         let tail = mark.at.saturating_sub(mark.place.at());
@@ -1305,7 +1307,11 @@ impl<R: Read + Seek> Search<'_, R> {
             before,
             mark.at,
             photograph.grids.own(),
-            |at| self.ground.taken.has(at) || own.has(at) || self.refused.contains(&(piece, at)),
+            |at| {
+                self.ground.taken.contains(at)
+                    || own.contains(at)
+                    || self.refused.contains(&(piece, at))
+            },
         );
         let more = self.ground.strands.places(photograph.grids.own()) / ONE_MORE_IN;
         places.truncate((TRIED_PLACES + more).min(MOST_TRIED_PLACES));

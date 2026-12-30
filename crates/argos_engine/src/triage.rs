@@ -28,7 +28,7 @@ use std::str::FromStr;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{Capture, Digest, PixelImage, display_as_serialized, over_white};
+use crate::finding::{Capture, Digest, PixelImage, composite_over_white, display_as_serialized};
 
 /// What triage concluded an image most likely is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -394,7 +394,7 @@ pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
         while x < width {
             let cell_x = x * GRID / width;
             let px = &row[x * PixelImage::BYTES_PER_PIXEL..][..PixelImage::BYTES_PER_PIXEL];
-            let shown = over_white([px[0], px[1], px[2], px[3]]);
+            let shown = composite_over_white([px[0], px[1], px[2], px[3]]);
             let cell = cell_y * GRID + cell_x;
             sums[cell] += u64::from(luma_of(&shown));
             counts[cell] += 1;

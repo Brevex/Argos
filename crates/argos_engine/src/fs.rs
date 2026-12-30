@@ -530,7 +530,7 @@ fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
     for extent in extents {
         let left = medium_len.saturating_sub(extent.start.get());
         let held = ByteRange::new(extent.start, extent.len.min(left));
-        if !claimed.add(held) {
+        if !claimed.insert(held) {
             break;
         }
         kept.push(held);

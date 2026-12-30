@@ -481,7 +481,7 @@ impl Ext4 {
         let first = self.volume_offset.get() + self.first_block() * self.block_bytes;
 
         let mut marked = Spans::default();
-        let mut at = places.first_in(first);
+        let mut at = places.next_covered(first);
         while at < medium_len {
             let group = (at - first) / group_bytes;
             if group >= MAX_GROUPS {
@@ -490,17 +490,17 @@ impl Ext4 {
             let start = first + group * group_bytes;
             let place = |block| journal.today(block, |block| self.block_at(block));
             if let Some(bitmap) = self.block_bitmap(src, group, place) {
-                marked.add_marked(start, self.block_bytes, &bitmap);
+                marked.insert_bitmap(start, self.block_bytes, &bitmap);
             }
-            at = places.first_in(start + group_bytes);
+            at = places.next_covered(start + group_bytes);
         }
 
         let unwritten = tables.iter().filter_map(|table| self.unwritten(table));
         let unwritten: Spans = unwritten.collect();
         let mut in_use = Spans::default();
         for run in marked.runs() {
-            for written in unwritten.outside(run) {
-                in_use.add(written);
+            for written in unwritten.gaps_in(run) {
+                in_use.insert(written);
             }
         }
         in_use

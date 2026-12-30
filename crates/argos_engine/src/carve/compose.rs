@@ -17,7 +17,7 @@ use super::join::MAX_UNITS;
 use super::raster::Raster;
 use super::reassemble::Cost;
 use super::{SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
-use crate::finding::{ByteOffset, ByteRange, Format, Rest};
+use crate::finding::{ByteOffset, ByteRange, Format, ResumePoint};
 
 /// A photograph with grey where some of it is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub fn compose(
     lent: Option<&[u8]>,
     data: &[u8],
     extents: &[ByteRange],
-    rests: &[Rest],
+    rests: &[ResumePoint],
     scratch: &mut Scratch,
 ) -> Option<Composed> {
     let own = lent.unwrap_or(data);
@@ -104,7 +104,7 @@ pub fn compose(
                     missing.push(last.unit()..rest.unit);
                 }
                 file.fill(&header, &last, rest.unit, rest.dc_values)?;
-                let Rest {
+                let ResumePoint {
                     skipped_bits: skipped,
                     unit,
                     dc_values,

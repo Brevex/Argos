@@ -325,7 +325,7 @@ impl Strands {
             }
         }
         let strays = runs.into_iter().flat_map(|run| {
-            taken.outside(run.range.clone()).map(move |free| Stray {
+            taken.gaps_in(run.range.clone()).map(move |free| Stray {
                 range: ByteRange::new(ByteOffset::new(free.start), free.end - free.start),
                 units: run.units,
                 is_end: run.is_end && free.end == run.range.end,

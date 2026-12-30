@@ -37,7 +37,7 @@ use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Grids, Limi
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
-use argos_engine::finding::{ByteOffset, ByteRange, Format, Rest, Spans};
+use argos_engine::finding::{ByteOffset, ByteRange, Format, ResumePoint, Spans};
 use argos_engine::fixture::volumes::{
     self, ApfsContainer, BtrfsVolume, Ext4Volume, FatVolume, FilePlan, NtfsLayout, NtfsRecord,
     NtfsVolume,
@@ -397,7 +397,7 @@ fn read_fat(medium: &[u8]) {
         check_files(&files, medium);
         for file in files.deleted.iter().chain(&files.existing) {
             let mut seen = Spans::default();
-            let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.add(extent);
+            let is_new = |&extent: &ByteRange| !seen.overlaps(extent) && seen.insert(extent);
             assert!(
                 file.extents.iter().all(is_new),
                 "a cluster twice in one file"
@@ -1019,25 +1019,25 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     let extents: Vec<ByteRange> = own.chain(parts.iter().map(|part| part.range)).collect();
     check_once(&extents, medium);
     let data = bytes_in(&extents, medium);
-    let rests: Vec<Rest> = parts.iter().map(|part| part.rest).collect();
+    let rests: Vec<ResumePoint> = parts.iter().map(|part| part.rest).collect();
     let is_one = is_image_of(None, &data, &extents, &rests);
     assert!(is_one, "{rebuilt:?} is no photograph");
 
     // The same as somebody could have written it into a manifest.
     let (&rest, before) = rests.split_last().expect("a part");
     let units = [0, 1, rest.unit - 1, rest.unit + 1, u32::MAX];
-    let units = units.map(|unit| Rest { unit, ..rest });
+    let units = units.map(|unit| ResumePoint { unit, ..rest });
     let skipped = (0..=9).chain([u8::MAX]);
-    let skipped = skipped.map(|skipped_bits| Rest {
+    let skipped = skipped.map(|skipped_bits| ResumePoint {
         skipped_bits,
         ..rest
     });
     let values = [i32::MIN, -2048, 2047, i32::MAX];
-    let values = values.map(|value| Rest {
+    let values = values.map(|value| ResumePoint {
         dc_values: [value; 4],
         ..rest
     });
-    let extent = [0, 2, 3, u32::MAX].map(|extent| Rest { extent, ..rest });
+    let extent = [0, 2, 3, u32::MAX].map(|extent| ResumePoint { extent, ..rest });
     let changed = units.into_iter().chain(skipped).chain(values).chain(extent);
     for rest in changed {
         is_image_of(None, &data, &extents, &[before, &[rest]].concat());
@@ -1052,7 +1052,12 @@ fn read_around_gaps(medium: &[u8]) {
 /// Whether `extents`, which hold `data`, can be one photograph that goes on with
 /// `rests` behind what is gone, when its header is the first of them or was `lent`. What is
 /// made of them is a whole image then.
-fn is_image_of(lent: Option<&[u8]>, data: &[u8], extents: &[ByteRange], rests: &[Rest]) -> bool {
+fn is_image_of(
+    lent: Option<&[u8]>,
+    data: &[u8],
+    extents: &[ByteRange],
+    rests: &[ResumePoint],
+) -> bool {
     let scratch = &mut Scratch::new();
     let Some(made) = compose(lent, data, extents, rests, scratch) else {
         return false;
@@ -1125,7 +1130,7 @@ fn show_pieces(medium: &[u8]) -> usize {
             for graft in &grafts {
                 let extents = [graft.range];
                 let data = bytes_in(&extents, medium);
-                let lent = Some(&*graft.lent.header);
+                let lent = Some(&*graft.lent.bytes);
                 assert!(
                     is_image_of(lent, &data, &extents, &[graft.rest]),
                     "{graft:?}"
@@ -1179,10 +1184,14 @@ fn read_everything(medium: &[u8]) {
         .start(source.expect("a medium"), &mut sink, &Discard)
         .expect("a scan that ends");
     for artifact in sink.artifacts() {
-        let (extents, rests) = (&artifact.finding.extents, &artifact.finding.rests);
+        let (extents, rests) = (&artifact.finding.extents, &artifact.finding.resume_points);
         let mut held = bytes_in(extents, medium);
         if !rests.is_empty() {
-            let lent = artifact.finding.lent.as_ref().map(|lent| &*lent.header);
+            let lent = artifact
+                .finding
+                .donated_header
+                .as_ref()
+                .map(|lent| &*lent.bytes);
             let made = compose(lent, &held, extents, rests, &mut Scratch::new());
             held = made.expect("the parts of one image").bytes;
         }

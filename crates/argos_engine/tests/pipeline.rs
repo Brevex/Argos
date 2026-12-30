@@ -2263,7 +2263,7 @@ fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
         let left = report.leftovers.expect("a medium was swept");
         left.into_iter().collect::<Spans>()
     };
-    let has = |left: &Spans, at: usize| left.has((at + BLOCK) as u64);
+    let has = |left: &Spans, at: usize| left.contains((at + BLOCK) as u64);
 
     let searched = scan_for(Stages::default());
     assert!(
@@ -2304,7 +2304,7 @@ fn a_photograph_that_may_go_on_at_two_places_says_so() {
     let doubtful = of_photograph(scan(&disk().into_bytes()).0);
     assert_eq!(doubtful.finding.confidence, Confidence::PartialOrThumbnail);
     assert!(doubtful.bytes == torn[..half], "only its first piece");
-    let mut places = doubtful.finding.may_go_on_at.expect("two places");
+    let mut places = doubtful.finding.possible_continuations.expect("two places");
     places.sort_unstable();
     assert_eq!(places, [one, two].map(|at| ByteOffset::new(at as u64)));
 
@@ -2313,7 +2313,7 @@ fn a_photograph_that_may_go_on_at_two_places_says_so() {
     let settled = of_photograph(scan(&whole).0);
     assert_eq!(settled.finding.confidence, Confidence::Reassembled);
     assert!(settled.bytes == torn, "all of it");
-    assert_eq!(settled.finding.may_go_on_at, None);
+    assert_eq!(settled.finding.possible_continuations, None);
 }
 
 /// Windows moves the table to defragment it, and leaves the records where they
@@ -3019,7 +3019,7 @@ fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
         }
         let damaged: Spans = report.unreadable.iter().copied().collect();
         for sector in bad.iter().flat_map(|run| run.clone().step_by(512)) {
-            assert!(damaged.has(sector), "{case}: sector at {sector}");
+            assert!(damaged.contains(sector), "{case}: sector at {sector}");
         }
         // At the most one for each span of a range, and in each chunk one for that, two for
         // the ends of the range, and one more for each time that it is twice as long.
@@ -3290,7 +3290,7 @@ fn a_sector_that_stops_reading_after_the_sweep_costs_little_more_than_it_held() 
         let report = session.start(medium, &mut sink, &validation).expect("scan");
 
         let recorded: Spans = report.unreadable.iter().copied().collect();
-        assert!(recorded.has(known as u64) && !recorded.has(bad as u64));
+        assert!(recorded.contains(known as u64) && !recorded.contains(bad as u64));
         let [found] = sink.artifacts() else {
             panic!("{} artifacts and not one", sink.artifacts().len());
         };
@@ -4609,7 +4609,7 @@ fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
         let extents = sink.artifacts().iter();
         let extents = extents.flat_map(|artifact| &*artifact.finding.extents);
         let reported: Spans = extents.copied().collect();
-        let end = reported.first_out(whole.start);
+        let end = reported.next_uncovered(whole.start);
         assert!(end >= whole.end, "step {step}: {end} of {whole:?}");
         let mut images = sink.artifacts().iter();
         let found = images.find(|artifact| artifact.bytes == turns.glued);
@@ -4660,7 +4660,13 @@ fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
         &disk[usize::try_from(start).expect("a start")..usize::try_from(end).expect("an end")]
     });
     let (data, scratch) = (data.concat(), &mut Scratch::new());
-    let made = compose(None, &data, &finding.extents, &finding.rests, scratch);
+    let made = compose(
+        None,
+        &data,
+        &finding.extents,
+        &finding.resume_points,
+        scratch,
+    );
     let made = made.expect("a photograph").bytes;
     assert!(made == rebuilt.bytes, "the file is made of something else");
     let (src, len) = (&mut Cursor::new(&rebuilt.bytes), rebuilt.bytes.len() as u64);
@@ -4696,7 +4702,7 @@ fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
     let finding = &rebuilt.finding;
     assert_eq!(finding.confidence, Confidence::Rebuilt);
     assert_eq!((report.coverage.rebuilt, report.coverage.grafted), (1, 0));
-    let parts = finding.rests.iter().map(|rest| rest.extent);
+    let parts = finding.resume_points.iter().map(|rest| rest.extent);
     assert_eq!(parts.collect::<Vec<_>>(), [1, 2, 3], "{finding:?}");
 
     let [first, second, third] = &holes;
@@ -4721,7 +4727,13 @@ fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
         data.extend_from_slice(&disk[at + start..at + end]);
     }
     let scratch = &mut Scratch::new();
-    let made = compose(None, &data, &finding.extents, &finding.rests, scratch);
+    let made = compose(
+        None,
+        &data,
+        &finding.extents,
+        &finding.resume_points,
+        scratch,
+    );
     let is_same = made.expect("a photograph").bytes == rebuilt.bytes;
     assert!(is_same, "the parts make another file: {finding:?}");
 }
@@ -4790,12 +4802,12 @@ fn a_photograph_whose_beginning_is_gone_is_shown_with_the_header_of_another() {
         let (finding, start) = (&piece.finding, start_of(piece));
         let end = start + usize::try_from(finding.length()).expect("a length");
         assert!(end <= at + left && (end - start) * 10 >= left * 9);
-        let lent = finding.lent.as_ref().expect("a header");
-        assert_eq!(lent.by.map(ByteOffset::get), by);
+        let lent = finding.donated_header.as_ref().expect("a header");
+        assert_eq!(lent.donor.map(ByteOffset::get), by);
         assert_eq!((finding.stage, &finding.name), (Stage::Reassembly, &None));
 
-        let (header, scratch) = (Some(&*lent.header), &mut Scratch::new());
-        let (extents, rests) = (&finding.extents, &finding.rests);
+        let (header, scratch) = (Some(&*lent.bytes), &mut Scratch::new());
+        let (extents, rests) = (&finding.extents, &finding.resume_points);
         let made = compose(header, &disk[start..end], extents, rests, scratch);
         assert!(made.expect("a picture").bytes == piece.bytes, "{at}");
         let (src, len) = (&mut Cursor::new(&piece.bytes), piece.bytes.len() as u64);
@@ -4835,8 +4847,8 @@ fn a_photograph_that_is_given_lends_its_header() {
     };
     assert_eq!(report.coverage.grafted, 1);
     assert_eq!(piece.finding.confidence, Confidence::Grafted);
-    let header = piece.finding.lent.as_ref().expect("a header");
-    assert_eq!(header.by, None, "it is not on the medium");
+    let header = piece.finding.donated_header.as_ref().expect("a header");
+    assert_eq!(header.donor, None, "it is not on the medium");
     let held = (lost.len() - 5 * BLOCK) as u64;
     assert!(piece.finding.length() * 10 >= held * 9);
 }

@@ -81,7 +81,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let report = &mut self.report;
         let mut broken = earlier.fragmentation;
         let all = broken.len();
-        broken.retain(|broken| !self.in_use.has(broken.header.get()));
+        broken.retain(|broken| !self.in_use.contains(broken.header.get()));
         report.coverage.reassembly_skipped_known = (all - broken.len()) as u64;
         report.fragmentation = broken;
         report.unreadable = earlier.unreadable;
@@ -104,7 +104,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let taken = self.taken(&broken);
         let open = broken.iter().copied();
         let open: Vec<_> = open
-            .filter(|broken| !taken.has(broken.header.get()))
+            .filter(|broken| !taken.contains(broken.header.get()))
             .collect();
         self.report.coverage.reassembly_skipped_known += (broken.len() - open.len()) as u64;
         self.report.fragmentation.clone_from(&open);
@@ -147,7 +147,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let whole = found.whole.iter().flat_map(|image| &image.extents);
             let whole: Spans = whole.chain(as_they_lie).copied().collect();
             if let Some(left) = &mut self.report.leftovers {
-                let runs = left.iter().flat_map(|&run| whole.outside(run));
+                let runs = left.iter().flat_map(|&run| whole.gaps_in(run));
                 *left = runs.map(range_of).collect();
             }
             self.findings.extend(found.whole);
@@ -257,8 +257,8 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// (`A-PROVENANCE`).
     fn taken(&self, broken: &[Broken]) -> Spans {
         let mut taken = self.in_use.clone();
-        taken.add(0..self.range.start.get());
-        taken.add(self.range.end_saturating().get()..u64::MAX);
+        taken.insert(0..self.range.start.get());
+        taken.insert(self.range.end_saturating().get()..u64::MAX);
         taken.extend(self.report.unreadable.iter().copied());
         let images = self.findings.iter();
         let images = images.map(|image| (image.confidence, &*image.extents));
@@ -577,13 +577,13 @@ impl Region {
             |len: u64, most: usize| usize::try_from(len).map_or(most, |len| len.min(most));
         let (mut at, mut rest) = (start, bytes.as_mut_slice());
         while !rest.is_empty() {
-            let reads = bounded(damage.first_in(at) - at, READ_BYTES.min(rest.len()));
+            let reads = bounded(damage.next_covered(at) - at, READ_BYTES.min(rest.len()));
             let (piece, behind) = rest.split_at_mut(reads);
             if read_exact_at(view, at, piece).is_err() {
                 piece.fill(0);
             }
             at = at.saturating_add(reads as u64);
-            let damaged = bounded(damage.first_out(at) - at, behind.len());
+            let damaged = bounded(damage.next_uncovered(at) - at, behind.len());
             rest = &mut behind[damaged..];
             at = at.saturating_add(damaged as u64);
         }

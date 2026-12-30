@@ -10,7 +10,7 @@
 use std::mem;
 
 use super::jpeg;
-use crate::finding::{ByteOffset, ByteRange, join_runs, push_joined};
+use crate::finding::{ByteOffset, ByteRange, push_coalescing, sort_and_coalesce};
 
 /// Bytes per block: 4 KiB is the smallest cluster in ordinary use, so a
 /// fragment begins and ends on a multiple of it.
@@ -82,7 +82,7 @@ impl Surface {
                 continue;
             };
             if runs.len() < Self::MAX_RUNS {
-                push_joined(runs, at, BLOCK_BYTES as u64);
+                push_coalescing(runs, at, BLOCK_BYTES as u64);
             } else {
                 self.unlisted += unlisted;
             }
@@ -101,7 +101,7 @@ impl Surface {
     /// settles which blocks are a smooth part of a picture.
     pub fn normalize(&mut self) {
         for runs in [&mut self.blank, &mut self.jpeg, &mut self.smooth] {
-            join_runs(runs);
+            sort_and_coalesce(runs);
         }
         let mut beside = Vec::new();
         for run in mem::take(&mut self.smooth) {
@@ -121,7 +121,7 @@ impl Surface {
             }
         }
         self.jpeg.extend(beside);
-        join_runs(&mut self.jpeg);
+        sort_and_coalesce(&mut self.jpeg);
     }
 }
 

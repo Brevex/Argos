@@ -35,7 +35,7 @@ use super::raster::Raster;
 use super::reassemble::{Assembled, Cost, Grids};
 use super::strands::Stray;
 use super::{Bytes, Scratch, Verdict, jpeg};
-use crate::finding::{ByteOffset, ByteRange, Lent, MediumError, Rest, Spans};
+use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is
 /// read (`A-BOUNDED-ALLOC`). Those of a camera have less than one kilobyte.
@@ -350,9 +350,9 @@ pub struct Graft {
     /// Its bytes on the medium.
     pub range: ByteRange,
     /// The header that it is read with.
-    pub lent: Lent,
+    pub lent: DonatedHeader,
     /// How the picture begins with it.
-    pub rest: Rest,
+    pub rest: ResumePoint,
     /// Pixel columns and rows of the picture.
     pub dimensions: (u32, u32),
     /// Whether the header is what is left of its own. Then the picture is that of the
@@ -557,11 +557,11 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let own = Graft {
             range: ByteRange::new(ByteOffset::new(front.data_at), bytes.len() as u64),
             dimensions: header.dimensions(),
-            lent: Lent {
-                header: front.header.as_slice().into(),
-                by: Some(ByteOffset::new(front.at)),
+            lent: DonatedHeader {
+                bytes: front.header.as_slice().into(),
+                donor: Some(ByteOffset::new(front.at)),
             },
-            rest: Rest {
+            rest: ResumePoint {
                 extent: 0,
                 unit: 0,
                 skipped_bits: 0,
@@ -813,14 +813,14 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let bytes = piece.bytes.get(at..)?;
         let graft = Graft {
             range: ByteRange::new(ByteOffset::new(piece.begins_at()?), bytes.len() as u64),
-            lent: Lent {
-                header: drawn.lender.sized(width, height)?,
-                by: match drawn.lender.origin {
+            lent: DonatedHeader {
+                bytes: drawn.lender.sized(width, height)?,
+                donor: match drawn.lender.origin {
                     Origin::Medium(start) => Some(start),
                     Origin::Given | Origin::Typical => None,
                 },
             },
-            rest: Rest {
+            rest: ResumePoint {
                 extent: 0,
                 unit: u32::try_from(first).ok()?,
                 skipped_bits,
@@ -837,7 +837,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let Graft {
             range, lent, rest, ..
         } = graft;
-        let composed = compose(Some(&lent.header), bytes, &[*range], &[*rest], self.scratch);
+        let composed = compose(Some(&lent.bytes), bytes, &[*range], &[*rest], self.scratch);
         composed.is_some_and(|composed| composed.is_image(self.scratch, &mut self.cost))
     }
 }

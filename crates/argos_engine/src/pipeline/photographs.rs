@@ -45,7 +45,8 @@ use crate::carve::rebuild::{self, Rebuilt};
 use crate::carve::strands::{Endings, Strands, Stray};
 use crate::carve::{MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
-    ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, clears_floor,
+    ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
+    meets_min_long_side,
 };
 use crate::fs::Volume;
 
@@ -201,7 +202,7 @@ pub(super) fn put_together<V: Read + Seek + Send>(
     outcome.parts = parts_of(wanted, taken);
     // Whoever turned out to have the bytes of one has them.
     let mut grafts = mem::take(&mut outcome.grafts);
-    grafts.retain(|graft| graft.extents.iter().all(|&extent| taken.add(extent)));
+    grafts.retain(|graft| graft.extents.iter().all(|&extent| taken.insert(extent)));
     outcome.grafts = grafts;
     outcome
 }
@@ -217,7 +218,7 @@ pub(super) fn torn<V: Read + Seek>(
 ) -> Option<Broken> {
     let (grids, end) = (grids(volumes, image.start), image.end_saturating().get());
     let photograph = Photograph::read(view, image.start, end, grids, scratch).ok()??;
-    if !clears_floor(Some(photograph.header().dimensions()), floor) {
+    if !meets_min_long_side(Some(photograph.header().dimensions()), floor) {
         return None;
     }
     join::torn(view, &photograph, end, scratch)
@@ -458,8 +459,8 @@ fn show<V: Read + Seek + Send>(
                 Confidence::Grafted
             };
             Finding {
-                rests: Box::new([graft.rest]),
-                lent: Some(graft.lent),
+                resume_points: Box::new([graft.rest]),
+                donated_header: Some(graft.lent),
                 ..Finding::new(Format::Jpeg, Stage::Reassembly, confidence, [graft.range])
             }
         }));
@@ -602,7 +603,7 @@ impl Wanted {
         } = &self.path;
         let mut places = undecided.iter().flatten();
         let has_changed = extents.iter().any(|&extent| new.overlaps(extent))
-            || places.any(|place| new.has(place.get()));
+            || places.any(|place| new.contains(place.get()));
         !self.is_settled && has_changed
     }
 }
@@ -677,15 +678,15 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
             for part in parts {
                 let extent = u32::try_from(extents.len()).unwrap_or(u32::MAX);
                 extents.push(part.range);
-                rests.push(Rest {
+                rests.push(ResumePoint {
                     extent,
                     ..part.rest
                 });
             }
         }
         parts.push(Finding {
-            may_go_on_at: path.undecided,
-            rests: rests.into(),
+            possible_continuations: path.undecided,
+            resume_points: rests.into(),
             ..Finding::new(Format::Jpeg, stage, confidence, extents)
         });
     }
@@ -712,7 +713,7 @@ fn free_of(extents: &[ByteRange], header_len: u64, taken: &Spans) -> Vec<ByteRan
         let len = first.len.saturating_sub(header_len);
         *first = ByteRange::new(ByteOffset::new(start), len);
     }
-    let mut free = taken.before(&data);
+    let mut free = taken.uncovered_prefix(&data);
     if let Some(first) = free.first_mut() {
         *first = ByteRange::new(extents[0].start, first.len + header_len);
     }
@@ -755,7 +756,7 @@ fn read_index<V: Read + Seek + Send>(
     let memory = |strands: &[Strands]| strands.iter().map(Strands::memory).sum::<usize>();
     let counter = setting.counter;
     let left = setting.leftovers.iter();
-    let stretches = stretches(left.flat_map(|&run| taken.outside(run)));
+    let stretches = stretches(left.flat_map(|&run| taken.gaps_in(run)));
     let mut index: Vec<Strands> = codings.iter().map(|_| Strands::default()).collect();
     let mut held = 0;
     let turn = Mutex::new(());
@@ -771,7 +772,7 @@ fn read_index<V: Read + Seek + Send>(
                     if counter.must_stop() || strands.memory() as u64 >= room {
                         break;
                     }
-                    let limit = taken.first_in(run.start).min(setting.end);
+                    let limit = taken.next_covered(run.start).min(setting.end);
                     let limit = limit.min(run.end.saturating_add(FOLLOWED_BYTES));
                     // What lies before a place that does not read is kept.
                     let _ = strands.read(view, header, run.clone(), limit, scratch);
@@ -852,7 +853,7 @@ pub(super) fn leftovers(surface: &Surface, taken: &Spans) -> Vec<ByteRange> {
         let next = surface.blank.get(next);
         next.is_some_and(|run| run.start.get() < gap.end)
     };
-    let free = surface.jpeg.iter().flat_map(|&run| taken.outside(run));
+    let free = surface.jpeg.iter().flat_map(|&run| taken.gaps_in(run));
     let mut runs: Vec<Range<u64>> = Vec::new();
     // What is left of a block that somebody has a part of is seldom a piece.
     for free in free.filter(|run| run.end - run.start >= BLOCK) {
@@ -869,7 +870,7 @@ pub(super) fn leftovers(surface: &Surface, taken: &Spans) -> Vec<ByteRange> {
         end = run.end.saturating_add(BLOCK);
         start..end
     });
-    runs.flat_map(|run| taken.outside(run))
+    runs.flat_map(|run| taken.gaps_in(run))
         .map(range_of)
         .collect()
 }
@@ -888,8 +889,8 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Beginning, NEAR_BYTES, Path, Rebuilt, Rest, STRETCH_BYTES, Wanted, free_of, leftovers,
-        most_first, parts_of, range_of, stretches,
+        Beginning, NEAR_BYTES, Path, Rebuilt, ResumePoint, STRETCH_BYTES, Wanted, free_of,
+        leftovers, most_first, parts_of, range_of, stretches,
     };
     use crate::carve::blocks::{BLOCK_BYTES, Surface};
     use crate::carve::rebuild::Part;
@@ -1039,7 +1040,7 @@ mod tests {
             (
                 part.extents.to_vec(),
                 part.stage,
-                part.may_go_on_at.is_some(),
+                part.possible_continuations.is_some(),
             )
         };
         let parts: Vec<_> = parts.iter().map(of).collect();
@@ -1077,7 +1078,7 @@ mod tests {
         let parts = |units, taken: &[Range<u64>]| {
             let part = |run: Range<u64>, unit, units| Part {
                 range: blocks(&[run])[0],
-                rest: Rest {
+                rest: ResumePoint {
                     extent: 0,
                     unit,
                     skipped_bits: 3,
@@ -1104,7 +1105,7 @@ mod tests {
         };
         assert_eq!(*part.extents, blocks(&[10..14, 20..22, 40..44, 60..70]));
         assert_eq!(part.confidence, Confidence::Rebuilt);
-        let rests = part.rests.iter();
+        let rests = part.resume_points.iter();
         let rests = rests.map(|rest| (rest.extent, rest.unit, rest.skipped_bits));
         assert_eq!(rests.collect::<Vec<_>>(), [(2, 600, 3), (3, 980, 3)]);
         assert_eq!(parts(19, &[]), []);
@@ -1114,7 +1115,7 @@ mod tests {
         };
         assert_eq!(*part.extents, blocks(&[10..14, 20..22]));
         assert_eq!(part.confidence, Confidence::PartialOrThumbnail);
-        assert_eq!(*part.rests, []);
+        assert_eq!(*part.resume_points, []);
     }
 
     #[test]

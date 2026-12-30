@@ -150,7 +150,7 @@ impl From<ByteRange> for Range<u64> {
 
 /// Adds the `len` bytes at `at` to `runs`, and to the last of them when they
 /// begin where that ends.
-pub(crate) fn push_joined(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
+pub(crate) fn push_coalescing(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
     match runs.last_mut() {
         Some(last) if last.end_saturating().get() == at => last.len += len,
         _ => runs.push(ByteRange::new(ByteOffset::new(at), len)),
@@ -158,7 +158,7 @@ pub(crate) fn push_joined(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
 }
 
 /// Puts `runs` in the order of the medium, and makes one of those that touch.
-pub(crate) fn join_runs(runs: &mut Vec<ByteRange>) {
+pub(crate) fn sort_and_coalesce(runs: &mut Vec<ByteRange>) {
     runs.sort_unstable();
     runs.dedup_by(|next, last| {
         let touch = next.start <= last.end_saturating();
@@ -187,7 +187,7 @@ impl Spans {
     const MAX_RUNS: usize = 1 << 22;
 
     /// Adds `run`, and says whether there was room and it held none of it.
-    pub fn add(&mut self, run: impl Into<Range<u64>>) -> bool {
+    pub fn insert(&mut self, run: impl Into<Range<u64>>) -> bool {
         let Range { mut start, mut end } = run.into();
         if start >= end || self.0.len() >= Self::MAX_RUNS {
             return false;
@@ -206,7 +206,7 @@ impl Spans {
 
     /// Adds what `bitmap` marks. Each of its bits stands for `unit` positions,
     /// from `first` on and the lowest of a byte first.
-    pub(crate) fn add_marked(&mut self, first: u64, unit: u64, bitmap: &[u8]) {
+    pub(crate) fn insert_bitmap(&mut self, first: u64, unit: u64, bitmap: &[u8]) {
         let bits = bitmap
             .iter()
             .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1 == 1));
@@ -215,12 +215,12 @@ impl Spans {
             if is_marked {
                 let start = first.saturating_add(index.saturating_mul(unit));
                 if run.end != start {
-                    self.add(mem::replace(&mut run, start..start));
+                    self.insert(mem::replace(&mut run, start..start));
                 }
                 run.end = start.saturating_add(unit);
             }
         }
-        self.add(run);
+        self.insert(run);
     }
 
     /// Adds what is in `other`.
@@ -229,17 +229,17 @@ impl Spans {
             *self = other;
         } else {
             for (start, end) in other.0 {
-                self.add(start..end);
+                self.insert(start..end);
             }
         }
     }
 
     /// `extents` up to the first byte that is in the set.
-    pub(crate) fn before(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
+    pub(crate) fn uncovered_prefix(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
         let mut free = Vec::with_capacity(extents.len());
         for &extent in extents {
             let Range { start, end } = extent.into();
-            let until = self.first_in(start).min(end);
+            let until = self.next_covered(start).min(end);
             if until > start {
                 free.push(ByteRange::new(extent.start, until - start));
             }
@@ -256,19 +256,19 @@ impl Spans {
     }
 
     /// The parts of `run` that are not in the set, in order.
-    pub(crate) fn outside(&self, run: impl Into<Range<u64>>) -> impl Iterator<Item = Range<u64>> {
+    pub(crate) fn gaps_in(&self, run: impl Into<Range<u64>>) -> impl Iterator<Item = Range<u64>> {
         let Range { start: mut at, end } = run.into();
         iter::from_fn(move || {
-            let from = self.first_out(at);
-            at = self.first_in(from).min(end);
+            let from = self.next_uncovered(at);
+            at = self.next_covered(from).min(end);
             (from < end).then_some(from..at)
         })
     }
 
     /// The first position from `from` on that is in the set.
     #[must_use]
-    pub fn first_in(&self, from: u64) -> u64 {
-        if self.has(from) {
+    pub fn next_covered(&self, from: u64) -> u64 {
+        if self.contains(from) {
             return from;
         }
         let next = self.0.range(from..).next();
@@ -277,29 +277,29 @@ impl Spans {
 
     /// The first position from `from` on that is not in the set.
     #[must_use]
-    pub fn first_out(&self, from: u64) -> u64 {
+    pub fn next_uncovered(&self, from: u64) -> u64 {
         let within = self.0.range(..=from).next_back();
         within.map_or(from, |(_, &end)| end.max(from))
     }
 
     /// Whether `at` is in the set.
     #[must_use]
-    pub fn has(&self, at: u64) -> bool {
-        self.first_out(at) != at
+    pub fn contains(&self, at: u64) -> bool {
+        self.next_uncovered(at) != at
     }
 
     /// Whether any position of `run` is in the set.
     #[must_use]
     pub fn overlaps(&self, run: impl Into<Range<u64>>) -> bool {
         let run = run.into();
-        self.first_in(run.start) < run.end
+        self.next_covered(run.start) < run.end
     }
 }
 
 impl Extend<ByteRange> for Spans {
     fn extend<I: IntoIterator<Item = ByteRange>>(&mut self, iter: I) {
         for run in iter {
-            self.add(run);
+            self.insert(run);
         }
     }
 }
@@ -512,7 +512,7 @@ pub fn unix_seconds(at: SystemTime) -> i64 {
 ///
 /// It is `days_from_civil` of Howard Hinnant's *chrono-Compatible Low-Level Date
 /// Algorithms*: a year begins in March, so that a leap day comes last.
-pub(crate) fn days_to(year: u16, month: u16, day: u16) -> Option<u64> {
+pub(crate) fn days_since_epoch(year: u16, month: u16, day: u16) -> Option<u64> {
     /// Days in 400 years, and those from the first of March of year 0 to 1970.
     const ERA: u64 = 146_097;
     const TO_1970: u64 = 719_468;
@@ -655,7 +655,7 @@ impl Capture {
 }
 
 /// One RGBA pixel over a white background, as file managers show it.
-pub(crate) fn over_white(pixel: [u8; 4]) -> [u8; 3] {
+pub(crate) fn composite_over_white(pixel: [u8; 4]) -> [u8; 3] {
     let [red, green, blue, alpha] = pixel.map(u32::from);
     [red, green, blue].map(|channel| {
         let shown = (channel * alpha + 255 * (255 - alpha)) / 255;
@@ -728,7 +728,7 @@ impl PixelImage {
 
     /// The rows that are not `missing`, as an image of their own. Of each run of
     /// those the first is given, and the one behind the last.
-    pub(crate) fn without(&self, missing: &[[u32; 2]]) -> Self {
+    pub(crate) fn without_rows(&self, missing: &[[u32; 2]]) -> Self {
         let rows = self
             .pixels
             .chunks_exact(self.width as usize * Self::BYTES_PER_PIXEL);
@@ -751,7 +751,7 @@ impl PixelImage {
 /// and that one is gone. So this says what no byte of the medium does, and with it
 /// anyone can make the file again from the extents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rest {
+pub struct ResumePoint {
     /// Which of the extents it begins with, counted from zero.
     pub extent: u32,
     /// The unit (MCU) of the picture that it begins with.
@@ -768,15 +768,15 @@ pub struct Rest {
 /// is that of the picture, and the steps between two levels can be others than where it
 /// comes from.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Lent {
+pub struct DonatedHeader {
     /// All that stands in front of the data.
-    pub header: Box<[u8]>,
+    pub bytes: Box<[u8]>,
     /// Where on the medium the image begins that it comes from, or what is left of the
     /// header of its own. `None` for one that comes from no image there.
-    pub by: Option<ByteOffset>,
+    pub donor: Option<ByteOffset>,
 }
 
-debug_redacting!(Lent { by } hides { header });
+debug_redacting!(DonatedHeader { donor } hides { bytes });
 
 /// One image located by some stage: these extents, in this order, are an image
 /// of this format, with this much evidence behind it.
@@ -811,19 +811,19 @@ pub struct Finding {
     pub parent: Option<ByteOffset>,
     /// Where a photograph that is not whole may go on, when it does at one of two
     /// places and nothing says at which. Neither is among the extents.
-    pub may_go_on_at: Option<[ByteOffset; 2]>,
+    pub possible_continuations: Option<[ByteOffset; 2]>,
     /// The parts of a photograph behind what is gone of it. The file is then not
     /// what the extents hold one behind the other, but what
     /// [`compose`](crate::carve::compose::compose) makes of them.
-    pub rests: Box<[Rest]>,
+    pub resume_points: Box<[ResumePoint]>,
     /// The header that the data is read with when its own is gone. Then all of the
-    /// extents are of [`Finding::rests`].
-    pub lent: Option<Lent>,
+    /// extents are of [`Finding::resume_points`].
+    pub donated_header: Option<DonatedHeader>,
 }
 
 debug_redacting!(Finding {
     format, stage, confidence, extents, declared_size, timestamps, source_object, parent,
-    may_go_on_at, rests, lent
+    possible_continuations, resume_points, donated_header
 } hides { name, folder });
 
 impl Finding {
@@ -846,9 +846,9 @@ impl Finding {
             folder: None,
             source_object: None,
             parent: None,
-            may_go_on_at: None,
-            rests: Box::default(),
-            lent: None,
+            possible_continuations: None,
+            resume_points: Box::default(),
+            donated_header: None,
         }
     }
 
@@ -872,7 +872,7 @@ impl Finding {
         if self.declared_size.is_some() {
             return self.declared_size;
         }
-        let gaps = self.rests.iter().map(|rest| {
+        let gaps = self.resume_points.iter().map(|rest| {
             let at = usize::try_from(rest.extent).ok()?;
             let before = self.extents.get(at.checked_sub(1)?)?;
             let behind = self.extents.get(at)?;
@@ -931,7 +931,7 @@ debug_redacting!(LostFile { size, timestamps, source_object } hides { name, fold
 
 /// Whether a picture of `pixels` is at least `floor` on its long side. One of
 /// unknown size is not known to be small and clears every floor.
-pub(crate) fn clears_floor(pixels: Option<(u32, u32)>, floor: u32) -> bool {
+pub(crate) fn meets_min_long_side(pixels: Option<(u32, u32)>, floor: u32) -> bool {
     pixels.is_none_or(|(width, height)| width.max(height) >= floor)
 }
 
@@ -941,7 +941,7 @@ pub struct Artifact<'a> {
     /// What was recovered, from where, and on what evidence.
     pub finding: &'a Finding,
     /// How many bytes it has: those of its extents, or for a photograph with
-    /// [`Finding::rests`] those of the file that was made of them.
+    /// [`Finding::resume_points`] those of the file that was made of them.
     pub length: u64,
     /// SHA-256 of the artifact's bytes, taken when they were read.
     pub sha256: Digest,
@@ -1006,7 +1006,9 @@ pub trait ArtifactSink {
 
 #[cfg(test)]
 mod tests {
-    use super::{ByteOffset, ByteRange, Spans, days_to, join_runs, push_joined};
+    use super::{
+        ByteOffset, ByteRange, Spans, days_since_epoch, push_coalescing, sort_and_coalesce,
+    };
 
     #[test]
     fn a_day_of_the_calendar_is_counted_from_1970() {
@@ -1019,7 +1021,7 @@ mod tests {
             for (month, length) in (1..).zip(lengths) {
                 for day in 1..=length {
                     assert_eq!(
-                        days_to(year, month, day),
+                        days_since_epoch(year, month, day),
                         Some(days),
                         "{year}-{month}-{day}"
                     );
@@ -1036,7 +1038,11 @@ mod tests {
             (2008, 1, 32),
         ];
         for (year, month, day) in none {
-            assert_eq!(days_to(year, month, day), None, "{year}-{month}-{day}");
+            assert_eq!(
+                days_since_epoch(year, month, day),
+                None,
+                "{year}-{month}-{day}"
+            );
         }
     }
 
@@ -1047,18 +1053,22 @@ mod tests {
         let is_new = [true, true, true, false, false, true];
         let mut spans = Spans::default();
         for (index, (start, end)) in runs.into_iter().enumerate() {
-            assert_eq!(spans.add(start..end), is_new[index], "{start}..{end}");
+            assert_eq!(spans.insert(start..end), is_new[index], "{start}..{end}");
         }
-        assert!(!spans.add(60..60), "nothing to add");
-        spans.add(70..80);
+        assert!(!spans.insert(60..60), "nothing to add");
+        spans.insert(70..80);
 
         let held = |at: &u64| (10..50).contains(at) || (70..80).contains(at);
         for at in 0..90 {
-            assert_eq!(spans.has(at), held(&at), "{at}");
+            assert_eq!(spans.contains(at), held(&at), "{at}");
             let next = (at..90).find(held).unwrap_or(u64::MAX);
-            assert_eq!(spans.first_in(at), next, "the next from {at} on");
+            assert_eq!(spans.next_covered(at), next, "the next from {at} on");
             let gap = (at..=90).find(|at| !held(at));
-            assert_eq!(Some(spans.first_out(at)), gap, "the next hole from {at} on");
+            assert_eq!(
+                Some(spans.next_uncovered(at)),
+                gap,
+                "the next hole from {at} on"
+            );
             for end in at + 1..90 {
                 assert_eq!(
                     spans.overlaps(at..end),
@@ -1070,7 +1080,7 @@ mod tests {
         assert_eq!(spans.0.len(), 2, "runs that touch are one");
 
         for (start, end) in [(0, 90), (15, 45), (45, 75), (5, 10), (50, 70), (7, 7)] {
-            let parts: Vec<u64> = spans.outside(start..end).flatten().collect();
+            let parts: Vec<u64> = spans.gaps_in(start..end).flatten().collect();
             let free: Vec<u64> = (start..end).filter(|at| !held(at)).collect();
             assert_eq!(parts, free, "{start}..{end}");
         }
@@ -1081,7 +1091,7 @@ mod tests {
         let set = |runs: &[(u64, u64)]| {
             let mut spans = Spans::default();
             for &(start, end) in runs {
-                spans.add(start..end);
+                spans.insert(start..end);
             }
             spans
         };
@@ -1100,11 +1110,11 @@ mod tests {
     fn runs_that_touch_or_overlap_become_one() {
         let run = |start, len| ByteRange::new(ByteOffset::new(start), len);
         let mut runs = vec![run(40, 10), run(0, 10), run(10, 5), run(42, 3), run(12, 8)];
-        join_runs(&mut runs);
+        sort_and_coalesce(&mut runs);
         assert_eq!(runs, [run(0, 20), run(40, 10)]);
 
-        push_joined(&mut runs, 50, 5);
-        push_joined(&mut runs, 60, 5);
+        push_coalescing(&mut runs, 50, 5);
+        push_coalescing(&mut runs, 60, 5);
         assert_eq!(runs, [run(0, 20), run(40, 15), run(60, 5)]);
     }
 
@@ -1128,7 +1138,11 @@ mod tests {
             (vec![(100, 1), (200, 10)], vec![]),
             (vec![(110, 10), (90, 10)], vec![(110, 10), (90, 10)]),
         ] {
-            assert_eq!(set.before(&file(&extents)), file(&before), "{extents:?}");
+            assert_eq!(
+                set.uncovered_prefix(&file(&extents)),
+                file(&before),
+                "{extents:?}"
+            );
         }
     }
 }

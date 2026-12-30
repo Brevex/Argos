@@ -29,7 +29,7 @@ use crate::ScanError;
 use crate::carve::blocks::Surface;
 use crate::carve::{self, Scratch, Verdict};
 use crate::finding::{
-    ArtifactSink, ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage,
+    ArtifactSink, ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     read_up_to,
 };
 use crate::manifest::Manifest;
@@ -295,7 +295,7 @@ impl<'a, V: Read + Seek> Cached<'a, V> {
         };
         let block = &mut self.blocks[index];
         block.start = start;
-        let sound = usize::try_from(self.damage.first_in(start) - start);
+        let sound = usize::try_from(self.damage.next_covered(start) - start);
         block
             .bytes
             .resize(CACHED_BYTES.min(sound.unwrap_or(CACHED_BYTES)), 0);
@@ -315,7 +315,7 @@ impl<V: Read + Seek> Read for Cached<'_, V> {
         if read == 0 {
             // The medium ends here, or what comes next lies behind damage, or in a
             // block that does not read. Some of that may.
-            let sound = usize::try_from(self.damage.first_in(self.at) - self.at);
+            let sound = usize::try_from(self.damage.next_covered(self.at) - self.at);
             let sound = buf.len().min(sound.unwrap_or(usize::MAX));
             if sound == 0 && !buf.is_empty() {
                 return Err(io::Error::other("these bytes did not read before"));
@@ -534,16 +534,22 @@ pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange])
     let mut dropped_unreadable = 0_u64;
     findings.retain_mut(|finding| {
         let (held, whole) = (finding.length(), finding.file_length());
-        finding.extents = unreadable.before(&finding.extents).into();
+        finding.extents = unreadable.uncovered_prefix(&finding.extents).into();
         if finding.length() < held {
             // What lies before the damage reads and is the beginning of the
             // picture. Nothing is padded, and the length the whole should have
             // states what is missing.
             dropped_unreadable += 1;
             let left = finding.extents.len();
-            let is_there = |rest: &&Rest| usize::try_from(rest.extent).is_ok_and(|at| at < left);
-            finding.rests = finding.rests.iter().filter(is_there).copied().collect();
-            if finding.rests.is_empty() {
+            let is_there =
+                |rest: &&ResumePoint| usize::try_from(rest.extent).is_ok_and(|at| at < left);
+            finding.resume_points = finding
+                .resume_points
+                .iter()
+                .filter(is_there)
+                .copied()
+                .collect();
+            if finding.resume_points.is_empty() {
                 finding.confidence = Confidence::PartialOrThumbnail;
             }
             finding.declared_size.get_or_insert(whole.unwrap_or(held));
@@ -693,7 +699,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, PROGRESS_INTERVAL_MS, consolidate};
-    use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage};
+    use crate::finding::{
+        ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
+    };
     use crate::fixture::Reads;
     use crate::session::{Control, ProgressSink, ScanEvent, Unit};
 
@@ -808,7 +816,7 @@ mod tests {
         let medium: Vec<u8> = (0..len).map(|at| at.to_le_bytes()[at % 3]).collect();
         let bad = 2 * CACHED_BYTES as u64 + 10;
         let mut damage = Spans::default();
-        damage.add(bad..bad + 512);
+        damage.insert(bad..bad + 512);
         let reads = Reads::new();
         let mut inner = reads.watching(Cursor::new(&medium));
         let mut view = Cached::new(&mut inner, &damage);
@@ -896,7 +904,7 @@ mod tests {
 
     /// A photograph with a gap in it, behind which it goes on with its second extent.
     fn rebuilt() -> Finding {
-        let rest = Rest {
+        let rest = ResumePoint {
             extent: 1,
             unit: 700,
             skipped_bits: 3,
@@ -904,7 +912,7 @@ mod tests {
         };
         Finding {
             stage: Stage::Reassembly,
-            rests: [rest].into(),
+            resume_points: [rest].into(),
             ..finding(Confidence::Rebuilt, &[(0, 100), (300, 50)])
         }
     }
@@ -921,7 +929,7 @@ mod tests {
             assert_eq!(consolidate(&mut findings, &damage), 1);
             let left = extents.len();
             let expected = Finding {
-                rests: rebuilt().rests[..left - 1].into(),
+                resume_points: rebuilt().resume_points[..left - 1].into(),
                 declared_size: Some(350),
                 stage: Stage::Reassembly,
                 ..finding(confidence, extents)

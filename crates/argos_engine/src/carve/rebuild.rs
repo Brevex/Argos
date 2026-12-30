@@ -38,7 +38,7 @@ use super::raster::Raster;
 use super::reassemble::{Assembled, Cost};
 use super::strands::{Ending, Endings, Stray};
 use super::{SECTOR_BYTES, Scratch, decode};
-use crate::finding::{ByteOffset, ByteRange, Rest, Spans};
+use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
 /// What the thumbnail has to tell for an end to be the photograph's, and how much more
 /// by the square of how far the bytes in between are from what is expected.
@@ -104,7 +104,7 @@ pub struct Part {
     pub range: ByteRange,
     /// How the photograph goes on with it. The first part is the extent behind those of the
     /// beginning, and each of the others the next one.
-    pub rest: Rest,
+    pub rest: ResumePoint,
     /// Units that it has.
     pub units: u32,
 }
@@ -737,7 +737,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let first = u32::try_from(head.extents.len()).ok()?;
         let rests = (first..).zip(parts);
         let rests = rests.map(|(extent, part)| Some(part.numbered(extent)?.rest));
-        let rests: Vec<Rest> = rests.collect::<Option<_>>()?;
+        let rests: Vec<ResumePoint> = rests.collect::<Option<_>>()?;
         let composed = compose(None, &data.concat(), &extents, &rests, self.scratch)?;
         let is_image = composed.is_image(self.scratch, &mut self.cost);
         is_image.then_some(composed)
@@ -1495,7 +1495,7 @@ impl Candidate {
     fn numbered(&self, extent: u32) -> Option<Part> {
         Some(Part {
             range: self.range,
-            rest: Rest {
+            rest: ResumePoint {
                 extent,
                 unit: u32::try_from(self.first).ok()?,
                 skipped_bits: self.skipped_bits,
