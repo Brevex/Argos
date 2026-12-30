@@ -29,23 +29,14 @@ use sha2::{Digest as _, Sha256};
 use crate::{Filter, lock_ignoring_poison};
 
 const MIN_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-
 const MAP_SAVE_INTERVAL: Duration = Duration::from_secs(30);
-
 const LOG_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
-
 pub const DEFAULT_RETRIES: u32 = 3;
-
 const MAP_HEADINGS: [&str; 2] = ["# Mapfile.", "# Rescue Logfile."];
-
 const DIGEST_COMMENT: &str = "# SHA-256 of the image: ";
-
 const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
-
 const DIGEST_CHUNK_BYTES: usize = 1024 * 1024;
-
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
-
 const MIN_HASH_PREFIX_LEN: usize = 8;
 
 #[derive(Debug)]

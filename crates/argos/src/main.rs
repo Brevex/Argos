@@ -340,7 +340,6 @@ impl ExportArgs {
     }
 }
 
-/// What a scan and a new search of one both let a person choose.
 #[derive(Args)]
 struct Settings {
     /// Worker threads. Defaults to the machine's available parallelism.
@@ -408,7 +407,6 @@ impl Settings {
     }
 }
 
-/// Which pictures of a session are meant: those that meet every condition given.
 #[derive(Args, Default, PartialEq, Eq)]
 struct Filter {
     /// Only pictures at least this many pixels on their long side.
