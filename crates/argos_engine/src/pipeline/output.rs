@@ -28,7 +28,7 @@ use super::inventory::Inventory;
 use super::{Run, consolidate};
 use crate::ScanError;
 use crate::carve::compose::compose;
-use crate::carve::decode::{self, MAX_DECODE_BYTES};
+use crate::carve::raster::{self, MAX_DECODE_BYTES};
 use crate::carve::{BLOCK_BYTES, ExtentReader, Scratch, jpeg};
 use crate::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
@@ -284,7 +284,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         // Both come from the header. An artifact too large to hold has none
         // read, and nothing is said about its picture.
         let (pixels, mut capture) = if held.is_some() {
-            let pixels = decode::dimensions(finding.format, &self.whole);
+            let pixels = raster::dimensions(finding.format, &self.whole);
             (pixels, jpeg::metadata(&self.whole))
         } else {
             (None, Capture::default())
@@ -377,7 +377,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         let mut bytes = Vec::new();
         // What lies in front of a place that does not read is kept.
         let _ = ExtentReader::new(self.view, &[header]).read_to_end(&mut bytes);
-        let size = decode::dimensions(Format::Jpeg, &bytes);
+        let size = raster::dimensions(Format::Jpeg, &bytes);
         (size, jpeg::metadata(&bytes))
     }
 
@@ -517,12 +517,12 @@ struct Described {
 fn describe(queue: &Receiver<Described>, out: &Sender<Described>, config: &ScanConfig) {
     let mut groups = Groups::default();
     for mut artifact in queue {
-        if let Some(image) = decode::decode_rgba(artifact.format, &artifact.bytes) {
+        if let Some(image) = raster::decode_rgba(artifact.format, &artifact.bytes) {
             if config.previews {
                 artifact.preview = encode_preview(&image);
             }
             if config.triage {
-                let held = decode::rows_held(artifact.format, &image);
+                let held = raster::rows_held(artifact.format, &image);
                 let missing = &mut artifact.missing_rows;
                 if held < image.height() {
                     missing.push([held, image.height()]);

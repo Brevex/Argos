@@ -8,9 +8,9 @@ use std::ops::Range;
 use std::slice;
 
 use argos_engine::carve::compose::{Composed, compose};
-use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::JpegHeader;
 use argos_engine::carve::join::Photograph;
+use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, ClusterGrid, Scratch, Verdict};

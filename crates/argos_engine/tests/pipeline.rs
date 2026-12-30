@@ -10,8 +10,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use std::{iter, slice};
 
 use argos_engine::carve::compose::compose;
-use argos_engine::carve::decode::{MAX_DECODE_BYTES, decode_rgba};
 use argos_engine::carve::graft::Lender;
+use argos_engine::carve::raster::{MAX_DECODE_BYTES, decode_rgba};
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, LostFile, Spans, Stage,

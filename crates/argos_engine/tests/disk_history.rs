@@ -18,8 +18,8 @@ use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Range};
 
 use argos_engine::carve::Scratch;
-use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{JpegHeader, ScanSource};
+use argos_engine::carve::raster::decode_rgba;
 use argos_engine::finding::{ByteOffset, Confidence, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{

@@ -11,7 +11,6 @@ use crate::finding::{
 };
 
 pub mod compose;
-pub mod decode;
 pub mod entropy;
 mod evidence;
 pub mod graft;
@@ -19,7 +18,7 @@ pub mod join;
 pub mod jpeg;
 mod piece;
 pub mod png;
-mod raster;
+pub mod raster;
 pub mod rebuild;
 pub mod strands;
 

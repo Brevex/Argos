@@ -37,7 +37,7 @@ use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
     self, BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Detector, ExtentReader, Scratch,
-    Verdict, decode, entropy, jpeg,
+    Verdict, entropy, jpeg, raster,
 };
 use argos_engine::finding::{ByteOffset, ByteRange, Format, ResumePoint, Spans};
 use argos_engine::fixture::volumes::{
@@ -781,13 +781,13 @@ fn png_streams() {
 fn read_pixels(bytes: &[u8]) {
     const LARGE: u64 = 4 * 1024 * 1024;
     let format = carve::identify(bytes).unwrap_or(Format::Jpeg);
-    let declared = decode::dimensions(format, bytes);
+    let declared = raster::dimensions(format, bytes);
     let (width, height) = declared.unwrap_or_default();
     let pixels = u64::from(width) * u64::from(height);
-    if (LARGE..=decode::MAX_RGBA_PIXELS).contains(&pixels) {
+    if (LARGE..=raster::MAX_RGBA_PIXELS).contains(&pixels) {
         return;
     }
-    if let Some(image) = decode::decode_rgba(format, bytes) {
+    if let Some(image) = raster::decode_rgba(format, bytes) {
         assert_eq!(declared, Some((image.width(), image.height())));
         assert_eq!(image.rgba().len() as u64, pixels * 4);
         assert!((1..LARGE).contains(&pixels), "{pixels} pixels");
@@ -810,7 +810,7 @@ fn pixels_of_damaged_images() {
 /// sixteen-bit samples. CI runs this one test under Miri.
 #[test]
 fn a_sixteen_bit_png_decodes() {
-    let image = decode::decode_rgba(Format::Png, &png_input(16).bytes).expect("a valid image");
+    let image = raster::decode_rgba(Format::Png, &png_input(16).bytes).expect("a valid image");
     assert_eq!((image.width(), image.height()), (6, 5));
 }
 
@@ -1079,7 +1079,7 @@ fn is_image_of(
         matches!(verdict, Ok(Verdict::Whole(length)) if length == len),
         "{rests:?} make no whole image: {verdict:?}"
     );
-    let (_, height) = decode::dimensions(Format::Jpeg, &made.bytes).expect("a size");
+    let (_, height) = raster::dimensions(Format::Jpeg, &made.bytes).expect("a size");
     for [first, behind] in made.missing_rows {
         let is_inside = first < behind && behind <= height;
         assert!(is_inside, "rows {first} to {behind} of {height}");

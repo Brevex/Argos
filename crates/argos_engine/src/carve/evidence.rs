@@ -20,8 +20,8 @@
 //! The numbers below were chosen on 210 photographs, most of them of a camera of
 //! their own, cut at random into pieces that were then mixed with each other.
 
-use super::decode;
 use super::entropy::{EdgeRows, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, RowLevel};
+use super::raster;
 
 /// Units whose levels are taken together. One alone shows its own texture more
 /// than the picture.
@@ -711,7 +711,7 @@ pub(super) struct Thumbnail {
 impl Thumbnail {
     /// Decodes a JPEG. `None` when it does not decode, or has no colours.
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
-        let (width, height, samples) = decode::decode_ycbcr(bytes)?;
+        let (width, height, samples) = raster::decode_ycbcr(bytes)?;
         let pixels = samples.as_chunks::<LEVEL_COMPONENTS>().0;
         Some(Self {
             width,

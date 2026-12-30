@@ -35,7 +35,7 @@ use super::join::{Photograph, TORN};
 use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
 use super::strands::{Ending, Endings, Stray};
-use super::{Cost, ExtentReader, SECTOR_BYTES, Scratch, decode, is_blank};
+use super::{Cost, ExtentReader, SECTOR_BYTES, Scratch, is_blank, raster};
 use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
 /// What the thumbnail has to tell for an end to be the photograph's, and how much more
@@ -395,7 +395,7 @@ impl<R: Read + Seek> Search<'_, R> {
     fn read(&mut self, extents: &[ByteRange]) -> Option<Vec<u8>> {
         let mut stream = ExtentReader::new(self.src, extents);
         let length = usize::try_from(stream.len()).ok()?;
-        if length > decode::MAX_DECODE_BYTES {
+        if length > raster::MAX_DECODE_BYTES {
             return None;
         }
         let mut bytes = Vec::with_capacity(length);

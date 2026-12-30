@@ -8,10 +8,10 @@ use std::io::{Cursor, Read, Seek};
 use std::num::NonZero;
 use std::ops::ControlFlow;
 
-use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
 use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
+use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, BrokenImage, ClusterGrid, Cost, Scratch, Verdict,

@@ -383,7 +383,7 @@ fn every_standing_has_its_place_and_survives_being_written() {
 /// `cargo test -p argos_engine --test triage thresholds -- --nocapture` prints
 /// the table that a change of a threshold is made from.
 mod thresholds {
-    use argos_engine::carve::decode::decode_rgba;
+    use argos_engine::carve::raster::decode_rgba;
     use argos_engine::finding::Format;
     use argos_engine::fixture::images::{Slice, png, sample};
     use argos_engine::triage::{

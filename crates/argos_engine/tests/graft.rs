@@ -8,8 +8,8 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use argos_engine::carve::compose::{Composed, compose};
-use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::graft::{self, Graft, Lender};
+use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, ClusterGrid, ClusterGrids, Scratch, Verdict,

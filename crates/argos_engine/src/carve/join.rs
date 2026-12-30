@@ -37,7 +37,7 @@ use super::raster::Raster;
 use super::strands::{Proposal, Strands};
 use super::{
     BLOCK_BYTES, BrokenImage, ClusterGrid, ClusterGrids, Cost, ExtentReader, MAX_FRAGMENTS,
-    SECTOR_BYTES, Scratch, Verdict, decode, jpeg,
+    SECTOR_BYTES, Scratch, Verdict, jpeg, raster,
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 
@@ -926,7 +926,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     fn raster(&mut self, pieces: &[ByteRange]) -> Option<Raster> {
         let mut stream = ExtentReader::new(self.src, pieces);
         let length = usize::try_from(stream.len()).ok()?;
-        if length > decode::MAX_DECODE_BYTES {
+        if length > raster::MAX_DECODE_BYTES {
             return None;
         }
         self.cost.add_exact_decode(stream.len());

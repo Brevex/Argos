@@ -15,7 +15,7 @@ use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, Scan
 use super::evidence::{Look, count, real};
 use super::join::MAX_UNITS;
 use super::raster::Raster;
-use super::{Cost, SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
+use super::{Cost, SECTOR_BYTES, Scratch, Verdict, jpeg, raster};
 use crate::finding::{ByteOffset, ByteRange, Format, ResumePoint};
 
 /// A photograph with grey where some of it is gone.
@@ -41,7 +41,7 @@ impl Composed {
         let (src, start) = (&mut Cursor::new(&self.bytes), ByteOffset::new(0));
         let verdict = jpeg::validate(src, start, length, scratch);
         matches!(verdict, Ok(Verdict::Whole(whole)) if whole == length)
-            && decode::dimensions(Format::Jpeg, &self.bytes).is_some()
+            && raster::dimensions(Format::Jpeg, &self.bytes).is_some()
     }
 }
 

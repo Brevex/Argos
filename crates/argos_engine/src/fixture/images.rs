@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-use crate::carve::decode::decode_rgba;
+use crate::carve::raster::decode_rgba;
 use crate::carve::{self, PNG_SIGNATURE, Scratch, Verdict};
 use crate::finding::{ByteOffset, ByteRange, Format, PixelImage};
 use crate::triage::TriageLabel;

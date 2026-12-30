@@ -120,7 +120,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | To | Change |
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind and how it is found in `src/fs.rs`, its branch in `src/pipeline/filesystem.rs` |
-| read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
+| read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/raster.rs` |
 | join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/png.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |

@@ -6,8 +6,8 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
+use argos_engine::carve::raster::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, BlockMap, BrokenImage, Detector, Scratch, Verdict, jpeg,
 };
@@ -619,7 +619,7 @@ fn directories_that_point_at_themselves_end_without_an_answer() {
 
 #[test]
 fn a_real_photograph_decodes_to_its_declared_size() {
-    let image = decode::decode_rgba(Format::Jpeg, &photo_jpeg(64, 48, 0xDECD_0002))
+    let image = raster::decode_rgba(Format::Jpeg, &photo_jpeg(64, 48, 0xDECD_0002))
         .expect("a whole photograph");
 
     assert_eq!((image.width(), image.height()), (64, 48));
@@ -655,13 +655,13 @@ fn every_png_colour_type_decodes_to_the_colours_it_stores() {
     ];
     for (colour, depth, row, expected) in cases {
         let whole = png_stating(2, 1, depth, colour, row);
-        let image = decode::decode_rgba(Format::Png, &whole).expect("a whole image");
+        let image = raster::decode_rgba(Format::Png, &whole).expect("a whole image");
         assert_eq!(image.rgba(), expected, "colour type {colour}, {depth} bits");
 
         // Decoders differ in whether they take one that lacks rows. If this one
         // does, it leaves them empty and makes nothing up.
         let one_of_four = png_stating(2, 4, depth, colour, row);
-        if let Some(image) = decode::decode_rgba(Format::Png, &one_of_four) {
+        if let Some(image) = raster::decode_rgba(Format::Png, &one_of_four) {
             let (held, lacking) = image.rgba().split_at(expected.len());
             assert_eq!(held, expected, "colour type {colour}, {depth} bits");
             let mut lacking = lacking.as_chunks::<4>().0.iter();
@@ -688,12 +688,12 @@ fn a_frame_is_taken_up_to_the_ceiling_and_refused_past_it() {
             (Format::Png, png_stating(stated.0, stated.1, 8, 6, &[])),
         ] {
             assert_eq!(
-                decode::dimensions(format, &image),
+                raster::dimensions(format, &image),
                 taken.then_some(stated),
                 "{format:?} of {width}x{height}"
             );
             if !taken {
-                assert_eq!(decode::decode_rgba(format, &image), None);
+                assert_eq!(raster::decode_rgba(format, &image), None);
             }
         }
     }
@@ -717,7 +717,7 @@ fn refusing_an_oversized_frame_reserves_no_memory_for_it() {
     let side = 32768;
     let image = png_stating(side, side, 16, 6, &[]);
     let before = peak();
-    assert_eq!(decode::decode_rgba(Format::Png, &image), None);
+    assert_eq!(raster::decode_rgba(Format::Png, &image), None);
     let grew = peak() - before;
 
     // The tests beside this one reserve up to 128 MB each, far from half of the
