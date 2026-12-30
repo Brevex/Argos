@@ -101,6 +101,7 @@ pub struct TreeBlock {
 }
 
 impl TreeBlock {
+    #[inline]
     pub(super) fn parse(raw: &[u8], at: ByteOffset) -> Option<Self> {
         const WRITTEN: u64 = 1;
         const RELOCATED: u64 = 1 << 1;
@@ -120,7 +121,7 @@ impl TreeBlock {
 }
 
 pub(super) fn is_superblock(block: &[u8]) -> bool {
-    Superblock::parse(block).is_some()
+    u64_le(block, 64) == Some(SUPERBLOCK_MAGIC) && Superblock::parse(block).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

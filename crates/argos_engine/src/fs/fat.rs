@@ -1560,14 +1560,14 @@ fn dos_time(date: u16, time: u16, hundredths: u8, zone: u8) -> Option<SystemTime
 }
 
 fn holds_entries(kind: FsKind, entries: &[RawEntry]) -> bool {
-    let is_valid = match kind {
-        FsKind::ExFat => is_exfat_entry,
-        _ => is_fat_entry,
+    let is_valid = |entry: &RawEntry| match kind {
+        FsKind::ExFat => is_exfat_entry(entry),
+        _ => is_fat_entry(entry),
     };
     let used = entries
         .iter()
-        .take_while(|entry| entry[0] != 0 && is_valid(entry));
-    let used = used.count();
+        .take_while(|entry| entry[0] != 0 && is_valid(entry))
+        .count();
     used > 0 && entries[used..].iter().all(|entry| entry[0] == 0)
 }
 
