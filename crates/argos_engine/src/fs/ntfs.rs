@@ -97,6 +97,10 @@ const USN_PAGE_BYTES: usize = 4096;
 /// What the entries of indexes and of the change journal are a multiple of.
 const ENTRY_ALIGNMENT: usize = 8;
 
+/// The last bytes of each sector of a record, which the writer replaces with the
+/// update sequence.
+const FIXUP_BYTES: usize = 2;
+
 /// Where the number a record states for itself lies. The records of the first
 /// versions of NTFS, and those Linux makes, have their update sequence there.
 const RECORD_NUMBER_AT: usize = 44;
@@ -105,11 +109,26 @@ const RECORD_NUMBER_AT: usize = 44;
 const MAX_CLUSTER_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 4096;
 
+/// Where a `$FILE_NAME` says how many UTF-16 units its name has, and where that
+/// begins.
+const FILE_NAME_LEN_AT: usize = 64;
+const FILE_NAME_AT: usize = 66;
+
 /// Longest name of a file, in UTF-16 units.
 const MAX_NAME_CHARS: usize = 255;
 
+/// The kind of name that is the DOS 8.3 one of a file with a longer name, and the
+/// last of the four kinds.
+const DOS_NAMESPACE: u8 = 2;
+const LAST_NAMESPACE: u8 = 3;
+
 /// The bit of the attributes in a name that says it is a folder's.
 const FOLDER_ATTRIBUTE_BIT: u32 = 0x1000_0000;
+
+/// Bytes of an entry of a directory index before the name. What follows that
+/// fills eight bytes up, and may give the place of a further buffer in eight more.
+const INDEX_ENTRY_HEADER_BYTES: usize = 16;
+const MAX_AFTER_KEY_BYTES: usize = 16;
 
 /// Bytes of a directory index buffer. Every Windows makes them of this size,
 /// whatever size its clusters have.
@@ -349,7 +368,7 @@ impl Ntfs {
         folders: &mut FolderCatalog<'_>,
     ) -> Files {
         // A record has one file after another, and describes the last of them.
-        let deletion_by_record: HashMap<u64, &UsnDeletion> = deletions
+        let last_deletion_by_record: HashMap<u64, &UsnDeletion> = deletions
             .iter()
             .map(|deletion| (deletion.record, deletion))
             .collect();
@@ -363,7 +382,7 @@ impl Ntfs {
                 listing.add_folder(record, folders);
             } else if record.describes_file() {
                 folders.link(&mut record);
-                let deletion = deletion_by_record.get(&record.number).copied();
+                let deletion = last_deletion_by_record.get(&record.number).copied();
                 listing.add_file(record, self.layout, deletion);
             }
             if listing.is_full() {
@@ -579,8 +598,8 @@ impl Ntfs {
 
 /// Whether a sector, a cluster or a record can have `bytes`, when `most` is the
 /// largest.
-fn is_allocation_size(bytes: u64, most: u64) -> bool {
-    (SECTOR as u64..=most).contains(&bytes) && bytes.is_power_of_two()
+fn is_allocation_size(bytes: u64, max: u64) -> bool {
+    (SECTOR as u64..=max).contains(&bytes) && bytes.is_power_of_two()
 }
 
 /// The power of two that a boot sector states as how far below 256 it is, for
@@ -1145,7 +1164,8 @@ impl FileRecord {
     /// use.
     fn ranges_in_use(&self, layout: Layout) -> impl Iterator<Item = ByteRange> {
         let record = ByteRange::new(ByteOffset::new(self.position), self.record_bytes as u64);
-        let stream = self.stream().filter(|_| self.number != MFT_RECORD);
+        let is_table = self.number == MFT_RECORD;
+        let stream = self.stream().filter(|_| !is_table);
         let runs = stream
             .into_iter()
             .flat_map(move |stream| stream.located_runs(layout, stream.initialized_bytes));
@@ -1185,7 +1205,8 @@ impl FileRecord {
 /// The number that a record with its update sequence at `sequence_at` states for
 /// itself; zero when it states none.
 fn stated_record_number(record: &[u8], sequence_at: usize) -> u64 {
-    let number = u32_le(record, RECORD_NUMBER_AT).filter(|_| sequence_at > RECORD_NUMBER_AT);
+    let states_number = sequence_at > RECORD_NUMBER_AT;
+    let number = u32_le(record, RECORD_NUMBER_AT).filter(|_| states_number);
     number.unwrap_or(0).into()
 }
 
@@ -1196,27 +1217,30 @@ fn stated_record_number(record: &[u8], sequence_at: usize) -> u64 {
 /// sectors. Both come from 16-bit fields, so no position computed from them
 /// overflows.
 fn verify_fixups(record: &[u8]) -> Option<(usize, usize)> {
-    let array_at = usize::from(u16_le(record, 4)?);
+    let sequence_at = usize::from(u16_le(record, 4)?);
     let sectors = usize::from(u16_le(record, 6)?).checked_sub(1)?;
-    let sequence = u16_le(record, array_at)?;
-    let verifies = sectors > 0
+    let sequence = u16_le(record, sequence_at)?;
+    let is_intact = sectors > 0
         && (1..=sectors).all(|sector| {
-            u16_le(record, sector * SECTOR - 2) == Some(sequence)
-                && u16_le(record, array_at + 2 * sector).is_some()
+            let last_bytes = u16_le(record, sector * SECTOR - FIXUP_BYTES);
+            let real_bytes = u16_le(record, sequence_at + FIXUP_BYTES * sector);
+            last_bytes == Some(sequence) && real_bytes.is_some()
         });
-    verifies.then_some((array_at, sectors))
+    is_intact.then_some((sequence_at, sectors))
 }
 
 /// Verifies a record's update sequence, puts the real bytes back and returns
 /// where it begins.
 fn apply_fixups(record: &mut [u8]) -> Option<usize> {
-    let (array_at, sectors) = verify_fixups(record)?;
+    let (sequence_at, sectors) = verify_fixups(record)?;
     for sector in 1..=sectors {
-        let real: [u8; 2] = array(record, array_at + 2 * sector)?;
+        let real_bytes: [u8; FIXUP_BYTES] = array(record, sequence_at + FIXUP_BYTES * sector)?;
         let end = sector * SECTOR;
-        record.get_mut(end - 2..end)?.copy_from_slice(&real);
+        record
+            .get_mut(end - FIXUP_BYTES..end)?
+            .copy_from_slice(&real_bytes);
     }
-    Some(array_at)
+    Some(sequence_at)
 }
 
 /// One attribute of a file record, at least [`ATTRIBUTE_HEADER_BYTES`] long.
@@ -1290,10 +1314,13 @@ fn resident_extents(position: u64, sequence_at: usize, held: Range<usize>) -> Ve
     let mut content = ExtentBuilder::new(held.len() as u64);
     let mut at = held.start;
     while at < held.end {
-        let (sector, within) = (at / SECTOR, at % SECTOR);
-        let (from, len) = match within.checked_sub(SECTOR - 2) {
-            None => (at, SECTOR - 2 - within),
-            Some(second) => (sequence_at + 2 * (sector + 1) + second, 2 - second),
+        let (sector, at_in_sector) = (at / SECTOR, at % SECTOR);
+        let (from, len) = match at_in_sector.checked_sub(SECTOR - FIXUP_BYTES) {
+            None => (at, SECTOR - FIXUP_BYTES - at_in_sector),
+            Some(replaced) => {
+                let real_bytes_at = sequence_at + FIXUP_BYTES * (sector + 1);
+                (real_bytes_at + replaced, FIXUP_BYTES - replaced)
+            }
         };
         let from = ByteOffset::new(position.saturating_add(from as u64));
         content.append(ByteRange::new(from, len as u64));
@@ -1306,29 +1333,28 @@ fn resident_extents(position: u64, sequence_at: usize, held: Range<usize>) -> Ve
 /// called `stream`, in the order of the file. The one with the list can be one
 /// of them.
 fn records_holding(list: &[u8], stream: &str) -> Vec<u64> {
-    let mut parts = Vec::new();
+    let mut records = Vec::new();
     let mut rest = list;
     while let Some(len) = u16_le(rest, 4).map(usize::from)
         && len >= ATTRIBUTE_LIST_ENTRY_BYTES
         && let Some((entry, after)) = rest.split_at_checked(len)
     {
-        if u32_le(entry, 0) == Some(ATTR_DATA)
-            && is_utf16_at(entry, entry[7].into(), entry[6], stream)
-        {
-            parts.extend(u64_le(entry, 16).map(|part| FileReference(part).number()));
+        let kind = u32_le(entry, 0);
+        let (name_chars, name_at) = (entry[6], usize::from(entry[7]));
+        if kind == Some(ATTR_DATA) && is_utf16_at(entry, name_at, name_chars, stream) {
+            records.extend(u64_le(entry, 16).map(|record| FileReference(record).number()));
         }
         rest = after;
     }
-    parts
+    records
 }
 
 /// Whether the `chars` UTF-16 units that `raw` has at `at` say `name`.
 fn is_utf16_at(raw: &[u8], at: usize, chars: u8, name: &str) -> bool {
     let units = raw.get(at..).unwrap_or_default();
-    let units = units.get(..2 * usize::from(chars)).map(<[u8]>::iter);
-    units.is_some_and(|units| {
+    units.get(..2 * usize::from(chars)).is_some_and(|units| {
         let name = name.encode_utf16().flat_map(u16::to_le_bytes);
-        name.eq(units.copied())
+        name.eq(units.iter().copied())
     })
 }
 
@@ -1410,31 +1436,31 @@ impl Stream {
 /// the cluster count, and the signed distance from the previous run's start.
 fn decode_runs(raw: &[u8]) -> Option<Vec<ClusterRun>> {
     let mut runs = Vec::new();
-    let mut lcn = 0_i64;
+    let mut previous_lcn = 0_i64;
     let mut rest = raw;
     loop {
         let (&sizes, after) = rest.split_first()?;
         if sizes == 0 {
             return Some(runs);
         }
-        let (count_bytes, delta_bytes) = (usize::from(sizes & 0x0F), usize::from(sizes >> 4));
-        if !(1..=8).contains(&count_bytes) || delta_bytes > 8 {
+        let (count_bytes, distance_bytes) = (usize::from(sizes & 0x0F), usize::from(sizes >> 4));
+        if !(1..=8).contains(&count_bytes) || distance_bytes > 8 {
             return None;
         }
         let (count, after) = after.split_at_checked(count_bytes)?;
-        let (delta, after) = after.split_at_checked(delta_bytes)?;
-        rest = after;
-        // A run with no distance is a hole in the file.
-        let start = if delta.is_empty() {
-            None
-        } else {
-            lcn = lcn.checked_add(int_le(delta))?;
-            Some(u64::try_from(lcn).ok()?)
-        };
+        let (distance, after) = after.split_at_checked(distance_bytes)?;
+        let is_hole = distance.is_empty();
+        let lcn = previous_lcn.checked_add(int_le(distance))?;
         runs.push(ClusterRun {
-            lcn: start,
+            lcn: if is_hole {
+                None
+            } else {
+                Some(u64::try_from(lcn).ok()?)
+            },
             clusters: uint_le(count),
         });
+        previous_lcn = lcn;
+        rest = after;
     }
 }
 
@@ -1479,14 +1505,14 @@ debug_redacting!(FileName {
 impl FileName {
     /// Reads the value of a `$FILE_NAME` attribute, which indexes copy.
     fn parse(value: &[u8]) -> Option<Self> {
-        let [chars, namespace] = array(value, 64)?;
-        if namespace > 3 {
+        let [chars, namespace] = array(value, FILE_NAME_LEN_AT)?;
+        if namespace > LAST_NAMESPACE {
             return None;
         }
-        let name = value.get(66..)?.get(..2 * usize::from(chars))?;
+        let name = value.get(FILE_NAME_AT..)?.get(..2 * usize::from(chars))?;
         Some(Self {
             name: complete_name(name)?,
-            is_alias: namespace == 2,
+            is_alias: namespace == DOS_NAMESPACE,
             is_folder: u32_le(value, 56)? & FOLDER_ATTRIBUTE_BIT != 0,
             folder: FileReference(u64_le(value, 0)?),
             timestamps: created_and_modified(value, 8),
@@ -1610,11 +1636,11 @@ pub fn usn_deletions(raw: &[u8]) -> Vec<UsnDeletion> {
 fn usn_entry(raw: &[u8]) -> Option<&[u8]> {
     let len = usize::try_from(u32_le(raw, 0)?).ok()?;
     let (major, minor) = (u16_le(raw, 4)?, u16_le(raw, 6)?);
-    let is_one = (USN_HEADER_BYTES..=USN_PAGE_BYTES).contains(&len)
+    let is_valid = (USN_HEADER_BYTES..=USN_PAGE_BYTES).contains(&len)
         && len.is_multiple_of(ENTRY_ALIGNMENT)
         && (2..=4).contains(&major)
         && minor == 0;
-    raw.get(..len).filter(|_| is_one)
+    raw.get(..len).filter(|_| is_valid)
 }
 
 /// Reads at most [`MAX_JOURNAL_BYTES`] from the end of the journal.
@@ -1644,9 +1670,6 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
-    /// Bytes of an entry before the name.
-    const HEADER_BYTES: usize = 16;
-
     const fn parent(&self) -> ParentRef {
         ParentRef {
             until: self.until,
@@ -1657,13 +1680,15 @@ impl IndexEntry {
     /// The entry that `raw` begins with, which lies at `at`, and its length;
     /// `None` when its lengths do not agree with the name.
     fn parse(raw: &[u8], at: ByteOffset) -> Option<(Self, usize)> {
-        let (len, key_len): (usize, usize) = (u16_le(raw, 8)?.into(), u16_le(raw, 10)?.into());
-        let key = raw.get(Self::HEADER_BYTES..len)?.get(..key_len)?;
-        // What follows the name fills eight bytes up, and may give the place of
-        // a further buffer in eight more.
-        let fits = key_len == 66 + 2 * usize::from(*key.get(64)?)
-            && len - key_len < Self::HEADER_BYTES + 16;
-        let name = FileName::parse(key).filter(|_| fits)?;
+        let len = usize::from(u16_le(raw, 8)?);
+        let key_len = usize::from(u16_le(raw, 10)?);
+        let (key, after_key) = raw
+            .get(INDEX_ENTRY_HEADER_BYTES..len)?
+            .split_at_checked(key_len)?;
+        let name_len = 2 * usize::from(*key.get(FILE_NAME_LEN_AT)?);
+        let is_consistent =
+            key_len == FILE_NAME_AT + name_len && after_key.len() < MAX_AFTER_KEY_BYTES;
+        let name = FileName::parse(key).filter(|_| is_consistent)?;
         let entry = Self {
             at,
             record: Some(FileReference(u64_le(raw, 0)?)),
