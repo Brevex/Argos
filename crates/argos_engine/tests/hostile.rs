@@ -1,25 +1,3 @@
-//! Every reader of untrusted bytes, given damaged input.
-//!
-//! Each test names one reader, the valid inputs that take it furthest and,
-//! where the format has loops or shared blocks to abuse, an input built to
-//! abuse them. The damage is the same for every reader and on every run:
-//!
-//! - the input cut short at every position that holds structure;
-//! - every one of those positions set to the values that break arithmetic, one
-//!   to eight bytes wide and in both byte orders, with the checksum over it
-//!   computed again, so that the reader meets the field and not the checksum;
-//! - one stretch of structure copied over another;
-//! - several of these at once, drawn from fixed seeds.
-//!
-//! A reader may refuse and may find less. It may not panic, run on, hold more
-//! memory than an input this small can justify, or answer with something its
-//! input cannot contain. The readers' own limits are what is on trial, so a
-//! new reader of on-disk bytes gets a test here with its first commit
-//! (`A-HOSTILE-EVERY-PARSER`).
-//!
-//! `ARGOS_HOSTILE_ROUNDS` multiplies the work; the CI lane that runs only this
-//! file raises it and caps the address space of the process as well.
-
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -804,8 +782,6 @@ fn pixels_of_damaged_images() {
     assert_withstands(read_pixels, 1, inputs);
 }
 
-/// The only decoder with `unsafe` in it is the PNG one, in what it does with
-/// sixteen-bit samples. CI runs this one test under Miri.
 #[test]
 fn a_sixteen_bit_png_decodes() {
     let image = raster::decode_rgba(Format::Png, &png_with_checksums(16).bytes);

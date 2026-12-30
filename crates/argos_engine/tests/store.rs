@@ -1,5 +1,3 @@
-//! The output directory a session leaves, and the manifest that describes it.
-
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -19,7 +17,6 @@ fn digest(bytes: &[u8]) -> Digest {
     Digest::new(sha2::Sha256::digest(bytes).into())
 }
 
-/// A carved JPEG claiming the bytes of `extents`.
 fn finding(extents: &[(u64, u64)]) -> Finding {
     let extents: Vec<ByteRange> = extents
         .iter()
@@ -33,7 +30,6 @@ fn finding(extents: &[(u64, u64)]) -> Finding {
     )
 }
 
-/// `finding` as a scan hands it over, once its bytes are hashed to `sha256`.
 fn artifact(finding: &Finding, sha256: Digest) -> Artifact<'_> {
     static NO_CAPTURE: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(Capture::default);
     Artifact {
@@ -208,7 +204,6 @@ fn the_file_that_an_artifact_probably_was_is_told_from_the_one_it_is() {
     assert_eq!(manifest.artifacts[0].probable_file, Some(file));
 }
 
-/// Its bytes are more than those of its extents, and no others say how.
 #[test]
 fn a_photograph_with_a_gap_is_recorded_with_all_it_takes_to_make_it_again() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -268,7 +263,6 @@ fn a_failed_scan_still_describes_what_it_had_stored() {
     assert!(manifest.coverage.is_none() && manifest.triage.is_none());
 }
 
-/// Sessions stay for years, and the medium that one is of may be gone.
 #[test]
 fn a_session_of_an_earlier_version_still_reads() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -348,11 +342,6 @@ fn an_artifact_that_cannot_be_read_whole_leaves_no_file_and_no_record() {
     }
 }
 
-/// What a privileged run may do in a folder that belongs to somebody else.
-///
-/// Nothing here is privileged. Handing a file to the account that has it
-/// already is a real change of owner all the same, and giving one away is
-/// refused, which shows that it was tried.
 #[cfg(unix)]
 mod ownership {
     use std::fs;

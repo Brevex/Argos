@@ -1,9 +1,3 @@
-//! What counts as a whole image, what it says of itself, and how far it decodes.
-//!
-//! That accepted images come back byte for byte is in `pipeline.rs`, and that
-//! no input makes these readers panic, hang or outgrow their bounds is in
-//! `hostile.rs`.
-
 use std::io::Cursor;
 
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
@@ -21,24 +15,20 @@ use argos_engine::fixture::{NO_BAD_SECTORS, ReadCounter, with_bytes};
 
 const START: ByteOffset = ByteOffset::new(0);
 
-/// What the validator of `format` says of the image at `start` in `bytes`.
 fn verdict_at(format: Format, bytes: &[u8], start: usize) -> Verdict {
     let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
     let start = ByteOffset::new(start as u64);
     carve::validate(format, &mut src, start, end, &mut Scratch::new()).expect(NO_BAD_SECTORS)
 }
 
-/// What the validator of `format` says of `bytes`.
 fn verdict(format: Format, bytes: &[u8]) -> Verdict {
     verdict_at(format, bytes, 0)
 }
 
-/// Where the image `bytes` begin with breaks off.
 fn broken(bytes: &[u8]) -> BrokenImage {
     broken_at(bytes, 0)
 }
 
-/// Where the image that begins at `start` breaks off.
 fn broken_at(bytes: &[u8], start: usize) -> BrokenImage {
     let format = carve::identify(&bytes[start..]).expect("the beginning of an image");
     match verdict_at(format, bytes, start) {
@@ -47,13 +37,11 @@ fn broken_at(bytes: &[u8], start: usize) -> BrokenImage {
     }
 }
 
-/// How far the entropy decoder gets in `bytes`.
 fn scan(bytes: &[u8]) -> ScanOutcome {
     let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
     entropy::scan(&mut src, START, end, &mut Scratch::new()).expect(NO_BAD_SECTORS)
 }
 
-/// Where the first marker whose second byte is `kind` stands.
 fn marker(image: &[u8], kind: u8) -> usize {
     image
         .windows(2)
@@ -61,7 +49,6 @@ fn marker(image: &[u8], kind: u8) -> usize {
         .expect("the fixture holds this marker")
 }
 
-/// A PNG of `rows`, filter bytes included, whose header states another frame.
 fn png_stating(width: u32, height: u32, depth: u8, colour: u8, rows: &[u8]) -> Vec<u8> {
     let mut image = png_from_scanlines(1, 1, rows);
     image[16..20].copy_from_slice(&width.to_be_bytes());
@@ -71,7 +58,6 @@ fn png_stating(width: u32, height: u32, depth: u8, colour: u8, rows: &[u8]) -> V
     image
 }
 
-/// A small photograph whose header states another frame.
 fn jpeg_stating(width: u16, height: u16) -> Vec<u8> {
     let photo = photo_jpeg(64, 48, 0xDECD_0001);
     let frame = marker(&photo, 0xC0);
@@ -82,8 +68,6 @@ fn jpeg_stating(width: u16, height: u16) -> Vec<u8> {
     )
 }
 
-/// A smooth part of a picture can go on for blocks without the byte that data of
-/// a JPEG is known by. Nothing but its place says what such a block is.
 #[test]
 fn a_block_that_could_be_smooth_counts_beside_the_data_of_a_picture() {
     const SMOOTH_REACH: usize = 64;
@@ -112,8 +96,6 @@ fn a_block_that_could_be_smooth_counts_beside_the_data_of_a_picture() {
     );
 }
 
-/// What lies behind the end of an image in its last block is no part of it, and
-/// can look like anything.
 #[test]
 fn the_block_that_an_image_ends_in_holds_data_of_it() {
     let photo = photo_jpeg(1024, 768, 0x51ED_5301);
@@ -181,8 +163,6 @@ fn validator_reports_the_exact_length_despite_trailing_garbage() {
     }
 }
 
-/// Behind a cut there is nothing until a part of the picture is there, and from
-/// then on its beginning.
 #[test]
 fn an_image_cut_at_any_byte_is_not_whole() {
     for (format, image) in [
@@ -208,7 +188,6 @@ fn an_image_cut_at_any_byte_is_not_whole() {
     }
 }
 
-/// The last bytes can make more than what is taken from the inflater at a time.
 #[test]
 fn a_png_is_whole_however_much_its_last_bytes_inflate_to() {
     let row = 300 * 3 + 1;
@@ -225,7 +204,6 @@ fn a_png_is_whole_however_much_its_last_bytes_inflate_to() {
     }
 }
 
-/// All of its checksums are right, and it is still no PNG.
 #[test]
 fn a_png_breaks_off_at_a_chunk_that_the_format_does_not_allow() {
     let image = photo_png(120, 90, 0xA1B2_C3D5, 4 << 10);
@@ -253,8 +231,6 @@ fn a_png_breaks_off_at_a_chunk_that_the_format_does_not_allow() {
     }
 }
 
-/// The checksum of a chunk does not tell where in it the damage is. What comes
-/// before the chunk is right, and nothing behind it was looked at.
 #[test]
 fn a_png_breaks_off_inside_the_first_chunk_that_does_not_add_up() {
     let chunk = 8 << 10;
@@ -311,8 +287,6 @@ fn a_frame_that_no_decoder_opens_begins_nothing() {
     }
 }
 
-/// What lies between two pieces of a photograph can decode as a part of it:
-/// zeros are flat blocks, and one camera writes all its pictures in one code.
 #[test]
 fn a_photograph_with_something_else_in_its_middle_is_not_whole() {
     let photo = photo_jpeg(640, 480, 0xA1B2_C3D4_E5F6_0718);
@@ -335,8 +309,6 @@ fn a_photograph_with_something_else_in_its_middle_is_not_whole() {
     }
 }
 
-/// The picture need not begin where a sector does, but what was never written
-/// does.
 #[test]
 fn a_piece_ends_before_the_first_sector_that_was_never_written() {
     let photo = photo_jpeg(640, 480, 0xA1B2_C3D4_E5F6_0718);
@@ -349,8 +321,6 @@ fn a_piece_ends_before_the_first_sector_that_was_never_written() {
     }
 }
 
-/// A picture without any detail is a long row of zeros itself. On the medium
-/// that can begin where a sector does, as a gap would.
 #[test]
 fn a_flat_picture_is_whole_wherever_it_lies() {
     let image = flat_jpeg(1024, 1024);
@@ -361,8 +331,6 @@ fn a_flat_picture_is_whole_wherever_it_lies() {
     }
 }
 
-/// Zeros that began before their sector did are the picture's own, and so are
-/// those that fill its header.
 #[test]
 fn the_zeros_of_a_picture_do_not_end_it() {
     let assert_read_to_its_cut_end = |image: &[u8], at: usize| {
@@ -382,7 +350,6 @@ fn the_zeros_of_a_picture_do_not_end_it() {
     }
 }
 
-/// An erased area reads as fill before a marker, for as long as it goes on.
 #[test]
 fn an_erased_area_is_not_read_to_its_end() {
     let photo = photo_jpeg(320, 240, 0xA1B2_C3D4_E5F6_0718);
@@ -398,8 +365,6 @@ fn an_erased_area_is_not_read_to_its_end() {
     assert!(counter.bytes() < 64 * 1024, "{counter:?}");
 }
 
-/// Encoders leave a few bytes between the picture and its end, and decoders pass
-/// over them.
 #[test]
 fn a_picture_may_have_a_few_bytes_in_front_of_its_end() {
     let image = photo_jpeg_with_restarts(256, 128, 0x2468_ACE0_1357_9BDF, 4);
@@ -425,7 +390,6 @@ fn a_picture_may_have_a_few_bytes_in_front_of_its_end() {
     }
 }
 
-/// Of these only the markers can be checked, up to the end of the image.
 #[test]
 fn a_picture_the_decoder_does_not_know_is_judged_by_its_markers() {
     let photo = photo_jpeg(64, 64, 0xDEAD_BEEF_CAFE_F00D);
@@ -472,8 +436,6 @@ fn restart_markers_of_a_progressive_picture_have_to_be_in_order() {
     assert_eq!(verdict(Format::Jpeg, &one_missing), Verdict::NotAnImage);
 }
 
-/// The three last bytes of the scan header mean something in progressive frames
-/// alone, and some encoders write anything there.
 #[test]
 fn what_a_scan_header_says_of_a_progressive_frame_is_passed_over() {
     let photo = photo_jpeg(64, 64, 0xDEAD_BEEF_CAFE_F00D);
@@ -544,8 +506,6 @@ fn a_recovered_image_reports_the_camera_and_the_moment() {
     assert_eq!(found.pixels, Some((3872, 2592)));
 }
 
-/// The description stands before the picture, so a photograph whose picture was
-/// overwritten can still say which one it was.
 #[test]
 fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
     let image = Jpeg::new()
@@ -574,8 +534,6 @@ fn a_description_whose_offsets_point_outside_it_yields_nothing() {
     assert!(jpeg::exif::metadata(&outside[6..]).is_empty());
 }
 
-/// Programs that turn a photograph can leave its thumbnail where it was and state
-/// nothing of it.
 #[test]
 fn a_thumbnail_that_no_directory_states_is_found_where_it_lies() {
     let thumbnail = Jpeg::new().with_entropy_bytes(64).build();
@@ -614,7 +572,6 @@ fn a_real_photograph_decodes_to_its_declared_size() {
 
 #[test]
 fn every_png_colour_type_decodes_to_the_colours_it_stores() {
-    // Two pixels in one row, behind its filter byte.
     let cases: [(u8, u8, &[u8], [u8; 8]); 6] = [
         (0, 8, &[0, 10, 200], [10, 10, 10, 255, 200, 200, 200, 255]),
         (
@@ -625,7 +582,6 @@ fn every_png_colour_type_decodes_to_the_colours_it_stores() {
         ),
         (2, 8, &[0, 1, 2, 3, 4, 5, 6], [1, 2, 3, 255, 4, 5, 6, 255]),
         (6, 8, &[0, 1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 8]),
-        // Of sixteen bits the upper eight are kept.
         (
             0,
             16,
@@ -683,8 +639,6 @@ fn a_frame_is_taken_up_to_the_ceiling_and_refused_past_it() {
     }
 }
 
-/// Refusing a frame is not enough: a decoder that has already made room for it
-/// ends the process where that much memory cannot be had.
 #[cfg(target_os = "linux")]
 #[test]
 fn refusing_an_oversized_frame_reserves_no_memory_for_it() {
@@ -749,9 +703,6 @@ fn a_truncated_photograph_is_never_complete_and_reports_how_far_it_got() {
     );
 }
 
-/// The search ranks what it tries by how far it decodes, so what does not
-/// belong to an image must neither complete it nor look like a long stretch of
-/// it.
 #[test]
 fn what_does_not_belong_to_a_photograph_neither_completes_nor_prolongs_it() {
     let image = photo_jpeg(320, 240, 0xA1B2_C3D4_E5F6_0718);
@@ -785,9 +736,6 @@ fn restart_markers_out_of_order_break_the_scan() {
     assert!(!outcome.is_complete());
 }
 
-/// What was written over the middle of a photograph can decode as a few units more
-/// than were there. Where the picture ends in a plain bar, they take no more room than
-/// some encoders leave in front of the end.
 #[test]
 fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
     let whole = flat_jpeg(64, 80);
@@ -806,8 +754,6 @@ fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
     assert_eq!((broken.decoded_mcus, broken.required_mcus), (72, 72));
 }
 
-/// Any marker may have fill before it, and an erased area reads like nothing
-/// else. It counts only when the image goes on behind it.
 #[test]
 fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
     const FILL: [u8; 5] = [0xFF; 5];
@@ -845,17 +791,6 @@ fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
     assert_eq!(filled.end.get(), bare.end.get() + FILL.len() as u64);
 }
 
-/// Everything the entropy decoder reports, held to a recording.
-///
-/// Reassembly believes this decoder, so a faster one has to give the same
-/// answer for every input and in every field. The recording covers whole
-/// photographs, cut ones, single damaged bytes, one photograph continued by
-/// another and noise behind a real header, through both ways in: a whole scan
-/// and the one that goes on from a place in the picture, as a search does.
-///
-/// `UPDATE_GOLDEN=1 cargo test -p argos_engine --test carve` records it again.
-/// That is for a deliberate change of what the decoder reports, never for
-/// making this test pass.
 mod recording {
     use std::io::Cursor;
     use std::ops::ControlFlow;
@@ -924,7 +859,6 @@ mod recording {
         ]
     }
 
-    /// Every field by name, so a difference says which one moved.
     fn render(outcome: &ScanOutcome) -> String {
         format!(
             "decoded={} required={} across={} rows={} {}x{} end={} settled={} stop={:?}",

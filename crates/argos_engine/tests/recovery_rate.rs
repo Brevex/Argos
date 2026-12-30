@@ -1,11 +1,3 @@
-//! How much comes back, and what finding it costs.
-//!
-//! Nothing may be reported that was not planted. That much is absolute: a
-//! search that recovers more by sometimes joining bytes that never were one
-//! file is worse than one that recovers less, because nobody can tell its
-//! results apart. The rates are measured, printed under `--nocapture`, and held
-//! to floors, so that a search that gets worse fails here.
-
 use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -344,7 +336,6 @@ fn recovery_rates_per_fragmentation_pattern() {
     }
 }
 
-/// PNGs, which are followed from chunk to chunk within a stretch of the medium.
 mod chunks {
     use std::time::{Duration, Instant};
 
@@ -396,8 +387,6 @@ mod chunks {
         }
     }
 
-    /// An allocator writes on from where it stopped, so the places nearest the
-    /// break are looked at first, wherever on the medium that is.
     #[test]
     fn the_places_nearest_the_break_come_first() {
         let starts = [40 * MIB, 42 * MIB];
@@ -422,9 +411,6 @@ mod chunks {
         assert_eq!(found.reassembly, None);
     }
 
-    /// A disk hands the search one extent for each file already recovered, over
-    /// a million on a terabyte, and it asks about them for every block it
-    /// considers.
     #[test]
     fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
         let starts = [4, 1500].map(|block| (block * BLOCK) as u64);
@@ -450,15 +436,6 @@ mod chunks {
     }
 }
 
-/// Recall on images whose answers somebody else published.
-///
-/// Everything above looks for what this project planted. A published corpus,
-/// such as the DFRWS carving challenges of 2006 and 2007 or the `CFReDS` file
-/// carving cases of NIST, was split up by people with no stake in this tool.
-/// They are too large to keep here, so `ARGOS_CORPUS_DIR` names a directory
-/// that holds, for each case, `case.raw` (or `.dd`, `.img`, `.bin`) and
-/// `case.sha256`, the digests of the files in it as `sha256sum` writes them.
-/// Without it there is nothing to measure and the test passes.
 mod published {
     use std::collections::BTreeMap;
     use std::fs;
@@ -550,8 +527,6 @@ mod published {
         assert!(cases > 0, "no .sha256 file in {}", directory.display());
     }
 
-    /// What measures the others has to tell a file that came back from one that
-    /// did not.
     #[test]
     fn a_recovery_counts_as_found_and_an_absent_file_as_missed() {
         let photographs = [1, 2].map(|seed| photo_jpeg(320, 240, 0xC0F5_0000_0000_0000 + seed));
@@ -569,7 +544,6 @@ mod published {
         assert_eq!(missed, ["absent.jpg"]);
     }
 
-    /// A list cut short would flatter the recall.
     #[test]
     fn an_answer_that_cannot_be_read_is_refused() {
         let digest = "0".repeat(64);
@@ -583,20 +557,6 @@ mod published {
     }
 }
 
-/// How much of what a disk still holds a scan gives back.
-///
-/// Every disk here has had a life before the one it has now. Pictures were
-/// copied to it, it was formatted, perhaps for another system, and it was used
-/// again. Or something was written into the middle of each picture. The test
-/// knows which bytes of each picture are left, and so how many of its pixels a
-/// perfect recovery would return. What a scan returns is held against that.
-///
-/// No pixel may come back that is not the picture's own, and no file of today
-/// may be said to be lost. How bright the end of a picture is whose middle is gone
-/// is what its thumbnail tells, and may be a little off. That says to within a row
-/// where in the picture something belongs that has a hole on either side, and little
-/// may lie in the wrong one. How much does come back is printed under `--nocapture`
-/// and held to floors, so that a scan that gets worse fails here.
 mod disk_history {
     use std::fmt::Display;
     use std::io::Cursor;
@@ -1277,8 +1237,6 @@ mod disk_history {
         }
     }
 
-    /// The end of a picture is still its data when its middle is gone. The data of another
-    /// one decodes there as well as its own did.
     #[test]
     fn what_is_left_of_pictures_that_something_was_written_into() {
         const PICTURES: usize = 24;

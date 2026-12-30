@@ -1,10 +1,3 @@
-//! What triage says of recovered images, and that saying it changes nothing.
-//!
-//! The two mistakes a label can make do not cost the same: a photograph called
-//! an asset moves out of the sight of whoever looks for it, while an asset
-//! called a photograph is one more file in the list. An image that shows
-//! neither side is `Ambiguous`, which says so.
-
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 
@@ -22,7 +15,6 @@ use argos_engine::{Discard, MIN_CHUNK_BYTES, Medium, ScanConfig, ScanReport, Sca
 
 const CHUNK: usize = MIN_CHUNK_BYTES;
 
-/// A medium holding `images`, a chunk apart, over unrelated bytes.
 fn disk_with(images: &[Vec<u8>]) -> Vec<u8> {
     let mut disk = Disk::noisy(CHUNK * (images.len() + 1), 0x7A1D_0001);
     for (index, image) in images.iter().enumerate() {
@@ -31,7 +23,6 @@ fn disk_with(images: &[Vec<u8>]) -> Vec<u8> {
     disk.into_bytes()
 }
 
-/// Two photographs with an icon between them.
 fn mixed_disk() -> Vec<u8> {
     disk_with(&[
         photo_jpeg(160, 120, 0xBEEF),
@@ -58,7 +49,6 @@ fn scan(disk: &[u8], triage: bool, min_long_side: u32) -> (Vec<Collected>, ScanR
     (sink.artifacts().to_vec(), report)
 }
 
-/// The rule the whole stage is held to (`A-TRIAGE-NOT-VERDICT`).
 #[test]
 fn labelling_an_artifact_synthetic_removes_none_of_them() {
     let disk = mixed_disk();
@@ -102,7 +92,6 @@ fn near_duplicates_stay_two_artifacts_and_share_one_label() {
     assert_eq!(report.triage.scored, 2);
 }
 
-/// What a file lost is no part of its picture.
 #[test]
 fn a_photograph_that_lost_its_end_is_labelled_by_what_is_left() {
     let cut = [10, 30, 60, 90].map(|part| {
@@ -120,7 +109,6 @@ fn a_photograph_that_lost_its_end_is_labelled_by_what_is_left() {
     }
 }
 
-/// Transparency is what a PNG says, and in a JPEG that data is missing.
 #[test]
 fn a_png_is_all_there_however_much_shows_through() {
     const COLOUR_TYPE_AT: usize = 25;
@@ -141,8 +129,6 @@ fn a_png_is_all_there_however_much_shows_through() {
     assert!(row.perceptual_hash.is_some());
 }
 
-/// An opinion about what a run did not store would be the first half of a path
-/// from a label to a disposal.
 #[test]
 fn an_artifact_the_floor_kept_out_is_never_looked_at() {
     let (artifacts, report) = scan(&mixed_disk(), true, 4096);
@@ -154,10 +140,6 @@ fn an_artifact_the_floor_kept_out_is_never_looked_at() {
     assert_eq!(report.previews_written, 0);
 }
 
-/// The gate of every change to a rule or a threshold (`A-EVAL-GATED`).
-///
-/// The seeds lie far from those of [`thresholds`], so no sample here shaped a
-/// number it is judged by. A change is committed with what this prints.
 #[test]
 fn the_rules_keep_their_precision_and_recall() {
     const SAMPLES: u64 = 40;
@@ -205,14 +187,12 @@ fn the_rules_keep_their_precision_and_recall() {
     assert_eq!(wrong, 0, "assets called photographs");
 }
 
-/// An image of `side` by `side` whose pixels come from their column and row.
 fn drawn(side: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 4]) -> PixelImage {
     let at = |index: u32| (index % side, index / side);
     let rgba = (0..side * side).map(at).flat_map(|(x, y)| pixel(x, y));
     PixelImage::new(side, side, rgba.collect())
 }
 
-/// `level` of 256 steps, as one byte.
 fn shade(level: u32) -> u8 {
     u8::try_from(level.min(255)).expect("at most a byte")
 }
@@ -247,7 +227,6 @@ fn an_image_is_labelled_by_the_property_that_gives_it_away() {
     }
 }
 
-/// The hash of a picture that has one.
 fn hash_of(image: &PixelImage) -> u64 {
     perceptual_hash(image).expect("a picture with light and shade")
 }
@@ -289,8 +268,6 @@ fn a_copy_resized_or_encoded_again_hashes_near_its_original() {
     }
 }
 
-/// A group shares one label, so a picture that falls into the wrong one gets
-/// the label of another.
 #[test]
 fn pictures_that_are_no_copies_hash_far_apart() {
     let hashes = |kind, count: u64| -> Vec<u64> {
@@ -309,8 +286,6 @@ fn pictures_that_are_no_copies_hash_far_apart() {
     }
 }
 
-/// The hash compares one part of a picture with another, so everything without
-/// parts would hash alike: a blank page, a black frame, a spacer.
 #[test]
 fn only_a_picture_with_light_and_shade_has_a_hash() {
     for colour in [[0; 4], [128; 4], [255; 4], [200, 20, 20, 255]] {
@@ -360,7 +335,6 @@ fn an_artifact_stands_where_the_strongest_fact_about_it_puts_it() {
     assert_eq!(standing(&cached), Standing::CacheNeighbour);
 }
 
-/// Weakest first, because a list is sorted by it, and by name in a manifest.
 #[test]
 fn every_standing_has_its_place_and_survives_being_written() {
     let ladder = [
@@ -378,11 +352,6 @@ fn every_standing_has_its_place_and_survives_being_written() {
     label_and_no_standing.parse::<Standing>().unwrap_err();
 }
 
-/// Where the thresholds come from: how each feature spreads over samples that
-/// the evaluation above never sees.
-///
-/// `cargo test -p argos_engine --test triage thresholds -- --nocapture` prints
-/// the table that a change of a threshold is made from.
 mod thresholds {
     use argos_engine::carve::raster::decode_rgba;
     use argos_engine::finding::Format;

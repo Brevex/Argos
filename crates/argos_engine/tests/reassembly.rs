@@ -238,8 +238,6 @@ fn assert_is_whole_jpeg(bytes: &[u8]) {
     assert_eq!(verdict, Verdict::Whole(bytes.len() as u64));
 }
 
-/// A camera's picture is known by its thumbnail, and one without by its rows
-/// alone.
 #[test]
 fn a_photograph_comes_back_from_pieces_in_any_order() {
     let with_thumbnail = picture(Camera::COMPACT, 0x0432_1010);
@@ -258,8 +256,6 @@ fn a_photograph_comes_back_from_pieces_in_any_order() {
     }
 }
 
-/// A last piece of a few rows tells little. That an image ends in it, and with the
-/// last unit of the photograph, tells the rest.
 #[test]
 fn a_last_piece_of_a_few_rows_is_known_by_the_number_of_units() {
     for (seed, held) in [(0x0900_0160, 60), (0x0900_0240, 16)] {
@@ -269,9 +265,6 @@ fn a_last_piece_of_a_few_rows_is_known_by_the_number_of_units() {
     }
 }
 
-/// Of a file that lies in pieces the last is often a cluster of a few hundred
-/// bytes, and those show next to nothing. That so few places have as many units
-/// left tells most of it, and the pixels some of the rest.
 #[test]
 fn a_last_cluster_of_a_few_hundred_bytes_comes_back() {
     for tail in [300, 500, 700] {
@@ -286,9 +279,6 @@ fn a_last_cluster_of_a_few_hundred_bytes_comes_back() {
     }
 }
 
-/// What lies behind the last cluster that is left has units of its own, and is
-/// read as the last ones of the photograph. It ends too soon, or goes on when
-/// they are all there, and that says nothing against the pieces in front of it.
 #[test]
 fn a_photograph_whose_last_cluster_is_gone_keeps_all_others() {
     let in_two_pieces = [0x0911_0000, 0x0911_0002].map(|seed| (seed, true));
@@ -316,8 +306,6 @@ fn a_photograph_whose_last_cluster_is_gone_keeps_all_others() {
     }
 }
 
-/// Noise behind the last cluster that is left is no end of an image, however few
-/// units the decoder makes of it.
 #[test]
 fn a_photograph_whose_end_is_gone_keeps_all_that_is_left() {
     let evidence_grows = [
@@ -345,8 +333,6 @@ fn a_photograph_whose_end_is_gone_keeps_all_that_is_left() {
     }
 }
 
-/// A picture can carry the thumbnail of another one, which has the same sky. It
-/// tells a little of the first units and then speaks against all the others.
 #[test]
 fn a_thumbnail_that_goes_wrong_early_takes_nothing_from_a_photograph() {
     let [own, other] = [0x0915_001C, 0x0916_001C].map(|seed| picture(Camera::COMPACT, seed));
@@ -355,9 +341,6 @@ fn a_thumbnail_that_goes_wrong_early_takes_nothing_from_a_photograph() {
     assert_comes_back_in_part(&plant(noisy_disk(192, 1), &image, &[(held, 4)]));
 }
 
-/// On a hard disk each place that is tried is a movement of its head. No piece
-/// ends where its data goes on by itself, so nothing is looked for behind such a
-/// place, and nothing is followed that tells little more than chance.
 #[test]
 fn few_places_are_tried_and_none_is_followed_for_little() {
     let disk_with_data_of = |others: Range<u64>| {
@@ -389,9 +372,6 @@ fn few_places_are_tried_and_none_is_followed_for_little() {
     assert_eq!(cost.path_decodes, 1, "{cost:?}");
 }
 
-/// Where nothing was written, or all was erased, a medium gives back one byte.
-/// Zeros read as flat blocks of the picture and `0xFF` as fill before a marker,
-/// for as long as they last.
 #[test]
 fn an_erased_area_behind_a_piece_is_no_part_of_it() {
     let image = picture(Camera::COMPACT, 0x0432_1012);
@@ -407,8 +387,6 @@ fn an_erased_area_behind_a_piece_is_no_part_of_it() {
     }
 }
 
-/// A copy of a medium that broke off ends at any byte, and a file inside another one
-/// begins at any.
 #[test]
 fn a_piece_has_no_byte_behind_the_end_of_the_medium_or_of_what_is_free() {
     let image = picture(Camera::COMPACT, 0x0432_1012);
@@ -428,8 +406,6 @@ fn a_piece_has_no_byte_behind_the_end_of_the_medium_or_of_what_is_free() {
     }
 }
 
-/// What is left of a photograph whose rest is gone is its first piece, and
-/// nothing beside it.
 #[test]
 fn a_photograph_whose_rest_is_gone_is_given_nothing_else() {
     let [image, other] = [0x0432_1013, 0x0432_1014].map(|seed| picture(Camera::COMPACT, seed));
@@ -439,8 +415,6 @@ fn a_photograph_whose_rest_is_gone_is_given_nothing_else() {
     assert_comes_back_in_part(&plant(disk, &image, &[(held, 4)]));
 }
 
-/// A bar that somebody put over a picture foretells itself, and ends in a line across
-/// all of it that nothing foretold. Neither ends the piece.
 #[test]
 fn a_bar_over_a_picture_does_not_end_it() {
     let shown = Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, 0x0B0A_0004, 85);
@@ -453,8 +427,6 @@ fn a_bar_over_a_picture_does_not_end_it() {
     }
 }
 
-/// The data of another photograph right behind it does not break the decoder off,
-/// so it is for the picture to say where the piece ends, to the cluster.
 #[test]
 fn a_piece_ends_where_the_data_of_another_photograph_begins() {
     let pair = |seed: u64| [0x0432_2000 + seed, 0x0432_2000 + seed + 1000];
@@ -493,9 +465,6 @@ fn a_piece_ends_where_the_data_of_another_photograph_begins() {
     }
 }
 
-/// A single cluster of another photograph holds a few rows of units, and only a part
-/// of the last. That part does not make up for what the others say against it, and
-/// a rest that seems to go on behind it does not say that it belongs.
 #[test]
 fn a_cluster_of_another_photograph_behind_a_piece_is_left_out() {
     let rest_does_not_go_on = [
@@ -539,8 +508,6 @@ fn assert_ends_behind(start: usize, held: &[u8], other: &[u8]) {
     assert_eq!(beginning.range, first);
 }
 
-/// From one plain sky to another the row above goes on, and behind that the rows of
-/// the other photograph do from each other. Its pixels do not.
 #[test]
 fn a_piece_ends_where_its_pixels_say_so_though_the_rows_go_on() {
     for (has_exif, camera, size, seed, held, skipped) in [
@@ -563,8 +530,6 @@ fn a_piece_ends_where_its_pixels_say_so_though_the_rows_go_on() {
     }
 }
 
-/// Within a plain sky the pixels say nothing, and nor does the row above. The rows of the
-/// other photograph soon make up for what the thumbnail tells against them.
 #[test]
 fn a_piece_ends_where_only_the_thumbnail_says_so() {
     for (camera, seed, held, skipped) in [
@@ -578,8 +543,6 @@ fn a_piece_ends_where_only_the_thumbnail_says_so() {
     }
 }
 
-/// Nothing foretells what lies below a plain sky, or within a bar. But there the evidence
-/// does not fall, or the thumbnail makes up for it, or the pixels go on.
 #[test]
 fn a_piece_goes_on_where_little_foretells_its_picture() {
     let wide = |camera: Camera, seed| camera.picture((2048, 512), TAKEN, seed);
@@ -597,9 +560,6 @@ fn a_piece_goes_on_where_little_foretells_its_picture() {
     }
 }
 
-/// A file lies on the clusters of its volume, and what was written over it since on those
-/// of another. So its beginning can end anywhere within one of its own. A decoder gets over
-/// a sector of text as often as not, and over that between two such ends.
 #[test]
 fn a_piece_ends_where_a_cluster_of_another_volume_begins() {
     let text = b"The quick brown fox jumps over the lazy dog. ".repeat(4096);
@@ -617,9 +577,6 @@ fn a_piece_ends_where_a_cluster_of_another_volume_begins() {
     }
 }
 
-/// The end of a smaller picture lies behind the first piece, and behind that the
-/// photograph seems to go on. Too many units say that it does not. The pixels are
-/// torn most in the middle of the smaller one, but the photograph ended before it.
 #[test]
 fn a_photograph_ends_in_front_of_another_wherever_its_pixels_are_torn() {
     for (camera, seed, smaller, other, held) in [
@@ -637,9 +594,6 @@ fn a_photograph_ends_in_front_of_another_wherever_its_pixels_are_torn() {
     }
 }
 
-/// Whoever takes a scene twice moves in between. What the thumbnail and the row
-/// above say of the one shot they say of the other, and here it has the right
-/// number of units as well. The lines of its pixels lie elsewhere.
 #[test]
 fn another_shot_of_the_scene_is_no_rest_of_a_photograph() {
     let thumbnail_and_rows_fit_both = (0x5C0E_001B, (0, 2), 14);
@@ -659,9 +613,6 @@ fn another_shot_of_the_scene_is_no_rest_of_a_photograph() {
     }
 }
 
-/// The same right behind the first piece, where nothing but the number of units
-/// says that something is wrong. Then the pixels say where. That number can come
-/// out by chance, so they are asked as well when it is right.
 #[test]
 fn a_piece_that_goes_on_as_another_shot_is_cut_where_that_begins() {
     let beyond_the_range_of_levels = (Camera::PHONE, 0x5C0E_0007, (38, 4), 9, -2);
@@ -684,9 +635,6 @@ fn a_piece_that_goes_on_as_another_shot_is_cut_where_that_begins() {
     }
 }
 
-/// The other shot can lie in pieces as well, and the second of them joins the first
-/// as it should. The pixels are asked where each piece goes on, then, and not only
-/// in the last.
 #[test]
 fn another_shot_in_pieces_is_cut_where_the_first_of_them_begins() {
     for (camera, seed, moved, held, later) in [
@@ -709,9 +657,6 @@ fn another_shot_in_pieces_is_cut_where_the_first_of_them_begins() {
     }
 }
 
-/// The halves of two shots that have the right number of units together are an
-/// image to every decoder. The pixels say where the second begins, and as they
-/// say so of a whole photograph now and then, that alone takes nothing from it.
 #[test]
 fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
     let break_in = |image: &[u8]| {
@@ -737,10 +682,6 @@ fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
     }
 }
 
-/// In a plain sky the pixels say nothing, and from there on the other shot goes
-/// on from piece to piece as well as this one did. The number of its units says
-/// that a join is wrong, and least speaks for the first. Where that number never
-/// comes out, a join about which the pixels say nothing is none.
 #[test]
 fn a_join_in_a_plain_sky_stands_by_the_number_of_units_alone() {
     for (seed, moved, held, later) in [
@@ -761,9 +702,6 @@ fn a_join_in_a_plain_sky_stands_by_the_number_of_units_alone() {
     }
 }
 
-/// Two pictures can be one but for how bright they are in part. When the image
-/// ends with the right number of units by way of either, that does not choose
-/// between them.
 #[test]
 fn of_two_places_that_tell_as_much_neither_is_taken() {
     let image = picture(Camera::COMPACT, 0x0432_1015);
@@ -790,7 +728,6 @@ fn of_two_places_that_tell_as_much_neither_is_taken() {
     assert_eq!(path.possible_continuations, None);
 }
 
-/// The same of a piece in the middle, behind which the photograph goes on alike.
 #[test]
 fn of_two_pieces_for_the_middle_neither_is_taken() {
     let image = picture(Camera::COMPACT, 0x0432_1025);
@@ -805,8 +742,6 @@ fn of_two_pieces_for_the_middle_neither_is_taken() {
     assert_is_layout(&reassemble(&layout, &[second_middle]), &layout);
 }
 
-/// What the index keeps does not depend on how fine an encoder was, so a medium
-/// is read once for all photographs with the same tables of codes.
 #[test]
 fn one_reading_serves_photographs_of_every_quality() {
     let fine = photo_jpeg_with_quality(1600, 1200, 0x0432_1016, 92);
@@ -824,9 +759,6 @@ fn one_reading_serves_photographs_of_every_quality() {
     assert_is_layout(&path.expect("nothing stopped it"), &layout);
 }
 
-/// Another photograph of the same camera can carry the decoder on exactly where
-/// one breaks off: the same tables, and as many blocks as are missing. Only the
-/// picture shows that they are two.
 #[test]
 fn a_join_that_decodes_but_shows_is_no_file() {
     const MCUS_PER_ROW: usize = 80;
@@ -855,8 +787,6 @@ fn a_join_that_decodes_but_shows_is_no_file() {
     }
 }
 
-/// The checksum of the chunk that goes across a join covers both sides of it,
-/// so a PNG comes back wherever it was split and whichever way it went on.
 #[test]
 fn a_png_in_pieces_comes_back_wherever_it_was_split() {
     let [chunk_of_libpng, largest_usual_chunk, one_chunk_for_all] = [8 << 10, 64 << 10, usize::MAX];
@@ -878,8 +808,6 @@ fn a_png_in_pieces_comes_back_wherever_it_was_split() {
     assert_png_comes_back(search_png(&layout, &[]), &layout);
 }
 
-/// The join is proven by a length on one side of it and a whole checksum on
-/// the other.
 #[test]
 fn a_png_cut_inside_a_length_or_a_checksum_is_not_found() {
     let plain = photo_png(120, 90, 0x0432_1009, 8 << 10);
@@ -914,7 +842,6 @@ fn a_png_cut_inside_a_length_or_a_checksum_is_not_found() {
     assert_eq!(lost, cannot_be_proven);
 }
 
-/// Four letters name a chunk, and in text most places have four.
 #[test]
 fn a_png_is_looked_for_in_text_at_little_cost() {
     let sentence = b"Nothing here is a picture or goes on with one. ";
@@ -942,8 +869,6 @@ fn a_png_is_looked_for_in_text_at_little_cost() {
     assert_png_comes_back(attempt, &layout);
 }
 
-/// Two artifacts over the same bytes would be two reports of one file, which
-/// no merge can join because their hashes differ.
 #[test]
 fn bytes_another_recovery_already_claimed_are_not_offered_to_a_search() {
     let drawing = photo_png(300, 200, 0x0432_1002, 8 << 10);
@@ -958,8 +883,6 @@ fn bytes_another_recovery_already_claimed_are_not_offered_to_a_search() {
     assert!(!path.is_whole && path.extents.len() == 1, "{path:?}");
 }
 
-/// An erased area decodes as flat blocks for as long as it lasts, and most of a
-/// disk can be one.
 #[test]
 fn a_search_does_not_decode_its_way_through_an_erased_area() {
     const ERASED: usize = 64 * BLOCK;
@@ -988,9 +911,6 @@ fn a_search_does_not_decode_its_way_through_an_erased_area() {
     );
 }
 
-/// A fragment behind the header runs forward from there and can reach back over
-/// it. This PNG is made to decode whole that way: what follows its first three
-/// blocks is one more block and then its own beginning again.
 #[test]
 fn no_byte_is_reported_twice_in_one_image() {
     let chunk = |data: &[u8]| {
@@ -1035,9 +955,6 @@ fn the_hypothesis_budget_bounds_the_search() {
     assert_eq!(attempt.cost.hypotheses, 1);
 }
 
-/// A filesystem allocates in clusters counted from its own start, so the
-/// fragments of a volume that begins between two clusters lie off the grid
-/// counted from the start of the medium.
 #[test]
 fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
     const VOLUME: usize = 1;
@@ -1072,8 +989,6 @@ fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
     assert_is_layout(&reassemble_on(&photo, &[], from_the_volume), &photo);
 }
 
-/// A used disk holds far more icons than photographs, and the header of a PNG
-/// states its size before any data.
 #[test]
 fn a_fragmented_png_declares_its_size_so_a_search_can_skip_the_small_ones() {
     let half_of = |image: &[u8]| {
@@ -1091,7 +1006,6 @@ fn a_fragmented_png_declares_its_size_so_a_search_can_skip_the_small_ones() {
     assert!(picture.meets_min_long_side(300));
 }
 
-/// What a search is told to stop with keeps it from going on.
 #[test]
 fn a_search_ends_when_it_is_told_to() {
     let at_once = || true;
@@ -1107,10 +1021,6 @@ fn a_search_ends_when_it_is_told_to() {
     assert_eq!(path, None);
 }
 
-/// Photographs of which some is gone, put together around that.
-///
-/// Every test writes over the parts of a photograph that it chose. So it is known
-/// where on the disk the others lie, and what each of its pixels was.
 mod rebuild {
     use std::ops::Range;
     use std::{iter, slice};
@@ -1306,8 +1216,6 @@ mod rebuild {
         usize::try_from(data.byte_offset()).expect("inside the image")
     }
 
-    /// Whatever was written over the middle, the end is known by its thumbnail and by
-    /// the number of units. The data of another photograph decodes as well as its own.
     #[test]
     fn a_photograph_whose_middle_is_gone_is_put_together_around_it() {
         let text = b"The quick brown fox jumps over the lazy dog. ".repeat(4096);
@@ -1334,8 +1242,6 @@ mod rebuild {
         }
     }
 
-    /// A file lies on the clusters of its volume, and what was written over it since on those
-    /// of another. So its end can begin anywhere within one of its own.
     #[test]
     fn an_end_begins_where_a_cluster_of_another_volume_ends() {
         let gap = 12..24;
@@ -1352,8 +1258,6 @@ mod rebuild {
         }
     }
 
-    /// In the first row nothing but a fault says where the beginning ends. So what lies
-    /// there counts for nothing, and the photograph has its end alone.
     #[test]
     fn a_beginning_of_less_than_two_rows_is_not_believed() {
         let image = picture(Camera::COMPACT, 0x0A_0002);
@@ -1368,8 +1272,6 @@ mod rebuild {
         photo.assert_rebuilt(&rebuilt);
     }
 
-    /// Decoders pass over fill in the data, and no encoder puts any there. So the end is
-    /// what lies behind it.
     #[test]
     fn an_end_has_no_fill_in_its_data() {
         const FILL: u8 = 0xFF;
@@ -1389,8 +1291,6 @@ mod rebuild {
         photo.assert_rebuilt(&rebuilt);
     }
 
-    /// The thumbnail of a picture of another shape has bars. The beginning says whether
-    /// this one has, and when none is left the end does.
     #[test]
     fn an_end_says_how_the_thumbnail_lies_when_the_beginning_does_not() {
         let image = Camera::COMPACT.picture((1152, 648), TAKEN, 0x0A_0011);
@@ -1399,8 +1299,6 @@ mod rebuild {
             .assert_comes_back();
     }
 
-    /// What another photograph has from the same byte on lies as far away as the end of
-    /// this one did. The thumbnail alone knows better.
     #[test]
     fn the_end_of_another_scene_is_refused() {
         for (camera, seed, gap) in [
@@ -1420,8 +1318,6 @@ mod rebuild {
         }
     }
 
-    /// What is left above and below says how many bytes a unit takes. So too few or too many
-    /// between the two are not those of what is missing, however much the end shows.
     #[test]
     fn an_end_lies_as_far_behind_as_its_units_take() {
         let gap = 12..32;
@@ -1442,8 +1338,6 @@ mod rebuild {
         }
     }
 
-    /// Two pictures can have the same bars. What lies between these tells them apart, and
-    /// an end that is nothing but bar is anyone's.
     #[test]
     fn a_bar_is_no_picture() {
         let picture = |seed| Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, seed, 85);
@@ -1461,9 +1355,6 @@ mod rebuild {
         }
     }
 
-    /// Its thumbnail shows another shot of the scene as well. Nothing was written over
-    /// between the two when that begins where this one ends, and too much was when all of
-    /// the other one lies between them.
     #[test]
     fn the_end_of_another_shot_of_the_scene_is_refused() {
         let camera = Camera::COMPACT;
@@ -1486,8 +1377,6 @@ mod rebuild {
         }
     }
 
-    /// In front of its end lies data of another shot of the scene, whose units decode as
-    /// well and which its thumbnail shows as well.
     #[test]
     fn what_another_shot_of_the_scene_has_in_front_of_an_end_is_left_out() {
         for (camera, seed, moved) in [
@@ -1508,7 +1397,6 @@ mod rebuild {
         }
     }
 
-    /// Behind the hole the picture is plain, and the thumbnail tells nothing of that.
     #[test]
     fn an_end_begins_where_its_data_does_and_not_where_the_thumbnail_shows_it() {
         for (seed, gap) in [(0x0A_0113, 12..24), (0x0A_011F, 8..12)] {
@@ -1518,8 +1406,6 @@ mod rebuild {
         }
     }
 
-    /// Nothing smaller than a cluster is written over, but a sector can go bad. Then the
-    /// rows above and below it touch, and say that both are of one picture.
     #[test]
     fn a_photograph_goes_on_behind_a_bad_sector() {
         const SECTOR: usize = 512;
@@ -1549,8 +1435,6 @@ mod rebuild {
         photo.assert_rebuilt_from(slice::from_ref(&in_front_of_it), &rebuilt);
     }
 
-    /// Nothing counts the units of what lies between two holes from either side. The thumbnail,
-    /// the bytes of the holes and the pixels say together where it belongs, to the unit.
     #[test]
     fn what_lies_between_two_holes_has_its_place() {
         for (camera, seed, gaps) in [
@@ -1567,8 +1451,6 @@ mod rebuild {
         }
     }
 
-    /// Clusters of two volumes can end a sector apart, and a decoder goes on through one that is
-    /// something else's. So a part ends with the first of the two.
     #[test]
     fn a_part_ends_where_a_cluster_of_another_volume_does() {
         for (camera, seed, behind) in [
@@ -1588,8 +1470,6 @@ mod rebuild {
         }
     }
 
-    /// Cameras make the thumbnail of what they like. So that lies a little too low at the top of
-    /// the picture and too high at its bottom, and all of the parts say together by how much.
     #[test]
     fn a_thumbnail_can_show_a_little_more_than_the_picture() {
         for (camera, seed, rows) in [
@@ -1605,8 +1485,6 @@ mod rebuild {
         }
     }
 
-    /// It can also lie a unit or more beside the picture. The left side of that meets its right
-    /// one where a row begins, whatever the thumbnail shows, and a restart marker counts.
     #[test]
     fn the_pixels_and_the_markers_say_in_which_column_a_part_begins() {
         for (camera, seed, right) in [
@@ -1623,9 +1501,6 @@ mod rebuild {
         }
     }
 
-    /// The parts come back when the end of the photograph is gone as well, and when nothing is
-    /// left in front of them but its header. They say then whether the thumbnail has bars, as
-    /// one of a picture has that is wider than it.
     #[test]
     fn parts_need_no_end_and_no_beginning() {
         for (camera, width, seed) in [
@@ -1646,9 +1521,6 @@ mod rebuild {
         }
     }
 
-    /// Something else lies in a hole, as wide as the photograph and in its coding. When the
-    /// thumbnail shows none of it, or when the bytes in front of it say that it cannot have the
-    /// place that the thumbnail shows, it has none.
     #[test]
     fn a_piece_that_is_not_the_photographs_has_no_place() {
         for (camera, seed) in [
@@ -1675,8 +1547,6 @@ mod rebuild {
         }
     }
 
-    /// A part can end in a plain picture, and what was written over the next one begin with
-    /// another. Then the pixels say nothing where the two meet, but the row above does.
     #[test]
     fn a_part_ends_where_another_plain_picture_begins() {
         let (early, late) = ([4..7, 14..24], [14..17, 24..34]);
@@ -1696,8 +1566,6 @@ mod rebuild {
         }
     }
 
-    /// A camera that is set to finer steps writes the same tables of codes. What it writes then
-    /// reads as the photograph's, with more contrast than there is between black and white.
     #[test]
     fn a_photograph_with_finer_steps_is_no_part() {
         for (camera, seed, other, quality) in [
@@ -1724,7 +1592,6 @@ mod rebuild {
         }
     }
 
-    /// Fewer than two rows say too little of whose they are, and which column they begin in.
     #[test]
     fn less_than_two_rows_have_no_place() {
         for (camera, seed) in [
@@ -1740,9 +1607,6 @@ mod rebuild {
         }
     }
 
-    /// In a wide picture a block takes less than a row. What lies below the hole touches what lies
-    /// above it then, and the lines at which they do say how many units are gone and how bright
-    /// the part is. No thumbnail has to show it.
     #[test]
     fn less_than_a_row_gone_is_counted_by_the_lines_that_touch() {
         for (camera, seed) in [
@@ -1759,7 +1623,6 @@ mod rebuild {
         }
     }
 
-    /// What lies behind the hole can be another photograph's.
     #[test]
     fn what_does_not_go_on_from_the_lines_above_it_is_no_part() {
         for (camera, seed) in [
@@ -1783,8 +1646,6 @@ mod rebuild {
         }
     }
 
-    /// Parts that touch have one place in the picture together. So a short one has it with the one
-    /// behind it, or with the one in front of it when the thumbnail does not show it at all.
     #[test]
     fn a_short_part_has_its_place_with_the_one_that_it_touches() {
         for (camera, seed) in [(Camera::PHONE, 0x0A_0001), (Camera::TURNED, 0x0A_0003)] {
@@ -1812,8 +1673,6 @@ mod rebuild {
         }
     }
 
-    /// Some cameras make the thumbnail of another part of what they saw than the picture. Then no
-    /// part has its place by it, and the beginning says so.
     #[test]
     fn a_thumbnail_that_the_beginning_speaks_against_places_nothing() {
         for seed in [0x0A_000C, 0x0A_0017] {
@@ -1829,7 +1688,6 @@ mod rebuild {
         }
     }
 
-    /// A manifest of another program can state anything of the parts of a photograph.
     #[test]
     fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         type Change = (&'static str, fn(&mut ResumePoint));
@@ -1872,10 +1730,6 @@ mod rebuild {
     }
 }
 
-/// Pieces of photographs whose header is gone, shown as pictures of their own.
-///
-/// Every test takes a piece out of a photograph that it has whole. So it is known
-/// which part of the photograph a picture has to show.
 mod graft {
     use std::cell::Cell;
     use std::io::Cursor;
@@ -2091,9 +1945,6 @@ mod graft {
         shown
     }
 
-    /// The header of one photograph reads the data of every other of its camera. The data itself
-    /// says how wide the picture is, whether the blocks of a unit lie beside each other or not,
-    /// and in which column it begins.
     #[test]
     fn a_piece_is_shown_as_it_was_with_the_header_of_another_photograph() {
         for camera in CAMERAS_WITH_TYPICAL_TABLES {
@@ -2129,7 +1980,6 @@ mod graft {
         }
     }
 
-    /// Nearly all cameras write the same tables, so the photographs themselves need not lend any.
     #[test]
     fn a_piece_is_shown_when_no_photograph_lends_its_header() {
         for camera in CAMERAS_WITH_TYPICAL_TABLES {
@@ -2148,8 +1998,6 @@ mod graft {
         }
     }
 
-    /// The headers of another camera, whose steps are three times as small or as large, make a
-    /// picture of nothing but grey, or of black and white.
     #[test]
     fn a_picture_is_neither_pale_nor_burnt_with_the_steps_of_another_camera() {
         for camera in CAMERAS_WITH_TYPICAL_TABLES {
@@ -2168,9 +2016,6 @@ mod graft {
         }
     }
 
-    /// The rows of a picture go on from each other the best with the steps of its camera, and
-    /// with those the contrast is that of a photograph. Of two that are the same in both the one
-    /// comes first that is as wide, and of these the nearest.
     #[test]
     fn the_header_is_that_of_the_camera_that_took_it() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
@@ -2218,8 +2063,6 @@ mod graft {
         image
     }
 
-    /// The data of one goes on in that of another without a fault, so only the pixels say where
-    /// one ends.
     #[test]
     fn photographs_that_lie_behind_each_other_are_shown_one_by_one() {
         let three = [
@@ -2255,7 +2098,6 @@ mod graft {
         }
     }
 
-    /// Where one is of another width, its rows do not go on in those of the others.
     #[test]
     fn photographs_of_other_widths_are_shown_each_with_its_own() {
         let images = [
@@ -2279,7 +2121,6 @@ mod graft {
         }
     }
 
-    /// A plain bar says nothing itself of how wide it is, and what lies above it does.
     #[test]
     fn a_piece_is_shown_that_ends_in_a_plain_bar() {
         let image = Camera::COMPACT.letterboxed_picture((1024, 768), TAKEN, 0x0C_0002, 160);
@@ -2289,8 +2130,6 @@ mod graft {
         assert_shows(&graft, &image, &disk, bytes_at_block(40, left));
     }
 
-    /// Something has to lead up to where the levels of a piece go on from. So one that begins
-    /// with a row lends its first unit for that.
     #[test]
     fn a_piece_that_begins_with_a_row_is_shown() {
         for (seed, first) in [(0x0C_0003, 21), (0x0C_0004, 22), (0x0C_0004, 38)] {
@@ -2304,8 +2143,6 @@ mod graft {
         }
     }
 
-    /// Clusters end wherever the data of something else begins, and nothing in front of there is
-    /// lost. That is a marker, with fill in front of it or without, or codes that no table has.
     #[test]
     fn a_piece_goes_on_to_the_byte_at_which_its_data_breaks() {
         let marker = [0xFF, 0xD8, 0xFF, 0xE1];
@@ -2339,8 +2176,6 @@ mod graft {
         }
     }
 
-    /// A decoder reads zeroes as units, and goes on in what lies behind them. No image has as
-    /// many in its data.
     #[test]
     fn a_piece_ends_where_nothing_was_written() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
@@ -2361,7 +2196,6 @@ mod graft {
         }
     }
 
-    /// What shows nothing itself does not hide what lies in front of it.
     #[test]
     fn a_piece_is_shown_that_lies_in_front_of_what_shows_nothing() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
@@ -2376,8 +2210,6 @@ mod graft {
         }
     }
 
-    /// Nothing in a picture without any detail says how wide it is. A wrong width would show
-    /// what never was.
     #[test]
     fn a_piece_that_does_not_say_how_wide_it_is_is_not_shown() {
         let donors = [donor(&photo_jpeg(1024, 768, 0x0D_0001))];
@@ -2396,8 +2228,6 @@ mod graft {
         grafts.iter().map(|graft| graft.dimensions.0).collect()
     }
 
-    /// The last units of a row can be wider than what is left of the picture. Its header says
-    /// how much that is.
     #[test]
     fn a_picture_has_no_more_columns_than_that_of_its_camera() {
         let [image, other] =
@@ -2406,7 +2236,6 @@ mod graft {
         assert_eq!(widths_of(&grafts_of(&disk, &[donor(&other)])), [1020]);
     }
 
-    /// Of a small picture a part shows nothing, and web pages have thousands of them.
     #[test]
     fn a_piece_of_a_small_picture_is_not_shown() {
         let small = Camera::COMPACT.picture((560, 420), TAKEN, 0x0C_0002);
@@ -2419,8 +2248,6 @@ mod graft {
         assert_eq!(grafts_of(&disk, &[donor(&large)]), []);
     }
 
-    /// A camera writes its EXIF first and the tables behind it. When only that is written over,
-    /// what is left of the header says all that there is to say, and nothing is guessed.
     #[test]
     fn a_photograph_that_lost_the_front_of_its_header_comes_back_as_it_was() {
         for camera in CAMERAS_WITH_TYPICAL_TABLES {
@@ -2448,7 +2275,6 @@ mod graft {
         }
     }
 
-    /// A damaged header can still read its data when no decoder of pictures takes it.
     #[test]
     fn a_header_with_which_no_picture_opens_is_not_kept() {
         const LEVELS_WITH_A_CODE: [u8; 3] = [9, 10, 11];
@@ -2467,8 +2293,6 @@ mod graft {
         assert!(pixels(&file_of(&disk, &graft).bytes).height() > 700);
     }
 
-    /// Of an image whose header is all there it is known where it begins. It broke off, or no
-    /// decoder knows it, and it has no use for the header of another.
     #[test]
     fn data_behind_its_own_whole_header_is_not_shown_with_another() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
@@ -2482,8 +2306,6 @@ mod graft {
         assert_eq!(grafts_of(&disk, &typical).len(), 1);
     }
 
-    /// The header in front of a piece can be its own, and what lay behind it is gone. Or it is
-    /// that of a picture of another width. Nobody has the piece then.
     #[test]
     fn a_piece_is_shown_whatever_header_lies_in_front_of_it() {
         let image = picture(Camera::COMPACT, 0x0C_0002);
