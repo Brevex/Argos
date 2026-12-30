@@ -9,9 +9,9 @@
 //! its first whole unit does.
 
 use std::io::Cursor;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
-use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanStop};
+use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanSource, ScanStop};
 use super::evidence::{Look, count, real};
 use super::join::MAX_UNITS;
 use super::raster::Raster;
@@ -184,29 +184,31 @@ impl Units {
             u32::from(header.restart_interval()),
         );
         let mut units = Self::none(from);
-        let outcome = entropy::follow(
-            &mut Cursor::new(bytes),
+        let source = ScanSource {
+            src: &mut Cursor::new(bytes),
             header,
-            from.rebased(0),
-            sector_at,
-            bytes.len() as u64,
+            limit: bytes.len() as u64,
             scratch,
-            |unit| {
-                let behind = unit.next.rebased(into + unit.next.byte_offset());
-                let is_at_marker = interval > 0 && behind.mcu_index().is_multiple_of(interval);
-                units.places.push(if is_at_marker {
-                    behind.byte_aligned()
-                } else {
-                    behind
-                });
-                units.spreads.push(unit.dc_ranges);
-                units.looks.push(Look {
-                    level: level(&unit.dc_sums),
-                    edges: unit.edge_rows,
-                });
-                units.looks.len() < MAX_UNITS || unit.next.mcu_index() == header.mcu_count()
-            },
-        );
+        };
+        let outcome = source.follow(from, sector_at, |unit| {
+            let behind = unit.next.rebased(into + unit.next.byte_offset());
+            let is_at_marker = interval > 0 && behind.mcu_index().is_multiple_of(interval);
+            units.places.push(if is_at_marker {
+                behind.byte_aligned()
+            } else {
+                behind
+            });
+            units.spreads.push(unit.dc_ranges);
+            units.looks.push(Look {
+                level: level(&unit.dc_sums),
+                edges: unit.edge_rows,
+            });
+            if units.looks.len() < MAX_UNITS || unit.next.mcu_index() == header.mcu_count() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
         let outcome = outcome.ok()?;
         (units.stop, units.end) = (outcome.stop, into + outcome.end.get());
         Some(units)

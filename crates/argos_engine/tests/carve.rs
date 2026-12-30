@@ -875,9 +875,10 @@ fn fill_belongs_to_an_image_only_when_it_goes_on_behind_it() {
 /// making this test pass.
 mod recording {
     use std::io::Cursor;
+    use std::ops::ControlFlow;
 
     use argos_engine::carve::Scratch;
-    use argos_engine::carve::entropy::{self, JpegHeader, ScanOutcome};
+    use argos_engine::carve::entropy::{self, JpegHeader, ScanOutcome, ScanSource};
     use argos_engine::fixture::images::{
         Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
         with_flipped_byte,
@@ -986,22 +987,19 @@ mod recording {
             let mut sums = 0xCBF2_9CE4_8422_2325_u64;
             let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
             let sector = data.byte_offset().wrapping_neg() % 512;
-            let all = entropy::follow(
+            let source = ScanSource {
                 src,
-                &header,
-                data.rebased(0),
-                sector,
-                len,
+                header: &header,
+                limit: len,
                 scratch,
-                |unit| {
-                    places.push(unit.next);
-                    for sum in unit.dc_sums {
-                        sums =
-                            (sums ^ u64::from(sum.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
-                    }
-                    true
-                },
-            );
+            };
+            let all = source.follow(data, sector, |unit| {
+                places.push(unit.next);
+                for sum in unit.dc_sums {
+                    sums = (sums ^ u64::from(sum.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
+                }
+                ControlFlow::Continue(())
+            });
             let all = all.expect(MEMORY);
             lines.push(format!("{name}\tfollow\t{} sums={sums:016x}", render(&all)));
 
@@ -1009,9 +1007,13 @@ mod recording {
             let rest = held(data.byte_offset() + half.byte_offset());
             let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
             let sector = (data.byte_offset() + half.byte_offset()).wrapping_neg() % 512;
-            let on = entropy::follow(src, &header, half.rebased(0), sector, len, scratch, |_| {
-                true
-            });
+            let source = ScanSource {
+                src,
+                header: &header,
+                limit: len,
+                scratch,
+            };
+            let on = source.follow(half, sector, |_| ControlFlow::Continue(()));
             let on = on.expect(MEMORY);
             assert_eq!(
                 (on.mcus_decoded, on.stop, on.end.get() + half.byte_offset()),

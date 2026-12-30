@@ -29,8 +29,9 @@
 //! asked what else goes on there ([`torn`]).
 
 use std::io::{Read, Seek};
+use std::ops::ControlFlow;
 
-use super::entropy::{self, DecoderPosition, JpegHeader, ScanStop};
+use super::entropy::{DecoderPosition, JpegHeader, ScanSource, ScanStop};
 use super::evidence::{FALL, Guide, Look, Rows, Sketch, Thumbnail, WINDOW_UNITS, count, real};
 use super::raster::Raster;
 use super::strands::{Proposal, Strands};
@@ -655,27 +656,29 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             }
         };
         let mut left = most;
-        let outcome = entropy::follow(
-            &mut stream,
+        let source = ScanSource {
+            src: &mut stream,
             header,
-            mark.place.rebased(0),
-            sector_at,
             limit,
-            self.scratch,
-            |unit| {
-                if let Some(place) = on_medium(unit.next.byte_offset()) {
-                    mark_before(place, last);
-                    last = Some(unit.next.rebased(place));
-                }
-                looks.push(Look {
-                    level: level(&unit.dc_sums),
-                    edges: unit.edge_rows,
-                });
-                left -= 1;
-                // Behind the last unit the decoder still looks for the end.
-                left > 0 || unit.next.mcu_index() == header.mcu_count()
-            },
-        );
+            scratch: self.scratch,
+        };
+        let outcome = source.follow(mark.place, sector_at, |unit| {
+            if let Some(place) = on_medium(unit.next.byte_offset()) {
+                mark_before(place, last);
+                last = Some(unit.next.rebased(place));
+            }
+            looks.push(Look {
+                level: level(&unit.dc_sums),
+                edges: unit.edge_rows,
+            });
+            left -= 1;
+            // Behind the last unit the decoder still looks for the end.
+            if left > 0 || unit.next.mcu_index() == header.mcu_count() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
         let Ok(outcome) = outcome else {
             return Track {
                 marks,

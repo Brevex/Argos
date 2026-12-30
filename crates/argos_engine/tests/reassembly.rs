@@ -6,9 +6,10 @@
 
 use std::io::{Cursor, Read, Seek};
 use std::num::NonZero;
+use std::ops::ControlFlow;
 
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::entropy::{self, JpegHeader};
+use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
 use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
 use argos_engine::carve::strands::Strands;
@@ -63,10 +64,15 @@ fn unit_ends(image: &[u8]) -> Vec<usize> {
     let (header, data) = header.expect(MEMORY).expect("a header");
     let begins = usize::try_from(data.byte_offset()).expect("inside the image");
     let mut ends = vec![begins];
-    let (src, end) = (&mut Cursor::new(&image[begins..]), end - data.byte_offset());
-    let whole = entropy::follow(src, &header, data.rebased(0), 0, end, scratch, |unit| {
+    let source = ScanSource {
+        src: &mut Cursor::new(&image[begins..]),
+        header: &header,
+        limit: end - data.byte_offset(),
+        scratch,
+    };
+    let whole = source.follow(data, 0, |unit| {
         ends.push(begins + usize::try_from(unit.next.byte_offset()).expect("inside the image"));
-        true
+        ControlFlow::Continue(())
     });
     assert!(whole.expect(MEMORY).is_complete());
     ends

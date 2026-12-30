@@ -15,11 +15,11 @@
 
 use std::io::Cursor;
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use argos_engine::carve::Scratch;
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::entropy::{self, JpegHeader};
+use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::finding::{ByteOffset, Confidence, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{
@@ -108,10 +108,15 @@ impl Photo {
         let begins = inside(data.byte_offset());
         let mut places = vec![begins];
         let rest = &bytes[begins..];
-        let (src, from, len) = (&mut Cursor::new(rest), data.rebased(0), rest.len() as u64);
-        let whole = entropy::follow(src, &header, from, 0, len, scratch, |unit| {
+        let source = ScanSource {
+            src: &mut Cursor::new(rest),
+            header: &header,
+            limit: rest.len() as u64,
+            scratch,
+        };
+        let whole = source.follow(data, 0, |unit| {
             places.push(begins + inside(unit.next.byte_offset()));
-            true
+            ControlFlow::Continue(())
         });
         let whole = whole.expect("memory has no bad sectors");
         assert!(whole.is_complete(), "a picture: {whole:?}");

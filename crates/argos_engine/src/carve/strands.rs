@@ -15,7 +15,7 @@ use std::io::{Read, Seek};
 use std::ops::Range;
 
 use super::entropy::{
-    self, DcSums, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, ROW_HALVES, RowLevel,
+    DcSums, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, ROW_HALVES, RowLevel, ScanSource,
     UnscaledTopRow, WalkEvent,
 };
 use super::evidence::{
@@ -209,30 +209,28 @@ impl Strands {
         let mut part = self.parts.pop().unwrap_or_default();
         let blocks = header.blocks_per_mcu().map(i64::from);
         let mut open = Open::default();
-        let outcome = entropy::decode_from_unknown_offset(
+        let source = ScanSource {
             src,
             header,
-            run.start,
-            run.end,
             limit,
             scratch,
-            |met, at| match met {
-                WalkEvent::Entered => open = part.open(at),
-                WalkEvent::Mcu(sums, line) => part.add_unit(&mut open, &sums, &line, blocks, at),
-                WalkEvent::Restarted => {
-                    part.close(&open, at, false, run.end);
-                    let (entry, ahead) = (open.entry, open.units);
-                    open = Open {
-                        entry,
-                        ahead,
-                        ..part.open(at)
-                    };
-                }
-                WalkEvent::Faulted | WalkEvent::ImageEnded => {
-                    part.close(&open, at, matches!(met, WalkEvent::ImageEnded), run.end);
-                }
-            },
-        );
+        };
+        let outcome = source.decode_from_unknown_offset(run.clone(), |met, at| match met {
+            WalkEvent::Entered => open = part.open(at),
+            WalkEvent::Mcu(sums, line) => part.add_unit(&mut open, &sums, &line, blocks, at),
+            WalkEvent::Restarted => {
+                part.close(&open, at, false, run.end);
+                let (entry, ahead) = (open.entry, open.units);
+                open = Open {
+                    entry,
+                    ahead,
+                    ..part.open(at)
+                };
+            }
+            WalkEvent::Faulted | WalkEvent::ImageEnded => {
+                part.close(&open, at, matches!(met, WalkEvent::ImageEnded), run.end);
+            }
+        });
         if !part.strands.is_empty() {
             self.parts.push(part);
         }
@@ -1026,10 +1024,11 @@ impl Hope {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::ops::ControlFlow;
 
     use super::{BLOCK_BYTES, ByteOffset, SLACK_UNITS, Strands, count, real};
     use crate::carve::Scratch;
-    use crate::carve::entropy::{self, JpegHeader};
+    use crate::carve::entropy::{JpegHeader, ScanSource};
     use crate::fixture::images::photo_jpeg_with_restarts;
 
     /// Levels do not go on behind a restart marker, but units do. A piece that
@@ -1047,9 +1046,15 @@ mod tests {
             let begins = usize::try_from(data.byte_offset()).expect("in memory");
             let mut ends = Vec::new();
             let rest = &mut Cursor::new(&image[begins..]);
-            let whole = entropy::follow(rest, &header, data.rebased(0), 0, end, scratch, |unit| {
+            let source = ScanSource {
+                src: rest,
+                header: &header,
+                limit: end,
+                scratch,
+            };
+            let whole = source.follow(data, 0, |unit| {
                 ends.push(data.byte_offset() + unit.next.byte_offset());
-                true
+                ControlFlow::Continue(())
             });
             assert!(whole.expect("memory").is_complete());
 
