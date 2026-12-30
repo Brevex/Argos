@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::entropy::{JpegHeader, ScanSource};
-use crate::carve::graft::{self, HeaderDonor};
+use crate::carve::graft::{self, HeaderDonor, OrphanData};
 use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
 use crate::carve::rebuild::{self, Leftovers, Rebuilt};
 use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
@@ -320,7 +320,8 @@ fn begin<V: Read + Seek + Send>(
     }
     most_first(&mut codings, &wanted, |coding| coding.photographs[0]);
     // A program that makes tables for each image makes them for that alone.
-    let is_common = |coding: &Coding| !coding.lenders.iter().all(HeaderDonor::is_on_medium);
+    let is_common =
+        |coding: &Coding| (coding.lenders.iter()).any(|donor| donor.start_on_medium().is_none());
     others.retain(|coding| coding.lenders.len() > 1 || is_common(coding));
     others.sort_by_key(|coding| Reverse((is_common(coding), coding.lenders.len())));
     others.truncate(CODINGS_AT_ONCE);
@@ -450,8 +451,11 @@ fn show<V: Read + Seek + Send>(
         let Range { start, end } = stray.range.into();
         view.fetch_in(&turn, start.max(end.saturating_sub(STRETCH_BYTES))..end);
         let grids = grids_around(setting.volumes, stray.range.start);
-        let stop = || counter.must_stop();
-        graft::find_pieces(view, stray, lenders, &grids, scratch, &stop)
+        let orphan = OrphanData {
+            run: stray,
+            grids: &grids,
+        };
+        graft::find_pieces(view, orphan, lenders, scratch, &|| counter.must_stop())
     });
     for (grafts, cost) in shown.into_iter().flatten() {
         outcome.cost.merge(cost);

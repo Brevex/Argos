@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::entropy::ScanSource;
-use argos_engine::carve::graft::{self, Graft, HeaderDonor};
+use argos_engine::carve::graft::{self, Graft, HeaderDonor, OrphanData};
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
@@ -73,7 +73,11 @@ fn shown_until(disk: &[u8], lenders: &[HeaderDonor], is_stopped: &dyn Fn() -> bo
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     let mut grafts: Vec<Graft> = Vec::new();
     for stray in strands.orphans(&Spans::default()) {
-        let (pieces, _) = graft::find_pieces(src, stray, lenders, &grids, scratch, is_stopped);
+        let orphan = OrphanData {
+            run: stray,
+            grids: &grids,
+        };
+        let (pieces, _) = graft::find_pieces(src, orphan, lenders, scratch, is_stopped);
         grafts.extend(pieces);
     }
     grafts.sort_by_key(|graft| graft.range.start);

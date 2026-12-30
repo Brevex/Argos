@@ -21,11 +21,12 @@
 //! Reference: Uzun & Sencar, *Carving Orphaned JPEG File Fragments*, IEEE TIFS
 //! 10(8), 2015, which takes the tables from a large collection of photographs.
 
+use std::cmp::Reverse;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
 use super::compose::{
-    DecodableRange, DecodedMcus, DecodedTail, EDGE_SCALE_SQUARED, EDGE_WINDOW_MCUS, LastPiece,
+    DecodableRange, DecodedTail, EDGE_SCALE_SQUARED, EDGE_WINDOW_MCUS, LastPiece,
     MAX_WIDTH_SAMPLES, MediumBytes, PieceBoundary, compose, detect_mcus_per_row, find_picture,
 };
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
@@ -33,16 +34,14 @@ use super::evidence::McuSample;
 use super::join::{self, Photograph};
 use super::raster::Raster;
 use super::runs::OrphanRun;
-use super::{
-    ByteReader, ClusterGrids, Cost, ExtentReader, Scratch, Verdict, jpeg, to_f32, to_usize,
-};
+use super::{ByteReader, ClusterGrids, Cost, Scratch, Verdict, jpeg, read_extents, to_usize};
 use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is
-/// read (`A-BOUNDED-ALLOC`). Those of a camera have less than one kilobyte.
+/// read. Those of a camera have less than one kilobyte.
 const MAX_HEADER_BYTES: usize = 1 << 16;
 
-/// Most units of a piece, as many as a photograph of 16 megapixels has. A longer one is
+/// Most MCUs of a piece, as many as a photograph of 16 megapixels has. A longer one is
 /// shown in parts.
 const MAX_PIECE_MCUS: usize = 1 << 16;
 
@@ -53,11 +52,10 @@ const MIN_WIDTH: u32 = 640;
 /// Pixel columns that a picture has at the most.
 const MAX_WIDTH: u32 = 6400;
 
-/// Pixel rows of the smallest piece that is worth a file, and which part of its columns
-/// they are at the least: a twentieth of a picture that is three quarters as high as it
-/// is wide.
-const MIN_ROWS: u32 = 64;
-const MAX_COLUMNS_PER_ROW: u32 = 27;
+/// Pixel rows of the smallest piece that is worth a file, and how many times as wide it is at
+/// the most: a twentieth of a picture that is three quarters as high as it is wide.
+const MIN_HEIGHT: u32 = 64;
+const MAX_ASPECT_RATIO: u32 = 27;
 
 /// Which part of what lies between black and white the picture of a piece takes up with the
 /// header of its camera. For one in twenty that have a twentieth of a photograph it is less.
@@ -76,7 +74,7 @@ pub struct HeaderDonor {
     size_offset: usize,
     /// Pixel columns of its own picture.
     width: u16,
-    /// Pixel columns and rows of a unit.
+    /// Pixel columns and rows of an MCU.
     mcu_size: (u32, u32),
     origin: Origin,
 }
@@ -109,60 +107,48 @@ impl HeaderDonor {
     ) -> Result<Option<Self>, MediumError> {
         /// What programs of Adobe say about the colours, which others are read as without.
         const APP14: u8 = 0xEE;
+        /// Where the size stands in the segment of a frame. Source: T.81 §B.2.2.
+        const SIZE_OFFSET: usize = 5;
 
         let Scratch {
-            read_buffer: stream,
-            payload: seg,
+            read_buffer,
+            payload,
             ..
         } = scratch;
-        let mut src = ByteReader::new(src, start.get(), limit, stream);
+        let mut src = ByteReader::new(src, start.get(), limit, read_buffer);
         if !jpeg::read_soi(&mut src)? {
             return Ok(None);
         }
-        let mut bytes = SOI_MARKER.to_vec();
-        let mut size = None;
+        let (mut bytes, mut size) = (SOI_MARKER.to_vec(), None);
         while bytes.len() <= MAX_HEADER_BYTES
             && let Some(code) = jpeg::read_marker(&mut src)?
             && jpeg::has_segment(code)
-            && jpeg::read_segment(&mut src, seg)?
+            && jpeg::read_segment(&mut src, payload)?
         {
-            let is_frame = matches!(code, jpeg::SOF0 | jpeg::SOF1);
-            if jpeg::is_frame(code) && !is_frame {
-                break;
+            match code {
+                jpeg::SOF0 | jpeg::SOF1 => {
+                    if let Some(field) = payload.get_mut(1..5) {
+                        let width = u16::from_be_bytes([field[2], field[3]]);
+                        size = Some((bytes.len() + SIZE_OFFSET, width));
+                        field.fill(0);
+                    }
+                }
+                jpeg::DQT | jpeg::DHT | jpeg::DRI | jpeg::SOS | APP14 => {}
+                _ if jpeg::is_frame(code) => break,
+                _ => continue,
             }
-            let says_how = matches!(code, jpeg::DQT | jpeg::DHT | jpeg::DRI | jpeg::SOS | APP14);
-            let Some(len) = u16::try_from(seg.len() + 2)
-                .ok()
-                .filter(|_| is_frame || says_how)
-            else {
-                continue;
-            };
-            bytes.extend([0xFF, code]);
-            bytes.extend(len.to_be_bytes());
-            if is_frame
-                && let Some([high, low]) = seg.get_mut(1..5).map(|size| {
-                    let width = [size[2], size[3]];
-                    size.fill(0);
-                    width
-                })
-            {
-                size = Some((bytes.len() + 1, u16::from_be_bytes([high, low])));
-            }
-            bytes.extend_from_slice(seg);
+            bytes.extend(segment(code, payload));
             if code == jpeg::SOS {
-                let lender = size.map(|(size_at, width)| Self {
-                    bytes: bytes.into(),
-                    size_offset: size_at,
-                    width,
-                    mcu_size: (0, 0),
-                    origin: Origin::Medium(start),
-                });
-                return Ok(lender.and_then(|lender| {
-                    let unit = lender.header(scratch)?.mcu_size();
-                    Some(Self {
-                        mcu_size: unit,
-                        ..lender
-                    })
+                return Ok(size.and_then(|(size_offset, width)| {
+                    let donor = Self {
+                        bytes: bytes.into(),
+                        size_offset,
+                        width,
+                        mcu_size: (0, 0),
+                        origin: Origin::Medium(start),
+                    };
+                    let mcu_size = donor.header(scratch)?.mcu_size();
+                    Some(Self { mcu_size, ..donor })
                 }));
             }
         }
@@ -174,76 +160,38 @@ impl HeaderDonor {
     #[must_use]
     pub fn from_reference(photograph: &[u8]) -> Option<Self> {
         let (src, end) = (&mut Cursor::new(photograph), photograph.len() as u64);
-        let start = ByteOffset::new(0);
-        let lender = Self::read(src, start, end, &mut Scratch::new()).ok()??;
+        let donor = Self::read(src, ByteOffset::new(0), end, &mut Scratch::new()).ok()??;
         Some(Self {
             origin: Origin::Reference,
-            ..lender
+            ..donor
         })
     }
 
-    /// Headers that no photograph lends, with the tables that nearly all cameras write, for
-    /// every way in which these lay out the blocks of a unit. One of them reads the data of
+    /// Headers that no photograph donates, with the tables that nearly all cameras write, for
+    /// every way in which these lay out the blocks of an MCU. One of them reads the data of
     /// 90 of 97 cameras.
     #[must_use]
     pub fn typical() -> Vec<Self> {
-        /// Blocks of the brightness in a row of a unit and in a column, and units between two
+        /// Blocks of the brightness in a row of an MCU and in a column, and MCUs between two
         /// restart markers.
         const LAYOUTS: [(u8, u8, u16); 5] = [(2, 1, 0), (1, 2, 0), (2, 2, 0), (1, 1, 0), (2, 1, 4)];
 
-        let segment = |code: u8, payloads: &[&[u8]]| {
-            let payload = payloads.concat();
-            let len = u16::try_from(payload.len() + 2).unwrap_or(u16::MAX);
-            [&[0xFF, code], &len.to_be_bytes()[..], &payload].concat()
-        };
-        let layouts = LAYOUTS.into_iter().filter_map(|(across, down, interval)| {
-            let bytes = [
-                SOI_MARKER.to_vec(),
-                segment(
-                    jpeg::DQT,
-                    &[&[0], &LUMA_QUANTIZERS, &[1], &CHROMA_QUANTIZERS],
-                ),
-                // Three components of eight bits, of which the first has its own tables.
-                segment(
-                    jpeg::SOF0,
-                    &[
-                        &[8, 0, 0, 0, 1, 3],
-                        &[1, across << 4 | down, 0, 2, 0x11, 1, 3, 0x11, 1],
-                    ],
-                ),
-                segment(
-                    jpeg::DHT,
-                    &[
-                        &[0x00],
-                        &LUMA_DC_CODE_COUNTS,
-                        &DC_SYMBOLS,
-                        &[0x10],
-                        &LUMA_AC_CODE_COUNTS,
-                        &LUMA_AC_SYMBOLS,
-                        &[0x01],
-                        &CHROMA_DC_CODE_COUNTS,
-                        &DC_SYMBOLS,
-                        &[0x11],
-                        &CHROMA_AC_CODE_COUNTS,
-                        &CHROMA_AC_SYMBOLS,
-                    ],
-                ),
-                segment(jpeg::DRI, &[&interval.to_be_bytes()]),
-                // All coefficients of all three.
-                segment(jpeg::SOS, &[&[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]]),
-            ];
-            let lender = Self::from_reference(&bytes.concat())?;
+        let donors = LAYOUTS.into_iter().filter_map(|(across, down, interval)| {
+            let header = typical_header(across << 4 | down, interval);
             Some(Self {
                 origin: Origin::Typical,
-                ..lender.with_quantizers_scaled(0.5)
+                ..Self::from_reference(&header)?.with_quantizers_scaled(0.5)
             })
         });
-        layouts.collect()
+        donors.collect()
     }
 
-    /// Whether it comes from a photograph that lies on the medium.
-    pub(crate) fn is_on_medium(&self) -> bool {
-        matches!(self.origin, Origin::Medium(_))
+    /// Where the photograph begins that it comes from, when that lies on the medium.
+    pub(crate) fn start_on_medium(&self) -> Option<ByteOffset> {
+        match self.origin {
+            Origin::Medium(start) => Some(start),
+            Origin::Reference | Origin::Typical => None,
+        }
     }
 
     /// What its data is read with. `None` when no decoder here knows its coding.
@@ -251,8 +199,8 @@ impl HeaderDonor {
     pub fn header(&self, scratch: &mut Scratch) -> Option<JpegHeader> {
         let bytes = self.bytes_with_size(u32::from(self.width), 1)?;
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
-        let read = JpegHeader::read(src, ByteOffset::new(0), end, scratch);
-        Some(read.ok()??.0)
+        let (header, _) = JpegHeader::read(src, ByteOffset::new(0), end, scratch).ok()??;
+        Some(header)
     }
 
     /// The header of a picture of so many pixel columns and rows.
@@ -264,91 +212,62 @@ impl HeaderDonor {
         Some(bytes)
     }
 
-    /// The same for data whose blocks lie in a unit as in one of `other`.
+    /// The same for data whose blocks lie in an MCU as in one of `other`.
     fn with_sampling_of(&self, other: &Self) -> Self {
         /// Where the first component says how its blocks lie, counted from the size, and
         /// bytes from there to where the next one does. Source: T.81 §B.2.2.
-        const LAYOUT_AT: usize = 6;
+        const FIRST_SAMPLING_OFFSET: usize = 6;
         const COMPONENT_BYTES: usize = 3;
 
-        let layouts = |size_at: usize| (size_at + LAYOUT_AT..).step_by(COMPONENT_BYTES);
-        let mut lender = self.clone();
-        let own = layouts(self.size_offset).zip(layouts(other.size_offset));
-        for (own, other_at) in own.take(LEVEL_COMPONENTS) {
-            let layouts = lender.bytes.get_mut(own).zip(other.bytes.get(other_at));
-            if let Some((own, layout)) = layouts {
-                *own = *layout;
+        let mut donor = self.clone();
+        for component in 0..LEVEL_COMPONENTS {
+            let offset = FIRST_SAMPLING_OFFSET + component * COMPONENT_BYTES;
+            let own = donor.bytes.get_mut(self.size_offset + offset);
+            if let Some((own, other)) = own.zip(other.bytes.get(other.size_offset + offset)) {
+                *own = *other;
             }
         }
-        lender.mcu_size = other.mcu_size;
-        lender
+        donor.mcu_size = other.mcu_size;
+        donor
     }
 
-    /// The same with all steps multiplied by `share`: by no more for the levels of blocks, and
-    /// as nearly as whole numbers allow for what is drawn on these.
-    fn with_quantizers_scaled(&self, share: f64) -> Self {
-        /// Numbers of a table, of which the first is that of the levels. Source: T.81 §B.2.4.1.
-        const ENTRIES: usize = 64;
-
-        let mut lender = self.clone();
-        let mut left = &mut lender.bytes[2..];
-        while let Some((&mut [_, code, high, low], rest)) = left.split_first_chunk_mut() {
+    /// The same with all quantizers multiplied by `factor`.
+    fn with_quantizers_scaled(&self, factor: f64) -> Self {
+        let mut donor = self.clone();
+        let mut rest = &mut donor.bytes[SOI_MARKER.len()..];
+        while let Some((&mut [_, code, high, low], behind)) = rest.split_first_chunk_mut() {
             let len = usize::from(u16::from_be_bytes([high, low])).saturating_sub(2);
-            let Some((segment, next)) = rest.split_at_mut_checked(len) else {
+            let Some((payload, next)) = behind.split_at_mut_checked(len) else {
                 break;
             };
-            let mut tables = if code == jpeg::DQT { segment } else { &mut [] };
-            while let Some((&mut kind, numbers)) = tables.split_first_mut() {
-                let bytes = if kind >> 4 == 0 { 1 } else { 2 };
-                let Some((table, others)) = numbers.split_at_mut_checked(ENTRIES * bytes) else {
-                    break;
-                };
-                for (entry, number) in table.chunks_exact_mut(bytes).enumerate() {
-                    let step = number
-                        .iter()
-                        .fold(0, |all, byte| all << 8 | u16::from(*byte));
-                    let step = f64::from(step) * share;
-                    let step = if entry == 0 {
-                        step.floor()
-                    } else {
-                        step.round()
-                    };
-                    let most = if bytes == 1 { u8::MAX.into() } else { u16::MAX };
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "between one and what fits"
-                    )]
-                    let step = (step.max(1.0).min(most.into()) as u16).to_be_bytes();
-                    number.copy_from_slice(&step[2 - bytes..]);
-                }
-                tables = others;
+            if code == jpeg::DQT {
+                scale_quantizers(payload, factor);
             }
-            left = next;
+            rest = next;
         }
-        lender
+        donor
     }
 
-    /// Units in a row of its own picture.
+    /// MCUs in a row of its own picture.
     fn mcus_per_row(&self) -> u32 {
         u32::from(self.width).div_ceil(self.mcu_size.0)
     }
 
-    /// Pixel columns of a picture with `across` units in a row: those of its own when it has
+    /// Pixel columns of a picture with so many MCUs in a row: those of its own when it has
     /// as many.
-    fn picture_width(&self, across: u32) -> u32 {
-        if self.mcus_per_row() == across {
+    fn picture_width(&self, mcus_per_row: u32) -> u32 {
+        if self.mcus_per_row() == mcus_per_row {
             u32::from(self.width)
         } else {
-            across * self.mcu_size.0
+            mcus_per_row * self.mcu_size.0
         }
     }
 
-    /// How far it is from the byte `at` of the medium. The nearest one is that of the same
+    /// How far it is from the byte `offset` of the medium. The nearest one is that of the same
     /// camera the soonest.
-    fn distance_from(&self, at: u64) -> u64 {
+    fn distance_from(&self, offset: u64) -> u64 {
         match self.origin {
-            Origin::Medium(own) => own.get().abs_diff(at),
+            Origin::Medium(start) => start.get().abs_diff(offset),
             Origin::Reference => 0,
             Origin::Typical => u64::MAX,
         }
@@ -367,45 +286,51 @@ pub struct Graft {
     /// Pixel columns and rows of the picture.
     pub dimensions: (u32, u32),
     /// Whether the header is what is left of its own. Then the picture is that of the
-    /// photograph, and every unit is where it belongs.
+    /// photograph, and every MCU is where it belongs.
     pub has_own_header: bool,
 }
 
-/// Finds the pieces of photographs in `stray`, whose data is of the coding of all the
-/// `lenders`. They begin and end on `grids`.
+/// Data that no photograph has, and the clusters on which its pieces begin and end.
+#[derive(Clone, Copy, Debug)]
+pub struct OrphanData<'a> {
+    pub run: OrphanRun,
+    pub grids: &'a ClusterGrids,
+}
+
+/// Finds the pieces of photographs in `orphan`, whose data is of the coding of all the
+/// `donors`.
 ///
 /// Pieces of several photographs can lie right behind each other, and the data goes on
 /// from one to the next without a fault. So the last of them is taken first, up to where
 /// the pixels say that something else ends, and then those in front of it.
 ///
-/// Between two of them it is asked whether it `is_stopped`.
+/// Between two of them it is asked whether it `must_stop`.
 pub fn find_pieces<R: Read + Seek>(
     src: &mut R,
-    stray: OrphanRun,
-    lenders: &[HeaderDonor],
-    grids: &ClusterGrids,
+    orphan: OrphanData<'_>,
+    donors: &[HeaderDonor],
     scratch: &mut Scratch,
-    is_stopped: &dyn Fn() -> bool,
+    must_stop: &dyn Fn() -> bool,
 ) -> (Vec<Graft>, Cost) {
-    let least = lenders.iter().map(|lender| {
-        let (columns, rows) = lender.mcu_size;
-        MIN_WIDTH.div_ceil(columns) * MIN_ROWS.div_ceil(rows)
+    let min_mcus = donors.iter().map(|donor| {
+        let (mcu_width, mcu_height) = donor.mcu_size;
+        MIN_WIDTH.div_ceil(mcu_width) * MIN_HEIGHT.div_ceil(mcu_height)
     });
+    if min_mcus.min().is_none_or(|min| orphan.run.mcus < min) {
+        return (Vec::new(), Cost::default());
+    }
     let mut search = DonorSearch {
         src,
         scratch,
-        donors: lenders,
-        grids,
+        donors,
+        grids: orphan.grids,
         cost: Cost::default(),
     };
-    let grafts = match least.min() {
-        Some(least) if stray.mcus >= least => search.find_all(stray, is_stopped),
-        _ => Vec::new(),
-    };
-    (grafts, search.cost)
+    let pieces = search.pieces_in(orphan.run, must_stop);
+    (pieces, search.cost)
 }
 
-/// The search for the pieces in one stray.
+/// The search for the pieces in one run.
 struct DonorSearch<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
@@ -414,27 +339,26 @@ struct DonorSearch<'a, R> {
     cost: Cost,
 }
 
-/// The picture that the last units of some data show.
-struct DetectedPicture {
-    /// Pixel columns and rows of a unit of it.
-    mcu_size: (u32, u32),
-    /// How many a row of it has.
-    mcus_per_row: usize,
-    /// Which of the units show it.
-    mcus: Range<usize>,
-}
-
 /// The header that some data stands behind, as far as it is left.
 struct HeaderInFront {
     /// Where on the medium the first segment lies that is left, and where the data begins.
     start: u64,
     data_start: u64,
     /// The header of an image with these segments.
-    bytes: Vec<u8>,
+    bytes: Box<[u8]>,
     /// Pixel columns of the picture.
     width: u32,
     /// Whether nothing of it is gone.
     is_complete: bool,
+}
+
+/// The picture that the last MCUs of some data show.
+struct DetectedPicture {
+    /// Pixel columns and rows of an MCU of it.
+    mcu_size: (u32, u32),
+    mcus_per_row: usize,
+    /// Which of the MCUs show it.
+    mcus: Range<usize>,
 }
 
 /// Some data as a picture of the width that it says it has.
@@ -443,111 +367,106 @@ struct RenderedTail {
     /// What a photograph with this header and of this width would be.
     photograph: Photograph,
     raster: Raster,
-    /// The unit of it behind the last one that the data has.
+    /// The MCU of it behind the last one that the data has.
     end: usize,
 }
 
 impl<'a, R: Read + Seek> DonorSearch<'a, R> {
-    fn find_all(&mut self, stray: OrphanRun, is_stopped: &dyn Fn() -> bool) -> Vec<Graft> {
-        /// Pixel columns of the widest unit that a camera writes. The picture of a piece has
+    fn pieces_in(&mut self, run: OrphanRun, must_stop: &dyn Fn() -> bool) -> Vec<Graft> {
+        /// Pixel columns of the widest MCU that a camera writes. The picture of a piece has
         /// whole ones.
-        const WIDEST_UNIT: u32 = 32;
+        const MAX_MCU_WIDTH: u32 = 32;
 
-        let Range { mut start, end } = stray.range.into();
-        let mut grafts = Vec::new();
-        let front = self.header_in_front_of(start);
-        let cut = front.as_ref().filter(|front| !front.is_complete);
-        if let Some(own) = cut.and_then(|front| self.piece_with_own_header(front, end)) {
-            start = own.range.end_saturating().get();
-            grafts.push(own);
+        let Range { mut start, end } = run.range.into();
+        let mut pieces = Vec::new();
+        let own_header = self.header_in_front_of(start);
+        if let Some(header) = &own_header
+            && !header.is_complete
+            && let Some(piece) = self.piece_with_own_header(header, end)
+        {
+            start = piece.range.end_saturating().get();
+            pieces.push(piece);
         }
         let read = |search: &mut Self, range| {
-            let is_wanted = !is_stopped();
-            is_wanted.then(|| search.read_range(range)).flatten()
+            if must_stop() {
+                None
+            } else {
+                search.read_range(range)
+            }
         };
-        let decodable = DecodableRange {
+        let rest = DecodableRange {
             range: start..end,
-            ends_image: stray.ends_image,
+            ends_image: run.ends_image,
             grids: self.grids,
         };
-        grafts.extend(decodable.pieces_backwards(self, read, Self::last_piece_in));
-        // Behind a header that is whole lies the picture of an image of which it is known
+        pieces.extend(rest.pieces_backwards(self, read, Self::last_piece_in));
+        // Behind a header that is complete lies the picture of an image of which it is known
         // where it begins, and why nobody has it.
-        let is_of = |front: &HeaderInFront| {
-            let first = grafts.last();
-            first.is_some_and(|first| front.width.abs_diff(first.dimensions.0) < WIDEST_UNIT)
-        };
-        if front.is_some_and(|front| front.is_complete && is_of(&front)) {
-            grafts.pop();
+        if let Some(header) = own_header.filter(|header| header.is_complete) {
+            pieces.pop_if(|first| header.width.abs_diff(first.dimensions.0) < MAX_MCU_WIDTH);
         }
-        grafts
+        pieces
     }
 
     /// The header that ends in front of the data in which a decoder came into step at the byte
-    /// `start` of the medium.
-    fn header_in_front_of(&mut self, start: u64) -> Option<HeaderInFront> {
+    /// `data` of the medium.
+    fn header_in_front_of(&mut self, data: u64) -> Option<HeaderInFront> {
         /// Bytes that a decoder needs for that at the most, and the sector that it was let in
         /// at. What lies further behind a header is not its data.
-        const STEP: u64 = 4 * 1024;
+        const MAX_SYNC_BYTES: u64 = 4 * 1024;
         /// The same with those of the segments that say how the data is read.
-        const NEAR: u64 = 2 * STEP;
+        const MAX_TABLES_DISTANCE: u64 = 2 * MAX_SYNC_BYTES;
         /// Bytes that the longest segment has, and these. A longer header is that of a
         /// photograph, of which it is known where it begins.
-        const FURTHEST: u64 = 64 * 1024 + NEAR;
+        const MAX_HEADER_DISTANCE: u64 = 64 * 1024 + MAX_TABLES_DISTANCE;
         /// Bytes behind the marker in front of the data that the decoder went on in.
-        const INTO: u64 = 64;
+        const DATA_BYTES: u64 = 64;
 
-        let from = start.saturating_sub(NEAR);
-        let bytes = self.read_range(from..start + INTO)?;
-        let mut last: Option<(usize, usize, u32)> = None;
-        for (at, pair) in bytes.windows(2).enumerate() {
-            if pair[0] == 0xFF
-                && jpeg::has_segment(pair[1])
-                && let Some((len, width)) = jpeg::measure_header(&bytes[at..], self.scratch)
-                && last.is_none_or(|(_, end, _)| end < at + len)
-            {
-                last = Some((at, at + len, width));
+        let near_start = data.saturating_sub(MAX_TABLES_DISTANCE);
+        let near = self.read_range(near_start..data + DATA_BYTES)?;
+        let headers = near.windows(2).enumerate().filter_map(|(at, pair)| {
+            if pair[0] != 0xFF || !jpeg::has_segment(pair[1]) {
+                return None;
             }
-        }
-        let (at, end, width) = last?;
-        let header = [&SOI_MARKER, &bytes[at..end]].concat();
-        let (at, data_at) = (from + at as u64, from + end as u64);
-        if data_at + STEP < start {
+            let (len, width) = jpeg::measure_header(&near[at..], self.scratch)?;
+            Some((at..at + len, width))
+        });
+        // The one that ends last, from its first segment on.
+        let (segments, width) = headers.min_by_key(|(segments, _)| Reverse(segments.end))?;
+        let data_start = near_start + segments.end as u64;
+        if data_start + MAX_SYNC_BYTES < data {
             return None;
         }
-        let from = start.saturating_sub(FURTHEST);
-        let before = self.read_range(from..data_at)?;
-        let mut begins = before.windows(2).enumerate();
-        let is_whole = begins.any(|(at, pair)| {
+        let before = self.read_range(data.saturating_sub(MAX_HEADER_DISTANCE)..data_start)?;
+        let is_complete = before.windows(2).enumerate().any(|(at, pair)| {
             let segments = &before[at + SOI_MARKER.len()..];
             pair == SOI_MARKER
                 && jpeg::measure_header(segments, self.scratch)
                     .is_some_and(|(len, _)| len == segments.len())
         });
         Some(HeaderInFront {
-            start: at,
-            data_start: data_at,
-            bytes: header,
+            start: near_start + segments.start as u64,
+            data_start,
+            bytes: [&SOI_MARKER, &near[segments]].concat().into(),
             width,
-            is_complete: is_whole,
+            is_complete,
         })
     }
 
-    /// The photograph of which `front` is what is left of its header, as far as its data goes
+    /// The photograph of which `header` is what is left of its own, as far as its data goes
     /// on behind that and up to `end` at the most. `None` when that shows too little.
-    fn piece_with_own_header(&mut self, front: &HeaderInFront, end: u64) -> Option<Graft> {
-        let start = ByteOffset::new(front.start.checked_sub(SOI_MARKER.len() as u64)?);
+    fn piece_with_own_header(&mut self, header: &HeaderInFront, end: u64) -> Option<Graft> {
+        let start = ByteOffset::new(header.start.checked_sub(SOI_MARKER.len() as u64)?);
         let src = &mut WithRestoredSoi {
             src: self.src,
             soi_offset: start.get(),
         };
-        let photograph = Photograph::read(src, start, end, self.grids.clone(), self.scratch);
-        let photograph = photograph.ok()??;
-        let (header, across) = (photograph.header(), photograph.mcus_per_row());
+        let photograph =
+            Photograph::read(src, start, end, self.grids.clone(), self.scratch).ok()??;
         let verdict = jpeg::validate(src, start, end, self.scratch).ok()?;
-        let (until, units) = if let Verdict::Whole(length) = verdict {
-            // With the data of another in it, it would not end behind its last unit.
-            (start.get().saturating_add(length), photograph.mcu_count())
+        let (data_end, mcus) = if let Verdict::Whole(len) = verdict {
+            // With the data of another in it, it would not end behind its last MCU.
+            (start.get().saturating_add(len), photograph.mcu_count())
         } else {
             let nobody = Spans::default();
             let (own, cost) =
@@ -555,20 +474,18 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
             self.cost.merge(cost);
             (own.range.end_saturating().get(), to_usize(own.mcus))
         };
-        let rows = u32::try_from(units / across).ok()?;
-        if !is_large_enough(
-            header.dimensions().0,
-            rows.checked_mul(header.mcu_size().1)?,
-        ) {
+        let dimensions = photograph.header().dimensions();
+        let (_, mcu_height) = photograph.header().mcu_size();
+        let rows = u32::try_from(mcus / photograph.mcus_per_row()).ok()?;
+        if !is_large_enough(dimensions.0, rows.checked_mul(mcu_height)?) {
             return None;
         }
-        let bytes = self.read_range(front.data_start..until)?;
-        let own = Graft {
-            range: ByteRange::new(ByteOffset::new(front.data_start), bytes.len() as u64),
-            dimensions: header.dimensions(),
+        let data = self.read_range(header.data_start..data_end)?;
+        let piece = Graft {
+            range: ByteRange::from(header.data_start..data_end),
             donated_header: DonatedHeader {
-                bytes: front.bytes.as_slice().into(),
-                donor: Some(ByteOffset::new(front.start)),
+                bytes: header.bytes.clone(),
+                donor: Some(ByteOffset::new(header.start)),
             },
             resume_point: ResumePoint {
                 extent: 0,
@@ -576,9 +493,10 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
                 skipped_bits: 0,
                 dc_values: DcValues::default(),
             },
+            dimensions,
             has_own_header: true,
         };
-        self.opens_as_image(&own, &bytes).then_some(own)
+        self.opens_as_image(&piece, &data).then_some(piece)
     }
 
     /// The last piece of `data`, with which an image ends when it says so. It is kept when it
@@ -589,297 +507,325 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
         data: MediumBytes<'_>,
         ends_image: bool,
     ) -> Option<LastPiece<Graft>> {
-        let any = self.donors.first()?.header(self.scratch)?;
-        let mut enter = |at| DecodedTail::decode(&any, data, at, ends_image, self.scratch);
-        let mut entered = enter(0)?;
-        if let Some(more @ 1..) = entered.mcus.len().checked_sub(MAX_PIECE_MCUS) {
-            entered = enter(entered.offset_of_mcu(more))?;
+        let header = self.donors.first()?.header(self.scratch)?;
+        let mut tail = DecodedTail::decode(&header, data, 0, ends_image, self.scratch)?;
+        if let Some(surplus @ 1..) = tail.mcus.len().checked_sub(MAX_PIECE_MCUS) {
+            let from = tail.offset_of_mcu(surplus);
+            tail = DecodedTail::decode(&header, data, from, ends_image, self.scratch)?;
         }
         let nothing_from = |index: usize| LastPiece {
-            start: entered.mcu_on_medium(index),
+            start: tail.mcu_on_medium(index),
             piece: None,
         };
-        let Some(seen) = self.detect_picture(&entered) else {
-            let asked = entered.mcus.len().min(MAX_WIDTH_SAMPLES);
-            return Some(nothing_from(entered.mcus.len() - asked));
+        let Some(picture) = self.detect_picture(&tail) else {
+            let asked_from = tail.mcus.len().saturating_sub(MAX_WIDTH_SAMPLES);
+            return Some(nothing_from(asked_from));
         };
-        if seen.mcus.end < entered.mcus.len() {
-            return Some(nothing_from(seen.mcus.end));
+        if picture.mcus.end < tail.mcus.len() {
+            return Some(nothing_from(picture.mcus.end));
         }
-        let nothing = nothing_from(seen.mcus.start);
-        let piece = self.cut_out_piece(entered, &seen, ends_image);
-        Some(piece.unwrap_or(nothing))
+        let nothing = nothing_from(picture.mcus.start);
+        Some(self.cut_out_piece(tail, &picture).unwrap_or(nothing))
     }
 
-    /// The piece that the last units of `entered` are by what was `seen` in them. It is kept when
+    /// The piece that the last MCUs of `tail` are by the `picture` in them. It is kept when
     /// it shows enough.
     fn cut_out_piece(
         &mut self,
-        mut entered: DecodedTail<'_>,
-        seen: &DetectedPicture,
-        is_end: bool,
+        mut tail: DecodedTail<'_>,
+        picture: &DetectedPicture,
     ) -> Option<LastPiece<Graft>> {
-        /// Units by which the place that the rows say is off from where the piece begins.
-        const NEAR: usize = 2 * EDGE_WINDOW_MCUS;
+        /// MCUs by which the place that the rows say is off from where the piece begins.
+        const MAX_START_ERROR: usize = 2 * EDGE_WINDOW_MCUS;
 
-        let Range { start, end } = seen.mcus;
-        let (first, sure) = (start.saturating_sub(NEAR), (start + NEAR).min(end));
-        entered.mcus.drop_first(first);
-        let drawn = self.render(&mut entered, seen, sure - first)?;
-        let RenderedTail {
-            photograph,
-            raster,
-            end,
-            ..
-        } = &drawn;
-        let borders = PieceBoundary::find_all(photograph, &entered, raster, *end)?;
-        let header = photograph.header();
+        let Range { start, end } = picture.mcus;
+        let first = start.saturating_sub(MAX_START_ERROR);
+        let first_sure = (start + MAX_START_ERROR).min(end) - first;
+        tail.mcus.drop_first(first);
+        let rendered = self.render(&mut tail, picture, first_sure)?;
+        let photograph = &rendered.photograph;
+        let boundaries =
+            PieceBoundary::find_all(photograph, &tail, &rendered.raster, rendered.end)?;
         let (start, mut piece) =
-            PieceBoundary::decode_piece(&borders, header, &entered, self.scratch)?;
+            PieceBoundary::decode_piece(&boundaries, photograph.header(), &tail, self.scratch)?;
         // A plain bar goes on in rows of any width, and shows nothing.
-        let across = seen.mcus_per_row;
-        let is_one = detect_mcus_per_row(&piece.mcus.samples, across + 1) == Some(across);
-        let graft = is_one
-            .then(|| self.graft_from(&drawn, &mut piece, is_end))
-            .flatten();
-        Some(LastPiece {
-            start,
-            piece: graft,
-        })
-    }
-
-    /// The bytes of the medium in `range`.
-    fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
-        let length = range.end.checked_sub(range.start).filter(|len| *len > 0)?;
-        let range = ByteRange::new(ByteOffset::new(range.start), length);
-        let mut bytes = Vec::with_capacity(usize::try_from(length).ok()?);
-        ExtentReader::new(self.src, &[range])
-            .read_to_end(&mut bytes)
-            .ok()?;
-        self.cost.add_hypothesis(length);
-        (bytes.len() as u64 == length).then_some(bytes)
-    }
-
-    /// What the last units of `entered` show.
-    ///
-    /// Their data does not say whether the blocks of a unit lie beside each other or below.
-    /// So they are read as each of the lenders has it, with the same steps. The first line of
-    /// the first block is the same in all of these, but another line touches it from above.
-    fn detect_picture(&mut self, entered: &DecodedTail<'_>) -> Option<DetectedPicture> {
-        let mut layouts: Vec<((u32, u32), DecodedMcus)> = Vec::new();
-        for lender in self.donors {
-            if layouts.iter().any(|(unit, _)| *unit == lender.mcu_size) {
-                continue;
-            }
-            let laid_out = self.donors.first()?.with_sampling_of(lender);
-            let header = laid_out.header(self.scratch)?.without_limits();
-            let units = entered.decode_last(usize::MAX, &header, self.scratch)?;
-            layouts.push((lender.mcu_size, units));
-        }
-        let seen = layouts.iter().filter_map(|(unit, units)| {
-            let across = detect_mcus_per_row(&units.samples, to_usize(MAX_WIDTH / unit.0))?;
-            let (shown, tells) = find_picture(&units.samples, across);
-            Some((tells, across, shown))
-        });
-        let (_, across, units) = seen.max_by(|one, other| one.0.total_cmp(&other.0))?;
-        let apart = |looks: &[McuSample]| -> f32 {
-            let shown = &looks[units.clone()];
-            let pairs = shown.iter().zip(shown.get(across..).unwrap_or_default());
-            let off = pairs.map(|(above, below)| {
-                let off = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
-                (1.0 + off * off / EDGE_SCALE_SQUARED).ln()
-            });
-            off.sum()
+        let max_mcus_per_row = picture.mcus_per_row + 1;
+        let own_mcus_per_row = detect_mcus_per_row(&piece.mcus.samples, max_mcus_per_row);
+        let piece = if own_mcus_per_row == Some(picture.mcus_per_row) {
+            self.graft_from(&rendered, &mut piece)
+        } else {
+            None
         };
-        let layouts = layouts.iter();
-        let layouts = layouts.map(|(unit, units)| (*unit, apart(&units.samples)));
-        let (unit, _) = layouts.min_by(|one, other| one.1.total_cmp(&other.1))?;
+        Some(LastPiece { start, piece })
+    }
+
+    /// What the last MCUs of `tail` show.
+    ///
+    /// Their data does not say whether the blocks of an MCU lie beside each other or below.
+    /// So they are read as each of the donors has it, with the same quantizers. The first line
+    /// of the first block is the same in all of these, but another line touches it from above.
+    fn detect_picture(&mut self, tail: &DecodedTail<'_>) -> Option<DetectedPicture> {
+        let mut layouts: Vec<((u32, u32), Vec<McuSample>)> = Vec::new();
+        for donor in self.donors {
+            if layouts.iter().all(|(size, _)| *size != donor.mcu_size) {
+                let laid_out = self.donors.first()?.with_sampling_of(donor);
+                let header = laid_out.header(self.scratch)?.without_limits();
+                let mcus = tail.decode_last(usize::MAX, &header, self.scratch)?;
+                layouts.push((donor.mcu_size, mcus.samples));
+            }
+        }
+        let pictures = layouts.iter().filter_map(|(mcu_size, samples)| {
+            let max_mcus_per_row = to_usize(MAX_WIDTH / mcu_size.0);
+            let mcus_per_row = detect_mcus_per_row(samples, max_mcus_per_row)?;
+            let (mcus, evidence) = find_picture(samples, mcus_per_row);
+            Some((evidence, mcus_per_row, mcus))
+        });
+        let (_, mcus_per_row, mcus) =
+            pictures.max_by(|(one, ..), (other, ..)| one.total_cmp(other))?;
+        let distances = layouts.iter().map(|(mcu_size, samples)| {
+            let distance = row_distance(&samples[mcus.clone()], mcus_per_row);
+            (*mcu_size, distance)
+        });
+        let (mcu_size, _) = distances.min_by(|(_, one), (_, other)| one.total_cmp(other))?;
         Some(DetectedPicture {
-            mcu_size: unit,
-            mcus_per_row: across,
-            mcus: units,
+            mcu_size,
+            mcus_per_row,
+            mcus,
         })
     }
 
-    /// Draws `entered` as the picture that was `seen`, by the header that fits it best. Those
-    /// behind the first `sure` units are all of it.
+    /// Draws `tail` as the `picture` that it shows, by the header that fits it best. Those from
+    /// its MCU `first_sure` on are all of it.
     ///
-    /// When nothing speaks for the steps of that header, they are multiplied so that the
-    /// picture reaches from black to white. Of the first units those are left out that cannot
+    /// When nothing speaks for the quantizers of that header, they are multiplied so that the
+    /// picture reaches from black to white. Of the first MCUs those are left out that cannot
     /// be of one picture with the others.
     fn render(
         &mut self,
-        entered: &mut DecodedTail<'_>,
-        seen: &DetectedPicture,
-        sure: usize,
+        tail: &mut DecodedTail<'_>,
+        picture: &DetectedPicture,
+        first_sure: usize,
     ) -> Option<RenderedTail> {
-        let across = seen.mcus_per_row;
-        let (lender, mut header) = self.choose_donor(entered, seen, entered.mcus.len() - sure)?;
-        let mut lender = lender.clone();
-        entered.decode_again(&header, self.scratch)?;
-        let taken_up = header.dynamic_range_used(&entered.mcus.dc_ranges[sure..]);
-        if !PLAUSIBLE_DYNAMIC_RANGE.contains(&taken_up) {
-            lender = lender.with_quantizers_scaled(taken_up.recip());
-            header = lender.header(self.scratch)?;
-            entered.decode_again(&header, self.scratch)?;
+        let mcus_per_row = picture.mcus_per_row;
+        let (donor, mut header) = self.choose_donor(tail, picture, tail.mcus.len() - first_sure)?;
+        let mut donor = donor.clone();
+        tail.decode_again(&header, self.scratch)?;
+        let range_used = header.dynamic_range_used(&tail.mcus.dc_ranges[first_sure..]);
+        if !PLAUSIBLE_DYNAMIC_RANGE.contains(&range_used) {
+            donor = donor.with_quantizers_scaled(range_used.recip());
+            header = donor.header(self.scratch)?;
+            tail.decode_again(&header, self.scratch)?;
         }
-        let values = entered.mcus.centered_dc_values(&header)?;
+        let dc_values = tail.mcus.centered_dc_values(&header)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
-        let first = if header.restart_interval() > 0 {
-            to_usize(entered.mcus.start_position().mcu_index())
+        let first_mcu = if header.restart_interval() > 0 {
+            to_usize(tail.mcus.start_position().mcu_index())
         } else {
-            across
+            mcus_per_row
         };
-        let end = first + entered.mcus.len();
-        let (columns, rows) = header.mcu_size();
-        let size = |units: usize, pixels: u32| u32::try_from(units).ok()?.checked_mul(pixels);
-        let (width, height) = (size(across, columns)?, size(end.div_ceil(across), rows)?);
-        let head = lender.bytes_with_size(width, height)?;
-        let (src, limit) = (&mut Cursor::new(&head), head.len() as u64);
+        let end = first_mcu + tail.mcus.len();
+        let (mcu_width, mcu_height) = header.mcu_size();
+        let pixels = |mcus: usize, size: u32| u32::try_from(mcus).ok()?.checked_mul(size);
+        let (width, height) = (
+            pixels(mcus_per_row, mcu_width)?,
+            pixels(end.div_ceil(mcus_per_row), mcu_height)?,
+        );
+        let file = donor.bytes_with_size(width, height)?;
+        let (src, limit) = (&mut Cursor::new(&file), file.len() as u64);
         let start = ByteOffset::new(0);
-        let photograph = Photograph::read(src, start, limit, self.grids.clone(), self.scratch);
-        let photograph = photograph.ok()??;
-        let raster = entered.render_alone(&head, photograph.header(), first, values)?;
+        let photograph =
+            Photograph::read(src, start, limit, self.grids.clone(), self.scratch).ok()??;
+        let raster = tail.render_alone(&file, photograph.header(), first_mcu, dc_values)?;
         Some(RenderedTail {
-            donor: lender,
+            donor,
             photograph,
             raster,
             end,
         })
     }
 
-    /// The header that fits the picture `seen` in the last `sure` units of `entered`.
+    /// The header that fits the `picture` in the last `sure_mcus` of `tail`.
     ///
     /// A camera divides by the same numbers always, or by others for each picture. With the
     /// right ones the rows go on from each other the best, which says how these numbers are to
     /// each other. It does not say how large they are. So of the headers that fit as well as
-    /// any it is one with which the picture is as [`PLAUSIBLE_DYNAMIC_RANGE`] as any photograph, when there is
+    /// any it is one with which the picture is as plausible as any photograph, when there is
     /// one. Of these it is the nearest on the medium, and one of a picture that is as wide
     /// comes before all others, because the same camera took that the soonest.
     fn choose_donor(
         &mut self,
-        entered: &DecodedTail<'_>,
-        seen: &DetectedPicture,
-        sure: usize,
+        tail: &DecodedTail<'_>,
+        picture: &DetectedPicture,
+        sure_mcus: usize,
     ) -> Option<(&'a HeaderDonor, JpegHeader)> {
-        /// Headers from photographs that are tried, and units that each is tried on.
-        const MOST: usize = 8;
-        const UNITS: usize = 4096;
+        /// Headers from photographs that are tried, and MCUs that each is tried on.
+        const MAX_TRIED: usize = 8;
+        const MAX_SAMPLES: usize = 4096;
         /// How much worse than the best one that is as good may fit.
-        const AS_GOOD: f32 = 1.15;
+        const MISMATCH_TOLERANCE: f32 = 1.15;
 
-        let is_wide = |lender: &HeaderDonor| to_usize(lender.mcus_per_row()) == seen.mcus_per_row;
-        let near = self.donors.iter();
-        let mut near: Vec<&HeaderDonor> = near
-            .filter(|lender| lender.mcu_size == seen.mcu_size)
+        let mut nearest: Vec<&HeaderDonor> = (self.donors.iter())
+            .filter(|donor| donor.mcu_size == picture.mcu_size)
             .collect();
-        near.sort_by_key(|lender| (!is_wide(lender), lender.distance_from(entered.data.start)));
-        let mut different: Vec<&HeaderDonor> = Vec::with_capacity(MOST + 1);
-        for lender in near {
-            let is_tried = different.len() < MOST || lender.origin == Origin::Typical;
-            if is_tried && different.iter().all(|other| other.bytes != lender.bytes) {
-                different.push(lender);
+        nearest.sort_by_key(|donor| {
+            let has_other_width = to_usize(donor.mcus_per_row()) != picture.mcus_per_row;
+            (has_other_width, donor.distance_from(tail.data.start))
+        });
+        let mut tried: Vec<&HeaderDonor> = Vec::with_capacity(MAX_TRIED + 1);
+        for donor in nearest {
+            let is_wanted = tried.len() < MAX_TRIED || donor.origin == Origin::Typical;
+            if is_wanted && tried.iter().all(|other| other.bytes != donor.bytes) {
+                tried.push(donor);
             }
         }
-        let asked = sure.clamp(EDGE_WINDOW_MCUS, UNITS);
-        let fits = different.into_iter().filter_map(|lender| {
-            let header = lender.header(self.scratch)?;
-            let units = entered.decode_last(asked, &header.without_limits(), self.scratch)?;
-            let is_likely =
-                PLAUSIBLE_DYNAMIC_RANGE.contains(&header.dynamic_range_used(&units.dc_ranges));
-            let off = row_mismatch(&units.samples, seen.mcus_per_row);
-            Some((off, is_likely, lender, header))
+        let count = sure_mcus.clamp(EDGE_WINDOW_MCUS, MAX_SAMPLES);
+        let fits = tried.into_iter().filter_map(|donor| {
+            let header = donor.header(self.scratch)?;
+            let mcus = tail.decode_last(count, &header.without_limits(), self.scratch)?;
+            let mismatch = row_mismatch(&mcus.samples, picture.mcus_per_row);
+            let range_used = header.dynamic_range_used(&mcus.dc_ranges);
+            let is_plausible = PLAUSIBLE_DYNAMIC_RANGE.contains(&range_used);
+            Some((mismatch, is_plausible, donor, header))
         });
         let mut fits: Vec<(f32, bool, &HeaderDonor, JpegHeader)> = fits.collect();
-        let off = fits.iter().map(|(off, ..)| *off);
-        let best = off.fold(f32::MAX, f32::min);
-        fits.retain(|(off, ..)| *off <= AS_GOOD * best);
-        let likely = fits.iter().position(|(_, is_likely, ..)| *is_likely);
-        let (_, _, lender, header) = fits.into_iter().nth(likely.unwrap_or(0))?;
-        Some((lender, header))
+        let least = (fits.iter().map(|(mismatch, ..)| *mismatch)).fold(f32::MAX, f32::min);
+        fits.retain(|(mismatch, ..)| *mismatch <= MISMATCH_TOLERANCE * least);
+        let plausible = fits.iter().position(|(_, is_plausible, ..)| *is_plausible);
+        let (_, _, donor, header) = fits.into_iter().nth(plausible.unwrap_or(0))?;
+        Some((donor, header))
     }
 
-    /// The picture of `piece`, which `drawn` shows behind something else. `None` when it
+    /// The picture of `piece`, which is `rendered` behind something else. `None` when it
     /// shows too little.
     fn graft_from(
         &mut self,
-        drawn: &RenderedTail,
+        rendered: &RenderedTail,
         piece: &mut DecodedTail<'_>,
-        is_end: bool,
     ) -> Option<Graft> {
-        let header = drawn.photograph.header();
-        let across = drawn.photograph.mcus_per_row();
-        let mut values = piece.mcus.centered_dc_values(header)?;
-        let units = piece.mcus.len();
-        let mut firsts =
-            possible_first_mcus(header, piece.mcus.start_position().mcu_index(), across);
-        let first = if is_end {
-            // An image ends where a row of it does.
-            firsts.find(|first| (first + units).is_multiple_of(across))?
-        } else {
-            // The piece can begin in front of what was drawn, so its first unit is counted
-            // from the end, but for whole rows.
-            let columns = drawn.raster.column_scores(units, drawn.end);
-            let tells = |first: usize| columns[first % across];
-            // Of those that say the same it takes the last, and the first is what is asked for.
-            let firsts = firsts.rev();
-            firsts.max_by(|one, other| tells(*one).total_cmp(&tells(*other)))?
-        };
+        let header = rendered.photograph.header();
+        let mut dc_values = piece.mcus.centered_dc_values(header)?;
+        let mut first_mcu = rendered.first_mcu_of(piece)?;
         // Something has to lead up to where the levels go on from.
-        let mut first = first;
-        if first == 0 {
+        if first_mcu == 0 {
             piece.mcus.drop_first(1);
-            first = 1;
-            values = piece.mcus.centered_dc_values(header)?;
+            first_mcu = 1;
+            dc_values = piece.mcus.centered_dc_values(header)?;
         }
-
-        let (_, rows) = header.mcu_size();
-        let end = u32::try_from(first + piece.mcus.len()).ok()?;
-        let across = u32::try_from(across).ok()?;
-        let width = drawn.donor.picture_width(across);
-        let height = end.div_ceil(across).checked_mul(rows)?;
-        let own = height - u32::try_from(first).ok()? / across * rows;
-        if !is_large_enough(width, own) {
+        let end = u32::try_from(first_mcu + piece.mcus.len()).ok()?;
+        let mcu_index = u32::try_from(first_mcu).ok()?;
+        let mcus_per_row = u32::try_from(rendered.photograph.mcus_per_row()).ok()?;
+        let (_, mcu_height) = header.mcu_size();
+        let width = rendered.donor.picture_width(mcus_per_row);
+        let height = end.div_ceil(mcus_per_row).checked_mul(mcu_height)?;
+        if !is_large_enough(width, height - mcu_index / mcus_per_row * mcu_height) {
             return None;
         }
-        let (own, skipped_bits) = piece.own_data()?;
+        let (data, skipped_bits) = piece.own_data()?;
         let graft = Graft {
-            range: own.range(),
+            range: data.range(),
             donated_header: DonatedHeader {
-                bytes: drawn.donor.bytes_with_size(width, height)?,
-                donor: match drawn.donor.origin {
-                    Origin::Medium(start) => Some(start),
-                    Origin::Reference | Origin::Typical => None,
-                },
+                bytes: rendered.donor.bytes_with_size(width, height)?,
+                donor: rendered.donor.start_on_medium(),
             },
             resume_point: ResumePoint {
                 extent: 0,
-                mcu_index: u32::try_from(first).ok()?,
+                mcu_index,
                 skipped_bits,
-                dc_values: values,
+                dc_values,
             },
             dimensions: (width, height),
             has_own_header: false,
         };
-        self.opens_as_image(&graft, own.bytes).then_some(graft)
+        self.opens_as_image(&graft, data.bytes).then_some(graft)
     }
 
-    /// Whether the file of `graft`, whose data `bytes` are, is an image.
-    fn opens_as_image(&mut self, graft: &Graft, bytes: &[u8]) -> bool {
-        let Graft {
-            range,
-            donated_header: lent,
-            resume_point: rest,
-            ..
-        } = graft;
-        let composed = compose(Some(&lent.bytes), bytes, &[*range], &[*rest], self.scratch);
-        composed.is_some_and(|composed| composed.is_image(self.scratch, &mut self.cost))
+    /// Whether the file of `graft`, whose `data` this is, is an image.
+    fn opens_as_image(&mut self, graft: &Graft, data: &[u8]) -> bool {
+        let header = Some(&*graft.donated_header.bytes);
+        let (extents, resume_points) = (&[graft.range], &[graft.resume_point]);
+        compose(header, data, extents, resume_points, self.scratch)
+            .is_some_and(|composed| composed.is_image(self.scratch, &mut self.cost))
+    }
+
+    /// The bytes of the medium in `range`.
+    fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
+        let range = ByteRange::from(range);
+        let bytes = read_extents(self.src, &[range])?;
+        self.cost.add_hypothesis(range.len);
+        Some(bytes)
     }
 }
 
-/// Whether a picture of so many pixel `columns` shows enough with that many `rows` of them.
-fn is_large_enough(columns: u32, rows: u32) -> bool {
-    columns >= MIN_WIDTH && rows >= MIN_ROWS.max(columns / MAX_COLUMNS_PER_ROW)
+impl RenderedTail {
+    /// Which MCU of its picture the first of `piece` is, in the first rows of that.
+    fn first_mcu_of(&self, piece: &DecodedTail<'_>) -> Option<usize> {
+        let (mcus_per_row, count) = (self.photograph.mcus_per_row(), piece.mcus.len());
+        let marked = piece.mcus.start_position().mcu_index();
+        let mut possible = possible_first_mcus(self.photograph.header(), marked, mcus_per_row);
+        if piece.ends_image {
+            // An image ends where a row of it does.
+            return possible.find(|first_mcu| (first_mcu + count).is_multiple_of(mcus_per_row));
+        }
+        // The piece can begin in front of what was drawn, so its first MCU is counted from the
+        // end, but for whole rows.
+        let scores = self.raster.column_scores(count, self.end);
+        let score = |first_mcu: usize| scores[first_mcu % mcus_per_row];
+        // The first of those that say the most.
+        possible.min_by(|one, other| score(*other).total_cmp(&score(*one)))
+    }
+}
+
+/// The MCUs of a picture that data can begin with whose first one is `marked` by what the
+/// data says of it, for each column of MCUs the first that it can be.
+///
+/// Nothing says it but a restart marker. One comes behind every interval, and their eight
+/// numbers go round.
+fn possible_first_mcus(
+    header: &JpegHeader,
+    marked: u32,
+    mcus_per_row: usize,
+) -> impl Iterator<Item = usize> + use<> {
+    let (first, step) = match usize::from(header.restart_interval()) {
+        0 => (0, 1),
+        interval => (to_usize(marked), 8 * interval),
+    };
+    // As many as there are columns come to each that any comes to.
+    (0..mcus_per_row).map(move |round| first + round * step)
+}
+
+/// Whether a picture of so many pixel columns shows enough with that many rows of them.
+fn is_large_enough(width: u32, height: u32) -> bool {
+    width >= MIN_WIDTH && height >= MIN_HEIGHT.max(width / MAX_ASPECT_RATIO)
+}
+
+/// How far the lines are apart at which the rows of a picture touch, all together.
+fn row_distance(samples: &[McuSample], mcus_per_row: usize) -> f32 {
+    let distances = touching_mcus(samples, mcus_per_row).map(|(above, below)| {
+        let distance = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
+        (1.0 + distance * distance / EDGE_SCALE_SQUARED).ln()
+    });
+    distances.sum()
+}
+
+/// How far the lines are apart at which the rows of a picture touch, as a part of how far the
+/// MCUs of these are.
+fn row_mismatch(samples: &[McuSample], mcus_per_row: usize) -> f32 {
+    let (mut edge_distance, mut level_distance) = (0.0_f32, 0.0_f32);
+    for (above, below) in touching_mcus(samples, mcus_per_row) {
+        let (bottom, top) = (above.edge_rows.bottom, below.edge_rows.top);
+        let halves = bottom.brightness.iter().zip(top.brightness);
+        edge_distance += halves.map(|(one, other)| (one - other).abs()).sum::<f32>();
+        level_distance += 2.0 * (above.level[0] - below.level[0]).abs();
+    }
+    edge_distance / level_distance.max(1.0)
+}
+
+/// Each of `samples` with the one below it.
+fn touching_mcus(
+    samples: &[McuSample],
+    mcus_per_row: usize,
+) -> impl Iterator<Item = (&McuSample, &McuSample)> {
+    (samples.iter()).zip(samples.get(mcus_per_row..).unwrap_or_default())
 }
 
 /// A medium with the start of an image in front of a header that has lost its own.
@@ -891,11 +837,13 @@ struct WithRestoredSoi<'a, R> {
 
 impl<R: Read + Seek> Read for WithRestoredSoi<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let from = self.src.stream_position()?;
+        let start = self.src.stream_position()?;
         let read = self.src.read(buf)?;
-        for (at, byte) in (self.soi_offset..).zip(SOI_MARKER) {
-            let into = at.checked_sub(from).map(usize::try_from);
-            if let Some(place) = into.and_then(|into| buf[..read].get_mut(into.ok()?)) {
+        for (offset, byte) in (self.soi_offset..).zip(SOI_MARKER) {
+            let index = offset.checked_sub(start).map(usize::try_from);
+            if let Some(Ok(index)) = index
+                && let Some(place) = buf[..read].get_mut(index)
+            {
                 *place = byte;
             }
         }
@@ -909,42 +857,84 @@ impl<R: Seek> Seek for WithRestoredSoi<'_, R> {
     }
 }
 
-/// The units of a picture that data can begin with whose first one is `unit` by what the
-/// data says of it, for each column of units the first that it can be.
-///
-/// Nothing says it but a restart marker. One comes behind every interval, and their eight
-/// numbers go round.
-fn possible_first_mcus(
-    header: &JpegHeader,
-    unit: u32,
-    across: usize,
-) -> impl DoubleEndedIterator<Item = usize> + use<> {
-    let interval = usize::from(header.restart_interval());
-    let (first, round) = match interval {
-        0 => (0, 1),
-        _ => (to_usize(unit), 8 * interval),
-    };
-    // As many as there are columns come to each that any comes to.
-    (0..across).map(move |turn| first + turn * round)
+fn segment(code: u8, payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(payload.len() + 2).unwrap_or(u16::MAX);
+    [&[0xFF, code], &len.to_be_bytes()[..], payload].concat()
 }
 
-/// How far the lines are apart where the units of `looks` touch those above them, as a part of
-/// how far these units are.
-fn row_mismatch(looks: &[McuSample], across: usize) -> f32 {
-    let (mut touch, mut apart) = (0.0_f32, 0.0_f32);
-    for (above, below) in looks.iter().zip(looks.get(across..).unwrap_or_default()) {
-        let lines = above
-            .edge_rows
-            .bottom
-            .brightness
-            .iter()
-            .zip(below.edge_rows.top.brightness);
-        touch += lines
-            .map(|(above, below)| (above - below).abs())
-            .sum::<f32>();
-        apart += 2.0 * (above.level[0] - below.level[0]).abs();
+/// Multiplies the quantizers in `tables` by `factor`: by no more for the levels of blocks, and
+/// as nearly as whole numbers allow for what is drawn on these.
+fn scale_quantizers(mut tables: &mut [u8], factor: f64) {
+    /// Numbers of a table, of which the first is that of the levels. Source: T.81 §B.2.4.1.
+    const ENTRIES: usize = 64;
+
+    while let Some((&mut kind, entries)) = tables.split_first_mut() {
+        let entry_bytes = if kind >> 4 == 0 { 1 } else { 2 };
+        let Some((table, others)) = entries.split_at_mut_checked(ENTRIES * entry_bytes) else {
+            return;
+        };
+        let max = if entry_bytes == 1 {
+            u8::MAX.into()
+        } else {
+            u16::MAX
+        };
+        for (index, entry) in table.chunks_exact_mut(entry_bytes).enumerate() {
+            let quantizer = (entry.iter()).fold(0, |value, byte| value << 8 | u16::from(*byte));
+            let exact = f64::from(quantizer) * factor;
+            let whole = if index == 0 {
+                exact.floor()
+            } else {
+                exact.round()
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "between one and what fits"
+            )]
+            let scaled = whole.max(1.0).min(max.into()) as u16;
+            entry.copy_from_slice(&scaled.to_be_bytes()[2 - entry_bytes..]);
+        }
+        tables = others;
     }
-    touch / apart.max(to_f32(1))
+}
+
+/// The header of an image of no size with the tables of the standard: three components of eight
+/// bits, of which the first has its own tables and is laid out as `luma_sampling` says.
+fn typical_header(luma_sampling: u8, restart_interval: u16) -> Vec<u8> {
+    let frame = [
+        &[8, 0, 0, 0, 1, 3][..],
+        &[1, luma_sampling, 0, 2, 0x11, 1, 3, 0x11, 1],
+    ];
+    let quantizers = [&[0][..], &LUMA_QUANTIZERS, &[1], &CHROMA_QUANTIZERS];
+    let luma_codes = [
+        &[0x00][..],
+        &LUMA_DC_CODE_COUNTS,
+        &DC_SYMBOLS,
+        &[0x10],
+        &LUMA_AC_CODE_COUNTS,
+        &LUMA_AC_SYMBOLS,
+    ];
+    let chroma_codes = [
+        &[0x01][..],
+        &CHROMA_DC_CODE_COUNTS,
+        &DC_SYMBOLS,
+        &[0x11],
+        &CHROMA_AC_CODE_COUNTS,
+        &CHROMA_AC_SYMBOLS,
+    ];
+    // All coefficients of all three.
+    let scan = [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0];
+    let segments = [
+        segment(jpeg::DQT, &quantizers.concat()),
+        segment(jpeg::SOF0, &frame.concat()),
+        segment(
+            jpeg::DHT,
+            &[luma_codes.concat(), chroma_codes.concat()].concat(),
+        ),
+        segment(jpeg::DRI, &restart_interval.to_be_bytes()),
+        segment(jpeg::SOS, &scan),
+    ];
+    [&SOI_MARKER[..], &segments.concat()].concat()
 }
 
 /// What the standard gives as an example of how finely pictures are kept, for their

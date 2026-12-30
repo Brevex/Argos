@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::entropy::ScanSource;
-use argos_engine::carve::graft::{self, HeaderDonor};
+use argos_engine::carve::graft::{self, HeaderDonor, OrphanData};
 use argos_engine::carve::join::{self, Photograph, SearchArea};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
 use argos_engine::carve::rebuild::{self, Leftovers, Rebuilt};
@@ -1158,7 +1158,11 @@ fn show_pieces(medium: &[u8]) -> usize {
         for stray in strands.orphans(&Spans::default()) {
             let src = &mut Metered::new(medium);
             let lenders = std::slice::from_ref(&lender);
-            let (grafts, _) = graft::find_pieces(src, stray, lenders, &grids, scratch, &|| false);
+            let orphan = OrphanData {
+                run: stray,
+                grids: &grids,
+            };
+            let (grafts, _) = graft::find_pieces(src, orphan, lenders, scratch, &|| false);
             let ranges: Vec<ByteRange> = grafts.iter().map(|graft| graft.range).collect();
             check_once(&ranges, medium);
             for graft in &grafts {

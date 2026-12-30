@@ -16,9 +16,9 @@ use super::join::{MAX_DISCONTINUITY, Photograph};
 use super::raster::Raster;
 use super::runs::{ImageEnd, ImageEnds, OrphanRun};
 use super::{
-    Cost, ExtentReader, SECTOR_BYTES, Scratch, floor_to_usize, is_blank, raster, to_f32, to_usize,
+    Cost, SECTOR_BYTES, Scratch, floor_to_usize, is_blank, raster, read_extents, to_f32, to_usize,
 };
-use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
+use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans, total_len};
 
 const MIN_END_EVIDENCE: f32 = 42.0;
 const EVIDENCE_PER_SQUARED_EXCESS: f32 = 400.0;
@@ -137,14 +137,10 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
     }
 
     fn read(&mut self, extents: &[ByteRange]) -> Option<Vec<u8>> {
-        let mut stream = ExtentReader::new(self.src, extents);
-        let length = usize::try_from(stream.len()).ok()?;
-        if length > raster::MAX_DECODE_BYTES {
+        if total_len(extents) > raster::MAX_DECODE_BYTES as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(length);
-        stream.read_to_end(&mut bytes).ok()?;
-        (bytes.len() == length).then_some(bytes)
+        read_extents(self.src, extents)
     }
 
     fn extend_across_small_gaps(&mut self, known: &mut KnownParts) {

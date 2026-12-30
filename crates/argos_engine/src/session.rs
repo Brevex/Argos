@@ -205,8 +205,8 @@ impl ScanConfigBuilder {
     /// reads the data of those whose own header is gone, as those of the photographs that
     /// come back do.
     #[must_use]
-    pub fn reference(mut self, lender: HeaderDonor) -> Self {
-        self.config.reference = Some(lender);
+    pub fn reference(mut self, donor: HeaderDonor) -> Self {
+        self.config.reference = Some(donor);
         self
     }
 

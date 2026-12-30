@@ -784,6 +784,13 @@ impl<R: Read + Seek> Seek for ExtentReader<'_, R> {
     }
 }
 
+fn read_extents<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Option<Vec<u8>> {
+    let mut stream = ExtentReader::new(src, extents);
+    let mut bytes = Vec::with_capacity(usize::try_from(stream.len()).ok()?);
+    stream.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 fn bytes_to_next_sector(offset: u64) -> u64 {
     offset.wrapping_neg() % SECTOR_BYTES as u64
 }
