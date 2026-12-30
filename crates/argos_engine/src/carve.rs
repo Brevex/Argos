@@ -99,26 +99,27 @@ impl Detector {
         cap: usize,
         out: &mut Vec<Candidate>,
     ) -> bool {
-        let mark = out.len();
-        let at = |i: usize, format| Candidate {
-            offset: ByteOffset::new(start.get().saturating_add(i as u64)),
+        /// The finder goes on behind a hit, whose last byte can be the first of the
+        /// next one.
+        const LAST_BYTE: usize = JPEG_SIGNATURE.len() - 1;
+
+        let known = out.len();
+        let candidate = |at: usize, format| Candidate {
+            offset: ByteOffset::new(start.get().saturating_add(at as u64)),
             format,
         };
-        // The finder goes on behind a hit, whose last byte can be the first of the
-        // next one.
-        let jpeg_hits = self.jpeg_header.find_iter(window);
-        let jpeg_hits = jpeg_hits.flat_map(|i| [i, i + 2]);
-        for i in jpeg_hits.filter(|&i| starts_with_jpeg(&window[i..])) {
-            out.push(at(i, Format::Jpeg));
-        }
+        let jpeg_hits = self
+            .jpeg_header
+            .find_iter(window)
+            .flat_map(|hit| [hit, hit + LAST_BYTE])
+            .filter(|&at| starts_with_jpeg(&window[at..]));
+        out.extend(jpeg_hits.map(|at| candidate(at, Format::Jpeg)));
         let png_hits = self.png_header.find_iter(window);
-        out.extend(png_hits.map(|i| at(i, Format::Png)));
-        out[mark..].sort_unstable();
-        if out.len() <= cap {
-            return true;
-        }
+        out.extend(png_hits.map(|at| candidate(at, Format::Png)));
+        out[known..].sort_unstable();
+        let had_room = out.len() <= cap;
         out.truncate(cap);
-        false
+        had_room
     }
 }
 
@@ -501,7 +502,7 @@ impl<'a, R: Read + Seek> ByteReader<'a, R> {
         // Up to the end of a sector, so that each is seen in one piece.
         let want = left.min(self.refill_bytes - self.offset_in_sector(pos));
         self.refill_bytes = self.refill_bytes.saturating_mul(2).min(REFILL_BYTES);
-        let before = self.buffer[..self.buffer_len].last_chunk().copied();
+        let last_two = self.buffer[..self.buffer_len].last_chunk().copied();
         self.buffer.resize(want, 0);
         let filled = read_up_to(self.src, pos, self.buffer)?;
         self.buffer.truncate(filled);
@@ -509,7 +510,7 @@ impl<'a, R: Read + Seek> ByteReader<'a, R> {
         self.buffer_len = filled;
         self.next_index = 0;
         if self.first_blank_sector == u64::MAX {
-            self.find_blank_sector(before);
+            self.find_blank_sector(last_two);
         }
         Ok(filled > 0)
     }
@@ -526,27 +527,28 @@ impl<'a, R: Read + Seek> ByteReader<'a, R> {
         usize::try_from(distance % SECTOR_BYTES as u64).unwrap_or(0)
     }
 
-    /// Notes the first blank sector among the unread bytes. `before` are the two
-    /// in front of them.
+    /// Notes the first blank sector among the unread bytes. `last_two` are those in
+    /// front of them.
     ///
     /// What was never written, or was erased, reads as one byte repeated, from
     /// the start of a sector on. Data can hold such a row too, but it hardly
     /// ever begins there. It may well end on one such byte, and seldom on two.
-    fn find_blank_sector(&mut self, before: Option<[u8; 2]>) {
+    fn find_blank_sector(&mut self, last_two: Option<[u8; 2]>) {
         let pos = self.position();
         let unread = &self.buffer[self.next_index..self.buffer_len];
         let begun = (SECTOR_BYTES - self.offset_in_sector(pos)) % SECTOR_BYTES;
         let Some((begun, sectors)) = unread.split_at_checked(begun) else {
             return;
         };
-        let mut before = begun.last_chunk().copied().or(before);
+        let mut last_two = begun.last_chunk().copied().or(last_two);
         let mut at = pos + begun.len() as u64;
         for sector in sectors.as_chunks::<SECTOR_BYTES>().0 {
-            if before != Some([sector[0]; 2]) && is_blank(sector) {
+            let continues_a_run = last_two == Some([sector[0]; 2]);
+            if !continues_a_run && is_blank(sector) {
                 self.first_blank_sector = at;
                 return;
             }
-            before = sector.last_chunk().copied();
+            last_two = sector.last_chunk().copied();
             at += SECTOR_BYTES as u64;
         }
     }

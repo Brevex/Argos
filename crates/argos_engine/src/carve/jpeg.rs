@@ -473,15 +473,9 @@ pub mod exif {
     /// or absent.
     fn stated_thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let tiff = Tiff::open(tiff)?;
-        let ifd0 = tiff.usize_at(IFD0_AT)?;
-        // The pointer to IFD1 stands where a further entry of IFD0 would.
-        let ifd1 = tiff.usize_at(entry_at(ifd0, tiff.entry_count(ifd0)?)?)?;
-        if ifd1 == 0 {
-            return None;
-        }
+        let ifd1 = tiff.next_ifd(tiff.usize_at(IFD0_AT)?)?;
         let (mut offset, mut length) = (None, None);
-        for index in 0..tiff.entry_count(ifd1)? {
-            let entry = entry_at(ifd1, index)?;
+        for entry in tiff.entries(ifd1)? {
             match tiff.u16_at(entry)? {
                 TAG_THUMBNAIL_OFFSET => offset = Some(tiff.usize_at(entry + VALUE_AT)?),
                 TAG_THUMBNAIL_LENGTH => length = Some(tiff.usize_at(entry + VALUE_AT)?),
@@ -500,8 +494,8 @@ pub mod exif {
     pub fn appended_images(tiff: &[u8]) -> Option<Vec<u32>> {
         let tiff = Tiff::open(tiff)?;
         let ifd = tiff.usize_at(IFD0_AT)?;
-        let mut entries = (0..tiff.entry_count(ifd)?).map_while(|index| entry_at(ifd, index));
-        let entry = entries.find(|&entry| tiff.u16_at(entry) == Some(TAG_IMAGES))?;
+        let is_index = |entry: &usize| tiff.u16_at(*entry) == Some(TAG_IMAGES);
+        let entry = tiff.entries(ifd)?.find(is_index)?;
         let len = tiff.usize_at(entry + COUNT_AT)?;
         let rows = tiff.usize_at(entry + VALUE_AT)?;
         let rows = tiff.bytes.get(rows..rows.checked_add(len)?)?;
@@ -525,10 +519,7 @@ pub mod exif {
             let Some(ifd) = next.take() else {
                 break;
             };
-            for index in 0..tiff.entry_count(ifd).unwrap_or(0) {
-                let Some(entry) = entry_at(ifd, index) else {
-                    break;
-                };
+            for entry in tiff.entries(ifd).into_iter().flatten() {
                 let Some(tag) = tiff.u16_at(entry) else {
                     break;
                 };
@@ -583,6 +574,19 @@ pub mod exif {
         /// How many entries the IFD at `ifd` declares.
         fn entry_count(&self, ifd: usize) -> Option<usize> {
             self.u16_at(ifd).map(usize::from)
+        }
+
+        /// Where each entry of the IFD at `ifd` starts.
+        fn entries(&self, ifd: usize) -> Option<impl Iterator<Item = usize> + use<>> {
+            let count = self.entry_count(ifd)?;
+            Some((0..count).map_while(move |index| entry_at(ifd, index)))
+        }
+
+        /// The IFD behind the one at `ifd`. The pointer to it stands where a further
+        /// entry would.
+        fn next_ifd(&self, ifd: usize) -> Option<usize> {
+            let pointer = entry_at(ifd, self.entry_count(ifd)?)?;
+            self.usize_at(pointer).filter(|next| *next != 0)
         }
 
         /// Reads an entry's `ASCII` value, without the `NUL`s at its end. It
