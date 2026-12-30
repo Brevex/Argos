@@ -43,7 +43,9 @@ other: the `argos` program joins them.
    it has deleted. Of one that a format took the place of, they are all it had.
    This is the best evidence there is: it gives the name, the folder, the dates
    and every piece of the file. What the volumes of today have in use is asked
-   first, since no earlier file can have those bytes any more.
+   first, since no earlier file can have those bytes any more. A deleted file in
+   which no image begins is not read: a volume can have a hundred thousand of
+   them, and a hard disk moves its head for each.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
@@ -396,6 +398,15 @@ this:
 
 - Windows clears the upper half of the first cluster when it deletes a file from
   FAT32. The pictures that the sweep found say which number it was.
+- That entry does not say where the file went on either. It is taken to have the
+  clusters behind the first that are free today, in their order.
+- FAT16 has no copy of its boot sector. A card that lost it is read as one of FAT32,
+  by what its folders say.
+- A file can have been given blocks that it did not write yet. What a deleted file
+  left there is still its own when its images end where the file did.
+- Windows XP began the first partition at sector 63, and every version since begins
+  it at 2048. So the table of an earlier NTFS volume can lie inside the one of today,
+  where its records would say something else.
 - Windows counts up the sequence number of an NTFS record when it deletes the
   file, and one driver of Linux only when the next file gets the record. Linux
   also takes the name out of the record. The index of the folder still has it.
@@ -458,6 +469,7 @@ session: they are places on the medium, and files that are not there.
 | What identifies a person is in no log and no panic message | `debug_redacting!` in `argos_engine/src/finding.rs` hides it, and a new field does not compile until somebody says whether it shows |
 | What a disk did not give passes for nothing else | `argos/tests/cli.rs` scans an image with its map, and `argos_engine/tests/pipeline.rs` a medium with bad sectors |
 | A copy that was stopped goes on with the same disk only, and to the same end | `argos_device/tests/device.rs`, with media that fail, drop out and are taken for each other |
+| The entropy decoder says the same of every input, however fast it gets | `entropy.golden` in `argos_engine/tests/` has every field of what it reported of whole, cut and damaged photographs. Reassembly ranks what it tries by these |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
 | A disk that was formatted gives back what is left on it, and nothing of today is called lost | `mod disk_history` in the same file gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
@@ -498,6 +510,14 @@ A picture whose middle is gone shows its end as bright as its thumbnail says. Th
 right to within 6 levels: of 859 photographs that cameras took, one was off by more. A
 thumbnail tells the row to within one. So up to 2% of what is left may come back a
 row too high or too low, and nothing else that is not of the picture may.
+
+How long it takes is printed by `cargo bench -p argos_engine`. A whole scan of noise with
+eight pictures in it comes first, because that is what a person waits for. Noise holds
+as many false signatures as a used disk. Three passes run over every byte of a medium:
+for signatures, for file systems and for blocks that are blank or JPEG data. Validation
+runs once for each candidate. What is left of photographs is read once for each way of
+coding, each photograph in pieces is held against all of it, and labels come once for
+each picture.
 
 `ARGOS_CORPUS_DIR` names a folder of images that others made, and the same command
 prints how many of the files in them come back. Examples are the DFRWS carving
@@ -579,10 +599,12 @@ on others that no threshold came from. How each feature spreads over the first i
 printed by `cargo test -p argos_engine --test triage thresholds -- --nocapture`.
 For the pictures of a real disk the threshold for texture is too high: a camera
 frame of 1920x2560 had 0.442 where 0.60 is asked, and 611 of 3,000 images of 300
-pixels or less were labelled as photographs. So a label orders a list and settles
-nothing. What is written is settled by the size: of 154,023 images that a disk of
-1 TB gave after ten years of use, a sample of 1,499 had 87% at 300 pixels or less
-and 1.2% above 1,024.
+pixels or less were labelled as photographs. The opposite mistake is the worse one:
+an asset that is called a photograph is one more file in the list, and a photograph
+that is called an asset goes out of the sight of whoever looks for it. So what shows
+neither is called ambiguous, and a label orders a list and settles nothing. What is
+written is settled by the size: of 154,023 images that a disk of 1 TB gave after ten
+years of use, a sample of 1,499 had 87% at 300 pixels or less and 1.2% above 1,024.
 
 `argos report --lost` lists the pictures that file systems name and that did not
 come back, but for those that a volume of today has. It does not know whether one
