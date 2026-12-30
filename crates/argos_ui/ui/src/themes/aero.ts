@@ -32,8 +32,6 @@ export default {
     // The source writes `outline: inset 1px`, which is a border style rather
     // than a colour; this is the grey that style resolves to on that surface.
     '--main-border': '#6b7f92',
-    '--main-shadow': 'none',
-    '--main-radius': '0',
 
     // Light on the glass: a pool in each corner, and the slanted streaks that
     // ran the width of every window. The streaks are fixed to the viewport, so
@@ -61,20 +59,15 @@ export default {
     // `.title-bar-controls`: pulled up so the buttons meet the window's top
     // edge, 20px tall, 27px wide, and 45px for the close.
     '--winbtn-align': 'flex-start',
-    '--winbtn-offset-top': '0rem',
     '--winbtn-offset-right': '0.33rem',
     '--winbtn-height': '1.38rem',
     '--winbtn-width': '1.86rem',
     '--winbtn-close-width': '3.1rem',
     '--winbtn-glyph': '0.97rem',
-    '--winbtn-border': 'transparent',
     '--winbtn-radius': '0',
     '--winbtn-gap': '0rem',
-    '--winbtn-group': 'transparent',
-    '--winbtn-group-border': 'transparent',
     // Square where the group meets the top edge, 4px where it leaves it.
     '--winbtn-group-radius': '0 0 0.27rem 0.27rem',
-    '--winbtn-group-shadow': 'none',
     // `.title-bar-controls > button:hover { outline: solid 1px #000 }` is the
     // only edge the source draws between them.
     '--winbtn-divider': 'rgba(0, 0, 0, 0.35)',
@@ -113,7 +106,6 @@ export default {
     // rather than port.
     '--winbtn-face-off': 'rgba(255, 255, 255, 0.25)',
     '--winbtn-close-off': 'rgba(255, 255, 255, 0.25)',
-    '--winbtn-group-border-off': 'transparent',
     '--winbtn-divider-off': 'rgba(0, 0, 0, 0.18)',
 
     // panes
@@ -124,7 +116,6 @@ export default {
     '--pane-radius': '0.2rem',
     '--form-pane': 'transparent',
     '--form-pane-border': 'transparent',
-    '--form-pane-shadow': 'none',
     // A dialog is a window: the same glass and the same band around the panel.
     '--dialog-frame':
       'linear-gradient(180deg, transparent 20%, rgba(255, 255, 255, 0.7) 40%, transparent 41%), ' +
@@ -137,7 +128,6 @@ export default {
     // rows
     // The list the file manager drew: a pale wash with no break in it, unlike
     // a button, inside a line of the same blue.
-    '--row': 'transparent',
     '--row-hover': 'linear-gradient(180deg, #fafbfd 0%, #ebf3fd 100%)',
     '--row-hover-border': '#b8d6fb',
     '--row-selected': 'linear-gradient(180deg, #dcebfc 0%, #c1dcfc 100%)',
@@ -162,7 +152,6 @@ export default {
     '--inset': '#ffffff',
     '--inset-border': '#828790',
     '--inset-border-hover': '#5794bf',
-    '--inset-shadow': 'none',
     '--input-radius': '0',
     '--field-border': '#828790',
     '--field-border-hover': '#5794bf',
@@ -226,7 +215,6 @@ export default {
     '--ring-highlight': '22%',
     '--ring-edge': '62%',
     '--ring-glow': '0%',
-    '--ring-cap': 'butt',
     '--progress-running': '#0bd82c',
     '--progress-paused': '#e6df1b',
     '--progress-done': '#0bd82c',
@@ -265,10 +253,8 @@ export default {
 
     // The seal on a drive row. Not in the source: a plain label with the
     // fieldset's kind of edge, and amber ink where the fact is a warning.
-    '--badge': 'transparent',
     '--badge-border': '#b9bec6',
     '--badge-text': '#7a5210',
-    '--badge-quiet': 'transparent',
     '--badge-quiet-border': '#cdd7db',
     '--badge-quiet-text': '#5a5a5a',
     '--badge-radius': '0.14rem',

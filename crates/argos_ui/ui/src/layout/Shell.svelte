@@ -343,8 +343,6 @@
     padding: var(--pane-pad) clamp(0.857rem, 3vw, 2.3rem);
     background: var(--main-surface);
     border: 1px solid var(--main-border);
-    border-radius: var(--main-radius);
-    box-shadow: var(--main-shadow);
   }
 
   /* One sheet or separate controls: a theme decides by filling this or not. */
@@ -360,7 +358,6 @@
     background: var(--form-pane);
     border: 1px solid var(--form-pane-border);
     border-radius: var(--pane-radius);
-    box-shadow: var(--form-pane-shadow);
   }
 
   .controls,

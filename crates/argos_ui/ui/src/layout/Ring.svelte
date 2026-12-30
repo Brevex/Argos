@@ -122,7 +122,6 @@
 
   circle {
     fill: none;
-    stroke-linecap: var(--ring-cap);
   }
 
   .track {

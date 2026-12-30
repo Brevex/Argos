@@ -85,15 +85,9 @@
     gap: var(--winbtn-gap);
     margin-left: auto;
     align-self: var(--winbtn-align);
-    margin-top: var(--winbtn-offset-top);
-    background: var(--winbtn-group);
-    /* Sides only. The line across the top of the group is the window's own
-       edge, and what closes it underneath is each button's own border. */
-    border: 0 solid var(--winbtn-group-border);
-    border-left-width: 1px;
-    border-right-width: 1px;
+    border: solid transparent;
+    border-width: 0 1px;
     border-radius: var(--winbtn-group-radius);
-    box-shadow: var(--winbtn-group-shadow);
     overflow: hidden;
   }
 
@@ -105,7 +99,7 @@
     padding: 0;
     color: var(--winbtn-text);
     background: var(--winbtn-face);
-    border: 1px solid var(--winbtn-border);
+    border: 1px solid transparent;
     border-radius: var(--winbtn-radius);
     cursor: default;
   }
@@ -133,10 +127,6 @@
 
   /* A window in the background gives up its faces. Ahead of the pointer's
      rules, because its buttons still answer the pointer. */
-  .inactive .group {
-    border-color: var(--winbtn-group-border-off);
-  }
-
   .inactive button {
     background: var(--winbtn-face-off);
   }

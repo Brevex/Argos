@@ -121,7 +121,5 @@
     padding: var(--space-5) var(--space-6) var(--space-6);
     background: var(--pane);
     border: 1px solid var(--main-border);
-    border-radius: var(--main-radius);
-    box-shadow: var(--main-shadow);
   }
 </style>

@@ -130,7 +130,6 @@
     border: 1px solid var(--inset-border);
     border-radius: var(--input-radius);
     background: var(--inset);
-    box-shadow: var(--inset-shadow);
     overflow-y: auto;
   }
 
@@ -151,7 +150,6 @@
     height: calc(var(--row-height) - 1px);
     padding: 0 var(--space-5);
     color: var(--text);
-    background: var(--row);
     border: 1px solid transparent;
     border-radius: var(--row-radius);
   }
@@ -225,14 +223,12 @@
     line-height: 1.5;
     white-space: nowrap;
     color: var(--badge-text);
-    background: var(--badge);
     border: 1px solid var(--badge-border);
     border-radius: var(--badge-radius);
   }
 
   .seal.quiet {
     color: var(--badge-quiet-text);
-    background: var(--badge-quiet);
     border-color: var(--badge-quiet-border);
   }
 

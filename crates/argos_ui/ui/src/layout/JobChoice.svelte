@@ -57,7 +57,6 @@
     background: var(--inset);
     border: 1px solid var(--inset-border);
     border-radius: var(--input-radius);
-    box-shadow: var(--inset-shadow);
   }
 
   label:hover:not(.disabled, .selected) {

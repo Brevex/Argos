@@ -40,8 +40,6 @@ export default {
 
     '--main-surface': 'transparent',
     '--main-border': 'transparent',
-    '--main-shadow': 'none',
-    '--main-radius': '0',
 
     '--titlebar': 'transparent',
     '--titlebar-border': '#1f5a2a',
@@ -54,19 +52,14 @@ export default {
     // Three bare glyphs on the character grid, each one cell wide, with no
     // strip and no dividers — all a terminal would have drawn.
     '--winbtn-align': 'center',
-    '--winbtn-offset-top': '0rem',
     '--winbtn-offset-right': '0.75rem',
     '--winbtn-height': '1.7rem',
     '--winbtn-width': '2.4rem',
     '--winbtn-close-width': '2.4rem',
     '--winbtn-glyph': '0.8rem',
-    '--winbtn-border': 'transparent',
     '--winbtn-radius': '0',
     '--winbtn-gap': '0rem',
-    '--winbtn-group': 'transparent',
-    '--winbtn-group-border': 'transparent',
     '--winbtn-group-radius': '0',
-    '--winbtn-group-shadow': 'none',
     '--winbtn-divider': 'transparent',
     '--winbtn-divider-light': 'transparent',
     '--winbtn-face': 'transparent',
@@ -88,7 +81,6 @@ export default {
     // not: there is no face to give up and no red to withdraw.
     '--winbtn-face-off': 'transparent',
     '--winbtn-close-off': 'transparent',
-    '--winbtn-group-border-off': 'transparent',
     '--winbtn-divider-off': 'transparent',
 
     // panes
@@ -99,13 +91,11 @@ export default {
     '--pane-radius': '0',
     '--form-pane': 'transparent',
     '--form-pane-border': 'transparent',
-    '--form-pane-shadow': 'none',
     '--dialog-frame': '#030b05',
     '--dialog-blur': 'none',
     '--scrim': 'rgba(3, 11, 5, 0.8)',
 
     // rows
-    '--row': 'transparent',
     '--row-hover': '#0b2211',
     '--row-hover-border': 'transparent',
     '--row-selected': '#43cc43',
@@ -124,7 +114,6 @@ export default {
     '--inset': '#020803',
     '--inset-border': '#1f5a2a',
     '--inset-border-hover': '#6dff6d',
-    '--inset-shadow': 'none',
     '--input-radius': '0',
     '--field-border': '#2f8a3a',
     '--field-border-hover': '#43cc43',
@@ -176,7 +165,6 @@ export default {
     '--ring-edge': '100%',
     '--ring-glow': '55%',
     // Flat ends. A rounded cap is a shape a cell grid cannot produce.
-    '--ring-cap': 'butt',
     '--progress-running': '#68f068',
     '--progress-paused': '#c8d94a',
     '--progress-done': '#a6ffa6',
@@ -207,10 +195,8 @@ export default {
     '--check-border-hover': '#6dff6d',
     '--check-shadow-hover': 'none',
 
-    '--badge': 'transparent',
     '--badge-border': '#2f8a3a',
     '--badge-text': '#5cf85c',
-    '--badge-quiet': 'transparent',
     '--badge-quiet-border': '#1f5a2a',
     '--badge-quiet-text': '#43cc43',
     '--badge-radius': '0',
