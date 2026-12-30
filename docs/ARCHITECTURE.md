@@ -115,7 +115,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/reassemble.rs` for PNG, and the specification it follows, in `.claude/skills/argos-recovery-algorithms/reference.md` |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/reassemble.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
