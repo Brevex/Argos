@@ -188,7 +188,7 @@ const PHOTOGRAPH_MIN_LUMA_LEVELS: u32 = 56;
 /// Most pixels sampled per image (`A-BOUNDED-ALLOC`). The figures settle long
 /// before it, and a frame of 64 megapixels costs no more than one of a single
 /// one.
-const MAX_SAMPLES: u64 = 1 << 20;
+const MAX_SAMPLES: usize = 1 << 20;
 
 /// Smallest second difference in luma counted as texture. One level is the
 /// quantizer's own step. Three is above that, and far below what an eye would
@@ -221,105 +221,102 @@ pub struct Features {
 /// About a millisecond for a frame of 0.3 megapixels (`M-HOTPATH`).
 #[must_use]
 pub fn features(image: &PixelImage) -> Features {
-    let total = image.pixel_count();
-    let stride = usize::try_from(total.div_ceil(MAX_SAMPLES))
-        .unwrap_or(usize::MAX)
-        .max(1);
-    let rgba = image.rgba();
-    let width = image.width() as usize;
+    let (pixels, width) = (image.pixels(), image.width() as usize);
+    let mut colors = DistinctValues::<{ DISTINCT_COLORS / 64 }>::default();
+    let mut luma_levels = DistinctValues::<{ 256 / 64 }>::default();
+    let mut transparent = Tally::default();
+    let mut flat = Tally::default();
+    let mut textured = Tally::default();
+    for index in (0..pixels.len()).step_by(pixels.len().div_ceil(MAX_SAMPLES).max(1)) {
+        let pixel = pixels[index];
+        transparent.count(pixel[3] != u8::MAX);
+        colors.insert(five_bit_color(pixel));
+        luma_levels.insert(luma(&pixel).into());
 
-    // One bit for each colour of five bits per channel, whatever the size of
-    // the image (`A-BOUNDED-ALLOC`). Rounding merges colours, so the count is
-    // never too high and the asset rule never fires for it.
-    let mut seen = [0_u64; 32768 / 64];
-    let mut distinct = 0_u32;
-    let mut luma_seen = [0_u64; 256 / 64];
-    let mut distinct_luma = 0_u32;
-    let mut transparent = 0_u64;
-    let mut flat = 0_u64;
-    let mut flat_eligible = 0_u64;
-    let mut textured = 0_u64;
-    let mut textured_eligible = 0_u64;
-    let mut samples = 0_u64;
-
-    let mut index = 0_usize;
-    let pixel_count = usize::try_from(total).unwrap_or(usize::MAX);
-    while index < pixel_count {
-        let at = index * PixelImage::BYTES_PER_PIXEL;
-        let px = &rgba[at..at + PixelImage::BYTES_PER_PIXEL];
-        samples += 1;
-        if px[3] != u8::MAX {
-            transparent += 1;
-        }
-        let key = (usize::from(px[0] >> 3) << 10)
-            | (usize::from(px[1] >> 3) << 5)
-            | usize::from(px[2] >> 3);
-        let (slot, bit) = (key / 64, key % 64);
-        if seen[slot] & (1 << bit) == 0 {
-            seen[slot] |= 1 << bit;
-            distinct += 1;
-        }
-        let level = luma(px) as usize;
-        let (luma_slot, luma_bit) = (level / 64, level % 64);
-        if luma_seen[luma_slot] & (1 << luma_bit) == 0 {
-            luma_seen[luma_slot] |= 1 << luma_bit;
-            distinct_luma += 1;
-        }
-        // Compared with the pixel to the left, when there is one.
-        if !index.is_multiple_of(width) {
-            flat_eligible += 1;
-            let left = &rgba[at - PixelImage::BYTES_PER_PIXEL..at];
-            if left == px {
-                flat += 1;
-            }
-            // Across this pixel and both neighbours, zero on a fill and on an
-            // exact gradient.
-            if !(index + 1).is_multiple_of(width) && index + 1 < pixel_count {
-                textured_eligible += 1;
-                let right =
-                    &rgba[at + PixelImage::BYTES_PER_PIXEL..at + 2 * PixelImage::BYTES_PER_PIXEL];
-                let second_difference =
-                    2 * i32::from(luma(px)) - i32::from(luma(left)) - i32::from(luma(right));
-                if second_difference.unsigned_abs() >= MIN_TEXTURE_DIFFERENCE {
-                    textured += 1;
-                }
+        let column = index % width;
+        if column > 0 {
+            let left = pixels[index - 1];
+            flat.count(left == pixel);
+            if column + 1 < width {
+                let right = pixels[index + 1];
+                let [left, middle, right] =
+                    [left, pixel, right].map(|pixel| i32::from(luma(&pixel)));
+                let second_difference = 2 * middle - left - right;
+                textured.count(second_difference.unsigned_abs() >= MIN_TEXTURE_DIFFERENCE);
             }
         }
-        index += stride;
+    }
+    Features {
+        transparent_fraction: transparent.fraction(),
+        distinct_colors: colors.count,
+        palette_saturated: colors.count as usize >= DISTINCT_COLORS,
+        distinct_luma: luma_levels.count,
+        flat_run_fraction: flat.fraction(),
+        textured_fraction: textured.fraction(),
+        samples: transparent.total,
+    }
+}
+
+const DISTINCT_COLORS: usize = 1 << 15;
+
+struct DistinctValues<const WORDS: usize> {
+    seen: [u64; WORDS],
+    count: u32,
+}
+
+impl<const WORDS: usize> Default for DistinctValues<WORDS> {
+    fn default() -> Self {
+        Self {
+            seen: [0; WORDS],
+            count: 0,
+        }
+    }
+}
+
+impl<const WORDS: usize> DistinctValues<WORDS> {
+    fn insert(&mut self, value: usize) {
+        let (word, bit) = (&mut self.seen[value / 64], 1 << (value % 64));
+        if *word & bit == 0 {
+            *word |= bit;
+            self.count += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    hits: u64,
+    total: u64,
+}
+
+impl Tally {
+    fn count(&mut self, is_hit: bool) {
+        self.hits += u64::from(is_hit);
+        self.total += 1;
     }
 
     #[expect(
         clippy::cast_precision_loss,
         reason = "fractions over sample counts need no more than f32 precision"
     )]
-    Features {
-        transparent_fraction: if samples == 0 {
-            0.0
-        } else {
-            transparent as f32 / samples as f32
-        },
-        distinct_colors: distinct,
-        palette_saturated: distinct as usize >= 32768,
-        distinct_luma,
-        flat_run_fraction: if flat_eligible == 0 {
-            0.0
-        } else {
-            flat as f32 / flat_eligible as f32
-        },
-        textured_fraction: if textured_eligible == 0 {
-            0.0
-        } else {
-            textured as f32 / textured_eligible as f32
-        },
-        samples,
+    fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        self.hits as f32 / self.total as f32
     }
 }
 
+fn five_bit_color([red, green, blue, _]: [u8; 4]) -> usize {
+    let [red, green, blue] = [red, green, blue].map(|channel| usize::from(channel >> 3));
+    red << 10 | green << 5 | blue
+}
+
 /// Integer BT.601 luma of one RGBA pixel, at full eight-bit resolution.
-fn luma(px: &[u8]) -> u8 {
+fn luma(pixel: &[u8]) -> u8 {
     // The weights add up to 256, so this fits a byte.
-    let luma = (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
-    u8::try_from(luma.min(255)).unwrap_or(u8::MAX)
+    let [red, green, blue] = [pixel[0], pixel[1], pixel[2]].map(u32::from);
+    u8::try_from((77 * red + 150 * green + 29 * blue) >> 8).unwrap_or(u8::MAX)
 }
 
 /// Applies the rules to `features` of an image of `pixel_count` pixels.
@@ -327,30 +324,25 @@ fn luma(px: &[u8]) -> u8 {
 /// The asset rules come first. A dithered sprite has as much noise as a
 /// photograph, and only the flat runs around the dithering tell.
 fn apply_rules(features: &Features, pixel_count: u64) -> TriageScore {
-    let label = |label, decided_by| TriageScore { label, decided_by };
-
-    if features.transparent_fraction > MIN_ASSET_TRANSPARENT_FRACTION {
-        return label(TriageLabel::SyntheticAsset, Decision::Transparency);
-    }
-    let palette_poor = pixel_count >= MIN_PALETTE_RULE_PIXELS
+    let has_small_palette = pixel_count >= MIN_PALETTE_RULE_PIXELS
         && !features.palette_saturated
         && features.distinct_colors <= MAX_ASSET_COLORS
         && features.distinct_luma <= MAX_ASSET_LUMA_LEVELS;
-    if palette_poor {
-        return label(TriageLabel::SyntheticAsset, Decision::Palette);
-    }
-    if features.flat_run_fraction > FLAT_RUN_ASSET_FRACTION {
-        return label(TriageLabel::SyntheticAsset, Decision::FlatFill);
-    }
-
-    let photographic = features.textured_fraction >= PHOTOGRAPH_MIN_TEXTURE
+    let has_sensor_texture = features.textured_fraction >= PHOTOGRAPH_MIN_TEXTURE
         && features.flat_run_fraction <= PHOTOGRAPH_MAX_FLAT_RUN
         && features.distinct_luma >= PHOTOGRAPH_MIN_LUMA_LEVELS;
-    if photographic {
-        return label(TriageLabel::Photograph, Decision::SensorTexture);
-    }
-
-    label(TriageLabel::Ambiguous, Decision::Inconclusive)
+    let (label, decided_by) = if features.transparent_fraction > MIN_ASSET_TRANSPARENT_FRACTION {
+        (TriageLabel::SyntheticAsset, Decision::Transparency)
+    } else if has_small_palette {
+        (TriageLabel::SyntheticAsset, Decision::Palette)
+    } else if features.flat_run_fraction > FLAT_RUN_ASSET_FRACTION {
+        (TriageLabel::SyntheticAsset, Decision::FlatFill)
+    } else if has_sensor_texture {
+        (TriageLabel::Photograph, Decision::SensorTexture)
+    } else {
+        (TriageLabel::Ambiguous, Decision::Inconclusive)
+    };
+    TriageScore { label, decided_by }
 }
 
 /// Grid edge of the hash: 8x8 blocks, one bit each.
@@ -377,51 +369,31 @@ const MIN_BLOCK_SPREAD: u64 = 4;
 /// is not enough light and shade in it to tell it from any blank page.
 #[must_use]
 pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
-    let rgba = image.rgba();
-    let stride_y = height.div_ceil(BLOCKS_PER_SIDE * SAMPLES_PER_BLOCK).max(1);
-    let stride_x = width.div_ceil(BLOCKS_PER_SIDE * SAMPLES_PER_BLOCK).max(1);
-
-    let mut sums = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
-    let mut counts = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
-    let mut y = 0;
-    while y < height {
-        let cell_y = y * BLOCKS_PER_SIDE / height;
-        let row = &rgba[y * width * PixelImage::BYTES_PER_PIXEL..];
-        let mut x = 0;
-        while x < width {
-            let cell_x = x * BLOCKS_PER_SIDE / width;
-            let px = &row[x * PixelImage::BYTES_PER_PIXEL..][..PixelImage::BYTES_PER_PIXEL];
-            let shown = composite_over_white([px[0], px[1], px[2], px[3]]);
-            let cell = cell_y * BLOCKS_PER_SIDE + cell_x;
-            sums[cell] += u64::from(luma(&shown));
-            counts[cell] += 1;
-            x += stride_x;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let stride = |len: usize| len.div_ceil(BLOCKS_PER_SIDE * SAMPLES_PER_BLOCK).max(1);
+    let mut blocks = [(0_u64, 0_u64); BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
+    for y in (0..height).step_by(stride(height)) {
+        let row = &image.pixels()[y * width..][..width];
+        let first_block = y * BLOCKS_PER_SIDE / height * BLOCKS_PER_SIDE;
+        for x in (0..width).step_by(stride(width)) {
+            let (sum, count) = &mut blocks[first_block + x * BLOCKS_PER_SIDE / width];
+            *sum += u64::from(luma(&composite_over_white(row[x])));
+            *count += 1;
         }
-        y += stride_y;
     }
 
-    let mut means = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
-    for (mean, (sum, count)) in means.iter_mut().zip(sums.iter().zip(&counts)) {
-        *mean = if *count == 0 { 0 } else { sum / count };
-    }
+    let means = blocks.map(|(sum, count)| sum / count.max(1));
     let mut sorted = means;
     sorted.sort_unstable();
-    let median = sorted[sorted.len() / 2];
-    // Every image without light and shade would have the same hash.
-    let spread = sorted.last()?.saturating_sub(*sorted.first()?);
-    if spread < MIN_BLOCK_SPREAD {
+    let [darkest, .., lightest] = sorted;
+    if lightest - darkest < MIN_BLOCK_SPREAD {
         return None;
     }
-
-    let mut hash = 0_u64;
-    for (bit, mean) in means.iter().enumerate() {
-        if *mean > median {
-            hash |= 1 << bit;
-        }
-    }
-    Some(hash)
+    let median = sorted[sorted.len() / 2];
+    let bits = means.iter().enumerate();
+    Some(bits.fold(0, |hash, (bit, mean)| {
+        hash | u64::from(*mean > median) << bit
+    }))
 }
 
 /// Number of differing bits between two hashes.
@@ -435,11 +407,19 @@ pub fn hamming(a: u64, b: u64) -> u32 {
 /// speaks for its group.
 #[derive(Debug, Default)]
 pub(crate) struct DuplicateGroups {
-    /// Who speaks for each group, in the order they were met.
-    groups: Vec<(u64, Digest, TriageScore)>,
+    /// In the order they were met.
+    groups: Vec<DuplicateGroup>,
     /// Positions of the groups by band and its value. Comparing each hash with
     /// every group would be quadratic.
     by_band: HashMap<(u32, u16), Vec<usize>>,
+}
+
+/// The artifacts that look alike, of which the first speaks for all.
+#[derive(Debug)]
+struct DuplicateGroup {
+    hash: u64,
+    first: Digest,
+    score: TriageScore,
 }
 
 /// Bands the hash is split into for that. Two hashes that differ in three bits
@@ -451,32 +431,31 @@ const BANDS: u32 = 4;
 const BAND_BITS: u32 = u64::BITS / BANDS;
 
 /// The value of one band of a hash.
-const fn band(hash: u64, band: u32) -> u16 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "masked to BAND_BITS, which is exactly u16's width"
-    )]
-    let value = (hash >> (band * BAND_BITS)) as u16;
-    value
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a band has as many bits as u16"
+)]
+const fn band(hash: u64, index: u32) -> u16 {
+    (hash >> (index * BAND_BITS)) as u16
 }
 
 impl DuplicateGroups {
     /// Fills in what the pixels of `image` say about the artifact `row` names.
-    pub(crate) fn annotate(&mut self, row: &mut Annotation, image: &PixelImage) {
-        // Without a hash there is no group, and the image gets a label of its
-        // own.
-        row.perceptual_hash = perceptual_hash(image);
-        let group = row.perceptual_hash.and_then(|hash| self.find_group(hash));
-        if let Some(at) = group {
-            let (_, first, score) = self.groups[at];
-            row.near_duplicate_of = Some(first);
-            row.score = Some(score);
+    pub(crate) fn annotate(&mut self, annotation: &mut Annotation, image: &PixelImage) {
+        annotation.perceptual_hash = perceptual_hash(image);
+        let known = annotation
+            .perceptual_hash
+            .and_then(|hash| self.find_group(hash));
+        if let Some(position) = known {
+            let group = &self.groups[position];
+            annotation.near_duplicate_of = Some(group.first);
+            annotation.score = Some(group.score);
             return;
         }
         let score = decide(image);
-        row.score = Some(score);
-        if let Some(hash) = row.perceptual_hash {
-            self.insert(hash, row.sha256, score);
+        annotation.score = Some(score);
+        if let Some(hash) = annotation.perceptual_hash {
+            self.insert(hash, annotation.sha256, score);
         }
     }
 
@@ -484,27 +463,21 @@ impl DuplicateGroups {
     /// two runs record the same copies of the same original.
     fn find_group(&self, hash: u64) -> Option<usize> {
         (0..BANDS)
-            .filter_map(|at| self.by_band.get(&(at, band(hash, at))))
-            // Groups are added in order, so the first match in a bucket is its
-            // earliest.
-            .filter_map(|bucket| {
-                bucket
-                    .iter()
-                    .copied()
-                    .find(|&at| hamming(hash, self.groups[at].0) <= NEAR_DUPLICATE_DISTANCE)
+            .filter_map(|index| self.by_band.get(&(index, band(hash, index))))
+            .filter_map(|positions| {
+                let is_near =
+                    |at: usize| hamming(hash, self.groups[at].hash) <= NEAR_DUPLICATE_DISTANCE;
+                positions.iter().copied().find(|&at| is_near(at))
             })
             .min()
     }
 
-    /// Records a new group and files it under each of its bands.
-    fn insert(&mut self, hash: u64, sha256: Digest, score: TriageScore) {
+    fn insert(&mut self, hash: u64, first: Digest, score: TriageScore) {
         let position = self.groups.len();
-        self.groups.push((hash, sha256, score));
-        for at in 0..BANDS {
-            self.by_band
-                .entry((at, band(hash, at)))
-                .or_default()
-                .push(position);
+        self.groups.push(DuplicateGroup { hash, first, score });
+        for index in 0..BANDS {
+            let positions = self.by_band.entry((index, band(hash, index)));
+            positions.or_default().push(position);
         }
     }
 }
