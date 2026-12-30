@@ -777,8 +777,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     /// Without that number the picture may tell as much of another shot of the scene, unless the
     /// pixels go on there.
     fn first_doubtful_position(&self, is_complete: bool) -> Option<Position> {
-        let joins = self.decoder.joins.iter().enumerate();
-        let joins = joins.map(|(piece, join)| (Position::at(piece, join.own_end), join));
+        let joins = (self.decoder.joins.iter().enumerate())
+            .map(|(piece, join)| (Position::at(piece, join.own_end), join));
         let weak_joins = (joins.clone()).map(|(position, join)| (position, join.missing_evidence));
         let drops = (self.unexplained_drops.iter())
             .map(|drop| (*drop, self.missing_evidence_behind(drop, is_complete)));
@@ -947,8 +947,7 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
             discontinuity: 0.0,
         };
         if count > 0.0 && long.bytes <= BLOCK_BYTES as u64 {
-            let by_pixels = -self.decoder.discontinuity_at(&join);
-            let by_pixels = by_pixels.clamp(0.0, MAX_PIXEL_EVIDENCE);
+            let by_pixels = (-self.decoder.discontinuity_at(&join)).clamp(0.0, MAX_PIXEL_EVIDENCE);
             (near, far) = (near + by_pixels, far + by_pixels);
             required = MIN_SURE_ROW_EVIDENCE;
         }
@@ -1291,8 +1290,9 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
     /// What the pixels say against `join`, which is nothing when no decoder has them.
     fn discontinuity_at(&mut self, join: &Join) -> f32 {
         let next = ByteRange::new(ByteOffset::new(join.offset), join.checked_bytes);
-        let pieces = self.photograph.piece_ranges(&self.joins, join.cut.offset);
-        let pieces: Vec<_> = pieces.chain([next]).collect();
+        let pieces: Vec<_> = (self.photograph.piece_ranges(&self.joins, join.cut.offset))
+            .chain([next])
+            .collect();
         self.decode_raster(&pieces).map_or(0.0, |raster| {
             raster.discontinuity(join.cut.mcu_index()..join.checked_until)
         })
@@ -1543,8 +1543,9 @@ impl DecodedPrefix<'_> {
         const MAX_ENDS: usize = 4;
 
         let grid = self.photograph.grids.own();
-        let cuts = self.cuts.iter().filter(|cut| grid.contains(cut.offset));
-        let cuts: Vec<CutPoint> = cuts.copied().collect();
+        let cuts: Vec<CutPoint> = (self.cuts.iter().copied())
+            .filter(|cut| grid.contains(cut.offset))
+            .collect();
         let Some(last) = cuts.len().checked_sub(1) else {
             return Vec::new();
         };

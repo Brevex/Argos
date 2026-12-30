@@ -1317,8 +1317,8 @@ struct ThumbnailAlignment {
 impl<'a> MiddleSearch<'a> {
     fn new(photograph: &'a Photograph, known: &KnownParts, behind: &'a [PlacedPart]) -> Self {
         let first_piece = (0, window_levels(&known.mcus.samples));
-        let parts = known.parts.iter().chain(behind);
-        let parts = parts.map(|part| (part.first_mcu, window_levels(&part.data.mcus.samples)));
+        let parts = (known.parts.iter().chain(behind))
+            .map(|part| (part.first_mcu, window_levels(&part.data.mcus.samples)));
         Self {
             photograph,
             gap: known.gap(),
@@ -1644,11 +1644,10 @@ impl<'a> MiddleSearch<'a> {
         map: &PredictionMap,
         chains: &[ChainPlacements<'_>],
     ) -> Vec<Option<(usize, ThumbnailAlignment)>> {
-        let known = self.known.iter().flat_map(|(first_mcu, levels)| {
-            let bands = self.evidence_bands(map, levels, *first_mcu, 1);
-            bands.into_iter().flatten()
-        });
-        let known: Vec<RowBand> = known.collect();
+        let known: Vec<RowBand> = (self.known.iter())
+            .flat_map(|(first_mcu, levels)| self.evidence_bands(map, levels, *first_mcu, 1))
+            .flatten()
+            .collect();
         let mut layouts: Vec<Layout> = ThumbnailAlignment::all()
             .map(|alignment| self.lay_out(alignment, &known, chains))
             .collect();
@@ -1668,10 +1667,9 @@ impl<'a> MiddleSearch<'a> {
                     place.0 += likelihood;
                 }
             }
-            let mut places = places.into_iter();
-            places.find_map(|(first_mcu, (likelihood, alignment))| {
-                (likelihood > half).then_some((first_mcu, alignment))
-            })
+            (places.into_iter())
+                .find(|(_, (likelihood, _))| *likelihood > half)
+                .map(|(first_mcu, (_, alignment))| (first_mcu, alignment))
         });
         places.collect()
     }
