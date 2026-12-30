@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime};
 
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, MAX_FILES_PER_VOLUME, MAX_ITEMS_IN_MEMORY, Origin,
-    PathInterner, SECTOR, Volume, WINDOW_OVERLAP_BYTES, append_zero_filled, array, for_each_block,
-    for_each_chunk, read_exact_at, u16_le, u32_be, u32_le, unix_time, valid_prefix,
+    PathInterner, SECTOR, Volume, WINDOW_OVERLAP_BYTES, array, for_each_block, read_exact_at,
+    read_zero_filled, readable_chunks, u16_le, u32_be, u32_le, unix_time, valid_prefix,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -274,10 +274,7 @@ impl Ext4 {
     /// then the inodes of other groups do. That is not enough for the first
     /// superblock, of which a journal has copies.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
-        let mut raw = Vec::new();
-        if !read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
-            return None;
-        }
+        let raw = read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES)?;
         let volume = Self::from_superblock(&raw, anchor)?;
         let mut budget = MAX_TREE_ENTRIES;
         let is_there = volume.has_root_directory(src)
@@ -342,13 +339,13 @@ impl Ext4 {
 
         let tables = self.inode_tables(src);
         let step = tables.len().div_ceil(LOOKED_AT).max(1);
-        let mut inodes = Vec::new();
         tables.iter().step_by(step).any(|table| {
             let at = self.block_at(table.block);
-            at.is_some_and(|at| read_exact_at(src, at.get(), LOOKED_AT_BYTES, &mut inodes))
-                && inodes
-                    .chunks_exact(self.inode_bytes.into())
-                    .any(has_extents)
+            let inodes = at.and_then(|at| read_exact_at(src, at.get(), LOOKED_AT_BYTES));
+            inodes.is_some_and(|inodes| {
+                let mut inodes = inodes.chunks_exact(self.inode_bytes.into());
+                inodes.any(has_extents)
+            })
         })
     }
 
@@ -361,8 +358,7 @@ impl Ext4 {
         let from_start =
             u64::from(index % self.inodes_per_group).checked_mul(u64::from(self.inode_bytes))?;
         let at = self.block_at(table.block)?.checked_add(from_start)?;
-        let mut inode = Vec::new();
-        read_exact_at(src, at.get(), usize::from(self.inode_bytes), &mut inode).then_some(inode)
+        read_exact_at(src, at.get(), usize::from(self.inode_bytes))
     }
 
     /// Absolute byte offset of filesystem block `block`.
@@ -418,9 +414,7 @@ impl Ext4 {
         let from_first = group.checked_mul(self.descriptor_bytes.into())?;
         let block = place(self.descriptors + from_first / self.block_bytes)?;
         let at = block.checked_add(from_first % self.block_bytes)?;
-        let mut descriptor = Vec::new();
-        let len = usize::from(self.descriptor_bytes);
-        read_exact_at(src, at.get(), len, &mut descriptor).then_some(descriptor)
+        read_exact_at(src, at.get(), usize::from(self.descriptor_bytes))
     }
 
     /// The bitmap of the blocks that the volume has in group `group`, when there
@@ -448,11 +442,8 @@ impl Ext4 {
         let per_group = u64::from(self.blocks_per_group);
         let before = self.first_block() + group * per_group;
         let blocks = self.block_count.saturating_sub(before).min(per_group);
-        let mut bitmap = Vec::new();
         let len = usize::try_from(per_group.div_ceil(8)).ok()?;
-        if !read_exact_at(src, place(block)?.get(), len, &mut bitmap) {
-            return None;
-        }
+        let mut bitmap = read_exact_at(src, place(block)?.get(), len)?;
         let bits = bitmap
             .iter()
             .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1));
@@ -627,7 +618,6 @@ impl Ext4 {
 
         let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
         let table_bytes = u64::from(self.inodes_per_group) * u64::from(self.inode_bytes);
-        let mut inodes = Vec::new();
         let mut read = 0;
         for table in tables {
             // Tables do not overlap, so what a damaged volume has twice is read
@@ -641,8 +631,7 @@ impl Ext4 {
             let mut from = at.get();
             while from < read {
                 let len = PIECE_BYTES.min(read - from);
-                inodes.clear();
-                append_zero_filled(src, from, len, &mut inodes);
+                let inodes = read_zero_filled(src, from, len);
                 from += len;
                 for raw in inodes.chunks_exact(self.inode_bytes.into()) {
                     // Numbers begin at one.
@@ -681,15 +670,14 @@ impl Ext4 {
         let mut found = Vec::new();
         let mut owners = Owners::new();
         let mut elsewhere = Vec::new();
-        let mut block = Vec::new();
         for state in journal.states(|block| self.block_at(block)) {
             let Some(first) = self.first_inode(tables, state.block) else {
                 elsewhere.push(state);
                 continue;
             };
-            if !read_exact_at(src, state.at.get(), block_len, &mut block) {
+            let Some(block) = read_exact_at(src, state.at.get(), block_len) else {
                 continue;
-            }
+            };
             for (number, raw) in (first..).zip(block.chunks_exact(inode_len)) {
                 let file = (number, generation(raw));
                 if links(raw) == 0 {
@@ -722,7 +710,7 @@ impl Ext4 {
         // blocks the journal has copies of, and the newest has the last name.
         elsewhere.retain(|state| state.transaction != TODAY);
         for copy in elsewhere {
-            if read_exact_at(src, copy.at.get(), block_len, &mut block) {
+            if let Some(block) = read_exact_at(src, copy.at.get(), block_len) {
                 name_files(&mut found, &owners, &block, copy.transaction);
             }
         }
@@ -749,11 +737,9 @@ impl Ext4 {
                 .flat_map(|extent| self.blocks_of(extent))
                 .take(MAX_JOURNAL_BLOCKS)
                 .collect();
-            let mut head = Vec::new();
-            let is_journal =
-                read_exact_at(src, blocks.first()?.get(), JBD2_HEADER_BYTES, &mut head)
-                    && u32_be(&head, 0)? == JBD2_MAGIC
-                    && [JBD2_SUPERBLOCK_V1, JBD2_SUPERBLOCK_V2].contains(&u32_be(&head, 4)?);
+            let head = read_exact_at(src, blocks.first()?.get(), JBD2_HEADER_BYTES)?;
+            let is_journal = u32_be(&head, 0)? == JBD2_MAGIC
+                && [JBD2_SUPERBLOCK_V1, JBD2_SUPERBLOCK_V2].contains(&u32_be(&head, 4)?);
             is_journal.then_some(blocks)
         })
     }
@@ -783,7 +769,7 @@ impl Ext4 {
                 continue;
             };
             let len = (groups * descriptor_bytes).min(medium_len.saturating_sub(at));
-            for_each_chunk(src, &[at], len, SECTOR, |skip, piece| {
+            for (skip, piece) in readable_chunks(src, vec![at], len, SECTOR) {
                 let descriptors = piece.chunks_exact(self.descriptor_bytes.into());
                 for (group, descriptor) in (skip / descriptor_bytes..).zip(descriptors) {
                     if let Ok(group) = u32::try_from(group)
@@ -792,8 +778,7 @@ impl Ext4 {
                         found.entry(group).or_insert(table);
                     }
                 }
-                true
-            });
+            }
         }
         let mut tables: Vec<Table> = found.into_values().collect();
         tables.sort_unstable();
@@ -883,13 +868,12 @@ impl Ext4 {
             return Vec::new();
         }
 
-        let mut node = Vec::new();
         let block_len = usize::try_from(self.block_bytes).unwrap_or(4096);
         while let Some((block, depth)) = tree.pending.pop()
             && !tree.content.is_complete()
             && *budget > 0
             && let Some(at) = place(block)
-            && read_exact_at(src, at.get(), block_len, &mut node)
+            && let Some(node) = read_exact_at(src, at.get(), block_len)
             && let Some(entries) = tree.absorb(self, &node, depth)
         {
             *budget = budget.saturating_sub(entries + 1);
@@ -1031,10 +1015,7 @@ const TODAY: u32 = u32::MAX;
 impl Journal {
     /// Reads the journal in `blocks`, the first of which is its superblock.
     fn read<R: Read + Seek>(src: &mut R, blocks: &[ByteOffset], block_len: usize) -> Option<Self> {
-        let mut block = Vec::new();
-        if !read_exact_at(src, blocks.first()?.get(), block_len, &mut block) {
-            return None;
-        }
+        let block = read_exact_at(src, blocks.first()?.get(), block_len)?;
         // The first version has no features. With the second, the last blocks may
         // be for fast commits, which are no part of the log.
         let (features, kept) = match u32_be(&block, 4)? {
@@ -1060,11 +1041,10 @@ impl Journal {
         while let Some((index, at)) = round.next()
             && (index < log.len() || !listed.is_empty())
         {
-            if !read_exact_at(src, at.get(), block_len, &mut block)
-                || u32_be(&block, 0) != Some(JBD2_MAGIC)
-            {
+            let block = read_exact_at(src, at.get(), block_len);
+            let Some(block) = block.filter(|block| u32_be(block, 0) == Some(JBD2_MAGIC)) else {
                 continue;
-            }
+            };
             let kind = u32_be(&block, 4)?;
             let transaction = u32_be(&block, 8)?;
             headers.push((index, transaction));
@@ -1266,7 +1246,7 @@ impl ExtentTree {
             let block = u64::from(u32_le(entry, 8)?) | (u64::from(u16_le(entry, 6)?) << 32);
             let bytes = u64::from(blocks).checked_mul(fs.block_bytes)?;
             self.content
-                .push(at, ByteRange::new(fs.block_at(block)?, bytes));
+                .append_at(at, ByteRange::new(fs.block_at(block)?, bytes));
         }
         self.pending[listed..].reverse();
         Some(entries.len())

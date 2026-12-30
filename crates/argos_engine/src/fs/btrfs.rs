@@ -36,9 +36,9 @@ use std::time::{Duration, SystemTime};
 
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
-    MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume,
-    append_zero_filled, array, for_each_block, for_each_chunk, keep_newest, read_exact_at, u16_le,
-    u32_le, u64_le, unix_time,
+    MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume, array,
+    for_each_block, keep_newest, read_exact_at, read_zero_filled, readable_chunks, u16_le, u32_le,
+    u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -192,10 +192,8 @@ pub fn crc32c(body: &[u8]) -> u32 {
 /// Bytes of the tree blocks of the volume that `blocks` are of: as many as the
 /// checksum of one of them is for.
 fn node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Option<u64> {
-    let mut raw = Vec::new();
     blocks.iter().take(MAX_TRIED).find_map(|block| {
-        raw.clear();
-        append_zero_filled(src, block.at.get(), *BLOCK_BYTES.end(), &mut raw);
+        let raw = read_zero_filled(src, block.at.get(), *BLOCK_BYTES.end());
         let sum = u32_le(&raw, 0)?;
         let sizes = iter::successors(Some(*BLOCK_BYTES.start()), |bytes| Some(bytes * 2));
         let mut sizes = sizes.take_while(|bytes| BLOCK_BYTES.contains(bytes));
@@ -580,15 +578,11 @@ impl Btrfs {
         anchor: ByteOffset,
         blocks: &[TreeBlock],
     ) -> Option<Self> {
-        let mut raw = Vec::new();
-        if !read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
-            return None;
-        }
-        let mut head = SuperBlock::parse(&raw)?;
+        let mut head = SuperBlock::parse(&read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES)?)?;
         let start = ByteOffset::new(anchor.get().checked_sub(head.bytenr)?);
         for mirror in MIRROR_OFFSETS {
             if let Some(at) = start.checked_add(mirror)
-                && read_exact_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
+                && let Some(raw) = read_exact_at(src, at.get(), SUPERBLOCK_BYTES)
                 && let Some(copy) = SuperBlock::parse(&raw)
                 && copy.bytenr == mirror
                 && copy.fsid == head.fsid
@@ -863,8 +857,8 @@ impl Btrfs {
         at: u64,
         raw: &'a mut Vec<u8>,
     ) -> Option<Block<'a>> {
-        let is_read = read_exact_at(src, at, self.node_len(), raw);
-        self.block(raw, at).filter(|_| is_read)
+        *raw = read_exact_at(src, at, self.node_len())?;
+        self.block(raw, at)
     }
 
     fn node_len(&self) -> usize {
@@ -889,16 +883,16 @@ impl Btrfs {
             let mut from = swept.next_uncovered(place);
             while from < until {
                 let end = swept.next_covered(from).min(until);
-                for_each_chunk(src, &[from], end - from, self.node_len(), |skip, piece| {
-                    let nodes = piece.chunks_exact(self.node_len());
+                let node_len = self.node_len();
+                for (skip, piece) in readable_chunks(src, vec![from], end - from, node_len) {
+                    let nodes = piece.chunks_exact(node_len);
                     for (index, raw) in (0_u64..).zip(nodes) {
                         let at = from + skip + index * self.node_bytes;
                         if let Some(block) = self.block(raw, at) {
                             visit(&block);
                         }
                     }
-                    true
-                });
+                }
                 swept.insert(from..end);
                 from = swept.next_uncovered(end);
             }
@@ -1376,7 +1370,7 @@ impl Described {
                 self.parts.range(parts).take(MAX_EXTENTS_PER_FILE)
             {
                 let Some(part) = part else { continue };
-                content.push(at, part.place);
+                content.append_at(at, part.place);
                 if let Some(extent) = part.extent {
                     let last = extents.entry(extent).or_default();
                     *last = (*generation).max(*last);

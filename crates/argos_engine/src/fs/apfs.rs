@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
     MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume, array,
-    for_each_chunk, keep_newest, read_exact_at, u16_le, u32_le, u64_le, unix_time,
+    keep_newest, read_exact_at, readable_blocks, u16_le, u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_coalescing};
 
@@ -266,16 +266,12 @@ impl SuperBlock {
         let is_same = |other: &Self| other.identity == self.identity;
         let ring = start.saturating_add(self.ring.saturating_mul(BLOCK_BYTES));
         let ring_bytes = u64::from(self.ring_blocks) * BLOCK_BYTES;
-        for_each_chunk(src, &[ring], ring_bytes, BLOCK, |skip, piece| {
-            let first = self.ring.saturating_add(skip / BLOCK_BYTES);
-            for (block, raw) in (first..).zip(piece.as_chunks::<BLOCK>().0) {
-                let other = Self::parse(raw).filter(|other| other.place == block);
-                found.extend(other.filter(is_same));
-            }
-            true
-        });
-        let mut raw = Vec::new();
-        if read_exact_at(src, start, BLOCK, &mut raw) {
+        for (at, raw) in readable_blocks::<BLOCK>(src, ring, ring_bytes) {
+            let block = self.ring.saturating_add((at - ring) / BLOCK_BYTES);
+            let other = Self::parse(&raw).filter(|other| other.place == block);
+            found.extend(other.filter(is_same));
+        }
+        if let Some(raw) = read_exact_at(src, start, BLOCK) {
             found.extend(Self::parse(&raw).filter(is_same));
         }
         found
@@ -329,11 +325,7 @@ impl Apfs {
     /// from, as that one does itself. So either is taken to be the first, and
     /// the container begins where more of the others are in their place.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
-        let mut raw = Vec::new();
-        if !read_exact_at(src, anchor.get(), BLOCK, &mut raw) {
-            return None;
-        }
-        let head = SuperBlock::parse(&raw)?;
+        let head = SuperBlock::parse(&read_exact_at(src, anchor.get(), BLOCK)?)?;
         let before = head.place.saturating_mul(BLOCK_BYTES);
         let starts = [Some(anchor.get()), anchor.get().checked_sub(before)];
         let readings = starts.into_iter().flatten().map(|start| {
@@ -368,24 +360,17 @@ impl Apfs {
         let mut starts = BTreeMap::new();
         let mut stated = 0_u64;
         for place in objects.iter().filter(|place| !others.overlaps(**place)) {
-            let from = place.start.get();
-            for_each_chunk(src, &[from], place.len, BLOCK, |skip, piece| {
-                for (at, raw) in (from + skip..)
-                    .step_by(BLOCK)
-                    .zip(piece.as_chunks::<BLOCK>().0)
-                {
-                    let object = Object::parse(raw).filter(|object| object.is_fixed);
-                    let before = object.and_then(|object| object.number.checked_mul(BLOCK_BYTES));
-                    let Some(start) = before.and_then(|before| at.checked_sub(before)) else {
-                        continue;
-                    };
-                    stated += 1;
-                    if starts.len() < MAX_STARTS || starts.contains_key(&start) {
-                        *starts.entry(start).or_insert(0_u64) += 1;
-                    }
+            for (at, raw) in readable_blocks::<BLOCK>(src, place.start.get(), place.len) {
+                let object = Object::parse(&raw).filter(|object| object.is_fixed);
+                let before = object.and_then(|object| object.number.checked_mul(BLOCK_BYTES));
+                let Some(start) = before.and_then(|before| at.checked_sub(before)) else {
+                    continue;
+                };
+                stated += 1;
+                if starts.len() < MAX_STARTS || starts.contains_key(&start) {
+                    *starts.entry(start).or_insert(0_u64) += 1;
                 }
-                true
-            });
+            }
         }
         let (start, agreed) = starts.into_iter().max_by_key(|(_, agreed)| *agreed)?;
         let is_there = agreed * 2 > stated && !others.contains(start);
@@ -423,9 +408,10 @@ impl Apfs {
     ) -> Option<Object<'a>> {
         let place = self.place(block, BLOCK_BYTES)?;
         let is_new = seen.len() < MAX_NODES_VISITED && seen.insert(block);
-        if !is_new || !read_exact_at(src, place.start.get(), BLOCK, raw) {
+        if !is_new {
             return None;
         }
+        *raw = read_exact_at(src, place.start.get(), BLOCK)?;
         Object::parse(raw)
     }
 
@@ -545,15 +531,12 @@ impl Apfs {
             if !skip.is_multiple_of(BLOCK_BYTES) {
                 continue;
             }
-            for_each_chunk(src, &[from], len, BLOCK, |at, piece| {
-                let first = (from - start + at) / BLOCK_BYTES;
-                for (block, raw) in (first..).zip(piece.as_chunks::<BLOCK>().0) {
-                    if let Some(object) = Object::parse(raw) {
-                        visit(Node::of(block, &object), &object);
-                    }
+            for (at, raw) in readable_blocks::<BLOCK>(src, from, len) {
+                if let Some(object) = Object::parse(&raw) {
+                    let block = (at - start) / BLOCK_BYTES;
+                    visit(Node::of(block, &object), &object);
                 }
-                true
-            });
+            }
         }
     }
 
@@ -986,7 +969,7 @@ fn content(fs: &Apfs, size: u64, extents: &[Extent]) -> ExtentBuilder {
     let mut content = ExtentBuilder::new(size);
     for extent in extents.iter().filter(|extent| extent.is_plain) {
         if let Some(place) = extent.place(fs) {
-            content.push(extent.at, place);
+            content.append_at(extent.at, place);
         }
     }
     content

@@ -30,8 +30,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, Layout, MAX_FILES_PER_VOLUME, MAX_ITEMS_IN_MEMORY,
-    PathInterner, SECTOR, Volume, append_zero_filled, array, is_media_name, keep_newest,
-    read_exact_at, u16_le, u32_le, u64_le, utf16le_name, valid_prefix,
+    PathInterner, SECTOR, Volume, array, is_media_name, keep_newest, read_exact_at,
+    read_zero_filled, u16_le, u32_le, u64_le, utf16le_name, valid_prefix,
 };
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, debug_redacting, unix_seconds,
@@ -204,10 +204,7 @@ impl Ntfs {
     /// by coincidence, which a sweep of a terabyte produces in quantity
     /// (`A-CONFIDENCE-HONEST`).
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
-        let mut sector = Vec::new();
-        if !read_exact_at(src, anchor.get(), SECTOR, &mut sector) {
-            return None;
-        }
+        let sector = read_exact_at(src, anchor.get(), SECTOR)?;
         let first = Self::from_boot_sector(&sector, anchor)?;
         let start = anchor.get().checked_sub(first.bytes);
         let copy = start.map(|start| Self {
@@ -281,8 +278,7 @@ impl Ntfs {
     /// What the first two records of an `$MFT`, or a copy of them, say of their
     /// volume when they lie at `at`. Where it begins is not among that.
     fn from_first_records<R: Read + Seek>(src: &mut R, at: ByteOffset) -> Option<Self> {
-        let mut raw = Vec::new();
-        append_zero_filled(src, at.get(), 2 * MAX_RECORD_BYTES, &mut raw);
+        let mut raw = read_zero_filled(src, at.get(), 2 * MAX_RECORD_BYTES);
         let record_bytes = record_len(&raw)?;
         let mut records = raw
             .chunks_mut(record_bytes)
@@ -446,10 +442,7 @@ impl Ntfs {
 
     /// The record at `at`, with the stream called `stream` as its content.
     fn read_record<R: Read + Seek>(&self, src: &mut R, at: u64, stream: &str) -> Option<Record> {
-        let mut raw = Vec::new();
-        if !read_exact_at(src, at, self.record_bytes, &mut raw) {
-            return None;
-        }
+        let mut raw = read_exact_at(src, at, self.record_bytes)?;
         Record::parse(&mut raw, at, stream)
     }
 
@@ -648,7 +641,11 @@ fn read_tail<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Vec<u8> {
     for extent in extents {
         let from = skip.min(extent.len);
         skip -= from;
-        append_zero_filled(src, extent.start.get() + from, extent.len - from, &mut tail);
+        tail.extend(read_zero_filled(
+            src,
+            extent.start.get() + from,
+            extent.len - from,
+        ));
     }
     tail
 }
@@ -666,13 +663,11 @@ fn each_record<R: Read + Seek>(
     /// Read at once: a multiple of every size a record has.
     const PIECE_BYTES: usize = 64 * 1024;
 
-    let mut buf = Vec::new();
     for extent in extents {
         for from in (0..extent.len).step_by(PIECE_BYTES) {
             let len = (extent.len - from).min(PIECE_BYTES as u64);
             let mut at = extent.start.get() + from;
-            buf.clear();
-            append_zero_filled(src, at, len, &mut buf);
+            let mut buf = read_zero_filled(src, at, len);
             let mut rest = buf.as_mut_slice();
             while !rest.is_empty() {
                 let len = record_bytes.or_else(|| record_len(rest)).unwrap_or(SECTOR);
@@ -835,10 +830,9 @@ pub fn orphans<R: Read + Seek>(
                 continue;
             }
             let at = piece.wrapping_add(before(part));
-            let mut raw = Vec::new();
             let goes_on = parts_left > 0
-                && read_exact_at(src, at, record_bytes, &mut raw)
-                && Record::parse(&mut raw, at, CONTENT)
+                && read_exact_at(src, at, record_bytes)
+                    .and_then(|mut raw| Record::parse(&mut raw, at, CONTENT))
                     .is_some_and(|other| other.number == part && record.absorb(other, own));
             if !goes_on {
                 break;
@@ -1213,7 +1207,7 @@ impl Record {
             Content::Clusters(stream) => {
                 let mut content = ExtentBuilder::new(stream.size);
                 for (at, piece) in stream.pieces(layout, stream.readable(layout)) {
-                    content.push(at, piece);
+                    content.append_at(at, piece);
                 }
                 content.extents
             }
@@ -1262,7 +1256,7 @@ fn held_in_record(position: u64, sequence_at: usize, held: Range<usize>) -> Vec<
             Some(second) => (sequence_at + 2 * (sector + 1) + second, 2 - second),
         };
         let from = ByteOffset::new(position.saturating_add(from as u64));
-        content.push(content.len, ByteRange::new(from, len as u64));
+        content.append(ByteRange::new(from, len as u64));
         at += len;
     }
     content.extents
