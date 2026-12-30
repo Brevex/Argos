@@ -1189,14 +1189,11 @@ fn format_clock(seconds: u64) -> String {
 mod tests {
     use super::{format_clock, format_day, format_path, format_size, sanitize};
 
-    /// A budget and what is gone of it are read side by side, so both take the
-    /// same form.
     #[test]
     fn a_clock_carries_the_largest_two_units_that_say_anything() {
         assert_eq!(format_clock(0), "0s");
         assert_eq!(format_clock(9), "9s");
         assert_eq!(format_clock(59), "59s");
-        // Two digits, or 1m05s reads as 1m50s.
         assert_eq!(format_clock(60), "1m00s");
         assert_eq!(format_clock(65), "1m05s");
         assert_eq!(format_clock(3599), "59m59s");
@@ -1225,17 +1222,14 @@ mod tests {
             (951_782_400, "2000-02-29"),
             (951_868_800, "2000-03-01"),
             (1_230_076_800, "2008-12-24"),
-            // Of the years that end a century, one in four has a leap day.
             (-2_203_977_600, "1900-02-28"),
             (-2_203_891_200, "1900-03-01"),
             (4_107_456_000, "2100-02-28"),
             (4_107_542_400, "2100-03-01"),
-            // Where the times of NTFS begin.
             (-11_644_473_600, "1601-01-01"),
         ] {
             assert_eq!(format_day(seconds), expected);
         }
-        // Each day of 400 years is the one behind the last.
         let mut before = (1969, 12, 31);
         for days in 0..146_097 {
             let text = format_day(days * 86_400);
@@ -1265,7 +1259,6 @@ mod tests {
     fn a_name_of_the_medium_does_nothing_to_the_terminal() {
         assert_eq!(sanitize("Ação à beira-mar.jpg"), "Ação à beira-mar.jpg");
         assert_eq!(sanitize("a\u{1B}[2J\n.jpg"), "a\u{FFFD}[2J\u{FFFD}.jpg");
-        // Shown from the right to the left it would end in `.jpg`.
         assert_eq!(sanitize("a\u{202E}gpj.exe"), "a\u{FFFD}gpj.exe");
     }
 

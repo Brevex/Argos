@@ -1,15 +1,3 @@
-//! `argos serve`: the engine as a process that a window talks to.
-//!
-//! A client writes one JSON-RPC request to a line on stdin, and reads replies
-//! and notifications, one to a line, from stdout. **So every byte on stdout is
-//! a message.** [`send`] is the only thing that writes there, and nothing else
-//! in this process may print.
-//!
-//! The calls are the terminal's commands under another name. Both run the same
-//! [`jobs`], so a window can do nothing the command line cannot
-//! (`A-CLI-FIRST`). One job runs at a time, in a thread of its own, which
-//! leaves this one free to hear that it should pause or stop.
-
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -32,22 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::jobs::{self, Acquisition, AcquisitionProgress, DEFAULT_RETRIES, Scan};
 use crate::lock_ignoring_poison;
 
-/// Shortest time between two cumulative messages: often enough to read as
-/// live, seldom enough that no client falls behind.
 const MIN_NOTIFICATION_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Longest a run goes without saying anything. A stage with nothing to report
-/// must still be told from an engine that stopped.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Answers requests until the client goes away, then stops the job running and
-/// waits for it.
-///
-/// Never fails. A broken line, an unknown method and a job that cannot start
-/// are each an error *reply*, because the connection outlives any one call.
 pub fn run() {
-    // A job that died looks to a client like one that is thinking. The end of
-    // the process does not: the pipe closes.
     let report = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         report(info);
@@ -61,35 +37,26 @@ pub fn run() {
             engine.answer(&line);
         }
     }
-    // A scan that is stopped still writes its manifest. Without one, nobody
-    // could attribute the files it left to a sector (`A-PROVENANCE`).
     if let Some(job) = engine.job {
         job.control.cancel();
         let _ = job.worker.join();
     }
 }
 
-/// One connection.
 #[derive(Default)]
 struct Engine {
-    /// Whether both sides agreed on the format. Nothing is done before that.
     is_ready: bool,
     job: Option<Job>,
 }
 
-/// The job running, or the last one that did.
 struct Job {
     control: Control,
-    /// Raised before the client is told that the job ended, so that it can ask
-    /// for the next one as soon as it hears.
     has_ended: Arc<AtomicBool>,
     worker: JoinHandle<()>,
 }
 
-/// What pauses and stops a job.
 enum Control {
     Scan(ScanSession),
-    /// Raised to stop the copy.
     Copy(Arc<AtomicBool>),
 }
 
@@ -102,20 +69,14 @@ impl Control {
     }
 }
 
-/// Why a call failed, and the words for it.
 type Refusal = (ErrorCode, String);
 
-/// Just enough of a request to refuse it when the rest makes no sense.
 #[derive(Deserialize)]
 struct Envelope {
     id: Option<u64>,
 }
 
 impl Engine {
-    /// Answers one line.
-    ///
-    /// The id is read first and alone. A client waits for the id it sent, so a
-    /// request this version does not know has to be refused under it.
     fn answer(&mut self, line: &str) {
         let id = serde_json::from_str::<Envelope>(line)
             .ok()
@@ -155,8 +116,6 @@ impl Engine {
                     session.resume();
                 }
             }
-            // Of a scan or of a copy: only one of them runs, and which is not
-            // for the client to keep track of.
             Call::ScanCancel => {
                 if let Some(control) = running {
                     control.cancel();
@@ -166,7 +125,6 @@ impl Engine {
         Ok(Reply::Done(Done::new()))
     }
 
-    /// Agrees on the wire format, or refuses to go on.
     fn handshake(&mut self, schema: u32) -> Result<Reply, Refusal> {
         if schema != SCHEMA_VERSION {
             return Err((
@@ -181,7 +139,6 @@ impl Engine {
         }))
     }
 
-    /// Starts a scan, and answers once it has its medium.
     fn start_scan(&mut self, request: &dto::ScanRequest) -> Result<Reply, Refusal> {
         self.refuse_if_busy()?;
         let scan = to_job_request(request)
@@ -200,8 +157,6 @@ impl Engine {
                 Ok(_) => Vec::new(),
                 Err(error) => failure_notifications(&error.into()),
             };
-            // Read back, so the client is told what any other reader of that
-            // directory would find.
             match jobs::read_manifest(&session) {
                 Ok(manifest) => {
                     let summary = summarize(&manifest, &session);
@@ -214,7 +169,6 @@ impl Engine {
         Ok(Reply::Started(started))
     }
 
-    /// Starts a copy of a medium into a raw image.
     fn start_copy(&mut self, source: String, to: String) -> Result<Reply, Refusal> {
         self.refuse_if_busy()?;
         let copy = Acquisition::open(Path::new(&source), Path::new(&to), DEFAULT_RETRIES)
@@ -244,8 +198,6 @@ impl Engine {
         Ok(Reply::Acquiring(started))
     }
 
-    /// Refuses a second job while one runs: two readers at once double the wear
-    /// on a medium that may be failing.
     fn refuse_if_busy(&self) -> Result<(), Refusal> {
         match &self.job {
             Some(job) if !job.has_ended.load(Ordering::Acquire) => Err((
@@ -256,14 +208,11 @@ impl Engine {
         }
     }
 
-    /// Runs `work` in a thread of its own, and sends what it returns as the
-    /// last of what the job has to say.
     fn start_job(
         &mut self,
         control: Control,
         work: impl FnOnce() -> anyhow::Result<Vec<Notification>> + Send + 'static,
     ) {
-        // The last job is over, but may still be saying so.
         if let Some(job) = self.job.take() {
             let _ = job.worker.join();
         }
@@ -282,16 +231,10 @@ impl Engine {
     }
 }
 
-/// The refusal of a job that could not begin.
 fn to_refusal(error: &anyhow::Error) -> Refusal {
     (ErrorCode::ScanFailed, format!("{error:#}"))
 }
 
-/// The scan a request asks for.
-///
-/// Three things a terminal can ask for are not on the wire. A client could take
-/// the scan of a range for the scan of the medium, a new search starts from the
-/// path of a session, and the map of an image is found beside it.
 fn to_job_request(request: &dto::ScanRequest) -> anyhow::Result<jobs::ScanRequest> {
     let mut config = ScanConfig::builder()
         .stages(Stages {
@@ -323,7 +266,6 @@ fn to_job_request(request: &dto::ScanRequest) -> anyhow::Result<jobs::ScanReques
     })
 }
 
-/// Everything this machine exposes.
 fn list_devices() -> dto::Inventory {
     dto::Inventory {
         devices: disks::list()
@@ -349,11 +291,6 @@ fn list_devices() -> dto::Inventory {
     }
 }
 
-/// The figures of a finished run, counted here because the records behind them
-/// are megabytes and a client shows three numbers.
-///
-/// What was recorded and not written is counted apart: no figure may call
-/// recovered a file that is not on disk (`A-CONFIDENCE-HONEST`).
 fn summarize(manifest: &Manifest, session: &Path) -> dto::Summary {
     let written_lengths: Vec<u64> = manifest
         .artifacts
@@ -382,8 +319,6 @@ fn warning(text: String) -> Notification {
     Notification::Warning(dto::Warning { text })
 }
 
-/// Why a job that began could not go on, and that it ended. The reason alone
-/// would leave a client waiting for the end.
 fn failure_notifications(error: &anyhow::Error) -> Vec<Notification> {
     let state = "failed".to_owned();
     vec![
@@ -392,7 +327,6 @@ fn failure_notifications(error: &anyhow::Error) -> Vec<Notification> {
     ]
 }
 
-/// How far a copy is, as a client is told.
 fn to_copy_notification(progress: AcquisitionProgress) -> Notification {
     Notification::AcquireProgress(dto::AcquireProgress {
         pass: progress.phase.to_owned(),
@@ -401,8 +335,6 @@ fn to_copy_notification(progress: AcquisitionProgress) -> Notification {
     })
 }
 
-/// An event of a scan, as a client is told. `None` for the regions that could
-/// not be read, which reach it as a running total.
 fn to_notification(event: ScanEvent) -> Option<Notification> {
     Some(match event {
         ScanEvent::StageStarted { stage, unit, total } => {
@@ -437,7 +369,6 @@ fn to_notification(event: ScanEvent) -> Option<Notification> {
     })
 }
 
-/// Runs `job`, sending its events at a rate a client can keep up with.
 fn run_throttled<T>(job: impl FnOnce(&dyn ProgressSink) -> T) -> T {
     let throttle = &ProgressThrottle {
         pending: Mutex::default(),
@@ -446,7 +377,6 @@ fn run_throttled<T>(job: impl FnOnce(&dyn ProgressSink) -> T) -> T {
     let outcome = thread::scope(|scope| {
         let (running, over) = mpsc::channel::<()>();
         scope.spawn(move || {
-            // Until the job ends and drops the other half.
             while over.recv_timeout(MIN_NOTIFICATION_INTERVAL) == Err(RecvTimeoutError::Timeout) {
                 throttle
                     .send_pending(|pending, silence| pending.drain(silence >= HEARTBEAT_INTERVAL));
@@ -460,23 +390,12 @@ fn run_throttled<T>(job: impl FnOnce(&dyn ProgressSink) -> T) -> T {
     outcome
 }
 
-/// Sends the events of a run, holding back the ones a newer one replaces.
-///
-/// Storing small pictures makes two events each, more than ten thousand a
-/// second, and every message costs a client a parse and a redraw: a window that
-/// has to keep up with that stops drawing. Nothing is lost by sending fewer.
-/// Progress and counts are cumulative, so the newest says all that the ones
-/// before it did. The rest, such as the end of a stage, goes out at once and
-/// after whatever was held.
 struct ProgressThrottle {
     pending: Mutex<PendingEvents>,
-    /// When something was last sent. Held while sending, so that what one
-    /// thread took first also goes out first.
     last_sent: Mutex<Instant>,
 }
 
 impl ProgressThrottle {
-    /// Sends what `take` takes, given how long the client has heard nothing.
     fn send_pending(&self, take: impl FnOnce(&mut PendingEvents, Duration) -> Vec<Notification>) {
         let mut last_sent = lock_ignoring_poison(&self.last_sent);
         let messages = take(
@@ -502,22 +421,16 @@ impl ProgressSink for ProgressThrottle {
     }
 }
 
-/// What happened since the client was last told.
 #[derive(Debug, Default)]
 struct PendingEvents {
-    /// The newest of each, until it is sent.
     progress: Option<ScanEvent>,
     stored: Option<ScanEvent>,
-    /// Regions the medium refused and their bytes: so far, and as last sent.
     unreadable: (u64, u64),
     unreadable_sent: (u64, u64),
-    /// How far the stage running is, as last sent.
     last_progress: Option<ScanEvent>,
 }
 
 impl PendingEvents {
-    /// Keeps `event` in the place of the one it replaces. `false` when it
-    /// replaces none and has to be sent.
     fn try_hold(&mut self, event: ScanEvent) -> bool {
         match event {
             ScanEvent::StageProgress { .. } => self.progress = Some(event),
@@ -540,9 +453,6 @@ impl PendingEvents {
         true
     }
 
-    /// Takes what is held, in the order a client should see it. When nothing
-    /// is and the client has heard nothing for long, says again how far the
-    /// stage is.
     fn drain(&mut self, is_quiet: bool) -> Vec<Notification> {
         self.last_progress = self.progress.or(self.last_progress);
         let mut messages: Vec<Notification> = [self.progress.take(), self.stored.take()]
@@ -568,11 +478,6 @@ fn send_warnings(warnings: &[String]) {
     }
 }
 
-/// Writes one message as one line.
-///
-/// Holding stdout keeps two threads from mixing theirs. A failure is dropped:
-/// it means the client is gone, which the loop reading its calls is about to
-/// learn, and there is nobody left to tell.
 fn send(message: &impl Serialize) {
     if let Ok(line) = argos_ipc::line(message) {
         let mut out = io::stdout().lock();
@@ -604,15 +509,12 @@ mod tests {
         }
     }
 
-    /// What a client is sent for `events`.
     fn messages(events: &[ScanEvent]) -> Vec<Notification> {
         events.iter().copied().filter_map(to_notification).collect()
     }
 
     #[test]
     fn only_the_newest_of_a_cumulative_run_is_sent() {
-        // The figures are cumulative, so the last one says all that the others
-        // said.
         let mut pending = PendingEvents::default();
         for done in 1..=10_000 {
             assert!(pending.try_hold(progress(done)));
@@ -631,8 +533,6 @@ mod tests {
 
     #[test]
     fn unreadable_regions_arrive_as_a_running_total() {
-        // A failing medium has more of these than a client can draw. Where they
-        // are is in the manifest.
         let mut pending = PendingEvents::default();
         let total = |regions, bytes| Notification::Unreadable(dto::Unreadable { regions, bytes });
         for start in 0..500_u64 {
@@ -649,28 +549,21 @@ mod tests {
 
     #[test]
     fn a_quiet_wire_repeats_the_last_progress_and_a_busy_one_does_not() {
-        // A person watching a silent stage cannot tell it from an engine that
-        // stopped.
         let mut pending = PendingEvents::default();
         assert!(pending.try_hold(progress(42)));
         assert_eq!(pending.drain(false), messages(&[progress(42)]));
 
-        // Nothing new, and the wire has gone quiet: say it again.
         assert_eq!(pending.drain(true), messages(&[progress(42)]));
-        // Nothing new, but something was sent recently: stay silent.
         assert_eq!(pending.drain(false), []);
     }
 
     #[test]
     fn a_heartbeat_before_any_progress_says_nothing() {
-        // Repeating a figure that was never reported would invent one.
         assert_eq!(PendingEvents::default().drain(true), []);
     }
 
     #[test]
     fn a_stage_that_has_reported_nothing_is_repeated_as_itself() {
-        // One volume can take minutes. What is said again meanwhile must not be
-        // the stage before.
         let mut pending = PendingEvents::default();
         assert!(pending.try_hold(progress(100)));
         let _ = pending.drain(false);
