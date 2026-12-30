@@ -458,6 +458,25 @@ session: they are places on the medium, and files that are not there.
 | Nothing of an ordinary account reaches a process of root unless it is on a list | `FORWARDED_VARIABLES` in `argos_ui/src/elevate.rs`, and the tests beside it |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
 
+How much comes back is printed by
+`cargo test -p argos_engine --test recovery_rate -- --nocapture`, for photographs in
+pieces and for disks that were formatted and used again. Each rate has a floor, which
+is what the program reached when the floor was set. An ext4 volume that is formatted
+as ext4 again keeps its pictures and loses their names. An exFAT card that is
+formatted as ext4 loses one picture, and one comes back in part, because a level
+horizon passes for the end of its first piece.
+
+A picture whose middle is gone shows its end as bright as its thumbnail says. That is
+right to within 6 levels: of 859 photographs that cameras took, one was off by more. A
+thumbnail tells the row to within one. So up to 2% of what is left may come back a
+row too high or too low, and nothing else that is not of the picture may.
+
+`ARGOS_CORPUS_DIR` names a folder of images that others made, and the same command
+prints how many of the files in them come back. Examples are the DFRWS carving
+challenges of 2006 and 2007 and the file carving cases of CFReDS (NIST). Each case is
+`case.raw`, `.dd`, `.img` or `.bin`, and beside it `case.sha256`, which lists the files
+as `sha256sum` does. Without a folder there is nothing to measure, and the test passes.
+
 ## What it cannot do
 
 A file whose bytes were written over is gone. A full format by Windows writes

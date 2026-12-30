@@ -6,12 +6,13 @@
 )]
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-use super::with_bytes;
+use super::{NO_BAD_SECTORS, with_bytes};
+use crate::carve::entropy::{DecoderPosition, JpegHeader, ScanSource};
 use crate::carve::raster::decode_rgba;
 use crate::carve::{self, PNG_SIGNATURE, Scratch, Verdict};
 use crate::finding::{ByteOffset, ByteRange, Format, PixelImage};
@@ -622,6 +623,44 @@ fn app_segment(number: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 #[must_use]
+pub fn exif_end(picture: &[u8]) -> usize {
+    assert_eq!(picture[2..4], [0xFF, 0xE1], "the EXIF comes first");
+    4 + usize::from(u16::from_be_bytes([picture[4], picture[5]]))
+}
+
+#[must_use]
+pub fn without_exif(picture: &[u8]) -> Vec<u8> {
+    [&picture[..2], &picture[exif_end(picture)..]].concat()
+}
+
+#[must_use]
+pub fn jpeg_header(image: &[u8]) -> (JpegHeader, DecoderPosition) {
+    let (src, len) = (&mut Cursor::new(image), image.len() as u64);
+    JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
+        .expect(NO_BAD_SECTORS)
+        .expect("a header")
+}
+
+#[must_use]
+pub fn mcu_boundaries(image: &[u8]) -> Vec<usize> {
+    let (header, data) = jpeg_header(image);
+    let begin = data.byte_offset() as usize;
+    let mut boundaries = vec![begin];
+    let source = ScanSource {
+        src: &mut Cursor::new(&image[begin..]),
+        header: &header,
+        limit: (image.len() - begin) as u64,
+        scratch: &mut Scratch::new(),
+    };
+    let scan = source.follow(data, 0, |mcu| {
+        boundaries.push(begin + mcu.next.byte_offset() as usize);
+        ControlFlow::Continue(())
+    });
+    assert!(scan.expect(NO_BAD_SECTORS).is_complete());
+    boundaries
+}
+
+#[must_use]
 pub fn with_appended_images(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"MPF\0";
     const INDEX_AT: usize = 2 + 4 + PREFIX.len();
@@ -793,6 +832,12 @@ impl Noise {
     fn jitter(&mut self, amplitude: usize) -> i64 {
         self.below(2 * amplitude + 1) as i64 - amplitude as i64
     }
+}
+
+#[must_use]
+pub fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut noise = Noise::new(seed);
+    (0..len).map(|_| noise.next_u64() as u8).collect()
 }
 
 fn noise_at(seed: u64, index: u64) -> u64 {

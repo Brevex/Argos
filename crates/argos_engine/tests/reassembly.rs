@@ -1,8 +1,8 @@
 use std::io::{Cursor, Read, Seek};
 use std::num::NonZero;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
-use argos_engine::carve::entropy::{DecoderPosition, JpegHeader, ScanSource};
+use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::{self, Assembly, Photograph, SearchArea};
 use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
 use argos_engine::carve::raster::decode_rgba;
@@ -12,9 +12,9 @@ use argos_engine::carve::{
 };
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, Spans};
 use argos_engine::fixture::images::{
-    Camera, Disk, Fragmented, TAKEN, fragmented, icon_png, idat_payload_offset, photo_jpeg,
-    photo_jpeg_with_quality, photo_jpeg_with_restarts, photo_png, png, update_png_checksums,
-    with_brightness_shift,
+    Camera, Disk, Fragmented, TAKEN, exif_end, fragmented, icon_png, idat_payload_offset,
+    mcu_boundaries, photo_jpeg, photo_jpeg_with_quality, photo_jpeg_with_restarts, photo_png, png,
+    update_png_checksums, with_brightness_shift, without_exif,
 };
 use argos_engine::fixture::{NO_BAD_SECTORS, ReadCounter};
 
@@ -102,15 +102,6 @@ fn picture(camera: Camera, seed: u64) -> Vec<u8> {
     camera.picture((1024, 768), TAKEN, seed)
 }
 
-fn exif_end(image: &[u8]) -> usize {
-    assert_eq!(image[2..4], [0xFF, 0xE1], "the EXIF comes first");
-    4 + usize::from(u16::from_be_bytes([image[4], image[5]]))
-}
-
-fn without_exif(image: &[u8]) -> Vec<u8> {
-    [&image[..2], &image[exif_end(image)..]].concat()
-}
-
 fn with_thumbnail_of(own: &[u8], other: &[u8]) -> Vec<u8> {
     [&other[..exif_end(other)], &own[exif_end(own)..]].concat()
 }
@@ -126,33 +117,8 @@ fn with_bytes_in_last_block(image: &[u8], tail: usize) -> Vec<u8> {
     with_block_starting_at(image, image.len() - tail)
 }
 
-fn header_of(image: &[u8]) -> (JpegHeader, DecoderPosition) {
-    let (src, len) = (&mut Cursor::new(image), image.len() as u64);
-    JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
-        .expect(NO_BAD_SECTORS)
-        .expect("a header")
-}
-
 fn pixels(jpeg: &[u8]) -> PixelImage {
     decode_rgba(Format::Jpeg, jpeg).expect("a picture")
-}
-
-fn mcu_ends(image: &[u8]) -> Vec<usize> {
-    let (header, data) = header_of(image);
-    let begins = usize::try_from(data.byte_offset()).expect("inside the image");
-    let mut ends = vec![begins];
-    let source = ScanSource {
-        src: &mut Cursor::new(&image[begins..]),
-        header: &header,
-        limit: (image.len() - begins) as u64,
-        scratch: &mut Scratch::new(),
-    };
-    let scan = source.follow(data, 0, |mcu| {
-        ends.push(begins + usize::try_from(mcu.next.byte_offset()).expect("inside the image"));
-        ControlFlow::Continue(())
-    });
-    assert!(scan.expect(NO_BAD_SECTORS).is_complete());
-    ends
 }
 
 fn shot_and_rest_of_another(
@@ -163,11 +129,11 @@ fn shot_and_rest_of_another(
     mcus_later: isize,
 ) -> (Vec<u8>, Vec<u8>) {
     let [own, other] = moved.map(|moved| camera.picture_moved((1024, 768), TAKEN, seed, moved));
-    let held_mcus = mcu_ends(&own).partition_point(|end| *end <= held_blocks * BLOCK) - 1;
+    let held_mcus = mcu_boundaries(&own).partition_point(|end| *end <= held_blocks * BLOCK) - 1;
     let first_mcu = held_mcus
         .checked_add_signed(mcus_later)
         .expect("one of the image");
-    let inside_that_mcu = mcu_ends(&other)[first_mcu] + 5;
+    let inside_that_mcu = mcu_boundaries(&other)[first_mcu] + 5;
     (own, other[inside_that_mcu..].to_vec())
 }
 
@@ -1164,12 +1130,9 @@ mod rebuild {
     use argos_engine::carve::rebuild::{self, Leftovers, Rebuilt};
     use argos_engine::carve::{BLOCK_BYTES as BLOCK, ClusterGrid, Scratch};
     use argos_engine::finding::{ByteOffset, ByteRange, PixelImage, ResumePoint, Spans};
-    use argos_engine::fixture::images::{Camera, Disk, Noise, TAKEN};
+    use argos_engine::fixture::images::{Camera, Disk, TAKEN, jpeg_header, noise, without_exif};
 
-    use super::{
-        Medium, assert_is_whole_jpeg, header_of, picture, pixels, range, with_thumbnail_of,
-        without_exif,
-    };
+    use super::{Medium, assert_is_whole_jpeg, picture, pixels, range, with_thumbnail_of};
 
     struct PhotographWithGaps {
         disk: Vec<u8>,
@@ -1305,7 +1268,7 @@ mod rebuild {
             let off = max_difference(&own, &new, above, all.clone());
             assert_eq!(off, 0, "above row {first_missing}");
 
-            let (header, _) = header_of(&self.image);
+            let (header, _) = jpeg_header(&self.image);
             let (per_row, (width, height)) = (header.mcus_per_row(), header.mcu_size());
             let rows = |mcu_rows: Range<u32>| {
                 mcu_rows.start * height + BLURRED..mcu_rows.end * height - BLURRED
@@ -1349,14 +1312,8 @@ mod rebuild {
             .unwrap_or(0)
     }
 
-    fn noise(seed: u64, len: usize) -> Vec<u8> {
-        let mut noise = Noise::new(seed);
-        let bytes = (0..len).map(|_| u8::try_from(noise.below(256)).expect("below 256"));
-        bytes.collect()
-    }
-
     fn header_len(image: &[u8]) -> usize {
-        let (_, data) = header_of(image);
+        let (_, data) = jpeg_header(image);
         usize::try_from(data.byte_offset()).expect("inside the image")
     }
 
@@ -1940,9 +1897,9 @@ mod graft {
     use argos_engine::carve::{BLOCK_BYTES as BLOCK, ClusterGrid, ClusterGrids, Scratch};
     use argos_engine::finding::{ByteOffset, PixelImage, Spans};
     use argos_engine::fixture::NO_BAD_SECTORS;
-    use argos_engine::fixture::images::{self, Camera, TAKEN};
+    use argos_engine::fixture::images::{Camera, TAKEN, jpeg_header, photo_jpeg};
 
-    use super::{Medium, assert_is_whole_jpeg, header_of, never, noisy_disk, picture, pixels};
+    use super::{Medium, assert_is_whole_jpeg, never, noisy_disk, picture, pixels};
 
     const SECTOR: usize = 512;
 
@@ -2063,7 +2020,7 @@ mod graft {
         let (own, made) = (pixels(photograph), pixels(&file_of(disk, graft).bytes));
         assert_eq!((made.width(), made.height()), graft.dimensions);
         assert_eq!(made.width(), own.width());
-        let (mcu_width, mcu_height) = header_of(photograph).0.mcu_size();
+        let (mcu_width, mcu_height) = jpeg_header(photograph).0.mcu_size();
         let empty_rows = graft.resume_point.mcu_index / made.width().div_ceil(mcu_width);
         assert!(empty_rows < 2, "{empty_rows} rows of units without data");
 
@@ -2366,7 +2323,7 @@ mod graft {
         let fill_and_marker = [0xFF, 0xFF, 0xFF, 0xD8];
         let no_code = [[0xFF, 0x00].repeat(4), vec![0x55; 8]].concat();
         let image = picture(Camera::COMPACT, 0x0C_0001);
-        let (header, _) = header_of(&image);
+        let (header, _) = jpeg_header(&image);
         let begins_a_marker = |byte: u8| byte == 0xFF;
         let cuts: Vec<usize> = (20 * BLOCK..20 * BLOCK + 64)
             .filter(|cut| !begins_a_marker(image[cut - 1]))
@@ -2434,10 +2391,10 @@ mod graft {
     /// what never was.
     #[test]
     fn a_piece_that_does_not_say_how_wide_it_is_is_not_shown() {
-        let donors = [donor(&images::photo_jpeg(1024, 768, 0x0D_0001))];
+        let donors = [donor(&photo_jpeg(1024, 768, 0x0D_0001))];
         let mut shown = 0;
         for seed in 0..12 {
-            let image = images::photo_jpeg(1024, 768, 0x0E_0100 + seed);
+            let image = photo_jpeg(1024, 768, 0x0E_0100 + seed);
             let disk = disk_with(&[(40, blocks(&image, 10, image.len()))]);
             let widths = widths_of(&grafts_of(&disk, &donors));
             assert!(widths.iter().all(|width| *width == 1024), "{widths:?}");

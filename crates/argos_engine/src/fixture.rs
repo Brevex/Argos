@@ -5,8 +5,13 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::carve::Scratch;
+use crate::carve::compose::compose;
 use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile, debug_redacting};
-use crate::{ProgressSink, ScanEvent, lock_ignoring_poison};
+use crate::{
+    Discard, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession,
+    lock_ignoring_poison,
+};
 
 pub const NO_BAD_SECTORS: &str = "memory has no bad sectors";
 
@@ -15,6 +20,19 @@ pub fn with_bytes(bytes: &[u8], at: usize, value: &[u8]) -> Vec<u8> {
     let mut changed = bytes.to_vec();
     changed[at..at + value.len()].copy_from_slice(value);
     changed
+}
+
+pub fn scan<V>(view: &V, len: u64, config: ScanConfig) -> (Vec<Collected>, ScanReport)
+where
+    V: Read + Seek + Send + Clone,
+{
+    let views = vec![view.clone(); config.workers().get()];
+    let medium = Medium::new(views, len).expect("a view for each worker");
+    let mut sink = Collector::new();
+    let report = ScanSession::new(config)
+        .start(medium, &mut sink, &Discard)
+        .expect("nothing refuses an artifact");
+    (sink.artifacts, report)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -27,6 +45,25 @@ pub struct Collected {
 }
 
 debug_redacting!(Collected { finding, sha256, capture, probable_file } hides { bytes });
+
+impl Collected {
+    #[must_use]
+    pub fn composed_from(&self, extents_content: &[u8]) -> Option<Vec<u8>> {
+        let finding = &self.finding;
+        if finding.resume_points.is_empty() {
+            return Some(extents_content.to_vec());
+        }
+        let header = finding.donated_header.as_ref();
+        let composed = compose(
+            header.map(|header| &*header.bytes),
+            extents_content,
+            &finding.extents,
+            &finding.resume_points,
+            &mut Scratch::new(),
+        );
+        composed.map(|composed| composed.bytes)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Collector {
