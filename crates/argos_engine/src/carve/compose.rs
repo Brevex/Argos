@@ -11,7 +11,7 @@
 use std::io::Cursor;
 use std::ops::Range;
 
-use super::entropy::{self, DcValues, Header, Place, ScanStop, Spread};
+use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanStop};
 use super::evidence::{Look, count, real};
 use super::join::MAX_UNITS;
 use super::raster::Raster;
@@ -65,12 +65,12 @@ pub fn compose(
 ) -> Option<Composed> {
     let own = lent.unwrap_or(data);
     let (src, end) = (&mut Cursor::new(own), own.len() as u64);
-    let (header, first) = Header::read(src, ByteOffset::new(0), end, scratch).ok()??;
+    let (header, first) = JpegHeader::read(src, ByteOffset::new(0), end, scratch).ok()??;
     let interval = u32::from(header.restart_interval());
-    if count(header.units()) > MAX_UNITS {
+    if count(header.mcu_count()) > MAX_UNITS {
         return None;
     }
-    let mut file = BitWriter::behind(own.get(..usize::try_from(first.at()).ok()?)?);
+    let mut file = BitWriter::behind(own.get(..usize::try_from(first.byte_offset()).ok()?)?);
     let mut missing: Vec<Range<u32>> = Vec::new();
     let mut last = first;
     let mut beginning = 0;
@@ -90,16 +90,16 @@ pub fn compose(
             None => first,
             Some(rest) => {
                 // Only what stands behind a lent header can begin with the first unit.
-                let is_behind = last.unit() < rest.unit || lent.is_some() && rest.unit == 0;
-                let is_behind = is_behind && rest.unit < header.units();
+                let is_behind = last.mcu_index() < rest.unit || lent.is_some() && rest.unit == 0;
+                let is_behind = is_behind && rest.unit < header.mcu_count();
                 // Behind a marker the data begins anew, and nowhere else can it be
                 // entered in an image that has them.
                 let is_whole = rest.skipped_bits == 0 && rest.unit.is_multiple_of(interval.max(1));
                 if !is_behind || interval > 0 && !is_whole {
                     return None;
                 }
-                if last.unit() < rest.unit {
-                    missing.push(last.unit()..rest.unit);
+                if last.mcu_index() < rest.unit {
+                    missing.push(last.mcu_index()..rest.unit);
                 }
                 file.fill(&header, &last, rest.unit, rest.dc_values)?;
                 let ResumePoint {
@@ -108,21 +108,21 @@ pub fn compose(
                     dc_values,
                     ..
                 } = rest;
-                Place::within(part, skipped, unit, dc_values, &header)?
+                DecoderPosition::at_bit(part, skipped, unit, dc_values, &header)?
             }
         };
         let medium_at = extents.get(extent)?.start.get();
         last = Units::read(part, &header, from, medium_at, scratch)?.last();
         file.copy(part, &from, &last);
         if rest.is_none() {
-            beginning = last.at();
+            beginning = last.byte_offset();
         }
     }
-    if last.unit() < header.units() {
-        missing.push(last.unit()..header.units());
-        file.fill(&header, &last, header.units(), DcValues::default())?;
+    if last.mcu_index() < header.mcu_count() {
+        missing.push(last.mcu_index()..header.mcu_count());
+        file.fill(&header, &last, header.mcu_count(), DcValues::default())?;
     }
-    let (across, (_, rows)) = (header.across(), header.unit_size());
+    let (across, (_, rows)) = (header.mcus_per_row(), header.mcu_size());
     let (_, height) = header.dimensions();
     let rows_of = |units: &Range<u32>| {
         let first = units.start / across * rows;
@@ -147,9 +147,9 @@ const RATED_ROWS: usize = 4;
 #[derive(Clone)]
 pub(super) struct Units {
     pub(super) looks: Vec<Look>,
-    pub(super) spreads: Vec<Spread>,
+    pub(super) spreads: Vec<DcRanges>,
     /// The place in front of the first, and the one behind each.
-    places: Vec<Place>,
+    places: Vec<DecoderPosition>,
     stop: ScanStop,
     /// The first byte that was not read.
     end: u64,
@@ -157,13 +157,13 @@ pub(super) struct Units {
 
 impl Units {
     /// None yet, in front of the place `from`.
-    pub(super) fn none(from: Place) -> Self {
+    pub(super) fn none(from: DecoderPosition) -> Self {
         Self {
             looks: Vec::new(),
             spreads: Vec::new(),
             places: vec![from],
             stop: ScanStop::Broke,
-            end: from.at(),
+            end: from.byte_offset(),
         }
     }
 
@@ -171,37 +171,40 @@ impl Units {
     /// `from` on.
     pub(super) fn read(
         bytes: &[u8],
-        header: &Header,
-        from: Place,
+        header: &JpegHeader,
+        from: DecoderPosition,
         medium_at: u64,
         scratch: &mut Scratch,
     ) -> Option<Self> {
-        let into = from.at();
+        let into = from.byte_offset();
         let bytes = bytes.get(usize::try_from(into).ok()?..)?;
         let sector_at = medium_at.wrapping_add(into).wrapping_neg() % SECTOR_BYTES as u64;
-        let (level, interval) = (header.levels(), u32::from(header.restart_interval()));
+        let (level, interval) = (
+            header.level_of_dc_sums(),
+            u32::from(header.restart_interval()),
+        );
         let mut units = Self::none(from);
         let outcome = entropy::follow(
             &mut Cursor::new(bytes),
             header,
-            from.moved(0),
+            from.rebased(0),
             sector_at,
             bytes.len() as u64,
             scratch,
             |unit| {
-                let behind = unit.behind.moved(into + unit.behind.at());
-                let is_at_marker = interval > 0 && behind.unit().is_multiple_of(interval);
+                let behind = unit.next.rebased(into + unit.next.byte_offset());
+                let is_at_marker = interval > 0 && behind.mcu_index().is_multiple_of(interval);
                 units.places.push(if is_at_marker {
-                    behind.aligned()
+                    behind.byte_aligned()
                 } else {
                     behind
                 });
-                units.spreads.push(unit.spread);
+                units.spreads.push(unit.dc_ranges);
                 units.looks.push(Look {
-                    level: level(&unit.sums),
-                    edges: unit.edges,
+                    level: level(&unit.dc_sums),
+                    edges: unit.edge_rows,
                 });
-                units.looks.len() < MAX_UNITS || unit.behind.unit() == header.units()
+                units.looks.len() < MAX_UNITS || unit.next.mcu_index() == header.mcu_count()
             },
         );
         let outcome = outcome.ok()?;
@@ -214,12 +217,12 @@ impl Units {
     }
 
     /// The place in front of the first one.
-    pub(super) fn first(&self) -> Place {
+    pub(super) fn first(&self) -> DecoderPosition {
         self.places[0]
     }
 
     /// The place behind the last one.
-    pub(super) fn last(&self) -> Place {
+    pub(super) fn last(&self) -> DecoderPosition {
         self.places[self.len()]
     }
 
@@ -232,7 +235,7 @@ impl Units {
 
     /// How many of them end behind the byte `at`.
     pub(super) fn behind(&self, at: usize) -> usize {
-        let is_before = |end: &Place| end.bit() <= at as u64 * 8;
+        let is_before = |end: &DecoderPosition| end.bit_offset() <= at as u64 * 8;
         self.len() - self.places[1..].partition_point(is_before)
     }
 
@@ -249,7 +252,8 @@ impl Units {
     /// Bytes to a unit over those in `units`, as many as there are.
     fn rate(&self, units: Range<usize>) -> Option<f32> {
         let units = units.start..units.end.min(self.len());
-        let bits = self.places.get(units.end)?.bit() - self.places.get(units.start)?.bit();
+        let bits =
+            self.places.get(units.end)?.bit_offset() - self.places.get(units.start)?.bit_offset();
         let bytes = real(usize::try_from(bits / 8).ok()?);
         (!units.is_empty()).then(|| bytes / real(units.len()))
     }
@@ -271,7 +275,7 @@ impl<'a> Entered<'a> {
     /// first place behind the byte `at` on from which that can be done. An image ends
     /// there when they say `is_end`.
     pub(super) fn up_to_the_end(
-        header: &Header,
+        header: &JpegHeader,
         start: u64,
         bytes: &'a [u8],
         at: usize,
@@ -282,7 +286,7 @@ impl<'a> Entered<'a> {
         /// agree on a wrong place, and come to a fault soon.
         const MOST: usize = 64;
 
-        let any = header.of_any_image();
+        let any = header.without_limits();
         let interval = u32::from(header.restart_interval());
         let into = usize::try_from(start % SECTOR_BYTES as u64).ok()?;
         let mut at = at;
@@ -292,11 +296,15 @@ impl<'a> Entered<'a> {
                     |pair: &[u8]| pair[0] == 0xFF && (jpeg::RST0..=jpeg::RST7).contains(&pair[1]);
                 let from = at + bytes.get(at..)?.windows(2).position(marker)?;
                 let unit = (u32::from(bytes[from + 1] - jpeg::RST0) + 1) * interval;
-                let place = Place::within(&bytes[from..], 0, unit, DcValues::default(), header);
+                let place =
+                    DecoderPosition::at_bit(&bytes[from..], 0, unit, DcValues::default(), header);
                 (from, place)
             } else {
                 let from = (into + at).next_multiple_of(SECTOR_BYTES) - into;
-                (from, entropy::enter(bytes.get(from..)?, &any, scratch))
+                (
+                    from,
+                    entropy::synchronize(bytes.get(from..)?, &any, scratch),
+                )
             };
             at = from + 1;
             let Some(place) = place else { continue };
@@ -320,7 +328,7 @@ impl<'a> Entered<'a> {
 
     /// The byte behind the one in which the unit `index` of these begins.
     pub(super) fn begin_of(&self, index: usize) -> usize {
-        let place = self.units.places[index].at();
+        let place = self.units.places[index].byte_offset();
         self.from + usize::try_from(place).unwrap_or(usize::MAX)
     }
 
@@ -328,7 +336,7 @@ impl<'a> Entered<'a> {
     pub(super) fn last_units(
         &self,
         most: usize,
-        header: &Header,
+        header: &JpegHeader,
         scratch: &mut Scratch,
     ) -> Option<Units> {
         let first = self.units.places[self.units.len().saturating_sub(most)];
@@ -343,8 +351,8 @@ impl<'a> Entered<'a> {
     }
 
     /// Decodes all of them again with `header`, as data of any image of its coding.
-    pub(super) fn read_again(&mut self, header: &Header, scratch: &mut Scratch) -> Option<()> {
-        let any = header.of_any_image();
+    pub(super) fn read_again(&mut self, header: &JpegHeader, scratch: &mut Scratch) -> Option<()> {
+        let any = header.without_limits();
         self.units = self.last_units(usize::MAX, &any, scratch)?;
         Some(())
     }
@@ -353,12 +361,12 @@ impl<'a> Entered<'a> {
     /// of them.
     pub(super) fn begins(&self) -> Option<(usize, u8)> {
         let place = self.units.first();
-        let at = self.from + usize::try_from(place.at()).ok()?;
-        if place.left() == 0 {
+        let at = self.from + usize::try_from(place.byte_offset()).ok()?;
+        if place.buffered_bits() == 0 {
             return Some((at, 0));
         }
         let (at, _) = last_data_byte(self.bytes, at)?;
-        Some((at, u8::try_from(8 - place.left()).ok()?))
+        Some((at, u8::try_from(8 - place.buffered_bits()).ok()?))
     }
 
     /// The same as a place of the medium.
@@ -368,7 +376,7 @@ impl<'a> Entered<'a> {
 
     /// Where on the medium the last of the units ends.
     pub(super) fn ends_at(&self) -> u64 {
-        self.start + self.from as u64 + self.units.last().at()
+        self.start + self.from as u64 + self.units.last().byte_offset()
     }
 
     /// The picture that the units show alone when they go on from `values` and the first
@@ -377,20 +385,20 @@ impl<'a> Entered<'a> {
     pub(super) fn alone(
         &self,
         known: &[u8],
-        header: &Header,
+        header: &JpegHeader,
         first: usize,
         values: DcValues,
     ) -> Option<Raster> {
         let (at, skipped) = self.begins()?;
         let (bytes, last) = (self.bytes.get(at..)?, self.units.last());
         let unit = u32::try_from(first).ok()?;
-        let place = Place::within(bytes, skipped, unit, values, header)?;
+        let place = DecoderPosition::at_bit(bytes, skipped, unit, values, header)?;
 
-        let data = Place::within(known, 0, 0, DcValues::default(), header)?;
+        let data = DecoderPosition::at_bit(known, 0, 0, DcValues::default(), header)?;
         let mut file = BitWriter::behind(known);
         file.fill(header, &data, unit, values)?;
-        let last_at = (self.from as u64 + last.at()).checked_sub(at as u64)?;
-        file.copy(bytes, &place, &last.moved(last_at));
+        let last_at = (self.from as u64 + last.byte_offset()).checked_sub(at as u64)?;
+        file.copy(bytes, &place, &last.rebased(last_at));
         let raster = Raster::decode(&file.finish(), header)?;
         Some(raster.without(std::slice::from_ref(&(0..first))))
     }
@@ -446,21 +454,22 @@ impl BitWriter {
     }
 
     /// Copies the data of `bytes` between two places of it.
-    fn copy(&mut self, bytes: &[u8], from: &Place, to: &Place) {
-        let place = |place: &Place| usize::try_from(place.at()).unwrap_or(usize::MAX);
+    fn copy(&mut self, bytes: &[u8], from: &DecoderPosition, to: &DecoderPosition) {
+        let place =
+            |place: &DecoderPosition| usize::try_from(place.byte_offset()).unwrap_or(usize::MAX);
         let (mut at, end) = (place(from), place(to));
-        if from.left() > 0 {
+        if from.buffered_bits() > 0 {
             let byte = last_data_byte(bytes, at).map_or(0, |(_, byte)| u32::from(byte));
             if at == end {
                 // Both lie in one byte.
-                let bits = from.left() - to.left();
-                self.push(byte >> to.left(), bits);
+                let bits = from.buffered_bits() - to.buffered_bits();
+                self.push(byte >> to.buffered_bits(), bits);
                 return;
             }
-            self.push(byte, from.left());
+            self.push(byte, from.buffered_bits());
         }
         // The last byte that is not all of it.
-        let part = last_data_byte(bytes, end).filter(|_| to.left() > 0 && end > at);
+        let part = last_data_byte(bytes, end).filter(|_| to.buffered_bits() > 0 && end > at);
         let whole = part.map_or(end, |(at, _)| at);
         if self.bits == 0 {
             self.out.extend(bytes.get(at..whole).unwrap_or_default());
@@ -471,25 +480,34 @@ impl BitWriter {
             }
         }
         if let Some((_, byte)) = part {
-            self.push(u32::from(byte) >> to.left(), 8 - to.left());
+            self.push(
+                u32::from(byte) >> to.buffered_bits(),
+                8 - to.buffered_bits(),
+            );
         }
     }
 
     /// Writes plain grey from the place `from` up to `unit`, the last of it so that the
     /// data there can go on from `values`.
-    fn fill(&mut self, header: &Header, from: &Place, unit: u32, values: DcValues) -> Option<()> {
+    fn fill(
+        &mut self,
+        header: &JpegHeader,
+        from: &DecoderPosition,
+        unit: u32,
+        values: DcValues,
+    ) -> Option<()> {
         /// Units that it can take to get from grey to `values`. With the tables of
         /// nearly all images it is one.
         const MOST: u32 = 16;
 
         let mut grey = DcValues::default();
         let lead = (1..=MOST).find(|_| {
-            header.write_plain(&mut grey, &values, |_, _| {});
+            header.encode_flat_mcu(&mut grey, &values, |_, _| {});
             grey == values
         })?;
         let interval = u32::from(header.restart_interval());
-        let mut last = from.values();
-        for at in from.unit()..unit {
+        let mut last = from.dc_values();
+        for at in from.mcu_index()..unit {
             if interval > 0 && at > 0 && at.is_multiple_of(interval) {
                 let number = u8::try_from((at / interval - 1) % 8).unwrap_or(0);
                 self.marker(jpeg::RST0 + number);
@@ -500,7 +518,7 @@ impl BitWriter {
             } else {
                 DcValues::default()
             };
-            header.write_plain(&mut last, &goal, |value, bits| self.push(value, bits))?;
+            header.encode_flat_mcu(&mut last, &goal, |value, bits| self.push(value, bits))?;
         }
         if interval > 0 {
             // The marker is the first of what follows.

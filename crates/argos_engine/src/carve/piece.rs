@@ -13,7 +13,7 @@ use std::iter;
 use std::ops::Range;
 
 use super::compose::{Entered, Units};
-use super::entropy::{DcValues, Edge, Header, Level, MIDDLE_LEVEL};
+use super::entropy::{DcValues, JpegHeader, Level, MID_LEVEL, RowLevel};
 use super::evidence::{Look, mean, median};
 use super::join::{self, Photograph, SURE_BY_ROWS};
 use super::raster::Raster;
@@ -193,7 +193,7 @@ impl Border {
     /// lies. They are read with `header`, and an image ends with them when they say `is_end`.
     pub(super) fn cut<'b>(
         borders: &[Self],
-        header: &Header,
+        header: &JpegHeader,
         back: &Entered<'b>,
         is_end: bool,
         scratch: &mut Scratch,
@@ -275,15 +275,15 @@ fn last_written(bytes: &[u8], start: u64) -> Range<usize> {
 ///
 /// Its brightness is the middle of what leaves it so, and its colours are none on the whole.
 /// Behind a restart marker the data says it itself.
-pub(super) fn values_of(header: &Header, units: &mut Units) -> Option<DcValues> {
+pub(super) fn values_of(header: &JpegHeader, units: &mut Units) -> Option<DcValues> {
     if header.restart_interval() > 0 {
         return Some(DcValues::default());
     }
-    let (unfit, room) = header.room(&units.spreads)?;
+    let (unfit, room) = header.dc_shift_range(&units.spreads)?;
     units.cut(unfit);
     let levels: Vec<_> = units.looks.iter().map(|look| look.level).collect();
-    let (level, steps) = (mean(&levels)?, header.steps());
-    let mut values = units.first().values();
+    let (level, steps) = (mean(&levels)?, header.level_per_dc_step());
+    let mut values = units.first().dc_values();
     for (component, (least, most)) in room.into_iter().enumerate() {
         let raised = if component == 0 {
             least.midpoint(most)
@@ -292,7 +292,7 @@ pub(super) fn values_of(header: &Header, units: &mut Units) -> Option<DcValues> 
                 clippy::cast_possible_truncation,
                 reason = "a few thousand steps at the most"
             )]
-            let raised = ((MIDDLE_LEVEL - level[component]) / steps[component]).round() as i32;
+            let raised = ((MID_LEVEL - level[component]) / steps[component]).round() as i32;
             raised.clamp(least, most)
         } else {
             0
@@ -395,7 +395,7 @@ struct Lines {
 
 impl Lines {
     fn of(looks: &[Look]) -> Self {
-        let upper = looks.iter().map(|look| look.edges.upper.halves);
+        let upper = looks.iter().map(|look| look.edges.top.brightness);
         let upper: Vec<[f32; 2]> = upper.collect();
         let levels: Vec<[f32; 2]> = looks.iter().map(|look| [look.level[0]; 2]).collect();
         let windows = upper.rchunks_exact(WINDOW);
@@ -404,7 +404,10 @@ impl Lines {
                 .zip(levels.rchunks_exact(WINDOW))
                 .map(|(upper, own)| apart(upper, own))
                 .collect(),
-            lower: looks.iter().map(|look| look.edges.lower.halves).collect(),
+            lower: looks
+                .iter()
+                .map(|look| look.edges.bottom.brightness)
+                .collect(),
             upper,
         }
     }
@@ -430,27 +433,27 @@ pub(super) fn goes_on(
     gone: usize,
 ) -> Option<(f32, Level)> {
     let touching = above.get((above.len() + gone).checked_sub(across)?..)?;
-    let pairs: Vec<(Edge, &Look)> = (touching.iter().map(|look| look.edges.lower))
+    let pairs: Vec<(RowLevel, &Look)> = (touching.iter().map(|look| look.edges.bottom))
         .zip(below)
         .collect();
     if pairs.is_empty() {
         return None;
     }
-    let off = |of: fn(&Edge) -> [f32; 2]| {
+    let off = |of: fn(&RowLevel) -> [f32; 2]| {
         let offs = pairs.iter().map(|(lower, look)| {
-            let (lower, upper) = (of(lower), of(&look.edges.upper));
+            let (lower, upper) = (of(lower), of(&look.edges.top));
             [lower[0] - upper[0], lower[1] - upper[1]]
         });
         offs.collect::<Vec<[f32; 2]>>()
     };
-    let brighter = median(off(|edge| edge.halves).as_flattened_mut());
-    let colours = off(|edge| edge.colour);
+    let brighter = median(off(|edge| edge.brightness).as_flattened_mut());
+    let colours = off(|edge| edge.color);
     let colour = |of: usize| median(&mut colours.iter().map(|off| off[of]).collect::<Vec<f32>>());
 
-    let lines = pairs.iter().map(|(_, look)| look.edges.upper.halves);
+    let lines = pairs.iter().map(|(_, look)| look.edges.top.brightness);
     let own = pairs.iter().map(|(_, look)| [look.level[0]; 2]);
     let others = pairs.iter();
-    let others = others.map(|(lower, _)| lower.halves.map(|half| half - brighter));
+    let others = others.map(|(lower, _)| lower.brightness.map(|half| half - brighter));
     let (lines, own): (Vec<[f32; 2]>, Vec<[f32; 2]>) = lines.zip(own).unzip();
     let others: Vec<[f32; 2]> = others.collect();
     let windows = lines.chunks(WINDOW).zip(own.chunks(WINDOW));

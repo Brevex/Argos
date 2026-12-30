@@ -9,7 +9,7 @@ use std::slice;
 
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::entropy::Header;
+use argos_engine::carve::entropy::JpegHeader;
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
@@ -243,15 +243,15 @@ fn header_len(image: &[u8]) -> usize {
 /// How many units a row of `image` has, and how many pixels one is wide and high.
 fn unit_size(image: &[u8]) -> (u32, (u32, u32)) {
     let (header, _) = header(image);
-    (header.across(), header.unit_size())
+    (header.mcus_per_row(), header.mcu_size())
 }
 
 /// The header of `image`, and where its data begins.
-fn header(image: &[u8]) -> (Header, u64) {
+fn header(image: &[u8]) -> (JpegHeader, u64) {
     let (src, end) = (&mut Cursor::new(image), image.len() as u64);
-    let header = Header::read(src, ByteOffset::new(0), end, &mut Scratch::new());
+    let header = JpegHeader::read(src, ByteOffset::new(0), end, &mut Scratch::new());
     let (header, data) = header.expect(MEMORY).expect("a header");
-    (header, data.at())
+    (header, data.byte_offset())
 }
 
 fn range(start: usize, len: usize) -> ByteRange {

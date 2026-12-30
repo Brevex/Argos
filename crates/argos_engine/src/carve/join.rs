@@ -30,7 +30,7 @@
 
 use std::io::{Read, Seek};
 
-use super::entropy::{self, Header, Place, ScanStop};
+use super::entropy::{self, DecoderPosition, JpegHeader, ScanStop};
 use super::evidence::{FALL, Guide, Look, Rows, Sketch, Thumbnail, WINDOW_UNITS, count, real};
 use super::raster::Raster;
 use super::strands::{Proposal, Strands};
@@ -148,10 +148,10 @@ const MAX_TURNS: usize = 400;
 /// A JPEG whose pieces are looked for.
 #[derive(Clone, Debug)]
 pub struct Photograph {
-    header: Header,
+    header: JpegHeader,
     start: u64,
     /// Where its data begins.
-    data: Place,
+    data: DecoderPosition,
     thumbnail: Option<Thumbnail>,
     grids: ClusterGrids,
 }
@@ -173,10 +173,10 @@ impl Photograph {
         grids: impl Into<ClusterGrids>,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, MediumError> {
-        let Some((header, data)) = Header::read(src, start, limit, scratch)? else {
+        let Some((header, data)) = JpegHeader::read(src, start, limit, scratch)? else {
             return Ok(None);
         };
-        if count(header.units()) > MAX_UNITS {
+        if count(header.mcu_count()) > MAX_UNITS {
             return Ok(None);
         }
         let thumbnail = match jpeg::thumbnail(src, start, limit, scratch)? {
@@ -200,17 +200,17 @@ impl Photograph {
 
     /// What its data is read with.
     #[must_use]
-    pub fn header(&self) -> &Header {
+    pub fn header(&self) -> &JpegHeader {
         &self.header
     }
 
     /// Units in a row of it, and in all of it.
     pub(super) fn across(&self) -> usize {
-        count(self.header.across())
+        count(self.header.mcus_per_row())
     }
 
     pub(super) fn total(&self) -> usize {
-        count(self.header.units())
+        count(self.header.mcu_count())
     }
 
     pub(super) fn thumbnail(&self) -> Option<&Thumbnail> {
@@ -223,14 +223,15 @@ impl Photograph {
     }
 
     /// Where its data begins, counted from its first byte.
-    pub(super) fn data_place(&self) -> Place {
-        self.data.moved(self.data.at().saturating_sub(self.start))
+    pub(super) fn data_place(&self) -> DecoderPosition {
+        self.data
+            .rebased(self.data.byte_offset().saturating_sub(self.start))
     }
 
     /// Where its first piece begins to say what it shows.
     fn behind_header(&self) -> Mark {
         Mark {
-            at: self.data.at(),
+            at: self.data.byte_offset(),
             place: self.data,
         }
     }
@@ -299,12 +300,12 @@ struct Mark {
     /// The end of a cluster.
     at: u64,
     /// The last place between two units in front of that.
-    place: Place,
+    place: DecoderPosition,
 }
 
 impl Mark {
     fn unit(&self) -> usize {
-        count(self.place.unit())
+        count(self.place.mcu_index())
     }
 }
 
@@ -388,11 +389,14 @@ pub fn begin<R: Read + Seek>(
         known.ends_at(mark);
     }
     let last = known.marks[..decoder.owned(&known)].last();
-    let end = last.map_or(photograph.data.at(), |mark| mark.at);
+    let end = last.map_or(photograph.data.byte_offset(), |mark| mark.at);
     let beginning = Beginning {
         range: photograph.up_to(end),
-        header_len: photograph.data.at().saturating_sub(photograph.start),
-        units: last.map_or(0, |mark| mark.place.unit()),
+        header_len: photograph
+            .data
+            .byte_offset()
+            .saturating_sub(photograph.start),
+        units: last.map_or(0, |mark| mark.place.mcu_index()),
         is_shown: known.sketch.is_some(),
     };
     (beginning, decoder.cost)
@@ -415,7 +419,7 @@ pub fn torn<R: Read + Seek>(
     let mut looks = Vec::new();
     let track = decoder.track(
         &photograph.behind_header(),
-        photograph.data.at(),
+        photograph.data.byte_offset(),
         usize::MAX,
         &mut looks,
     );
@@ -431,11 +435,11 @@ pub fn torn<R: Read + Seek>(
     Some(BrokenImage {
         start: ByteOffset::new(photograph.start),
         break_at: ByteOffset::new(at),
-        decoded_end: ByteOffset::new(place.at()),
+        decoded_end: ByteOffset::new(place.byte_offset()),
         format: Format::Jpeg,
         declared_size: Some(header.dimensions()),
-        decoded_units: place.unit(),
-        required_units: header.units(),
+        decoded_mcus: place.mcu_index(),
+        required_mcus: header.mcu_count(),
     })
 }
 
@@ -608,7 +612,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// The same for data that is read with `header`.
     fn track_by(
         &mut self,
-        header: &Header,
+        header: &JpegHeader,
         mark: &Mark,
         at: u64,
         most: usize,
@@ -625,9 +629,9 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             .min();
         let until = until.unwrap_or(at);
         // What is left of the piece before, whose last unit goes across.
-        let tail = mark.at.saturating_sub(mark.place.at());
+        let tail = mark.at.saturating_sub(mark.place.byte_offset());
         let extents = [
-            ByteRange::new(ByteOffset::new(mark.place.at()), tail),
+            ByteRange::new(ByteOffset::new(mark.place.byte_offset()), tail),
             ByteRange::new(ByteOffset::new(at), until.saturating_sub(at)),
         ];
         let on_medium = |place: u64| {
@@ -638,13 +642,13 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let limit = stream.len();
         let sector_at = tail + at.wrapping_neg() % SECTOR_BYTES as u64;
 
-        let level = photograph.header.levels();
+        let level = photograph.header.level_of_dc_sums();
         let mut marks = Vec::new();
         let mut next = photograph.grids.next(at);
-        let mut last: Option<Place> = None;
+        let mut last: Option<DecoderPosition> = None;
         // Before the first unit of this piece ends, nothing can be told of what
         // would follow it.
-        let mut mark_before = |place: u64, last: Option<Place>| {
+        let mut mark_before = |place: u64, last: Option<DecoderPosition>| {
             while next < place {
                 marks.extend(last.map(|place| Mark { at: next, place }));
                 next = photograph.grids.next(next);
@@ -654,22 +658,22 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let outcome = entropy::follow(
             &mut stream,
             header,
-            mark.place.moved(0),
+            mark.place.rebased(0),
             sector_at,
             limit,
             self.scratch,
             |unit| {
-                if let Some(place) = on_medium(unit.behind.at()) {
+                if let Some(place) = on_medium(unit.next.byte_offset()) {
                     mark_before(place, last);
-                    last = Some(unit.behind.moved(place));
+                    last = Some(unit.next.rebased(place));
                 }
                 looks.push(Look {
-                    level: level(&unit.sums),
-                    edges: unit.edges,
+                    level: level(&unit.dc_sums),
+                    edges: unit.edge_rows,
                 });
                 left -= 1;
                 // Behind the last unit the decoder still looks for the end.
-                left > 0 || unit.behind.unit() == header.units()
+                left > 0 || unit.next.mcu_index() == header.mcu_count()
             },
         );
         let Ok(outcome) = outcome else {
@@ -682,7 +686,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let stopped = on_medium(outcome.end.get()).unwrap_or(at);
         let end = match outcome.stop {
             ScanStop::Complete => End::Whole(stopped),
-            ScanStop::Left => End::Open,
+            ScanStop::StoppedByCaller => End::Open,
             ScanStop::Short => End::Short,
             ScanStop::Broke | ScanStop::Long | ScanStop::Unsupported => End::Broke,
         };
@@ -791,7 +795,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let (mut looks, mut end) = (known.looks.clone(), known.end);
         if end == End::Broke {
             looks.truncate(from);
-            let header = self.photograph.header.of_any_image();
+            let header = self.photograph.header.without_limits();
             let track = self.track_by(&header, mark, mark.at, TRIAL_UNITS, &mut looks);
             self.cost.add_probe_bytes(track.bytes);
             if looks.len() <= known.looks.len() {
@@ -863,7 +867,9 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             by_picture,
             by_count: 0.0,
             units,
-            bytes: track.bytes.saturating_sub(mark.at - mark.place.at()),
+            bytes: track
+                .bytes
+                .saturating_sub(mark.at - mark.place.byte_offset()),
         };
         if !has_all {
             return told;
@@ -1705,7 +1711,7 @@ mod tests {
                 extents: pieces
                     .map(|&(from, to)| ByteRange::new(ByteOffset::new(from), to - from))
                     .collect(),
-                units: photograph.header.units(),
+                units: photograph.header.mcu_count(),
                 is_whole: true,
                 weakest: 40.0,
                 undecided: None,

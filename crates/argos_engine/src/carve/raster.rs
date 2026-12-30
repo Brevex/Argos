@@ -15,7 +15,7 @@
 use std::ops::Range;
 
 use super::decode;
-use super::entropy::Header;
+use super::entropy::JpegHeader;
 use super::evidence::{count, real};
 
 /// Pixels of a line that are compared at a time. Fewer say little, and along
@@ -49,13 +49,13 @@ pub(super) struct Raster {
 impl Raster {
     /// Decodes the JPEG `bytes`, whose header is `header`. `None` when no decoder
     /// for that is here.
-    pub(super) fn decode(bytes: &[u8], header: &Header) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8], header: &JpegHeader) -> Option<Self> {
         let (width, _, levels) = decode::decode_luma(bytes)?;
-        let (unit_columns, unit_rows) = header.unit_size();
+        let (unit_columns, unit_rows) = header.mcu_size();
         Some(Self {
             width,
             levels,
-            across: count(header.across()),
+            across: count(header.mcus_per_row()),
             unit_columns: count(unit_columns),
             unit_rows: count(unit_rows),
             missing: Vec::new(),
@@ -247,7 +247,7 @@ mod tests {
     use std::io::Cursor;
     use std::ops::Range;
 
-    use super::{Header, Raster, count};
+    use super::{JpegHeader, Raster, count};
     use crate::carve::Scratch;
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
@@ -256,9 +256,9 @@ mod tests {
     fn shot(seed: u64, moved: (usize, usize)) -> Raster {
         let bytes = Camera::COMPACT.picture_moved(1024, 768, "2008:07:12 15:30:00", seed, moved);
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
-        let header = Header::read(src, ByteOffset::new(0), end, &mut Scratch::new());
+        let header = JpegHeader::read(src, ByteOffset::new(0), end, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
-        assert_eq!(count(header.units()), 64 * 96);
+        assert_eq!(count(header.mcu_count()), 64 * 96);
         Raster::decode(&bytes, &header).expect("a picture")
     }
 

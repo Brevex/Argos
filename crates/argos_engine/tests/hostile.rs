@@ -666,7 +666,7 @@ fn read_jpeg(bytes: &[u8]) {
     let scan = entropy::scan(src, START, end, scratch).expect("read");
     assert!(scan.mcus_decoded <= scan.mcus_required, "{scan:?}");
     assert!(
-        scan.settled <= scan.end && scan.end.get() <= end,
+        scan.last_mcu_end <= scan.end && scan.end.get() <= end,
         "{scan:?}"
     );
     assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
@@ -689,9 +689,7 @@ fn check_verdict(verdict: &Verdict, start: ByteOffset, end: u64) {
                 broken.break_at,
                 ByteOffset::new(end),
             ];
-            broken.start == start
-                && broken.decoded_units <= broken.required_units
-                && ends.is_sorted()
+            broken.start == start && broken.decoded_mcus <= broken.required_mcus && ends.is_sorted()
         }
         Verdict::NotAnImage => true,
     };
@@ -900,8 +898,8 @@ fn read_fragments(medium: &[u8]) {
             break_at,
             format: [Format::Jpeg, Format::Png][usize::from(format % 2)],
             declared_size: None,
-            decoded_units: 0,
-            required_units: 0,
+            decoded_mcus: 0,
+            required_mcus: 0,
             decoded_end: break_at,
         });
     }

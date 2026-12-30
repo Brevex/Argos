@@ -47,8 +47,8 @@ pub fn validate<R: Read + Seek>(
             decoded_end: ByteOffset::new(chunk_start),
             format: Format::Png,
             declared_size: Some((ihdr.width, ihdr.height)),
-            decoded_units: 0,
-            required_units: 0,
+            decoded_mcus: 0,
+            required_mcus: 0,
         }),
     })
 }

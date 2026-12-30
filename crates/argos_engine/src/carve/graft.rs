@@ -25,7 +25,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
 use super::compose::{Entered, Units, compose};
-use super::entropy::{DcValues, Header, LEVELS};
+use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
 use super::evidence::{Look, count, real};
 use super::join::{self, Photograph};
 use super::piece::{
@@ -156,7 +156,7 @@ impl Lender {
                     origin: Origin::Medium(start),
                 });
                 return Ok(lender.and_then(|lender| {
-                    let unit = lender.header(scratch)?.unit_size();
+                    let unit = lender.header(scratch)?.mcu_size();
                     Some(Self { unit, ..lender })
                 }));
             }
@@ -240,10 +240,10 @@ impl Lender {
 
     /// What its data is read with. `None` when no decoder here knows its coding.
     #[must_use]
-    pub fn header(&self, scratch: &mut Scratch) -> Option<Header> {
+    pub fn header(&self, scratch: &mut Scratch) -> Option<JpegHeader> {
         let bytes = self.sized(u32::from(self.width), 1)?;
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
-        let read = Header::read(src, ByteOffset::new(0), end, scratch);
+        let read = JpegHeader::read(src, ByteOffset::new(0), end, scratch);
         Some(read.ok()??.0)
     }
 
@@ -266,7 +266,7 @@ impl Lender {
         let layouts = |size_at: usize| (size_at + LAYOUT_AT..).step_by(COMPONENT_BYTES);
         let mut lender = self.clone();
         let own = layouts(self.size_at).zip(layouts(other.size_at));
-        for (own, other_at) in own.take(LEVELS) {
+        for (own, other_at) in own.take(LEVEL_COMPONENTS) {
             let layouts = lender.bytes.get_mut(own).zip(other.bytes.get(other_at));
             if let Some((own, layout)) = layouts {
                 *own = *layout;
@@ -552,7 +552,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let rows = u32::try_from(units / across).ok()?;
         if !is_worth_a_file(
             header.dimensions().0,
-            rows.checked_mul(header.unit_size().1)?,
+            rows.checked_mul(header.mcu_size().1)?,
         ) {
             return None;
         }
@@ -655,7 +655,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 continue;
             }
             let laid_out = self.lenders.first()?.laid_out_as(lender);
-            let header = laid_out.header(self.scratch)?.of_any_image();
+            let header = laid_out.header(self.scratch)?.without_limits();
             let units = entered.last_units(usize::MAX, &header, self.scratch)?;
             layouts.push((lender.unit, units));
         }
@@ -669,7 +669,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let shown = &looks[units.clone()];
             let pairs = shown.iter().zip(shown.get(across..).unwrap_or_default());
             let off = pairs.map(|(above, below)| {
-                let off = above.edges.lower.halves[0] - below.edges.upper.halves[0];
+                let off = above.edges.bottom.brightness[0] - below.edges.top.brightness[0];
                 (1.0 + off * off / APART).ln()
             });
             off.sum()
@@ -695,7 +695,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let (lender, mut header) = self.lender(entered, seen, entered.units.len() - sure)?;
         let mut lender = lender.clone();
         entered.read_again(&header, self.scratch)?;
-        let taken_up = header.taken_up(&entered.units.spreads[sure..]);
+        let taken_up = header.dynamic_range_used(&entered.units.spreads[sure..]);
         if !LIKELY.contains(&taken_up) {
             lender = lender.scaled(taken_up.recip());
             header = lender.header(self.scratch)?;
@@ -704,12 +704,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let values = values_of(&header, &mut entered.units)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
-            count(entered.units.first().unit())
+            count(entered.units.first().mcu_index())
         } else {
             across
         };
         let end = first + entered.units.len();
-        let (columns, rows) = header.unit_size();
+        let (columns, rows) = header.mcu_size();
         let size = |units: usize, pixels: u32| u32::try_from(units).ok()?.checked_mul(pixels);
         let (width, height) = (size(across, columns)?, size(end.div_ceil(across), rows)?);
         let head = lender.sized(width, height)?;
@@ -739,7 +739,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         entered: &Entered<'_>,
         seen: &Seen,
         sure: usize,
-    ) -> Option<(&'a Lender, Header)> {
+    ) -> Option<(&'a Lender, JpegHeader)> {
         /// Headers from photographs that are tried, and units that each is tried on.
         const MOST: usize = 8;
         const UNITS: usize = 4096;
@@ -760,12 +760,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let asked = sure.clamp(WINDOW, UNITS);
         let fits = different.into_iter().filter_map(|lender| {
             let header = lender.header(self.scratch)?;
-            let units = entered.last_units(asked, &header.of_any_image(), self.scratch)?;
-            let is_likely = LIKELY.contains(&header.taken_up(&units.spreads));
+            let units = entered.last_units(asked, &header.without_limits(), self.scratch)?;
+            let is_likely = LIKELY.contains(&header.dynamic_range_used(&units.spreads));
             let off = misfit(&units.looks, seen.across);
             Some((off, is_likely, lender, header))
         });
-        let mut fits: Vec<(f32, bool, &Lender, Header)> = fits.collect();
+        let mut fits: Vec<(f32, bool, &Lender, JpegHeader)> = fits.collect();
         let off = fits.iter().map(|(off, ..)| *off);
         let best = off.fold(f32::MAX, f32::min);
         fits.retain(|(off, ..)| *off <= AS_GOOD * best);
@@ -781,7 +781,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let across = drawn.photograph.across();
         let mut values = values_of(header, &mut piece.units)?;
         let units = piece.units.len();
-        let mut firsts = first_units(header, piece.units.first().unit(), across);
+        let mut firsts = first_units(header, piece.units.first().mcu_index(), across);
         let first = if is_end {
             // An image ends where a row of it does.
             firsts.find(|first| (first + units).is_multiple_of(across))?
@@ -802,7 +802,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             values = values_of(header, &mut piece.units)?;
         }
 
-        let (_, rows) = header.unit_size();
+        let (_, rows) = header.mcu_size();
         let end = u32::try_from(first + piece.units.len()).ok()?;
         let across = u32::try_from(across).ok()?;
         let width = drawn.lender.columns(across);
@@ -882,7 +882,7 @@ impl<R: Seek> Seek for Headed<'_, R> {
 /// Nothing says it but a restart marker. One comes behind every interval, and their eight
 /// numbers go round.
 fn first_units(
-    header: &Header,
+    header: &JpegHeader,
     unit: u32,
     across: usize,
 ) -> impl DoubleEndedIterator<Item = usize> + use<> {
@@ -902,10 +902,10 @@ fn misfit(looks: &[Look], across: usize) -> f32 {
     for (above, below) in looks.iter().zip(looks.get(across..).unwrap_or_default()) {
         let lines = above
             .edges
-            .lower
-            .halves
+            .bottom
+            .brightness
             .iter()
-            .zip(below.edges.upper.halves);
+            .zip(below.edges.top.brightness);
         touch += lines
             .map(|(above, below)| (above - below).abs())
             .sum::<f32>();

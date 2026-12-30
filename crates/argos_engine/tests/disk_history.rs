@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use argos_engine::carve::Scratch;
 use argos_engine::carve::decode::decode_rgba;
-use argos_engine::carve::entropy::{self, Header};
+use argos_engine::carve::entropy::{self, JpegHeader};
 use argos_engine::finding::{ByteOffset, Confidence, Format, PixelImage};
 use argos_engine::fixture::images::{Camera, Noise};
 use argos_engine::fixture::volumes::{
@@ -100,17 +100,17 @@ impl Photo {
 
         let (src, scratch) = (&mut Cursor::new(&bytes), &mut Scratch::new());
         let (start, limit) = (ByteOffset::new(0), bytes.len() as u64);
-        let header = Header::read(src, start, limit, scratch);
+        let header = JpegHeader::read(src, start, limit, scratch);
         let (header, data) = header
             .expect("memory has no bad sectors")
             .expect("a header");
         let inside = |at: u64| usize::try_from(at).expect("inside the picture");
-        let begins = inside(data.at());
+        let begins = inside(data.byte_offset());
         let mut places = vec![begins];
         let rest = &bytes[begins..];
-        let (src, from, len) = (&mut Cursor::new(rest), data.moved(0), rest.len() as u64);
+        let (src, from, len) = (&mut Cursor::new(rest), data.rebased(0), rest.len() as u64);
         let whole = entropy::follow(src, &header, from, 0, len, scratch, |unit| {
-            places.push(begins + inside(unit.behind.at()));
+            places.push(begins + inside(unit.next.byte_offset()));
             true
         });
         let whole = whole.expect("memory has no bad sectors");
@@ -120,8 +120,8 @@ impl Photo {
             bytes,
             pixels,
             places,
-            across: header.across(),
-            unit: header.unit_size(),
+            across: header.mcus_per_row(),
+            unit: header.mcu_size(),
         }
     }
 

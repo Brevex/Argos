@@ -141,21 +141,21 @@ pub fn validate<R: Read + Seek>(
         ScanStop::Complete => Some(scan.end),
         ScanStop::Unsupported => find_end_by_markers(src, scan.end, limit, restarts, scratch)?,
         ScanStop::Broke if scan.mcus_decoded > 0 && scan.mcus_decoded == scan.mcus_required => {
-            let limit = limit.min(scan.settled.get().saturating_add(MAX_PADDING_BYTES));
-            find_end_by_markers(src, scan.settled, limit, restarts, scratch)?
+            let limit = limit.min(scan.last_mcu_end.get().saturating_add(MAX_PADDING_BYTES));
+            find_end_by_markers(src, scan.last_mcu_end, limit, restarts, scratch)?
         }
-        ScanStop::Broke | ScanStop::Short | ScanStop::Long | ScanStop::Left => None,
+        ScanStop::Broke | ScanStop::Short | ScanStop::Long | ScanStop::StoppedByCaller => None,
     };
     Ok(match end {
         Some(end) => Verdict::Whole(end.get() - start.get()),
         None if scan.mcus_decoded > 0 => Verdict::Broken(BrokenImage {
             start,
             break_at: scan.end,
-            decoded_end: scan.settled,
+            decoded_end: scan.last_mcu_end,
             format: Format::Jpeg,
             declared_size: Some((scan.width, scan.height)),
-            decoded_units: scan.mcus_decoded,
-            required_units: scan.mcus_required,
+            decoded_mcus: scan.mcus_decoded,
+            required_mcus: scan.mcus_required,
         }),
         None => Verdict::NotAnImage,
     })

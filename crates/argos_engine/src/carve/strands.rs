@@ -14,7 +14,10 @@ use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use super::entropy::{self, Edge, HALVES, Header, LEVELS, Level, Line, MIDDLE_LEVEL, Met, Sums};
+use super::entropy::{
+    self, DcSums, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, ROW_HALVES, RowLevel,
+    UnscaledTopRow, WalkEvent,
+};
 use super::evidence::{
     Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real, whole,
 };
@@ -48,7 +51,7 @@ const PARTS_OF_A_STEP: f32 = 8.0;
 const _: () = assert!(WINDOW_UNITS == 8);
 
 /// How finely it keeps by how much its first line is off from its blocks: in
-/// parts of a slope ([`Header::slopes`]). The two numbers for its colour take a
+/// parts of a slope ([`JpegHeader::vertical_scale`]). The two numbers for its colour take a
 /// byte each.
 const PARTS_OF_A_SLOPE: f32 = 64.0;
 const PARTS_FOR_COLOUR: f32 = 16.0;
@@ -91,7 +94,7 @@ const LANES: usize = 8;
 
 /// Where among them the two lie that say of what colour the first line is, and
 /// where what says how bright it is.
-const COLOURS_AT: usize = LEVELS;
+const COLOURS_AT: usize = LEVEL_COMPONENTS;
 const LINE_AT: usize = LANES / 2;
 
 /// A stretch that the decoder went through without a fault.
@@ -184,8 +187,8 @@ struct Open {
     /// The next place to say how many units lie before.
     counted_at: u64,
     /// The sums of the units since the last window, and of their first lines.
-    sums: [i64; LEVELS],
-    line: Line,
+    sums: [i64; LEVEL_COMPONENTS],
+    line: UnscaledTopRow,
 }
 
 impl Strands {
@@ -198,15 +201,15 @@ impl Strands {
     pub fn read<R: Read + Seek>(
         &mut self,
         src: &mut R,
-        header: &Header,
+        header: &JpegHeader,
         run: Range<u64>,
         limit: u64,
         scratch: &mut Scratch,
     ) -> Result<(), MediumError> {
         let mut part = self.parts.pop().unwrap_or_default();
-        let blocks = header.blocks().map(i64::from);
+        let blocks = header.blocks_per_mcu().map(i64::from);
         let mut open = Open::default();
-        let outcome = entropy::wander(
+        let outcome = entropy::decode_from_unknown_offset(
             src,
             header,
             run.start,
@@ -214,9 +217,9 @@ impl Strands {
             limit,
             scratch,
             |met, at| match met {
-                Met::Entry => open = part.open(at),
-                Met::Unit(sums, line) => part.add_unit(&mut open, &sums, &line, blocks, at),
-                Met::Restart => {
+                WalkEvent::Entered => open = part.open(at),
+                WalkEvent::Mcu(sums, line) => part.add_unit(&mut open, &sums, &line, blocks, at),
+                WalkEvent::Restarted => {
                     part.close(&open, at, false, run.end);
                     let (entry, ahead) = (open.entry, open.units);
                     open = Open {
@@ -225,8 +228,8 @@ impl Strands {
                         ..part.open(at)
                     };
                 }
-                Met::Fault | Met::End => {
-                    part.close(&open, at, matches!(met, Met::End), run.end);
+                WalkEvent::Faulted | WalkEvent::ImageEnded => {
+                    part.close(&open, at, matches!(met, WalkEvent::ImageEnded), run.end);
                 }
             },
         );
@@ -380,8 +383,8 @@ impl Part {
             windows: self.windows.len(),
             units: 0,
             counted_at: at.next_multiple_of(COUNTED_BYTES),
-            sums: [0; LEVELS],
-            line: Line::default(),
+            sums: [0; LEVEL_COMPONENTS],
+            line: UnscaledTopRow::default(),
         };
         self.count_up_to(&mut open, at);
         open
@@ -398,9 +401,9 @@ impl Part {
     fn add_unit(
         &mut self,
         open: &mut Open,
-        sums: &Sums,
-        line: &Line,
-        blocks: [i64; LEVELS],
+        sums: &DcSums,
+        line: &UnscaledTopRow,
+        blocks: [i64; LEVEL_COMPONENTS],
         at: u64,
     ) {
         open.units = open.units.saturating_add(1);
@@ -408,17 +411,17 @@ impl Part {
             *sum += i64::from(*unit);
         }
         let place = (count(open.units) - 1) % WINDOW_UNITS;
-        let half = place * HALVES / WINDOW_UNITS;
+        let half = place * ROW_HALVES / WINDOW_UNITS;
         // The two halves of a unit lie in the same one of a window.
-        open.line.blocks[half] += line.blocks.iter().sum::<f32>();
-        open.line.halves[half] += line.halves.iter().sum::<f32>();
-        for (sum, colour) in open.line.colour.iter_mut().zip(line.colour) {
+        open.line.dc[half] += line.dc.iter().sum::<f32>();
+        open.line.above_dc[half] += line.above_dc.iter().sum::<f32>();
+        for (sum, colour) in open.line.color_above_dc.iter_mut().zip(line.color_above_dc) {
             *sum += colour;
         }
         if place + 1 == WINDOW_UNITS {
             self.windows.push(kept_of(&open.sums, &open.line, blocks));
-            open.sums = [0; LEVELS];
-            open.line = Line::default();
+            open.sums = [0; LEVEL_COMPONENTS];
+            open.line = UnscaledTopRow::default();
         }
         self.count_up_to(open, at);
     }
@@ -505,7 +508,7 @@ impl Strands {
     /// no room goes on nearby.
     pub(super) fn propose(
         &self,
-        header: &Header,
+        header: &JpegHeader,
         guide: &Guide<'_>,
         known: &[Look],
         end: u64,
@@ -700,12 +703,12 @@ impl Place<'_> {
         let zero = windows.first().map_or([0; LANES], zero_of);
         let window = |index: usize| {
             let shown = steps.shown(&windows[index], &zero);
-            let [blue_at, red_at] = [LINE_AT + HALVES, LINE_AT + HALVES + 1];
+            let [blue_at, red_at] = [LINE_AT + ROW_HALVES, LINE_AT + ROW_HALVES + 1];
             Window {
-                level: std::array::from_fn(|component| shown[component] + MIDDLE_LEVEL),
-                upper: Edge {
-                    halves: std::array::from_fn(|half| shown[LINE_AT + half] + MIDDLE_LEVEL),
-                    colour: [shown[blue_at] + MIDDLE_LEVEL, shown[red_at] + MIDDLE_LEVEL],
+                level: std::array::from_fn(|component| shown[component] + MID_LEVEL),
+                upper: RowLevel {
+                    brightness: std::array::from_fn(|half| shown[LINE_AT + half] + MID_LEVEL),
+                    color: [shown[blue_at] + MID_LEVEL, shown[red_at] + MID_LEVEL],
                 },
             }
         };
@@ -732,7 +735,7 @@ impl Place<'_> {
                     };
                     let shown = at.checked_sub(expected.across);
                     let shown = shown.and_then(|at| expected.shown[at]);
-                    let shown = shown.map_or([0.0; LEVELS], |(level, _)| level);
+                    let shown = shown.map_or([0.0; LEVEL_COMPONENTS], |(level, _)| level);
                     (std::array::from_fn(between), shown)
                 });
                 sum += evidence.add(
@@ -765,7 +768,11 @@ impl Place<'_> {
 
 /// The window that eight units make, by their `sums` and the sum of their first
 /// lines, when each has so many `blocks` of a component.
-fn kept_of(sums: &[i64; LEVELS], line: &Line, blocks: [i64; LEVELS]) -> Kept {
+fn kept_of(
+    sums: &[i64; LEVEL_COMPONENTS],
+    line: &UnscaledTopRow,
+    blocks: [i64; LEVEL_COMPONENTS],
+) -> Kept {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "it is rounded, and the cast saturates"
@@ -777,17 +784,17 @@ fn kept_of(sums: &[i64; LEVELS], line: &Line, blocks: [i64; LEVELS]) -> Kept {
     }
     // A colour that is off by more than a byte holds is off by as much as that.
     let least = i64::from(i8::MIN);
-    let colour = line.colour.map(|sum| {
+    let colour = line.color_above_dc.map(|sum| {
         let parts = whole(sum * PARTS_FOR_COLOUR / real(WINDOW_UNITS));
         parts.clamp(least, i64::from(i8::MAX)) - least
     });
     kept[COLOURS_AT] = wrapped(colour[1] << 8 | colour[0]);
     // Each half has half of the units, each of which has two halves.
-    for half in 0..HALVES {
+    for half in 0..ROW_HALVES {
         let in_parts = |sum: f32, parts: f32| whole(sum * parts / real(WINDOW_UNITS));
-        kept[LINE_AT + half] = wrapped(in_parts(line.blocks[half], PARTS_OF_A_STEP));
-        let off = in_parts(line.halves[half], PARTS_OF_A_SLOPE);
-        kept[LINE_AT + HALVES + half] = wrapped(off.clamp(i16::MIN.into(), i16::MAX.into()));
+        kept[LINE_AT + half] = wrapped(in_parts(line.dc[half], PARTS_OF_A_STEP));
+        let off = in_parts(line.above_dc[half], PARTS_OF_A_SLOPE);
+        kept[LINE_AT + ROW_HALVES + half] = wrapped(off.clamp(i16::MIN.into(), i16::MAX.into()));
     }
     kept
 }
@@ -809,13 +816,15 @@ fn zero_of(first: &Kept) -> Kept {
 /// How many levels the parts are that the numbers of a window are kept in.
 struct Steps {
     lanes: Shown,
-    colour: [f32; LEVELS - 1],
+    colour: [f32; LEVEL_COMPONENTS - 1],
 }
 
 impl Steps {
-    fn new(header: &Header) -> Self {
-        let [bright, blue, red] = header.steps().map(|step| step / PARTS_OF_A_STEP);
-        let [slope, of_blue, of_red] = header.slopes();
+    fn new(header: &JpegHeader) -> Self {
+        let [bright, blue, red] = header
+            .level_per_dc_step()
+            .map(|step| step / PARTS_OF_A_STEP);
+        let [slope, of_blue, of_red] = header.vertical_scale();
         let slope = slope / PARTS_OF_A_SLOPE;
         Self {
             lanes: [bright, blue, red, 0.0, bright, bright, slope, slope],
@@ -858,7 +867,7 @@ struct Expected {
     /// off that is taken to be.
     shown: Vec<Option<(Level, Level)>>,
     /// The last line of the window above, where that is known.
-    above: Vec<Option<Edge>>,
+    above: Vec<Option<RowLevel>>,
     /// Units of these that a place is judged by.
     reach: usize,
     across: usize,
@@ -868,8 +877,8 @@ struct Expected {
 }
 
 impl Expected {
-    fn new(header: &Header, guide: &Guide<'_>, known: &[Look]) -> Self {
-        let (total, across) = (count(header.units()), count(header.across()));
+    fn new(header: &JpegHeader, guide: &Guide<'_>, known: &[Look]) -> Self {
+        let (total, across) = (count(header.mcu_count()), count(header.mcus_per_row()));
         let left = total.saturating_sub(known.len() + WINDOW_UNITS - 1);
         let reach = REACH_UNITS.min(left);
         let units = (0..reach + 2 * SLACK_UNITS)
@@ -917,12 +926,16 @@ impl Hope {
                 // Where nothing is known, nothing is far from it.
                 let (mut shown, mut finer) = ([0.0; LANES], [0.0; LANES]);
                 if let Some((level, tolerance)) = by_sketch {
-                    shown[..LEVELS].copy_from_slice(&level);
-                    finer[..LEVELS].copy_from_slice(&tolerance.map(f32::recip));
+                    shown[..LEVEL_COMPONENTS].copy_from_slice(&level);
+                    finer[..LEVEL_COMPONENTS].copy_from_slice(&tolerance.map(f32::recip));
                 }
-                if let Some(Edge { halves, colour }) = by_above {
-                    shown[LINE_AT..LINE_AT + HALVES].copy_from_slice(&halves);
-                    shown[LINE_AT + HALVES..].copy_from_slice(&colour);
+                if let Some(RowLevel {
+                    brightness: halves,
+                    color: colour,
+                }) = by_above
+                {
+                    shown[LINE_AT..LINE_AT + ROW_HALVES].copy_from_slice(&halves);
+                    shown[LINE_AT + ROW_HALVES..].copy_from_slice(&colour);
                     let row = laid_out(row_step.map(f32::recip));
                     finer[LINE_AT..].copy_from_slice(&row[LINE_AT..]);
                 }
@@ -1016,7 +1029,7 @@ mod tests {
 
     use super::{BLOCK_BYTES, ByteOffset, SLACK_UNITS, Strands, count, real};
     use crate::carve::Scratch;
-    use crate::carve::entropy::{self, Header};
+    use crate::carve::entropy::{self, JpegHeader};
     use crate::fixture::images::photo_jpeg_with_restarts;
 
     /// Levels do not go on behind a restart marker, but units do. A piece that
@@ -1029,19 +1042,20 @@ mod tests {
             let image = photo_jpeg_with_restarts(640, 480, seed, 640);
             let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
             let scratch = &mut Scratch::new();
-            let header = Header::read(src, ByteOffset::new(0), end, scratch);
+            let header = JpegHeader::read(src, ByteOffset::new(0), end, scratch);
             let (header, data) = header.expect("memory").expect("a header");
-            let begins = usize::try_from(data.at()).expect("in memory");
+            let begins = usize::try_from(data.byte_offset()).expect("in memory");
             let mut ends = Vec::new();
             let rest = &mut Cursor::new(&image[begins..]);
-            let whole = entropy::follow(rest, &header, data.moved(0), 0, end, scratch, |unit| {
-                ends.push(data.at() + unit.behind.at());
+            let whole = entropy::follow(rest, &header, data.rebased(0), 0, end, scratch, |unit| {
+                ends.push(data.byte_offset() + unit.next.byte_offset());
                 true
             });
             assert!(whole.expect("memory").is_complete());
 
             let block = BLOCK_BYTES as u64;
-            for at in (data.at().next_multiple_of(block)..end - block).step_by(BLOCK_BYTES) {
+            for at in (data.byte_offset().next_multiple_of(block)..end - block).step_by(BLOCK_BYTES)
+            {
                 let mut strands = Strands::default();
                 let read = strands.read(src, &header, at..end, end, scratch);
                 read.expect("memory");

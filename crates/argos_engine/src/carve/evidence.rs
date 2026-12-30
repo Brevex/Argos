@@ -21,7 +21,7 @@
 //! their own, cut at random into pieces that were then mixed with each other.
 
 use super::decode;
-use super::entropy::{Edge, Edges, Header, LEVELS, Level, MIDDLE_LEVEL};
+use super::entropy::{EdgeRows, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, RowLevel};
 
 /// Units whose levels are taken together. One alone shows its own texture more
 /// than the picture.
@@ -31,14 +31,14 @@ pub const WINDOW_UNITS: usize = 8;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
     pub(super) level: Level,
-    pub(super) edges: Edges,
+    pub(super) edges: EdgeRows,
 }
 
 /// What a window shows: its level on the whole, and its first line.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Window {
     pub(super) level: Level,
-    pub(super) upper: Edge,
+    pub(super) upper: RowLevel,
 }
 
 impl Window {
@@ -46,25 +46,25 @@ impl Window {
     fn at(looks: &[Look], at: usize) -> Self {
         Self {
             level: mean_at(looks, at),
-            upper: line_across(looks, at, |edges| edges.upper),
+            upper: line_across(looks, at, |edges| edges.top),
         }
     }
 }
 
 /// The last line of the window of `looks` that begins at unit `at`.
-pub(super) fn lower_at(looks: &[Look], at: usize) -> Edge {
-    line_across(looks, at, |edges| edges.lower)
+pub(super) fn lower_at(looks: &[Look], at: usize) -> RowLevel {
+    line_across(looks, at, |edges| edges.bottom)
 }
 
 /// The line across a window that is made of the one that `which` takes of each
 /// unit.
-fn line_across(looks: &[Look], at: usize, which: impl Fn(&Edges) -> Edge) -> Edge {
+fn line_across(looks: &[Look], at: usize, which: impl Fn(&EdgeRows) -> RowLevel) -> RowLevel {
     let (left, right) = looks[at..at + WINDOW_UNITS].split_at(WINDOW_UNITS / 2);
     let [left, right] =
         [left, right].map(|units| mean_of(units.iter().map(|look| which(&look.edges).level())));
-    Edge {
-        halves: [left[0], right[0]],
-        colour: [left[1].midpoint(right[1]), left[2].midpoint(right[2])],
+    RowLevel {
+        brightness: [left[0], right[0]],
+        color: [left[1].midpoint(right[1]), left[2].midpoint(right[2])],
     }
 }
 
@@ -202,7 +202,7 @@ pub(super) struct Told {
     pub(super) sketch: Option<(Level, Level)>,
     /// The last line of the window above, when that belongs to what is known of
     /// the photograph.
-    pub(super) above: Option<Edge>,
+    pub(super) above: Option<RowLevel>,
     /// How much more likely that line makes the way in which the first line of
     /// this window changes from unit to unit, as a logarithm. `None` when of both
     /// lines no more is known than their halves.
@@ -242,12 +242,12 @@ impl Course {
         Self {
             is_level_known,
             windows: 0,
-            last: [0.0; LEVELS],
+            last: [0.0; LEVEL_COMPONENTS],
             step: STEP,
-            mean: [0.0; LEVELS],
+            mean: [0.0; LEVEL_COMPONENTS],
             spread: SPREAD,
             row_step,
-            calm: [0.0; LEVELS],
+            calm: [0.0; LEVEL_COMPONENTS],
             ripple: RIPPLE,
             is_at_rest: false,
             ways: Blend([0.3, 0.2, 0.15, 0.15, 0.05, 0.1, 0.05]),
@@ -373,12 +373,8 @@ fn is_within(off: Level, most: Level) -> bool {
 
 /// Black or white, whichever `level` is nearer to.
 fn nearest_end(level: Level) -> Level {
-    let end = if level[0] < MIDDLE_LEVEL {
-        BLACK
-    } else {
-        WHITE
-    };
-    [end, MIDDLE_LEVEL, MIDDLE_LEVEL]
+    let end = if level[0] < MID_LEVEL { BLACK } else { WHITE };
+    [end, MID_LEVEL, MID_LEVEL]
 }
 
 /// How the first line of a unit follows from the last one of the unit above, and
@@ -439,7 +435,12 @@ impl Seam {
         let units = looks[at..at + WINDOW_UNITS].iter();
         let mut tells = 0.0;
         for (unit, above) in units.zip(&looks[at - across..]) {
-            let halves = unit.edges.upper.halves.iter().zip(above.edges.lower.halves);
+            let halves = unit
+                .edges
+                .top
+                .brightness
+                .iter()
+                .zip(above.edges.bottom.brightness);
             for (half, above) in halves {
                 tells += self.add(half - unit.level[0], above - unit.level[0]);
             }
@@ -449,11 +450,11 @@ impl Seam {
 
     /// The same for a window of which only the halves of its line are known, in
     /// data that is `brighter` by so much than the photograph.
-    fn shape_by_halves(&mut self, window: &Window, above: &Edge, brighter: f32) -> f32 {
+    fn shape_by_halves(&mut self, window: &Window, above: &RowLevel, brighter: f32) -> f32 {
         const SHARE: f32 = 0.5;
 
         let level = window.level[0];
-        let halves = window.upper.halves.iter().zip(above.halves);
+        let halves = window.upper.brightness.iter().zip(above.brightness);
         let tells = halves.map(|(half, above)| self.add(half - level, above + brighter - level));
         (tells.sum::<f32>() * SHARE).clamp(-MOST_BY_SHAPE, MOST_BY_SHAPE)
     }
@@ -687,7 +688,7 @@ fn fresh_of(tolerance: Level) -> Level {
 
 /// How likely `level` is as the first one of anything.
 fn first_likelihood(level: Level) -> f32 {
-    likelihood(minus(level, [MIDDLE_LEVEL; LEVELS]), FIRST_SPREAD)
+    likelihood(minus(level, [MID_LEVEL; LEVEL_COMPONENTS]), FIRST_SPREAD)
 }
 
 /// Moves a scale by `rate` of the way to how far `off` something was. More than
@@ -711,7 +712,7 @@ impl Thumbnail {
     /// Decodes a JPEG. `None` when it does not decode, or has no colours.
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         let (width, height, samples) = decode::decode_ycbcr(bytes)?;
-        let pixels = samples.as_chunks::<LEVELS>().0;
+        let pixels = samples.as_chunks::<LEVEL_COMPONENTS>().0;
         Some(Self {
             width,
             height,
@@ -792,7 +793,7 @@ impl Sketch {
     /// much that a wrong view does no harm to it.
     pub(super) fn choose(
         thumbnail: &Thumbnail,
-        header: &Header,
+        header: &JpegHeader,
         looks: &[Look],
         whole: usize,
     ) -> Option<Self> {
@@ -862,7 +863,7 @@ impl Sketch {
 
     /// The ways to lay `thumbnail` over the photograph as it stands: as all picture,
     /// and with bars when that has another shape.
-    pub(super) fn of(thumbnail: &Thumbnail, header: &Header) -> impl Iterator<Item = Self> {
+    pub(super) fn of(thumbnail: &Thumbnail, header: &JpegHeader) -> impl Iterator<Item = Self> {
         [false, true]
             .into_iter()
             .filter_map(|has_bars| Self::new(thumbnail, has_bars, header))
@@ -870,7 +871,7 @@ impl Sketch {
 
     /// What the thumbnail shows for each unit when it is all picture, or has
     /// bars where that has another shape. `None` when it has the same.
-    fn new(thumbnail: &Thumbnail, has_bars: bool, header: &Header) -> Option<Self> {
+    fn new(thumbnail: &Thumbnail, has_bars: bool, header: &JpegHeader) -> Option<Self> {
         /// Pixels of a thumbnail next to a bar that show some of it.
         const BLEED: f32 = 2.0;
 
@@ -903,9 +904,9 @@ impl Sketch {
         let look =
             |x: f32, y: f32| thumbnail.at(inside(x, bars.0, across), inside(y, bars.1, down));
 
-        let (unit_columns, unit_rows) = header.unit_size();
+        let (unit_columns, unit_rows) = header.mcu_size();
         let (unit_columns, unit_rows) = (exact(unit_columns), exact(unit_rows));
-        let (in_row, total) = (count(header.across()), count(header.units()));
+        let (in_row, total) = (count(header.mcus_per_row()), count(header.mcu_count()));
         let mut sketch = Self {
             levels: Vec::with_capacity(total),
             rough: Vec::with_capacity(total),
@@ -970,12 +971,12 @@ impl Fit {
             })
             .collect();
         let mut fit = Self {
-            slope: [1.0; LEVELS],
-            bias: [0.0; LEVELS],
-            off: [0.0; LEVELS],
+            slope: [1.0; LEVEL_COMPONENTS],
+            bias: [0.0; LEVEL_COMPONENTS],
+            off: [0.0; LEVEL_COMPONENTS],
         };
         let mut lines = Vec::with_capacity(pairs.len());
-        for component in 0..LEVELS {
+        for component in 0..LEVEL_COMPONENTS {
             lines.clear();
             let of_component = |(shown, real): &(Level, Level)| (shown[component], real[component]);
             lines.extend(pairs.iter().map(of_component));
@@ -1082,12 +1083,12 @@ pub(super) struct Guide<'a> {
 impl<'a> Guide<'a> {
     /// For a photograph of which `looks` are known, up to the unit `until`.
     pub(super) fn new(
-        header: &Header,
+        header: &JpegHeader,
         sketch: Option<&'a Sketch>,
         looks: &[Look],
         until: usize,
     ) -> Self {
-        let across = count(header.across());
+        let across = count(header.mcus_per_row());
         let known = &looks[..until.min(looks.len())];
         Self {
             sketch: sketch.map(|sketch| (sketch, Fit::of(sketch, looks, until.max(FITTED_UNITS)))),
@@ -1098,7 +1099,7 @@ impl<'a> Guide<'a> {
     }
 
     /// For a photograph of which nothing is known.
-    fn plain(header: &Header, sketch: Option<&'a Sketch>) -> Self {
+    fn plain(header: &JpegHeader, sketch: Option<&'a Sketch>) -> Self {
         Self::new(header, sketch, &[], 0)
     }
 
@@ -1132,7 +1133,9 @@ impl<'a> Guide<'a> {
             if rows == Rows::All || up + WINDOW_UNITS <= from {
                 told.above = Some(above);
             } else if up >= from {
-                let shown = self.shown_at(up).map_or([0.0; LEVELS], |(shown, _)| shown);
+                let shown = self
+                    .shown_at(up)
+                    .map_or([0.0; LEVEL_COMPONENTS], |(shown, _)| shown);
                 told.within = Some((above.level(), shown));
             }
         }
@@ -1148,7 +1151,7 @@ impl<'a> Guide<'a> {
         match from.checked_sub(1).and_then(|last| looks.get(last)) {
             Some(last) => Evidence {
                 levels: Course::behind(last.level, self.row_step),
-                uppers: Course::behind(last.edges.upper.level(), self.row_step),
+                uppers: Course::behind(last.edges.top.level(), self.row_step),
                 ..evidence
             },
             None => evidence,
@@ -1299,16 +1302,16 @@ impl Guide<'_> {
             let line = lower_at(looks, at);
             let window = Window {
                 level: raised(mean_at(looks, at)),
-                upper: Edge {
-                    halves: line.halves.map(|half| half + off[0]),
-                    colour: [line.colour[0] + off[1], line.colour[1] + off[2]],
+                upper: RowLevel {
+                    brightness: line.brightness.map(|half| half + off[0]),
+                    color: [line.color[0] + off[1], line.color[1] + off[2]],
                 },
             };
             let below = at + self.across;
             let within = (below + WINDOW_UNITS <= looks.len()).then(|| {
-                let line = line_across(looks, below, |edges| edges.upper);
+                let line = line_across(looks, below, |edges| edges.top);
                 let shown = self.shown_at(first + below);
-                let shown = shown.map_or([0.0; LEVELS], |(shown, _)| shown);
+                let shown = shown.map_or([0.0; LEVEL_COMPONENTS], |(shown, _)| shown);
                 (raised(line.level()), shown)
             });
             let told = Told {
@@ -1431,7 +1434,7 @@ pub(super) fn mean(levels: &[Level]) -> Option<Level> {
 /// The same for some that there are.
 fn mean_of(levels: impl ExactSizeIterator<Item = Level>) -> Level {
     let share = 1.0 / real(levels.len());
-    let mut sum = [0.0; LEVELS];
+    let mut sum = [0.0; LEVEL_COMPONENTS];
     for level in levels {
         for (sum, level) in sum.iter_mut().zip(level) {
             *sum += level;
@@ -1497,8 +1500,8 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Edge, Edges, Evidence, Guide, Header, LEVELS, Level, Look, MIDDLE_LEVEL, ROW_STEP, Sketch,
-        Thumbnail, Told, Window, count, real,
+        EdgeRows, Evidence, Guide, JpegHeader, LEVEL_COMPONENTS, Level, Look, MID_LEVEL, ROW_STEP,
+        RowLevel, Sketch, Thumbnail, Told, Window, count, real,
     };
     use crate::carve::Scratch;
     use crate::finding::ByteOffset;
@@ -1538,7 +1541,7 @@ mod tests {
     }
 
     fn grey(brightness: f32) -> Level {
-        [brightness, MIDDLE_LEVEL, MIDDLE_LEVEL]
+        [brightness, MID_LEVEL, MID_LEVEL]
     }
 
     /// How far down and how far up the evidence gets in data that is as bright as
@@ -1548,9 +1551,9 @@ mod tests {
         let mut evidence = Evidence::new(is_level_known, ROW_STEP);
         let (mut sum, mut least, mut most) = (0.0_f32, 0.0_f32, 0.0_f32);
         for ((&bright, &shown), &above) in data.iter().zip(shown).zip(above) {
-            let edge = |brightness| Edge {
-                halves: [brightness; 2],
-                colour: [MIDDLE_LEVEL; LEVELS - 1],
+            let edge = |brightness| RowLevel {
+                brightness: [brightness; 2],
+                color: [MID_LEVEL; LEVEL_COMPONENTS - 1],
             };
             let window = Window {
                 level: grey(bright),
@@ -1624,9 +1627,9 @@ mod tests {
     fn an_end_at_black_or_white_tells_little_however_long_it_is() {
         let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let header = Header::read(src, ByteOffset::new(0), len, &mut Scratch::new());
+        let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
-        let units = count(header.units());
+        let units = count(header.mcu_count());
         for level in [1.0, 6.0, 249.0, 254.0] {
             let thumbnail = Thumbnail {
                 width: 160,
@@ -1689,7 +1692,7 @@ mod tests {
     fn a_view_that_goes_wrong_at_once_is_none_whatever_it_tells_behind() {
         let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let header = Header::read(src, ByteOffset::new(0), len, &mut Scratch::new());
+        let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
         // A sky, and below it things of eight pixels.
         let (width, height) = (160, 120);
@@ -1711,7 +1714,7 @@ mod tests {
             let looks: Vec<Look> = levels.into_iter().map(look).collect();
             Sketch::choose(&thumbnail, &header, &looks, looks.len()).is_some()
         };
-        let row = count(header.across());
+        let row = count(header.mcus_per_row());
         assert!(is_chosen(0..0));
         assert!(is_chosen(60 * row..64 * row), "something in the picture");
         assert!(!is_chosen(row..8 * row));
@@ -1719,15 +1722,15 @@ mod tests {
 
     /// A unit all of which has one `level`.
     fn look(level: Level) -> Look {
-        let edge = Edge {
-            halves: [level[0]; 2],
-            colour: [level[1], level[2]],
+        let edge = RowLevel {
+            brightness: [level[0]; 2],
+            color: [level[1], level[2]],
         };
         Look {
             level,
-            edges: Edges {
-                upper: edge,
-                lower: edge,
+            edges: EdgeRows {
+                top: edge,
+                bottom: edge,
             },
         }
     }

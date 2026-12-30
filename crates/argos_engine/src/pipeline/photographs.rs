@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
-use crate::carve::entropy::Header;
+use crate::carve::entropy::JpegHeader;
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::rebuild::{self, Rebuilt};
@@ -246,7 +246,7 @@ fn begin<V: Read + Seek + Send>(
         let (beginning, cost) = join::begin(view, &photograph, taken, setting.end, scratch);
         let mut wanted = Wanted {
             header,
-            total: photograph.header().units(),
+            total: photograph.header().mcu_count(),
             path: Path {
                 extents: vec![beginning.range],
                 units: beginning.units,
@@ -261,7 +261,7 @@ fn begin<V: Read + Seek + Send>(
         };
         wanted.stays_whole(taken);
         let lender = worker.lender(header, setting);
-        Some((wanted, photograph.header().coding(), lender, cost))
+        Some((wanted, photograph.header().coding_key(), lender, cost))
     });
 
     // Some headers have another one in them, for the same data. The outer one
@@ -303,7 +303,7 @@ fn begin<V: Read + Seek + Send>(
     let scratch = &mut Scratch::new();
     for lender in lent.into_iter().flatten().flatten().chain(not_found) {
         if let Some(header) = lender.header(scratch) {
-            let known = codings.entry(header.coding()).or_default();
+            let known = codings.entry(header.coding_key()).or_default();
             known.lenders.push(lender);
         }
     }
@@ -351,7 +351,7 @@ fn search<V: Read + Seek + Send>(
         // Any of them has the header for the data of all.
         Some((coding.lenders.first()?.header(scratch)?, coding))
     });
-    let codings: Vec<(Header, &Coding)> = codings.collect();
+    let codings: Vec<(JpegHeader, &Coding)> = codings.collect();
     let (index, is_full) = read_index(&codings, workers, taken, setting);
     outcome.is_index_full |= is_full;
 
@@ -416,7 +416,7 @@ fn search<V: Read + Seek + Send>(
     let mut alike: BTreeMap<Box<[u8]>, (&Strands, Vec<Lender>)> = BTreeMap::new();
     for ((header, coding), strands) in codings.iter().zip(&index) {
         let (_, lenders) = alike
-            .entry(header.coding_of_blocks())
+            .entry(header.coding_key_without_layout())
             .or_insert_with(|| (strands, Vec::new()));
         lenders.extend(coding.lenders.iter().cloned());
     }
@@ -743,7 +743,7 @@ impl<V: Read + Seek> Worker<'_, V> {
 /// whether there was more than fits in memory. Of one that no photograph is put
 /// together for it is only where its data lies.
 fn read_index<V: Read + Seek + Send>(
-    codings: &[(Header, &Coding)],
+    codings: &[(JpegHeader, &Coding)],
     workers: &mut [Worker<'_, V>],
     taken: &Spans,
     setting: Setting<'_>,

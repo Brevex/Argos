@@ -330,7 +330,7 @@ fn a_photograph_with_something_else_in_its_middle_is_not_whole() {
             let broken = parted_by(&[byte; BLOCK]);
             assert_eq!(broken.break_at.get(), split_at, "{byte:#x}: {broken:?}");
             assert!(broken.decoded_end <= broken.break_at, "{broken:?}");
-            assert!(broken.decoded_units < broken.required_units, "{broken:?}");
+            assert!(broken.decoded_mcus < broken.required_mcus, "{broken:?}");
         }
     }
 }
@@ -431,7 +431,7 @@ fn a_picture_may_have_a_few_bytes_in_front_of_its_end() {
         } else {
             let broken = broken(&padded);
             assert_eq!(
-                broken.decoded_units, broken.required_units,
+                broken.decoded_mcus, broken.required_mcus,
                 "{what}: {broken:?}"
             );
         }
@@ -735,12 +735,12 @@ fn a_real_photograph_decodes_every_mcu_it_declares() {
     assert_eq!(outcome.stop, ScanStop::Complete);
     assert!(outcome.is_complete());
     // One component: 40 by 30 blocks of 8 by 8.
-    assert_eq!(outcome.mcus_across, 40);
+    assert_eq!(outcome.mcus_per_row, 40);
     assert_eq!(outcome.mcus_required, 40 * 30);
     assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
     assert_eq!(outcome.end.get(), image.len() as u64);
 
-    assert_eq!((outcome.mcu_columns, outcome.mcu_rows), (8, 8));
+    assert_eq!((outcome.mcu_width, outcome.mcu_height), (8, 8));
 }
 
 #[test]
@@ -821,7 +821,7 @@ fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
     assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
     assert!(outcome.end.get() < image.len() as u64, "{outcome:?}");
     let broken = broken(&image);
-    assert_eq!((broken.decoded_units, broken.required_units), (72, 72));
+    assert_eq!((broken.decoded_mcus, broken.required_mcus), (72, 72));
 }
 
 /// Any marker may have fill before it, and an erased area reads like nothing
@@ -877,7 +877,7 @@ mod recording {
     use std::io::Cursor;
 
     use argos_engine::carve::Scratch;
-    use argos_engine::carve::entropy::{self, Header, ScanOutcome};
+    use argos_engine::carve::entropy::{self, JpegHeader, ScanOutcome};
     use argos_engine::fixture::images::{
         Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
         with_flipped_byte,
@@ -952,12 +952,12 @@ mod recording {
             "decoded={} required={} across={} rows={} {}x{} end={} settled={} stop={:?}",
             outcome.mcus_decoded,
             outcome.mcus_required,
-            outcome.mcus_across,
-            outcome.mcu_rows,
+            outcome.mcus_per_row,
+            outcome.mcu_height,
             outcome.width,
             outcome.height,
             outcome.end.get(),
-            outcome.settled.get(),
+            outcome.last_mcu_end.get(),
             outcome.stop,
         )
     }
@@ -975,38 +975,49 @@ mod recording {
             lines.push(format!("{name}\tscan\t{}", render(&whole)));
 
             // On from a place in the picture, as a search does behind a join.
-            let header = Header::read(src, START, end, scratch).expect(MEMORY);
+            let header = JpegHeader::read(src, START, end, scratch).expect(MEMORY);
             let Some((header, data)) = header else {
                 lines.push(format!("{name}\tfollow\tnone"));
                 continue;
             };
             let held = |at: u64| &image[usize::try_from(at).expect("inside the image")..];
-            let rest = held(data.at());
+            let rest = held(data.byte_offset());
             let mut places = Vec::new();
             let mut sums = 0xCBF2_9CE4_8422_2325_u64;
             let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
-            let sector = data.at().wrapping_neg() % 512;
-            let all = entropy::follow(src, &header, data.moved(0), sector, len, scratch, |unit| {
-                places.push(unit.behind);
-                for sum in unit.sums {
-                    sums = (sums ^ u64::from(sum.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
-                }
-                true
-            });
+            let sector = data.byte_offset().wrapping_neg() % 512;
+            let all = entropy::follow(
+                src,
+                &header,
+                data.rebased(0),
+                sector,
+                len,
+                scratch,
+                |unit| {
+                    places.push(unit.next);
+                    for sum in unit.dc_sums {
+                        sums =
+                            (sums ^ u64::from(sum.cast_unsigned())).wrapping_mul(0x0100_0000_01B3);
+                    }
+                    true
+                },
+            );
             let all = all.expect(MEMORY);
             lines.push(format!("{name}\tfollow\t{} sums={sums:016x}", render(&all)));
 
             let half = places[places.len() / 2];
-            let rest = held(data.at() + half.at());
+            let rest = held(data.byte_offset() + half.byte_offset());
             let (src, len) = (&mut Cursor::new(rest), rest.len() as u64);
-            let sector = (data.at() + half.at()).wrapping_neg() % 512;
-            let on = entropy::follow(src, &header, half.moved(0), sector, len, scratch, |_| true);
+            let sector = (data.byte_offset() + half.byte_offset()).wrapping_neg() % 512;
+            let on = entropy::follow(src, &header, half.rebased(0), sector, len, scratch, |_| {
+                true
+            });
             let on = on.expect(MEMORY);
             assert_eq!(
-                (on.mcus_decoded, on.stop, on.end.get() + half.at()),
+                (on.mcus_decoded, on.stop, on.end.get() + half.byte_offset()),
                 (all.mcus_decoded, all.stop, all.end.get()),
                 "{name} goes on from unit {} as it would from the start",
-                half.unit()
+                half.mcu_index()
             );
         }
         lines

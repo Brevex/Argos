@@ -133,9 +133,9 @@ pub struct BrokenImage {
     #[serde(flatten, with = "declared")]
     pub declared_size: Option<(u32, u32)>,
     #[serde(rename = "decoded")]
-    pub decoded_units: u32,
+    pub decoded_mcus: u32,
     #[serde(rename = "required")]
-    pub required_units: u32,
+    pub required_mcus: u32,
 }
 
 mod declared {
@@ -178,10 +178,10 @@ impl BrokenImage {
 
     #[must_use]
     pub fn decoded_fraction(&self) -> f64 {
-        if self.required_units == 0 {
+        if self.required_mcus == 0 {
             return 0.0;
         }
-        f64::from(self.decoded_units) / f64::from(self.required_units)
+        f64::from(self.decoded_mcus) / f64::from(self.required_mcus)
     }
 }
 

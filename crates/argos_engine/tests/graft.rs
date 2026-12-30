@@ -81,7 +81,7 @@ fn lender(photograph: &[u8]) -> Lender {
 /// The headers that no photograph lends which read the data of `camera`.
 fn typical_for(camera: Camera) -> Vec<Lender> {
     let scratch = &mut Scratch::new();
-    let mut coding = |lender: &Lender| lender.header(scratch).expect("a header").coding();
+    let mut coding = |lender: &Lender| lender.header(scratch).expect("a header").coding_key();
     let own = coding(&lender(&camera.picture(64, 48, TAKEN, 1)));
     let mut typical = Lender::typical();
     typical.retain(|typical| coding(typical) == own);
@@ -133,7 +133,7 @@ fn part_of(photograph: &[u8], disk: &[u8], graft: &Graft) -> Shown {
     assert_eq!((made.width(), made.height()), graft.dimensions);
     assert_eq!(made.width(), own.width());
     let header = lender(photograph).header(&mut Scratch::new());
-    let (wide, high) = header.expect("a header").unit_size();
+    let (wide, high) = header.expect("a header").mcu_size();
     let grey = graft.rest.unit / made.width().div_ceil(wide);
     assert!(grey < 2, "{grey} rows of units with nothing in them");
     // The rows of units that the piece has as a whole.

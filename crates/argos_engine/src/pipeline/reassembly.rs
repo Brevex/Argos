@@ -733,8 +733,8 @@ mod tests {
             break_at: ByteOffset::new(offset + 4096),
             format: Format::Jpeg,
             declared_size: Some((1600, 1200)),
-            decoded_units: 100,
-            required_units: 300,
+            decoded_mcus: 100,
+            required_mcus: 300,
             decoded_end: ByteOffset::new(offset + 4000),
         }
     }
@@ -806,8 +806,8 @@ mod tests {
                 ),
                 format: Format::Jpeg,
                 declared_size: Some((1600, 1200)),
-                decoded_units: 100,
-                required_units: 300,
+                decoded_mcus: 100,
+                required_mcus: 300,
                 decoded_end: ByteOffset::new(base + index * 2 * 1024 * 1024),
             })
             .collect();

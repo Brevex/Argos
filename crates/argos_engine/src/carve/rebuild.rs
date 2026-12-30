@@ -369,14 +369,14 @@ impl<R: Read + Seek> Search<'_, R> {
         let mut units = Units::read(&bytes, header, first, start.get(), self.scratch)?;
         let across = self.photograph.across();
         if units.len() < LEAST_ROWS * across {
-            bytes.truncate(usize::try_from(first.at()).ok()?);
-            extents = vec![ByteRange::new(start, first.at())];
+            bytes.truncate(usize::try_from(first.byte_offset()).ok()?);
+            extents = vec![ByteRange::new(start, first.byte_offset())];
             units = Units::none(first);
         }
         let last = extents.last()?.end_saturating().get();
         let front = Front {
             units: units.len(),
-            end: last.checked_sub(bytes.len() as u64 - units.last().at())?,
+            end: last.checked_sub(bytes.len() as u64 - units.last().byte_offset())?,
             behind: last,
             rate: units.last_rate(across),
         };
@@ -560,7 +560,9 @@ impl<R: Read + Seek> Search<'_, R> {
         values: DcValues,
     ) -> Option<Raster> {
         let (header, data) = (self.photograph.header(), self.photograph.data_place());
-        let known = head.bytes.get(..usize::try_from(data.at()).ok()?)?;
+        let known = head
+            .bytes
+            .get(..usize::try_from(data.byte_offset()).ok()?)?;
         back.alone(known, header, first, values)
     }
 
@@ -643,9 +645,9 @@ impl<R: Read + Seek> Search<'_, R> {
             let is_near = off.iter().all(|off| off.abs() <= MOST_OFF);
             return is_near.then(DcValues::default);
         }
-        let (unfit, room) = header.room(&units.spreads)?;
+        let (unfit, room) = header.dc_shift_range(&units.spreads)?;
         units.cut(unfit);
-        let mut values = units.first().values();
+        let mut values = units.first().dc_values();
         let raised = self.values(off);
         for ((value, raised), (least, most)) in values.iter_mut().zip(raised).zip(room) {
             *value = value.wrapping_add(raised.clamp(least, most));
@@ -656,7 +658,13 @@ impl<R: Read + Seek> Search<'_, R> {
     /// The DC values that raise the levels of what goes on from them by `off`.
     fn values(&self, off: Level) -> DcValues {
         let mut values = DcValues::default();
-        for (component, step) in self.photograph.header().steps().into_iter().enumerate() {
+        for (component, step) in self
+            .photograph
+            .header()
+            .level_per_dc_step()
+            .into_iter()
+            .enumerate()
+        {
             if step > 0.0 {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -832,7 +840,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let last = run.pieces.last()?;
         let units = &last.piece.units;
         // Only what a restart marker says of the two counts, and that is their distance.
-        let unit = |gone: usize| count(units.first().unit()) + units.len() + gone;
+        let unit = |gone: usize| count(units.first().mcu_index()) + units.len() + gone;
         let gap = piece.range.start.get().saturating_sub(run.end);
         let (gone, off) = self.gone(units, &piece.units, gap, |gone| {
             let behind = run.units + gone + piece.units.len();
@@ -924,8 +932,8 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// By how much the levels of `part` are raised to be those of the photograph.
     fn raised(&self, part: &Candidate) -> Level {
-        let steps = self.photograph.header().steps();
-        let from = part.units.first().values();
+        let steps = self.photograph.header().level_per_dc_step();
+        let from = part.units.first().dc_values();
         std::array::from_fn(|component| {
             let raised = part.values[component].wrapping_sub(from[component]);
             #[expect(
@@ -1130,7 +1138,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let values = values_of(header, &mut fit.units)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
-            count(fit.units.first().unit())
+            count(fit.units.first().mcu_index())
         } else {
             across.min(photograph.total() - fit.units.len())
         };
@@ -1265,7 +1273,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// does but a restart marker, whose eight numbers go round.
     fn is_place_of(&self, piece: &Piece, first: usize) -> bool {
         let round = 8 * usize::from(self.photograph.header().restart_interval());
-        round == 0 || first % round == count(piece.units.first().unit()) % round
+        round == 0 || first % round == count(piece.units.first().mcu_index()) % round
     }
 
     /// How well `view` shows some data whose windows have these `levels`, a few rows at a time,
