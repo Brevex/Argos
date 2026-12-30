@@ -22,8 +22,7 @@ use crate::carve::blocks::{BLOCK_BYTES, Surface};
 use crate::carve::reassemble::Broken;
 use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
-use crate::fs::Volume;
-use crate::fs::volumes::{self, WINDOW_OVERLAP_BYTES};
+use crate::fs::{self, Sweep, Volume, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Stages, Unit};
 
@@ -60,7 +59,7 @@ struct Chunk {
 #[derive(Default)]
 pub(super) struct Swept {
     pub(super) candidates: Vec<Candidate>,
-    pub(super) residue: volumes::Sweep,
+    pub(super) residue: Sweep,
     pub(super) surface: Surface,
     /// The limits it reached, each of which left out something of what it says.
     pub(super) ceilings: BTreeSet<Ceiling>,
@@ -74,7 +73,7 @@ impl Swept {
         if stages.carving && !detector.hits_in(part, start, MAX_CANDIDATES_PER_WORKER, images) {
             self.ceilings.insert(Ceiling::Detection);
         }
-        if stages.filesystem && !volumes::scan_window(part, start, residue) {
+        if stages.filesystem && !fs::scan_window(part, start, residue) {
             self.ceilings.insert(Ceiling::Metadata);
         }
         self.surface.scan(part, start);

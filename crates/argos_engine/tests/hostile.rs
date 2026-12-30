@@ -95,7 +95,7 @@ fn check_folder(folder: Option<&str>) {
 
 fn read_partitions(medium: &[u8]) {
     let src = &mut Metered::new(medium);
-    let partitions = fs::volumes::partitions(src, medium.len() as u64);
+    let partitions = fs::partitions(src, medium.len() as u64);
     assert!(partitions.len() <= 1024, "more slots than are read");
     assert!(partitions.iter().all(|partition| partition.len > 0) || medium.is_empty());
 }
@@ -569,8 +569,8 @@ fn apfs_containers() {
 }
 
 fn read_btrfs(medium: &[u8]) {
-    let mut found = fs::volumes::Sweep::default();
-    fs::volumes::scan_window(medium, START, &mut found);
+    let mut found = fs::Sweep::default();
+    fs::scan_window(medium, START, &mut found);
     found.normalize();
     let blocks = &found.btrfs_blocks;
     let src = &mut Metered::new(medium);
@@ -619,8 +619,8 @@ fn btrfs_volumes() {
 }
 
 fn read_residue(medium: &[u8]) {
-    let mut found = fs::volumes::Sweep::default();
-    fs::volumes::scan_window(medium, START, &mut found);
+    let mut found = fs::Sweep::default();
+    fs::scan_window(medium, START, &mut found);
     found.normalize();
     let sectors = medium.len() / 512;
     assert!(found.anchors.len() <= sectors && found.ntfs_tables.len() <= sectors);

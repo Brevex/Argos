@@ -25,8 +25,7 @@ use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 use crate::fs::fat::{self, Clue, Fat};
 use crate::fs::ntfs::{self, Census, Folders, Orphan};
-use crate::fs::volumes::Sweep;
-use crate::fs::{FsKind, KnownFile, Layout, Volume};
+use crate::fs::{FsKind, KnownFile, Layout, Sweep, Volume};
 use crate::session::{ScanEvent, Unit};
 
 /// Most orphaned records that are held, or things that FAT folders say, and most

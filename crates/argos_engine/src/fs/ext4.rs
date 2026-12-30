@@ -21,10 +21,10 @@ use std::iter;
 use std::ops::{Bound, Range};
 use std::time::{Duration, SystemTime};
 
-use super::volumes::WINDOW_OVERLAP_BYTES;
 use super::{
-    Files, FsKind, KnownFile, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume, append,
-    array, each_once, read_at, read_blocks, read_pieces, u16_le, u32_be, u32_le, unix_time,
+    Files, FsKind, KnownFile, MAX_FILES, MAX_HELD, Origin, Paths, Pieces, SECTOR, Volume,
+    WINDOW_OVERLAP_BYTES, append, array, each_once, read_at, read_blocks, read_pieces, u16_le,
+    u32_be, u32_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 

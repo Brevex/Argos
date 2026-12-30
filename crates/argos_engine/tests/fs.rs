@@ -32,8 +32,7 @@ use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Clue, Fat};
 use argos_engine::fs::ntfs::{self, Folders, Ntfs, Orphan, Reference};
-use argos_engine::fs::volumes::{self, Anchor, Sweep};
-use argos_engine::fs::{Files, FsKind, KnownFile, Layout, Origin, Volume};
+use argos_engine::fs::{self, Anchor, Files, FsKind, KnownFile, Layout, Origin, Sweep, Volume};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -181,7 +180,7 @@ const BTRFS_ANCHOR: ByteOffset = ByteOffset::new(BTRFS_SUPERBLOCK_AT as u64);
 
 /// The places of `image` that can hold a volume of today.
 fn partitions(image: &[u8]) -> Vec<ByteRange> {
-    volumes::partitions(&mut Cursor::new(image), image.len() as u64)
+    fs::partitions(&mut Cursor::new(image), image.len() as u64)
 }
 
 /// All of `image`, which is what a medium is that lists no partitions.
@@ -192,7 +191,7 @@ fn undivided(image: &[u8]) -> [ByteRange; 1] {
 /// What a sweep of `image` finds, read as one window.
 fn residue(image: &[u8]) -> Sweep {
     let mut found = Sweep::default();
-    let whole = volumes::scan_window(image, ByteOffset::new(0), &mut found);
+    let whole = fs::scan_window(image, ByteOffset::new(0), &mut found);
     assert!(whole, "the sweep must reach the end of the image");
     found.normalize();
     found
@@ -6433,14 +6432,14 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     }
     let image = image.into_bytes();
 
-    let step = WINDOW - volumes::WINDOW_OVERLAP_BYTES;
+    let step = WINDOW - fs::WINDOW_OVERLAP_BYTES;
     let windows: Vec<Sweep> = (0..image.len())
         .step_by(step)
         .map(|at| {
             let window = &image[at..image.len().min(at + WINDOW)];
             let mut found = Sweep::default();
             let start = ByteOffset::new(at as u64);
-            assert!(volumes::scan_window(window, start, &mut found));
+            assert!(fs::scan_window(window, start, &mut found));
             found
         })
         .collect();
@@ -6524,7 +6523,7 @@ fn a_list_of_the_sweep_that_is_full_ends_no_other() {
         let mut scan = |window: &[u8], found: &mut Sweep| {
             at += 2 * WINDOW as u64;
             assert!(at < 1 << 36, "there is no end to list {full}");
-            volumes::scan_window(window, ByteOffset::new(at), found)
+            fs::scan_window(window, ByteOffset::new(at), found)
         };
         while scan(&window, &mut found) {}
 
@@ -6575,7 +6574,7 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
     let large = |next: &[u8]| [&front, next].concat();
     let anchors = |medium: &[u8]| {
         // A window goes on behind that.
-        let window = [medium, &[0; volumes::WINDOW_OVERLAP_BYTES]].concat();
+        let window = [medium, &[0; fs::WINDOW_OVERLAP_BYTES]].concat();
         residue(&window).anchors.len()
     };
 

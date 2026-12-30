@@ -29,7 +29,7 @@ other: the `argos` program joins them.
    in what it read for the signatures of images
    ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
    file systems, earlier ones included
-   ([volumes.rs](../crates/argos_engine/src/fs/volumes.rs)). They also note
+   ([fs.rs](../crates/argos_engine/src/fs.rs)). They also note
    where it is blank and where it holds the data of a JPEG
    ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
 3. **File systems.** Each volume is asked for the files that are gone
@@ -113,7 +113,7 @@ Paths are inside `crates/`, and in the first five rows inside
 
 | To | Change |
 | --- | --- |
-| read another file system | a file in `src/fs/`, its kind in `src/fs.rs`, how it is found in `src/fs/volumes.rs`, its branch in `src/pipeline/filesystem.rs` |
+| read another file system | a file in `src/fs/`, its kind and how it is found in `src/fs.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
 | join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/reassemble.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |

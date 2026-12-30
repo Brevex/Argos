@@ -27,8 +27,7 @@ use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
 use crate::fs::ntfs::{Folders, Ntfs};
-use crate::fs::volumes::{self, Anchor, Sweep};
-use crate::fs::{Files, FsKind, KnownFile, Origin, Volume};
+use crate::fs::{self, Anchor, Files, FsKind, KnownFile, Origin, Sweep, Volume};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
@@ -296,10 +295,10 @@ fn confirm_volumes<V: Read + Seek>(
     range: ByteRange,
 ) -> Vec<Located> {
     let swept = Spans::from_iter([range]);
-    let mut places = volumes::partitions(view, medium_len);
+    let mut places = fs::partitions(view, medium_len);
     places.retain(|place| swept.overlaps(*place));
     let first = places.iter();
-    let first = first.flat_map(|place| volumes::first_anchors(view, place.start));
+    let first = first.flat_map(|place| fs::first_anchors(view, place.start));
     let mut anchors: Vec<Anchor> = first.collect();
     anchors.extend(&sweep.anchors);
     anchors.sort_unstable();
