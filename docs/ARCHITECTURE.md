@@ -109,15 +109,20 @@ other: the `argos` program joins them.
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
    [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
    in `manifest.json` ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
-   Small ones are not written, but for the thumbnail of a photograph that did
-   not come back whole, which can be all that shows it. A balance there says
-   what every byte of the disk is. The JPEG data in it that belongs to nothing
-   is what can be left of pictures that did not come back. An inventory lists
-   which ones these are, by the folder they were in: file systems name far more
-   files than they left the bytes of
-   ([output.rs](../crates/argos_engine/src/pipeline/output.rs)). It also
-   says which file a picture without a name probably was: the one of its size
-   that was written when the camera took it. The volumes that were found are
+   What fits in memory is written from the bytes that were hashed. The rest is
+   read twice, and the scan ends when the disk gives other bytes the second time.
+   A scan that was cancelled still writes what it found, until it is cancelled
+   again. Small ones are not written, but for the thumbnail of a photograph that
+   did not come back whole, which can be all that shows it. A balance there says
+   what every byte of the disk is. The JPEG data in it that belongs to nothing is
+   what can be left of pictures that did not come back. An inventory lists which
+   ones these are, by the folder they were in: file systems name far more files
+   than they left the bytes of
+   ([output.rs](../crates/argos_engine/src/pipeline/output.rs)). A name and a
+   size are one file there, whatever the folder. It also says which file a
+   picture without a name probably was: the one of its size that was written when
+   the camera took it. The clock of the camera may be that of any time zone, and
+   a picture that states no date gets no name. The volumes that were found are
    there with the days they were formatted, as far as they say it, which is the
    history of the disk.
 
@@ -203,6 +208,7 @@ photograph is left, the tables are those of T.81, annexes K.1 and K.3.
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
 | A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
+| A label hides nothing and decides nothing | a picture is labelled after it was written, and `argos/tests/cli.rs` compares a scan with labels and previews to one without |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
 | It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |

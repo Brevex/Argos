@@ -1,28 +1,3 @@
-//! Merging, hashing and writing what the stages found.
-//!
-//! An artifact that fits in memory is read once, so the bytes stored are the
-//! bytes hashed. One that does not fit is read twice, and the second read must
-//! repeat the first, or the scan ends with [`ScanError::UnstableMedium`].
-//!
-//! The header of a photograph shows it small. When the photograph did not come back whole,
-//! that picture can be all that shows it. So it is written whatever its own size.
-//!
-//! Once it is known which bytes came back, those that were swept are balanced:
-//! what looks like the data of a JPEG and belongs to nothing is what a scan can
-//! have missed.
-//!
-//! A thread of its own works out what describes an artifact, its preview and
-//! its label, from bytes the sink has already taken. They come back as an
-//! [`Annotation`], and no decision here reads one (`A-TRIAGE-NOT-VERDICT`).
-//!
-//! What pictures and films were on the medium, and which of them did not come
-//! back.
-//!
-//! File systems remember far more files than they left the bytes of. A name, a
-//! size and a date say what is worth looking for elsewhere, and that a medium
-//! which gave nothing back had something. They also say which file an image was
-//! that came back without a name.
-
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
@@ -50,16 +25,8 @@ use crate::manifest::{Balance, Ceiling, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
 use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
 
-/// Largest capacity the read buffer keeps between findings. Most artifacts are
-/// small, and one large one must not hold its memory for the rest of the run
-/// (`M-SHRINK-TO-FIT`).
 const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-
-/// Bytes of a photograph that say when it was taken and with what. The EXIF is its first
-/// segment, or the one behind that of JFIF, and none is longer than 64 KiB.
 const MAX_HEADER_BYTES: u64 = 2 * 64 * 1024;
-
-/// Bytes read per step when hashing an artifact too large to hold.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 impl<V: Read + Seek + Send> Scan<'_, V> {
@@ -596,49 +563,27 @@ fn mean_color(image: &PixelImage, columns: &Range<usize>, rows: &Range<usize>) -
     sums.map(|sum| u8::try_from(sum / count).unwrap_or(u8::MAX))
 }
 
-/// Most files that are noted, and most of those that are there today
-/// (`A-BOUNDED-ALLOC`). A disk that was in use for years has had fewer pictures.
 const MAX_NOTED_FILES: usize = 1 << 20;
-
-/// Steps between the times that the clock of FAT can state, in seconds. It drops
-/// what is less, so a file can seem a little older than its picture.
 const FAT_CLOCK_STEP_SECONDS: i64 = 2;
-
-/// Longest that a camera takes from a picture to the end of its file, in seconds.
-/// The last of a burst waits for all others to be written.
 const MAX_WRITE_DELAY_SECONDS: i64 = 60;
-
-/// What the clocks of two places differ by is a whole number of these, in
-/// seconds, and it is no more than fourteen hours.
 const TIME_ZONE_STEP_SECONDS: i64 = 15 * 60;
 const MAX_TIME_ZONE_SECONDS: i64 = 14 * 60 * 60;
 
-/// The pictures and films that file systems say were on the medium.
-///
-/// A name and a size are one file here, whatever the folder: several places tell
-/// of the same one, and people keep a photograph in several folders.
 #[derive(Default)]
 pub(super) struct Inventory {
     files: BTreeMap<FileKey, NotedFile>,
-    /// Those that a volume of today has.
     current: HashSet<FileKey>,
-    /// Whether there were more than there is room for.
     pub(super) is_full: bool,
 }
 
-/// What tells one file from the next: its size, and its name in lower case. Those
-/// of one size are side by side.
 type FileKey = (u64, Box<str>);
 
-/// A file that was there.
 struct NotedFile {
     file: LostFile,
-    /// Whether some finding is of it.
     is_recovered: bool,
 }
 
 impl Inventory {
-    /// What an earlier run had not found, for a search that goes on from it.
     pub(super) fn from_lost_files(lost: &[LostFile]) -> Self {
         let mut inventory = Self::default();
         for file in lost {
@@ -647,8 +592,6 @@ impl Inventory {
         inventory
     }
 
-    /// Notes that a volume of today has `file`. Then it is not lost, wherever else
-    /// it was.
     pub(super) fn note_current(&mut self, file: &KnownFile) {
         let Some((_, key)) = media_name_and_key(file) else {
             return;
@@ -660,8 +603,6 @@ impl Inventory {
         }
     }
 
-    /// Notes that `file` was there, unless it was no picture and no film, or had
-    /// no content.
     pub(super) fn note(&mut self, file: &KnownFile) {
         let Some((name, key)) = media_name_and_key(file) else {
             return;
@@ -695,7 +636,6 @@ impl Inventory {
         }
     }
 
-    /// Strikes off the file that `finding` is.
     pub(super) fn mark_recovered(&mut self, finding: &Finding) {
         if let (Some(name), Some(size)) = (finding.name.as_deref(), finding.declared_size)
             && let Some(noted) = self.files.get_mut(&file_key(name, size))
@@ -704,13 +644,6 @@ impl Inventory {
         }
     }
 
-    /// The file that `finding` probably is, when it has no name and its bytes say
-    /// how long that was. It is then struck off, under every name it had.
-    ///
-    /// It has the same size, to the byte, and it was last written when
-    /// the image says that it was taken or changed, by the clock of some place. An
-    /// image that states no date gets no name, because the size alone would be too
-    /// little on a disk with thousands of both.
     pub(super) fn find_probable_file(
         &mut self,
         finding: &Finding,
@@ -749,8 +682,6 @@ impl Inventory {
         best.cloned()
     }
 
-    /// What is left, folder by folder. Those of which no folder is known come
-    /// last.
     pub(super) fn into_lost_files(self) -> Vec<LostFile> {
         let mut lost: Vec<LostFile> = self
             .files
@@ -763,9 +694,6 @@ impl Inventory {
     }
 }
 
-/// Whether a file last written at `written` can be of a picture that was taken, or
-/// changed, at `time`. That is in seconds from 1970 by the clock of the camera,
-/// which may be in any time zone.
 fn matches_capture_time(written: SystemTime, time: i64) -> bool {
     let after = unix_seconds(written).saturating_sub(time);
     let within = -MAX_TIME_ZONE_SECONDS - FAT_CLOCK_STEP_SECONDS
@@ -775,13 +703,9 @@ fn matches_capture_time(written: SystemTime, time: i64) -> bool {
             <= FAT_CLOCK_STEP_SECONDS + MAX_WRITE_DELAY_SECONDS
 }
 
-/// The seconds from 1970 to a moment stated as `YYYY:MM:DD HH:MM:SS`, by the clock
-/// that states it. `None` for anything else, and for a date before 1970.
 fn parse_calendar_seconds(text: &str) -> Option<i64> {
-    // Some cameras have a blank where others have a zero.
     let parts = text.split(|letter: char| !letter.is_ascii_digit());
     let mut parts = parts.filter(|part| !part.is_empty());
-    // In sixteen bits nothing below can overflow (`A-UNTRUSTED-ONDISK`).
     let mut next = || parts.next()?.parse::<u16>().ok();
     let days = days_since_epoch(next()?, next()?, next()?)?;
     let [hours, minutes, seconds] = [next()?, next()?, next()?].map(i64::from);
@@ -789,28 +713,20 @@ fn parse_calendar_seconds(text: &str) -> Option<i64> {
     Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
 }
 
-/// The name and the key of `file`, when it is a picture or a film with any
-/// content.
 fn media_name_and_key(file: &KnownFile) -> Option<(&str, FileKey)> {
     let name = file.name.as_deref().filter(|name| is_media_name(name))?;
     (file.size > 0).then(|| (name, file_key(name, file.size)))
 }
 
-/// Windows does not tell letters by their case, and an old copy of a name can have
-/// others.
 fn file_key(name: &str, size: u64) -> FileKey {
     (size, name.to_lowercase().into_boxed_str())
 }
 
-/// Where a file stands in a list of all.
 fn listing_order(file: &LostFile) -> (bool, Option<&str>, &str, u64) {
     let folder = file.folder.as_deref();
     (folder.is_none(), folder, &file.name, file.size)
 }
 
-/// Of what is known of one file, the greatest says most: a path from the root,
-/// then the longest, then one with times. The rest only makes two runs choose the
-/// same.
 fn informativeness(file: &LostFile) -> (bool, usize, &str, Timestamps, Option<u64>, &str) {
     let folder = file.folder.as_deref().unwrap_or_default();
     (
@@ -843,7 +759,6 @@ mod tests {
 
     #[test]
     fn a_preview_never_enlarges_a_small_image() {
-        // More pixels than the artifact has would say something false about it.
         assert_eq!(preview_size(32, 32), Some((32, 32)));
         assert_eq!(
             preview_size(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE),
@@ -855,7 +770,6 @@ mod tests {
     fn a_large_image_keeps_its_aspect_ratio() {
         assert_eq!(preview_size(4000, 3000), Some((256, 192)));
         assert_eq!(preview_size(3000, 4000), Some((192, 256)));
-        // An extreme panorama still has a visible edge rather than none.
         let (width, height) = preview_size(100_000, 10).expect("a panorama has pixels");
         assert_eq!(width, MAX_PREVIEW_EDGE);
         assert!(height >= 1, "an edge must not round away to nothing");
@@ -887,7 +801,6 @@ mod tests {
         assert_ne!(clear, black);
     }
 
-    /// 2008-07-12 15:33:20 in UTC.
     const WRITTEN: Duration = Duration::from_secs(1_215_876_800);
 
     fn file(name: &str, size: u64) -> KnownFile {
@@ -902,7 +815,6 @@ mod tests {
         }
     }
 
-    /// One that was last written at that time.
     fn written(name: &str, size: u64) -> KnownFile {
         let modified = Some(UNIX_EPOCH + WRITTEN);
         KnownFile {
@@ -914,7 +826,6 @@ mod tests {
         }
     }
 
-    /// A whole JPEG of 900 bytes of which nothing else is known.
     fn image() -> Finding {
         let extent = ByteRange::new(ByteOffset::new(4096), 900);
         let confidence = Confidence::ContiguousCarve;
@@ -937,24 +848,18 @@ mod tests {
     fn an_image_is_the_file_written_when_it_was_taken_by_the_clock_of_some_place() {
         for (text, is_its) in [
             ("2008:07:12 15:33:20", true),
-            // The clock of FAT leaves out one second in two.
             ("2008:07:12 15:33:22", true),
             ("2008:07:12 15:33:23", false),
-            // The end of a burst.
             ("2008:07:12 15:32:20", true),
             ("2008:07:12 15:32:19", false),
-            // Three hours behind, as in São Paulo, and then not quite.
             ("2008:07:12 12:33:15", true),
             ("2008:07:12 12:40:15", false),
-            // Nepal is five hours and three quarters ahead.
             ("2008:07:12 21:18:15", true),
-            // No place is farther ahead than fourteen hours.
             ("2008:07:13 05:33:22", true),
             ("2008:07:13 05:48:20", false),
             ("2008:07:12 01:32:20", true),
             ("2008:07:12 01:18:20", false),
             ("2007:07:12 15:33:20", false),
-            // Not every program knows how a date is stated.
             ("2008-07-12T15:33:20Z", true),
             ("2008: 7:12 15:33:20", true),
             ("2008:07:12 15:33", false),
@@ -1015,7 +920,6 @@ mod tests {
                 "beach.jpg",
                 false,
             ),
-            // The record of a file that lost its name still has its times.
             (
                 "with times of its own",
                 Finding {
@@ -1044,7 +948,6 @@ mod tests {
         }
     }
 
-    /// Its file has the bytes that are gone as well, and lay in one piece.
     #[test]
     fn a_photograph_with_a_gap_is_as_long_as_its_file() {
         for (case, end, declared_size, is_its) in [
@@ -1101,7 +1004,6 @@ mod tests {
             ..file("another.jpg", 900)
         });
 
-        // And again, for one with the same date and other bytes.
         for _ in 0..2 {
             let file = inventory.find_probable_file(&image(), &taken("2008:07:12 12:33:15"));
             let file = file.expect("one of them");
