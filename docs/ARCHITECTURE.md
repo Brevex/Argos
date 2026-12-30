@@ -33,7 +33,9 @@ other: the `argos` program joins them.
    of themselves and never by where they lie, because a quick format writes over
    the beginning of a volume and leaves the rest. The workers also note
    where it is blank and where it holds the data of a JPEG
-   ([carve.rs](../crates/argos_engine/src/carve.rs)).
+   ([carve.rs](../crates/argos_engine/src/carve.rs)). What does not read is
+   narrowed down to the blocks of 4 KiB that fail, in growing steps: a thousand
+   of them in a row cost eleven failed reads.
 3. **File systems.** Each volume is asked for the files that are gone
    ([fs/](../crates/argos_engine/src/fs)). Of one of today these are the files
    it has deleted. Of one that a format took the place of, they are all it had.
@@ -50,7 +52,8 @@ other: the `argos` program joins them.
    last one. Of some volumes only
    folders or the records of files are left, and nothing that says where they
    began. Once the length of every image is known, the files that have these
-   lengths say it
+   lengths say it, when more of them agree than chance would bring together on
+   one medium in a thousand
    ([filesystem.rs](../crates/argos_engine/src/pipeline/filesystem.rs)).
 5. **Reassembly.** The JPEG data that nothing has is read once, and what every
    place of it shows is kept in memory, without the quantizers. So one reading
@@ -89,7 +92,9 @@ other: the `argos` program joins them.
    others when these are torn. The chunks of a PNG prove their joins by checksum
    ([png.rs](../crates/argos_engine/src/carve/png.rs)).
 6. **Report.** Findings of the same bytes become one: the one with a name, or
-   else the one with the best evidence. Each is read again, hashed, labelled
+   else the one with the best evidence. Each ends before the first byte that did
+   not read, and one that lies inside another at least as strong is left out.
+   Then each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
    [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
    in `manifest.json` ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
