@@ -3323,7 +3323,7 @@ impl BtrfsVolume {
         put(&mut block, 80, &self.generation.to_le_bytes());
         put(&mut block, 88, &tree.to_le_bytes());
         block.extend(content);
-        let sum = crate::fs::btrfs::crc32c(&block[32..]);
+        let sum = crc32c::crc32c(&block[32..]);
         put(&mut block, 0, &sum.to_le_bytes());
         for &copy in &chunk.copies {
             put(&mut self.bytes, copy + skip, &block);
@@ -3508,6 +3508,6 @@ pub fn btrfs_reseal(image: &mut [u8], at: usize) {
     } else {
         BTRFS_NODE
     };
-    let sum = crate::fs::btrfs::crc32c(&image[at + 32..at + len]);
+    let sum = crc32c::crc32c(&image[at + 32..at + len]);
     put(image, at, &sum.to_le_bytes());
 }

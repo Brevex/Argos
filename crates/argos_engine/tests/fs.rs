@@ -28,13 +28,14 @@ use argos_engine::fixture::volumes::{
     with_u16_le, with_u32_le, zero_filled,
 };
 use argos_engine::fs::apfs::Apfs;
-use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
+use argos_engine::fs::btrfs::{Btrfs, TreeBlock};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Fat, LayoutClue};
 use argos_engine::fs::ntfs::{self, FileRecord, FileReference, FolderCatalog, Ntfs};
 use argos_engine::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
 };
+use crc32c::crc32c;
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {

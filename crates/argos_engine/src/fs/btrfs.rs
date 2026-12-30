@@ -34,6 +34,8 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crc32c::crc32c;
+
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
     MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume, array,
@@ -146,48 +148,6 @@ const ROOT_DIRECTORY: u64 = 256;
 
 /// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
-
-/// Tables for CRC-32C, the Castagnoli polynomial. `crc32fast` computes the other
-/// CRC-32, the one GPT uses. Each table is for a byte with one more byte behind
-/// it than the last, so that eight are taken at once.
-static CRC32C_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0_u32; 256]; 8];
-    let mut byte = 0_u32;
-    while byte < 256 {
-        let mut value = byte;
-        let mut bit = 1;
-        while bit <= 64 {
-            value = if value & 1 == 0 {
-                value >> 1
-            } else {
-                (value >> 1) ^ 0x82F6_3B78
-            };
-            if bit % 8 == 0 {
-                tables[bit / 8 - 1][byte as usize] = value;
-            }
-            bit += 1;
-        }
-        byte += 1;
-    }
-    tables
-};
-
-/// The checksum every btrfs block carries of what follows it.
-#[must_use]
-pub fn crc32c(body: &[u8]) -> u32 {
-    let (words, rest) = body.as_chunks::<8>();
-    let crc = words.iter().fold(u32::MAX, |crc, word| {
-        let word = u64::from_le_bytes(*word) ^ u64::from(crc);
-        let tables = CRC32C_TABLES.iter().rev();
-        tables
-            .zip(word.to_le_bytes())
-            .fold(0, |crc, (table, byte)| crc ^ table[usize::from(byte)])
-    });
-    !rest.iter().fold(crc, |crc, &byte| {
-        let [low, ..] = crc.to_le_bytes();
-        CRC32C_TABLES[0][usize::from(low ^ byte)] ^ (crc >> 8)
-    })
-}
 
 /// Bytes of the tree blocks of the volume that `blocks` are of: as many as the
 /// checksum of one of them is for.

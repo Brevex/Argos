@@ -11,6 +11,7 @@ license.workspace = true
 test-util = []
 
 [dependencies]
+crc32c.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
 jpeg-encoder.workspace = true
