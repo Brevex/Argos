@@ -36,10 +36,10 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 
 use crate::disks::{
-    self, DeviceInfo, MountPoint, Mounted, NodeKind, Overlap, canonical, is_own_share, node_kind,
-    windows_drive, windows_drive_index, windows_mount_point,
+    self, BackedMount, DeviceInfo, MountPoint, NodeKind, Overlap, canonical_node,
+    is_loopback_share, node_kind, windows_drive_index, windows_drive_path, windows_mount_point,
 };
-use crate::{Buffer, DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{AlignedBuffer, DeviceClass, Geometry, SectorSize, TrimState};
 
 /// A physical drive opened `GENERIC_READ`, past the system's cache
 /// (`FILE_FLAG_NO_BUFFERING`, as `O_DIRECT` on Linux). A sweep of a whole disk
@@ -52,7 +52,7 @@ pub(crate) struct Disk {
     pub(crate) class: DeviceClass,
     pub(crate) trim: TrimState,
     /// Where reads land, since unbuffered ones need memory aligned to a sector.
-    buffer: Buffer,
+    buffer: AlignedBuffer,
 }
 
 impl Disk {
@@ -79,7 +79,7 @@ impl Disk {
             class: DeviceClass::from_rotational(seek_penalty(&file)),
             trim: TrimState::from_flag(trim_enabled(&file)),
             file,
-            buffer: Buffer::default(),
+            buffer: AlignedBuffer::default(),
         })
     }
 
@@ -298,7 +298,7 @@ const VOLUME_NAME_UNITS: u32 = MAX_PATH;
 
 pub(crate) fn list() -> Vec<DeviceInfo> {
     (0..MAX_PHYSICAL_DRIVE)
-        .map(windows_drive)
+        .map(windows_drive_path)
         .filter(|path| query_handle(path).is_some())
         .map(|path| DeviceInfo {
             path,
@@ -316,7 +316,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 
 /// Each place a volume is mounted, which is on the drives of the volume. A drive
 /// letter opens the volume as well.
-pub(crate) fn mounted() -> Vec<Mounted> {
+pub(crate) fn list_mounts() -> Vec<BackedMount> {
     let mut found = Vec::new();
     for volume in read_volumes() {
         let letters = volume.mount_points.iter();
@@ -324,10 +324,10 @@ pub(crate) fn mounted() -> Vec<Mounted> {
         let devices: BTreeSet<PathBuf> = drives(&volume.disks)
             .into_iter()
             .chain(letters.map(PathBuf::from))
-            .map(|path| canonical(&path))
+            .map(|path| canonical_node(&path))
             .collect();
-        found.extend(volume.mount_points.iter().map(|target| Mounted {
-            devices: devices.clone(),
+        found.extend(volume.mount_points.iter().map(|target| BackedMount {
+            backing_devices: devices.clone(),
             point: MountPoint {
                 source: PathBuf::from(&volume.name),
                 target: PathBuf::from(target),
@@ -345,7 +345,7 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
     };
     let out = out.to_string_lossy();
     let (destination, complete) = if let Some(share) = out.strip_prefix(r"\\?\UNC\") {
-        (Vec::new(), !is_own_share(share))
+        (Vec::new(), !is_loopback_share(share))
     } else {
         let volumes = read_volumes();
         let points = volumes.iter().flat_map(|volume| &volume.mount_points);
@@ -362,18 +362,21 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
         let complete = !disks.is_empty() && !disks.iter().any(|index| is_image(*index));
         (disks, complete)
     };
-    Overlap::between(&drives(&medium), &drives(&destination), complete)
+    Overlap::compare(&drives(&medium), &drives(&destination), complete)
 }
 
 /// The paths that open the drives numbered `indices`.
 fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
-    indices.iter().map(|index| windows_drive(*index)).collect()
+    indices
+        .iter()
+        .map(|index| windows_drive_path(*index))
+        .collect()
 }
 
 /// Whether drive `index` is an image file attached as one. Its file is on
 /// another drive, and this request does not say which.
 fn is_image(index: u32) -> bool {
-    let Some(handle) = query_handle(&windows_drive(index)) else {
+    let Some(handle) = query_handle(&windows_drive_path(index)) else {
         return false;
     };
     let mut reply = [0_u8; size_of::<STORAGE_DEVICE_DESCRIPTOR>()];

@@ -12,8 +12,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::disks::{DeviceInfo, MountPoint, Mounted, Overlap, is_own_share, node_kind};
-use crate::{Buffer, DeviceClass, Geometry, SectorSize, TrimState};
+use crate::disks::{BackedMount, DeviceInfo, MountPoint, Overlap, is_loopback_share, node_kind};
+use crate::{AlignedBuffer, DeviceClass, Geometry, SectorSize, TrimState};
 
 /// Asks for the size of a device in bytes, a `u64`: `_IOR(0x12, 114, size_t)`.
 /// The code holds the width of `size_t`, hence one for each.
@@ -37,7 +37,7 @@ pub(crate) struct Disk {
     pub(crate) trim: TrimState,
     /// Where reads that bypass the page cache land, since they need memory
     /// aligned to a sector. `None` when the kernel only reads through the cache.
-    direct: Option<Buffer>,
+    direct: Option<AlignedBuffer>,
 }
 
 impl Disk {
@@ -45,7 +45,7 @@ impl Disk {
         let open = |flags| File::options().read(true).custom_flags(flags).open(path);
         let (file, direct) = match open(libc::O_DIRECT) {
             Err(error) if error.raw_os_error() == Some(libc::EINVAL) => (open(0)?, None),
-            opened => (opened?, Some(Buffer::default())),
+            opened => (opened?, Some(AlignedBuffer::default())),
         };
         if !file.metadata()?.file_type().is_block_device() {
             return Err(io::Error::new(
@@ -333,7 +333,7 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
     Kernel::running(&table).overlap(source, out)
 }
 
-pub(crate) fn mounted() -> Vec<Mounted> {
+pub(crate) fn list_mounts() -> Vec<BackedMount> {
     let table = fs::read_to_string(MOUNT_TABLE).unwrap_or_default();
     Kernel::running(&table).mounted()
 }
@@ -413,7 +413,7 @@ impl<'a> Kernel<'a> {
         // A disk nothing holds is not one of those a filesystem keeps to
         // itself, whichever those are.
         let held = destination.held && !medium.disks.iter().all(|disk| (self.is_unheld)(disk));
-        Overlap::between(
+        Overlap::compare(
             &medium.disks,
             &destination.disks,
             !medium.hidden && !destination.hidden && !held,
@@ -422,14 +422,14 @@ impl<'a> Kernel<'a> {
 
     /// The entries of the mount table whose source is a device. Any other is on
     /// no medium, or on what another entry has mounted.
-    fn mounted(&self) -> Vec<Mounted> {
+    fn mounted(&self) -> Vec<BackedMount> {
         mounts(self.table)
             .filter(|mount| Path::new(&mount.source).starts_with(self.dev))
             .map(|mount| {
                 let mut left = Vec::new();
                 self.filesystem(&mount, &mut left, &mut Found::default());
-                Mounted {
-                    devices: self.follow(left, false).passed,
+                BackedMount {
+                    backing_devices: self.follow(left, false).passed,
                     point: MountPoint {
                         source: PathBuf::from(mount.source),
                         target: PathBuf::from(mount.target),
@@ -500,7 +500,7 @@ impl<'a> Kernel<'a> {
     /// One mounted filesystem: the devices or the directory it is on.
     fn filesystem(&self, mount: &Mount<'_>, left: &mut Vec<Place>, found: &mut Found) {
         if OFF_DISK.contains(&mount.kind) {
-            found.hidden |= is_own_share(&mount.source);
+            found.hidden |= is_loopback_share(&mount.source);
             return;
         }
         // Most are on one device, and carry its number.
@@ -595,7 +595,7 @@ mod tests {
     use std::slice;
 
     use super::{Kernel, class_and_trim, mount_of, mounts};
-    use crate::disks::{Overlap, mounts_on};
+    use crate::disks::{Overlap, mounts_backed_by};
     use crate::{DeviceClass, TrimState};
 
     #[test]
@@ -802,14 +802,14 @@ nothing that a table has
 
         /// Where the things are mounted that are stored on `device`.
         fn mounts(&self, device: &str) -> Vec<PathBuf> {
-            self.ask(|kernel| mounts_on(Path::new(&self.node(device)), &kernel.mounted()))
+            self.ask(|kernel| mounts_backed_by(Path::new(&self.node(device)), &kernel.mounted()))
                 .into_iter()
                 .map(|mount| mount.target)
                 .collect()
         }
 
         fn shared(&self, disk: &str) -> Overlap {
-            Overlap::Shared(PathBuf::from(self.node(disk)))
+            Overlap::SharedDisk(PathBuf::from(self.node(disk)))
         }
     }
 
@@ -828,7 +828,7 @@ nothing that a table has
         assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
         // Another partition of the disk is still the disk.
         assert_eq!(machine.overlap("sda1", &out), machine.shared("sda"));
-        assert_eq!(machine.overlap("sdb", &out), Overlap::Apart);
+        assert_eq!(machine.overlap("sdb", &out), Overlap::Separate);
 
         for (device, mounts) in [("sda", 1), ("sda2", 1), ("sda1", 0), ("sdb", 0)] {
             assert_eq!(
@@ -861,7 +861,7 @@ nothing that a table has
             .number("sdb", "8:16");
         machine.mount("8:0", "ext4", "/dev/sda", "mnt", "rw");
         let out = machine.mount("8:16", "ext4", "/dev/sdb", "mnt", "rw");
-        assert_eq!(machine.overlap("sda", &out), Overlap::Apart);
+        assert_eq!(machine.overlap("sda", &out), Overlap::Separate);
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
     }
 
@@ -881,7 +881,7 @@ nothing that a table has
         let out = machine.mount("0:38", "btrfs", &source, "home", "rw,subvol=/home");
         assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
-        assert_eq!(machine.overlap("sdc", &out), Overlap::Apart);
+        assert_eq!(machine.overlap("sdc", &out), Overlap::Separate);
 
         let it = slice::from_ref(&out);
         for (device, mounts) in [
@@ -915,7 +915,7 @@ nothing that a table has
         let volume = machine.node("mapper/vg-home");
         let home = machine.mount("253:1", "ext4", &volume, "home", "rw");
         assert_eq!(machine.overlap("nvme0n1", &home), machine.shared("nvme0n1"));
-        assert_eq!(machine.overlap("sda", &home), Overlap::Apart);
+        assert_eq!(machine.overlap("sda", &home), Overlap::Separate);
 
         // The same through a btrfs, which is found by the name of its source.
         machine.btrfs("0002", &["dm-0"]);
@@ -969,9 +969,9 @@ nothing that a table has
 
         assert_eq!(machine.overlap("sda", &inside), machine.shared("sda"));
         assert_eq!(machine.overlap("loop0", &inside), machine.shared("loop0"));
-        assert_eq!(machine.overlap("sdb", &inside), Overlap::Apart);
+        assert_eq!(machine.overlap("sdb", &inside), Overlap::Separate);
         // Scanning an attached image beside its file is scanning the file.
-        assert_eq!(machine.overlap("loop0", &home), Overlap::Apart);
+        assert_eq!(machine.overlap("loop0", &home), Overlap::Separate);
         assert_eq!(machine.mounts("loop0"), [inside]);
         assert_eq!(machine.mounts("sda"), [home]);
     }
@@ -982,10 +982,10 @@ nothing that a table has
         let mut machine = Machine::new();
         machine.disk("sda");
         for (kind, source, expected) in [
-            ("tmpfs", "tmpfs", Overlap::Apart),
-            ("nfs4", "nas:/export", Overlap::Apart),
-            ("cifs", "//nas/photos", Overlap::Apart),
-            ("fuse.sshfs", "me@nas:/home/me", Overlap::Apart),
+            ("tmpfs", "tmpfs", Overlap::Separate),
+            ("nfs4", "nas:/export", Overlap::Separate),
+            ("cifs", "//nas/photos", Overlap::Separate),
+            ("fuse.sshfs", "me@nas:/home/me", Overlap::Separate),
             // A share of this machine is on one of its disks.
             ("nfs4", "localhost:/export", Overlap::Unknown),
         ] {
@@ -1011,7 +1011,7 @@ nothing that a table has
         let encrypted = machine.mount("0:61", "ecryptfs", &upper, "private", "rw");
         for out in [overlaid, encrypted] {
             assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
-            assert_eq!(machine.overlap("sdb", &out), Overlap::Apart);
+            assert_eq!(machine.overlap("sdb", &out), Overlap::Separate);
         }
         // The disk is mounted once, whatever goes through that.
         assert_eq!(machine.mounts("sda"), [below]);
@@ -1030,7 +1030,7 @@ nothing that a table has
             machine.held = true;
             assert_eq!(machine.overlap("sda", &out), Overlap::Unknown, "{kind}");
             machine.held = false;
-            assert_eq!(machine.overlap("sda", &out), Overlap::Apart, "{kind}");
+            assert_eq!(machine.overlap("sda", &out), Overlap::Separate, "{kind}");
         }
     }
 

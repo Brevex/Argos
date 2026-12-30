@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use argos_device::acquire::{Map, Passes, Progress, State, Step};
+use argos_device::acquire::{CopyMap, CopyPasses, CopyProgress, CopyStep, RegionState};
 use argos_device::disks::{self, Overlap};
 use argos_device::{DeviceClass, Geometry, Lba, SectorRange, SectorSize, Source};
 
@@ -66,7 +66,8 @@ fn a_run_of_sectors_is_located_only_when_all_of_it_is_on_the_medium() {
     assert_eq!(geometry.sector_count(), 10);
     assert_eq!(geometry.capacity_bytes(), 10 * 4096);
 
-    let locate = |start, sectors| geometry.locate(SectorRange::new(Lba::new(start), sectors));
+    let locate =
+        |start, sectors| geometry.byte_offset_of(SectorRange::new(Lba::new(start), sectors));
     assert_eq!(locate(3, 1), Some(3 * 4096));
     assert_eq!(locate(3, 7), Some(3 * 4096));
     assert_eq!(locate(3, 8), None);
@@ -251,25 +252,25 @@ fn blank(data: &[u8]) -> Cursor<Vec<u8>> {
 }
 
 /// The passes of a copy of `disk` that begins.
-fn begin(disk: Source, retries: u32) -> Passes {
+fn begin(disk: Source, retries: u32) -> CopyPasses {
     let size = disk.geometry().capacity_bytes();
-    Passes::new(disk, Map::new(size), retries)
+    CopyPasses::new(disk, CopyMap::new(size), retries)
 }
 
 /// Goes on with a copy until nothing is left to try, or its medium is gone.
 ///
 /// On the way no pass may go back, or go over more than it has to.
-fn finish(passes: &mut Passes, image: &mut Cursor<Vec<u8>>) -> Step {
+fn finish(passes: &mut CopyPasses, image: &mut Cursor<Vec<u8>>) -> CopyStep {
     let mut last = None;
     loop {
         let progress = match passes.step(image).expect("memory") {
-            Step::Tried(progress) => progress,
+            CopyStep::Attempted(progress) => progress,
             end => return end,
         };
         let (kind, done, total) = match progress {
-            Progress::Swept { done, total } => (0, done, total),
-            Progress::Refined { done, total } => (1, done, total),
-            Progress::Retried { done, total } => (2, done, total),
+            CopyProgress::Swept { done, total } => (0, done, total),
+            CopyProgress::Refined { done, total } => (1, done, total),
+            CopyProgress::Retried { done, total } => (2, done, total),
         };
         assert!(done <= total, "{progress:?}");
         if let Some((kind_before, done_before, total_before)) = last {
@@ -283,7 +284,7 @@ fn finish(passes: &mut Passes, image: &mut Cursor<Vec<u8>>) -> Step {
 
 /// Checks that `map` has as bad the sectors `bad` and as read all others, and that `image`
 /// holds what `data` has there, and zeros in the place of what is bad.
-fn assert_copied(map: &Map, image: &[u8], data: &[u8], bad: &BTreeSet<u64>) {
+fn assert_copied(map: &CopyMap, image: &[u8], data: &[u8], bad: &BTreeSet<u64>) {
     assert_eq!(map.size(), data.len() as u64);
     let held = image;
     for (run, state) in map.runs() {
@@ -291,11 +292,11 @@ fn assert_copied(map: &Map, image: &[u8], data: &[u8], bad: &BTreeSet<u64>) {
         let count = bad.range(sectors.clone()).count() as u64;
         let (from, to) = (offset(run.start), offset(run.end));
         match state {
-            State::Read => {
+            RegionState::Read => {
                 assert_eq!(count, 0, "nothing of {sectors:?} was read");
                 assert!(held[from..to] == data[from..to], "{sectors:?} differ");
             }
-            State::Bad => {
+            RegionState::Bad => {
                 assert_eq!(
                     count,
                     sectors.end - sectors.start,
@@ -333,12 +334,12 @@ fn a_healthy_medium_is_copied_whole_in_large_steps() {
     let (disk, reads) = watched(&data, |_| false);
     let mut passes = begin(disk, 3);
     let mut image = blank(&data);
-    assert_eq!(finish(&mut passes, &mut image), Step::Over);
-    assert_eq!(passes.step(&mut image).expect("memory"), Step::Over);
+    assert_eq!(finish(&mut passes, &mut image), CopyStep::Finished);
+    assert_eq!(passes.step(&mut image).expect("memory"), CopyStep::Finished);
 
     assert_copied(passes.map(), image.get_ref(), &data, &BTreeSet::new());
     assert_eq!(passes.map().runs().count(), 1);
-    assert_eq!(passes.map().left(), 0);
+    assert_eq!(passes.map().unresolved_bytes(), 0);
     assert_eq!(reads.lock().expect("no reader panics").len(), 3);
 }
 
@@ -360,7 +361,11 @@ fn a_copy_has_every_sector_that_reads_and_names_every_one_that_does_not() {
         }
         let mut passes = begin(disk(&data, &bad), u32::from(round % 3 == 0));
         let mut image = blank(&data);
-        assert_eq!(finish(&mut passes, &mut image), Step::Over, "round {round}");
+        assert_eq!(
+            finish(&mut passes, &mut image),
+            CopyStep::Finished,
+            "round {round}"
+        );
         assert_copied(passes.map(), image.get_ref(), &data, &bad);
     }
 }
@@ -378,9 +383,9 @@ fn all_that_reads_is_read_before_a_dead_stretch_is_searched() {
     let (disk, reads) = watched(&data, move |bytes| covers(&refused, bytes));
     let mut passes = begin(disk, 3);
     let mut image = blank(&data);
-    while passes.map().bytes(State::Read) < healthy {
+    while passes.map().bytes_in(RegionState::Read) < healthy {
         let step = passes.step(&mut image).expect("memory");
-        assert!(matches!(step, Step::Tried(_)), "{step:?}");
+        assert!(matches!(step, CopyStep::Attempted(_)), "{step:?}");
     }
     let failed = reads
         .lock()
@@ -401,14 +406,14 @@ fn a_copy_goes_on_from_its_map_and_reads_nothing_twice() {
         .into_iter()
         .chain(4_100..4_400)
         .collect();
-    let mut map = Map::new(data.len() as u64);
+    let mut map = CopyMap::new(data.len() as u64);
     let mut image = blank(&data);
     let mut read = BTreeSet::new();
     loop {
         // Every copy ends after one step, and leaves nothing but the text of its map.
         let refused = bad.clone();
         let (disk, reads) = watched(&data, move |bytes| covers(&refused, bytes));
-        let mut passes = Passes::new(disk, map, 0);
+        let mut passes = CopyPasses::new(disk, map, 0);
         let step = passes.step(&mut image).expect("memory");
         map = passes
             .map()
@@ -423,7 +428,7 @@ fn a_copy_goes_on_from_its_map_and_reads_nothing_twice() {
                 "{bytes:?}"
             );
         }
-        if step == Step::Over {
+        if step == CopyStep::Finished {
             break;
         }
     }
@@ -445,7 +450,7 @@ fn a_bad_sector_is_tried_as_often_as_asked_for_and_every_time_from_the_other_sid
     });
     let mut passes = begin(disk, 3);
     let mut image = blank(&data);
-    assert_eq!(finish(&mut passes, &mut image), Step::Over);
+    assert_eq!(finish(&mut passes, &mut image), CopyStep::Finished);
     assert_copied(
         passes.map(),
         image.get_ref(),
@@ -473,18 +478,21 @@ fn a_medium_that_drops_out_says_nothing_about_what_it_did_not_give() {
     });
     let mut passes = begin(disk, 3);
     let mut image = blank(&data);
-    assert_eq!(finish(&mut passes, &mut image), Step::Lost);
+    assert_eq!(finish(&mut passes, &mut image), CopyStep::MediumLost);
     let map = passes.map().clone();
     // Of the four steps that it answered the second failed, and that is all it is blamed for.
-    assert!(map.bytes(State::Read) > 2 << 20, "{map}");
-    assert_eq!(map.bytes(State::Untrimmed), 1 << 20);
-    assert_eq!(map.bytes(State::Unscraped) + map.bytes(State::Bad), 0);
+    assert!(map.bytes_in(RegionState::Read) > 2 << 20, "{map}");
+    assert_eq!(map.bytes_in(RegionState::Untrimmed), 1 << 20);
+    assert_eq!(
+        map.bytes_in(RegionState::Unscraped) + map.bytes_in(RegionState::Bad),
+        0
+    );
     assert!(reads.lock().expect("no reader panics").len() < 20);
 
     // Connected again, it is asked for all of it.
-    let mut passes = Passes::new(self::disk(&data, &BTreeSet::from([2_100])), map, 0);
-    assert!(passes.agrees_with(&mut image).expect("memory"));
-    assert_eq!(finish(&mut passes, &mut image), Step::Over);
+    let mut passes = CopyPasses::new(self::disk(&data, &BTreeSet::from([2_100])), map, 0);
+    assert!(passes.matches_image(&mut image).expect("memory"));
+    assert_eq!(finish(&mut passes, &mut image), CopyStep::Finished);
     assert_copied(
         passes.map(),
         image.get_ref(),
@@ -498,8 +506,8 @@ fn a_medium_that_drops_out_says_nothing_about_what_it_did_not_give() {
 fn a_medium_that_gives_nothing_at_all_is_not_asked_for_every_sector() {
     let (disk, reads) = watched(&patterned(100_000), |_| true);
     let mut passes = begin(disk, 3);
-    assert_eq!(finish(&mut passes, &mut blank(&[])), Step::Lost);
-    assert_eq!(passes.map().bytes(State::Read), 0);
+    assert_eq!(finish(&mut passes, &mut blank(&[])), CopyStep::MediumLost);
+    assert_eq!(passes.map().bytes_in(RegionState::Read), 0);
     let asked = reads.lock().expect("no reader panics").len();
     assert!(asked < 100, "{asked} reads of a medium that never answered");
 }
@@ -515,7 +523,7 @@ fn sectors_that_fail_together_are_tried_together() {
     let physical = SectorSize::new(4096).expect("a size disks use");
     let mut passes = begin(disk.with_physical_sector(physical), 0);
     let mut image = blank(&data);
-    assert_eq!(finish(&mut passes, &mut image), Step::Over);
+    assert_eq!(finish(&mut passes, &mut image), CopyStep::Finished);
     assert_copied(passes.map(), image.get_ref(), &data, &BAD.collect());
     let failed = reads
         .lock()
@@ -533,10 +541,12 @@ fn a_copy_does_not_go_on_with_another_medium() {
     let agrees = |medium: &[u8], bad: &BTreeSet<u64>, held: &[u8]| {
         // Two parts of the medium were read, and nothing says what the image has elsewhere.
         let map = "0x0 ? 1\n 0x0 0x100000 +\n 0x100000 0x100000 *\n 0x200000 0x1E8000 +";
-        let mut passes = Passes::new(disk(medium, bad), map.parse().expect("a map"), 0);
+        let mut passes = CopyPasses::new(disk(medium, bad), map.parse().expect("a map"), 0);
         let mut held = held.to_vec();
         held[0x10_0000..0x20_0000].fill(0);
-        passes.agrees_with(&mut Cursor::new(held)).expect("memory")
+        passes
+            .matches_image(&mut Cursor::new(held))
+            .expect("memory")
     };
     let healthy = BTreeSet::new();
     assert!(agrees(&data, &healthy, &data));
@@ -557,10 +567,10 @@ fn a_copy_does_not_go_on_with_another_medium() {
 
     // An image that ends before what the map has as read is not the one.
     let map = "0x0 ? 1\n 0x0 0x3E8000 +".parse().expect("a map");
-    let mut passes = Passes::new(disk(&data, &healthy), map, 0);
+    let mut passes = CopyPasses::new(disk(&data, &healthy), map, 0);
     let short = data[..0x30_0000].to_vec();
     passes
-        .agrees_with(&mut Cursor::new(short))
+        .matches_image(&mut Cursor::new(short))
         .expect_err("it is not all there");
 }
 
@@ -631,12 +641,12 @@ const MAPFILE: &str = "\
 
 #[test]
 fn a_map_of_ddrescue_says_the_same_here_and_there() {
-    let map: Map = MAPFILE.parse().expect("it is a map");
+    let map: CopyMap = MAPFILE.parse().expect("it is a map");
     let runs: Vec<_> = map.runs().collect();
     let expected = [
-        (0..0x4000, State::Read),
-        (0x4000..0x4600, State::Bad),
-        (0x4600..0x4_93E0, State::Read),
+        (0..0x4000, RegionState::Read),
+        (0x4000..0x4600, RegionState::Bad),
+        (0x4600..0x4_93E0, RegionState::Read),
     ];
     assert_eq!(runs, expected);
     // Only what is behind the comments is for a program to read, and it is the same text.
@@ -651,23 +661,23 @@ fn a_map_of_ddrescue_says_the_same_here_and_there() {
 
     // Older versions name no pass, and a person may write the numbers as they like.
     let written = "512 *  # trimming\n 0 01000 +\n 0x200 0X200 *\n1024 1 /";
-    let map: Map = written.parse().expect("it is a map");
+    let map: CopyMap = written.parse().expect("it is a map");
     let expected = [
-        (0..512, State::Read),
-        (512..1024, State::Untrimmed),
-        (1024..1025, State::Unscraped),
+        (0..512, RegionState::Read),
+        (512..1024, RegionState::Untrimmed),
+        (1024..1025, RegionState::Unscraped),
     ];
     assert_eq!(map.runs().collect::<Vec<_>>(), expected);
-    assert_eq!(map.left(), 513);
+    assert_eq!(map.unresolved_bytes(), 513);
     // Of a copy of a part, nothing says what lies before it.
-    let part: Map = "0 ? 1\n 0x400 0x200 +".parse().expect("it is a map");
-    assert_eq!(part.bytes(State::Untried), 0x400);
+    let part: CopyMap = "0 ? 1\n 0x400 0x200 +".parse().expect("it is a map");
+    assert_eq!(part.bytes_in(RegionState::Untried), 0x400);
 }
 
 #[test]
 fn a_text_that_is_not_the_map_of_a_copy_is_refused_at_its_line() {
     let refused = |text: &str| {
-        let error = text.parse::<Map>().expect_err(text);
+        let error = text.parse::<CopyMap>().expect_err(text);
         error.to_string()
     };
     for (text, line) in [
@@ -691,21 +701,27 @@ fn a_text_that_is_not_the_map_of_a_copy_is_refused_at_its_line() {
 
 #[test]
 fn a_map_of_a_medium_of_another_size_keeps_what_it_can_say() {
-    let map: Map = "0 ? 1\n 0 1024 +\n 1024 512 -".parse().expect("a map");
+    let map: CopyMap = "0 ? 1\n 0 1024 +\n 1024 512 -".parse().expect("a map");
     let larger = map.clone().resized(4096).expect("a larger medium");
     assert_eq!(larger.size(), 4096);
-    assert_eq!(larger.runs().last(), Some((1536..4096, State::Untried)));
+    assert_eq!(
+        larger.runs().last(),
+        Some((1536..4096, RegionState::Untried))
+    );
     let smaller = map
         .clone()
         .resized(1024)
         .expect("nothing that was read is lost");
-    assert_eq!(smaller.runs().collect::<Vec<_>>(), [(0..1024, State::Read)]);
-    assert_eq!(smaller.bytes(State::Bad), 0);
+    assert_eq!(
+        smaller.runs().collect::<Vec<_>>(),
+        [(0..1024, RegionState::Read)]
+    );
+    assert_eq!(smaller.bytes_in(RegionState::Bad), 0);
     assert_eq!(map.resized(1023), None);
 }
 
 /// Checks what holds of any map, whatever text it was read from.
-fn is_sound(map: &Map) {
+fn is_sound(map: &CopyMap) {
     let mut end = 0;
     let mut last = None;
     for (run, state) in map.runs() {
@@ -717,24 +733,24 @@ fn is_sound(map: &Map) {
         (end, last) = (run.end, Some(state));
     }
     assert_eq!(end, map.size());
-    let states = [State::Read, State::Bad];
-    let settled: u64 = states.into_iter().map(|state| map.bytes(state)).sum();
-    assert_eq!(settled + map.left(), map.size());
-    let again: Map = map.to_string().parse().expect("what it wrote itself");
+    let states = [RegionState::Read, RegionState::Bad];
+    let settled: u64 = states.into_iter().map(|state| map.bytes_in(state)).sum();
+    assert_eq!(settled + map.unresolved_bytes(), map.size());
+    let again: CopyMap = map.to_string().parse().expect("what it wrote itself");
     assert_eq!(again, *map);
 }
 
 #[test]
 fn no_text_makes_a_map_that_contradicts_itself() {
-    let read = |map: &Map| -> Vec<Range<u64>> {
-        let runs = map.runs().filter(|(_, state)| *state == State::Read);
+    let read = |map: &CopyMap| -> Vec<Range<u64>> {
+        let runs = map.runs().filter(|(_, state)| *state == RegionState::Read);
         runs.map(|(run, _)| run).collect()
     };
-    let whole: Map = MAPFILE.parse().expect("it is a map");
+    let whole: CopyMap = MAPFILE.parse().expect("it is a map");
 
     // Cut anywhere, it never has more as read than it had.
     for end in 0..=MAPFILE.len() {
-        if let Ok(map) = MAPFILE[..end].parse::<Map>() {
+        if let Ok(map) = MAPFILE[..end].parse::<CopyMap>() {
             is_sound(&map);
             for run in read(&map) {
                 assert!(read(&whole).contains(&run), "{run:?} when it ends at {end}");
@@ -787,7 +803,7 @@ fn no_text_makes_a_map_that_contradicts_itself() {
             }
         }
         let text: Vec<String> = lines.iter().map(|line| line.join(" ")).collect();
-        if let Ok(map) = text.join("\n").parse::<Map>() {
+        if let Ok(map) = text.join("\n").parse::<CopyMap>() {
             is_sound(&map);
         }
     }
@@ -804,7 +820,7 @@ fn a_mounted_disk_is_recognised_as_the_one_its_files_are_on() {
         for mount in &disk.mounts {
             let answer = disks::overlap(&disk.path, &mount.target);
             assert!(
-                matches!(answer, Overlap::Shared(_)),
+                matches!(answer, Overlap::SharedDisk(_)),
                 "{} holds {} and was not recognised: {answer:?}",
                 disk.path.display(),
                 mount.target.display()
@@ -812,7 +828,7 @@ fn a_mounted_disk_is_recognised_as_the_one_its_files_are_on() {
             // Nor does it matter that the directory is still to be created. A
             // target only an administrator may look into is not vouched for.
             let missing = mount.target.join("argos-recovered").join("today");
-            assert_ne!(disks::overlap(&disk.path, &missing), Overlap::Apart);
+            assert_ne!(disks::overlap(&disk.path, &missing), Overlap::Separate);
         }
     }
 }

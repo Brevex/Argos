@@ -14,7 +14,7 @@ use std::io::{self, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use argos_device::acquire::Map;
+use argos_device::acquire::CopyMap;
 use argos_device::{Source, disks};
 use argos_engine::finding::Digest;
 use argos_engine::store::Owner;
@@ -36,7 +36,7 @@ const READ_BYTES: usize = 1024 * 1024;
 /// The map of a copy, and the file it was read from.
 pub struct MapFile {
     pub path: PathBuf,
-    pub map: Map,
+    pub map: CopyMap,
     /// The digest of the image, when the copy was over and somebody waited for it.
     pub digest: Option<Digest>,
     file: File,
@@ -311,7 +311,7 @@ impl Keeper {
     ///
     /// What the map has as read is on the disk before the map is, so that one that is found
     /// after a power cut says nothing that is not true of its image.
-    pub fn keep(&self, map: &Map, digest: Option<Digest>) -> io::Result<()> {
+    pub fn keep(&self, map: &CopyMap, digest: Option<Digest>) -> io::Result<()> {
         self.image.sync_data()?;
         let mut name = self.path.as_os_str().to_owned();
         name.push(".part");

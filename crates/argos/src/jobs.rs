@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use argos_device::acquire::{Map, Passes, Progress, State, Step};
+use argos_device::acquire::{CopyMap, CopyPasses, CopyProgress, CopyStep, RegionState};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::{DeviceClass, Lba, SectorRange, Source};
 use argos_engine::carve::graft::HeaderDonor;
@@ -243,12 +243,12 @@ pub struct Advance {
     pub total: u64,
 }
 
-impl From<Progress> for Advance {
-    fn from(progress: Progress) -> Self {
+impl From<CopyProgress> for Advance {
+    fn from(progress: CopyProgress) -> Self {
         let (part, done, total) = match progress {
-            Progress::Swept { done, total } => ("sweep", done, total),
-            Progress::Refined { done, total } => ("refine", done, total),
-            Progress::Retried { done, total } => ("retry", done, total),
+            CopyProgress::Swept { done, total } => ("sweep", done, total),
+            CopyProgress::Refined { done, total } => ("refine", done, total),
+            CopyProgress::Retried { done, total } => ("retry", done, total),
         };
         Self { part, done, total }
     }
@@ -266,7 +266,7 @@ pub struct Acquisition {
     /// What to know about the medium before trusting the copy.
     pub warnings: Vec<String>,
     sector_bytes: u64,
-    passes: Passes,
+    passes: CopyPasses,
     image: Image,
     keeper: Keeper,
     /// The digest of the image as it is, when that is known.
@@ -277,7 +277,7 @@ pub struct Acquisition {
 /// What a copy has of its medium when it ends.
 pub struct Copied {
     /// What was read and what was not.
-    pub map: Map,
+    pub map: CopyMap,
     /// Where that is kept, beside the image.
     pub map_path: PathBuf,
     /// The SHA-256 of the image. There is none while something is left to read, and when nobody
@@ -294,17 +294,20 @@ impl Copied {
 
     /// Those that were read, now or by an earlier copy.
     pub fn recovered(&self) -> u64 {
-        self.map.bytes(State::Read) / self.sector_bytes
+        self.map.bytes_in(RegionState::Read) / self.sector_bytes
     }
 
     /// Those that nobody tried by themselves. They say nothing against the medium.
     pub fn not_attempted(&self) -> u64 {
-        self.map.left() / self.sector_bytes
+        self.map.unresolved_bytes() / self.sector_bytes
     }
 
     /// Those that failed by themselves, in runs.
     pub fn unreadable(&self) -> impl Iterator<Item = SectorRange> {
-        let bad = self.map.runs().filter(|(_, state)| *state == State::Bad);
+        let bad = self
+            .map
+            .runs()
+            .filter(|(_, state)| *state == RegionState::Bad);
         bad.map(|(run, _)| {
             let start = Lba::new(run.start / self.sector_bytes);
             SectorRange::new(start, (run.end - run.start) / self.sector_bytes)
@@ -342,7 +345,7 @@ impl Acquisition {
         let is_new = kept.is_none();
         let digest = kept.as_ref().and_then(|kept| kept.digest);
         let passes = match kept {
-            None => Passes::new(medium, Map::new(geometry.capacity_bytes()), retries),
+            None => CopyPasses::new(medium, CopyMap::new(geometry.capacity_bytes()), retries),
             Some(kept) => go_on(medium, kept, &image, retries)
                 .with_context(|| format!("refusing to go on with {}", image.path.display()))?,
         };
@@ -360,7 +363,7 @@ impl Acquisition {
         }
         Ok(Self {
             sectors: geometry.sector_count(),
-            copied: passes.map().bytes(State::Read) / sector_bytes,
+            copied: passes.map().bytes_in(RegionState::Read) / sector_bytes,
             warnings,
             sector_bytes,
             passes,
@@ -394,15 +397,19 @@ impl Acquisition {
             }
         };
         let cannot_write = format!("cannot write {} and its map", self.image.path.display());
-        let read_before = self.passes.map().bytes(State::Read);
+        let read_before = self.passes.map().bytes_in(RegionState::Read);
         let ended = self.read(&mut progress, cancelled);
 
         // Whatever ended it, what it has is kept.
         let map = self.passes.map().clone();
         let mut digest = self.digest;
-        digest = digest.filter(|_| map.bytes(State::Read) == read_before);
+        digest = digest.filter(|_| map.bytes_in(RegionState::Read) == read_before);
         // The image of a medium that was gone over is as long, whatever that ends with.
-        let size = if map.left() == 0 { map.size() } else { 0 };
+        let size = if map.unresolved_bytes() == 0 {
+            map.size()
+        } else {
+            0
+        };
         let kept = self.image.extend(size);
         let kept = kept.and_then(|()| self.keeper.keep(&map, digest));
         let ended = ended.with_context(|| cannot_write.clone())?;
@@ -423,7 +430,7 @@ impl Acquisition {
                 self.keeper.keep(&map, digest).context(cannot_write)?;
             }
             End::Over | End::Stopped => {}
-            End::Lost if map.bytes(State::Read) == 0 => bail!(
+            End::Lost if map.bytes_in(RegionState::Read) == 0 => bail!(
                 "the medium gives nothing at all, wherever it is read. Check how it is connected \
                  and powered"
             ),
@@ -457,7 +464,7 @@ impl Acquisition {
             // The image has to reach the disk before its map, which can take as long as to
             // fill it did, and the medium is read meanwhile. A map that is due before that is
             // done is left out.
-            let (due, maps) = mpsc::sync_channel::<Map>(0);
+            let (due, maps) = mpsc::sync_channel::<CopyMap>(0);
             let saving =
                 scope.spawn(move || maps.iter().try_for_each(|map| keeper.keep(&map, None)));
             let mut last = Instant::now();
@@ -466,9 +473,9 @@ impl Acquisition {
                     break End::Stopped;
                 }
                 match passes.step(image)? {
-                    Step::Tried(at) => progress(at.into()),
-                    Step::Over => break End::Over,
-                    Step::Lost => break End::Lost,
+                    CopyStep::Attempted(at) => progress(at.into()),
+                    CopyStep::Finished => break End::Over,
+                    CopyStep::MediumLost => break End::Lost,
                 }
                 if last.elapsed() >= save_interval {
                     last = Instant::now();
@@ -492,13 +499,13 @@ impl Acquisition {
 /// # Errors
 ///
 /// Fails when that is not the map of this image, or not the image of this medium.
-fn go_on(medium: Source, kept: MapFile, image: &Image, retries: u32) -> anyhow::Result<Passes> {
+fn go_on(medium: Source, kept: MapFile, image: &Image, retries: u32) -> anyhow::Result<CopyPasses> {
     let geometry = medium.geometry();
     let sector_bytes = u64::from(geometry.sector_size().get());
     let map = kept.map.resized(geometry.capacity_bytes());
     let map = map.context("it has more of its medium than this one holds")?;
     ensure!(
-        map.image_len() <= image.held(),
+        map.min_image_len() <= image.held(),
         "it ends before something that {} has as read",
         kept.path.display()
     );
@@ -510,8 +517,8 @@ fn go_on(medium: Source, kept: MapFile, image: &Image, retries: u32) -> anyhow::
         kept.path.display()
     );
     drop(runs);
-    let mut passes = Passes::new(medium, map, retries);
-    let is_same = passes.agrees_with(&mut image.file());
+    let mut passes = CopyPasses::new(medium, map, retries);
+    let is_same = passes.matches_image(&mut image.file());
     ensure!(
         is_same.context("it cannot be read")?,
         "the medium does not give what the image has of it: it is another one, or it no longer \
@@ -582,12 +589,12 @@ fn warnings(input: &Input, medium: &Source) -> Vec<String> {
 }
 
 /// What it means for the image of a medium that its `map` has not all of it as read.
-fn unread_warning(map: &Map) -> Option<String> {
-    let missing = map.size() - map.bytes(State::Read);
+fn unread_warning(map: &CopyMap) -> Option<String> {
+    let missing = map.size() - map.bytes_in(RegionState::Read);
     if missing == 0 {
         return None;
     }
-    let rest = if map.left() > 0 {
+    let rest = if map.unresolved_bytes() > 0 {
         ". The copy is not over: `argos acquire` goes on with it"
     } else {
         ""
@@ -643,8 +650,8 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     match disks::overlap(source, out) {
-        Overlap::Apart => Ok(()),
-        Overlap::Shared(disk) => bail!(
+        Overlap::Separate => Ok(()),
+        Overlap::SharedDisk(disk) => bail!(
             "refusing to write output to {}: it is on {}, the same physical disk as the source {} \
              — writing there would destroy the deleted data being recovered. Choose a folder on \
              another disk",
@@ -899,7 +906,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use argos_device::acquire::State;
+    use argos_device::acquire::RegionState;
     use argos_device::disks::MountPoint;
     use argos_device::{Lba, SectorRange};
     use argos_engine::finding::Digest;
@@ -1056,7 +1063,7 @@ mod tests {
             let MapFile { map, digest, .. } = map_of(&to);
             assert_eq!(digest, None);
             let held = fs::read(&to).expect("the image");
-            for (run, _) in map.runs().filter(|(_, state)| *state == State::Read) {
+            for (run, _) in map.runs().filter(|(_, state)| *state == RegionState::Read) {
                 let range = usize::try_from(run.start).expect("small")
                     ..usize::try_from(run.end).expect("small");
                 assert!(
@@ -1064,7 +1071,7 @@ mod tests {
                     "{run:?} is not in the image"
                 );
             }
-            seen.set(seen.get().max(map.bytes(State::Read)));
+            seen.set(seen.get().max(map.bytes_in(RegionState::Read)));
             // Time for the other thread to write the next one.
             thread::sleep(Duration::from_millis(20));
             false

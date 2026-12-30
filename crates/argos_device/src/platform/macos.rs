@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::disks::{
-    DeviceInfo, MountPoint, Mounted, NodeInfo, NodeKind, Overlap, canonical, is_own_share,
-    macos_devices, macos_raw, node_kind, unix_node,
+    BackedMount, DeviceInfo, DiskutilInfo, MountPoint, NodeKind, Overlap, canonical_node,
+    is_loopback_share, macos_backing_devices, macos_raw_path, node_kind, parse_unix_node,
 };
 use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
@@ -57,7 +57,7 @@ impl Disk {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let kind = node_kind(path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it is not a disk"))?;
-        let file = File::open(macos_raw(path))?;
+        let file = File::open(macos_raw_path(path))?;
         let block_bytes = u32_ioctl(&file, DKIOCGETBLOCKSIZE)?;
         let block_count = u64_ioctl(&file, DKIOCGETBLOCKCOUNT)?;
         let sector_size = SectorSize::new(block_bytes)
@@ -139,7 +139,7 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 
 /// The mounts of a device node. Any other source is a pseudo file system or a
 /// share, and is on no medium.
-pub(crate) fn mounted() -> Vec<Mounted> {
+pub(crate) fn list_mounts() -> Vec<BackedMount> {
     let mut asked = BTreeMap::new();
     mount_table()
         .into_iter()
@@ -149,10 +149,10 @@ pub(crate) fn mounted() -> Vec<Mounted> {
             // Every volume of a container is on the same slices, and an answer
             // takes a moment, so one of them is asked about.
             let node = point.source.to_string_lossy();
-            let disk = unix_node(&node).map(|(disk, _)| disk.to_owned());
+            let disk = parse_unix_node(&node).map(|(disk, _)| disk.to_owned());
             let info = asked.entry(disk).or_insert_with(|| diskutil(&node));
-            Mounted {
-                devices: macos_devices(&point.source, info.as_ref()),
+            BackedMount {
+                backing_devices: macos_backing_devices(&point.source, info.as_ref()),
                 point,
             }
         })
@@ -214,7 +214,7 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
     let mut medium = BTreeSet::new();
     // Reading an attached image writes nothing to the disk its file is on, so
     // for a medium the image is the end.
-    let node = canonical(source);
+    let node = canonical_node(source);
     let mut complete = collect_disks(&node.to_string_lossy(), &mut medium).is_some();
 
     let mut destination = BTreeSet::new();
@@ -228,10 +228,10 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
             let node = mount.point.source.to_string_lossy();
             collect_disks(&node, &mut destination) == Some(Hardware::All)
         }
-        Some(mount) => !mount.is_local && !is_own_share(&mount.point.source.to_string_lossy()),
+        Some(mount) => !mount.is_local && !is_loopback_share(&mount.point.source.to_string_lossy()),
         None => false,
     };
-    Overlap::between(&medium, &destination, complete)
+    Overlap::compare(&medium, &destination, complete)
 }
 
 /// Whether every disk found is a device, or one of them is an attached image.
@@ -246,20 +246,20 @@ fn collect_disks(node: &str, disks: &mut BTreeSet<PathBuf>) -> Option<Hardware> 
     let info = diskutil(node)?;
     // An APFS volume is in a container that looks like a disk of its own. The
     // slices the container is made of are on the real ones.
-    let slices = match &info.stores {
+    let slices = match &info.physical_stores {
         None => vec![info],
         Some(stores) if stores.is_empty() => return None,
         Some(stores) => stores
             .iter()
-            .map(|store| diskutil(store).filter(|slice| slice.stores.is_none()))
+            .map(|store| diskutil(store).filter(|slice| slice.physical_stores.is_none()))
             .collect::<Option<_>>()?,
     };
     let mut hardware = Hardware::All;
     for slice in slices {
-        if slice.is_image {
+        if slice.is_disk_image {
             hardware = Hardware::Some;
         }
-        disks.insert(PathBuf::from(format!("/dev/{}", slice.disk)));
+        disks.insert(PathBuf::from(format!("/dev/{}", slice.whole_disk)));
     }
     Some(hardware)
 }
@@ -267,13 +267,13 @@ fn collect_disks(node: &str, disks: &mut BTreeSet<PathBuf>) -> Option<Hardware> 
 /// What the system's own disk tool says about `node`, which nothing else says
 /// without linking `IOKit`. The path is absolute, so what runs with the
 /// privileges of this program is the tool macOS ships.
-fn diskutil(node: &str) -> Option<NodeInfo> {
+fn diskutil(node: &str) -> Option<DiskutilInfo> {
     let answer = Command::new("/usr/sbin/diskutil")
         .args(["info", "-plist", node])
         .output()
         .ok()
         .filter(|answer| answer.status.success())?;
-    NodeInfo::parse(&String::from_utf8_lossy(&answer.stdout))
+    DiskutilInfo::parse(&String::from_utf8_lossy(&answer.stdout))
 }
 
 /// A fixed-size, null-padded C string field as a `String`.

@@ -4,7 +4,7 @@
 //! [`Source`] is the medium being read, whichever kind it is. [`disks`] says
 //! which disks there are and which of them a path is on. [`acquire`] copies a
 //! medium that is failing before anything else reads it, and says in a
-//! [`Map`] what such a copy has.
+//! [`CopyMap`] what such a copy has.
 //!
 //! This is the only crate in the workspace allowed to contain `unsafe`, and the
 //! `unsafe` is confined to the platform files. Every open is read-only at the
@@ -22,7 +22,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::acquire::{Map, State};
+use crate::acquire::{CopyMap, RegionState};
 use crate::platform::Disk;
 
 pub mod acquire;
@@ -31,7 +31,7 @@ pub mod disks;
 /// What this crate asks an operating system, one file per system.
 ///
 /// Each answers the same four questions: `Disk` opens and reads a disk, `list`
-/// names the disks of the machine, `mounted` says what is mounted from which of
+/// names the disks of the machine, `list_mounts` says what is mounted from which of
 /// them, and `overlap` whether a directory is on the disk being read. Whatever
 /// can be decided without asking is decided in [`disks`], which is compiled and
 /// tested on every target.
@@ -39,17 +39,17 @@ mod platform {
     #[cfg(target_os = "linux")]
     mod linux;
     #[cfg(target_os = "linux")]
-    pub(crate) use linux::{Disk, list, mounted, overlap};
+    pub(crate) use linux::{Disk, list, list_mounts, overlap};
 
     #[cfg(target_os = "macos")]
     mod macos;
     #[cfg(target_os = "macos")]
-    pub(crate) use macos::{Disk, list, mounted, overlap};
+    pub(crate) use macos::{Disk, list, list_mounts, overlap};
 
     #[cfg(windows)]
     mod windows;
     #[cfg(windows)]
-    pub(crate) use windows::{Disk, list, mounted, overlap};
+    pub(crate) use windows::{Disk, list, list_mounts, overlap};
 
     /// A system this crate does not know: images can be read, disks cannot.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -57,7 +57,7 @@ mod platform {
         use std::io;
         use std::path::Path;
 
-        use crate::disks::{DeviceInfo, Mounted, Overlap};
+        use crate::disks::{BackedMount, DeviceInfo, Overlap};
         use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
         #[derive(Debug)]
@@ -85,7 +85,7 @@ mod platform {
             Vec::new()
         }
 
-        pub(crate) fn mounted() -> Vec<Mounted> {
+        pub(crate) fn list_mounts() -> Vec<BackedMount> {
             Vec::new()
         }
 
@@ -94,7 +94,7 @@ mod platform {
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub(crate) use unknown::{Disk, list, mounted, overlap};
+    pub(crate) use unknown::{Disk, list, list_mounts, overlap};
 }
 
 /// Logical block address: a position on a medium, counted in sectors.
@@ -215,7 +215,7 @@ impl Geometry {
     /// Byte position of the first sector of `range`, or `None` unless every
     /// sector of it is on the medium.
     #[must_use]
-    pub const fn locate(self, range: SectorRange) -> Option<u64> {
+    pub const fn byte_offset_of(self, range: SectorRange) -> Option<u64> {
         match range.end() {
             Some(end) if end.0 <= self.sector_count => {
                 Some(range.start.0 * self.sector_size.0 as u64)
@@ -340,7 +340,7 @@ pub struct Source {
     /// Where the next read by byte starts.
     position: u64,
     /// One sector, for a read that wants only part of it.
-    staged: Buffer,
+    sector_buffer: AlignedBuffer,
 }
 
 #[derive(Debug)]
@@ -354,8 +354,8 @@ enum Medium {
     },
     #[cfg(feature = "test-util")]
     Memory {
-        data: Buffer,
-        fails: Fails,
+        data: AlignedBuffer,
+        fails: FailurePredicate,
     },
 }
 
@@ -365,8 +365,8 @@ impl Medium {
         match self {
             Self::Disk(disk) => disk.read_exact_at(buf, offset),
             Self::Image { file, unread } => {
-                if read_until(unread, offset) < offset + buf.len() as u64 {
-                    return Err(not_in_the_copy());
+                if readable_until(unread, offset) < offset + buf.len() as u64 {
+                    return Err(not_copied_error());
                 }
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(buf)
@@ -386,23 +386,23 @@ impl Medium {
 
 /// How far what was read of an image goes on from `offset`. No further than `offset` when it
 /// lies in `unread`.
-fn read_until(unread: &[Range<u64>], offset: u64) -> u64 {
+fn readable_until(unread: &[Range<u64>], offset: u64) -> u64 {
     let next = unread.partition_point(|run| run.end <= offset);
     unread
         .get(next)
         .map_or(u64::MAX, |run| run.start.max(offset))
 }
 
-fn not_in_the_copy() -> io::Error {
+fn not_copied_error() -> io::Error {
     io::Error::other("the copy that made this image did not read it")
 }
 
 /// Says of the bytes of each read of a medium in memory whether it fails.
 #[cfg(feature = "test-util")]
-struct Fails(Box<dyn FnMut(Range<u64>) -> bool + Send>);
+struct FailurePredicate(Box<dyn FnMut(Range<u64>) -> bool + Send>);
 
 #[cfg(feature = "test-util")]
-impl fmt::Debug for Fails {
+impl fmt::Debug for FailurePredicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Fails(..)")
     }
@@ -434,7 +434,7 @@ impl Source {
     ///
     /// Fails when `path` is not a file, when the system refuses to open it, and when the file
     /// ends before something that the map has as read. It is then the map of another copy.
-    pub fn open_copy(path: impl AsRef<Path>, map: &Map) -> Result<Self, OpenError> {
+    pub fn open_copy(path: impl AsRef<Path>, map: &CopyMap) -> Result<Self, OpenError> {
         let path = path.as_ref();
         Self::open_image(path, Some(map)).map_err(|cause| OpenError::new(path, cause))
     }
@@ -451,7 +451,7 @@ impl Source {
         })
     }
 
-    fn open_image(path: &Path, map: Option<&Map>) -> io::Result<Self> {
+    fn open_image(path: &Path, map: Option<&CopyMap>) -> io::Result<Self> {
         // Asked first, because opening a pipe waits for whoever writes to it.
         if !std::fs::metadata(path)?.is_file() {
             return Err(io::Error::new(
@@ -462,7 +462,7 @@ impl Source {
         let file = File::open(path)?;
         let held = file.metadata()?.len();
         let (bytes, unread) = match map {
-            Some(map) => unread(map, held)?,
+            Some(map) => find_unread_ranges(map, held)?,
             None => (held, Vec::new()),
         };
         let unread = unread.into_boxed_slice();
@@ -493,7 +493,7 @@ impl Source {
             "the data must be whole sectors of {} bytes",
             sector_size.get()
         );
-        let (data, fails) = (Buffer(data), Fails(Box::new(fails)));
+        let (data, fails) = (AlignedBuffer(data), FailurePredicate(Box::new(fails)));
         Self::new(Medium::Memory { data, fails }, geometry)
     }
 
@@ -515,7 +515,7 @@ impl Source {
             trim: TrimState::Unknown,
             trailing_bytes: 0,
             position: 0,
-            staged: Buffer::default(),
+            sector_buffer: AlignedBuffer::default(),
         }
     }
 
@@ -576,7 +576,7 @@ impl Source {
             buf.len(),
         );
         let range = SectorRange::new(lba, (buf.len() / sector_bytes) as u64);
-        let read = match self.geometry.locate(range) {
+        let read = match self.geometry.byte_offset_of(range) {
             Some(offset) => self.medium.read_exact_at(buf, offset),
             None => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -600,9 +600,9 @@ impl Read for Source {
 
         let read = if let Medium::Image { file, unread } = &mut self.medium {
             // A file is read at any position and length.
-            let there = read_until(unread, self.position) - self.position;
+            let there = readable_until(unread, self.position) - self.position;
             if there == 0 {
-                return Err(not_in_the_copy());
+                return Err(not_copied_error());
             }
             let want = usize::try_from(there).unwrap_or(usize::MAX).min(want);
             file.seek(SeekFrom::Start(self.position))?;
@@ -613,7 +613,7 @@ impl Read for Source {
                 .read_exact_at(&mut buf[..whole], self.position)?;
             whole
         } else {
-            let sector = self.staged.aligned(sector_bytes, sector_bytes);
+            let sector = self.sector_buffer.aligned(sector_bytes, sector_bytes);
             self.medium
                 .read_exact_at(sector, self.position - past_sector)?;
             let rest = &sector[usize::try_from(past_sector).unwrap_or(sector_bytes)..];
@@ -647,8 +647,8 @@ impl Seek for Source {
 
 /// How large the medium was whose copy `map` is of, and what is missing from an image of it
 /// that has `held` bytes.
-fn unread(map: &Map, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
-    let needed = map.image_len();
+fn find_unread_ranges(map: &CopyMap, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
+    let needed = map.min_image_len();
     if needed > held {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -658,9 +658,9 @@ fn unread(map: &Map, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
     let bytes = map.size().max(held);
     let mut unread: Vec<Range<u64>> = Vec::new();
     // Of what the map does not speak of, nothing says that it was read.
-    let behind = (map.size()..bytes, State::Untried);
+    let behind = (map.size()..bytes, RegionState::Untried);
     let runs = map.runs().chain([behind]);
-    for (run, _) in runs.filter(|(_, state)| *state != State::Read) {
+    for (run, _) in runs.filter(|(_, state)| *state != RegionState::Read) {
         match unread.last_mut() {
             Some(last) if last.end == run.start => last.end = run.end,
             _ => unread.push(run),
@@ -678,9 +678,9 @@ fn unread(map: &Map, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
 /// What it holds came from the medium, so its `Debug` tells how much there is
 /// and never what.
 #[derive(Default)]
-pub(crate) struct Buffer(Vec<u8>);
+pub(crate) struct AlignedBuffer(Vec<u8>);
 
-impl Buffer {
+impl AlignedBuffer {
     /// `len` bytes starting on a multiple of `align`, a power of two.
     pub(crate) fn aligned(&mut self, len: usize, align: usize) -> &mut [u8] {
         let needed = len + align;
@@ -692,7 +692,7 @@ impl Buffer {
     }
 }
 
-impl fmt::Debug for Buffer {
+impl fmt::Debug for AlignedBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} bytes", self.0.len())
     }
@@ -737,7 +737,7 @@ impl ReadError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buffer, DeviceClass, TrimState, expects_deleted_content};
+    use super::{AlignedBuffer, DeviceClass, TrimState, expects_deleted_content};
 
     #[test]
     fn a_driver_that_declines_leaves_the_class_unknown() {
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn a_buffer_starts_on_a_sector_and_never_shows_what_it_holds() {
-        let mut buffer = Buffer::default();
+        let mut buffer = AlignedBuffer::default();
         for (len, align) in [(512, 512), (8192, 4096), (512, 512)] {
             let bytes = buffer.aligned(len, align);
             assert_eq!(bytes.len(), len);

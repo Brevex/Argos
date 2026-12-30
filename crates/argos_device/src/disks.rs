@@ -83,10 +83,10 @@ impl fmt::Display for MountPoint {
 /// directly then, so that is not an error.
 #[must_use]
 pub fn list() -> Vec<DeviceInfo> {
-    let mounted = platform::mounted();
+    let mounted = platform::list_mounts();
     let mut found = platform::list();
     for device in &mut found {
-        device.mounts = mounts_on(&device.path, &mounted);
+        device.mounts = mounts_backed_by(&device.path, &mounted);
     }
     found.sort_by(|left, right| (left.kind, &left.path).cmp(&(right.kind, &right.path)));
     found
@@ -96,22 +96,24 @@ pub fn list() -> Vec<DeviceInfo> {
 /// it. [`resolve`] finds the node behind a link.
 #[must_use]
 pub fn mounts(node: &Path) -> Vec<MountPoint> {
-    mounts_on(node, &platform::mounted())
+    mounts_backed_by(node, &platform::list_mounts())
 }
 
 /// A mount, and every device that what it shows is stored on.
 #[derive(Debug)]
-pub(crate) struct Mounted {
+pub(crate) struct BackedMount {
     /// The one it names, those that one is made of, and the disks they are on,
-    /// each as [`canonical`] writes it.
-    pub(crate) devices: BTreeSet<PathBuf>,
+    /// each as [`canonical_node`] writes it.
+    pub(crate) backing_devices: BTreeSet<PathBuf>,
     pub(crate) point: MountPoint,
 }
 
 /// Which of `mounted` are stored on the device at `node`.
-pub(crate) fn mounts_on(node: &Path, mounted: &[Mounted]) -> Vec<MountPoint> {
-    let node = canonical(node);
-    let here = mounted.iter().filter(|mount| mount.devices.contains(&node));
+pub(crate) fn mounts_backed_by(node: &Path, mounted: &[BackedMount]) -> Vec<MountPoint> {
+    let node = canonical_node(node);
+    let here = mounted
+        .iter()
+        .filter(|mount| mount.backing_devices.contains(&node));
     here.map(|mount| mount.point.clone()).collect()
 }
 
@@ -132,9 +134,9 @@ pub enum NodeKind {
 #[must_use]
 pub fn node_kind(path: &Path) -> Option<NodeKind> {
     let path = path.to_str()?;
-    unix_node(path)
+    parse_unix_node(path)
         .map(|(_, kind)| kind)
-        .or_else(|| windows_node(path).map(|(_, kind)| kind))
+        .or_else(|| parse_windows_node(path).map(|(_, kind)| kind))
 }
 
 /// The disk a node under `/dev` is on, and whether the node is all of it.
@@ -146,7 +148,7 @@ pub fn node_kind(path: &Path) -> Option<NodeKind> {
 ///
 /// On macOS `disk0` is a disk and `disk0s2` a slice of it. An `r` in front is
 /// the same medium without the system's cache.
-pub(crate) fn unix_node(path: &str) -> Option<(&str, NodeKind)> {
+pub(crate) fn parse_unix_node(path: &str) -> Option<(&str, NodeKind)> {
     let is_digit = |character: char| character.is_ascii_digit();
     let is_number = |text: &str| !text.is_empty() && text.chars().all(is_digit);
     let name = path.strip_prefix("/dev/")?;
@@ -193,7 +195,7 @@ pub(crate) fn unix_node(path: &str) -> Option<(&str, NodeKind)> {
 ///
 /// `\\.\PhysicalDrive0` is a disk; `\\.\HarddiskVolume3` and `\\.\C:` are
 /// partitions. The system also takes `\\?\` in front, and any case.
-fn windows_node(path: &str) -> Option<(String, NodeKind)> {
+fn parse_windows_node(path: &str) -> Option<(String, NodeKind)> {
     let name = path
         .strip_prefix(r"\\.\")
         .or_else(|| path.strip_prefix(r"\\?\"))?
@@ -215,14 +217,14 @@ fn windows_node(path: &str) -> Option<(String, NodeKind)> {
 
 /// The path that opens Windows drive `index` as a whole.
 #[cfg(any(windows, test))]
-pub(crate) fn windows_drive(index: u32) -> PathBuf {
+pub(crate) fn windows_drive_path(index: u32) -> PathBuf {
     PathBuf::from(format!(r"\\.\PhysicalDrive{index}"))
 }
 
 /// The number of the drive a Windows path opens as a whole.
 #[cfg(any(windows, test))]
 pub(crate) fn windows_drive_index(path: &Path) -> Option<u32> {
-    let (path, _) = windows_node(path.to_str()?)?;
+    let (path, _) = parse_windows_node(path.to_str()?)?;
     path.strip_prefix(r"\\.\physicaldrive")?.parse().ok()
 }
 
@@ -231,7 +233,7 @@ pub(crate) fn windows_drive_index(path: &Path) -> Option<u32> {
 /// Reading through the cache is slower over a whole disk, and hands back what
 /// another program happened to read. Any other path comes back as it is.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn macos_raw(path: &Path) -> PathBuf {
+pub(crate) fn macos_raw_path(path: &Path) -> PathBuf {
     match path.to_str().and_then(|path| path.strip_prefix("/dev/")) {
         Some(name) if name.starts_with("disk") => PathBuf::from(format!("/dev/r{name}")),
         _ => path.to_path_buf(),
@@ -244,15 +246,15 @@ pub(crate) fn macos_raw(path: &Path) -> PathBuf {
 /// macOS has two names for each disk, with its cache and without; Windows takes
 /// two prefixes and any case. The one [`list`] uses is chosen. Any other path
 /// comes back as it is.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical_node(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
-    if let Some((written, _)) = windows_node(text) {
+    if let Some((written, _)) = parse_windows_node(text) {
         return PathBuf::from(written);
     }
     match text.strip_prefix("/dev/r") {
-        Some(name) if unix_node(text).is_some() => PathBuf::from(format!("/dev/{name}")),
+        Some(name) if parse_unix_node(text).is_some() => PathBuf::from(format!("/dev/{name}")),
         _ => path.to_path_buf(),
     }
 }
@@ -261,7 +263,7 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
 #[must_use]
 pub fn is_device(path: &Path) -> bool {
     // Windows cannot describe a disk as it does a file, so it is known by name.
-    if is_shadow_copy(path) || path.to_str().and_then(windows_node).is_some() {
+    if is_shadow_copy(path) || path.to_str().and_then(parse_windows_node).is_some() {
         return true;
     }
     #[cfg(unix)]
@@ -289,14 +291,14 @@ pub struct ShadowCopy {
 }
 
 /// What the path of every shadow copy starts with. Its number follows.
-const SHADOW_COPY: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
+const SHADOW_COPY_PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
 
 /// Highest number tried when looking for shadow copies.
 ///
 /// Windows counts up from 1 and never uses a number twice, so an old machine
 /// has few copies with high numbers. This covers years of them, and a number
 /// that is not there costs one failed open.
-const MAX_SHADOW_COPY: u32 = 1024;
+const MAX_SHADOW_COPY_INDEX: u32 = 1024;
 
 /// Every shadow copy that can be opened. Only Windows has them.
 #[must_use]
@@ -304,7 +306,7 @@ pub fn shadow_copies() -> Vec<ShadowCopy> {
     if !cfg!(windows) {
         return Vec::new();
     }
-    (1..=MAX_SHADOW_COPY)
+    (1..=MAX_SHADOW_COPY_INDEX)
         .map(shadow_copy)
         .filter(|copy| File::open(&copy.path).is_ok())
         .collect()
@@ -313,7 +315,7 @@ pub fn shadow_copies() -> Vec<ShadowCopy> {
 /// The shadow copy numbered `index`.
 fn shadow_copy(index: u32) -> ShadowCopy {
     ShadowCopy {
-        path: PathBuf::from(format!("{SHADOW_COPY}{index}")),
+        path: PathBuf::from(format!("{SHADOW_COPY_PREFIX}{index}")),
         index,
     }
 }
@@ -322,9 +324,9 @@ fn shadow_copy(index: u32) -> ShadowCopy {
 #[must_use]
 pub fn is_shadow_copy(path: &Path) -> bool {
     path.to_str()
-        .and_then(|path| path.split_at_checked(SHADOW_COPY.len()))
+        .and_then(|path| path.split_at_checked(SHADOW_COPY_PREFIX.len()))
         .is_some_and(|(start, index)| {
-            start.eq_ignore_ascii_case(SHADOW_COPY) && index.parse::<u32>().is_ok()
+            start.eq_ignore_ascii_case(SHADOW_COPY_PREFIX) && index.parse::<u32>().is_ok()
         })
 }
 
@@ -332,9 +334,9 @@ pub fn is_shadow_copy(path: &Path) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlap {
     /// Nothing written there reaches a disk the medium is on.
-    Apart,
+    Separate,
     /// This disk holds both.
-    Shared(PathBuf),
+    SharedDisk(PathBuf),
     /// The system does not say which disks are involved.
     Unknown,
 }
@@ -345,14 +347,14 @@ impl Overlap {
     /// `complete` is whether that is all of them. A disk in common settles the
     /// question either way.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn between(
+    pub(crate) fn compare(
         medium: &BTreeSet<PathBuf>,
         destination: &BTreeSet<PathBuf>,
         complete: bool,
     ) -> Self {
         match medium.intersection(destination).next() {
-            Some(disk) => Self::Shared(disk.clone()),
-            None if complete && !medium.is_empty() => Self::Apart,
+            Some(disk) => Self::SharedDisk(disk.clone()),
+            None if complete && !medium.is_empty() => Self::Separate,
             None => Self::Unknown,
         }
     }
@@ -420,7 +422,7 @@ fn split_at_existing(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
 /// `//host/path`, `\\host\path`, `user@host:/path`. A share of this machine is
 /// a directory on one of its disks, and nothing in the mount says which.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) fn is_own_share(share: &str) -> bool {
+pub(crate) fn is_loopback_share(share: &str) -> bool {
     let share = share.trim_start_matches(['/', '\\']);
     let host = share.split(['/', '\\', ':']).next().unwrap_or(share);
     let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
@@ -448,20 +450,20 @@ pub(crate) fn windows_mount_point<'a>(
 /// Where macOS says a device node is stored.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NodeInfo {
+pub(crate) struct DiskutilInfo {
     /// The disk it is a slice of.
-    pub(crate) disk: String,
+    pub(crate) whole_disk: String,
     /// Whether that disk is an image file attached as one.
-    pub(crate) is_image: bool,
+    pub(crate) is_disk_image: bool,
     /// The slices its APFS container is made of, when it is in one.
     ///
     /// A container is presented as a disk of its own, so `disk` names nothing
     /// physical then.
-    pub(crate) stores: Option<Vec<String>>,
+    pub(crate) physical_stores: Option<Vec<String>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
-impl NodeInfo {
+impl DiskutilInfo {
     /// Reads the property list `diskutil info -plist` prints.
     pub(crate) fn parse(plist: &str) -> Option<Self> {
         let value = |key: &str| {
@@ -483,9 +485,9 @@ impl NodeInfo {
                 .collect()
         });
         Some(Self {
-            disk: disk.to_owned(),
-            is_image: string("VirtualOrPhysical") == Some("Virtual"),
-            stores,
+            whole_disk: disk.to_owned(),
+            is_disk_image: string("VirtualOrPhysical") == Some("Virtual"),
+            physical_stores: stores,
         })
     }
 }
@@ -496,14 +498,14 @@ impl NodeInfo {
 /// A container of APFS looks like a disk of its own. The slices it is made of
 /// are on the real ones.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn macos_devices(node: &Path, info: Option<&NodeInfo>) -> BTreeSet<PathBuf> {
-    let slices = info.and_then(|info| info.stores.as_deref());
+pub(crate) fn macos_backing_devices(node: &Path, info: Option<&DiskutilInfo>) -> BTreeSet<PathBuf> {
+    let slices = info.and_then(|info| info.physical_stores.as_deref());
     let slices = slices.unwrap_or_default().iter();
     let mut devices: BTreeSet<PathBuf> = slices
         .map(|slice| PathBuf::from(format!("/dev/{slice}")))
         .chain([node.to_path_buf()])
         .collect();
-    let disk_of = |node: &PathBuf| Some(PathBuf::from(unix_node(node.to_str()?)?.0));
+    let disk_of = |node: &PathBuf| Some(PathBuf::from(parse_unix_node(node.to_str()?)?.0));
     let disks: Vec<PathBuf> = devices.iter().filter_map(disk_of).collect();
     devices.extend(disks);
     devices
@@ -515,9 +517,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DeviceInfo, MountPoint, Mounted, NodeInfo, NodeKind, Overlap, canonical, is_own_share,
-        is_shadow_copy, list, macos_devices, macos_raw, mounts_on, node_kind, shadow_copies,
-        shadow_copy, unix_node, windows_drive, windows_drive_index, windows_mount_point,
+        BackedMount, DeviceInfo, DiskutilInfo, MountPoint, NodeKind, Overlap, canonical_node,
+        is_loopback_share, is_shadow_copy, list, macos_backing_devices, macos_raw_path,
+        mounts_backed_by, node_kind, parse_unix_node, shadow_copies, shadow_copy,
+        windows_drive_index, windows_drive_path, windows_mount_point,
     };
     use crate::{DeviceClass, TrimState};
 
@@ -591,7 +594,7 @@ mod tests {
             let expected = disk.map_or((path, NodeKind::WholeDisk), |disk| {
                 (disk, NodeKind::Partition)
             });
-            assert_eq!(unix_node(path), Some(expected), "{path}");
+            assert_eq!(parse_unix_node(path), Some(expected), "{path}");
             assert_eq!(node_kind(Path::new(path)), Some(expected.1), "{path}");
         }
     }
@@ -630,7 +633,7 @@ mod tests {
             assert_eq!(node_kind(Path::new(path)), Some(kind), "{path}");
         }
         for index in [0, 1, 9, 10, 255] {
-            let path = windows_drive(index);
+            let path = windows_drive_path(index);
             assert_eq!(node_kind(&path), Some(NodeKind::WholeDisk));
             assert_eq!(windows_drive_index(&path), Some(index));
         }
@@ -642,7 +645,7 @@ mod tests {
 
     #[test]
     fn macos_disks_are_read_without_the_cache() {
-        let raw = |path| macos_raw(Path::new(path));
+        let raw = |path| macos_raw_path(Path::new(path));
         assert_eq!(raw("/dev/disk0"), Path::new("/dev/rdisk0"));
         assert_eq!(raw("/dev/disk0s1"), Path::new("/dev/rdisk0s1"));
         assert_eq!(raw("/dev/rdisk0"), Path::new("/dev/rdisk0"));
@@ -651,16 +654,20 @@ mod tests {
 
     #[test]
     fn two_names_of_one_medium_compare_equal_and_of_two_do_not() {
-        let same = |left, right| canonical(Path::new(left)) == canonical(Path::new(right));
+        let same =
+            |left, right| canonical_node(Path::new(left)) == canonical_node(Path::new(right));
         assert!(same("/dev/rdisk0", "/dev/disk0"));
         assert!(same("/dev/rdisk2s1", "/dev/disk2s1"));
         assert!(same(r"\\?\PhysicalDrive0", r"\\.\PhysicalDrive0"));
         assert!(same(r"\\.\physicaldrive3", r"\\.\PhysicalDrive3"));
-        let mounted = Mounted {
-            devices: BTreeSet::from([PathBuf::from("/dev/disk0")]),
+        let mounted = BackedMount {
+            backing_devices: BTreeSet::from([PathBuf::from("/dev/disk0")]),
             point: mount("/dev/disk0s1", "/", false),
         };
-        assert_eq!(mounts_on(Path::new("/dev/rdisk0"), &[mounted]).len(), 1);
+        assert_eq!(
+            mounts_backed_by(Path::new("/dev/rdisk0"), &[mounted]).len(),
+            1
+        );
 
         assert!(!same("/dev/disk0", "/dev/disk1"));
         assert!(!same("/dev/disk0", "/dev/disk0s1"));
@@ -668,7 +675,7 @@ mod tests {
 
         // `/dev/random` starts with an `r` too, and is no disk.
         for path in ["/dev/sda1", "/tmp/disk.img", "/dev/random"] {
-            assert_eq!(canonical(Path::new(path)), Path::new(path));
+            assert_eq!(canonical_node(Path::new(path)), Path::new(path));
         }
     }
 
@@ -686,7 +693,7 @@ mod tests {
             r"C:\images\disk.img",
             "/dev/sda",
             // The name every copy starts with is not the name of one.
-            super::SHADOW_COPY,
+            super::SHADOW_COPY_PREFIX,
         ] {
             assert!(!is_shadow_copy(Path::new(path)), "{path}");
         }
@@ -699,16 +706,16 @@ mod tests {
         let medium = set(&["/dev/sda"]);
         for complete in [true, false] {
             assert_eq!(
-                Overlap::between(&medium, &set(&["/dev/sdb", "/dev/sda"]), complete),
-                Overlap::Shared(PathBuf::from("/dev/sda"))
+                Overlap::compare(&medium, &set(&["/dev/sdb", "/dev/sda"]), complete),
+                Overlap::SharedDisk(PathBuf::from("/dev/sda"))
             );
         }
         let other = set(&["/dev/sdb"]);
-        assert_eq!(Overlap::between(&medium, &other, true), Overlap::Apart);
-        assert_eq!(Overlap::between(&medium, &other, false), Overlap::Unknown);
+        assert_eq!(Overlap::compare(&medium, &other, true), Overlap::Separate);
+        assert_eq!(Overlap::compare(&medium, &other, false), Overlap::Unknown);
         // A medium on no disk anyone can name is not apart from anything.
         assert_eq!(
-            Overlap::between(&BTreeSet::new(), &other, true),
+            Overlap::compare(&BTreeSet::new(), &other, true),
             Overlap::Unknown
         );
     }
@@ -725,7 +732,7 @@ mod tests {
             r"wsl.localhost\Ubuntu\home",
             r"wsl$\Ubuntu\home",
         ] {
-            assert!(is_own_share(own), "{own}");
+            assert!(is_loopback_share(own), "{own}");
         }
         for remote in [
             "nas:/export",
@@ -735,7 +742,7 @@ mod tests {
             "10.0.0.7:/volume1",
             "gvfsd-fuse",
         ] {
-            assert!(!is_own_share(remote), "{remote}");
+            assert!(!is_loopback_share(remote), "{remote}");
         }
     }
 
@@ -771,15 +778,15 @@ mod tests {
              \t<key>ParentWholeDisk</key>\n\t<string>disk3</string>\n\
              \t<key>VirtualOrPhysical</key>\n\t<string>Unknown</string>\n",
         );
-        let info = NodeInfo::parse(&volume).expect("a whole disk is named");
+        let info = DiskutilInfo::parse(&volume).expect("a whole disk is named");
         assert_eq!(
-            info.stores.as_deref(),
+            info.physical_stores.as_deref(),
             Some(["disk0s2".to_owned(), "disk1s2".to_owned()].as_slice())
         );
 
         // What is mounted from it is mounted from each of these.
         let devices = |node: &str, info| -> Vec<String> {
-            let devices = macos_devices(Path::new(node), info);
+            let devices = macos_backing_devices(Path::new(node), info);
             devices
                 .iter()
                 .map(|node| node.display().to_string())
@@ -806,11 +813,11 @@ mod tests {
              \t<key>VirtualOrPhysical</key>\n\t<string>Physical</string>\n",
         );
         assert_eq!(
-            NodeInfo::parse(&slice),
-            Some(NodeInfo {
-                disk: "disk0".to_owned(),
-                is_image: false,
-                stores: None,
+            DiskutilInfo::parse(&slice),
+            Some(DiskutilInfo {
+                whole_disk: "disk0".to_owned(),
+                is_disk_image: false,
+                physical_stores: None,
             })
         );
     }
@@ -822,9 +829,9 @@ mod tests {
              \t<key>VirtualOrPhysical</key>\n\t<string>Virtual</string>\n",
         );
         assert!(
-            NodeInfo::parse(&image)
+            DiskutilInfo::parse(&image)
                 .expect("a whole disk is named")
-                .is_image
+                .is_disk_image
         );
         // A container that does not say what it is made of is not read as
         // hardware either.
@@ -835,9 +842,9 @@ mod tests {
              \t<key>ParentWholeDisk</key>\n\t<string>disk3</string>\n",
         );
         assert_eq!(
-            NodeInfo::parse(&silent).and_then(|info| info.stores),
+            DiskutilInfo::parse(&silent).and_then(|info| info.physical_stores),
             Some(Vec::new())
         );
-        assert_eq!(NodeInfo::parse("Could not find disk: disk9"), None);
+        assert_eq!(DiskutilInfo::parse("Could not find disk: disk9"), None);
     }
 }
