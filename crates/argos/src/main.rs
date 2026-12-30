@@ -3,7 +3,6 @@
 
 mod console;
 mod jobs;
-mod results;
 mod serve;
 
 use std::num::NonZeroUsize;

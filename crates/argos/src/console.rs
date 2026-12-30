@@ -10,6 +10,8 @@
     reason = "what the terminal shows is written here and nowhere else"
 )]
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
 use std::mem;
@@ -29,9 +31,8 @@ use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
 use crate::jobs::{
     Acquisition, AcquisitionProgress, ExportReport, FinishedAcquisition, FinishedScan, Scan,
-    count_residual, standing_of,
+    count_residual, long_side, standing_of,
 };
-use crate::results;
 use crate::{Filter, lock_ignoring_poison};
 
 /// Artifacts, volumes and folders listed before `--all` is needed.
@@ -490,7 +491,7 @@ fn damage(unreadable: &[ByteRange], consequence: &str) {
 pub fn manifest(manifest: &Manifest, filter: &Filter, all: bool) {
     line("source", &manifest.source);
     line("state", &manifest.scan_state);
-    let records = results::ordered(manifest, filter);
+    let records = ordered(manifest, filter);
     if *filter == Filter::default() {
         account(manifest);
     } else {
@@ -503,7 +504,7 @@ pub fn manifest(manifest: &Manifest, filter: &Filter, all: bool) {
             ),
         );
     }
-    let cameras = results::cameras(&records);
+    let cameras = cameras(&records);
     if !cameras.is_empty() {
         let pictures: usize = cameras.iter().map(|camera| camera.pictures).sum();
         line(
@@ -643,7 +644,7 @@ fn pictures(records: &[&ArtifactRecord], all: bool) {
 pub fn lost(manifest: &Manifest, all: bool) {
     line("source", &manifest.source);
     line("state", &manifest.scan_state);
-    let folders = results::lost_folders(manifest);
+    let folders = lost_folders(manifest);
     if folders.is_empty() {
         line(
             "lost",
@@ -818,7 +819,7 @@ fn volumes(volumes: &[Volume]) {
             None => families.push((volume.kind, 1)),
         }
     }
-    families.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    families.sort_by_key(|(_, count)| Reverse(*count));
     for (kind, count) in families {
         line("", format_args!("{count} {kind}"));
     }
@@ -1135,6 +1136,128 @@ pub fn on_key(act: impl Fn(&str) + Send + 'static) {
             act(line.trim());
         }
     });
+}
+
+/// A folder with files that did not come back.
+struct LostFolder<'a> {
+    /// What the manifest calls it, unless nothing says which one it was.
+    path: Option<&'a str>,
+    /// The files, in the order of the manifest.
+    files: Vec<&'a LostFile>,
+    /// Bytes of all of them.
+    bytes: u64,
+}
+
+/// The folders with files that did not come back, those with the most bytes
+/// first.
+fn lost_folders(manifest: &Manifest) -> Vec<LostFolder<'_>> {
+    let mut folders: BTreeMap<Option<&str>, Vec<&LostFile>> = BTreeMap::new();
+    for file in &manifest.lost_files {
+        folders
+            .entry(file.folder.as_deref())
+            .or_default()
+            .push(file);
+    }
+    let folders = folders.into_iter().map(|(path, files)| LostFolder {
+        path,
+        bytes: files
+            .iter()
+            .fold(0, |sum: u64, file| sum.saturating_add(file.size)),
+        files,
+    });
+    let mut folders: Vec<LostFolder<'_>> = folders.collect();
+    folders.sort_by_key(|folder| Reverse(folder.bytes));
+    folders
+}
+
+/// The artifacts of a session that `filter` admits, whatever hashes it has, the
+/// strongest evidence first.
+///
+/// They go by standing. Those that name a camera then go by that, as [`cameras`] has
+/// them, and by when they were taken, as do those that only say when. The others go by
+/// the size of the picture and by length. The hash comes last, so that no two are ever
+/// equal and the same session always lists the same way.
+fn ordered<'a>(manifest: &'a Manifest, filter: &Filter) -> Vec<&'a ArtifactRecord> {
+    let records = manifest.artifacts.iter();
+    let mut records: Vec<&ArtifactRecord> = records.filter(|one| filter.matches(one)).collect();
+    let places = cameras(&records).into_iter().map(|camera| camera.name);
+    let places: HashMap<String, usize> = places.zip(0..).collect();
+    records.sort_by_cached_key(|record| {
+        let camera = camera_of(record).and_then(|name| places.get(&name).copied());
+        let taken = record.taken.as_ref();
+        (
+            Reverse(standing_of(record)),
+            camera.unwrap_or(usize::MAX),
+            (taken.is_none(), taken.cloned()),
+            Reverse((long_side(record), record.length)),
+            record.sha256,
+        )
+    });
+    records
+}
+
+/// A camera, and what it took of some pictures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Camera {
+    /// What it is called in them.
+    name: String,
+    /// How many of them it took.
+    pictures: usize,
+    /// When it took the first and the last of those that say it, as EXIF stores it.
+    taken: Option<(String, String)>,
+}
+
+/// The cameras that the written ones of `records` name, those with the most pictures
+/// first. What was not written nobody can look at.
+fn cameras(records: &[&ArtifactRecord]) -> Vec<Camera> {
+    let mut cameras: BTreeMap<String, Camera> = BTreeMap::new();
+    for record in records.iter().filter(|record| record.written) {
+        let Some(name) = camera_of(record) else {
+            continue;
+        };
+        let camera = cameras.entry(name.clone()).or_insert(Camera {
+            name,
+            pictures: 0,
+            taken: None,
+        });
+        camera.pictures += 1;
+        if let Some(taken) = &record.taken {
+            let (first, last) = camera
+                .taken
+                .get_or_insert_with(|| (taken.clone(), taken.clone()));
+            if taken < first {
+                first.clone_from(taken);
+            }
+            if taken > last {
+                last.clone_from(taken);
+            }
+        }
+    }
+    let mut cameras: Vec<Camera> = cameras.into_values().collect();
+    cameras.sort_by_key(|camera| Reverse(camera.pictures));
+    cameras
+}
+
+/// What the camera is called that took `record`, when that names one.
+///
+/// Most models have the name of the company in front, and that says it well enough:
+/// `NIKON D80`, of the `NIKON CORPORATION`.
+fn camera_of(record: &ArtifactRecord) -> Option<String> {
+    let name = |text: &Option<String>| {
+        let text = text.as_deref()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let (make, model) = (name(&record.camera_make), name(&record.camera_model));
+    let Some((make, model)) = make.as_deref().zip(model.as_deref()) else {
+        return make.or(model);
+    };
+    let first = model.split_whitespace().next().unwrap_or_default();
+    let mut words = make.split_whitespace();
+    if words.any(|word| word.eq_ignore_ascii_case(first)) {
+        Some(model.to_owned())
+    } else {
+        Some(format!("{make} {model}"))
+    }
 }
 
 #[cfg(test)]
