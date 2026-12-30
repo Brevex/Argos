@@ -7,7 +7,7 @@ use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Mutex;
 
-use super::inventory::Inventory;
+use super::output::Inventory;
 use super::{
     CACHE_BLOCK_BYTES, CachedView, MAX_CACHED_BLOCKS, ReassemblyInput, RunningStage, SECTOR, Scan,
     StageBound, map_parallel, read_exact_at,

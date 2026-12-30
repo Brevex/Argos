@@ -25,11 +25,10 @@ use crate::session::{
 };
 
 mod filesystem;
-mod inventory;
 mod output;
 mod reassembly;
 
-use inventory::Inventory;
+use output::Inventory;
 
 const SECTOR: u64 = 512;
 

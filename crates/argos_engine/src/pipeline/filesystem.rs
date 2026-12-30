@@ -3,7 +3,7 @@ use std::io::{Read, Seek};
 use std::time::SystemTime;
 use std::{mem, slice};
 
-use super::inventory::Inventory;
+use super::output::Inventory;
 use super::{
     RunningStage, SECTOR, Scan, StageBound, SweepResult, read_exact_at, validate_within_readable,
 };

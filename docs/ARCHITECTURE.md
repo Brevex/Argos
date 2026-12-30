@@ -115,7 +115,7 @@ other: the `argos` program joins them.
    is what can be left of pictures that did not come back. An inventory lists
    which ones these are, by the folder they were in: file systems name far more
    files than they left the bytes of
-   ([inventory.rs](../crates/argos_engine/src/pipeline/inventory.rs)). It also
+   ([output.rs](../crates/argos_engine/src/pipeline/output.rs)). It also
    says which file a picture without a name probably was: the one of its size
    that was written when the camera took it. The volumes that were found are
    there with the days they were formatted, as far as they say it, which is the
@@ -124,8 +124,7 @@ other: the `argos` program joins them.
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. The sweep and the validation are in it. The others are beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the file systems in
-`filesystem.rs`, the reassembly in `reassembly.rs`, and the report in `output.rs`
-and `inventory.rs`.
+`filesystem.rs`, the reassembly in `reassembly.rs`, and the report in `output.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
