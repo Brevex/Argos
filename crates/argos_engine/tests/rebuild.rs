@@ -13,7 +13,7 @@ use argos_engine::carve::entropy::Header;
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Grid, Scratch, Verdict};
+use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, ClusterGrid, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, ResumePoint, Spans};
 use argos_engine::fixture::images::{Camera, Disk, Noise};
 
@@ -83,7 +83,7 @@ impl Holed {
     fn rebuilt_with(&self, held: usize, taken: &[ByteRange]) -> Option<Rebuilt> {
         let (src, end) = (&mut Cursor::new(&self.disk), self.disk.len() as u64);
         let (scratch, start) = (&mut Scratch::new(), ByteOffset::new(self.at as u64));
-        let grid = Grid::of_blocks(start.get());
+        let grid = ClusterGrid::of_blocks(start.get());
         let photograph = Photograph::read(src, start, end, grid, scratch);
         let photograph = photograph.expect(MEMORY).expect("a header that says all");
         let mut strands = Strands::default();

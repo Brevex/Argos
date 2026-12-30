@@ -30,7 +30,7 @@
 
 use std::io::{self, Read, Seek};
 
-use super::{Bytes, SECTOR_BYTES, Scratch, jpeg};
+use super::{ByteReader, SECTOR_BYTES, Scratch, jpeg};
 use crate::finding::{ByteOffset, MediumError};
 
 /// Components a frame may declare: one for greyscale, three for colour and four
@@ -192,8 +192,12 @@ pub fn scan<R: Read + Seek>(
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<ScanOutcome, MediumError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
+    let Scratch {
+        read_buffer: stream,
+        payload: seg,
+        ..
+    } = scratch;
+    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
     let header = match parse_header(&mut bytes, seg)? {
         Ok(header) => header,
         Err(outcome) => return Ok(outcome),
@@ -233,8 +237,8 @@ pub fn follow<R: Read + Seek>(
     scratch: &mut Scratch,
     each: impl FnMut(&Unit) -> bool,
 ) -> Result<ScanOutcome, MediumError> {
-    let mut bytes = Bytes::new(src, 0, limit, &mut scratch.stream);
-    bytes.align_sectors(sector_at);
+    let mut bytes = ByteReader::new(src, 0, limit, &mut scratch.read_buffer);
+    bytes.set_sector_start(sector_at);
     decode_scan(&mut bytes, header, from.cursor, Odd::Ends, each)
 }
 
@@ -281,7 +285,7 @@ pub fn wander<R: Read + Seek>(
     mut each: impl FnMut(Met, u64),
 ) -> Result<(), MediumError> {
     let interval = u32::from(header.restart_interval);
-    let mut bytes = Bytes::new(src, from, limit, &mut scratch.stream);
+    let mut bytes = ByteReader::new(src, from, limit, &mut scratch.read_buffer);
     let mut reader = BitReader::resuming(&mut bytes, Cursor::default());
     let mut at = from;
     while at < until {
@@ -305,7 +309,7 @@ pub fn wander<R: Read + Seek>(
             if let Some(sums) = unit.filter(|_| interval == 0 || since < interval) {
                 since += 1;
                 reader.settle();
-                at = reader.bytes.pos();
+                at = reader.bytes.position();
                 each(Met::Unit(sums, line), at);
                 continue;
             }
@@ -315,7 +319,7 @@ pub fn wander<R: Read + Seek>(
                 && expected.is_none_or(|expected| expected == code && since == interval)
             {
                 reader.resume();
-                at = reader.bytes.pos();
+                at = reader.bytes.position();
                 if expected.is_none() {
                     each(Met::Restart, at);
                 }
@@ -338,7 +342,7 @@ pub fn wander<R: Read + Seek>(
             Halt::Marker(jpeg::RST0..=jpeg::RST7) => reader.resume(),
             Halt::Marker(_) | Halt::Ended => reader.enter_next_sector(),
         }
-        at = reader.bytes.pos();
+        at = reader.bytes.position();
     }
     Ok(())
 }
@@ -391,7 +395,12 @@ fn places_from(
     mut each: impl FnMut(Place) -> bool,
 ) {
     let mut src = io::Cursor::new(data);
-    let mut bytes = Bytes::new(&mut src, from.at, data.len() as u64, &mut scratch.stream);
+    let mut bytes = ByteReader::new(
+        &mut src,
+        from.at,
+        data.len() as u64,
+        &mut scratch.read_buffer,
+    );
     let mut reader = BitReader::resuming(&mut bytes, from.cursor);
     // Behind a fault it goes on at the next bit.
     while reader.halt == Halt::None {
@@ -409,7 +418,7 @@ fn places_from(
                 bits,
                 ..from.cursor
             },
-            at: reader.bytes.pos(),
+            at: reader.bytes.position(),
         };
         if !each(place) {
             return;
@@ -594,12 +603,16 @@ impl Header {
         limit: u64,
         scratch: &mut Scratch,
     ) -> Result<Option<(Self, Place)>, MediumError> {
-        let Scratch { stream, seg, .. } = scratch;
-        let mut bytes = Bytes::new(src, start.get(), limit, stream);
+        let Scratch {
+            read_buffer: stream,
+            payload: seg,
+            ..
+        } = scratch;
+        let mut bytes = ByteReader::new(src, start.get(), limit, stream);
         let header = parse_header(&mut bytes, seg)?.ok();
         let first = Place {
             cursor: Cursor::default(),
-            at: bytes.pos(),
+            at: bytes.position(),
         };
         Ok(header.map(|header| (header, first)))
     }
@@ -985,7 +998,7 @@ struct Cursor {
 /// Walks the marker segments up to and including `SOS`. The other half of the
 /// answer is what there is to say of an image that ends the matter there.
 fn parse_header<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     seg: &mut Vec<u8>,
 ) -> Result<Result<Header, ScanOutcome>, MediumError> {
     let mut tables = Tables::default();
@@ -996,8 +1009,8 @@ fn parse_header<R: Read + Seek>(
     let mut is_foreign = false;
     let mut stop = ScanStop::Broke;
 
-    let mut goes_on = jpeg::starts_image(bytes)?;
-    while goes_on && let Some(code) = jpeg::marker(bytes)? {
+    let mut goes_on = jpeg::read_soi(bytes)?;
+    while goes_on && let Some(code) = jpeg::read_marker(bytes)? {
         goes_on = match code {
             jpeg::DHT => jpeg::read_segment(bytes, seg)? && tables.absorb(seg).is_some(),
             jpeg::DQT => {
@@ -1007,7 +1020,7 @@ fn parse_header<R: Read + Seek>(
                 is_whole
             }
             jpeg::DRI => {
-                let interval = jpeg::read_interval(bytes)?;
+                let interval = jpeg::read_restart_interval(bytes)?;
                 restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
@@ -1067,7 +1080,7 @@ fn parse_header<R: Read + Seek>(
             _ => false,
         };
     }
-    let end = bytes.pos();
+    let end = bytes.position();
     Ok(Err(ScanOutcome::nothing(end, restart_interval, stop)))
 }
 
@@ -1501,7 +1514,7 @@ const FAST_FILL_BYTES: u32 = 7;
 /// Fragments are cut at the position this reports, so what was read ahead is
 /// handed back ([`BitReader::settle`]) wherever that position is looked at.
 struct BitReader<'a, 'b, R> {
-    bytes: &'a mut Bytes<'b, R>,
+    bytes: &'a mut ByteReader<'b, R>,
     /// Bits pulled but not yet consumed, most significant first.
     accumulator: u64,
     /// How many of `accumulator`'s low bits are valid.
@@ -1521,7 +1534,7 @@ struct BitReader<'a, 'b, R> {
 impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     /// A reader carrying on from where `cursor` left off, leftover bits
     /// included: an MCU rarely ends on a byte.
-    fn resuming(bytes: &'a mut Bytes<'b, R>, cursor: Cursor) -> Self {
+    fn resuming(bytes: &'a mut ByteReader<'b, R>, cursor: Cursor) -> Self {
         Self {
             bytes,
             accumulator: cursor.accumulator,
@@ -1540,7 +1553,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     #[inline]
     fn fast_fill(&mut self) -> bool {
         debug_assert_eq!(self.bits, 0, "a fast refill assumes an empty accumulator");
-        let Some(packed) = self.bytes.take_clean(FAST_FILL_BYTES as usize) else {
+        let Some(packed) = self.bytes.take_unescaped(FAST_FILL_BYTES as usize) else {
             return false;
         };
         self.accumulator = packed;
@@ -1580,10 +1593,10 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
                 return Ok(None);
             }
         }
-        let second = self.bytes.pos();
-        let code = jpeg::marker_code(self.bytes)?;
+        let second = self.bytes.position();
+        let code = jpeg::read_marker_code(self.bytes)?;
         if code == Some(0x00) {
-            self.is_filled |= self.bytes.pos() > second + 1;
+            self.is_filled |= self.bytes.position() > second + 1;
             return Ok(Some(0xFF));
         }
         self.end(code, second);
@@ -1596,7 +1609,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     #[inline(never)]
     fn end(&mut self, code: Option<u8>, second: u64) {
         self.halt = code.map_or(Halt::Ended, Halt::Marker);
-        self.fill = self.bytes.pos().saturating_sub(second + 1);
+        self.fill = self.bytes.position().saturating_sub(second + 1);
     }
 
     /// One bit, most significant first; `None` once the data ends.
@@ -1699,8 +1712,8 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             // Nothing has ended the data yet, so the next bytes must be the
             // marker.
             self.align();
-            let second = self.bytes.pos() + 1;
-            let code = jpeg::marker(self.bytes)?;
+            let second = self.bytes.position() + 1;
+            let code = jpeg::read_marker(self.bytes)?;
             self.end(code, second);
         }
         Ok(match self.halt {
@@ -1725,12 +1738,12 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             Halt::Marker(_) => self.fill + 2,
             Halt::None | Halt::Ended => 0,
         };
-        self.bytes.pos().saturating_sub(marker)
+        self.bytes.position().saturating_sub(marker)
     }
 
     /// Goes to the next sector, to read whatever is there as data.
     fn enter_next_sector(&mut self) {
-        let into = self.bytes.pos() % SECTOR_BYTES as u64;
+        let into = self.bytes.position() % SECTOR_BYTES as u64;
         self.bytes.skip(SECTOR_BYTES as u64 - into);
         self.halt = Halt::None;
         self.fill = 0;
@@ -1759,7 +1772,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
                 bits: self.bits,
                 halt: self.halt,
             },
-            at: self.bytes.pos(),
+            at: self.bytes.position(),
         }
     }
 
@@ -1788,7 +1801,7 @@ enum Odd {
 /// Decodes the scan from `start` on, telling `each` of every MCU until it says
 /// `false`, and returns how much of the frame that accounted for.
 fn decode_scan<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     header: &Header,
     start: Cursor,
     odd: Odd,
@@ -1801,7 +1814,7 @@ fn decode_scan<R: Read + Seek>(
         Odd::Ends => header.reach,
     };
 
-    bytes.watch_for_blank();
+    bytes.restart_blank_search();
     let mut reader = BitReader::resuming(bytes, start);
     let mut predictors = start.predictors;
     let mut decoded = start.decoded;
@@ -1856,8 +1869,8 @@ fn decode_scan<R: Read + Seek>(
         }
         decoded += 1;
         reader.settle();
-        let at = reader.bytes.pos();
-        if at > reader.bytes.blank && !is_past_blank {
+        let at = reader.bytes.position();
+        if at > reader.bytes.first_blank_sector && !is_past_blank {
             is_past_blank = true;
             before_blank = snapshot;
             if odd == Odd::Ends {
@@ -1877,11 +1890,11 @@ fn decode_scan<R: Read + Seek>(
     };
 
     reader.settle();
-    let mut end = reader.bytes.pos();
+    let mut end = reader.bytes.position();
     if matches!(stop, ScanStop::Broke | ScanStop::Short | ScanStop::Long) {
         // An erased area reads as fill, or as flat blocks. Behind a scan that
         // broke off, it is no part of the image.
-        end = (end - reader.fill).min(reader.bytes.blank);
+        end = (end - reader.fill).min(reader.bytes.first_blank_sector);
         if is_past_blank {
             snapshot = before_blank;
             decoded = snapshot.map_or(start.decoded, |last| last.cursor.decoded);
@@ -1915,12 +1928,12 @@ fn ended<R: Read + Seek>(
     }
     // A `DNL` segment may follow by the letter of T.81, and a frame that needs one
     // has stated its height already.
-    let at = reader.bytes.pos();
+    let at = reader.bytes.position();
     let is_long = match last {
         Some(last) => goes_on(reader.bytes, header, last)?,
         None => false,
     };
-    reader.bytes.go_to(at);
+    reader.bytes.move_to(at);
     Ok(if is_long {
         ScanStop::Long
     } else {
@@ -1930,7 +1943,7 @@ fn ended<R: Read + Seek>(
 
 /// Whether more MCUs follow the `last` one of a frame, up to the end of the image.
 fn goes_on<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     header: &Header,
     last: Place,
 ) -> Result<bool, MediumError> {
@@ -1943,7 +1956,7 @@ fn goes_on<R: Read + Seek>(
     if interval > 0 && last.cursor.decoded.is_multiple_of(interval) {
         return Ok(false);
     }
-    bytes.go_to(last.at);
+    bytes.move_to(last.at);
     let mut reader = BitReader::resuming(bytes, last.cursor);
     let mut predictors = last.cursor.predictors;
     let mut end = None;
@@ -1953,7 +1966,7 @@ fn goes_on<R: Read + Seek>(
             break;
         }
         reader.settle();
-        end = Some(reader.bytes.pos());
+        end = Some(reader.bytes.position());
     }
     Ok(end.is_some_and(|end| reader.marker_at(end) == Some(jpeg::EOI)))
 }

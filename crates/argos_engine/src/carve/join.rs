@@ -35,8 +35,8 @@ use super::evidence::{FALL, Guide, Look, Rows, Sketch, Thumbnail, WINDOW_UNITS, 
 use super::raster::Raster;
 use super::strands::{Proposal, Strands};
 use super::{
-    Assembled, BLOCK_BYTES, Broken, Cost, Grid, Grids, MAX_FRAGMENTS, SECTOR_BYTES, Scratch,
-    Verdict, decode, jpeg,
+    BLOCK_BYTES, BrokenImage, ClusterGrid, ClusterGrids, Cost, ExtentReader, MAX_FRAGMENTS,
+    SECTOR_BYTES, Scratch, Verdict, decode, jpeg,
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 
@@ -153,7 +153,7 @@ pub struct Photograph {
     /// Where its data begins.
     data: Place,
     thumbnail: Option<Thumbnail>,
-    grids: Grids,
+    grids: ClusterGrids,
 }
 
 impl Photograph {
@@ -170,7 +170,7 @@ impl Photograph {
         src: &mut R,
         start: ByteOffset,
         limit: u64,
-        grids: impl Into<Grids>,
+        grids: impl Into<ClusterGrids>,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, MediumError> {
         let Some((header, data)) = Header::read(src, start, limit, scratch)? else {
@@ -182,7 +182,7 @@ impl Photograph {
         let thumbnail = match jpeg::thumbnail(src, start, limit, scratch)? {
             Some(range) => {
                 let mut bytes = Vec::new();
-                Assembled::new(src, &[range])
+                ExtentReader::new(src, &[range])
                     .read_to_end(&mut bytes)
                     .map_err(|source| MediumError::new(range.start, source))?;
                 Thumbnail::decode(&bytes)
@@ -218,7 +218,7 @@ impl Photograph {
     }
 
     /// Where its pieces begin and end.
-    pub(super) fn grids(&self) -> &Grids {
+    pub(super) fn grids(&self) -> &ClusterGrids {
         &self.grids
     }
 
@@ -409,7 +409,7 @@ pub fn torn<R: Read + Seek>(
     photograph: &Photograph,
     end: u64,
     scratch: &mut Scratch,
-) -> Option<Broken> {
+) -> Option<BrokenImage> {
     let nobody = Spans::default();
     let mut decoder = Decoder::new(src, photograph, &nobody, end, scratch);
     let mut looks = Vec::new();
@@ -428,14 +428,14 @@ pub fn torn<R: Read + Seek>(
     };
     let Mark { at, place } = track.marks[index];
     let header = &photograph.header;
-    Some(Broken {
-        header: ByteOffset::new(photograph.start),
+    Some(BrokenImage {
+        start: ByteOffset::new(photograph.start),
         break_at: ByteOffset::new(at),
         decoded_end: ByteOffset::new(place.at()),
         format: Format::Jpeg,
-        declared: Some(header.dimensions()),
-        decoded: place.unit(),
-        required: header.units(),
+        declared_size: Some(header.dimensions()),
+        decoded_units: place.unit(),
+        required_units: header.units(),
     })
 }
 
@@ -498,11 +498,15 @@ impl Known {
     /// When the evidence `fell` there, the piece ends near by. Otherwise the
     /// decoder failed, which it does soon behind the end, but not always in the
     /// same cluster.
-    fn ends(&self, kept: usize, fell: bool, own: Grid) -> impl Iterator<Item = &Mark> {
+    fn ends(&self, kept: usize, fell: bool, own: ClusterGrid) -> impl Iterator<Item = &Mark> {
         /// Most ends that are looked at.
         const MOST: usize = 4;
 
-        let marks: Vec<&Mark> = self.marks.iter().filter(|mark| own.has(mark.at)).collect();
+        let marks: Vec<&Mark> = self
+            .marks
+            .iter()
+            .filter(|mark| own.contains(mark.at))
+            .collect();
         let near = marks.partition_point(|mark| mark.unit() < kept);
         let last = marks.len().checked_sub(1);
         let before =
@@ -630,7 +634,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             let behind = place.checked_sub(tail);
             behind.map(|behind| at.saturating_add(behind))
         };
-        let mut stream = Assembled::new(self.src, &extents);
+        let mut stream = ExtentReader::new(self.src, &extents);
         let limit = stream.len();
         let sector_at = tail + at.wrapping_neg() % SECTOR_BYTES as u64;
 
@@ -696,7 +700,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// The end of the first cluster of a piece that `track` went along.
     fn first_own<'t>(&self, track: &'t Track) -> Option<&'t Mark> {
         let own = self.photograph.grids.own();
-        track.marks.iter().find(|mark| own.has(mark.at))
+        track.marks.iter().find(|mark| own.contains(mark.at))
     }
 
     /// Decodes the first piece, and says how far it goes.
@@ -913,7 +917,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// The pixels of the photograph in `pieces`. `None` when these cannot be read,
     /// or nothing here decodes them.
     fn raster(&mut self, pieces: &[ByteRange]) -> Option<Raster> {
-        let mut stream = Assembled::new(self.src, pieces);
+        let mut stream = ExtentReader::new(self.src, pieces);
         let length = usize::try_from(stream.len()).ok()?;
         if length > decode::MAX_DECODE_BYTES {
             return None;
@@ -979,7 +983,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     /// reads them from the first on.
     fn confirmed(&mut self, mut path: Path) -> Path {
         if path.is_whole {
-            let mut stream = Assembled::new(self.src, &path.extents);
+            let mut stream = ExtentReader::new(self.src, &path.extents);
             let length = stream.len();
             self.cost.exact_decodes = self.cost.exact_decodes.saturating_add(1);
             self.cost.exact_bytes = self.cost.exact_bytes.saturating_add(length);
@@ -1683,8 +1687,8 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        ByteOffset, ByteRange, Decoder, FALL, Grid, Path, Photograph, Scratch, Spans, WINDOW_UNITS,
-        reached,
+        ByteOffset, ByteRange, ClusterGrid, Decoder, FALL, Path, Photograph, Scratch, Spans,
+        WINDOW_UNITS, reached,
     };
     use crate::fixture::images::photo_jpeg;
 
@@ -1695,7 +1699,8 @@ mod tests {
         let image = photo_jpeg(320, 240, 0x101E_0001);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
         let (start, taken) = (ByteOffset::new(0), Spans::default());
-        let photograph = Photograph::read(src, start, len, Grid::default(), &mut Scratch::new());
+        let photograph =
+            Photograph::read(src, start, len, ClusterGrid::default(), &mut Scratch::new());
         let photograph = photograph.expect("memory").expect("a header");
         let scratch = &mut Scratch::new();
         let mut decoder = Decoder::new(src, &photograph, &taken, len, scratch);

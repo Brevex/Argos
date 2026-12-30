@@ -18,7 +18,7 @@ use super::entropy::{self, Edge, HALVES, Header, LEVELS, Level, Line, MIDDLE_LEV
 use super::evidence::{
     Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real, whole,
 };
-use super::{BLOCK_BYTES, Grid, Scratch};
+use super::{BLOCK_BYTES, ClusterGrid, Scratch};
 use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
 
 /// Bytes behind which a decoder that was let in anywhere is in step. Half of
@@ -262,10 +262,10 @@ impl Strands {
     }
 
     /// Places of `grid` that lie in these, about.
-    pub(super) fn places(&self, grid: Grid) -> usize {
+    pub(super) fn places(&self, grid: ClusterGrid) -> usize {
         let strands = self.parts.iter().flat_map(|part| &part.strands);
         let bytes: u64 = strands.map(|strand| strand.end - strand.start).sum();
-        usize::try_from(bytes / grid.unit()).unwrap_or(usize::MAX)
+        usize::try_from(bytes / grid.cluster_bytes()).unwrap_or(usize::MAX)
     }
 
     /// Where images end in these.
@@ -509,7 +509,7 @@ impl Strands {
         guide: &Guide<'_>,
         known: &[Look],
         end: u64,
-        grid: Grid,
+        grid: ClusterGrid,
         is_taken: impl Fn(u64) -> bool,
     ) -> Vec<Proposal> {
         /// One place in so many is looked at closely, and how many at the least
@@ -551,7 +551,7 @@ impl Strands {
                         if is_end { &mut ends } else { &mut places }.push(place);
                     }
                 }
-                at = at.saturating_add(grid.unit());
+                at = at.saturating_add(grid.cluster_bytes());
             }
             if places.len() > 4 * close {
                 keep_best(&mut places, close);

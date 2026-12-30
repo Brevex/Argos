@@ -17,7 +17,7 @@ use super::entropy::{DcValues, Edge, Header, Level, MIDDLE_LEVEL};
 use super::evidence::{Look, mean, median};
 use super::join::{self, Photograph, SURE_BY_ROWS};
 use super::raster::Raster;
-use super::{Grids, SECTOR_BYTES, Scratch};
+use super::{ClusterGrids, SECTOR_BYTES, Scratch};
 
 /// Bytes of some data that are read at a time, its last ones. No piece of a photograph
 /// is longer.
@@ -42,7 +42,7 @@ pub(super) fn from_the_end<S, T>(
     search: &mut S,
     range: Range<u64>,
     is_end: bool,
-    grids: &Grids,
+    grids: &ClusterGrids,
     read: impl Fn(&mut S, Range<u64>) -> Option<Vec<u8>>,
     last_of: impl Fn(&mut S, u64, &[u8], bool) -> Option<(u64, Option<T>)>,
 ) -> Vec<T> {
@@ -81,7 +81,7 @@ pub(super) fn from_the_end<S, T>(
 ///
 /// Clusters of two volumes can end a sector apart, and nothing tells those two ends from each
 /// other. So it is the first one near there.
-fn end_of(grids: &Grids, at: u64) -> u64 {
+fn end_of(grids: &ClusterGrids, at: u64) -> u64 {
     let last = grids.floor(at);
     let before = |end: &u64| Some(grids.floor(end.checked_sub(1)?));
     let near = iter::successors(Some(last), before);
@@ -147,7 +147,7 @@ impl Border {
     /// The ends of clusters in `back`, from the last one in front of its units on: which byte
     /// of the data each is, and how many units come behind it.
     fn ends<'b>(
-        grids: &'b Grids,
+        grids: &'b ClusterGrids,
         back: &'b Entered<'_>,
     ) -> Option<impl Iterator<Item = (usize, usize)> + use<'b>> {
         let first = grids.floor(back.begins_at()?);

@@ -378,8 +378,8 @@ fn recovery_rates_per_fragmentation_pattern() {
 
 /// PNGs, which are followed from chunk to chunk within a stretch of the medium.
 mod chunks {
-    use argos_engine::carve::png::{self, Attempt, Limits, follow_chunks};
-    use argos_engine::carve::{Broken, Scratch, Verdict};
+    use argos_engine::carve::png::{self, Attempt, SearchLimits, follow_chunks};
+    use argos_engine::carve::{BrokenImage, Scratch, Verdict};
     use argos_engine::fixture::images::{Planted, photo_png, planted};
 
     use super::{BLOCK, ByteOffset, ByteRange, Duration, Instant, MEMORY, Spans, SparseDisk};
@@ -390,11 +390,11 @@ mod chunks {
         photo_png(300, 200, 0x1234_5678_9ABC_DEF0, 8 << 10)
     }
 
-    fn follow(layout: &Planted, claimed: &Spans, limits: Limits) -> Attempt {
+    fn follow(layout: &Planted, claimed: &Spans, limits: SearchLimits) -> Attempt {
         let (src, end) = (&mut layout.source(), layout.disk.len());
         let scratch = &mut Scratch::new();
         let header = layout.extents[0].start;
-        let broken: Broken = match png::validate(src, header, end, scratch) {
+        let broken: BrokenImage = match png::validate(src, header, end, scratch) {
             Ok(Verdict::Broken(broken)) => broken,
             verdict => panic!("no image in pieces: {verdict:?}"),
         };
@@ -405,7 +405,7 @@ mod chunks {
     fn a_piece_megabytes_from_its_header_is_found_on_either_side() {
         for starts in [[8 * MIB, 32 * MIB], [40 * MIB, 8 * MIB]] {
             let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
-            let found = follow(&layout, &Spans::default(), Limits::default());
+            let found = follow(&layout, &Spans::default(), SearchLimits::default());
             let found = found.reassembly.expect("the image");
             assert_eq!(found.extents, layout.extents);
             assert_eq!(layout.planted_bytes(), image());
@@ -418,9 +418,9 @@ mod chunks {
     fn the_places_nearest_the_break_come_first() {
         let starts = [40 * MIB, 42 * MIB];
         let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
-        let limits = Limits {
+        let limits = SearchLimits {
             max_hypotheses: 1_100,
-            ..Limits::default()
+            ..SearchLimits::default()
         };
         let found = follow(&layout, &Spans::default(), limits).reassembly;
         assert_eq!(found.expect("the image").extents, layout.extents);
@@ -435,7 +435,7 @@ mod chunks {
             extents: vec![ByteRange::new(ByteOffset::new(header), held.len() as u64)],
             image,
         };
-        let found = follow(&layout, &Spans::default(), Limits::default());
+        let found = follow(&layout, &Spans::default(), SearchLimits::default());
         assert_eq!(found.reassembly, None);
     }
 
@@ -456,7 +456,7 @@ mod chunks {
         let search = |claimed: &Spans| {
             let runs = [(); 3].map(|()| {
                 let began = Instant::now();
-                let attempt = follow(&layout, claimed, Limits::default());
+                let attempt = follow(&layout, claimed, SearchLimits::default());
                 let took = began.elapsed();
                 let found = attempt.reassembly.expect("the image");
                 assert_eq!(found.extents, layout.extents);

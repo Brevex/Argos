@@ -29,7 +29,7 @@ use super::{Run, consolidate};
 use crate::ScanError;
 use crate::carve::compose::compose;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
-use crate::carve::{Assembled, BLOCK_BYTES, Scratch, jpeg};
+use crate::carve::{BLOCK_BYTES, ExtentReader, Scratch, jpeg};
 use crate::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
     PixelImage, Spans, Stage, composite_over_white, meets_min_long_side,
@@ -189,7 +189,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let blank = free(&surface.blank, 1);
         // Less than a block is what lies behind the end of somebody's picture.
         let orphaned_jpeg = free(&surface.jpeg, BLOCK_BYTES as u64);
-        let orphaned_jpeg = orphaned_jpeg.saturating_add(surface.unlisted);
+        let orphaned_jpeg = orphaned_jpeg.saturating_add(surface.unlisted_jpeg_bytes);
         let known = [unreadable, recovered, in_use, blank, orphaned_jpeg];
         let known = known.into_iter().fold(0, u64::saturating_add);
         Some(Balance {
@@ -256,7 +256,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         let held = usize::try_from(length)
             .ok()
             .filter(|length| *length <= MAX_DECODE_BYTES);
-        let bytes = Assembled::new(self.view, &finding.extents);
+        let bytes = ExtentReader::new(self.view, &finding.extents);
         let mut digest = match held {
             Some(length) => read_whole(bytes, length, &mut self.whole),
             None => digest_of(bytes, length),
@@ -325,7 +325,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
                 .map_err(ScanError::sink)?;
         } else {
             let mut again = Repeat {
-                inner: Assembled::new(self.view, &finding.extents),
+                inner: ExtentReader::new(self.view, &finding.extents),
                 hasher: Sha256::new(),
                 expected: sha256,
                 differed: false,
@@ -376,7 +376,7 @@ impl<V: Read + Seek, S: ArtifactSink> Writer<'_, V, S> {
         let header = ByteRange::new(start, HEADER_BYTES);
         let mut bytes = Vec::new();
         // What lies in front of a place that does not read is kept.
-        let _ = Assembled::new(self.view, &[header]).read_to_end(&mut bytes);
+        let _ = ExtentReader::new(self.view, &[header]).read_to_end(&mut bytes);
         let size = decode::dimensions(Format::Jpeg, &bytes);
         (size, jpeg::metadata(&bytes))
     }

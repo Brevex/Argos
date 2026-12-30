@@ -43,12 +43,12 @@ pub const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How a JPEG begins: the start of the image, and the `0xFF` of the next
 /// marker. Source: ITU-T T.81, Annex B.1.
-const JPEG_SOI: [u8; 3] = [0xFF, 0xD8, 0xFF];
+const JPEG_SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 /// PNG file signature. Source: RFC 2083 / ISO 15948 §5.2.
 pub(crate) const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Bytes consecutive buffers given to [`Detector::hits_in`] have to share, or a
+/// Bytes consecutive buffers given to [`Detector::find_signatures`] have to share, or a
 /// signature across the boundary is lost.
 pub const SIGNATURE_OVERLAP_BYTES: usize = PNG_SIGNATURE.len() - 1;
 
@@ -80,7 +80,7 @@ impl Detector {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            jpeg_header: Finder::new(&JPEG_SOI),
+            jpeg_header: Finder::new(&JPEG_SIGNATURE),
             png_header: Finder::new(&PNG_SIGNATURE),
         }
     }
@@ -91,7 +91,7 @@ impl Detector {
     /// `start` is the absolute position of `window[0]`. Without the cap, free
     /// space filled with a repeated signature would exhaust the memory
     /// (`A-BOUNDED-ALLOC`).
-    pub fn hits_in(
+    pub fn find_signatures(
         &self,
         window: &[u8],
         start: ByteOffset,
@@ -107,7 +107,7 @@ impl Detector {
             // The finder goes on behind a hit, whose last byte can be the first
             // of the next one.
             let hits = [i, i + 2].into_iter();
-            let hits = hits.filter(|&i| begins_jpeg(&window[i..]));
+            let hits = hits.filter(|&i| starts_with_jpeg(&window[i..]));
             out.extend(hits.map(|i| at(i, Format::Jpeg)));
         }
         out.extend(
@@ -133,7 +133,7 @@ pub const MAX_SIGNATURE_BYTES: usize = PNG_SIGNATURE.len();
 pub fn identify(prefix: &[u8]) -> Option<Format> {
     if prefix.starts_with(&PNG_SIGNATURE) {
         Some(Format::Png)
-    } else if begins_jpeg(prefix) {
+    } else if starts_with_jpeg(prefix) {
         Some(Format::Jpeg)
     } else {
         None
@@ -146,9 +146,9 @@ pub fn identify(prefix: &[u8]) -> Option<Format> {
 /// The three bytes of the signature are in every 16 MB of any data, and only a
 /// fifth of those places has such a marker. To look at each of the others is one
 /// more place for a hard disk to go to.
-fn begins_jpeg(bytes: &[u8]) -> bool {
+fn starts_with_jpeg(bytes: &[u8]) -> bool {
     let is_marker = |code: &u8| *code == 0xFF || jpeg::has_segment(*code);
-    bytes.starts_with(&JPEG_SOI) && bytes.get(JPEG_SOI.len()).is_none_or(is_marker)
+    bytes.starts_with(&JPEG_SIGNATURE) && bytes.get(JPEG_SIGNATURE.len()).is_none_or(is_marker)
 }
 
 /// Validates the candidate at `start` as `format`, reading at most `limit -
@@ -178,9 +178,9 @@ pub enum Verdict {
     /// One whole image of this many bytes.
     Whole(u64),
     /// The beginning of an image, up to where it breaks off.
-    Broken(Broken),
+    Broken(BrokenImage),
     /// No image: nothing behind the signature decodes.
-    Nothing,
+    NotAnImage,
 }
 
 /// A candidate image that broke mid-stream, with what the decoder learned.
@@ -188,16 +188,16 @@ pub enum Verdict {
 /// A photograph can decode to its end and break all the same, where its pixels
 /// say that another one begins ([`join::torn`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Broken {
+pub struct BrokenImage {
     /// Where the image starts on the medium.
     #[serde(rename = "offset")]
-    pub header: ByteOffset,
+    pub start: ByteOffset,
     /// Where the decoder stopped, or where the pixels are torn. The fragment ends
     /// there or before, because a decoder can go on for a while in the bytes of
     /// something else.
     pub break_at: ByteOffset,
     /// First byte past the last unit that decoded whole, at or below
-    /// [`Broken::break_at`]: an MCU of a JPEG, a chunk of a PNG. `[header,
+    /// [`BrokenImage::break_at`]: an MCU of a JPEG, a chunk of a PNG. `[header,
     /// decoded_end)` is what the medium still holds of the image.
     pub decoded_end: ByteOffset,
     /// Format the header claimed.
@@ -208,15 +208,17 @@ pub struct Broken {
     /// Known without decoding anything, so that the search can spend its budget
     /// on photographs and not on cache entries.
     #[serde(flatten, with = "declared")]
-    pub declared: Option<(u32, u32)>,
+    pub declared_size: Option<(u32, u32)>,
     /// Units of the image the decoder accounted for: MCUs for a JPEG, and zero
     /// for a format that does not count in them.
-    pub decoded: u32,
+    #[serde(rename = "decoded")]
+    pub decoded_units: u32,
     /// Units the whole image takes, in the same counting.
-    pub required: u32,
+    #[serde(rename = "required")]
+    pub required_units: u32,
 }
 
-/// The two fields a manifest states [`Broken::declared`] in.
+/// The two fields a manifest states [`BrokenImage::declared_size`] in.
 mod declared {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -249,22 +251,22 @@ mod declared {
     }
 }
 
-impl Broken {
+impl BrokenImage {
     /// Whether the frame declares a picture at least `floor` pixels on its
     /// long side. A frame that declares nothing clears every floor.
     #[must_use]
-    pub fn clears(&self, floor: u32) -> bool {
-        meets_min_long_side(self.declared, floor)
+    pub fn meets_min_long_side(&self, floor: u32) -> bool {
+        meets_min_long_side(self.declared_size, floor)
     }
 
     /// How much of the image the decoder reached, from 0 to 1. Zero when its
     /// size is unknown.
     #[must_use]
-    pub fn progress(&self) -> f64 {
-        if self.required == 0 {
+    pub fn decoded_fraction(&self) -> f64 {
+        if self.required_units == 0 {
             return 0.0;
         }
-        f64::from(self.decoded) / f64::from(self.required)
+        f64::from(self.decoded_units) / f64::from(self.required_units)
     }
 }
 
@@ -304,9 +306,9 @@ impl Cost {
 /// Memory the validators use again for each candidate.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    stream: Vec<u8>,
-    seg: Vec<u8>,
-    inflate_out: Vec<u8>,
+    read_buffer: Vec<u8>,
+    payload: Vec<u8>,
+    inflated: Vec<u8>,
 }
 
 impl Scratch {
@@ -330,69 +332,69 @@ const FIRST_REFILL_BYTES: usize = 1024;
 const SECTOR_BYTES: usize = 512;
 
 /// Forward-only bounded cursor; positions are absolute source offsets.
-struct Bytes<'a, R> {
+struct ByteReader<'a, R> {
     src: &'a mut R,
     /// Absolute offset of `buf[0]`.
-    buf_start: u64,
+    buffer_start: u64,
     /// Valid length of `buf`.
-    buf_len: usize,
+    buffer_len: usize,
     /// Next unread index into `buf`.
-    idx: usize,
+    next_index: usize,
     /// Absolute end limit; no byte at or past it is ever returned.
     end: u64,
     /// Reused refill buffer, owned by the caller's `Scratch`.
-    buf: &'a mut Vec<u8>,
+    buffer: &'a mut Vec<u8>,
     /// Bytes the next refill reads, doubling up to [`REFILL_BYTES`].
-    step: usize,
+    refill_bytes: usize,
     /// How far behind a multiple of [`SECTOR_BYTES`] the sectors of the medium
     /// begin in this source.
-    sector_at: usize,
-    /// Where the first blank sector read begins ([`Bytes::note_blank`]), past
+    sector_phase: usize,
+    /// Where the first blank sector read begins ([`ByteReader::find_blank_sector`]), past
     /// every offset as long as none is known.
-    blank: u64,
+    first_blank_sector: u64,
 }
 
-impl<'a, R: Read + Seek> Bytes<'a, R> {
+impl<'a, R: Read + Seek> ByteReader<'a, R> {
     /// A cursor over `src` from `start` (absolute) up to `end` (exclusive).
-    fn new(src: &'a mut R, start: u64, end: u64, buf: &'a mut Vec<u8>) -> Self {
-        buf.clear();
+    fn new(src: &'a mut R, start: u64, end: u64, buffer: &'a mut Vec<u8>) -> Self {
+        buffer.clear();
         Self {
             src,
-            buf_start: start,
-            buf_len: 0,
-            idx: 0,
+            buffer_start: start,
+            buffer_len: 0,
+            next_index: 0,
             end,
-            buf,
-            step: FIRST_REFILL_BYTES,
-            sector_at: 0,
-            blank: u64::MAX,
+            buffer,
+            refill_bytes: FIRST_REFILL_BYTES,
+            sector_phase: 0,
+            first_blank_sector: u64::MAX,
         }
     }
 
     /// States that a sector of the medium begins at `at`, for a source that is
     /// no medium itself.
-    fn align_sectors(&mut self, at: u64) {
-        self.sector_at = usize::try_from(at % SECTOR_BYTES as u64).unwrap_or(0);
+    fn set_sector_start(&mut self, at: u64) {
+        self.sector_phase = usize::try_from(at % SECTOR_BYTES as u64).unwrap_or(0);
     }
 
     /// Absolute offset of the next unread byte.
-    fn pos(&self) -> u64 {
-        self.buf_start + self.idx as u64
+    fn position(&self) -> u64 {
+        self.buffer_start + self.next_index as u64
     }
 
     /// Next byte, or `None` at the end limit or source EOF.
     #[inline]
     fn next(&mut self) -> Result<Option<u8>, MediumError> {
-        if self.idx == self.buf_len && !self.refill()? {
+        if self.next_index == self.buffer_len && !self.refill()? {
             return Ok(None);
         }
-        let byte = self.buf[self.idx];
-        self.idx += 1;
+        let byte = self.buffer[self.next_index];
+        self.next_index += 1;
         Ok(Some(byte))
     }
 
     /// The next `N` bytes, or `None` when the limit or EOF cuts them short.
-    fn array<const N: usize>(&mut self) -> Result<Option<[u8; N]>, MediumError> {
+    fn read_array<const N: usize>(&mut self) -> Result<Option<[u8; N]>, MediumError> {
         let mut out = [0_u8; N];
         for slot in &mut out {
             let Some(byte) = self.next()? else {
@@ -405,15 +407,15 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
 
     /// Takes `n` buffered bytes, packed big-endian, when that many are there
     /// and none is `0xFF`. Each is then one byte of the data as well as of the
-    /// medium, and [`Bytes::rewind`] can give them back.
+    /// medium, and [`ByteReader::rewind`] can give them back.
     #[inline]
-    fn take_clean(&mut self, n: usize) -> Option<u64> {
+    fn take_unescaped(&mut self, n: usize) -> Option<u64> {
         debug_assert!(n <= 8, "a window wider than a u64 cannot be packed: {n}");
-        let end = self.idx.checked_add(n)?;
-        if end > self.buf_len {
+        let end = self.next_index.checked_add(n)?;
+        if end > self.buffer_len {
             return None;
         }
-        let window = self.buf.get(self.idx..end)?;
+        let window = self.buffer.get(self.next_index..end)?;
         let mut packed = 0_u64;
         for byte in window {
             if *byte == 0xFF {
@@ -421,20 +423,20 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
             }
             packed = (packed << 8) | u64::from(*byte);
         }
-        self.idx = end;
+        self.next_index = end;
         Some(packed)
     }
 
-    /// Gives back `n` bytes taken with [`Bytes::take_clean`] since the last
+    /// Gives back `n` bytes taken with [`ByteReader::take_unescaped`] since the last
     /// refill.
     #[inline]
     fn rewind(&mut self, n: usize) {
-        self.idx = self.idx.saturating_sub(n);
+        self.next_index = self.next_index.saturating_sub(n);
     }
 
     /// Goes to `at`, in front of or behind what was read.
-    fn go_to(&mut self, at: u64) {
-        (self.buf_start, self.buf_len, self.idx) = (at, 0, 0);
+    fn move_to(&mut self, at: u64) {
+        (self.buffer_start, self.buffer_len, self.next_index) = (at, 0, 0);
     }
 
     /// Appends exactly `n` bytes to `out`. `false`, and nothing appended, when
@@ -444,13 +446,13 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         out.reserve(n);
         let mut remaining = n;
         while remaining > 0 {
-            if self.idx == self.buf_len && !self.refill()? {
+            if self.next_index == self.buffer_len && !self.refill()? {
                 out.truncate(mark);
                 return Ok(false);
             }
-            let take = remaining.min(self.buf_len - self.idx);
-            out.extend_from_slice(&self.buf[self.idx..self.idx + take]);
-            self.idx += take;
+            let take = remaining.min(self.buffer_len - self.next_index);
+            out.extend_from_slice(&self.buffer[self.next_index..self.next_index + take]);
+            self.next_index += take;
             remaining -= take;
         }
         Ok(true)
@@ -458,63 +460,63 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
 
     /// Skips `n` bytes; `false` when the limit is hit first.
     fn skip(&mut self, n: u64) -> bool {
-        let buffered = (self.buf_len - self.idx) as u64;
+        let buffered = (self.buffer_len - self.next_index) as u64;
         if n <= buffered {
-            self.idx += usize::try_from(n).unwrap_or_else(|_| {
+            self.next_index += usize::try_from(n).unwrap_or_else(|_| {
                 unreachable!("n <= buffered bytes, which fits usize");
             });
             return true;
         }
-        let target = self.pos().saturating_add(n);
+        let target = self.position().saturating_add(n);
         if target > self.end {
             // Position past the limit: consume what is buffered and report short.
-            self.idx = self.buf_len;
-            self.buf_start = target.min(self.end);
-            self.buf_len = 0;
-            self.idx = 0;
+            self.next_index = self.buffer_len;
+            self.buffer_start = target.min(self.end);
+            self.buffer_len = 0;
+            self.next_index = 0;
             return false;
         }
-        self.buf_start = target;
-        self.buf_len = 0;
-        self.idx = 0;
+        self.buffer_start = target;
+        self.buffer_len = 0;
+        self.next_index = 0;
         true
     }
 
     /// Refills the buffer at the current position; `false` at the limit or the
     /// end. A failure names that position and leaves it where it was.
     fn refill(&mut self) -> Result<bool, MediumError> {
-        let pos = self.pos();
+        let pos = self.position();
         if pos >= self.end {
             return Ok(false);
         }
         let left = usize::try_from(self.end - pos).unwrap_or(usize::MAX);
         // Up to the end of a sector, so that each is seen in one piece.
-        let want = left.min(self.step - self.within_sector(pos));
-        self.step = self.step.saturating_mul(2).min(REFILL_BYTES);
-        let before = self.buf.get(..self.buf_len);
+        let want = left.min(self.refill_bytes - self.offset_in_sector(pos));
+        self.refill_bytes = self.refill_bytes.saturating_mul(2).min(REFILL_BYTES);
+        let before = self.buffer.get(..self.buffer_len);
         let before = before.and_then(<[u8]>::last_chunk).copied();
-        self.buf.resize(want, 0);
-        let filled = read_up_to(self.src, pos, self.buf)?;
-        self.buf.truncate(filled);
-        self.buf_start = pos;
-        self.buf_len = filled;
-        self.idx = 0;
-        if self.blank == u64::MAX {
-            self.note_blank(before);
+        self.buffer.resize(want, 0);
+        let filled = read_up_to(self.src, pos, self.buffer)?;
+        self.buffer.truncate(filled);
+        self.buffer_start = pos;
+        self.buffer_len = filled;
+        self.next_index = 0;
+        if self.first_blank_sector == u64::MAX {
+            self.find_blank_sector(before);
         }
         Ok(filled > 0)
     }
 
     /// Looks for a blank sector anew, in what is unread and what follows.
-    fn watch_for_blank(&mut self) {
-        self.blank = u64::MAX;
-        self.note_blank(None);
+    fn restart_blank_search(&mut self) {
+        self.first_blank_sector = u64::MAX;
+        self.find_blank_sector(None);
     }
 
     /// How far into a sector of the medium `pos` lies.
-    fn within_sector(&self, pos: u64) -> usize {
+    fn offset_in_sector(&self, pos: u64) -> usize {
         let within = usize::try_from(pos % SECTOR_BYTES as u64).unwrap_or(0);
-        (within + SECTOR_BYTES - self.sector_at) % SECTOR_BYTES
+        (within + SECTOR_BYTES - self.sector_phase) % SECTOR_BYTES
     }
 
     /// Notes the first blank sector among the unread bytes. `before` are the two
@@ -523,10 +525,10 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
     /// What was never written, or was erased, reads as one byte repeated, from
     /// the start of a sector on. Data can hold such a row too, but it hardly
     /// ever begins there. It may well end on one such byte, and seldom on two.
-    fn note_blank(&mut self, before: Option<[u8; 2]>) {
-        let pos = self.pos();
-        let unread = &self.buf[self.idx..self.buf_len];
-        let begun = (SECTOR_BYTES - self.within_sector(pos)) % SECTOR_BYTES;
+    fn find_blank_sector(&mut self, before: Option<[u8; 2]>) {
+        let pos = self.position();
+        let unread = &self.buffer[self.next_index..self.buffer_len];
+        let begun = (SECTOR_BYTES - self.offset_in_sector(pos)) % SECTOR_BYTES;
         let Some((begun, sectors)) = unread.split_at_checked(begun) else {
             return;
         };
@@ -535,7 +537,7 @@ impl<'a, R: Read + Seek> Bytes<'a, R> {
         for sector in sectors.as_chunks::<SECTOR_BYTES>().0 {
             let first = sector[0];
             if before != Some([first; 2]) && sector.iter().all(|byte| *byte == first) {
-                self.blank = at;
+                self.first_blank_sector = at;
                 return;
             }
             before = sector.last_chunk().copied();
@@ -555,7 +557,7 @@ pub const BLOCK_BYTES: usize = 4096;
 /// With this and the next two limits, no block is missed of a photograph with
 /// the noise of a sensor and a quality of 85 or more, among 86,000. Of 77,830
 /// blocks of the files of a Linux system, 23 pass.
-const JPEG_ENTROPY_BITS: f32 = 6.0;
+const MIN_JPEG_ENTROPY_BITS: f32 = 6.0;
 
 /// Fewest `FF 00` pairs in a block of JPEG data.
 ///
@@ -563,7 +565,7 @@ const JPEG_ENTROPY_BITS: f32 = 6.0;
 /// and in a smooth area only a few. One is enough: other compressed data has as
 /// many `0xFF`, and a zero behind all of them happens in one block of a hundred
 /// million.
-const MIN_STUFFING_PER_BLOCK: u32 = 1;
+const MIN_ESCAPED_FF_PER_BLOCK: u32 = 1;
 
 /// Percentage of the `0xFF` bytes that must be followed by `0x00` or a restart
 /// marker. Inside a scan all of them are.
@@ -572,19 +574,19 @@ const MIN_LEGAL_FF_PERCENT: u32 = 80;
 /// Where a medium is blank and where it holds the data of a JPEG, in blocks of
 /// [`BLOCK_BYTES`] counted from its start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Surface {
+pub struct BlockMap {
     /// Blocks with one value throughout: never written, or erased.
     pub blank: Vec<ByteRange>,
     /// Blocks with the data of a JPEG, whole or not.
     pub jpeg: Vec<ByteRange>,
     /// Bytes of such data for which there was no room in the list.
-    pub unlisted: u64,
+    pub unlisted_jpeg_bytes: u64,
     /// Blocks that could be a smooth part of a picture. Nothing in them says that
     /// they are, so they count only beside those that do.
-    smooth: Vec<ByteRange>,
+    maybe_jpeg: Vec<ByteRange>,
 }
 
-impl Surface {
+impl BlockMap {
     /// Most runs of each kind that one thread keeps, in 8 MB
     /// (`A-BOUNDED-ALLOC`). A disk of 1 TB full of photographs has about as
     /// many runs as it has photographs, and they are shared out.
@@ -593,12 +595,12 @@ impl Surface {
     /// Most bytes that count on each side of the data of a JPEG because they
     /// could be a smooth part of the same picture. The sky of a photograph of ten
     /// million pixels takes less than half of it.
-    const SMOOTH_BYTES: u64 = 64 * BLOCK_BYTES as u64;
+    const MAX_SMOOTH_BYTES: u64 = 64 * BLOCK_BYTES as u64;
 
     /// Adds every block that lies whole in `window`, which begins at `start`.
     /// So no block is lost when consecutive windows share [`BLOCK_BYTES`].
-    /// [`Surface::normalize`] follows the last window.
-    pub fn scan(&mut self, window: &[u8], start: ByteOffset) {
+    /// [`BlockMap::normalize`] follows the last window.
+    pub fn add_window(&mut self, window: &[u8], start: ByteOffset) {
         let start = start.get();
         let first = usize::try_from(start.wrapping_neg() % BLOCK_BYTES as u64).unwrap_or(0);
         let blocks = window.get(first..).unwrap_or_default().as_chunks().0;
@@ -608,15 +610,15 @@ impl Surface {
                 (&mut self.blank, 0)
             } else if is_jpeg_data(block) {
                 (&mut self.jpeg, BLOCK_BYTES as u64)
-            } else if is_smooth(block) {
-                (&mut self.smooth, 0)
+            } else if could_be_jpeg_data(block) {
+                (&mut self.maybe_jpeg, 0)
             } else {
                 continue;
             };
             if runs.len() < Self::MAX_RUNS {
                 push_coalescing(runs, at, BLOCK_BYTES as u64);
             } else {
-                self.unlisted += unlisted;
+                self.unlisted_jpeg_bytes += unlisted;
             }
         }
     }
@@ -625,22 +627,22 @@ impl Surface {
     pub fn merge(&mut self, other: Self) {
         self.blank.extend(other.blank);
         self.jpeg.extend(other.jpeg);
-        self.smooth.extend(other.smooth);
-        self.unlisted += other.unlisted;
+        self.maybe_jpeg.extend(other.maybe_jpeg);
+        self.unlisted_jpeg_bytes += other.unlisted_jpeg_bytes;
     }
 
     /// Puts both lists in the order of the medium, each block in them once, and
     /// settles which blocks are a smooth part of a picture.
     pub fn normalize(&mut self) {
-        for runs in [&mut self.blank, &mut self.jpeg, &mut self.smooth] {
+        for runs in [&mut self.blank, &mut self.jpeg, &mut self.maybe_jpeg] {
             sort_and_coalesce(runs);
         }
         let mut beside = Vec::new();
-        for run in mem::take(&mut self.smooth) {
+        for run in mem::take(&mut self.maybe_jpeg) {
             let (start, end) = (run.start.get(), run.end_saturating().get());
             let next = self.jpeg.partition_point(|jpeg| jpeg.start < run.start);
             let before = next.checked_sub(1).and_then(|last| self.jpeg.get(last));
-            let len = run.len.min(Self::SMOOTH_BYTES);
+            let len = run.len.min(Self::MAX_SMOOTH_BYTES);
             if before.is_some_and(|jpeg| jpeg.end_saturating().get() == start) {
                 beside.push(ByteRange::new(run.start, len));
             }
@@ -665,18 +667,18 @@ pub(super) fn is_blank<const BYTES: usize>(block: &[u8; BYTES]) -> bool {
 /// Whether a block holds the data of a JPEG, and not only could. The cheaper
 /// questions come first, because nearly every block of a medium fails them.
 pub(super) fn is_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
-    stuffing(block) >= MIN_STUFFING_PER_BLOCK
-        && data_of(block).is_some_and(|data| entropy(data) >= JPEG_ENTROPY_BITS)
+    count_escaped_ff(block) >= MIN_ESCAPED_FF_PER_BLOCK
+        && jpeg_data_in(block).is_some_and(|data| shannon_entropy(data) >= MIN_JPEG_ENTROPY_BITS)
 }
 
 /// Whether a block could be a smooth part of a picture: as dense as the data of
 /// a JPEG, and without any `0xFF` that would have to be escaped.
-fn is_smooth(block: &[u8; BLOCK_BYTES]) -> bool {
-    memchr::memchr(0xFF, block).is_none() && entropy(block) >= JPEG_ENTROPY_BITS
+fn could_be_jpeg_data(block: &[u8; BLOCK_BYTES]) -> bool {
+    memchr::memchr(0xFF, block).is_none() && shannon_entropy(block) >= MIN_JPEG_ENTROPY_BITS
 }
 
 /// How many `FF 00` pairs a block holds.
-fn stuffing(block: &[u8; BLOCK_BYTES]) -> u32 {
+fn count_escaped_ff(block: &[u8; BLOCK_BYTES]) -> u32 {
     /// Short enough for a byte to count what is in it, so that the compiler
     /// counts as many places at once as a register has bytes.
     const GROUP_BYTES: usize = 128;
@@ -694,7 +696,7 @@ fn stuffing(block: &[u8; BLOCK_BYTES]) -> u32 {
 }
 
 /// Shannon entropy of `block`, in bits per byte.
-fn entropy(block: &[u8]) -> f32 {
+fn shannon_entropy(block: &[u8]) -> f32 {
     let mut histogram = [0_u32; 256];
     for &byte in block {
         histogram[usize::from(byte)] += 1;
@@ -723,7 +725,7 @@ fn entropy(block: &[u8]) -> f32 {
 /// the marker that ends the image. `None` when less than
 /// [`MIN_LEGAL_FF_PERCENT`] of its `0xFF` are used as a scan uses them: escaped,
 /// or restart markers in their order. Source: T.81 §B.2.1.
-fn data_of(block: &[u8; BLOCK_BYTES]) -> Option<&[u8]> {
+fn jpeg_data_in(block: &[u8; BLOCK_BYTES]) -> Option<&[u8]> {
     let (mut legal, mut total) = (0_u32, 0_u32);
     // Restart markers run RST0 to RST7. A block starts anywhere in that cycle,
     // so its first marker sets the phase.
@@ -766,38 +768,42 @@ pub const MAX_FRAGMENTS: usize = 16;
 /// The places where the pieces of a file can begin: the clusters of the volume
 /// it was written to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Grid {
-    unit: NonZero<u64>,
-    /// The first place, below `unit`.
+pub struct ClusterGrid {
+    cluster_bytes: NonZero<u64>,
+    /// The first place, below `cluster_bytes`.
     origin: u64,
 }
 
-impl Default for Grid {
+impl Default for ClusterGrid {
     /// The blocks of the medium.
     fn default() -> Self {
         Self::of_blocks(0)
     }
 }
 
-impl Grid {
-    /// The grid with a place every `unit` bytes, of which `through` is one.
+impl ClusterGrid {
+    /// The grid with a place every `cluster_bytes` bytes, of which `any_cluster` is one.
     #[must_use]
-    pub const fn new(unit: NonZero<u64>, through: u64) -> Self {
-        let origin = through % unit.get();
-        Self { unit, origin }
+    pub const fn new(cluster_bytes: NonZero<u64>, any_cluster: u64) -> Self {
+        let origin = any_cluster % cluster_bytes.get();
+        Self {
+            cluster_bytes,
+            origin,
+        }
     }
 
     /// The same with [`BLOCK_BYTES`] for a unit, for when no volume says it.
     #[must_use]
-    pub const fn of_blocks(through: u64) -> Self {
-        const UNIT: NonZero<u64> = NonZero::new(BLOCK_BYTES as u64).expect("a block has bytes");
-        Self::new(UNIT, through)
+    pub const fn of_blocks(any_block: u64) -> Self {
+        const CLUSTER_BYTES: NonZero<u64> =
+            NonZero::new(BLOCK_BYTES as u64).expect("a block has bytes");
+        Self::new(CLUSTER_BYTES, any_block)
     }
 
     /// Bytes from one place to the next.
     #[must_use]
-    pub const fn unit(self) -> u64 {
-        self.unit.get()
+    pub const fn cluster_bytes(self) -> u64 {
+        self.cluster_bytes.get()
     }
 
     /// The place at or below `at`. In front of the first there is none, and every
@@ -805,22 +811,22 @@ impl Grid {
     #[must_use]
     pub fn floor(self, at: u64) -> u64 {
         at.checked_sub(self.origin)
-            .map_or(at, |into| at - into % self.unit)
+            .map_or(at, |into| at - into % self.cluster_bytes)
     }
 
     /// The place at or above `at`.
     #[must_use]
     pub fn ceil(self, at: u64) -> u64 {
-        if self.has(at) {
+        if self.contains(at) {
             at
         } else {
-            self.floor(at).saturating_add(self.unit())
+            self.floor(at).saturating_add(self.cluster_bytes())
         }
     }
 
     /// Whether `at` is one of the places.
     #[must_use]
-    pub fn has(self, at: u64) -> bool {
+    pub fn contains(self, at: u64) -> bool {
         self.floor(at) == at
     }
 }
@@ -831,18 +837,18 @@ impl Grid {
 /// on those of another, and they need not be the same: partitions began at sector 63
 /// until about 2007, and have begun at a whole mebibyte since.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grids {
-    own: Grid,
-    others: Box<[Grid]>,
+pub struct ClusterGrids {
+    own: ClusterGrid,
+    others: Box<[ClusterGrid]>,
 }
 
-impl Grids {
+impl ClusterGrids {
     /// Those of a file that lies on `own`, where there have been volumes with the
     /// grids `others`. The blocks of the medium are one of them, for any volume that
     /// is not known.
     #[must_use]
-    pub fn new(own: Grid, others: impl IntoIterator<Item = Grid>) -> Self {
-        let others = others.into_iter().chain([Grid::default()]);
+    pub fn new(own: ClusterGrid, others: impl IntoIterator<Item = ClusterGrid>) -> Self {
+        let others = others.into_iter().chain([ClusterGrid::default()]);
         Self {
             own,
             others: others.filter(|grid| *grid != own).collect(),
@@ -852,7 +858,7 @@ impl Grids {
     /// The grid of the file: each of its pieces begins on it, and ends there unless
     /// something was written over it.
     #[must_use]
-    pub const fn own(&self) -> Grid {
+    pub const fn own(&self) -> ClusterGrid {
         self.own
     }
 
@@ -866,15 +872,15 @@ impl Grids {
     /// The first place on any of them that is behind `at`.
     #[must_use]
     pub fn next(&self, at: u64) -> u64 {
-        let next = |grid: Grid| grid.floor(at).saturating_add(grid.unit());
+        let next = |grid: ClusterGrid| grid.floor(at).saturating_add(grid.cluster_bytes());
         let others = self.others.iter().map(|grid| next(*grid));
         others.fold(next(self.own), u64::min)
     }
 }
 
-impl From<Grid> for Grids {
+impl From<ClusterGrid> for ClusterGrids {
     /// Those of a file of which no volume is known but its own.
-    fn from(own: Grid) -> Self {
+    fn from(own: ClusterGrid) -> Self {
         Self::new(own, [])
     }
 }
@@ -883,27 +889,27 @@ impl From<Grid> for Grids {
 /// bytes were ever apart. Offsets are those of the file: zero is its first
 /// byte, wherever that lies.
 #[derive(Debug)]
-pub struct Assembled<'a, R> {
+pub struct ExtentReader<'a, R> {
     src: &'a mut R,
     extents: &'a [ByteRange],
     /// Extent currently being read.
-    index: usize,
+    extent_index: usize,
     /// Bytes already produced from the current extent.
-    consumed: u64,
+    offset_in_extent: u64,
     /// Whether the source is positioned for the current extent.
-    positioned: bool,
+    is_positioned: bool,
 }
 
-impl<'a, R: Read + Seek> Assembled<'a, R> {
+impl<'a, R: Read + Seek> ExtentReader<'a, R> {
     /// Presents `extents` of `src` as one stream, in the given order. That is
     /// the order of the file, whose later bytes often lie at lower offsets.
     pub fn new(src: &'a mut R, extents: &'a [ByteRange]) -> Self {
         Self {
             src,
             extents,
-            index: 0,
-            consumed: 0,
-            positioned: false,
+            extent_index: 0,
+            offset_in_extent: 0,
+            is_positioned: false,
         }
     }
 
@@ -923,29 +929,29 @@ impl<'a, R: Read + Seek> Assembled<'a, R> {
     fn position(&self) -> u64 {
         self.extents
             .iter()
-            .take(self.index)
+            .take(self.extent_index)
             .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
-            .saturating_add(self.consumed)
+            .saturating_add(self.offset_in_extent)
     }
 }
 
-impl<R: Read + Seek> Read for Assembled<'_, R> {
+impl<R: Read + Seek> Read for ExtentReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            let Some(extent) = self.extents.get(self.index) else {
+            let Some(extent) = self.extents.get(self.extent_index) else {
                 return Ok(0);
             };
-            let remaining = extent.len.saturating_sub(self.consumed);
+            let remaining = extent.len.saturating_sub(self.offset_in_extent);
             if remaining == 0 {
-                self.index += 1;
-                self.consumed = 0;
-                self.positioned = false;
+                self.extent_index += 1;
+                self.offset_in_extent = 0;
+                self.is_positioned = false;
                 continue;
             }
-            if !self.positioned {
+            if !self.is_positioned {
                 let at = extent
                     .start
-                    .checked_add(self.consumed)
+                    .checked_add(self.offset_in_extent)
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -954,7 +960,7 @@ impl<R: Read + Seek> Read for Assembled<'_, R> {
                     })?
                     .get();
                 self.src.seek(SeekFrom::Start(at))?;
-                self.positioned = true;
+                self.is_positioned = true;
             }
             let want = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
@@ -969,13 +975,13 @@ impl<R: Read + Seek> Read for Assembled<'_, R> {
                     "the medium ends inside an extent this file claims",
                 ));
             }
-            self.consumed = self.consumed.saturating_add(read as u64);
+            self.offset_in_extent = self.offset_in_extent.saturating_add(read as u64);
             return Ok(read);
         }
     }
 }
 
-impl<R: Read + Seek> Seek for Assembled<'_, R> {
+impl<R: Read + Seek> Seek for ExtentReader<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target = match pos {
             SeekFrom::Start(offset) => Some(offset),
@@ -992,13 +998,13 @@ impl<R: Read + Seek> Seek for Assembled<'_, R> {
         // Extent lists are short: a fragment budget bounds them, or the run
         // count of a filesystem.
         let mut remaining = target;
-        self.index = self.extents.len();
-        self.consumed = 0;
-        self.positioned = false;
+        self.extent_index = self.extents.len();
+        self.offset_in_extent = 0;
+        self.is_positioned = false;
         for (index, extent) in self.extents.iter().enumerate() {
             if remaining < extent.len {
-                self.index = index;
-                self.consumed = remaining;
+                self.extent_index = index;
+                self.offset_in_extent = remaining;
                 break;
             }
             remaining = remaining.saturating_sub(extent.len);

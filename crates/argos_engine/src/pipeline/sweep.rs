@@ -18,8 +18,8 @@ use crossbeam_channel::{Receiver, Sender};
 
 use super::{Cached, Counter, Run, judge, photographs, read_exact_at, share_out};
 use crate::carve::{
-    self, BLOCK_BYTES, Broken, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Surface,
-    Verdict, jpeg,
+    self, BLOCK_BYTES, BlockMap, BrokenImage, Candidate, Detector, SIGNATURE_OVERLAP_BYTES,
+    Scratch, Verdict, jpeg,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::{self, FsStructures, Volume, WINDOW_OVERLAP_BYTES};
@@ -60,7 +60,7 @@ struct Chunk {
 pub(super) struct Swept {
     pub(super) candidates: Vec<Candidate>,
     pub(super) residue: FsStructures,
-    pub(super) surface: Surface,
+    pub(super) surface: BlockMap,
     /// The limits it reached, each of which left out something of what it says.
     pub(super) ceilings: BTreeSet<Ceiling>,
 }
@@ -70,13 +70,15 @@ impl Swept {
     /// the `stages` of the run need.
     fn look_at(&mut self, part: &[u8], start: ByteOffset, detector: &Detector, stages: Stages) {
         let (images, residue) = (&mut self.candidates, &mut self.residue);
-        if stages.carving && !detector.hits_in(part, start, MAX_CANDIDATES_PER_WORKER, images) {
+        if stages.carving
+            && !detector.find_signatures(part, start, MAX_CANDIDATES_PER_WORKER, images)
+        {
             self.ceilings.insert(Ceiling::Detection);
         }
         if stages.filesystem && !fs::scan_window(part, start, residue) {
             self.ceilings.insert(Ceiling::Metadata);
         }
-        self.surface.scan(part, start);
+        self.surface.add_window(part, start);
     }
 }
 
@@ -312,12 +314,12 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         self.report.coverage.dropped_unreadable += cut.len() as u64;
         // Damage is no more than a hole in a photograph, whose end can lie behind
         // it. The chunks of a PNG are of no use without those before them.
-        let (photographs, others): (Vec<Broken>, Vec<Broken>) = cut
+        let (photographs, others): (Vec<BrokenImage>, Vec<BrokenImage>) = cut
             .into_iter()
             .partition(|broken| broken.format == Format::Jpeg);
         broken.extend(photographs);
         // The stage after this must not depend on which worker finished first.
-        broken.sort_unstable_by_key(|entry: &Broken| (entry.header, entry.break_at));
+        broken.sort_unstable_by_key(|entry: &BrokenImage| (entry.start, entry.break_at));
         self.report.fragmentation = broken;
         self.torn = torn.into_iter().map(|image| (image.start, image)).collect();
         self.progress.emit(ScanEvent::StageFinished {
@@ -393,12 +395,12 @@ struct Validator<'a, V> {
     /// The images that validated, and the thumbnails that did.
     found: Vec<Finding>,
     /// The images that broke off, for reassembly to look for the rest.
-    broken: Vec<Broken>,
+    broken: Vec<BrokenImage>,
     /// The whole ones that are among them all the same.
     torn: Vec<ByteRange>,
     /// The images that end at bytes that do not read. What comes next of them
     /// lies there.
-    cut: Vec<Broken>,
+    cut: Vec<BrokenImage>,
     /// Candidates that produced no finding at all.
     rejected: u64,
 }
@@ -441,7 +443,7 @@ impl<V: Read + Seek> Validator<'_, V> {
                     self.cut.push(broken);
                 }
                 Verdict::Broken(broken) => self.broken.push(broken),
-                Verdict::Nothing => {}
+                Verdict::NotAnImage => {}
             }
             limit = readable;
         }

@@ -32,12 +32,12 @@ use std::time::{Duration, Instant};
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
-use argos_engine::carve::png::{self, Limits};
+use argos_engine::carve::png::{self, SearchLimits};
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
-    self, Assembled, Broken, Detector, Grid, Grids, Scratch, Surface, Verdict, decode, entropy,
-    jpeg,
+    self, BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Detector, ExtentReader, Scratch,
+    Verdict, decode, entropy, jpeg,
 };
 use argos_engine::finding::{ByteOffset, ByteRange, Format, ResumePoint, Spans};
 use argos_engine::fixture::volumes::{
@@ -660,7 +660,7 @@ fn read_jpeg(bytes: &[u8]) {
     if let Some(found) = jpeg::thumbnail(src, START, end, scratch).expect("read") {
         assert!(found.end().is_some_and(|at| at.get() <= end), "{found:?}");
     }
-    let listed = jpeg::appended(src, START, end, scratch).expect("read");
+    let listed = jpeg::appended_images(src, START, end, scratch).expect("read");
     assert!(listed.len() <= bytes.len() / 16, "{listed:?}");
 
     let scan = entropy::scan(src, START, end, scratch).expect("read");
@@ -689,9 +689,11 @@ fn check_verdict(verdict: &Verdict, start: ByteOffset, end: u64) {
                 broken.break_at,
                 ByteOffset::new(end),
             ];
-            broken.header == start && broken.decoded <= broken.required && ends.is_sorted()
+            broken.start == start
+                && broken.decoded_units <= broken.required_units
+                && ends.is_sorted()
         }
-        Verdict::Nothing => true,
+        Verdict::NotAnImage => true,
     };
     assert!(is_right, "{verdict:?} at {start:?} in {end} bytes");
 }
@@ -821,14 +823,14 @@ fn read_surface(medium: &[u8]) {
     const BLOCK: usize = carve::BLOCK_BYTES;
     // The medium goes on in front of what is given, and not by whole blocks.
     let start = 5 * BLOCK - 700;
-    let mut whole = Surface::default();
-    whole.scan(medium, ByteOffset::new(start as u64));
+    let mut whole = BlockMap::default();
+    whole.add_window(medium, ByteOffset::new(start as u64));
     whole.normalize();
-    let mut parts = Surface::default();
+    let mut parts = BlockMap::default();
     for from in (0..medium.len()).step_by(3 * BLOCK + 512).rev() {
         let end = medium.len().min(from + 4 * BLOCK + 512);
-        let mut part = Surface::default();
-        part.scan(&medium[from..end], ByteOffset::new((start + from) as u64));
+        let mut part = BlockMap::default();
+        part.add_window(&medium[from..end], ByteOffset::new((start + from) as u64));
         parts.merge(part);
     }
     parts.normalize();
@@ -841,8 +843,8 @@ fn read_surface(medium: &[u8]) {
     let blocks = medium.get(700..).unwrap_or_default().as_chunks::<BLOCK>().0;
     for (index, block) in blocks.iter().enumerate() {
         let at = 700 + index * BLOCK;
-        let mut alone = Surface::default();
-        alone.scan(block, START);
+        let mut alone = BlockMap::default();
+        alone.add_window(block, START);
         if has(&whole.jpeg, at) {
             assert!(!alone.jpeg.is_empty() || !block.contains(&0xFF), "{at}");
         } else {
@@ -872,13 +874,13 @@ fn surfaces_of_anything() {
 fn read_fragments(medium: &[u8]) {
     let (src, scratch) = (&mut Metered::new(medium), &mut Scratch::new());
     let len = medium.len() as u64;
-    let limits = Limits {
+    let limits = SearchLimits {
         max_hypotheses: 64,
         max_fragments: 4,
-        ..Limits::default()
+        ..SearchLimits::default()
     };
     let mut hits = Vec::new();
-    Detector::new().hits_in(medium, START, 8, &mut hits);
+    Detector::new().find_signatures(medium, START, 8, &mut hits);
     let mut broken = Vec::new();
     for hit in hits {
         let verdict = carve::validate(hit.format, src, hit.offset, len, scratch);
@@ -893,13 +895,13 @@ fn read_fragments(medium: &[u8]) {
     if let Some(&[low, high, after, format]) = medium.first_chunk() {
         let header = ByteOffset::new(u64::from(u16::from_le_bytes([low, high])));
         let break_at = ByteOffset::new(header.get() + 64 * u64::from(after));
-        broken.push(Broken {
-            header,
+        broken.push(BrokenImage {
+            start: header,
             break_at,
             format: [Format::Jpeg, Format::Png][usize::from(format % 2)],
-            declared: None,
-            decoded: 0,
-            required: 0,
+            declared_size: None,
+            decoded_units: 0,
+            required_units: 0,
             decoded_end: break_at,
         });
     }
@@ -915,7 +917,7 @@ fn read_fragments(medium: &[u8]) {
             check_whole(&found.extents, Format::Png, medium);
         }
     }
-    let headers = broken.iter().map(|broken| broken.header).collect();
+    let headers = broken.iter().map(|broken| broken.start).collect();
     read_photographs(medium, &headers);
 }
 
@@ -925,7 +927,7 @@ fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
     let nobody = Spans::default();
     for &header in headers {
         let src = &mut Metered::new(medium);
-        let photograph = Photograph::read(src, header, len, Grid::default(), scratch);
+        let photograph = Photograph::read(src, header, len, ClusterGrid::default(), scratch);
         let Some(photograph) = photograph.expect("read") else {
             continue;
         };
@@ -973,7 +975,7 @@ fn check_whole(extents: &[ByteRange], format: Format, medium: &[u8]) {
     check_once(extents, medium);
     let total: u64 = extents.iter().map(|extent| extent.len).sum();
     let mut src = Cursor::new(medium);
-    let mut joined = Assembled::new(&mut src, extents);
+    let mut joined = ExtentReader::new(&mut src, extents);
     let verdict = carve::validate(format, &mut joined, START, total, &mut Scratch::new());
     assert!(
         matches!(verdict, Ok(Verdict::Whole(length)) if length == total),
@@ -1002,7 +1004,7 @@ fn fragmented_images() {
 fn put_around_gaps(medium: &[u8]) -> usize {
     let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
     let src = &mut Metered::new(medium);
-    let photograph = Photograph::read(src, START, len, Grid::default(), scratch);
+    let photograph = Photograph::read(src, START, len, ClusterGrid::default(), scratch);
     let Some(photograph) = photograph.expect("read") else {
         return 0;
     };
@@ -1120,7 +1122,7 @@ fn show_pieces(medium: &[u8]) -> usize {
     let mut shown = 0;
     let own = Lender::read(&mut Metered::new(medium), START, len, scratch);
     let typical = Lender::typical().swap_remove(0);
-    let grids = Grids::from(Grid::of_blocks(0));
+    let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     for lender in own.expect("read").into_iter().chain([typical]) {
         let src = &mut Metered::new(medium);
         let header = lender.header(scratch).expect("it reads nothing");

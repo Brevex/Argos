@@ -419,10 +419,10 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
     let [point] = report.fragmentation.as_slice() else {
         panic!("the break must be recorded: {report:?}");
     };
-    assert_eq!(point.header.get(), at as u64);
+    assert_eq!(point.start.get(), at as u64);
     assert_eq!(point.format, Format::Png);
     assert_eq!(
-        point.declared,
+        point.declared_size,
         Some((width, height)),
         "and it must state the size it claims, so a floor can act on it"
     );
@@ -4552,7 +4552,7 @@ fn a_photograph_whose_pixels_are_torn_is_reported_as_it_lies() {
             .collect();
         assert_eq!(left.overlaps(found.finding.extents[0]), !is_searched);
         let mut broken = report.fragmentation.iter();
-        let broken = broken.find(|broken| broken.header.get() == turns.at as u64);
+        let broken = broken.find(|broken| broken.start.get() == turns.at as u64);
         let break_at = broken.expect("it is on record").break_at;
         assert_eq!(break_at.get(), (turns.at + held * InTurns::BLOCK) as u64);
     }

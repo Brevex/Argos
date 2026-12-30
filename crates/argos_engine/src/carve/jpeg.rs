@@ -12,7 +12,7 @@
 use std::io::{Cursor, Read, Seek};
 
 use super::entropy::{self, ScanStop};
-use super::{Broken, Bytes, Scratch, Verdict};
+use super::{BrokenImage, ByteReader, Scratch, Verdict};
 use crate::finding::{ByteOffset, ByteRange, Capture, Format, MediumError};
 
 /// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81, Table
@@ -54,17 +54,19 @@ pub(super) const fn has_segment(code: u8) -> bool {
 }
 
 /// Reads the `SOI` every JPEG begins with.
-pub(super) fn starts_image<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<bool, MediumError> {
+pub(super) fn read_soi<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<bool, MediumError> {
     Ok(bytes.next()? == Some(0xFF) && bytes.next()? == Some(SOI))
 }
 
 /// Reads the marker that must come next. `None` when something else does, or
 /// when it is cut short.
-pub(super) fn marker<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u8>, MediumError> {
+pub(super) fn read_marker<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+) -> Result<Option<u8>, MediumError> {
     if bytes.next()? != Some(0xFF) {
         return Ok(None);
     }
-    marker_code(bytes)
+    read_marker_code(bytes)
 }
 
 /// Most fill bytes read in front of a marker.
@@ -75,8 +77,8 @@ const MAX_FILL_BYTES: usize = 256;
 
 /// The code of a marker whose first `0xFF` has been read. More of them may
 /// follow as fill. Source: T.81 §B.1.1.2.
-pub(super) fn marker_code<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+pub(super) fn read_marker_code<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u8>, MediumError> {
     for _ in 0..MAX_FILL_BYTES {
         match bytes.next()? {
@@ -89,25 +91,29 @@ pub(super) fn marker_code<R: Read + Seek>(
 
 /// Reads a segment's length, which counts its own two bytes, and returns what
 /// is left for the payload. Source: T.81 §B.1.1.4.
-fn segment_len<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<u16>, MediumError> {
-    let field = bytes.array()?.map(u16::from_be_bytes);
+fn read_payload_len<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+) -> Result<Option<u16>, MediumError> {
+    let field = bytes.read_array()?.map(u16::from_be_bytes);
     Ok(field.and_then(|len| len.checked_sub(2)))
 }
 
 /// Skips a segment whose marker has been read; `false` when it is cut short.
-pub(super) fn skip_segment<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<bool, MediumError> {
-    let len = segment_len(bytes)?;
+pub(super) fn skip_segment<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+) -> Result<bool, MediumError> {
+    let len = read_payload_len(bytes)?;
     Ok(len.is_some_and(|len| bytes.skip(u64::from(len))))
 }
 
 /// Reads the payload of a segment whose marker has been read; `false` when it
 /// is cut short. The length field bounds it at 65533 bytes.
 pub(super) fn read_segment<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     payload: &mut Vec<u8>,
 ) -> Result<bool, MediumError> {
     payload.clear();
-    match segment_len(bytes)? {
+    match read_payload_len(bytes)? {
         Some(len) => bytes.read_into(payload, usize::from(len)),
         None => Ok(false),
     }
@@ -116,17 +122,21 @@ pub(super) fn read_segment<R: Read + Seek>(
 /// How many bytes the segments have that `bytes` begin with, up to the data behind them,
 /// and how many pixel columns the picture has by them. `None` when no data comes, or no
 /// frame before it.
-pub(super) fn header_len(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, u32)> {
-    let Scratch { stream, seg, .. } = scratch;
+pub(super) fn measure_header(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, u32)> {
+    let Scratch {
+        read_buffer: stream,
+        payload: seg,
+        ..
+    } = scratch;
     let (src, end) = (&mut Cursor::new(bytes), bytes.len() as u64);
-    let mut src = Bytes::new(src, 0, end, stream);
+    let mut src = ByteReader::new(src, 0, end, stream);
     let mut width = None;
-    while let Some(code) = marker(&mut src).ok()?
+    while let Some(code) = read_marker(&mut src).ok()?
         && has_segment(code)
         && read_segment(&mut src, seg).ok()?
     {
         if code == SOS {
-            return Some((usize::try_from(src.pos()).ok()?, width?));
+            return Some((usize::try_from(src.position()).ok()?, width?));
         }
         if is_frame(code) {
             let field = seg.get(3..5)?;
@@ -142,11 +152,11 @@ pub(super) fn header_len(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, 
 
 /// Reads what a `DRI` segment says whose marker has been read: how many MCUs lie
 /// between two restart markers. Source: T.81 §B.2.4.4.
-pub(super) fn read_interval<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+pub(super) fn read_restart_interval<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<u16>, MediumError> {
-    match segment_len(bytes)? {
-        Some(2) => Ok(bytes.array()?.map(u16::from_be_bytes)),
+    match read_payload_len(bytes)? {
+        Some(2) => Ok(bytes.read_array()?.map(u16::from_be_bytes)),
         _ => Ok(None),
     }
 }
@@ -182,45 +192,45 @@ pub fn validate<R: Read + Seek>(
     let restarts = scan.restart_interval;
     let end = match scan.stop {
         ScanStop::Complete => Some(scan.end),
-        ScanStop::Unsupported => find_end(src, scan.end, limit, restarts, scratch)?,
+        ScanStop::Unsupported => find_end_by_markers(src, scan.end, limit, restarts, scratch)?,
         ScanStop::Broke if scan.mcus_decoded > 0 && scan.mcus_decoded == scan.mcus_required => {
             let limit = limit.min(scan.settled.get().saturating_add(MAX_PADDING_BYTES));
-            find_end(src, scan.settled, limit, restarts, scratch)?
+            find_end_by_markers(src, scan.settled, limit, restarts, scratch)?
         }
         ScanStop::Broke | ScanStop::Short | ScanStop::Long | ScanStop::Left => None,
     };
     Ok(match end {
         Some(end) => Verdict::Whole(end.get() - start.get()),
-        None if scan.mcus_decoded > 0 => Verdict::Broken(Broken {
-            header: start,
+        None if scan.mcus_decoded > 0 => Verdict::Broken(BrokenImage {
+            start,
             break_at: scan.end,
             decoded_end: scan.settled,
             format: Format::Jpeg,
-            declared: Some((scan.width, scan.height)),
-            decoded: scan.mcus_decoded,
-            required: scan.mcus_required,
+            declared_size: Some((scan.width, scan.height)),
+            decoded_units: scan.mcus_decoded,
+            required_units: scan.mcus_required,
         }),
-        None => Verdict::Nothing,
+        None => Verdict::NotAnImage,
     })
 }
 
 /// Goes from `from`, inside the data of a scan, to the end of the image by its
 /// markers alone, over further scans if there are any. `None` when they are not
 /// those of an image.
-fn find_end<R: Read + Seek>(
+fn find_end_by_markers<R: Read + Seek>(
     src: &mut R,
     from: ByteOffset,
     limit: u64,
     mut restart_interval: u16,
     scratch: &mut Scratch,
 ) -> Result<Option<ByteOffset>, MediumError> {
-    let bytes = &mut Bytes::new(src, from.get(), limit, &mut scratch.stream);
+    let bytes = &mut ByteReader::new(src, from.get(), limit, &mut scratch.read_buffer);
     let mut next = skip_scan(bytes, restart_interval)?;
     while let Some(code) = next {
         let whole = match code {
-            EOI => return Ok(Some(ByteOffset::new(bytes.pos()))),
+            EOI => return Ok(Some(ByteOffset::new(bytes.position()))),
             DRI => {
-                let interval = read_interval(bytes)?;
+                let interval = read_restart_interval(bytes)?;
                 restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
@@ -231,7 +241,7 @@ fn find_end<R: Read + Seek>(
         next = match (whole, code) {
             (false, _) => None,
             (true, SOS) => skip_scan(bytes, restart_interval)?,
-            (true, _) => marker(bytes)?,
+            (true, _) => read_marker(bytes)?,
         };
     }
     Ok(None)
@@ -240,7 +250,7 @@ fn find_end<R: Read + Seek>(
 /// Skips picture data and returns the marker that ends it. `None` when the data
 /// is cut short, or holds a restart marker that does not belong there.
 fn skip_scan<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     restart_interval: u16,
 ) -> Result<Option<u8>, MediumError> {
     // The first says which the next has to be.
@@ -253,7 +263,7 @@ fn skip_scan<R: Read + Seek>(
             Some(_) => continue,
             None => return Ok(None),
         }
-        match marker_code(bytes)? {
+        match read_marker_code(bytes)? {
             Some(0x00) => {}
             Some(code @ RST0..=RST7) => {
                 if restart_interval == 0 || expected.is_some_and(|expected| code != expected) {
@@ -282,9 +292,13 @@ pub fn thumbnail<R: Read + Seek>(
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Option<ByteRange>, MediumError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
-    let stated = first_tiff(&mut bytes, seg, (APP1, EXIF_HEADER), |tiff, at| {
+    let Scratch {
+        read_buffer: stream,
+        payload: seg,
+        ..
+    } = scratch;
+    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
+    let stated = find_in_tiff(&mut bytes, seg, (APP1, EXIF_HEADER), |tiff, at| {
         let found = exif::thumbnail(tiff)?;
         let at = at.checked_add(found.start as u64)?;
         let end = at.checked_add(found.len() as u64)?;
@@ -295,7 +309,7 @@ pub fn thumbnail<R: Read + Seek>(
     };
     Ok(match validate(src, at, end, scratch)? {
         Verdict::Whole(length) => Some(ByteRange::new(at, length)),
-        Verdict::Broken(_) | Verdict::Nothing => None,
+        Verdict::Broken(_) | Verdict::NotAnImage => None,
     })
 }
 
@@ -308,16 +322,20 @@ pub fn thumbnail<R: Read + Seek>(
 /// # Errors
 ///
 /// Fails when `src` cannot be read.
-pub fn appended<R: Read + Seek>(
+pub fn appended_images<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Vec<u64>, MediumError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
-    let listed = first_tiff(&mut bytes, seg, (APP2, INDEX_HEADER), |tiff, at| {
-        let places = exif::appended(tiff)?.into_iter();
+    let Scratch {
+        read_buffer: stream,
+        payload: seg,
+        ..
+    } = scratch;
+    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
+    let listed = find_in_tiff(&mut bytes, seg, (APP2, INDEX_HEADER), |tiff, at| {
+        let places = exif::appended_images(tiff)?.into_iter();
         let from = at - start.get();
         Some(places.map(|place| from + u64::from(place)).collect())
     })?;
@@ -333,8 +351,8 @@ pub fn appended<R: Read + Seek>(
 pub fn metadata(image: &[u8]) -> Capture {
     let (mut stream, mut seg) = (Vec::new(), Vec::new());
     let mut src = Cursor::new(image);
-    let mut bytes = Bytes::new(&mut src, 0, image.len() as u64, &mut stream);
-    let found = first_tiff(&mut bytes, &mut seg, (APP1, EXIF_HEADER), |tiff, _| {
+    let mut bytes = ByteReader::new(&mut src, 0, image.len() as u64, &mut stream);
+    let found = find_in_tiff(&mut bytes, &mut seg, (APP1, EXIF_HEADER), |tiff, _| {
         let found = exif::metadata(tiff);
         (!found.is_empty()).then_some(found)
     });
@@ -344,16 +362,16 @@ pub fn metadata(image: &[u8]) -> Capture {
 /// What `read` finds in the first segment of an image that holds it. It is given
 /// the TIFF structure in those of this marker code and header, and where that
 /// begins.
-fn first_tiff<R: Read + Seek, T>(
-    bytes: &mut Bytes<'_, R>,
+fn find_in_tiff<R: Read + Seek, T>(
+    bytes: &mut ByteReader<'_, R>,
     seg: &mut Vec<u8>,
     (kind, header): (u8, &[u8]),
     read: impl Fn(&[u8], u64) -> Option<T>,
 ) -> Result<Option<T>, MediumError> {
-    if !starts_image(bytes)? {
+    if !read_soi(bytes)? {
         return Ok(None);
     }
-    while let Some(code) = marker(bytes)?.filter(|code| *code != SOS && has_segment(*code)) {
+    while let Some(code) = read_marker(bytes)?.filter(|code| *code != SOS && has_segment(*code)) {
         // Of the other kinds nothing is read, and the payload stays empty.
         seg.clear();
         let is_whole = if code == kind {
@@ -365,7 +383,7 @@ fn first_tiff<R: Read + Seek, T>(
             break;
         }
         if let Some(tiff) = seg.strip_prefix(header) {
-            let found = read(tiff, bytes.pos() - tiff.len() as u64);
+            let found = read(tiff, bytes.position() - tiff.len() as u64);
             if found.is_some() {
                 return Ok(found);
             }
@@ -386,7 +404,7 @@ pub mod exif {
 
     use std::ops::Range;
 
-    use crate::carve::begins_jpeg;
+    use crate::carve::starts_with_jpeg;
     use crate::finding::Capture;
 
     /// TIFF magic number following the byte-order mark. Source: TIFF 6.0 §2.
@@ -453,7 +471,7 @@ pub mod exif {
     /// Software that turns a photograph can leave it behind and state nothing of it.
     #[must_use]
     pub fn thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
-        let lies_at = |at: &usize| begins_jpeg(&tiff[*at..]);
+        let lies_at = |at: &usize| starts_with_jpeg(&tiff[*at..]);
         stated_thumbnail(tiff).or_else(|| Some((0..tiff.len()).find(lies_at)?..tiff.len()))
     }
 
@@ -461,18 +479,18 @@ pub mod exif {
     /// or absent.
     fn stated_thumbnail(tiff: &[u8]) -> Option<Range<usize>> {
         let tiff = Tiff::open(tiff)?;
-        let ifd0 = tiff.offset(IFD0_AT)?;
+        let ifd0 = tiff.usize_at(IFD0_AT)?;
         // The pointer to IFD1 stands where a further entry of IFD0 would.
-        let ifd1 = tiff.offset(entry_at(ifd0, tiff.entries(ifd0)?)?)?;
+        let ifd1 = tiff.usize_at(entry_at(ifd0, tiff.entry_count(ifd0)?)?)?;
         if ifd1 == 0 {
             return None;
         }
         let (mut offset, mut length) = (None, None);
-        for index in 0..tiff.entries(ifd1)? {
+        for index in 0..tiff.entry_count(ifd1)? {
             let entry = entry_at(ifd1, index)?;
-            match tiff.u16(entry)? {
-                TAG_THUMBNAIL_OFFSET => offset = Some(tiff.offset(entry + VALUE_AT)?),
-                TAG_THUMBNAIL_LENGTH => length = Some(tiff.offset(entry + VALUE_AT)?),
+            match tiff.u16_at(entry)? {
+                TAG_THUMBNAIL_OFFSET => offset = Some(tiff.usize_at(entry + VALUE_AT)?),
+                TAG_THUMBNAIL_LENGTH => length = Some(tiff.usize_at(entry + VALUE_AT)?),
                 _ => {}
             }
         }
@@ -485,16 +503,16 @@ pub mod exif {
     /// lists behind the first, counted from its own first byte. `None` when it
     /// lists nothing.
     #[must_use]
-    pub fn appended(tiff: &[u8]) -> Option<Vec<u32>> {
+    pub fn appended_images(tiff: &[u8]) -> Option<Vec<u32>> {
         let tiff = Tiff::open(tiff)?;
-        let ifd = tiff.offset(IFD0_AT)?;
-        let mut entries = (0..tiff.entries(ifd)?).map_while(|index| entry_at(ifd, index));
-        let entry = entries.find(|&entry| tiff.u16(entry) == Some(TAG_IMAGES))?;
-        let len = tiff.offset(entry + COUNT_AT)?;
-        let rows = tiff.offset(entry + VALUE_AT)?;
+        let ifd = tiff.usize_at(IFD0_AT)?;
+        let mut entries = (0..tiff.entry_count(ifd)?).map_while(|index| entry_at(ifd, index));
+        let entry = entries.find(|&entry| tiff.u16_at(entry) == Some(TAG_IMAGES))?;
+        let len = tiff.usize_at(entry + COUNT_AT)?;
+        let rows = tiff.usize_at(entry + VALUE_AT)?;
         let rows = tiff.bytes.get(rows..rows.checked_add(len)?)?;
         let rows = rows.as_chunks::<IMAGE_BYTES>().0.iter();
-        let places = rows.filter_map(|row| tiff.long(&row[IMAGE_PLACE_AT..]));
+        let places = rows.filter_map(|row| tiff.first_u32(&row[IMAGE_PLACE_AT..]));
         // The first image is the one the index stands in, and its place is zero.
         Some(places.filter(|place| *place > 0).collect())
     }
@@ -508,26 +526,26 @@ pub mod exif {
             return found;
         };
         let (mut width, mut height) = (None, None);
-        let mut next = tiff.offset(IFD0_AT);
+        let mut next = tiff.usize_at(IFD0_AT);
         for _ in 0..MAX_IFDS {
             let Some(ifd) = next.take() else {
                 break;
             };
-            for index in 0..tiff.entries(ifd).unwrap_or(0) {
+            for index in 0..tiff.entry_count(ifd).unwrap_or(0) {
                 let Some(entry) = entry_at(ifd, index) else {
                     break;
                 };
-                let Some(tag) = tiff.u16(entry) else {
+                let Some(tag) = tiff.u16_at(entry) else {
                     break;
                 };
                 match tag {
-                    TAG_MAKE => found.make = tiff.text(entry),
-                    TAG_MODEL => found.model = tiff.text(entry),
-                    TAG_DATETIME => found.modified = tiff.text(entry),
-                    TAG_DATETIME_ORIGINAL => found.taken = tiff.text(entry),
-                    TAG_PIXEL_WIDTH => width = tiff.number(entry).or(width),
-                    TAG_PIXEL_HEIGHT => height = tiff.number(entry).or(height),
-                    TAG_EXIF_IFD => next = tiff.offset(entry + VALUE_AT),
+                    TAG_MAKE => found.make = tiff.ascii_value(entry),
+                    TAG_MODEL => found.model = tiff.ascii_value(entry),
+                    TAG_DATETIME => found.modified = tiff.ascii_value(entry),
+                    TAG_DATETIME_ORIGINAL => found.taken = tiff.ascii_value(entry),
+                    TAG_PIXEL_WIDTH => width = tiff.integer_value(entry).or(width),
+                    TAG_PIXEL_HEIGHT => height = tiff.integer_value(entry).or(height),
+                    TAG_EXIF_IFD => next = tiff.usize_at(entry + VALUE_AT),
                     _ => {}
                 }
             }
@@ -565,29 +583,29 @@ pub mod exif {
                 bytes,
                 little_endian,
             };
-            (tiff.u16(2)? == TIFF_MAGIC).then_some(tiff)
+            (tiff.u16_at(2)? == TIFF_MAGIC).then_some(tiff)
         }
 
         /// How many entries the IFD at `ifd` declares.
-        fn entries(&self, ifd: usize) -> Option<usize> {
-            self.u16(ifd).map(usize::from)
+        fn entry_count(&self, ifd: usize) -> Option<usize> {
+            self.u16_at(ifd).map(usize::from)
         }
 
         /// Reads an entry's `ASCII` value, without the `NUL`s at its end. It
         /// goes into the manifest, so a value with anything unprintable in it
         /// is no value.
-        fn text(&self, entry: usize) -> Option<String> {
-            if self.u16(entry + TYPE_AT)? != TYPE_ASCII {
+        fn ascii_value(&self, entry: usize) -> Option<String> {
+            if self.u16_at(entry + TYPE_AT)? != TYPE_ASCII {
                 return None;
             }
-            let count = self.offset(entry + COUNT_AT)?;
+            let count = self.usize_at(entry + COUNT_AT)?;
             if count == 0 || count > MAX_TEXT_BYTES {
                 return None;
             }
             let at = if count <= INLINE_VALUE_BYTES {
                 entry + VALUE_AT
             } else {
-                self.offset(entry + VALUE_AT)?
+                self.usize_at(entry + VALUE_AT)?
             };
             let raw = self.bytes.get(at..at.checked_add(count)?)?;
             let text = raw.split(|byte| *byte == 0).next().unwrap_or_default();
@@ -598,22 +616,22 @@ pub mod exif {
         }
 
         /// Reads an entry's single `SHORT` or `LONG` value.
-        fn number(&self, entry: usize) -> Option<u32> {
-            if self.u32(entry + COUNT_AT)? != 1 {
+        fn integer_value(&self, entry: usize) -> Option<u32> {
+            if self.u32_at(entry + COUNT_AT)? != 1 {
                 return None;
             }
-            match self.u16(entry + TYPE_AT)? {
-                TYPE_SHORT => self.u16(entry + VALUE_AT).map(u32::from),
-                TYPE_LONG => self.u32(entry + VALUE_AT),
+            match self.u16_at(entry + TYPE_AT)? {
+                TYPE_SHORT => self.u16_at(entry + VALUE_AT).map(u32::from),
+                TYPE_LONG => self.u32_at(entry + VALUE_AT),
                 _ => None,
             }
         }
 
-        fn offset(&self, at: usize) -> Option<usize> {
-            usize::try_from(self.u32(at)?).ok()
+        fn usize_at(&self, at: usize) -> Option<usize> {
+            usize::try_from(self.u32_at(at)?).ok()
         }
 
-        fn u16(&self, at: usize) -> Option<u16> {
+        fn u16_at(&self, at: usize) -> Option<u16> {
             let raw = *self.bytes.get(at..)?.first_chunk()?;
             Some(if self.little_endian {
                 u16::from_le_bytes(raw)
@@ -622,12 +640,12 @@ pub mod exif {
             })
         }
 
-        fn u32(&self, at: usize) -> Option<u32> {
-            self.long(self.bytes.get(at..)?)
+        fn u32_at(&self, at: usize) -> Option<u32> {
+            self.first_u32(self.bytes.get(at..)?)
         }
 
         /// The number `bytes` begins with.
-        fn long(&self, bytes: &[u8]) -> Option<u32> {
+        fn first_u32(&self, bytes: &[u8]) -> Option<u32> {
             let raw = *bytes.first_chunk()?;
             Some(if self.little_endian {
                 u32::from_le_bytes(raw)

@@ -17,7 +17,7 @@ use super::inventory::Inventory;
 use super::orphans::Orphans;
 use super::sweep::Swept;
 use super::{Counter, Run, judge, read_exact_at};
-use crate::carve::{self, Assembled, Scratch, Verdict, jpeg};
+use crate::carve::{self, ExtentReader, Scratch, Verdict, jpeg};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, Timestamps,
 };
@@ -781,7 +781,7 @@ impl<'a> Images<'a> {
         let format = carve::identify(&prefix)?;
 
         let scratch = &mut self.scratch;
-        let mut bytes = Assembled::new(view, extents);
+        let mut bytes = ExtentReader::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
         let sound = self.starts.damage.uncovered_prefix(extents);
         let sound = sound.iter().map(|extent| extent.len).sum();
@@ -789,7 +789,7 @@ impl<'a> Images<'a> {
         let (len, end) = match verdict {
             Verdict::Whole(length) => (Some(length), length),
             Verdict::Broken(broken) => (None, broken.decoded_end.get()),
-            Verdict::Nothing => (None, 0),
+            Verdict::NotAnImage => (None, 0),
         };
         let mut image = Image {
             format,
@@ -799,7 +799,8 @@ impl<'a> Images<'a> {
             whole: len,
         };
         if format == Format::Jpeg && end < limit {
-            image.listed = jpeg::appended(&mut bytes, start, limit, scratch).unwrap_or_default();
+            image.listed =
+                jpeg::appended_images(&mut bytes, start, limit, scratch).unwrap_or_default();
             let last = image.listed.iter().copied().max();
             if let Some(at) = last.filter(|at| len.is_some() && (end..limit).contains(at)) {
                 let last = jpeg::validate(&mut bytes, ByteOffset::new(at), limit, scratch);

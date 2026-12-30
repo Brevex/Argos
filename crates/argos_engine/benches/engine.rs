@@ -11,7 +11,7 @@ use std::io::Cursor;
 
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, BLOCK_BYTES, Detector, Grid, Scratch, Surface};
+use argos_engine::carve::{self, BLOCK_BYTES, BlockMap, ClusterGrid, Detector, Scratch};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{Camera, Disk, Slice, noisy_png, photo_jpeg, sample};
@@ -72,7 +72,7 @@ fn surface_passes(c: &mut Criterion) {
         let mut hits = Vec::new();
         b.iter(|| {
             hits.clear();
-            detector.hits_in(&surface, ByteOffset::new(0), usize::MAX, &mut hits);
+            detector.find_signatures(&surface, ByteOffset::new(0), usize::MAX, &mut hits);
         });
     });
 
@@ -86,8 +86,8 @@ fn surface_passes(c: &mut Criterion) {
 
     group.bench_function("blank and JPEG blocks", |b| {
         b.iter(|| {
-            let mut found = Surface::default();
-            found.scan(&surface, ByteOffset::new(0));
+            let mut found = BlockMap::default();
+            found.add_window(&surface, ByteOffset::new(0));
             found
         });
     });
@@ -146,7 +146,7 @@ fn reassembly(c: &mut Criterion) {
     let (disk, header) = crowd();
     let len = disk.len() as u64;
     let (src, scratch) = (&mut Cursor::new(disk.as_slice()), &mut Scratch::new());
-    let photograph = Photograph::read(src, header, len, Grid::default(), scratch);
+    let photograph = Photograph::read(src, header, len, ClusterGrid::default(), scratch);
     let photograph = photograph.expect("in-memory read").expect("a photograph");
     let index = |scratch: &mut Scratch| {
         let (src, mut strands) = (&mut Cursor::new(disk.as_slice()), Strands::default());

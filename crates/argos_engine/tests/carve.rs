@@ -9,7 +9,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
 use argos_engine::carve::{
-    self, BLOCK_BYTES as BLOCK, Broken, Detector, Scratch, Surface, Verdict, jpeg,
+    self, BLOCK_BYTES as BLOCK, BlockMap, BrokenImage, Detector, Scratch, Verdict, jpeg,
 };
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
@@ -34,12 +34,12 @@ fn verdict(format: Format, bytes: &[u8]) -> Verdict {
 }
 
 /// Where the image `bytes` begin with breaks off.
-fn broken(bytes: &[u8]) -> Broken {
+fn broken(bytes: &[u8]) -> BrokenImage {
     broken_at(bytes, 0)
 }
 
 /// Where the image that begins at `start` breaks off.
-fn broken_at(bytes: &[u8], start: usize) -> Broken {
+fn broken_at(bytes: &[u8], start: usize) -> BrokenImage {
     let format = carve::identify(&bytes[start..]).expect("the beginning of an image");
     match verdict_at(format, bytes, start) {
         Verdict::Broken(broken) => broken,
@@ -65,8 +65,8 @@ fn a_block_that_could_be_smooth_counts_beside_the_data_of_a_picture() {
         .with(103 * BLOCK, data)
         .with(107 * BLOCK, &smooth(REACH + 9, 3))
         .into_bytes();
-    let mut surface = Surface::default();
-    surface.scan(&medium, START);
+    let mut surface = BlockMap::default();
+    surface.add_window(&medium, START);
     surface.normalize();
     let [run] = surface.jpeg[..] else {
         panic!("{:?}", surface.jpeg);
@@ -88,8 +88,8 @@ fn the_block_that_an_image_ends_in_holds_data_of_it() {
     let noise = Disk::noisy(BLOCK, 0x51ED_5303).into_bytes();
     let holds = |end: &[u8], behind: &[u8]| {
         let block = [end, &behind[end.len()..]].concat();
-        let mut surface = Surface::default();
-        surface.scan(&block, START);
+        let mut surface = BlockMap::default();
+        surface.add_window(&block, START);
         !surface.jpeg.is_empty()
     };
     let end = &photo[last..];
@@ -133,7 +133,7 @@ fn jpeg_stating(width: u16, height: u16) -> Vec<u8> {
 fn a_jpeg_begins_with_a_marker_that_a_segment_follows() {
     let hits = |bytes: &[u8]| {
         let mut hits = Vec::new();
-        assert!(Detector::new().hits_in(bytes, START, usize::MAX, &mut hits));
+        assert!(Detector::new().find_signatures(bytes, START, usize::MAX, &mut hits));
         let places = hits.iter().map(|hit| hit.offset.get());
         places.collect::<Vec<_>>()
     };
@@ -198,7 +198,7 @@ fn an_image_cut_at_any_byte_is_not_whole() {
                 }
                 verdict => assert_eq!(
                     (verdict, has_begun),
-                    (Verdict::Nothing, false),
+                    (Verdict::NotAnImage, false),
                     "{format:?} cut at byte {keep}"
                 ),
             }
@@ -278,7 +278,7 @@ fn a_header_whose_length_runs_past_the_image_begins_nothing() {
         // The length of the IHDR chunk, at the most the format allows.
         (Format::Png, with_u32_be(&png(8, 8), 8, 0x7FFF_FFFF)),
     ] {
-        assert_eq!(verdict(format, &image), Verdict::Nothing, "{format:?}");
+        assert_eq!(verdict(format, &image), Verdict::NotAnImage, "{format:?}");
     }
 }
 
@@ -305,7 +305,7 @@ fn a_frame_that_no_decoder_opens_begins_nothing() {
         (0xC0, 8, 4),
         (0xC1, 8, 0x5E),
     ] {
-        assert_eq!(stating(stated), Verdict::Nothing, "{stated:?}");
+        assert_eq!(stating(stated), Verdict::NotAnImage, "{stated:?}");
     }
 }
 
@@ -330,7 +330,7 @@ fn a_photograph_with_something_else_in_its_middle_is_not_whole() {
             let broken = parted_by(&[byte; BLOCK]);
             assert_eq!(broken.break_at.get(), split_at, "{byte:#x}: {broken:?}");
             assert!(broken.decoded_end <= broken.break_at, "{broken:?}");
-            assert!(broken.decoded < broken.required, "{broken:?}");
+            assert!(broken.decoded_units < broken.required_units, "{broken:?}");
         }
     }
 }
@@ -430,7 +430,10 @@ fn a_picture_may_have_a_few_bytes_in_front_of_its_end() {
             assert_eq!(verdict(Format::Jpeg, &padded), whole, "{what}");
         } else {
             let broken = broken(&padded);
-            assert_eq!(broken.decoded, broken.required, "{what}: {broken:?}");
+            assert_eq!(
+                broken.decoded_units, broken.required_units,
+                "{what}: {broken:?}"
+            );
         }
     }
 }
@@ -459,10 +462,18 @@ fn a_picture_the_decoder_does_not_know_is_judged_by_its_markers() {
         assert_eq!(verdict(Format::Jpeg, &image), whole, "{what}");
 
         let cut = &image[..image.len() - 2];
-        assert_eq!(verdict(Format::Jpeg, cut), Verdict::Nothing, "{what}, cut");
+        assert_eq!(
+            verdict(Format::Jpeg, cut),
+            Verdict::NotAnImage,
+            "{what}, cut"
+        );
         let middle = image.len() * 3 / 4;
         let restart = [&image[..middle], &[0xFF, 0xD0], &image[middle..]].concat();
-        assert_eq!(verdict(Format::Jpeg, &restart), Verdict::Nothing, "{what}");
+        assert_eq!(
+            verdict(Format::Jpeg, &restart),
+            Verdict::NotAnImage,
+            "{what}"
+        );
     }
 
     let mut in_order = photo_jpeg_with_restarts(256, 128, 0x2468_ACE0_1357_9BDF, 4);
@@ -473,7 +484,7 @@ fn a_picture_the_decoder_does_not_know_is_judged_by_its_markers() {
     let mut one_missing = in_order.clone();
     let third = marker(&one_missing, 0xD2);
     one_missing.drain(third..third + 2);
-    assert_eq!(verdict(Format::Jpeg, &one_missing), Verdict::Nothing);
+    assert_eq!(verdict(Format::Jpeg, &one_missing), Verdict::NotAnImage);
 }
 
 /// The three last bytes of the scan header mean something in progressive frames
@@ -517,7 +528,7 @@ fn the_images_that_follow_one_are_where_its_index_says() {
     let listed_by = |bytes: &[u8], start: usize| {
         let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
         let start = ByteOffset::new(start as u64);
-        jpeg::appended(&mut src, start, end, &mut Scratch::new())
+        jpeg::appended_images(&mut src, start, end, &mut Scratch::new())
             .expect("memory has no bad sectors")
     };
     let (photo, preview) = (photo_jpeg(320, 240, 0xA1B2_C3D4), png(8, 8));
@@ -810,7 +821,7 @@ fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
     assert_eq!(outcome.mcus_decoded, outcome.mcus_required);
     assert!(outcome.end.get() < image.len() as u64, "{outcome:?}");
     let broken = broken(&image);
-    assert_eq!((broken.decoded, broken.required), (72, 72));
+    assert_eq!((broken.decoded_units, broken.required_units), (72, 72));
 }
 
 /// Any marker may have fill before it, and an erased area reads like nothing

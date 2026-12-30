@@ -41,7 +41,7 @@ use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::rebuild::{self, Rebuilt};
 use crate::carve::strands::{Endings, Strands, Stray};
-use crate::carve::{BLOCK_BYTES, Broken, Cost, MAX_IMAGE_BYTES, Scratch, Surface};
+use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, Cost, MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     meets_min_long_side,
@@ -157,7 +157,7 @@ struct Worker<'a, V> {
 /// `taken` are the bytes of which it is known what they are. Those of the
 /// photographs are added. Each photograph is three steps for the counter.
 pub(super) fn put_together<V: Read + Seek + Send>(
-    broken: &[Broken],
+    broken: &[BrokenImage],
     views: &mut [V],
     taken: &mut Spans,
     setting: Setting<'_>,
@@ -213,7 +213,7 @@ pub(super) fn torn<V: Read + Seek>(
     volumes: &[Volume],
     floor: u32,
     scratch: &mut Scratch,
-) -> Option<Broken> {
+) -> Option<BrokenImage> {
     let (grids, end) = (grids(volumes, image.start), image.end_saturating().get());
     let photograph = Photograph::read(view, image.start, end, grids, scratch).ok()??;
     if !meets_min_long_side(Some(photograph.header().dimensions()), floor) {
@@ -227,14 +227,14 @@ pub(super) fn torn<V: Read + Seek>(
 /// those last that are whole as they lie. Behind them come the codings that others have,
 /// first the common ones: that of the header that was given and those that cameras use.
 fn begin<V: Read + Seek + Send>(
-    broken: &[Broken],
+    broken: &[BrokenImage],
     workers: &mut [Worker<'_, V>],
     taken: &Spans,
     setting: Setting<'_>,
     outcome: &mut Outcome,
 ) -> (Vec<Wanted>, Vec<Coding>) {
     let begun = answers(broken, workers, setting.counter, |worker, broken| {
-        let header = broken.header;
+        let header = broken.start;
         setting.counter.step();
         let Some(photograph) = worker.photograph(header, setting) else {
             // Nobody searches for it either.
@@ -840,7 +840,7 @@ fn stretches(runs: impl Iterator<Item = Range<u64>>) -> Vec<Stretch> {
 /// The clusters of a volume need not begin where the blocks do, so the first
 /// block of a piece and the last one can be half another file's. A flat part of a
 /// picture does not look like the data of one, and neither does its end.
-pub(super) fn leftovers(surface: &Surface, taken: &Spans) -> Vec<ByteRange> {
+pub(super) fn leftovers(surface: &BlockMap, taken: &Spans) -> Vec<ByteRange> {
     const BLOCK: u64 = BLOCK_BYTES as u64;
     /// Bytes between two pieces that pass for a flat part of one.
     const FLAT: u64 = 16 * BLOCK;
@@ -891,7 +891,7 @@ mod tests {
         leftovers, most_first, parts_of, range_of, stretches,
     };
     use crate::carve::rebuild::Part;
-    use crate::carve::{BLOCK_BYTES, Surface};
+    use crate::carve::{BLOCK_BYTES, BlockMap};
     use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 
     const BLOCK: u64 = BLOCK_BYTES as u64;
@@ -933,12 +933,12 @@ mod tests {
     #[test]
     fn what_is_left_reaches_into_the_blocks_beside_it() {
         let surface = |jpeg: &[Range<u64>], blank: &[Range<u64>]| {
-            let mut surface = Surface::default();
+            let mut surface = BlockMap::default();
             (surface.jpeg, surface.blank) = (blocks(jpeg), blocks(blank));
             surface
         };
         let nobody = Spans::default();
-        let left = |surface: &Surface| leftovers(surface, &nobody);
+        let left = |surface: &BlockMap| leftovers(surface, &nobody);
 
         assert_eq!(left(&surface(&[10..12], &[])), blocks(&[9..13]));
         assert_eq!(

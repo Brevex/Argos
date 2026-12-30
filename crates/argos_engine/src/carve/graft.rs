@@ -33,7 +33,7 @@ use super::piece::{
 };
 use super::raster::Raster;
 use super::strands::Stray;
-use super::{Assembled, Bytes, Cost, Grids, Scratch, Verdict, jpeg};
+use super::{ByteReader, ClusterGrids, Cost, ExtentReader, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is
@@ -108,15 +108,19 @@ impl Lender {
         /// What programs of Adobe say about the colours, which others are read as without.
         const APP14: u8 = 0xEE;
 
-        let Scratch { stream, seg, .. } = scratch;
-        let mut src = Bytes::new(src, start.get(), limit, stream);
-        if !jpeg::starts_image(&mut src)? {
+        let Scratch {
+            read_buffer: stream,
+            payload: seg,
+            ..
+        } = scratch;
+        let mut src = ByteReader::new(src, start.get(), limit, stream);
+        if !jpeg::read_soi(&mut src)? {
             return Ok(None);
         }
         let mut bytes = START.to_vec();
         let mut size = None;
         while bytes.len() <= MAX_HEADER_BYTES
-            && let Some(code) = jpeg::marker(&mut src)?
+            && let Some(code) = jpeg::read_marker(&mut src)?
             && jpeg::has_segment(code)
             && jpeg::read_segment(&mut src, seg)?
         {
@@ -371,7 +375,7 @@ pub fn pieces<R: Read + Seek>(
     src: &mut R,
     stray: Stray,
     lenders: &[Lender],
-    grids: &Grids,
+    grids: &ClusterGrids,
     scratch: &mut Scratch,
     is_stopped: &dyn Fn() -> bool,
 ) -> (Vec<Graft>, Cost) {
@@ -398,7 +402,7 @@ struct Search<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
     lenders: &'a [Lender],
-    grids: &'a Grids,
+    grids: &'a ClusterGrids,
     cost: Cost,
 }
 
@@ -494,7 +498,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         for (at, pair) in bytes.windows(2).enumerate() {
             if pair[0] == 0xFF
                 && jpeg::has_segment(pair[1])
-                && let Some((len, width)) = jpeg::header_len(&bytes[at..], self.scratch)
+                && let Some((len, width)) = jpeg::measure_header(&bytes[at..], self.scratch)
                 && last.is_none_or(|(_, end, _)| end < at + len)
             {
                 last = Some((at, at + len, width));
@@ -512,7 +516,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let is_whole = begins.any(|(at, pair)| {
             let segments = &before[at + START.len()..];
             pair == START
-                && jpeg::header_len(segments, self.scratch)
+                && jpeg::measure_header(segments, self.scratch)
                     .is_some_and(|(len, _)| len == segments.len())
         });
         Some(Front {
@@ -632,7 +636,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let length = range.end.checked_sub(range.start).filter(|len| *len > 0)?;
         let range = ByteRange::new(ByteOffset::new(range.start), length);
         let mut bytes = Vec::with_capacity(usize::try_from(length).ok()?);
-        Assembled::new(self.src, &[range])
+        ExtentReader::new(self.src, &[range])
             .read_to_end(&mut bytes)
             .ok()?;
         self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);

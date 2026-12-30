@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use std::{iter, thread};
 
 use crate::ScanError;
-use crate::carve::{self, Scratch, Surface, Verdict};
+use crate::carve::{self, BlockMap, Scratch, Verdict};
 use crate::finding::{
     ArtifactSink, ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     read_up_to,
@@ -60,7 +60,7 @@ struct Run<'a, V> {
     /// The bytes this scan covers.
     range: ByteRange,
     /// What the blocks of the medium look like, when this run swept it.
-    surface: Option<Surface>,
+    surface: Option<BlockMap>,
     /// Bytes that the files of the volumes of today have, or an image that came
     /// back in the run that this one goes on from.
     in_use: Spans,

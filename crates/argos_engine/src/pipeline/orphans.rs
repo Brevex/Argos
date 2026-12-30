@@ -55,7 +55,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             let whole = found.iter().filter(is_whole).map(Finding::start);
             let whole: HashSet<ByteOffset> = whole.collect();
             let broken = &mut self.report.fragmentation;
-            broken.retain(|broken| !whole.contains(&broken.header));
+            broken.retain(|broken| !whole.contains(&broken.start));
             self.findings.extend(found);
             self.report.volumes.extend(volumes);
             let cards = cards.iter().map(|located| located.volume);

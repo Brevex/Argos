@@ -11,7 +11,9 @@ use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::graft::{self, Graft, Lender};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Grid, Grids, Scratch, Verdict};
+use argos_engine::carve::{
+    self, BLOCK_BYTES as BLOCK, ClusterGrid, ClusterGrids, Scratch, Verdict,
+};
 use argos_engine::finding::{ByteOffset, Format, PixelImage, Spans};
 use argos_engine::fixture::images::{self, Camera, Disk};
 
@@ -62,7 +64,7 @@ fn shown_until(disk: &[u8], lenders: &[Lender], is_stopped: &dyn Fn() -> bool) -
     let mut strands = Strands::default();
     let read = strands.read(src, &header, 0..end, end, scratch);
     read.expect(MEMORY);
-    let grids = Grids::from(Grid::of_blocks(0));
+    let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     let mut grafts: Vec<Graft> = Vec::new();
     for stray in strands.strays(&Spans::default()) {
         let (pieces, _) = graft::pieces(src, stray, lenders, &grids, scratch, is_stopped);

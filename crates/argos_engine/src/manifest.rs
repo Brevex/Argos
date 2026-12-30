@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::carve::{Broken, Cost};
+use crate::carve::{BrokenImage, Cost};
 use crate::finding::{
     Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, ResumePoint, Stage,
     display_as_serialized, unix_seconds,
@@ -72,7 +72,7 @@ pub struct Manifest {
     /// Finding these is what takes a scan its hours. Searching from them again,
     /// with more time or a lower floor, takes minutes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fragmentation: Vec<Broken>,
+    pub fragmentation: Vec<BrokenImage>,
     /// Where the data of JPEGs lies that nothing has, in the order of the medium:
     /// the pieces that a later search can still find. When there are too many it
     /// is the longest.

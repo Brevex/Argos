@@ -14,8 +14,8 @@ use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use super::{
-    Assembled, Broken, Bytes, Cost, Grid, MAX_FRAGMENTS, MAX_IMAGE_BYTES, PNG_SIGNATURE, Scratch,
-    Verdict,
+    BrokenImage, ByteReader, ClusterGrid, Cost, ExtentReader, MAX_FRAGMENTS, MAX_IMAGE_BYTES,
+    PNG_SIGNATURE, Scratch, Verdict,
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, total_len};
 
@@ -31,7 +31,7 @@ const MAX_DIMENSION: u32 = 1_000_000;
 const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Bytes of a chunk taken per step: one refill of the reader.
-const PIECE_BYTES: usize = 64 * 1024;
+const STEP_BYTES: usize = 64 * 1024;
 
 /// Validates the PNG at `start`, reading at most `limit - start` bytes.
 ///
@@ -48,26 +48,26 @@ pub fn validate<R: Read + Seek>(
     scratch: &mut Scratch,
 ) -> Result<Verdict, MediumError> {
     let Scratch {
-        stream,
-        seg,
-        inflate_out,
+        read_buffer: stream,
+        payload: seg,
+        inflated: inflate_out,
     } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
+    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
 
-    if bytes.array()? != Some(PNG_SIGNATURE) {
-        return Ok(Verdict::Nothing);
+    if bytes.read_array()? != Some(PNG_SIGNATURE) {
+        return Ok(Verdict::NotAnImage);
     }
     let Some(ihdr) = read_ihdr(&mut bytes)? else {
-        return Ok(Verdict::Nothing);
+        return Ok(Verdict::NotAnImage);
     };
     // Twice the size without interlacing covers the filter bytes that Adam7
     // adds.
     let Some(inflate_cap) = ihdr
-        .raw_bytes()
+        .decompressed_bytes()
         .and_then(|raw| raw.checked_mul(2))
         .map(|cap| cap.min(MAX_DECOMPRESSED_BYTES))
     else {
-        return Ok(Verdict::Nothing);
+        return Ok(Verdict::NotAnImage);
     };
 
     Ok(
@@ -75,14 +75,14 @@ pub fn validate<R: Read + Seek>(
             Ok(end) => Verdict::Whole(end - start.get()),
             // It counts bytes and not units of the picture, so nothing is said
             // about how much of that there is.
-            Err(open) => Verdict::Broken(Broken {
-                header: start,
+            Err(open) => Verdict::Broken(BrokenImage {
+                start,
                 break_at: ByteOffset::new(open.end),
                 decoded_end: ByteOffset::new(open.start),
                 format: Format::Png,
-                declared: Some((ihdr.width, ihdr.height)),
-                decoded: 0,
-                required: 0,
+                declared_size: Some((ihdr.width, ihdr.height)),
+                decoded_units: 0,
+                required_units: 0,
             }),
         },
     )
@@ -105,30 +105,30 @@ pub const MAX_HYPOTHESES: u64 = 262_144;
 /// Each takes microseconds, and up to a millisecond when there is a chunk to sum
 /// up. So a search ends soon after it is told to, and asking costs next to
 /// nothing.
-const ATTEMPTS_PER_CHECK: u64 = 16;
+const HYPOTHESES_PER_STOP_CHECK: u64 = 16;
 
 /// How hard the search for the pieces of a PNG is allowed to try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
+pub struct SearchLimits {
     /// Largest number of fragments in one assembly.
     pub max_fragments: usize,
     /// Largest number of places looked at.
     pub max_hypotheses: u64,
     /// Where a fragment can begin.
-    pub grid: Grid,
+    pub grid: ClusterGrid,
     /// Lowest offset a fragment may begin at, as `medium_len` is the highest. A
     /// caller that holds a region in memory sets both to the region, so that
     /// nothing is asked of bytes it does not have.
-    pub search_floor: u64,
+    pub search_start: u64,
 }
 
-impl Default for Limits {
+impl Default for SearchLimits {
     fn default() -> Self {
         Self {
             max_fragments: MAX_FRAGMENTS,
             max_hypotheses: MAX_HYPOTHESES,
-            grid: Grid::default(),
-            search_floor: 0,
+            grid: ClusterGrid::default(),
+            search_start: 0,
         }
     }
 }
@@ -172,23 +172,23 @@ pub struct Attempt {
 /// Fails when `src` cannot be read.
 pub fn follow_chunks<R: Read + Seek>(
     src: &mut R,
-    broken: Broken,
+    broken: BrokenImage,
     spoken_for: &Spans,
     medium_len: u64,
-    limits: Limits,
+    limits: SearchLimits,
     scratch: &mut Scratch,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Attempt, MediumError> {
-    let mut search = Search {
+    let mut search = PieceSearch {
         src,
         scratch,
-        spoken_for,
+        taken: spoken_for,
         medium_len,
         limits,
-        cancelled,
+        must_stop: cancelled,
         cost: Cost::default(),
     };
-    let reassembly = search.pieces_from(broken.header.get())?;
+    let reassembly = search.find_pieces(broken.start.get())?;
     Ok(Attempt {
         reassembly,
         cost: search.cost,
@@ -196,42 +196,45 @@ pub fn follow_chunks<R: Read + Seek>(
 }
 
 /// The search for the pieces of one PNG, as it stands.
-struct Search<'a, R> {
+struct PieceSearch<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
-    spoken_for: &'a Spans,
+    taken: &'a Spans,
     medium_len: u64,
-    limits: Limits,
-    cancelled: &'a dyn Fn() -> bool,
+    limits: SearchLimits,
+    must_stop: &'a dyn Fn() -> bool,
     cost: Cost,
 }
 
-impl<R: Read + Seek> Search<'_, R> {
+impl<R: Read + Seek> PieceSearch<'_, R> {
     /// Whether the search has to end: it looked at every place it may, or was
     /// told to stop.
     fn is_over(&self) -> bool {
-        let is_asked = self.cost.hypotheses.is_multiple_of(ATTEMPTS_PER_CHECK);
-        self.cost.hypotheses >= self.limits.max_hypotheses || is_asked && (self.cancelled)()
+        let is_asked = self
+            .cost
+            .hypotheses
+            .is_multiple_of(HYPOTHESES_PER_STOP_CHECK);
+        self.cost.hypotheses >= self.limits.max_hypotheses || is_asked && (self.must_stop)()
     }
 
     /// The image whose first piece is at `start`.
-    fn pieces_from(&mut self, mut start: u64) -> Result<Option<Reassembly>, MediumError> {
+    fn find_pieces(&mut self, mut start: u64) -> Result<Option<Reassembly>, MediumError> {
         let mut path: Vec<ByteRange> = Vec::new();
         while path.len() < self.limits.max_fragments {
             // Everything that the last piece may run to.
             let rest = self.medium_len.saturating_sub(start);
             let rest = rest.min(MAX_IMAGE_BYTES);
             path.push(ByteRange::new(ByteOffset::new(start), rest));
-            let mut stream = Assembled::new(self.src, &path);
+            let mut stream = ExtentReader::new(self.src, &path);
             let (from, to) = (ByteOffset::new(0), stream.len());
             let broken = match validate(&mut stream, from, to, self.scratch)? {
                 Verdict::Whole(length) => {
-                    let extents = trim_to(&path, length);
-                    let is_file = extents.len() == path.len() && disjoint(&extents);
+                    let extents = truncate_extents(&path, length);
+                    let is_file = extents.len() == path.len() && are_disjoint(&extents);
                     return Ok(is_file.then_some(Reassembly { extents, length }));
                 }
                 Verdict::Broken(broken) => broken,
-                Verdict::Nothing => break,
+                Verdict::NotAnImage => break,
             };
             self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
             let read = broken.break_at.get();
@@ -263,30 +266,30 @@ impl<R: Read + Seek> Search<'_, R> {
     ) -> Result<Option<(u64, u64)>, MediumError> {
         let grid = self.limits.grid;
         let first = grid.ceil(open.start.max(start.saturating_add(1)));
-        let ends = successors(Some(first), |end| end.checked_add(grid.unit()));
+        let ends = successors(Some(first), |end| end.checked_add(grid.cluster_bytes()));
         let ends = ends.take_while(|end| *end <= open.end);
         let Some(chunk) = SplitChunk::read(self.src, open.start, ends, self.scratch)? else {
             return Ok(None);
         };
         // The nearest first, and those ahead before those behind.
         let furthest = i64::try_from(MAX_GAP_BYTES).unwrap_or(i64::MAX);
-        let step = i64::try_from(grid.unit()).unwrap_or(i64::MAX);
+        let step = i64::try_from(grid.cluster_bytes()).unwrap_or(i64::MAX);
         let ahead = successors(Some(step), |distance| distance.checked_add(step))
             .take_while(|distance| *distance <= furthest);
-        let reach = self.limits.search_floor..self.medium_len;
+        let reach = self.limits.search_start..self.medium_len;
         for distance in ahead.clone().chain(ahead.map(|distance| -distance)) {
             if self.is_over() {
                 break;
             }
             self.cost.hypotheses += 1;
-            if !chunk.can_go_on(self.src, distance, &reach, self.scratch)? {
+            if !chunk.may_continue_at(self.src, distance, &reach, self.scratch)? {
                 continue;
             }
-            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(chunk.rest_bytes());
-            let end = chunk.end_for(self.src, distance, &reach, self.scratch)?;
+            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(chunk.max_rest_bytes());
+            let end = chunk.find_split(self.src, distance, &reach, self.scratch)?;
             let next = end.and_then(|end| end.checked_add_signed(distance));
             if let Some((end, next)) = end.zip(next)
-                && !self.spoken_for.contains(next)
+                && !self.taken.contains(next)
             {
                 return Ok(Some((end, next)));
             }
@@ -298,7 +301,7 @@ impl<R: Read + Seek> Search<'_, R> {
 /// Whether an extent list describes each byte at most once. A fragment proposed
 /// behind the header can run on across it, and no allocator gives a file the
 /// same bytes twice (`A-PROVENANCE`).
-fn disjoint(extents: &[ByteRange]) -> bool {
+fn are_disjoint(extents: &[ByteRange]) -> bool {
     extents.iter().enumerate().all(|(index, first)| {
         extents[index + 1..]
             .iter()
@@ -308,7 +311,7 @@ fn disjoint(extents: &[ByteRange]) -> bool {
 
 /// Cuts an extent list down to `length` bytes, where the decoder found the end
 /// of the image. The manifest must not claim bytes the file does not contain.
-fn trim_to(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
+fn truncate_extents(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
     let mut kept = Vec::with_capacity(extents.len());
     let mut remaining = length;
     for extent in extents {
@@ -333,7 +336,7 @@ struct SplitChunk {
     /// Whether it has no data, as the last chunk of a file.
     is_empty: bool,
     /// Where the piece can end, and the checksum of the chunk up to there.
-    ends: Vec<(u64, crc32fast::Hasher)>,
+    possible_ends: Vec<(u64, crc32fast::Hasher)>,
 }
 
 impl SplitChunk {
@@ -345,16 +348,20 @@ impl SplitChunk {
         ends: impl Iterator<Item = u64>,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, MediumError> {
-        let Scratch { stream, seg, .. } = scratch;
-        let mut bytes = Bytes::new(src, start, u64::MAX, stream);
-        let Some(length) = bytes.array()?.map(u32::from_be_bytes) else {
+        let Scratch {
+            read_buffer: stream,
+            payload: seg,
+            ..
+        } = scratch;
+        let mut bytes = ByteReader::new(src, start, u64::MAX, stream);
+        let Some(length) = bytes.read_array()?.map(u32::from_be_bytes) else {
             return Ok(None);
         };
-        let data_end = bytes.pos().saturating_add(4 + u64::from(length));
+        let data_end = bytes.position().saturating_add(4 + u64::from(length));
         let mut crc = crc32fast::Hasher::new();
         let mut held = Vec::new();
         for end in ends.take_while(|end| *end <= data_end) {
-            if !add_up_to(&mut bytes, end, &mut crc, seg)? {
+            if !checksum_up_to(&mut bytes, end, &mut crc, seg)? {
                 return Ok(None);
             }
             held.push((end, crc.clone()));
@@ -362,13 +369,16 @@ impl SplitChunk {
         Ok(Some(Self {
             data_end,
             is_empty: length == 0,
-            ends: held,
+            possible_ends: held,
         }))
     }
 
     /// Bytes the rest of it has at most.
-    fn rest_bytes(&self) -> u64 {
-        let first = self.ends.first().map_or(self.data_end, |(end, _)| *end);
+    fn max_rest_bytes(&self) -> u64 {
+        let first = self
+            .possible_ends
+            .first()
+            .map_or(self.data_end, |(end, _)| *end);
         self.data_end - first
     }
 
@@ -377,18 +387,18 @@ impl SplitChunk {
     ///
     /// It takes eight bytes to tell, and is so by chance at one distance in a
     /// thousand.
-    fn can_go_on<R: Read + Seek>(
+    fn may_continue_at<R: Read + Seek>(
         &self,
         src: &mut R,
         distance: i64,
         reach: &Range<u64>,
         scratch: &mut Scratch,
     ) -> Result<bool, MediumError> {
-        let Some(data_end) = moved(self.data_end, distance, reach) else {
+        let Some(data_end) = shift_within(self.data_end, distance, reach) else {
             return Ok(false);
         };
-        let mut bytes = Bytes::new(src, data_end, reach.end, &mut scratch.stream);
-        if bytes.array::<4>()?.is_none() {
+        let mut bytes = ByteReader::new(src, data_end, reach.end, &mut scratch.read_buffer);
+        if bytes.read_array::<4>()?.is_none() {
             return Ok(false);
         }
         let next = read_chunk_header(&mut bytes)?;
@@ -397,35 +407,42 @@ impl SplitChunk {
 
     /// Where the piece ends when the rest of it lies `distance` bytes further
     /// on. `None` when the checksum holds for no place.
-    fn end_for<R: Read + Seek>(
+    fn find_split<R: Read + Seek>(
         &self,
         src: &mut R,
         distance: i64,
         reach: &Range<u64>,
         scratch: &mut Scratch,
     ) -> Result<Option<u64>, MediumError> {
-        let Scratch { stream, seg, .. } = scratch;
+        let Scratch {
+            read_buffer: stream,
+            payload: seg,
+            ..
+        } = scratch;
         // From behind, the rest can begin before the reach for the first ends.
-        let out = |(end, _): &(u64, _)| moved(*end, distance, reach).is_none();
-        let ends = self.ends.get(self.ends.partition_point(out)..);
+        let out = |(end, _): &(u64, _)| shift_within(*end, distance, reach).is_none();
+        let ends = self
+            .possible_ends
+            .get(self.possible_ends.partition_point(out)..);
         let ends = ends.unwrap_or_default();
-        let Some(first) = (ends.first()).and_then(|(end, _)| moved(*end, distance, reach)) else {
+        let Some(first) = (ends.first()).and_then(|(end, _)| shift_within(*end, distance, reach))
+        else {
             return Ok(None);
         };
 
         // What the chunk has between each end and the next, and behind the last.
-        let mut bytes = Bytes::new(src, first, reach.end, stream);
+        let mut bytes = ByteReader::new(src, first, reach.end, stream);
         let mut parts = Vec::with_capacity(ends.len());
         let nexts = ends.iter().skip(1).map(|(end, _)| *end);
         for next in nexts.chain([self.data_end]) {
             let next = next.saturating_add_signed(distance);
             let mut part = crc32fast::Hasher::new();
-            if !add_up_to(&mut bytes, next, &mut part, seg)? {
+            if !checksum_up_to(&mut bytes, next, &mut part, seg)? {
                 return Ok(None);
             }
             parts.push(part);
         }
-        let Some(stored) = bytes.array()?.map(u32::from_be_bytes) else {
+        let Some(stored) = bytes.read_array()?.map(u32::from_be_bytes) else {
             return Ok(None);
         };
         let mut rest = crc32fast::Hasher::new();
@@ -443,25 +460,25 @@ impl SplitChunk {
 }
 
 /// `at` moved by `distance`, unless that is before the `reach`.
-fn moved(at: u64, distance: i64, reach: &Range<u64>) -> Option<u64> {
+fn shift_within(at: u64, distance: i64, reach: &Range<u64>) -> Option<u64> {
     at.checked_add_signed(distance)
         .filter(|at| *at >= reach.start)
 }
 
 /// Adds the bytes up to `end` to `crc`. `false` when they are not there.
-fn add_up_to<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+fn checksum_up_to<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
     end: u64,
     crc: &mut crc32fast::Hasher,
     seg: &mut Vec<u8>,
 ) -> Result<bool, MediumError> {
     loop {
-        let left = usize::try_from(end.saturating_sub(bytes.pos())).unwrap_or(PIECE_BYTES);
+        let left = usize::try_from(end.saturating_sub(bytes.position())).unwrap_or(STEP_BYTES);
         if left == 0 {
             return Ok(true);
         }
         seg.clear();
-        if !bytes.read_into(seg, left.min(PIECE_BYTES))? {
+        if !bytes.read_into(seg, left.min(STEP_BYTES))? {
             return Ok(false);
         }
         crc.update(seg);
@@ -472,27 +489,27 @@ fn add_up_to<R: Read + Seek>(
 /// where that ends. The error is where in the first chunk that is not whole the
 /// image can break off: from its beginning to where the walk stopped.
 fn walk_chunks<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     seg: &mut Vec<u8>,
     inflate_out: &mut Vec<u8>,
     inflate_cap: u64,
 ) -> Result<Result<u64, Range<u64>>, MediumError> {
     let mut inflater = InflateState::new_boxed(DataFormat::Zlib);
-    inflate_out.resize(PIECE_BYTES, 0);
+    inflate_out.resize(STEP_BYTES, 0);
     let mut total_out = 0_u64;
     let mut stream_ended = false;
     let mut idat_seen = false;
     let mut idat_closed = false;
 
     loop {
-        let start = bytes.pos();
+        let start = bytes.position();
         let Some(chunk) = read_chunk_header(bytes)? else {
-            return Ok(Err(start..bytes.pos()));
+            return Ok(Err(start..bytes.position()));
         };
         let is_idat = &chunk.kind == b"IDAT";
         // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
         if is_idat && idat_closed {
-            return Ok(Err(start..bytes.pos()));
+            return Ok(Err(start..bytes.position()));
         }
         if !is_idat && idat_seen {
             idat_closed = true;
@@ -503,11 +520,11 @@ fn walk_chunks<R: Read + Seek>(
         crc.update(&chunk.kind);
         let mut remaining = chunk.length as usize;
         while remaining > 0 {
-            let take = remaining.min(PIECE_BYTES);
+            let take = remaining.min(STEP_BYTES);
             seg.clear();
-            let at = bytes.pos();
+            let at = bytes.position();
             if !bytes.read_into(seg, take)? {
-                return Ok(Err(start..bytes.pos()));
+                return Ok(Err(start..bytes.position()));
             }
             crc.update(seg);
             if is_idat
@@ -525,14 +542,14 @@ fn walk_chunks<R: Read + Seek>(
             remaining -= take;
         }
         if !check_crc(bytes, crc)? {
-            return Ok(Err(start..bytes.pos()));
+            return Ok(Err(start..bytes.position()));
         }
 
         if &chunk.kind == b"IEND" {
             if !idat_seen || !stream_ended {
-                return Ok(Err(start..bytes.pos()));
+                return Ok(Err(start..bytes.position()));
             }
-            return Ok(Ok(bytes.pos()));
+            return Ok(Ok(bytes.position()));
         }
     }
 }
@@ -545,9 +562,9 @@ struct ChunkHeader {
 
 /// Reads the header of a chunk. `None` when it is none that the format allows.
 fn read_chunk_header<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
 ) -> Result<Option<ChunkHeader>, MediumError> {
-    let (Some(length), Some(kind)) = (bytes.array()?, bytes.array::<4>()?) else {
+    let (Some(length), Some(kind)) = (bytes.read_array()?, bytes.read_array::<4>()?) else {
         return Ok(None);
     };
     let length = u32::from_be_bytes(length);
@@ -596,12 +613,12 @@ fn feed_inflater(
 /// Reads the `IHDR` chunk, which must follow the signature. `None` when it is
 /// anything else, declares an image the format does not allow, or does not
 /// match its CRC.
-fn read_ihdr<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<Ihdr>, MediumError> {
+fn read_ihdr<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<Option<Ihdr>, MediumError> {
     match read_chunk_header(bytes)? {
         Some(ChunkHeader { length, kind }) if &kind == b"IHDR" && length == IHDR_BYTES => {}
         _ => return Ok(None),
     }
-    let Some(payload) = bytes.array()? else {
+    let Some(payload) = bytes.read_array()? else {
         return Ok(None);
     };
     let Some(ihdr) = Ihdr::parse(payload) else {
@@ -615,10 +632,10 @@ fn read_ihdr<R: Read + Seek>(bytes: &mut Bytes<'_, R>) -> Result<Option<Ihdr>, M
 
 /// Reads the stored chunk CRC and compares it to the computed one.
 fn check_crc<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
+    bytes: &mut ByteReader<'_, R>,
     crc: crc32fast::Hasher,
 ) -> Result<bool, MediumError> {
-    let stored = bytes.array()?.map(u32::from_be_bytes);
+    let stored = bytes.read_array()?.map(u32::from_be_bytes);
     Ok(stored == Some(crc.finalize()))
 }
 
@@ -686,7 +703,7 @@ impl Ihdr {
 
     /// Size of the image decompressed: per row, one filter byte and the bits of
     /// the pixels rounded up to bytes.
-    fn raw_bytes(&self) -> Option<u64> {
+    fn decompressed_bytes(&self) -> Option<u64> {
         let row_bits = u64::from(self.width)
             .checked_mul(self.channels())?
             .checked_mul(u64::from(self.bit_depth))?;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
-use crate::carve::Broken;
+use crate::carve::BrokenImage;
 use crate::carve::graft::Lender;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
@@ -763,7 +763,7 @@ pub struct ScanReport {
     /// Every image that breaks off and no file system could complete, in medium
     /// order: where [`ScanSession::reassemble`] can start from. The whole ones whose
     /// pixels are torn are among them ([`Manifest::fragmentation`]).
-    pub fragmentation: Vec<Broken>,
+    pub fragmentation: Vec<BrokenImage>,
     /// Where the data of JPEGs lies that nothing has: [`Manifest::leftovers`].
     pub leftovers: Option<Vec<ByteRange>>,
     /// Pictures and films that a file system had and lost, and that did not come

@@ -10,9 +10,11 @@ use std::num::NonZero;
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{self, Header};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
-use argos_engine::carve::png::{Attempt, Limits};
+use argos_engine::carve::png::{Attempt, SearchLimits};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Broken, Cost, Grid, Scratch, Verdict};
+use argos_engine::carve::{
+    self, BLOCK_BYTES as BLOCK, BrokenImage, ClusterGrid, Cost, Scratch, Verdict,
+};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
@@ -114,7 +116,7 @@ fn split(image: &[u8], origin: usize, unit: usize, pieces: &[(usize, usize)]) ->
 }
 
 /// Where the image that begins at `header` stops making sense.
-fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
+fn break_of(disk: &[u8], header: ByteOffset) -> BrokenImage {
     let (mut src, end) = (Cursor::new(disk), disk.len() as u64);
     let at = usize::try_from(header.get()).expect("inside the disk");
     let format = carve::identify(&disk[at..]).expect("the header of an image");
@@ -127,17 +129,17 @@ fn break_of(disk: &[u8], header: ByteOffset) -> Broken {
 /// Follows the PNG of `layout` from fragment to fragment, over every block that
 /// nobody has `claimed`.
 fn walk(layout: &Fragmented, claimed: &[ByteRange]) -> Attempt {
-    walk_within(layout, claimed, Limits::default())
+    walk_within(layout, claimed, SearchLimits::default())
 }
 
-fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: Limits) -> Attempt {
+fn walk_within(layout: &Fragmented, claimed: &[ByteRange], limits: SearchLimits) -> Attempt {
     walk_until(layout, claimed, limits, &|| false)
 }
 
 fn walk_until(
     layout: &Fragmented,
     claimed: &[ByteRange],
-    limits: Limits,
+    limits: SearchLimits,
     stop: &dyn Fn() -> bool,
 ) -> Attempt {
     let broken = break_of(&layout.disk, layout.extents[0].start);
@@ -154,7 +156,7 @@ fn join_until(
     len: usize,
     header: ByteOffset,
     claimed: &[ByteRange],
-    grid: Grid,
+    grid: ClusterGrid,
     stop: &dyn Fn() -> bool,
 ) -> (Option<Path>, Cost) {
     let (taken, end): (Spans, _) = (claimed.iter().copied().collect(), len as u64);
@@ -174,10 +176,10 @@ fn join_until(
 
 /// Puts the photograph of `layout` together, from all that nobody has `claimed`.
 fn joined(layout: &Fragmented, claimed: &[ByteRange]) -> Path {
-    joined_on(layout, claimed, Grid::default())
+    joined_on(layout, claimed, ClusterGrid::default())
 }
 
-fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: Grid) -> Path {
+fn joined_on(layout: &Fragmented, claimed: &[ByteRange], grid: ClusterGrid) -> Path {
     let (src, len) = (&mut layout.source(), layout.disk.len());
     let header = layout.extents[0].start;
     let (path, _) = join_until(src, len, header, claimed, grid, &|| false);
@@ -350,7 +352,7 @@ fn few_places_are_tried_and_none_is_followed_for_little() {
         let disk = disk.into_bytes();
         let (src, len) = (&mut Cursor::new(&disk), disk.len());
         let header = ByteOffset::new(4 * BLOCK as u64);
-        let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+        let (path, cost) = join_until(src, len, header, &[], ClusterGrid::default(), &|| false);
         (path.expect("nothing stopped it"), cost)
     };
 
@@ -400,7 +402,7 @@ fn a_piece_has_no_byte_behind_the_end_of_the_medium_or_of_what_is_free() {
     for end in 24 * BLOCK - 9..24 * BLOCK + 9 {
         let others = [range(end, disk.len() - end)];
         for (medium, claimed) in [(&disk[..end], &[][..]), (&disk, &others)] {
-            let (src, grid) = (&mut Cursor::new(medium), Grid::default());
+            let (src, grid) = (&mut Cursor::new(medium), ClusterGrid::default());
             let (path, _) = join_until(src, medium.len(), header, claimed, grid, &|| false);
             let whole_blocks = (end / BLOCK - 4) * BLOCK;
             let path = path.expect("nothing stopped it");
@@ -638,7 +640,7 @@ fn assert_ends_behind(start: usize, held: &[u8], other: &[u8]) {
         extents: vec![first],
         image: held.to_vec(),
     };
-    let grid = Grid::of_blocks(start as u64);
+    let grid = ClusterGrid::of_blocks(start as u64);
     assert_eq!(joined_on(&layout, &[], grid).extents, [first]);
 
     let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
@@ -800,7 +802,7 @@ fn a_photograph_whose_pixels_are_torn_stays_whole_when_nothing_else_goes_on() {
             carve::jpeg::validate(src, start, end, scratch).expect(MEMORY),
             Verdict::Whole(end)
         );
-        let photograph = Photograph::read(src, start, end, Grid::default(), scratch);
+        let photograph = Photograph::read(src, start, end, ClusterGrid::default(), scratch);
         let photograph = photograph.expect(MEMORY).expect("a header that says all");
         join::torn(src, &photograph, end, scratch)
     };
@@ -849,7 +851,7 @@ fn a_join_in_a_plain_sky_stands_by_the_number_of_units_alone() {
         };
         let (src, len) = (&mut Cursor::new(&layout.disk), layout.disk.len());
         let header = layout.extents[0].start;
-        let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+        let (path, cost) = join_until(src, len, header, &[], ClusterGrid::default(), &|| false);
         let path = path.expect("nothing stopped it");
         assert!(!path.is_whole, "{seed:x}: {path:?}");
         assert_eq!(path.extents, layout.extents, "{seed:x}");
@@ -919,7 +921,11 @@ fn one_reading_serves_photographs_of_every_quality() {
     disk[500 * BLOCK..][..fine.len()].copy_from_slice(&fine);
 
     let (src, end) = (&mut Cursor::new(&disk), disk.len() as u64);
-    let (grid, scratch, taken) = (Grid::default(), &mut Scratch::new(), Spans::default());
+    let (grid, scratch, taken) = (
+        ClusterGrid::default(),
+        &mut Scratch::new(),
+        Spans::default(),
+    );
     let [reader, photograph] =
         [ByteOffset::new(500 * BLOCK as u64), layout.extents[0].start].map(|at| {
             Photograph::read(src, at, end, grid, scratch)
@@ -1095,7 +1101,7 @@ fn a_search_does_not_decode_its_way_through_an_erased_area() {
     let reads = Reads::new();
     let (src, len) = (&mut reads.watching(Cursor::new(&disk)), disk.len());
     let header = ByteOffset::new(0);
-    let (path, cost) = join_until(src, len, header, &[], Grid::default(), &|| false);
+    let (path, cost) = join_until(src, len, header, &[], ClusterGrid::default(), &|| false);
     assert!(!path.expect("nothing stopped it").is_whole);
     assert!(cost.hypotheses > 0, "{cost:?}");
     // The index reads all of it once, and the search but a few blocks of it.
@@ -1157,9 +1163,9 @@ fn no_byte_is_reported_twice_in_one_image() {
 fn the_hypothesis_budget_bounds_the_search() {
     let drawing = photo_png(300, 200, 0x0432_100A, 8 << 10);
     let drawing = fragmented(64 * BLOCK, &drawing, &[4 * BLOCK, 40 * BLOCK], BLOCK);
-    let one = Limits {
+    let one = SearchLimits {
         max_hypotheses: 1,
-        ..Limits::default()
+        ..SearchLimits::default()
     };
     let attempt = walk_within(&drawing, &[], one);
     assert_eq!(attempt.reassembly, None);
@@ -1174,15 +1180,15 @@ fn the_search_steps_on_the_volume_grid_rather_than_the_medium_one() {
     let (volume, cluster) = (BLOCK, 2 * BLOCK);
     let counted_from = |origin: usize| {
         let unit = NonZero::new(cluster as u64).expect("a cluster has bytes");
-        Grid::new(unit, origin as u64)
+        ClusterGrid::new(unit, origin as u64)
     };
     let pieces = [(1, 0), (2, 6), (32, 14)];
 
     let drawing = photo_png(300, 200, 0x0432_1005, 8 << 10);
     let drawing = split(&drawing, volume, cluster, &pieces);
-    let within = |origin| Limits {
+    let within = |origin| SearchLimits {
         grid: counted_from(origin),
-        ..Limits::default()
+        ..SearchLimits::default()
     };
     assert_eq!(walk_within(&drawing, &[], within(0)).reassembly, None);
     assert_whole(walk_within(&drawing, &[], within(volume)), &drawing);
@@ -1205,13 +1211,13 @@ fn a_fragmented_png_declares_its_size_so_a_search_can_skip_the_small_ones() {
     };
 
     let icon = half_of(&icon_png(48, 0x51CE));
-    assert_eq!(icon.declared, Some((48, 48)));
-    assert!(!icon.clears(300));
-    assert!(icon.clears(0), "no floor leaves nothing out");
+    assert_eq!(icon.declared_size, Some((48, 48)));
+    assert!(!icon.meets_min_long_side(300));
+    assert!(icon.meets_min_long_side(0), "no floor leaves nothing out");
 
     let picture = half_of(&png(1600, 40));
-    assert_eq!(picture.declared, Some((1600, 40)));
-    assert!(picture.clears(300));
+    assert_eq!(picture.declared_size, Some((1600, 40)));
+    assert!(picture.meets_min_long_side(300));
 }
 
 /// What a search is told to stop with keeps it from going on.
@@ -1221,13 +1227,13 @@ fn a_search_ends_when_it_is_told_to() {
     let in_two = |image: &[u8]| fragmented(450 * BLOCK, image, &starts, BLOCK);
 
     let drawing = in_two(&photo_png(300, 200, 0x0432_100B, 8 << 10));
-    let attempt = walk_until(&drawing, &[], Limits::default(), &|| true);
+    let attempt = walk_until(&drawing, &[], SearchLimits::default(), &|| true);
     assert_eq!(attempt.reassembly, None);
     assert_eq!(attempt.cost.hypotheses, 0);
 
     let photo = in_two(&picture(0x0432_100B));
     let (src, len) = (&mut photo.source(), photo.disk.len());
     let header = photo.extents[0].start;
-    let (stopped, _) = join_until(src, len, header, &[], Grid::default(), &|| true);
+    let (stopped, _) = join_until(src, len, header, &[], ClusterGrid::default(), &|| true);
     assert_eq!(stopped, None);
 }
