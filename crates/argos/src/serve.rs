@@ -124,7 +124,7 @@ impl Engine {
                 }
             }
         }
-        Ok(Reply::Done(Done::new()))
+        Ok(Reply::Done(Done { done: true }))
     }
 
     fn handshake(&mut self, schema: u32) -> Result<Reply, Refusal> {
@@ -479,7 +479,7 @@ fn send_warnings(warnings: &[String]) {
 }
 
 fn send(message: &impl Serialize) {
-    if let Ok(line) = argos_ipc::line(message) {
+    if let Ok(line) = argos_ipc::to_line(message) {
         let mut out = io::stdout().lock();
         let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
     }

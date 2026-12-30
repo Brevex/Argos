@@ -102,7 +102,7 @@ impl Engine {
     /// When it refuses the call, the message is the engine's own.
     pub fn call(&self, call: Call) -> Result<Reply, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let line = argos_ipc::line(&Request::new(id, call))
+        let line = argos_ipc::to_line(&Request::new(id, call))
             .map_err(|err| format!("cannot encode the request: {err}"))?;
         let gone = || "the recovery engine stopped before answering".to_owned();
 

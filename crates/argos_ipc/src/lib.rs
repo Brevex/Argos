@@ -45,7 +45,7 @@ const JSONRPC: &str = "2.0";
 ///
 /// Fails when the message cannot be serialized, which for these types means a
 /// number that is not finite.
-pub fn line(message: &impl Serialize) -> Result<String, serde_json::Error> {
+pub fn to_line(message: &impl Serialize) -> Result<String, serde_json::Error> {
     let mut text = serde_json::to_string(message)?;
     text.push('\n');
     Ok(text)
@@ -183,19 +183,11 @@ pub enum Reply {
 }
 
 /// The reply of a call with no value to return.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct Done {
     /// Always true. An empty reply would be `null`, which `untagged` cannot
     /// tell from a missing field.
     pub done: bool,
-}
-
-impl Done {
-    /// The only value this type has.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { done: true }
-    }
 }
 
 /// A failed call.
@@ -269,10 +261,10 @@ pub enum Notification {
     Finished(Box<Summary>),
 }
 
-/// Derives the TypeScript definition of a DTO when the `bindings` feature is
-/// on.
+/// Derives what every message needs, and its TypeScript definition when the
+/// `bindings` feature is on.
 macro_rules! dto {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident { $($body:tt)* }) => {
+    ($($(#[$meta:meta])* pub struct $name:ident { $($field:tt)* })*) => {$(
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
         #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
@@ -281,19 +273,8 @@ macro_rules! dto {
             ts(export, export_to = "../../argos_ui/ui/src/lib/dto.ts", rename_all = "camelCase")
         )]
         #[serde(rename_all = "camelCase")]
-        $vis struct $name { $($body)* }
-    };
-    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-        #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
-        #[cfg_attr(
-            feature = "bindings",
-            ts(export, export_to = "../../argos_ui/ui/src/lib/dto.ts", rename_all = "camelCase")
-        )]
-        #[serde(rename_all = "camelCase")]
-        $vis enum $name { $($body)* }
-    };
+        pub struct $name { $($field)* }
+    )*};
 }
 
 dto! {
@@ -308,9 +289,7 @@ dto! {
         /// Version of the `argos` binary answering.
         pub tool_version: String,
     }
-}
 
-dto! {
     /// One medium a scan can be pointed at.
     pub struct Device {
         /// Path to open it by.
@@ -319,7 +298,6 @@ dto! {
         pub kind: String,
         /// Capacity in bytes, when the platform gives it without opening the
         /// device.
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
         pub capacity_bytes: Option<u64>,
         /// What kind of medium the platform says it is.
         pub class: String,
@@ -333,9 +311,7 @@ dto! {
         /// change under a scan.
         pub writable_mount: bool,
     }
-}
 
-dto! {
     /// A shadow copy this machine holds.
     pub struct ShadowCopy {
         /// Device path to open it by.
@@ -343,9 +319,7 @@ dto! {
         /// The snapshot's index in the object namespace.
         pub index: u32,
     }
-}
 
-dto! {
     /// What `devices.list` answers.
     pub struct Inventory {
         /// Media, whole disks first.
@@ -353,9 +327,7 @@ dto! {
         /// Shadow copies, empty on platforms without them.
         pub shadow_copies: Vec<ShadowCopy>,
     }
-}
 
-dto! {
     /// Which recovery stages a scan runs, and what it annotates.
     pub struct ScanRequest {
         /// Raw image file or block device to scan.
@@ -375,21 +347,164 @@ dto! {
         /// Smallest long side, in pixels, an image is written for. Absent takes
         /// the engine's default, and zero writes everything. What is not
         /// written is recorded with its extents, hash and dimensions.
-        #[serde(default)]
         pub min_long_side: Option<u32>,
         /// Render a preview of every artifact that decodes.
         pub previews: bool,
         /// Path of a photograph from the camera whose photographs are missing.
         /// Its header reads the pieces of those that lost their own, besides
         /// the headers of the photographs that come back. Absent for these alone.
-        #[serde(default)]
         pub reference: Option<String>,
         /// How long reassembly may search, in seconds. Absent takes the
         /// engine's default, and zero searches every candidate however long it
         /// takes. The report says when the time ran out.
-        #[serde(default)]
-        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
         pub reassembly_budget_seconds: Option<u64>,
+    }
+
+    /// What a started scan tells its client before it produces anything.
+    pub struct ScanStarted {
+        /// One line naming the source, as recorded in the manifest.
+        pub source: String,
+        /// Directory the session is being written into.
+        pub out: String,
+    }
+
+    /// What a started acquisition tells its client before it copies anything.
+    pub struct AcquireStarted {
+        /// One line naming the medium being copied.
+        pub source: String,
+        /// Path of the raw image being written.
+        pub to: String,
+        /// Sectors the medium holds.
+        pub sectors: u64,
+    }
+
+    /// How far a part of a copy has got, in sectors, the unit a medium fails in.
+    pub struct AcquireProgress {
+        /// `sweep` for the pass over the whole medium, `refine` for the return
+        /// to what it left behind, `retry` for each further attempt at the
+        /// sectors that failed, and `checksum` for reading the image again.
+        pub pass: String,
+        /// Sectors this pass has covered.
+        pub done: u64,
+        /// Sectors this pass has to cover. The later ones have fewer than the first.
+        pub total: u64,
+    }
+
+    /// What a copy produced.
+    ///
+    /// What stayed unreadable is zeros in the image and is counted here, so
+    /// that nobody takes those zeros for data (`A-CONFIDENCE-HONEST`).
+    pub struct Acquired {
+        /// Path of the image that was written.
+        pub image: String,
+        /// Sectors the medium holds.
+        pub sectors: u64,
+        /// Sectors that the image has, those of an earlier copy it went on with included.
+        pub recovered: u64,
+        /// Runs of sectors that stayed unreadable after every pass.
+        pub unreadable_regions: u64,
+        /// Sectors never tried, because the copy was stopped before them. Not
+        /// among the unreadable regions, which are what the medium refused:
+        /// stopping a copy does not damage a disk (`A-CONFIDENCE-HONEST`).
+        pub not_attempted: u64,
+        /// Whether the run was stopped before it covered the medium.
+        pub stopped_early: bool,
+        /// Whether every sector was read.
+        pub complete: bool,
+    }
+
+    /// The figures of a finished run. The records themselves are in the
+    /// manifest, in the directory this names, and a run over a system disk
+    /// writes tens of thousands.
+    pub struct Summary {
+        /// How the run ended: `finished`, `cancelled` or `failed`.
+        pub state: String,
+        /// Description of the scanned source.
+        pub source: String,
+        /// Artifacts written to the output directory. Those recorded without
+        /// being written are in [`Summary::omitted`] (`A-CONFIDENCE-HONEST`).
+        pub artifacts: u64,
+        /// Their total length in bytes.
+        pub bytes: u64,
+        /// Artifacts recorded in the manifest but deliberately not written.
+        pub omitted: u64,
+        /// Signature hits that failed validation and were not recovered.
+        pub rejected_candidates: u64,
+        /// Regions the medium could not read, and their total length.
+        pub unreadable_regions: u64,
+        pub unreadable_bytes: u64,
+        /// The session directory, which is where the records are.
+        pub session: String,
+    }
+
+    /// How far a stage has got. Sent as the work advances, never once per
+    /// candidate (`A-EVENTS-NOT-POLLING`).
+    pub struct Progress {
+        /// Stage reporting progress.
+        pub stage: String,
+        /// What `done` and `total` count: `bytes`, `items`, `steps` or
+        /// `seconds`.
+        ///
+        /// A client may show a percentage for each but `steps`. Those cost
+        /// different amounts, the largest first, so their share says nothing
+        /// about the time left.
+        pub unit: String,
+        /// Work processed so far.
+        pub done: u64,
+        /// Work the stage expects to cover, zero when not known ahead.
+        pub total: u64,
+    }
+
+    /// A stage began. Sent for every stage, also for one that will report no
+    /// progress.
+    pub struct StageBegan {
+        /// Stage that began.
+        pub stage: String,
+        /// See [`Progress::unit`].
+        pub unit: String,
+        /// Work the stage expects to cover, zero when not known ahead.
+        pub total: u64,
+    }
+
+    /// What a scan has stored so far. It counts artifacts, never candidates: a
+    /// signature that has not been validated is no recovery
+    /// (`A-CONFIDENCE-HONEST`).
+    pub struct Stored {
+        /// Artifacts handed to the sink so far.
+        pub artifacts: u64,
+        /// Sum of their lengths in bytes.
+        pub bytes: u64,
+    }
+
+    /// How much of the medium could not be read so far. Which regions those are
+    /// is in the manifest: a failing disk has more than a client can draw.
+    pub struct Unreadable {
+        /// Regions the medium refused so far.
+        pub regions: u64,
+        /// Their total length in bytes.
+        pub bytes: u64,
+    }
+
+    /// A stage ended, having produced this many results.
+    pub struct StageDone {
+        /// Stage that ended.
+        pub stage: String,
+        /// Findings the stage contributed.
+        pub findings: u64,
+    }
+
+    /// A run changed lifecycle state.
+    pub struct State {
+        /// `running`, `paused`, `cancelled` or `finished`, and `failed` for a
+        /// job that ended without a result. The warning before it says why.
+        pub state: String,
+    }
+
+    /// Something a person should know that is not progress, as that the medium
+    /// is mounted.
+    pub struct Warning {
+        /// The message, already written for a person to read.
+        pub text: String,
     }
 }
 
@@ -412,203 +527,11 @@ impl Default for ScanRequest {
     }
 }
 
-dto! {
-    /// What a started scan tells its client before it produces anything.
-    pub struct ScanStarted {
-        /// One line naming the source, as recorded in the manifest.
-        pub source: String,
-        /// Directory the session is being written into.
-        pub out: String,
-    }
-}
-
-dto! {
-    /// What a started acquisition tells its client before it copies anything.
-    pub struct AcquireStarted {
-        /// One line naming the medium being copied.
-        pub source: String,
-        /// Path of the raw image being written.
-        pub to: String,
-        /// Sectors the medium holds.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub sectors: u64,
-    }
-}
-
-dto! {
-    /// How far a part of a copy has got, in sectors, the unit a medium fails in.
-    pub struct AcquireProgress {
-        /// `sweep` for the pass over the whole medium, `refine` for the return
-        /// to what it left behind, `retry` for each further attempt at the
-        /// sectors that failed, and `checksum` for reading the image again.
-        pub pass: String,
-        /// Sectors this pass has covered.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub done: u64,
-        /// Sectors this pass has to cover. The later ones have fewer than the first.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub total: u64,
-    }
-}
-
-dto! {
-    /// What a copy produced.
-    ///
-    /// What stayed unreadable is zeros in the image and is counted here, so
-    /// that nobody takes those zeros for data (`A-CONFIDENCE-HONEST`).
-    pub struct Acquired {
-        /// Path of the image that was written.
-        pub image: String,
-        /// Sectors the medium holds.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub sectors: u64,
-        /// Sectors that the image has, those of an earlier copy it went on with included.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub recovered: u64,
-        /// Runs of sectors that stayed unreadable after every pass.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub unreadable_regions: u64,
-        /// Sectors never tried, because the copy was stopped before them. Not
-        /// among the unreadable regions, which are what the medium refused:
-        /// stopping a copy does not damage a disk (`A-CONFIDENCE-HONEST`).
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub not_attempted: u64,
-        /// Whether the run was stopped before it covered the medium.
-        pub stopped_early: bool,
-        /// Whether every sector was read.
-        pub complete: bool,
-    }
-}
-
-dto! {
-    /// The figures of a finished run. The records themselves are in the
-    /// manifest, in the directory this names, and a run over a system disk
-    /// writes tens of thousands.
-    pub struct Summary {
-        /// How the run ended: `finished`, `cancelled` or `failed`.
-        pub state: String,
-        /// Description of the scanned source.
-        pub source: String,
-        /// Artifacts written to the output directory. Those recorded without
-        /// being written are in [`Summary::omitted`] (`A-CONFIDENCE-HONEST`).
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub artifacts: u64,
-        /// Their total length in bytes.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub bytes: u64,
-        /// Artifacts recorded in the manifest but deliberately not written.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub omitted: u64,
-        /// Signature hits that failed validation and were not recovered.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub rejected_candidates: u64,
-        /// Regions the medium could not read, and their total length.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub unreadable_regions: u64,
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub unreadable_bytes: u64,
-        /// The session directory, which is where the records are.
-        pub session: String,
-    }
-}
-
-dto! {
-    /// How far a stage has got. Sent as the work advances, never once per
-    /// candidate (`A-EVENTS-NOT-POLLING`).
-    pub struct Progress {
-        /// Stage reporting progress.
-        pub stage: String,
-        /// What `done` and `total` count: `bytes`, `items`, `steps` or
-        /// `seconds`.
-        ///
-        /// A client may show a percentage for each but `steps`. Those cost
-        /// different amounts, the largest first, so their share says nothing
-        /// about the time left.
-        pub unit: String,
-        /// Work processed so far.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub done: u64,
-        /// Work the stage expects to cover, zero when not known ahead.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub total: u64,
-    }
-}
-
-dto! {
-    /// A stage began. Sent for every stage, also for one that will report no
-    /// progress.
-    pub struct StageBegan {
-        /// Stage that began.
-        pub stage: String,
-        /// See [`Progress::unit`].
-        pub unit: String,
-        /// Work the stage expects to cover, zero when not known ahead.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub total: u64,
-    }
-}
-
-dto! {
-    /// What a scan has stored so far. It counts artifacts, never candidates: a
-    /// signature that has not been validated is no recovery
-    /// (`A-CONFIDENCE-HONEST`).
-    pub struct Stored {
-        /// Artifacts handed to the sink so far.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub artifacts: u64,
-        /// Sum of their lengths in bytes.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub bytes: u64,
-    }
-}
-
-dto! {
-    /// How much of the medium could not be read so far. Which regions those are
-    /// is in the manifest: a failing disk has more than a client can draw.
-    pub struct Unreadable {
-        /// Regions the medium refused so far.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub regions: u64,
-        /// Their total length in bytes.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub bytes: u64,
-    }
-}
-
-dto! {
-    /// A stage ended, having produced this many results.
-    pub struct StageDone {
-        /// Stage that ended.
-        pub stage: String,
-        /// Findings the stage contributed.
-        #[cfg_attr(feature = "bindings", ts(type = "number"))]
-        pub findings: u64,
-    }
-}
-
-dto! {
-    /// A run changed lifecycle state.
-    pub struct State {
-        /// `running`, `paused`, `cancelled` or `finished`, and `failed` for a
-        /// job that ended without a result. The warning before it says why.
-        pub state: String,
-    }
-}
-
-dto! {
-    /// Something a person should know that is not progress, as that the medium
-    /// is mounted.
-    pub struct Warning {
-        /// The message, already written for a person to read.
-        pub text: String,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         Call, Done, ErrorCode, Hello, Outcome, Reply, Request, Response, SCHEMA_VERSION,
-        ScanRequest, line,
+        ScanRequest, to_line,
     };
 
     #[test]
@@ -630,7 +553,7 @@ mod tests {
     #[test]
     fn a_request_round_trips_through_its_line() {
         let request = Request::new(7, Call::DevicesList);
-        let text = line(&request).expect("serialize");
+        let text = to_line(&request).expect("serialize");
         assert!(text.ends_with('\n'), "a message is exactly one line");
         assert_eq!(text.matches('\n').count(), 1);
 
@@ -641,11 +564,11 @@ mod tests {
 
     #[test]
     fn the_method_name_is_the_one_written_in_the_protocol() {
-        let text = line(&Request::new(1, Call::ScanPause)).expect("serialize");
+        let text = to_line(&Request::new(1, Call::ScanPause)).expect("serialize");
         assert!(text.contains(r#""method":"scan.pause""#), "{text}");
 
         let schema = SCHEMA_VERSION;
-        let text = line(&Request::new(2, Call::Handshake { schema })).expect("serialize");
+        let text = to_line(&Request::new(2, Call::Handshake { schema })).expect("serialize");
         assert!(text.contains(r#""method":"handshake""#), "{text}");
         assert!(text.contains(&format!(r#""schema":{schema}"#)), "{text}");
     }
@@ -664,7 +587,7 @@ mod tests {
         // Asserted against the literal JSON rather than by round-tripping:
         // a wrong shape round-trips perfectly through its own wrongness, and
         // the client that has to read it is not this crate.
-        let text = line(&Response::failed(
+        let text = to_line(&Response::failed(
             Some(4),
             ErrorCode::SchemaMismatch,
             "engine speaks 1",
@@ -684,7 +607,7 @@ mod tests {
 
     #[test]
     fn a_success_is_shaped_the_way_json_rpc_specifies() {
-        let text = line(&Response::ok(
+        let text = to_line(&Response::ok(
             Some(2),
             Reply::Hello(Hello {
                 schema: SCHEMA_VERSION,
@@ -703,7 +626,8 @@ mod tests {
         // `untagged` resolves by shape. A unit reply serialized as `null`
         // would be indistinguishable from an absent field, and would then
         // parse as whichever variant happened to accept it first.
-        let text = line(&Response::ok(Some(9), Reply::Done(Done::new()))).expect("serialize");
+        let text =
+            to_line(&Response::ok(Some(9), Reply::Done(Done { done: true }))).expect("serialize");
         assert!(text.contains(r#""done":true"#), "{text}");
         let back: Response = serde_json::from_str(&text).expect("parse");
         assert!(matches!(
