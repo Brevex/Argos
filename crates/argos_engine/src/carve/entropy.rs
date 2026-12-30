@@ -255,7 +255,8 @@ impl<R: Read + Seek> ScanSource<'_, R> {
     ) -> Result<(), MediumError> {
         let buffer = &mut self.scratch.read_buffer;
         let mut bytes = ByteReader::new(self.src, starts.start, self.limit, buffer);
-        let mut decoder = McuDecoder::new(&mut bytes, self.header, &DecoderPosition::default());
+        let (first, tolerate) = (DecoderPosition::default(), AnomalyPolicy::Tolerate);
+        let mut decoder = McuDecoder::new(&mut bytes, self.header, &first, tolerate);
         while starts.contains(&decoder.reader.bytes.position()) {
             decoder.decode_stretch(&mut each)?;
             match decoder.reader.halt {
@@ -768,7 +769,7 @@ fn for_each_position<B>(
     let (mut src, limit) = (io::Cursor::new(data), data.len() as u64);
     let buffer = &mut scratch.read_buffer;
     let mut bytes = ByteReader::new(&mut src, from.byte_offset, limit, buffer);
-    let mut decoder = McuDecoder::new(&mut bytes, header, &from);
+    let mut decoder = McuDecoder::new(&mut bytes, header, &from, AnomalyPolicy::Tolerate);
     // Behind a fault it goes on at the next bit.
     while decoder.reader.halt == Halt::None {
         if decoder.decode_blocks(|_| {}).is_some() {
@@ -804,8 +805,7 @@ fn decode_scan<R: Read + Seek>(
     mut each: impl FnMut(&DecodedMcu) -> ControlFlow<()>,
 ) -> Result<ScanOutcome, MediumError> {
     bytes.restart_blank_search();
-    let mut decoder = McuDecoder::new(bytes, header, &from);
-    decoder.has_dc_limits = anomalies == AnomalyPolicy::Stop;
+    let mut decoder = McuDecoder::new(bytes, header, &from, anomalies);
     // The last MCU boundary reached, where a later decode may go on, and the last one
     // before the first blank sector.
     let (mut last, mut last_before_blank) = (None, None);
@@ -816,7 +816,7 @@ fn decode_scan<R: Read + Seek>(
         if !decoder.pass_restart()? {
             break decoder.reader.stop_reason();
         }
-        let Some(mcu) = decoder.next_measured(anomalies)? else {
+        let Some(mcu) = decoder.next_measured()? else {
             break decoder.reader.stop_reason();
         };
         let is_past_blank = mcu.next.byte_offset > decoder.reader.bytes.first_blank_sector;
@@ -851,8 +851,7 @@ fn decode_scan<R: Read + Seek>(
 struct McuDecoder<'a, 'b, R> {
     header: &'a JpegHeader,
     reader: BitReader<'a, 'b, R>,
-    /// Whether an MCU ends the data that is brighter than white or darker than black.
-    has_dc_limits: bool,
+    anomalies: AnomalyPolicy,
     dc_values: DcValues,
     mcu_index: u32,
     next_restart: u8,
@@ -864,11 +863,12 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         bytes: &'a mut ByteReader<'b, R>,
         header: &'a JpegHeader,
         from: &DecoderPosition,
+        anomalies: AnomalyPolicy,
     ) -> Self {
         Self {
             header,
             reader: BitReader::new(bytes, from),
-            has_dc_limits: false,
+            anomalies,
             dc_values: from.dc_values,
             mcu_index: from.mcu_index,
             next_restart: from.next_restart,
@@ -905,12 +905,9 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
 
     /// The next MCU of the image. Only one that anomalies end is measured, for who
     /// compares pieces.
-    fn next_measured(
-        &mut self,
-        anomalies: AnomalyPolicy,
-    ) -> Result<Option<DecodedMcu>, MediumError> {
+    fn next_measured(&mut self) -> Result<Option<DecodedMcu>, MediumError> {
         let (mut dc_ranges, mut edge_rows) = (EMPTY_DC_RANGES, EdgeRows::default());
-        let dc_sums = match anomalies {
+        let dc_sums = match self.anomalies {
             AnomalyPolicy::Tolerate => self.next_mcu(|_| {}),
             AnomalyPolicy::Stop => self.next_mcu(|block| {
                 if let Some((least, most)) = dc_ranges.get_mut(block.component_index) {
@@ -961,7 +958,9 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
                             *vertical = value;
                         }
                     })?;
-                    if self.has_dc_limits && dc_value.saturating_abs() > component.dc_limit {
+                    if self.anomalies == AnomalyPolicy::Stop
+                        && dc_value.saturating_abs() > component.dc_limit
+                    {
                         return None;
                     }
                     coefficients[0] = *dc_value;
@@ -1014,7 +1013,12 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
             return Ok(false);
         }
         self.reader.bytes.move_to(last.byte_offset);
-        let mut decoder = McuDecoder::new(self.reader.bytes, self.header, last);
+        let mut decoder = McuDecoder::new(
+            self.reader.bytes,
+            self.header,
+            last,
+            AnomalyPolicy::Tolerate,
+        );
         let mut end = None;
         for _ in 0..MOST {
             if decoder.next_mcu(|_| {})?.is_none() {
