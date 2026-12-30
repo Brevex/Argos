@@ -13,7 +13,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::disks::{BackedMount, DeviceInfo, MountPoint, Overlap, is_loopback_share, node_kind};
-use crate::{AlignedBuffer, DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{AlignedBuffer, DeviceClass, Geometry, MediumInfo, SectorSize, TrimState};
 
 /// Asks for the size of a device in bytes, a `u64`: `_IOR(0x12, 114, size_t)`.
 /// The code holds the width of `size_t`, hence one for each.
@@ -31,10 +31,7 @@ const BLKSSZGET: libc::c_ulong = 0x1268;
 #[derive(Debug)]
 pub(crate) struct Disk {
     file: File,
-    pub(crate) geometry: Geometry,
-    pub(crate) physical_sector: SectorSize,
-    pub(crate) class: DeviceClass,
-    pub(crate) trim: TrimState,
+    pub(crate) info: MediumInfo,
     /// Where reads that bypass the page cache land, since they need memory
     /// aligned to a sector. `None` when the kernel only reads through the cache.
     direct: Option<AlignedBuffer>,
@@ -63,21 +60,20 @@ impl Disk {
         let entry = sysfs.as_deref();
         let (class, trim) =
             entry.map_or((DeviceClass::Unknown, TrimState::Unknown), class_and_trim);
-        Ok(Self {
-            file,
+        let info = MediumInfo {
             geometry,
             physical_sector: entry.and_then(physical_sector).unwrap_or(sector_size),
             class,
             trim,
-            direct,
-        })
+        };
+        Ok(Self { file, info, direct })
     }
 
     pub(crate) fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let Some(buffer) = &mut self.direct else {
             return self.file.read_exact_at(buf, offset);
         };
-        let sector_bytes = self.geometry.sector_size().get() as usize;
+        let sector_bytes = self.info.geometry.sector_size().get() as usize;
         let aligned = buffer.aligned(buf.len(), sector_bytes);
         self.file.read_exact_at(aligned, offset)?;
         buf.copy_from_slice(aligned);

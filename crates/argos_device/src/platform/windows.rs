@@ -39,7 +39,7 @@ use crate::disks::{
     self, BackedMount, DeviceInfo, MountPoint, NodeKind, Overlap, canonical_node,
     is_loopback_share, node_kind, windows_drive_index, windows_drive_path, windows_mount_point,
 };
-use crate::{AlignedBuffer, DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{AlignedBuffer, DeviceClass, Geometry, MediumInfo, SectorSize, TrimState};
 
 /// A physical drive opened `GENERIC_READ`, past the system's cache
 /// (`FILE_FLAG_NO_BUFFERING`, as `O_DIRECT` on Linux). A sweep of a whole disk
@@ -47,10 +47,7 @@ use crate::{AlignedBuffer, DeviceClass, Geometry, SectorSize, TrimState};
 #[derive(Debug)]
 pub(crate) struct Disk {
     file: File,
-    pub(crate) geometry: Geometry,
-    pub(crate) physical_sector: SectorSize,
-    pub(crate) class: DeviceClass,
-    pub(crate) trim: TrimState,
+    pub(crate) info: MediumInfo,
     /// Where reads land, since unbuffered ones need memory aligned to a sector.
     buffer: AlignedBuffer,
 }
@@ -71,20 +68,23 @@ impl Disk {
         let physical = physical_sector_bytes(&file)
             .filter(|_| node_kind(path) == Some(NodeKind::WholeDisk))
             .and_then(SectorSize::new);
-        Ok(Self {
+        let info = MediumInfo {
             geometry: Geometry::new(sector_size, length_bytes(&file)?),
             physical_sector: physical.unwrap_or(sector_size),
             // Several USB bridges and every virtual disk leave these two
             // unanswered. A rotational disk has a seek penalty.
             class: DeviceClass::from_rotational(seek_penalty(&file)),
             trim: TrimState::from_flag(trim_enabled(&file)),
+        };
+        Ok(Self {
             file,
+            info,
             buffer: AlignedBuffer::default(),
         })
     }
 
     pub(crate) fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        let sector_bytes = self.geometry.sector_size().get() as usize;
+        let sector_bytes = self.info.geometry.sector_size().get() as usize;
         let aligned = self.buffer.aligned(buf.len(), sector_bytes);
         read_exact_at(&self.file, aligned, offset)?;
         buf.copy_from_slice(aligned);

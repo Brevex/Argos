@@ -19,6 +19,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::iter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -57,15 +58,12 @@ mod platform {
         use std::io;
         use std::path::Path;
 
+        use crate::MediumInfo;
         use crate::disks::{BackedMount, DeviceInfo, Overlap};
-        use crate::{DeviceClass, Geometry, SectorSize, TrimState};
 
         #[derive(Debug)]
         pub(crate) struct Disk {
-            pub(crate) geometry: Geometry,
-            pub(crate) physical_sector: SectorSize,
-            pub(crate) class: DeviceClass,
-            pub(crate) trim: TrimState,
+            pub(crate) info: MediumInfo,
         }
 
         impl Disk {
@@ -96,6 +94,13 @@ mod platform {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) use unknown::{Disk, list, list_mounts, overlap};
 }
+
+/// Sector size an image is addressed in.
+///
+/// An image does not record the size its disk had. This is the one virtually
+/// every image of a consumer disk uses.
+const IMAGE_SECTOR_SIZE: SectorSize =
+    SectorSize::new(512).expect("a disk can have 512-byte sectors");
 
 /// Logical block address: a position on a medium, counted in sectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -315,11 +320,26 @@ pub(crate) fn expects_deleted_content(class: DeviceClass, trim: TrimState) -> bo
     }
 }
 
-/// Sector size an image is addressed in.
-///
-/// An image does not record the size its disk had. This is the one virtually
-/// every image of a consumer disk uses.
-const IMAGE_SECTOR: SectorSize = SectorSize::new(512).expect("a disk can have 512-byte sectors");
+/// What a medium says of itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MediumInfo {
+    pub(crate) geometry: Geometry,
+    pub(crate) physical_sector: SectorSize,
+    pub(crate) class: DeviceClass,
+    pub(crate) trim: TrimState,
+}
+
+impl MediumInfo {
+    /// What is known of a medium that says nothing but its size.
+    fn of_size(geometry: Geometry, class: DeviceClass) -> Self {
+        Self {
+            geometry,
+            physical_sector: geometry.sector_size(),
+            class,
+            trim: TrimState::Unknown,
+        }
+    }
+}
 
 /// A medium opened read-only, by sector or by byte.
 ///
@@ -332,10 +352,7 @@ const IMAGE_SECTOR: SectorSize = SectorSize::new(512).expect("a disk can have 51
 #[derive(Debug)]
 pub struct Source {
     medium: Medium,
-    geometry: Geometry,
-    physical_sector: SectorSize,
-    class: DeviceClass,
-    trim: TrimState,
+    info: MediumInfo,
     trailing_bytes: u64,
     /// Where the next read by byte starts.
     position: u64,
@@ -404,7 +421,7 @@ struct FailurePredicate(Box<dyn FnMut(Range<u64>) -> bool + Send>);
 #[cfg(feature = "test-util")]
 impl fmt::Debug for FailurePredicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Fails(..)")
+        f.write_str("FailurePredicate(..)")
     }
 }
 
@@ -441,14 +458,8 @@ impl Source {
 
     fn open_disk(path: &Path) -> io::Result<Self> {
         let disk = Disk::open(path)?;
-        let (geometry, physical_sector) = (disk.geometry, disk.physical_sector);
-        let (class, trim) = (disk.class, disk.trim);
-        Ok(Self {
-            physical_sector,
-            class,
-            trim,
-            ..Self::new(Medium::Disk(disk), geometry)
-        })
+        let info = disk.info;
+        Ok(Self::new(Medium::Disk(disk), info))
     }
 
     fn open_image(path: &Path, map: Option<&CopyMap>) -> io::Result<Self> {
@@ -463,14 +474,13 @@ impl Source {
         let held = file.metadata()?.len();
         let (bytes, unread) = match map {
             Some(map) => find_unread_ranges(map, held)?,
-            None => (held, Vec::new()),
+            None => (held, Box::default()),
         };
-        let unread = unread.into_boxed_slice();
-        let geometry = Geometry::new(IMAGE_SECTOR, bytes);
+        let geometry = Geometry::new(IMAGE_SECTOR_SIZE, bytes);
+        let info = MediumInfo::of_size(geometry, DeviceClass::ImageFile);
         Ok(Self {
-            class: DeviceClass::ImageFile,
             trailing_bytes: bytes - geometry.capacity_bytes(),
-            ..Self::new(Medium::Image { file, unread }, geometry)
+            ..Self::new(Medium::Image { file, unread }, info)
         })
     }
 
@@ -493,26 +503,26 @@ impl Source {
             "the data must be whole sectors of {} bytes",
             sector_size.get()
         );
-        let (data, fails) = (AlignedBuffer(data), FailurePredicate(Box::new(fails)));
-        Self::new(Medium::Memory { data, fails }, geometry)
+        let medium = Medium::Memory {
+            data: AlignedBuffer(data),
+            fails: FailurePredicate(Box::new(fails)),
+        };
+        Self::new(medium, MediumInfo::of_size(geometry, DeviceClass::Unknown))
     }
 
     /// The same medium, whose sectors are really of `size`.
     #[cfg(feature = "test-util")]
     #[must_use]
     pub fn with_physical_sector(mut self, size: SectorSize) -> Self {
-        self.physical_sector = size;
+        self.info.physical_sector = size;
         self
     }
 
     /// A medium of which nothing is known but how it is addressed.
-    fn new(medium: Medium, geometry: Geometry) -> Self {
+    fn new(medium: Medium, info: MediumInfo) -> Self {
         Self {
             medium,
-            geometry,
-            physical_sector: geometry.sector_size(),
-            class: DeviceClass::Unknown,
-            trim: TrimState::Unknown,
+            info,
             trailing_bytes: 0,
             position: 0,
             sector_buffer: AlignedBuffer::default(),
@@ -522,7 +532,7 @@ impl Source {
     /// How large the medium is and what its sectors are.
     #[must_use]
     pub fn geometry(&self) -> Geometry {
-        self.geometry
+        self.info.geometry
     }
 
     /// The sectors that the medium really has, each of which holds one or more of those that it
@@ -531,13 +541,13 @@ impl Source {
     /// Where the system does not say, they are taken for the same.
     #[must_use]
     pub fn physical_sector(&self) -> SectorSize {
-        self.physical_sector
+        self.info.physical_sector
     }
 
     /// What kind of medium it is.
     #[must_use]
     pub fn class(&self) -> DeviceClass {
-        self.class
+        self.info.class
     }
 
     /// Bytes after the last whole sector of an image, which are not read.
@@ -555,7 +565,7 @@ impl Source {
     /// most solid-state disks and on some hard disks.
     #[must_use]
     pub fn expects_deleted_content(&self) -> bool {
-        expects_deleted_content(self.class, self.trim)
+        expects_deleted_content(self.info.class, self.info.trim)
     }
 
     /// Fills `buf` with the sectors from `lba` on.
@@ -569,61 +579,80 @@ impl Source {
     ///
     /// Panics when `buf` is empty or is not whole sectors.
     pub fn read_at(&mut self, lba: Lba, buf: &mut [u8]) -> Result<(), ReadError> {
-        let sector_bytes = self.geometry.sector_size().get() as usize;
+        let geometry = self.info.geometry;
+        let sector_bytes = geometry.sector_size().get() as usize;
         assert!(
             !buf.is_empty() && buf.len().is_multiple_of(sector_bytes),
             "a buffer of {} bytes is not one or more sectors of {sector_bytes}",
             buf.len(),
         );
         let range = SectorRange::new(lba, (buf.len() / sector_bytes) as u64);
-        let read = match self.geometry.byte_offset_of(range) {
+        let read = match geometry.byte_offset_of(range) {
             Some(offset) => self.medium.read_exact_at(buf, offset),
             None => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("the medium has {} sectors", self.geometry.sector_count()),
+                format!("the medium has {} sectors", geometry.sector_count()),
             )),
         };
         read.map_err(|cause| ReadError { range, cause })
+    }
+
+    /// Reads by byte from what reads whole sectors only: as many as `buf` holds, or a part of one.
+    fn read_sectors(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let sector_size = self.info.geometry.sector_size().get();
+        let sector_bytes = sector_size as usize;
+        let past_sector = self.position % u64::from(sector_size);
+        if past_sector == 0 && buf.len() >= sector_bytes {
+            let whole = buf.len() - buf.len() % sector_bytes;
+            self.medium
+                .read_exact_at(&mut buf[..whole], self.position)?;
+            return Ok(whole);
+        }
+        let sector = self.sector_buffer.aligned(sector_bytes, sector_bytes);
+        self.medium
+            .read_exact_at(sector, self.position - past_sector)?;
+        let rest = &sector[usize::try_from(past_sector).unwrap_or(sector_bytes)..];
+        let part = buf.len().min(rest.len());
+        buf[..part].copy_from_slice(&rest[..part]);
+        Ok(part)
     }
 }
 
 impl Read for Source {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.geometry.capacity_bytes().saturating_sub(self.position);
-        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let capacity = self.info.geometry.capacity_bytes();
+        let left = usize::try_from(capacity.saturating_sub(self.position)).unwrap_or(usize::MAX);
+        let want = left.min(buf.len());
         if want == 0 {
             return Ok(0);
         }
-        let sector_size = self.geometry.sector_size().get();
-        let sector_bytes = sector_size as usize;
-        let past_sector = self.position % u64::from(sector_size);
-
+        let buf = &mut buf[..want];
         let read = if let Medium::Image { file, unread } = &mut self.medium {
-            // A file is read at any position and length.
-            let there = readable_until(unread, self.position) - self.position;
-            if there == 0 {
-                return Err(not_copied_error());
-            }
-            let want = usize::try_from(there).unwrap_or(usize::MAX).min(want);
-            file.seek(SeekFrom::Start(self.position))?;
-            file.read(&mut buf[..want])?
-        } else if past_sector == 0 && want >= sector_bytes {
-            let whole = want - want % sector_bytes;
-            self.medium
-                .read_exact_at(&mut buf[..whole], self.position)?;
-            whole
+            read_image(file, unread, self.position, buf)?
         } else {
-            let sector = self.sector_buffer.aligned(sector_bytes, sector_bytes);
-            self.medium
-                .read_exact_at(sector, self.position - past_sector)?;
-            let rest = &sector[usize::try_from(past_sector).unwrap_or(sector_bytes)..];
-            let part = want.min(rest.len());
-            buf[..part].copy_from_slice(&rest[..part]);
-            part
+            self.read_sectors(buf)?
         };
         self.position += read as u64;
         Ok(read)
     }
+}
+
+/// An image reads at any position and length, up to the next range that its copy did not read.
+fn read_image(
+    file: &mut File,
+    unread: &[Range<u64>],
+    position: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let readable = readable_until(unread, position) - position;
+    if readable == 0 {
+        return Err(not_copied_error());
+    }
+    let want = usize::try_from(readable)
+        .unwrap_or(usize::MAX)
+        .min(buf.len());
+    file.seek(SeekFrom::Start(position))?;
+    file.read(&mut buf[..want])
 }
 
 impl Seek for Source {
@@ -632,7 +661,11 @@ impl Seek for Source {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target = match pos {
             SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::End(delta) => self.geometry.capacity_bytes().checked_add_signed(delta),
+            SeekFrom::End(delta) => self
+                .info
+                .geometry
+                .capacity_bytes()
+                .checked_add_signed(delta),
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
         };
         self.position = target.ok_or_else(|| {
@@ -647,25 +680,25 @@ impl Seek for Source {
 
 /// How large the medium was whose copy `map` is of, and what is missing from an image of it
 /// that has `held` bytes.
-fn find_unread_ranges(map: &CopyMap, held: u64) -> io::Result<(u64, Vec<Range<u64>>)> {
-    let needed = map.min_image_len();
-    if needed > held {
+fn find_unread_ranges(map: &CopyMap, held: u64) -> io::Result<(u64, Box<[Range<u64>]>)> {
+    if map.min_image_len() > held {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("its map has more as read than the {held} bytes of it"),
         ));
     }
     let bytes = map.size().max(held);
-    let mut unread: Vec<Range<u64>> = Vec::new();
-    // Of what the map does not speak of, nothing says that it was read.
-    let behind = (map.size()..bytes, RegionState::Untried);
-    let runs = map.runs().chain([behind]);
-    for (run, _) in runs.filter(|(_, state)| *state != RegionState::Read) {
-        match unread.last_mut() {
-            Some(last) if last.end == run.start => last.end = run.end,
-            _ => unread.push(run),
-        }
-    }
+    // Behind the end of its map nothing says that an image was read.
+    let runs: Vec<Range<u64>> = map
+        .runs()
+        .filter(|(_, state)| *state != RegionState::Read)
+        .map(|(run, _)| run)
+        .chain(iter::once(map.size()..bytes))
+        .collect();
+    let unread = runs
+        .chunk_by(|before, after| before.end == after.start)
+        .map(|joined| joined[0].start..joined[joined.len() - 1].end)
+        .collect();
     Ok((bytes, unread))
 }
 

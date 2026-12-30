@@ -18,7 +18,7 @@ use crate::disks::{
     BackedMount, DeviceInfo, DiskutilInfo, MountPoint, NodeKind, Overlap, canonical_node,
     is_loopback_share, macos_backing_devices, macos_raw_path, node_kind, parse_unix_node,
 };
-use crate::{DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{DeviceClass, Geometry, MediumInfo, SectorSize, TrimState};
 
 /// Asks for the size of a logical block, a `u32`.
 ///
@@ -47,10 +47,7 @@ const DK_FEATURE_UNMAP: u32 = 0x0000_0010;
 #[derive(Debug)]
 pub(crate) struct Disk {
     file: File,
-    pub(crate) geometry: Geometry,
-    pub(crate) physical_sector: SectorSize,
-    pub(crate) class: DeviceClass,
-    pub(crate) trim: TrimState,
+    pub(crate) info: MediumInfo,
 }
 
 impl Disk {
@@ -73,13 +70,13 @@ impl Disk {
         // Both of these may go unanswered, which leaves them unknown.
         let is_solid_state = u32_ioctl(&file, DKIOCISSOLIDSTATE).map(|flag| flag != 0);
         let unmaps = u32_ioctl(&file, DKIOCGETFEATURES).map(|all| all & DK_FEATURE_UNMAP != 0);
-        Ok(Self {
-            file,
+        let info = MediumInfo {
             geometry: Geometry::new(sector_size, bytes),
             physical_sector: physical.and_then(SectorSize::new).unwrap_or(sector_size),
             class: DeviceClass::from_rotational(is_solid_state.ok().map(|solid| !solid)),
             trim: TrimState::from_flag(unmaps.ok()),
-        })
+        };
+        Ok(Self { file, info })
     }
 
     /// The raw node takes whole sectors only, but memory at any address, unlike
