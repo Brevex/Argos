@@ -398,7 +398,11 @@ fn read_fat(medium: &[u8]) {
     // And all of the medium to be folders.
     let folders = [ByteRange::new(START, medium.len() as u64)];
     for origin in ORIGINS {
-        let files = volume.recover_deleted(src, &folders, &images, &mut whole, origin);
+        let lookup = fat::ImageLookup {
+            starts: &images,
+            whole_len: &mut whole,
+        };
+        let files = volume.recover_deleted(src, &folders, lookup, origin);
         check_files(&files, medium);
         for file in files.deleted.iter().chain(&files.existing) {
             let mut seen = Spans::default();
@@ -449,9 +453,11 @@ fn read_card(medium: &[u8]) {
         };
         let range = volume.volume().range;
         assert!(range.end_saturating() <= whole.end_saturating(), "{range}");
-        let mut none = |_: &mut Metered<_>, _: &[ByteRange]| None;
-        let origin = Origin::Residual;
-        let files = volume.recover_deleted(src, &[whole], &[], &mut none, origin);
+        let none = fat::ImageLookup {
+            starts: &[],
+            whole_len: |_: &mut Metered<_>, _: &[ByteRange]| None,
+        };
+        let files = volume.recover_deleted(src, &[whole], none, Origin::Residual);
         check_files(&files, medium);
     }
 }

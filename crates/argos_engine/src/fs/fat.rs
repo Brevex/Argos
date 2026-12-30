@@ -72,6 +72,12 @@ pub struct Fat {
     backup_offset: u64,
 }
 
+#[derive(Debug)]
+pub struct ImageLookup<'a, F> {
+    pub starts: &'a [ByteOffset],
+    pub whole_len: F,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootDirectory {
     Cluster(u64),
@@ -179,14 +185,17 @@ impl Fat {
         }
     }
 
-    pub fn recover_deleted<R: Read + Seek>(
+    pub fn recover_deleted<R, F>(
         &self,
         src: &mut R,
         folder_sectors: &[ByteRange],
-        images: &[ByteOffset],
-        image_len: &mut dyn FnMut(&mut R, &[ByteRange]) -> Option<u64>,
+        mut images: ImageLookup<'_, F>,
         origin: Origin,
-    ) -> Files {
+    ) -> Files
+    where
+        R: Read + Seek,
+        F: FnMut(&mut R, &[ByteRange]) -> Option<u64>,
+    {
         let table = self.read_table(src, origin);
         let mut listing = self.walk_tree(src, table);
         let in_use = listing.clusters.owned.runs();
@@ -207,11 +216,11 @@ impl Fat {
         let with_full_numbers = deleted.iter().filter(has_full_number);
         let mut search = ContentSearch {
             volume: self,
-            images_by_low_half: self.images_by_low_half(images, &clusters.used),
+            images_by_low_half: self.images_by_low_half(images.starts, &clusters.used),
             folders_with_full_numbers: with_full_numbers.map(|file| file.orphan).collect(),
             clusters,
             is_confirmed,
-            image_len: &mut |extents| image_len(src, extents),
+            image_len: &mut |extents| (images.whole_len)(src, extents),
         };
         let deleted = search.run(deleted, &live_contents);
 

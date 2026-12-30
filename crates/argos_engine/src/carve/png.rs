@@ -9,7 +9,9 @@ use super::{
     BrokenImage, ByteReader, ClusterGrid, Cost, ExtentReader, MAX_FRAGMENTS, MAX_IMAGE_BYTES,
     PNG_SIGNATURE, Scratch, Verdict,
 };
-use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, total_len};
+use crate::finding::{
+    ByteOffset, ByteRange, Format, MediumError, Spans, total_len, truncate_extents,
+};
 
 const MAX_CHUNK_BYTES: u32 = 0x7FFF_FFFF;
 
@@ -511,14 +513,4 @@ fn are_disjoint(extents: &[ByteRange]) -> bool {
             .iter()
             .all(|second| !first.overlaps(*second))
     })
-}
-
-fn truncate_extents(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
-    let mut remaining = length;
-    let kept = extents.iter().map_while(|extent| {
-        let len = extent.len.min(remaining);
-        remaining -= len;
-        (len > 0).then_some(ByteRange::new(extent.start, len))
-    });
-    kept.collect()
 }

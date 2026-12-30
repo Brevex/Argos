@@ -129,6 +129,16 @@ pub(crate) fn total_len(extents: &[ByteRange]) -> u64 {
         .fold(0, |sum, extent| sum.saturating_add(extent.len))
 }
 
+pub(crate) fn truncate_extents(extents: &[ByteRange], len: u64) -> Vec<ByteRange> {
+    let mut remaining = len;
+    let kept = extents.iter().map(|extent| {
+        let len = extent.len.min(remaining);
+        remaining -= len;
+        ByteRange::new(extent.start, len)
+    });
+    kept.filter(|extent| extent.len > 0).collect()
+}
+
 pub(crate) fn push_coalescing(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
     let start = ByteOffset::new(at);
     match runs.last_mut() {

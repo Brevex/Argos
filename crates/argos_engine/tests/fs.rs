@@ -30,7 +30,7 @@ use argos_engine::fixture::volumes::{
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock};
 use argos_engine::fs::ext4::Ext4;
-use argos_engine::fs::fat::{self, Fat, LayoutClue};
+use argos_engine::fs::fat::{self, Fat, ImageLookup, LayoutClue};
 use argos_engine::fs::ntfs::{self, FileRecord, FileReference, FolderCatalog, Ntfs};
 use argos_engine::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
@@ -2393,6 +2393,10 @@ impl<'a> Picture<'a> {
     }
 }
 
+fn no_image<R>(_: &mut R, _: &[ByteRange]) -> Option<u64> {
+    None
+}
+
 /// What the FAT volume whose boot sector, or the copy of it, lies at `anchor`
 /// in `image` says about its files, as one of `origin`. Of the files there, it
 /// can tell the `pictures` by their bytes.
@@ -2408,13 +2412,14 @@ fn fat_volume_files<R: Read + Seek>(
     let begin = pictures.iter().map(|picture| picture.at as u64);
     let images: Vec<ByteOffset> = begin.map(ByteOffset::new).collect();
     let folders = residue(image).fat_folders;
-    let mut whole = |_: &mut R, extents: &[ByteRange]| {
+    let whole_len = |_: &mut R, extents: &[ByteRange]| {
         let held = held(image, extents);
         let mut bytes = pictures.iter().map(|picture| picture.bytes);
         let whole = bytes.find(|bytes| held.starts_with(bytes))?;
         Some(whole.len() as u64)
     };
-    volume.recover_deleted(src, &folders, &images, &mut whole, origin)
+    let starts = &images;
+    volume.recover_deleted(src, &folders, ImageLookup { starts, whole_len }, origin)
 }
 
 /// What it finds deleted in a volume of today.
@@ -2514,7 +2519,11 @@ fn what_is_in_use_in_a_fat_volume_is_what_its_files_have() {
 
         let mut src = Cursor::new(&image);
         let volume = Fat::locate(&mut src, ByteOffset::new(0)).expect("a FAT volume");
-        let files = volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None, Origin::Current);
+        let images = ImageLookup {
+            starts: &[],
+            whole_len: no_image,
+        };
+        let files = volume.recover_deleted(&mut src, &[], images, Origin::Current);
 
         for extent in expect_extents(&kept.plan) {
             let end = extent.end_saturating().get();
@@ -2961,8 +2970,11 @@ fn a_fat_volume_is_found_by_either_copy_of_its_boot_sector() {
             let volume = Fat::locate(&mut src, anchor).expect("a FAT volume");
             assert_eq!(volume.kind, kind);
             assert_eq!(volume.volume().range.start.get(), at as u64);
-            let files =
-                volume.recover_deleted(&mut src, &[], &[], &mut |_, _| None, Origin::Current);
+            let images = ImageLookup {
+                starts: &[],
+                whole_len: no_image,
+            };
+            let files = volume.recover_deleted(&mut src, &[], images, Origin::Current);
             let place = ByteOffset::new((at + file.plan.offset()) as u64);
             assert_eq!(files.deleted[0].extents, [ByteRange::new(place, 9000)]);
         }
@@ -3312,16 +3324,16 @@ impl Card {
         let volume = volume.expect("a volume");
         let folders = residue(image).fat_folders;
         let there = [&self.whole, &self.split].map(|file| file.plan.content.as_slice());
-        let mut whole = |_: &mut Cursor<&[u8]>, extents: &[ByteRange]| {
+        let whole_len = |_: &mut Cursor<&[u8]>, extents: &[ByteRange]| {
             let held = held(image, extents);
             let whole = there.iter().find(|bytes| held.starts_with(bytes))?;
             Some(whole.len() as u64)
         };
         let starts = [&self.whole, &self.split].map(|file| file.plan.offset() as u64);
-        let starts = starts.map(ByteOffset::new);
+        let starts = &starts.map(ByteOffset::new);
         let src = &mut Cursor::new(image);
-        let origin = Origin::Residual;
-        let files = volume.recover_deleted(src, &folders, &starts, &mut whole, origin);
+        let images = ImageLookup { starts, whole_len };
+        let files = volume.recover_deleted(src, &folders, images, Origin::Residual);
         let mut files = [files.deleted, files.existing].concat();
         files.sort_by_key(|file| file.name.clone());
         files

@@ -44,7 +44,7 @@ use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
 use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, Cost, MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
-    meets_min_long_side,
+    meets_min_long_side, truncate_extents,
 };
 use crate::fs::Volume;
 
@@ -688,7 +688,7 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
             ..
         }) = &rebuilt
         {
-            extents = first_bytes(&extents, *beginning);
+            extents = truncate_extents(&extents, *beginning);
             for part in parts {
                 let extent = u32::try_from(extents.len()).unwrap_or(u32::MAX);
                 extents.push(part.range);
@@ -705,17 +705,6 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
         });
     }
     parts
-}
-
-/// The first `length` bytes in `extents`, or all when they are fewer.
-fn first_bytes(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
-    let mut left = length;
-    let cut = extents.iter().map(|extent| {
-        let len = extent.len.min(left);
-        left -= len;
-        ByteRange::new(extent.start, len)
-    });
-    cut.filter(|extent| extent.len > 0).collect()
 }
 
 /// What nobody has of the pieces of a photograph, up to the first byte that is

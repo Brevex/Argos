@@ -124,13 +124,13 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     fn search_medium(&mut self) -> ReassemblyInput {
         let stages = self.config.stages;
         let swept = self.sweep();
-        let orphans = stages.filesystem.then(|| self.recover_filesystems(&swept));
+        let residue = stages.filesystem.then(|| self.recover_filesystems(&swept));
         let mut input = ReassemblyInput::default();
         if stages.carving {
             input.discontinuous = self.validate(&swept.candidates);
         }
-        if let Some(orphans) = orphans {
-            self.recover_orphans(&swept, orphans);
+        if let Some((orphans, folders)) = residue {
+            self.recover_orphans(&swept, orphans, folders);
         }
         self.block_map = Some(swept.block_map);
         input
@@ -271,10 +271,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// images that are whole as they lie and yet break somewhere, by where they begin.
     fn validate(&mut self, candidates: &[Candidate]) -> HashMap<ByteOffset, ByteRange> {
         // Announced even with nothing to do, so that a client sees every stage.
-        let bound = StageBound::Work {
-            total: candidates.len() as u64,
-            unit: Unit::Items,
-        };
+        let bound = StageBound::items(candidates.len());
         let stage = self.monitor.start(Stage::Validation, bound);
         // What a file system gave back whole may lie in pieces. A decoder that
         // reads on past the first breaks off, or ends in what is not its file.
@@ -880,6 +877,15 @@ enum StageBound {
     Deadline { budget: Duration },
 }
 
+impl StageBound {
+    const fn items(count: usize) -> Self {
+        Self::Work {
+            total: count as u64,
+            unit: Unit::Items,
+        }
+    }
+}
+
 /// Reports how far a stage has got. The workers of a stage share one, so the
 /// count is the stage's.
 struct RunningStage<'a> {
@@ -973,6 +979,12 @@ impl RunningStage<'_> {
     /// run was cancelled, or its time is up.
     fn must_stop(&self) -> bool {
         self.monitor.must_stop() || self.is_out_of_time()
+    }
+
+    /// The same for whoever does not step for long.
+    fn goes_on(&self) -> bool {
+        self.tick();
+        !self.must_stop()
     }
 }
 
