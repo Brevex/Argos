@@ -34,7 +34,7 @@ use argos_engine::carve::entropy::ScanSource;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Photograph, SearchArea};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
-use argos_engine::carve::rebuild::{self, Rebuilt};
+use argos_engine::carve::rebuild::{self, Leftovers, Rebuilt};
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
     self, BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Detector, ExtentReader, Scratch,
@@ -1029,9 +1029,12 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     strands.read(source, 0..len).expect("read");
     let (src, head) = (&mut Metered::new(medium), [beginning.range]);
     let taken: Spans = head.into_iter().collect();
-    let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
-    let (rebuilt, _) =
-        rebuild::find_remaining_parts(src, &photograph, &head, &endings, &strays, &taken, scratch);
+    let leftovers = Leftovers {
+        image_ends: &strands.image_ends(),
+        orphans: &strands.orphans(&taken),
+        taken: &taken,
+    };
+    let (rebuilt, _) = rebuild::find_remaining_parts(src, &photograph, &head, leftovers, scratch);
     let Some(Rebuilt {
         first_piece_len: beginning,
         parts,

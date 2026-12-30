@@ -2,22 +2,22 @@
 //!
 //! The data of a JPEG says of each block by how much it is brighter than the one
 //! before. So a part from the middle can stand behind any other, once what comes in
-//! front of it leads up to where it begins. [`compose`] writes that: every bit of
+//! front of it leads up to where it begins. `compose` writes that: every bit of
 //! the data as the medium has it, and plain grey for what is gone.
 //!
-//! Such a part begins at any bit of a byte. `Entered` is data of which it is known where
+//! Such a part begins at any bit of a byte. `DecodedTail` is data of which it is known where
 //! its first whole unit does.
 //!
 //! Where in the data of a medium the pieces of photographs begin and end.
 //!
 //! Pieces of several photographs can lie right behind each other, and the data goes on
 //! from one to the next without a fault. What tells them apart is the picture. Each row of
-//! that goes on from the one above it, which says how many units a row has ([`detect_mcus_per_row`])
-//! and which units show it ([`find_picture`]). At the ends of the clusters the pixels say
-//! whether it goes on there ([`PieceBoundary`]).
+//! that goes on from the one above it, which says how many units a row has (`detect_mcus_per_row`)
+//! and which units show it (`find_picture`). At the ends of the clusters the pixels say
+//! whether it goes on there (`PieceBoundary`).
 //!
 //! What some data ends with is known sooner than what it begins with. So the last piece of
-//! it is taken first, and then the one in front of that ([`pieces_backwards`]).
+//! it is taken first, and then the one in front of that (`pieces_backwards`).
 
 use std::io::Cursor;
 use std::ops::{ControlFlow, Range};
@@ -551,7 +551,7 @@ impl DecodedMcus {
 pub(super) struct DecodedTail<'a> {
     pub(super) data: MediumBytes<'a>,
     /// Whether an image ends with the data.
-    ends_image: bool,
+    pub(super) ends_image: bool,
     /// Which byte of the data the places of the MCUs are counted from.
     sync_offset: usize,
     pub(super) mcus: DecodedMcus,

@@ -11,7 +11,7 @@ use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::raster::decode_rgba;
-use argos_engine::carve::rebuild::{self, Rebuilt};
+use argos_engine::carve::rebuild::{self, Leftovers, Rebuilt};
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, ClusterGrid, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, ResumePoint, Spans};
@@ -96,9 +96,12 @@ impl Holed {
         strands.read(source, 0..end).expect(MEMORY);
         let known = [range(self.at, held)];
         let taken: Spans = taken.iter().chain(&known).copied().collect();
-        let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
-        rebuild::find_remaining_parts(src, &photograph, &known, &endings, &strays, &taken, scratch)
-            .0
+        let leftovers = Leftovers {
+            image_ends: &strands.image_ends(),
+            orphans: &strands.orphans(&taken),
+            taken: &taken,
+        };
+        rebuild::find_remaining_parts(src, &photograph, &known, leftovers, scratch).0
     }
 
     /// The file made of the beginning and of what the photograph goes on with.

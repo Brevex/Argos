@@ -39,7 +39,7 @@ use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::entropy::{JpegHeader, ScanSource};
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
-use crate::carve::rebuild::{self, Rebuilt};
+use crate::carve::rebuild::{self, Leftovers, Rebuilt};
 use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
 use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, Cost, MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
@@ -513,14 +513,17 @@ fn go_around<V: Read + Seek + Send>(
             }
             let photograph = worker.photograph(wanted.header, setting)?;
             let Worker { view, scratch } = worker;
-            let (head, endings, strays) = (&wanted.path.extents, &endings[of], &strays[of]);
+            let leftovers = Leftovers {
+                image_ends: &endings[of],
+                orphans: &strays[of],
+                taken: &claimed,
+            };
+            let first_piece = &wanted.path.extents;
             Some(rebuild::find_remaining_parts(
                 view,
                 &photograph,
-                head,
-                endings,
-                strays,
-                &claimed,
+                first_piece,
+                leftovers,
                 scratch,
             ))
         });
