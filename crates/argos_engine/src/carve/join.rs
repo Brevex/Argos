@@ -36,7 +36,7 @@ use super::evidence::{
     MAX_EVIDENCE_DROP, McuSample, Predictor, RowsAbove, Thumbnail, ThumbnailOverlay, WINDOW_MCUS,
 };
 use super::raster::Raster;
-use super::runs::{DecodableRuns, Proposal};
+use super::runs::{DecodableRuns, ExpectedMcus, Proposal};
 use super::{
     BLOCK_BYTES, BrokenImage, ClusterGrid, ClusterGrids, Cost, ExtentReader, MAX_FRAGMENTS,
     SECTOR_BYTES, Scratch, Verdict, jpeg, raster, to_f32, to_usize,
@@ -1324,19 +1324,14 @@ impl<R: Read + Seek> Search<'_, R> {
         // Going on where the data does is no join.
         let own: Spans = self.pieces(mark.at.saturating_add(1)).collect();
         let piece = self.joins.len();
-        let mut places = self.ground.strands.propose(
-            &photograph.header,
-            guide,
-            before,
-            mark.at,
-            photograph.grids.own(),
-            |at| {
-                self.ground.taken.contains(at)
-                    || own.contains(at)
-                    || self.refused.contains(&(piece, at))
-            },
-        );
-        let more = self.ground.strands.cluster_count(photograph.grids.own()) / ONE_MORE_IN;
+        let expected = ExpectedMcus::new(&photograph.header, guide, before);
+        let grid = photograph.grids.own();
+        let mut places = (self.ground.strands).propose(&expected, mark.at, grid, |at| {
+            self.ground.taken.contains(at)
+                || own.contains(at)
+                || self.refused.contains(&(piece, at))
+        });
+        let more = self.ground.strands.cluster_count(grid) / ONE_MORE_IN;
         places.truncate((TRIED_PLACES + more).min(MOST_TRIED_PLACES));
         places
     }

@@ -9,6 +9,7 @@
 
 use std::io::Cursor;
 
+use argos_engine::carve::entropy::ScanSource;
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{self, BLOCK_BYTES, BlockMap, ClusterGrid, Detector, Scratch};
@@ -150,8 +151,13 @@ fn reassembly(c: &mut Criterion) {
     let photograph = photograph.expect("in-memory read").expect("a photograph");
     let index = |scratch: &mut Scratch| {
         let (src, mut strands) = (&mut Cursor::new(disk.as_slice()), DecodableRuns::default());
-        let read = strands.read(src, photograph.header(), 0..len, len, scratch);
-        read.expect("in-memory read");
+        let source = ScanSource {
+            src,
+            header: photograph.header(),
+            limit: len,
+            scratch,
+        };
+        strands.read(source, 0..len).expect("in-memory read");
         strands
     };
 

@@ -175,8 +175,13 @@ fn join_until(
     let photograph = Photograph::read(src, header, end, grid, scratch);
     let photograph = photograph.expect(MEMORY).expect("a header that says all");
     let mut strands = DecodableRuns::default();
-    let read = strands.read(src, photograph.header(), 0..end, end, scratch);
-    read.expect(MEMORY);
+    let source = ScanSource {
+        src,
+        header: photograph.header(),
+        limit: end,
+        scratch,
+    };
+    strands.read(source, 0..end).expect(MEMORY);
     let ground = Ground {
         strands: &strands,
         taken: &taken,
@@ -948,9 +953,13 @@ fn one_reading_serves_photographs_of_every_quality() {
         photograph.header().coding_key()
     );
     let mut strands = DecodableRuns::default();
-    strands
-        .read(src, reader.header(), 0..end, end, scratch)
-        .expect(MEMORY);
+    let source = ScanSource {
+        src,
+        header: reader.header(),
+        limit: end,
+        scratch,
+    };
+    strands.read(source, 0..end).expect(MEMORY);
     let ground = Ground {
         strands: &strands,
         taken: &taken,

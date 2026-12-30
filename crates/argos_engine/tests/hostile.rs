@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use argos_engine::carve::compose::compose;
+use argos_engine::carve::entropy::ScanSource;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
@@ -942,8 +943,13 @@ fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
         }
         let mut strands = DecodableRuns::default();
         let src = &mut Metered::new(medium);
-        let read = strands.read(src, photograph.header(), 0..len, len, scratch);
-        read.expect("read");
+        let source = ScanSource {
+            src,
+            header: photograph.header(),
+            limit: len,
+            scratch,
+        };
+        strands.read(source, 0..len).expect("read");
         let ground = Ground {
             strands: &strands,
             taken: &nobody,
@@ -1013,8 +1019,13 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     };
     let (beginning, _) = join::begin(src, &photograph, &Spans::default(), len, scratch);
     let mut strands = DecodableRuns::default();
-    let read = strands.read(src, photograph.header(), 0..len, len, scratch);
-    read.expect("read");
+    let source = ScanSource {
+        src,
+        header: photograph.header(),
+        limit: len,
+        scratch,
+    };
+    strands.read(source, 0..len).expect("read");
     let (src, head) = (&mut Metered::new(medium), [beginning.range]);
     let taken: Spans = head.into_iter().collect();
     let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
@@ -1130,8 +1141,13 @@ fn show_pieces(medium: &[u8]) -> usize {
         let src = &mut Metered::new(medium);
         let header = lender.header(scratch).expect("it reads nothing");
         let mut strands = DecodableRuns::default();
-        let read = strands.read(src, &header, 0..len, len, scratch);
-        read.expect("read");
+        let source = ScanSource {
+            src,
+            header: &header,
+            limit: len,
+            scratch,
+        };
+        strands.read(source, 0..len).expect("read");
         for stray in strands.orphans(&Spans::default()) {
             let src = &mut Metered::new(medium);
             let lenders = std::slice::from_ref(&lender);

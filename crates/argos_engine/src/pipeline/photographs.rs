@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
-use crate::carve::entropy::JpegHeader;
+use crate::carve::entropy::{JpegHeader, ScanSource};
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::rebuild::{self, Rebuilt};
@@ -778,7 +778,13 @@ fn read_index<V: Read + Seek + Send>(
                     let limit = taken.next_covered(run.start).min(setting.end);
                     let limit = limit.min(run.end.saturating_add(FOLLOWED_BYTES));
                     // What lies before a place that does not read is kept.
-                    let _ = strands.read(view, header, run.clone(), limit, scratch);
+                    let source = ScanSource {
+                        src: view,
+                        header,
+                        limit,
+                        scratch,
+                    };
+                    let _ = strands.read(source, run.clone());
                 }
                 if coding.photographs.is_empty() {
                     strands.keep_only_ranges();

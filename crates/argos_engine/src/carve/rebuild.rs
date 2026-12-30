@@ -323,7 +323,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
         let near = self.near(&head.front, endings);
         let end = near.iter().find_map(|ending| {
-            let (end, guide) = self.candidate(head, &views, endings, ending)?;
+            let (end, guide) = self.candidate(head, &views, ending)?;
             self.placed(head, &end).then_some((end, guide))
         });
         let (end, views) = match end {
@@ -408,7 +408,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The endings behind the `front` that can be the photograph's by what the index says
     /// of them, the likeliest first.
-    fn near(&self, front: &Front, endings: &ImageEnds<'_>) -> Vec<ImageEnd> {
+    fn near<'e>(&self, front: &Front, endings: &ImageEnds<'e>) -> Vec<ImageEnd<'e>> {
         /// Most that are read. Many of them are the ends of small images, which are
         /// read in no time.
         const MOST: usize = 8;
@@ -423,7 +423,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let near = endings.within(front.end..self.furthest(front));
         let mut near: Vec<(f32, ImageEnd)> = near
             .filter_map(|ending| {
-                let place = |share: u32| endings.last_mcus(ending, most / PLACES * share);
+                let place = |share: u32| ending.last_mcus(most / PLACES * share);
                 let places = (1..=PLACES).map(|share| (place(share), place(share - 1)));
                 let excess = places.filter_map(|((at, units), (next, fewer))| {
                     let rate = to_f32(usize::try_from(next.checked_sub(at)?).ok()?)
@@ -458,14 +458,9 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The data in front of `ending`, as far back as it can be the photograph's, and
     /// where on the medium it lies.
-    fn back(
-        &mut self,
-        front: &Front,
-        endings: &ImageEnds<'_>,
-        ending: &ImageEnd,
-    ) -> Option<(u64, Vec<u8>)> {
+    fn back(&mut self, front: &Front, ending: &ImageEnd<'_>) -> Option<(u64, Vec<u8>)> {
         let most = self.most(front);
-        let (at, _) = endings.last_mcus(ending, u32::try_from(most).ok()?);
+        let (at, _) = ending.last_mcus(u32::try_from(most).ok()?);
         let sector = |at: u64| at - at % SECTOR_BYTES as u64;
         let start = sector(at).max(front.behind.next_multiple_of(SECTOR_BYTES as u64));
         let range = ByteRange::new(
@@ -491,10 +486,9 @@ impl<R: Read + Seek> Search<'_, R> {
         &mut self,
         head: &Head,
         views: &[Predictor<'g>],
-        endings: &ImageEnds<'_>,
-        ending: &ImageEnd,
+        ending: &ImageEnd<'_>,
     ) -> Option<(Candidate, Predictor<'g>)> {
-        let (start, bytes) = self.back(&head.front, endings, ending)?;
+        let (start, bytes) = self.back(&head.front, ending)?;
         // What was erased or never written has no data, and none in front of it is
         // that of this ending.
         let sectors = bytes.as_chunks().0;

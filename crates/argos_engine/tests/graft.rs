@@ -8,6 +8,7 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use argos_engine::carve::compose::{Composed, compose};
+use argos_engine::carve::entropy::ScanSource;
 use argos_engine::carve::graft::{self, Graft, Lender};
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::runs::DecodableRuns;
@@ -62,8 +63,13 @@ fn shown_until(disk: &[u8], lenders: &[Lender], is_stopped: &dyn Fn() -> bool) -
     let scratch = &mut Scratch::new();
     let header = lenders[0].header(scratch).expect("a header");
     let mut strands = DecodableRuns::default();
-    let read = strands.read(src, &header, 0..end, end, scratch);
-    read.expect(MEMORY);
+    let source = ScanSource {
+        src,
+        header: &header,
+        limit: end,
+        scratch,
+    };
+    strands.read(source, 0..end).expect(MEMORY);
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     let mut grafts: Vec<Graft> = Vec::new();
     for stray in strands.orphans(&Spans::default()) {
@@ -485,8 +491,13 @@ fn a_piece_goes_on_to_the_byte_at_which_its_data_breaks() {
             image[cut..cut + written.len()].copy_from_slice(written);
             let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
             let mut strands = DecodableRuns::default();
-            let read = strands.read(src, &header, 0..end, end, &mut Scratch::new());
-            read.expect(MEMORY);
+            let source = ScanSource {
+                src,
+                header: &header,
+                limit: end,
+                scratch: &mut Scratch::new(),
+            };
+            strands.read(source, 0..end).expect(MEMORY);
             let strays = strands.orphans(&Spans::default()).into_iter();
             let ends = strays.map(|stray| stray.range.end_saturating().get());
             let end = ends.min_by_key(|end| end.abs_diff(cut as u64));

@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::slice;
 
 use argos_engine::carve::compose::{Composed, compose};
-use argos_engine::carve::entropy::JpegHeader;
+use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::rebuild::{self, Rebuilt};
@@ -87,8 +87,13 @@ impl Holed {
         let photograph = Photograph::read(src, start, end, grid, scratch);
         let photograph = photograph.expect(MEMORY).expect("a header that says all");
         let mut strands = DecodableRuns::default();
-        let read = strands.read(src, photograph.header(), 0..end, end, scratch);
-        read.expect(MEMORY);
+        let source = ScanSource {
+            src,
+            header: photograph.header(),
+            limit: end,
+            scratch,
+        };
+        strands.read(source, 0..end).expect(MEMORY);
         let known = [range(self.at, held)];
         let taken: Spans = taken.iter().chain(&known).copied().collect();
         let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
