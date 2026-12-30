@@ -77,7 +77,7 @@ const LAST_NAMESPACE: u8 = 3;
 const FOLDER_ATTRIBUTE_BIT: u32 = 0x1000_0000;
 
 const INDEX_ENTRY_HEADER_BYTES: usize = 16;
-const MAX_AFTER_KEY_BYTES: usize = 16;
+const MAX_AFTER_KEY_BYTES: usize = 15;
 
 const INDEX_BUFFER_BYTES: usize = 4096;
 
@@ -1346,7 +1346,7 @@ impl IndexEntry {
             .split_at_checked(key_len)?;
         let name_len = 2 * usize::from(*key.get(FILE_NAME_LEN_AT)?);
         let is_consistent =
-            key_len == FILE_NAME_AT + name_len && after_key.len() < MAX_AFTER_KEY_BYTES;
+            key_len == FILE_NAME_AT + name_len && after_key.len() <= MAX_AFTER_KEY_BYTES;
         let name = FileName::parse(key).filter(|_| is_consistent)?;
         let entry = Self {
             at,
