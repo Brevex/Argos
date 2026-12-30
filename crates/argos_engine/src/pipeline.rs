@@ -952,7 +952,7 @@ mod tests {
     use crate::finding::{
         ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     };
-    use crate::fixture::Reads;
+    use crate::fixture::ReadCounter;
     use crate::{Control, ProgressSink, ScanEvent, Unit};
 
     #[derive(Default)]
@@ -1067,8 +1067,8 @@ mod tests {
         let bad = 2 * CACHE_BLOCK_BYTES as u64 + 10;
         let mut damage = Spans::default();
         damage.insert(bad..bad + 512);
-        let reads = Reads::new();
-        let mut inner = reads.watching(Cursor::new(&medium));
+        let reads = ReadCounter::default();
+        let mut inner = reads.counting(Cursor::new(&medium));
         let mut view = CachedView::new(&mut inner, &damage);
 
         let mut read_at = |at: usize, len: usize| {
@@ -1101,8 +1101,8 @@ mod tests {
     #[test]
     fn a_view_gives_up_the_block_that_was_asked_for_least_lately() {
         let medium = vec![7; (MAX_CACHED_BLOCKS + 1) * CACHE_BLOCK_BYTES];
-        let (reads, damage) = (Reads::new(), Spans::default());
-        let mut inner = reads.watching(Cursor::new(&medium));
+        let (reads, damage) = (ReadCounter::default(), Spans::default());
+        let mut inner = reads.counting(Cursor::new(&medium));
         let mut view = CachedView::new(&mut inner, &damage);
         let start = |index: usize| (index * CACHE_BLOCK_BYTES) as u64;
         view.fetch(0..start(MAX_CACHED_BLOCKS));

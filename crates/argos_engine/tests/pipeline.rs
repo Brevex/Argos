@@ -5223,9 +5223,9 @@ fn an_artifact_is_read_off_the_medium_once_after_it_is_found() {
         .previews(true)
         .build()
         .expect("valid configuration");
-    let tally = argos_engine::fixture::Reads::new();
+    let tally = argos_engine::fixture::ReadCounter::default();
     let medium = Medium::new(
-        vec![tally.watching(Cursor::new(image.clone()))],
+        vec![tally.counting(Cursor::new(image.clone()))],
         image.len() as u64,
     )
     .expect("medium");

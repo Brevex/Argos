@@ -17,7 +17,7 @@ use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, BrokenImage, ClusterGrid, Cost, Scratch, Verdict,
 };
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
-use argos_engine::fixture::Reads;
+use argos_engine::fixture::ReadCounter;
 use argos_engine::fixture::images::{
     Camera, Disk, Fragmented, fragmented, icon_png, idat_payload_offset, photo_jpeg,
     photo_jpeg_with_quality, photo_jpeg_with_restarts, photo_png, png, update_png_checksums,
@@ -1127,8 +1127,8 @@ fn a_search_does_not_decode_its_way_through_an_erased_area() {
     for start in (ERASED..disk.len()).step_by(ERASED) {
         disk[start..][..BLOCK].copy_from_slice(&other[4 * BLOCK..5 * BLOCK]);
     }
-    let reads = Reads::new();
-    let (src, len) = (&mut reads.watching(Cursor::new(&disk)), disk.len());
+    let reads = ReadCounter::default();
+    let (src, len) = (&mut reads.counting(Cursor::new(&disk)), disk.len());
     let header = ByteOffset::new(0);
     let (path, cost) = join_until(src, len, header, &[], ClusterGrid::default(), &|| false);
     assert!(!path.expect("nothing stopped it").is_whole);

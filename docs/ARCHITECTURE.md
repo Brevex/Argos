@@ -365,14 +365,16 @@ Paths are inside `crates/`, and in the first five rows inside
 
 A reader of bytes from a disk also needs a builder in `src/fixture/` and a test
 in `tests/hostile.rs`, in the same change. A file system that Linux can write
-gets a row in `argos/tests/real_volumes.rs` as well. Two files are written by a
-test and never by hand:
+gets a row in `argos/tests/real_volumes.rs` as well. Three files are written by
+a test and never by hand:
 
 ```bash
 # after changing what the window and the engine say to each other
 cargo test -p argos_ipc --features bindings              # argos_ui/ui/src/lib/dto.ts
 # after changing on purpose what a scan reports
 ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.snapshot.json
+# after changing on purpose what the entropy decoder reports, never to make its test pass
+UPDATE_GOLDEN=1 cargo test -p argos_engine --test carve recording   # entropy.golden
 ```
 
 ## Where the formats are described
@@ -525,12 +527,15 @@ nothing reads what describes it. The pictures that it still has are reported as
 well, with their names.
 
 A label says what a picture looks like and not what it is. The thresholds come
-from pictures that `argos_engine/tests/triage.rs` draws, and for those of a real
-disk the one for texture is too high: a camera frame of 1920x2560 had 0.442 where
-0.60 is asked, and 611 of 3,000 images of 300 pixels or less were labelled as
-photographs. So a label orders a list and settles nothing. What is written is
-settled by the size: of 154,023 images that a disk of 1 TB gave after ten years
-of use, a sample of 1,499 had 87% at 300 pixels or less and 1.2% above 1,024.
+from pictures that `argos_engine/tests/triage.rs` draws, and the rules are graded
+on others that no threshold came from. How each feature spreads over the first is
+printed by `cargo test -p argos_engine --test triage thresholds -- --nocapture`.
+For the pictures of a real disk the threshold for texture is too high: a camera
+frame of 1920x2560 had 0.442 where 0.60 is asked, and 611 of 3,000 images of 300
+pixels or less were labelled as photographs. So a label orders a list and settles
+nothing. What is written is settled by the size: of 154,023 images that a disk of
+1 TB gave after ten years of use, a sample of 1,499 had 87% at 300 pixels or less
+and 1.2% above 1,024.
 
 `argos report --lost` lists the pictures that file systems name and that did not
 come back, but for those that a volume of today has. It does not know whether one
