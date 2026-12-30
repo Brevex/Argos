@@ -31,6 +31,7 @@
 use std::io::{self, Read, Seek};
 use std::iter;
 use std::ops::{ControlFlow, Range, RangeInclusive};
+use std::sync::Arc;
 
 use super::{ByteReader, SECTOR_BYTES, Scratch, jpeg};
 use crate::finding::{ByteOffset, MediumError};
@@ -77,13 +78,23 @@ const ROW_WEIGHTS: RowWeights = [
     0.125, 0.173_380, 0.163_320, 0.146_984, 0.125, 0.098_211, 0.067_650, 0.034_488,
 ];
 
-/// What those that change from line to line are usually divided by, in parts of
-/// what the first of them is: for brightness, and for the colours. Source: T.81
-/// §K.1, the tables that most encoders scale.
-const TYPICAL_QUANTIZER_RATIOS: [RowWeights; 2] = [
-    [0.0, 1.0, 1.167, 1.167, 1.5, 2.0, 4.083, 6.0],
-    [0.0, 1.0, 1.333, 2.611, 5.5, 5.5, 5.5, 5.5],
+/// The same with the quantizers that are usual, in parts of what the first of these is
+/// behind the DC coefficient, which has none here: for brightness, and for the colours.
+/// Source: T.81 §K.1, the tables that most encoders scale.
+const TYPICAL_ROW_WEIGHTS: [RowWeights; 2] = [
+    row_weights([0.0, 1.0, 1.167, 1.167, 1.5, 2.0, 4.083, 6.0]),
+    row_weights([0.0, 1.0, 1.333, 2.611, 5.5, 5.5, 5.5, 5.5]),
 ];
+
+/// What [`ROW_WEIGHTS`] become with these quantizers.
+const fn row_weights(mut quantizers: RowWeights) -> RowWeights {
+    let mut index = 0;
+    while index < quantizers.len() {
+        quantizers[index] *= ROW_WEIGHTS[index];
+        index += 1;
+    }
+    quantizers
+}
 
 /// A number for each of [`VERTICAL_COEFFICIENTS`].
 type RowWeights = [f32; VERTICAL_COEFFICIENTS.len()];
@@ -374,7 +385,7 @@ fn for_each_position(
     let mut decoder = McuDecoder::new(&mut bytes, header, &from);
     // Behind a fault it goes on at the next bit.
     while decoder.reader.halt == Halt::None {
-        if decoder.decode_blocks(|_, _| {}).is_some() {
+        if decoder.decode_blocks(|_| {}).is_some() {
             decoder.reader.return_whole_bytes();
             let place = DecoderPosition {
                 dc_values: from.dc_values,
@@ -448,25 +459,26 @@ impl RowLevel {
         [left.midpoint(right), blue, red]
     }
 
-    /// Adds how far a `component` lies from the middle in the block in `column`,
-    /// of so many that lie `across` the MCU.
-    fn add(&mut self, component: usize, column: u16, across: u16, off: f32) {
-        if let Some(color) = component.checked_sub(1) {
-            self.color[color] += off / f32::from(across);
+    /// Adds how far a `block` lies from the middle there.
+    fn add(&mut self, block: &Block<'_>, offset: f32) {
+        if block.component_index == 0 {
+            block.add_to_halves(&mut self.brightness, offset);
         } else {
-            add_to_halves(&mut self.brightness, column, across, off);
+            block.add_to_color(&mut self.color, offset);
         }
     }
 }
 
-/// Adds `off` to what the block in `column` lies in, of so many that lie `across`
-/// an MCU.
-fn add_to_halves(halves: &mut [f32; ROW_HALVES], column: u16, across: u16, off: f32) {
-    if across == 1 {
-        *halves = halves.map(|half| half + off);
-    } else {
-        let half = usize::from(column * 2 >= across);
-        halves[half] += off * 2.0 / f32::from(across);
+impl EdgeRows {
+    /// Adds what a `block` says.
+    fn add(&mut self, block: &Block<'_>) {
+        let [top, bottom] = block.edge_offsets(&block.component.row_weights);
+        if block.row == 0 {
+            self.top.add(block, top);
+        }
+        if block.row + 1 == block.component.blocks_down {
+            self.bottom.add(block, bottom);
+        }
     }
 }
 
@@ -484,41 +496,71 @@ pub struct UnscaledTopRow {
     pub color_above_dc: [f32; LEVEL_COMPONENTS - 1],
 }
 
-/// How the edges of an MCU come from the blocks of one component.
-#[derive(Clone, Copy, Debug)]
-struct EdgeWeights {
-    /// What one step of each coefficient adds to the first line.
-    row_weights: RowWeights,
-    /// Blocks beside each other in the MCU, and blocks below each other.
-    blocks_across: u16,
-    blocks_down: u16,
-}
-
-impl EdgeWeights {
-    fn new(component: &ScanComponent, quantizers: &[VerticalQuantizers; MAX_TABLES]) -> Self {
-        let quantizers = quantizers[component.quantizer].map(f32::from);
-        Self {
-            row_weights: std::array::from_fn(|place| ROW_WEIGHTS[place] * quantizers[place]),
-            blocks_across: component.blocks_across,
-            blocks_down: component.blocks_down,
+impl UnscaledTopRow {
+    /// Adds what a `block` says, without the quantizers of its image.
+    fn add(&mut self, block: &Block<'_>) {
+        if block.row > 0 {
+            return;
+        }
+        let [top, _] = block.edge_offsets(&TYPICAL_ROW_WEIGHTS[block.component_index.min(1)]);
+        if block.component_index == 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a DC value of a picture takes 16 bits"
+            )]
+            block.add_to_halves(&mut self.dc, block.coefficients[0] as f32);
+            block.add_to_halves(&mut self.above_dc, top);
+        } else {
+            block.add_to_color(&mut self.color_above_dc, top);
         }
     }
 }
 
-/// How far from the middle the first and the last line of a block with such a
-/// `column` lie.
-fn edge_row_offsets(column: &VerticalCoefficients, shares: &RowWeights) -> [f32; 2] {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a coefficient of a picture takes 16 bits, and of what is no picture no digit \
-                  counts"
-    )]
-    let added: RowWeights = std::array::from_fn(|place| column[place] as f32 * shares[place]);
-    let pairs = added.as_chunks().0.iter();
-    let (even, odd) = pairs.fold((0.0, 0.0), |(even, odd), [one, other]| {
-        (even + one, odd + other)
-    });
-    [even + odd, even - odd]
+/// A block that decoded: of which component it is, where it lies in its MCU, and what
+/// it says of its first and last lines.
+struct Block<'a> {
+    component: &'a ScanComponent,
+    component_index: usize,
+    column: u16,
+    row: u16,
+    coefficients: VerticalCoefficients,
+}
+
+impl Block<'_> {
+    /// How far from the middle its first and its last line lie.
+    fn edge_offsets(&self, weights: &RowWeights) -> [f32; 2] {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a coefficient of a picture takes 16 bits, and of what is no picture no digit \
+                      counts"
+        )]
+        let added: RowWeights =
+            std::array::from_fn(|index| self.coefficients[index] as f32 * weights[index]);
+        let pairs = added.as_chunks().0.iter();
+        let (even, odd) = pairs.fold((0.0, 0.0), |(even, odd), [one, other]| {
+            (even + one, odd + other)
+        });
+        [even + odd, even - odd]
+    }
+
+    /// Adds `offset` to the half of a line that it lies in, or to both when it is as wide
+    /// as the MCU.
+    fn add_to_halves(&self, halves: &mut [f32; ROW_HALVES], offset: f32) {
+        let across = self.component.blocks_across;
+        if across == 1 {
+            *halves = halves.map(|half| half + offset);
+        } else {
+            let half = usize::from(self.column * 2 >= across);
+            halves[half] += offset * 2.0 / f32::from(across);
+        }
+    }
+
+    /// Adds `offset` to the colour of a line that its component is.
+    fn add_to_color(&self, color: &mut [f32; LEVEL_COMPONENTS - 1], offset: f32) {
+        if let Some(color) = color.get_mut(self.component_index - 1) {
+            *color += offset / f32::from(self.component.blocks_across);
+        }
+    }
 }
 
 /// A JPEG up to its data: how that is coded, and what picture it makes.
@@ -527,19 +569,38 @@ fn edge_row_offsets(column: &VerticalCoefficients, shares: &RowWeights) -> [f32;
 /// that goes on somewhere in the image uses them again.
 #[derive(Clone, Debug)]
 pub struct JpegHeader {
-    scan: ScanHeader,
-    tables: HuffmanTables,
-    geometry: McuGeometry,
+    components: Vec<ScanComponent>,
     restart_interval: u16,
+    /// Pixel columns and rows of the picture.
     width: u32,
     height: u32,
-    /// What the coefficients of [`VERTICAL_COEFFICIENTS`] of each component were
-    /// divided by, and zero for one the image has not.
-    quantizers: [VerticalQuantizers; LEVEL_COMPONENTS],
-    /// How far from zero the DC values of each component can lie.
-    dc_limits: DcLimits,
-    /// How the first components make the edges of an MCU.
-    edge_weights: [EdgeWeights; LEVEL_COMPONENTS],
+    /// Pixel columns and rows one MCU spans.
+    mcu_width: u32,
+    mcu_height: u32,
+    mcus_per_row: u32,
+    mcu_count: u32,
+}
+
+/// One component of a scan: how its blocks lie in an MCU, and what decodes them.
+#[derive(Clone, Debug)]
+struct ScanComponent {
+    dc_table: Arc<HuffmanTable>,
+    ac_table: Arc<HuffmanTable>,
+    blocks_across: u16,
+    blocks_down: u16,
+    /// What the coefficients of [`VERTICAL_COEFFICIENTS`] were divided by.
+    quantizers: VerticalQuantizers,
+    /// What one step of each of them adds to the first line of a block.
+    row_weights: RowWeights,
+    /// How far from zero its DC values can lie.
+    dc_limit: i32,
+}
+
+impl ScanComponent {
+    /// Blocks of it in one MCU.
+    fn blocks_per_mcu(&self) -> u16 {
+        self.blocks_across * self.blocks_down
+    }
 }
 
 impl JpegHeader {
@@ -570,15 +631,14 @@ impl JpegHeader {
     /// some, so they can lie anywhere, and it has as many MCUs as it likes.
     #[must_use]
     pub fn without_limits(&self) -> Self {
-        let geometry = McuGeometry {
-            total: u32::MAX,
-            ..self.geometry
-        };
-        Self {
-            dc_limits: NO_DC_LIMITS,
-            geometry,
+        let mut header = Self {
+            mcu_count: u32::MAX,
             ..self.clone()
+        };
+        for component in &mut header.components {
+            component.dc_limit = i32::MAX;
         }
+        header
     }
 
     /// What there is to say of the image when its data was read that far.
@@ -591,10 +651,10 @@ impl JpegHeader {
     ) -> ScanOutcome {
         ScanOutcome {
             mcus_decoded,
-            mcus_required: self.geometry.total,
-            mcus_per_row: self.geometry.per_row,
-            mcu_height: self.geometry.height,
-            mcu_width: self.geometry.width,
+            mcus_required: self.mcu_count,
+            mcus_per_row: self.mcus_per_row,
+            mcu_height: self.mcu_height,
+            mcu_width: self.mcu_width,
             width: self.width,
             height: self.height,
             end: ByteOffset::new(end),
@@ -607,13 +667,13 @@ impl JpegHeader {
     /// MCUs of the whole image.
     #[must_use]
     pub fn mcu_count(&self) -> u32 {
-        self.geometry.total
+        self.mcu_count
     }
 
     /// MCUs in a row of the picture.
     #[must_use]
     pub fn mcus_per_row(&self) -> u32 {
-        self.geometry.per_row
+        self.mcus_per_row
     }
 
     /// MCUs between two restart markers, and zero when there are none.
@@ -630,73 +690,78 @@ impl JpegHeader {
     /// Pixel columns and rows of one MCU.
     #[must_use]
     pub fn mcu_size(&self) -> (u32, u32) {
-        (self.geometry.width, self.geometry.height)
+        (self.mcu_width, self.mcu_height)
     }
 
     /// How far the level of each component moves when all its DC values do by
     /// one. A component the image has not stays at the level of no colour.
     #[must_use]
     pub fn level_per_dc_step(&self) -> Level {
-        self.quantizers
-            .map(|quantizers| f32::from(quantizers[0]) / DC_SCALE)
+        self.level_of(|component| f32::from(component.quantizers[0]) / DC_SCALE)
     }
 
-    /// How many of the first MCUs that have such `spreads` cannot be of one picture
-    /// with the last ones, and by how much the DC values of these can be raised: for
-    /// each component the least and the most.
+    /// What `number` is for each of the first components, and zero for one that the image
+    /// has not.
+    fn level_of(&self, number: impl Fn(&ScanComponent) -> f32) -> Level {
+        std::array::from_fn(|index| self.components.get(index).map_or(0.0, &number))
+    }
+
+    /// How many of the first MCUs whose DC values have such ranges cannot be of one picture
+    /// with the last ones, and by how much the DC values of these can be raised: for each
+    /// component the least and the most.
     ///
     /// No block is brighter than white or darker than black, so what lies in front of
     /// one that would be is something else. `None` for more components than a [`Level`]
     /// has.
-    pub(super) fn dc_shift_range(&self, spreads: &[DcRanges]) -> Option<(usize, DcRanges)> {
-        if self.scan.count > LEVEL_COMPONENTS {
+    pub(super) fn dc_shift_range(&self, dc_ranges: &[DcRanges]) -> Option<(usize, DcRanges)> {
+        if self.components.len() > LEVEL_COMPONENTS {
             return None;
         }
-        let mut room: DcRanges = [(i32::MIN, i32::MAX); LEVEL_COMPONENTS];
-        let is_unfit = |spread: &DcRanges| {
-            let mut left = room;
-            for ((left, own), reach) in left.iter_mut().zip(spread).zip(self.dc_limits) {
-                left.0 = left.0.max((-reach).saturating_sub(own.0));
-                left.1 = left.1.min(reach.saturating_sub(own.1));
+        let mut shifts: DcRanges = [(i32::MIN, i32::MAX); LEVEL_COMPONENTS];
+        for (index, mcu) in dc_ranges.iter().enumerate().rev() {
+            let mut narrowed = shifts;
+            let own = self.components.iter().zip(mcu);
+            for ((down, up), (component, (least, most))) in narrowed.iter_mut().zip(own) {
+                *down = (*down).max((-component.dc_limit).saturating_sub(*least));
+                *up = (*up).min(component.dc_limit.saturating_sub(*most));
             }
-            let is_unfit = left.iter().any(|(least, most)| least > most);
-            if !is_unfit {
-                room = left;
+            if narrowed.iter().any(|(down, up)| down > up) {
+                return Some((index + 1, shifts));
             }
-            is_unfit
-        };
-        let last = spreads.iter().rposition(is_unfit);
-        Some((last.map_or(0, |last| last + 1), room))
+            shifts = narrowed;
+        }
+        Some((0, shifts))
     }
 
-    /// Which part of what lies between black and white MCUs with such `spreads` take up, by
-    /// the component of which they take the most. It is more than one when no picture with
-    /// these steps has them all.
+    /// Which part of what lies between black and white MCUs take up whose DC values have
+    /// such ranges, by the component of which they take the most. It is more than one when
+    /// no picture with these steps has them all.
     ///
     /// Behind a restart marker the data says how bright an MCU is, so there it is how far they
     /// go from the middle.
-    pub(super) fn dynamic_range_used(&self, spreads: &[DcRanges]) -> f64 {
-        let components = self.dc_limits.iter().take(self.scan.count).enumerate();
-        let parts = components.map(|(component, reach)| {
-            let ends = spreads.iter().map(|spread| spread[component]);
-            let widest = ends.reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
-            let (least, most) = widest.unwrap_or_default();
-            let [least, most, reach] = [least, most, *reach].map(f64::from);
-            if self.restart_interval > 0 {
-                most.max(-least) / reach
-            } else {
-                (most - least) / (2.0 * reach)
-            }
-        });
-        parts.fold(0.0, f64::max)
+    pub(super) fn dynamic_range_used(&self, dc_ranges: &[DcRanges]) -> f64 {
+        let used = self
+            .components
+            .iter()
+            .enumerate()
+            .map(|(index, component)| {
+                let ranges = dc_ranges.iter().map(|mcu| mcu[index]);
+                let widest = ranges.reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
+                let (least, most) = widest.unwrap_or_default();
+                let [least, most, limit] = [least, most, component.dc_limit].map(f64::from);
+                if self.restart_interval > 0 {
+                    most.max(-least) / limit
+                } else {
+                    (most - least) / (2.0 * limit)
+                }
+            });
+        used.fold(0.0, f64::max)
     }
 
     /// Says of the sums of an MCU what its level is.
     pub(super) fn level_of_dc_sums(&self) -> impl Fn(&DcSums) -> Level + use<> {
-        let (steps, blocks) = (
-            self.level_per_dc_step(),
-            self.blocks_per_mcu().map(f32::from),
-        );
+        let steps = self.level_per_dc_step();
+        let blocks = self.blocks_per_mcu().map(f32::from);
         move |sums| {
             std::array::from_fn(|component| {
                 #[expect(
@@ -713,68 +778,17 @@ impl JpegHeader {
     /// it is off from its blocks.
     #[must_use]
     pub fn vertical_scale(&self) -> Level {
-        self.quantizers.map(|quantizers| f32::from(quantizers[1]))
-    }
-
-    /// Adds what a block says, whose place and `column` these are.
-    fn add_to_edge_rows(
-        &self,
-        edges: &mut EdgeRows,
-        place: BlockIndex,
-        column: &VerticalCoefficients,
-    ) {
-        let BlockIndex { component, block } = place;
-        let Some(map) = self.edge_weights.get(component) else {
-            return;
-        };
-        let lines = edge_row_offsets(column, &map.row_weights);
-        let (row, column) = (block / map.blocks_across, block % map.blocks_across);
-        if row == 0 {
-            edges
-                .top
-                .add(component, column, map.blocks_across, lines[0]);
-        }
-        if row + 1 == map.blocks_down {
-            edges
-                .bottom
-                .add(component, column, map.blocks_across, lines[1]);
-        }
-    }
-
-    /// The same for the first line alone, without the quantizers of this image.
-    fn add_to_top_row(
-        &self,
-        line: &mut UnscaledTopRow,
-        place: BlockIndex,
-        column: &VerticalCoefficients,
-    ) {
-        let BlockIndex { component, block } = place;
-        let Some(map) = self
-            .edge_weights
-            .get(component)
-            .filter(|map| block < map.blocks_across)
-        else {
-            return;
-        };
-        let [first, _] = edge_row_offsets(column, &TYPICAL_ROW_WEIGHTS[component.min(1)]);
-        if let Some(colour) = component.checked_sub(1) {
-            line.color_above_dc[colour] += first / f32::from(map.blocks_across);
-        } else {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a DC value of a picture takes 16 bits"
-            )]
-            let dc = column[0] as f32;
-            add_to_halves(&mut line.dc, block, map.blocks_across, dc);
-            add_to_halves(&mut line.above_dc, block, map.blocks_across, first);
-        }
+        self.level_of(|component| f32::from(component.quantizers[1]))
     }
 
     /// Blocks of each component in an MCU, and one for a component the image has
     /// not.
     #[must_use]
     pub fn blocks_per_mcu(&self) -> [u16; LEVEL_COMPONENTS] {
-        std::array::from_fn(|index| self.scan.components[index].block_count().max(1))
+        std::array::from_fn(|index| {
+            let component = self.components.get(index);
+            component.map_or(1, ScanComponent::blocks_per_mcu)
+        })
     }
 
     /// Writes an MCU without detail, piece by piece for `write`, as a number and
@@ -792,13 +806,11 @@ impl JpegHeader {
         /// Source: T.81 §F.1.2.2.
         const END_OF_BLOCK: u8 = 0x00;
 
-        let entries = &self.scan.components[..self.scan.count];
-        for (entry, (value, goal)) in entries.iter().zip(values.iter_mut().zip(goal)) {
-            let dc = self.tables.dc[entry.dc_table].as_ref()?;
-            let (end, end_bits) = self.tables.ac[entry.ac_table]
-                .as_ref()?
-                .code_of(END_OF_BLOCK)?;
-            for _ in 0..entry.block_count() {
+        let values = values.iter_mut().zip(goal);
+        for (component, (value, goal)) in self.components.iter().zip(values) {
+            let dc = &component.dc_table;
+            let (end, end_bits) = component.ac_table.code_of(END_OF_BLOCK)?;
+            for _ in 0..component.blocks_per_mcu() {
                 let (category, step) = dc.dc_step_towards(goal.wrapping_sub(*value))?;
                 let (code, bits) = dc.code_of(category)?;
                 write(code, bits);
@@ -832,27 +844,19 @@ impl JpegHeader {
     /// What decoding depends on when the blocks of a component lie as `layout` has it.
     fn coding_key_with(&self, layout: impl Fn(u16, u16) -> [u16; 2]) -> Box<[u8]> {
         let mut coding = self.restart_interval.to_be_bytes().to_vec();
-        for entry in &self.scan.components[..self.scan.count] {
-            let blocks = layout(entry.blocks_across, entry.blocks_down);
+        for component in &self.components {
+            let blocks = layout(component.blocks_across, component.blocks_down);
             coding.extend(
                 blocks
                     .map(|blocks| u32::from(blocks).to_be_bytes())
                     .as_flattened(),
             );
-            let dc = self.tables.dc[entry.dc_table].iter();
-            for table in dc.chain(&self.tables.ac[entry.ac_table]) {
-                table.append_key(&mut coding);
-            }
+            component.dc_table.append_key(&mut coding);
+            component.ac_table.append_key(&mut coding);
         }
         coding.into()
     }
 }
-
-/// For each component, how far from zero its DC values can lie.
-type DcLimits = [i32; MAX_COMPONENTS];
-
-/// Any of them.
-const NO_DC_LIMITS: DcLimits = [i32::MAX; MAX_COMPONENTS];
 
 /// For each component of an MCU, the sum of the DC values of its blocks.
 pub type DcSums = [i32; MAX_COMPONENTS];
@@ -974,7 +978,8 @@ pub(super) type DcValues = [i32; MAX_COMPONENTS];
 /// What the segments in front of the data say.
 #[derive(Default)]
 struct HeaderSegments {
-    tables: HuffmanTables,
+    dc_tables: [Option<Arc<HuffmanTable>>; MAX_TABLES],
+    ac_tables: [Option<Arc<HuffmanTable>>; MAX_TABLES],
     quantizers: [VerticalQuantizers; MAX_TABLES],
     frame: Option<Frame>,
     restart_interval: u16,
@@ -1007,12 +1012,12 @@ impl HeaderSegments {
     ) -> Result<bool, MediumError> {
         Ok(match code {
             jpeg::DHT => {
-                jpeg::read_segment(bytes, payload)? && self.tables.add_from_dht(payload).is_some()
+                jpeg::read_segment(bytes, payload)? && self.read_huffman_tables(payload).is_some()
             }
             jpeg::DQT => {
                 let is_whole = jpeg::read_segment(bytes, payload)?;
                 // Whether an image decodes does not depend on what these say.
-                read_quantizers(payload, &mut self.quantizers);
+                self.read_quantizers(payload);
                 is_whole
             }
             jpeg::DRI => {
@@ -1046,6 +1051,45 @@ impl HeaderSegments {
         })
     }
 
+    /// Takes in a `DHT` payload, which may hold several tables back to back.
+    /// Source: T.81 §B.2.4.2.
+    fn read_huffman_tables(&mut self, mut payload: &[u8]) -> Option<()> {
+        while let Some((&selector, rest)) = payload.split_first() {
+            let tables = match selector >> 4 {
+                0 => &mut self.dc_tables,
+                1 => &mut self.ac_tables,
+                _ => return None,
+            };
+            let table = tables.get_mut(usize::from(selector & 0x0F))?;
+            let (counts, rest) = rest.split_first_chunk()?;
+            let symbols = counts.iter().copied().map(usize::from).sum();
+            let (symbols, rest) = rest.split_at_checked(symbols)?;
+            *table = Some(Arc::new(HuffmanTable::build(counts, symbols)?));
+            payload = rest;
+        }
+        Some(())
+    }
+
+    /// Notes these values of every table in a `DQT` payload, up to one that is cut short.
+    /// Source: T.81 §B.2.4.1.
+    fn read_quantizers(&mut self, mut payload: &[u8]) {
+        while let Some((&selector, rest)) = payload.split_first() {
+            let bytes = if selector >> 4 > 0 { 2 } else { 1 };
+            let Some((values, rest)) = rest.split_at_checked(BLOCK_COEFFICIENTS * bytes) else {
+                return;
+            };
+            if let Some(table) = self.quantizers.get_mut(usize::from(selector & 0x0F)) {
+                *table = VERTICAL_COEFFICIENTS.map(|coefficient| {
+                    let value = &values[coefficient * bytes..][..bytes];
+                    value
+                        .iter()
+                        .fold(0, |sum, byte| sum << 8 | u16::from(*byte))
+                });
+            }
+            payload = rest;
+        }
+    }
+
     /// The header they make with the scan that `sos` describes, or what there is to
     /// say of an image that this decoder cannot read.
     fn into_header(self, sos: &[u8]) -> Result<JpegHeader, ScanStop> {
@@ -1055,23 +1099,51 @@ impl HeaderSegments {
         if self.has_unsupported_frame {
             return Err(ScanStop::Unsupported);
         }
-        let frame = self.frame.ok_or(ScanStop::Broke)?;
-        let scan = ScanHeader::parse(sos, &frame).ok_or(ScanStop::Broke)?;
-        if scan.count < frame.count || !self.tables.contain_those_of(&scan) {
+        let frame = self.frame.as_ref().ok_or(ScanStop::Broke)?;
+        let selected = frame.select(sos).ok_or(ScanStop::Broke)?;
+        if selected.len() < frame.components.len() {
             return Err(ScanStop::Unsupported);
         }
+        let components = selected.iter();
+        let components = components.map(|selected| self.scan_component(selected, frame));
+        let across = frame
+            .components
+            .iter()
+            .map(|component| component.blocks_across);
+        let down = frame
+            .components
+            .iter()
+            .map(|component| component.blocks_down);
+        let mcu_width = BLOCK_SAMPLES * u32::from(across.max().unwrap_or(1));
+        let mcu_height = BLOCK_SAMPLES * u32::from(down.max().unwrap_or(1));
+        let mcus_per_row = frame.width.div_ceil(mcu_width);
         Ok(JpegHeader {
-            geometry: McuGeometry::new(&frame, &scan),
-            quantizers: scan.quantizers(&self.quantizers),
-            dc_limits: scan.dc_limits(&self.quantizers, frame.precision),
-            edge_weights: std::array::from_fn(|component| {
-                EdgeWeights::new(&scan.components[component], &self.quantizers)
-            }),
-            scan,
-            tables: self.tables,
+            components: components
+                .collect::<Option<_>>()
+                .ok_or(ScanStop::Unsupported)?,
             restart_interval: self.restart_interval,
             width: frame.width,
             height: frame.height,
+            mcu_width,
+            mcu_height,
+            mcus_per_row,
+            mcu_count: mcus_per_row * frame.height.div_ceil(mcu_height),
+        })
+    }
+
+    /// A component of `frame` with the tables that the scan has `selected` for it. `None`
+    /// when one was not declared: a frame of a video can leave them out.
+    fn scan_component(&self, selected: &SelectedComponent, frame: &Frame) -> Option<ScanComponent> {
+        let component = selected.component;
+        let quantizers = self.quantizers[component.quantizer];
+        Some(ScanComponent {
+            dc_table: Arc::clone(self.dc_tables[selected.dc_table].as_ref()?),
+            ac_table: Arc::clone(self.ac_tables[selected.ac_table].as_ref()?),
+            blocks_across: component.blocks_across,
+            blocks_down: component.blocks_down,
+            quantizers,
+            row_weights: row_weights(quantizers.map(f32::from)),
+            dc_limit: frame.dc_limit(i32::from(quantizers[0])),
         })
     }
 }
@@ -1080,46 +1152,32 @@ impl HeaderSegments {
 /// coefficient first.
 type VerticalQuantizers = [u16; VERTICAL_COEFFICIENTS.len()];
 
-/// Notes these values of every table in a `DQT` payload. Source: T.81 §B.2.4.1.
-fn read_quantizers(payload: &[u8], quantizers: &mut [VerticalQuantizers; MAX_TABLES]) {
-    let mut rest = payload;
-    while let [selector, values @ ..] = rest {
-        let wide = if selector >> 4 > 0 { 2 } else { 1 };
-        let Some(values) = values.get(..BLOCK_COEFFICIENTS * wide) else {
-            return;
-        };
-        if let Some(table) = quantizers.get_mut(usize::from(selector & 0x0F)) {
-            *table = VERTICAL_COEFFICIENTS.map(|coefficient| {
-                let value = &values[coefficient * wide..][..wide];
-                value
-                    .iter()
-                    .fold(0, |sum, byte| sum << 8 | u16::from(*byte))
-            });
-        }
-        rest = &rest[1 + values.len()..];
-    }
-}
-
 /// What a frame header says of the picture and of its components.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Frame {
     /// Bits of a sample, eight or twelve.
     precision: u8,
     width: u32,
     height: u32,
-    components: [Component; MAX_COMPONENTS],
-    count: usize,
+    components: Vec<FrameComponent>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Component {
+#[derive(Clone, Copy, Debug)]
+struct FrameComponent {
     id: u8,
-    /// Sampling factors: how many of its blocks lie beside each other in an MCU of
-    /// several components, and how many below each other.
-    horizontal: u16,
-    vertical: u16,
+    /// Its blocks beside each other in an MCU, and those below each other: what its
+    /// sampling factors say, or one in a scan of its own. Source: T.81 §A.2.
+    blocks_across: u16,
+    blocks_down: u16,
     /// Which quantisation table its coefficients were divided by.
     quantizer: usize,
+}
+
+/// A component, and the numbers of the Huffman tables that the scan has for it.
+struct SelectedComponent {
+    component: FrameComponent,
+    dc_table: usize,
+    ac_table: usize,
 }
 
 impl Frame {
@@ -1138,198 +1196,63 @@ impl Frame {
         if width == 0 || height == 0 || !(1..=MAX_COMPONENTS).contains(&count) {
             return None;
         }
-        let declared = declared.as_chunks().0.get(..count)?;
-        let mut components = [Component::default(); MAX_COMPONENTS];
-        for (component, &[id, sampling, quantizer]) in components.iter_mut().zip(declared) {
-            *component = Component {
-                id,
-                horizontal: u16::from(sampling >> 4),
-                vertical: u16::from(sampling & 0x0F),
-                quantizer: usize::from(quantizer),
-            };
-            let factors = [component.horizontal, component.vertical];
-            if !factors
+        let declared = declared.as_chunks().0.get(..count)?.iter();
+        let components = declared.map(|&[id, sampling, quantizer]| {
+            let factors = [sampling >> 4, sampling & 0x0F].map(u16::from);
+            let are_valid = factors
                 .iter()
-                .all(|factor| SAMPLING_FACTORS.contains(factor))
-                || component.quantizer >= MAX_TABLES
-            {
-                return None;
-            }
-        }
+                .all(|factor| SAMPLING_FACTORS.contains(factor));
+            let [blocks_across, blocks_down] = if count == 1 { [1, 1] } else { factors };
+            let quantizer = usize::from(quantizer);
+            (are_valid && quantizer < MAX_TABLES).then_some(FrameComponent {
+                id,
+                blocks_across,
+                blocks_down,
+                quantizer,
+            })
+        });
         Some(Self {
             precision,
             width,
             height,
-            components,
-            count,
+            components: components.collect::<Option<_>>()?,
         })
     }
 
-    /// The largest sampling factors that a component has, across and down.
-    fn max_sampling(&self) -> [u16; 2] {
-        let components = &self.components[..self.count];
-        components.iter().fold([1; 2], |[across, down], component| {
-            [
-                across.max(component.horizontal),
-                down.max(component.vertical),
-            ]
-        })
-    }
-}
-
-/// The scan header: which components, and which Huffman tables each uses.
-#[derive(Clone, Copy, Debug)]
-struct ScanHeader {
-    components: [ScanComponent; MAX_COMPONENTS],
-    count: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ScanComponent {
-    quantizer: usize,
-    dc_table: usize,
-    ac_table: usize,
-    /// Blocks of it beside each other in an MCU, and blocks below each other: as its
-    /// sampling factors say in a scan of several components, and one in a scan of its
-    /// own.
-    blocks_across: u16,
-    blocks_down: u16,
-}
-
-impl ScanComponent {
-    /// Blocks of it in one MCU.
-    fn block_count(&self) -> u16 {
-        self.blocks_across * self.blocks_down
-    }
-}
-
-impl ScanHeader {
-    /// Parses an `SOS` payload. Source: T.81 §B.2.3.
+    /// The components that an `SOS` payload names. Source: T.81 §B.2.3.
     ///
-    /// The three bytes behind the components tell the scans of a progressive
-    /// frame apart. Some encoders write anything there, and decoders of the
-    /// frames read here ignore it.
-    fn parse(payload: &[u8], frame: &Frame) -> Option<Self> {
+    /// The three bytes behind them tell the scans of a progressive frame apart. Some
+    /// encoders write anything there, and decoders of the frames read here ignore it.
+    fn select(&self, payload: &[u8]) -> Option<Vec<SelectedComponent>> {
         let (&count, selected) = payload.split_first()?;
         let count = usize::from(count);
-        if !(1..=frame.count).contains(&count) {
+        if !(1..=self.components.len()).contains(&count) {
             return None;
         }
-        let selected = selected.as_chunks().0.get(..count)?;
-        let mut components = [ScanComponent::default(); MAX_COMPONENTS];
-        for (entry, &[id, tables]) in components.iter_mut().zip(selected) {
-            let mut declared = frame.components.iter().take(frame.count);
-            let component = declared.find(|component| component.id == id)?;
+        let selected = selected.as_chunks().0.get(..count)?.iter();
+        let components = selected.map(|&[id, tables]| {
             let [dc_table, ac_table] = [tables >> 4, tables & 0x0F].map(usize::from);
-            if dc_table.max(ac_table) >= MAX_TABLES {
-                return None;
-            }
-            let (blocks_across, blocks_down) = if count == 1 {
-                (1, 1)
-            } else {
-                (component.horizontal, component.vertical)
-            };
-            *entry = ScanComponent {
-                quantizer: component.quantizer,
+            let mut declared = self.components.iter();
+            let component = *declared.find(|component| component.id == id)?;
+            (dc_table.max(ac_table) < MAX_TABLES).then_some(SelectedComponent {
+                component,
                 dc_table,
                 ac_table,
-                blocks_across,
-                blocks_down,
-            };
-        }
-        Some(Self { components, count })
+            })
+        });
+        components.collect()
     }
 
-    /// Of `tables` the one of each component.
-    fn quantizers(
-        &self,
-        tables: &[VerticalQuantizers; MAX_TABLES],
-    ) -> [VerticalQuantizers; LEVEL_COMPONENTS] {
-        let mut quantizers = [VerticalQuantizers::default(); LEVEL_COMPONENTS];
-        for (quantizer, component) in quantizers.iter_mut().zip(&self.components[..self.count]) {
-            *quantizer = tables[component.quantizer];
-        }
-        quantizers
-    }
-
-    /// How far from zero the DC values of each component can lie when they were
-    /// divided by their entry of `tables`. Source: T.81 §A.3.3.
-    fn dc_limits(&self, tables: &[VerticalQuantizers; MAX_TABLES], precision: u8) -> DcLimits {
+    /// How far from zero a DC value can lie that was divided by `quantizer`. Source: T.81
+    /// §A.3.3.
+    fn dc_limit(&self, quantizer: i32) -> i32 {
         // Eight times half of what a sample can be.
-        let furthest = 8 << (precision - 1);
-        let mut limits = NO_DC_LIMITS;
-        for (limit, component) in limits.iter_mut().zip(&self.components[..self.count]) {
-            let quantizer = i32::from(tables[component.quantizer][0]);
-            if quantizer > 0 {
-                *limit = (furthest + DC_SLACK + quantizer / 2) / quantizer;
-            }
-        }
-        limits
-    }
-}
-
-/// How the frame's samples divide into minimum coded units.
-#[derive(Clone, Copy, Debug)]
-struct McuGeometry {
-    per_row: u32,
-    total: u32,
-    /// Pixel columns and rows one MCU spans.
-    width: u32,
-    height: u32,
-}
-
-impl McuGeometry {
-    /// Source: T.81 §A.2.
-    fn new(frame: &Frame, scan: &ScanHeader) -> Self {
-        // A scan of one component is a grid of its blocks.
-        let blocks = if scan.count == 1 {
-            [1, 1]
+        let furthest = 8 << (self.precision - 1);
+        if quantizer > 0 {
+            (furthest + DC_SLACK + quantizer / 2) / quantizer
         } else {
-            frame.max_sampling()
-        };
-        let [width, height] = blocks.map(|blocks| BLOCK_SAMPLES * u32::from(blocks));
-        let per_row = frame.width.div_ceil(width);
-        Self {
-            per_row,
-            total: per_row * frame.height.div_ceil(height),
-            width,
-            height,
+            i32::MAX
         }
-    }
-}
-
-/// The Huffman tables a frame has declared so far.
-#[derive(Clone, Debug, Default)]
-struct HuffmanTables {
-    dc: [Option<HuffmanTable>; MAX_TABLES],
-    ac: [Option<HuffmanTable>; MAX_TABLES],
-}
-
-impl HuffmanTables {
-    /// Whether every table `scan` uses has been declared. A frame of a video can
-    /// leave them out.
-    fn contain_those_of(&self, scan: &ScanHeader) -> bool {
-        let mut entries = scan.components.iter().take(scan.count);
-        entries.all(|entry| self.dc[entry.dc_table].is_some() && self.ac[entry.ac_table].is_some())
-    }
-
-    /// Takes in a `DHT` payload, which may hold several tables back to back.
-    /// Source: T.81 §B.2.4.2.
-    fn add_from_dht(&mut self, mut payload: &[u8]) -> Option<()> {
-        while let Some((&selector, rest)) = payload.split_first() {
-            let tables = match selector >> 4 {
-                0 => &mut self.dc,
-                1 => &mut self.ac,
-                _ => return None,
-            };
-            let slot = tables.get_mut(usize::from(selector & 0x0F))?;
-            let (counts, rest) = rest.split_first_chunk()?;
-            let symbols = counts.iter().copied().map(usize::from).sum();
-            let (symbols, rest) = rest.split_at_checked(symbols)?;
-            *slot = Some(HuffmanTable::build(counts, symbols)?);
-            payload = rest;
-        }
-        Some(())
     }
 }
 
@@ -1703,13 +1626,12 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     /// of bytes.
     fn read_block(
         &mut self,
-        dc_table: &HuffmanTable,
-        ac_table: &HuffmanTable,
+        component: &ScanComponent,
         dc_value: &mut i32,
         mut each: impl FnMut(usize, i32),
     ) -> Option<()> {
         // A category, then that many bits of difference. Source: T.81 §F.2.2.1.
-        let category = self.read_symbol(dc_table)?;
+        let category = self.read_symbol(&component.dc_table)?;
         if category > MAX_DC_CATEGORY {
             return None;
         }
@@ -1721,7 +1643,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         // Source: T.81 §F.2.2.2.
         let mut coefficient = 1;
         while coefficient < BLOCK_COEFFICIENTS {
-            let symbol = self.read_symbol(ac_table)?;
+            let symbol = self.read_symbol(&component.ac_table)?;
             match (symbol >> 4, symbol & 0x0F) {
                 // Sixteen zeroes, which still have to fit the block.
                 (15, 0) => coefficient += 16,
@@ -1763,9 +1685,7 @@ fn decode_scan<R: Read + Seek>(
 ) -> Result<ScanOutcome, MediumError> {
     bytes.restart_blank_search();
     let mut decoder = McuDecoder::new(bytes, header, &from);
-    if anomalies == AnomalyPolicy::Stop {
-        decoder.dc_limits = header.dc_limits;
-    }
+    decoder.has_dc_limits = anomalies == AnomalyPolicy::Stop;
     // The last MCU boundary reached, where a later decode may go on, and the last one
     // before the first blank sector.
     let (mut last, mut last_before_blank) = (None, None);
@@ -1807,19 +1727,12 @@ fn decode_scan<R: Read + Seek>(
     Ok(header.outcome(stop, mcus_decoded, last_mcu_end, end))
 }
 
-/// Which block of an MCU one is: of which component, and which of those.
-#[derive(Clone, Copy)]
-struct BlockIndex {
-    component: usize,
-    block: u16,
-}
-
 /// Decodes the MCUs of a scan one after the other.
 struct McuDecoder<'a, 'b, R> {
     header: &'a JpegHeader,
     reader: BitReader<'a, 'b, R>,
-    /// How far from zero a DC value may lie.
-    dc_limits: DcLimits,
+    /// Whether an MCU ends the data that is brighter than white or darker than black.
+    has_dc_limits: bool,
     dc_values: DcValues,
     mcu_index: u32,
     next_restart: u8,
@@ -1835,7 +1748,7 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         Self {
             header,
             reader: BitReader::new(bytes, from),
-            dc_limits: NO_DC_LIMITS,
+            has_dc_limits: false,
             dc_values: from.dc_values,
             mcu_index: from.mcu_index,
             next_restart: from.next_restart,
@@ -1857,31 +1770,34 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
     /// Decodes the blocks of an MCU, and tells `each` what they say; `None` when the
     /// data is not one, or one of its DC values lies further from zero than it may.
     #[inline]
-    fn decode_blocks(
-        &mut self,
-        mut each: impl FnMut(BlockIndex, &VerticalCoefficients),
-    ) -> Option<DcSums> {
-        let JpegHeader { scan, tables, .. } = self.header;
+    fn decode_blocks(&mut self, mut each: impl FnMut(&Block<'_>)) -> Option<DcSums> {
         let mut dc_sums: DcSums = [0; MAX_COMPONENTS];
-        let components = scan.components[..scan.count].iter().zip(self.dc_limits);
-        let components = components.zip(&mut self.dc_values).zip(&mut dc_sums);
-        for (component, (((entry, limit), dc_value), dc_sum)) in components.enumerate() {
-            let dc_table = tables.dc[entry.dc_table].as_ref()?;
-            let ac_table = tables.ac[entry.ac_table].as_ref()?;
-            for block in 0..entry.block_count() {
-                let mut coefficients = VerticalCoefficients::default();
-                let reader = &mut self.reader;
-                reader.read_block(dc_table, ac_table, dc_value, |coefficient, value| {
-                    if let Some(vertical) = coefficients.get_mut(VERTICAL_INDEX[coefficient]) {
-                        *vertical = value;
+        let values = self.dc_values.iter_mut().zip(&mut dc_sums);
+        for (component_index, (component, (dc_value, dc_sum))) in
+            self.header.components.iter().zip(values).enumerate()
+        {
+            for row in 0..component.blocks_down {
+                for column in 0..component.blocks_across {
+                    let mut coefficients = VerticalCoefficients::default();
+                    let reader = &mut self.reader;
+                    reader.read_block(component, dc_value, |coefficient, value| {
+                        if let Some(vertical) = coefficients.get_mut(VERTICAL_INDEX[coefficient]) {
+                            *vertical = value;
+                        }
+                    })?;
+                    if self.has_dc_limits && dc_value.saturating_abs() > component.dc_limit {
+                        return None;
                     }
-                })?;
-                if dc_value.saturating_abs() > limit {
-                    return None;
+                    coefficients[0] = *dc_value;
+                    *dc_sum = dc_sum.wrapping_add(*dc_value);
+                    each(&Block {
+                        component,
+                        component_index,
+                        column,
+                        row,
+                        coefficients,
+                    });
                 }
-                coefficients[0] = *dc_value;
-                each(BlockIndex { component, block }, &coefficients);
-                *dc_sum = dc_sum.wrapping_add(*dc_value);
             }
         }
         Some(dc_sums)
@@ -1889,10 +1805,7 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
 
     /// The same, with the position behind it. Fails when the medium cannot be read.
     #[inline]
-    fn next_mcu(
-        &mut self,
-        each: impl FnMut(BlockIndex, &VerticalCoefficients),
-    ) -> Result<Option<DcSums>, MediumError> {
+    fn next_mcu(&mut self, each: impl FnMut(&Block<'_>)) -> Result<Option<DcSums>, MediumError> {
         let dc_sums = self.decode_blocks(each);
         if dc_sums.is_some() {
             self.reader.return_whole_bytes();
@@ -1908,16 +1821,15 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         &mut self,
         anomalies: AnomalyPolicy,
     ) -> Result<Option<DecodedMcu>, MediumError> {
-        let header = self.header;
         let (mut dc_ranges, mut edge_rows) = (EMPTY_DC_RANGES, EdgeRows::default());
         let dc_sums = match anomalies {
-            AnomalyPolicy::Tolerate => self.next_mcu(|_, _| {}),
-            AnomalyPolicy::Stop => self.next_mcu(|block, coefficients| {
-                if let Some((least, most)) = dc_ranges.get_mut(block.component) {
-                    *least = (*least).min(coefficients[0]);
-                    *most = (*most).max(coefficients[0]);
+            AnomalyPolicy::Tolerate => self.next_mcu(|_| {}),
+            AnomalyPolicy::Stop => self.next_mcu(|block| {
+                if let Some((least, most)) = dc_ranges.get_mut(block.component_index) {
+                    *least = (*least).min(block.coefficients[0]);
+                    *most = (*most).max(block.coefficients[0]);
                 }
-                header.add_to_edge_rows(&mut edge_rows, block, coefficients);
+                edge_rows.add(block);
             }),
         }?;
         Ok(dc_sums.map(|dc_sums| {
@@ -1985,7 +1897,7 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         let mut decoder = McuDecoder::new(self.reader.bytes, self.header, last);
         let mut end = None;
         for _ in 0..MOST {
-            if decoder.next_mcu(|_, _| {})?.is_none() {
+            if decoder.next_mcu(|_| {})?.is_none() {
                 break;
             }
             end = Some(decoder.reader.bytes.position());
@@ -1996,8 +1908,7 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
     /// Decodes what lies at the position of a decoder that was let in there, up to where
     /// it is of this coding no longer.
     fn decode_stretch(&mut self, each: &mut impl FnMut(WalkEvent, u64)) -> Result<(), MediumError> {
-        let header = self.header;
-        let interval = u32::from(header.restart_interval);
+        let interval = u32::from(self.header.restart_interval);
         let mut at = self.reader.bytes.position();
         each(WalkEvent::Entered, at);
         self.dc_values = DcValues::default();
@@ -2006,9 +1917,7 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         let (mut since_restart, mut next_restart) = (0, None);
         loop {
             let mut top_row = UnscaledTopRow::default();
-            let dc_sums = self.next_mcu(|block, coefficients| {
-                header.add_to_top_row(&mut top_row, block, coefficients);
-            })?;
+            let dc_sums = self.next_mcu(|block| top_row.add(block))?;
             if let Some(dc_sums) = dc_sums.filter(|_| interval == 0 || since_restart < interval) {
                 since_restart += 1;
                 at = self.reader.bytes.position();
@@ -2047,29 +1956,13 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
 /// Which of `VERTICAL_COEFFICIENTS` each coefficient of a block is, and more than
 /// there are for all others.
 const VERTICAL_INDEX: [usize; BLOCK_COEFFICIENTS] = {
-    let mut places = [VERTICAL_COEFFICIENTS.len(); BLOCK_COEFFICIENTS];
-    let mut place = 0;
-    while place < VERTICAL_COEFFICIENTS.len() {
-        places[VERTICAL_COEFFICIENTS[place]] = place;
-        place += 1;
+    let mut indices = [VERTICAL_COEFFICIENTS.len(); BLOCK_COEFFICIENTS];
+    let mut index = 0;
+    while index < VERTICAL_COEFFICIENTS.len() {
+        indices[VERTICAL_COEFFICIENTS[index]] = index;
+        index += 1;
     }
-    places
-};
-
-/// What `ROW_WEIGHTS` become with the usual quantizers, without the DC
-/// coefficient.
-const TYPICAL_ROW_WEIGHTS: [RowWeights; TYPICAL_QUANTIZER_RATIOS.len()] = {
-    let mut shares = TYPICAL_QUANTIZER_RATIOS;
-    let mut shape = 0;
-    while shape < shares.len() {
-        let mut place = 0;
-        while place < ROW_WEIGHTS.len() {
-            shares[shape][place] *= ROW_WEIGHTS[place];
-            place += 1;
-        }
-        shape += 1;
-    }
-    shares
+    indices
 };
 
 #[cfg(test)]
