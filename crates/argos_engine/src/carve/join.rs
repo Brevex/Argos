@@ -40,7 +40,7 @@ use super::raster::Raster;
 use super::runs::{DecodableRuns, ExpectedMcus, Proposal};
 use super::{
     BLOCK_BYTES, BrokenImage, ClusterGrid, ClusterGrids, Cost, ExtentReader, MAX_FRAGMENTS,
-    SECTOR_BYTES, Scratch, Verdict, jpeg, raster, to_f32, to_usize,
+    Scratch, Verdict, bytes_to_next_sector, jpeg, raster, to_f32, to_usize,
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 
@@ -1707,7 +1707,7 @@ impl Continuation {
 
     /// The first byte of these extents that a sector of the medium begins with.
     fn sector_start(&self) -> u64 {
-        self.split_mcu_bytes() + self.offset.wrapping_neg() % SECTOR_BYTES as u64
+        self.split_mcu_bytes() + bytes_to_next_sector(self.offset)
     }
 
     /// Where the byte `at` of these extents lies, unless that is in front of the cut.

@@ -25,9 +25,8 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
 use super::compose::{
-    DecodedMcus, DecodedTail, EDGE_SCALE_SQUARED, EDGE_WINDOW_MCUS, MAX_WIDTH_SAMPLES,
-    PieceBoundary, compose, detect_mcus_per_row, find_picture, pieces_backwards,
-    starting_dc_values,
+    DecodableRange, DecodedMcus, DecodedTail, EDGE_SCALE_SQUARED, EDGE_WINDOW_MCUS, LastPiece,
+    MAX_WIDTH_SAMPLES, MediumBytes, PieceBoundary, compose, detect_mcus_per_row, find_picture,
 };
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
 use super::evidence::McuSample;
@@ -460,15 +459,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let is_wanted = !is_stopped();
             is_wanted.then(|| search.read(range)).flatten()
         };
-        let (range, is_end, grids) = (start..end, stray.ends_image, self.grids);
-        grafts.extend(pieces_backwards(
-            self,
-            range,
-            is_end,
-            grids,
-            read,
-            Self::last_of,
-        ));
+        let decodable = DecodableRange {
+            range: start..end,
+            ends_image: stray.ends_image,
+            grids: self.grids,
+        };
+        grafts.extend(decodable.pieces_backwards(self, read, Self::last_of));
         // Behind a header that is whole lies the picture of an image of which it is known
         // where it begins, and why nobody has it.
         let is_of = |front: &Front| {
@@ -579,37 +575,40 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         self.is_image(&own, &bytes).then_some(own)
     }
 
-    /// Where the last piece of `bytes` begins, which lie at `start` of the medium, and that
-    /// piece when it shows enough. When nothing says what the last of them is, it is where
-    /// that begins. `None` when they are no data of an image.
-    fn last_of(&mut self, start: u64, bytes: &[u8], is_end: bool) -> Option<(u64, Option<Graft>)> {
+    /// The last piece of `data`, with which an image ends when it says so. It is kept when it
+    /// shows enough. When nothing says what the last of the data is, it is where that begins.
+    /// `None` when it is no data of an image.
+    fn last_of(&mut self, data: MediumBytes<'_>, ends_image: bool) -> Option<LastPiece<Graft>> {
         let any = self.lenders.first()?.header(self.scratch)?;
-        let mut enter = |at| DecodedTail::decode(&any, start, bytes, at, is_end, self.scratch);
+        let mut enter = |at| DecodedTail::decode(&any, data, at, ends_image, self.scratch);
         let mut entered = enter(0)?;
         if let Some(more @ 1..) = entered.mcus.len().checked_sub(MAX_UNITS) {
             entered = enter(entered.offset_of_mcu(more))?;
         }
-        let begin = |index: usize| start + entered.offset_of_mcu(index) as u64;
+        let nothing_from = |index: usize| LastPiece {
+            start: entered.mcu_on_medium(index),
+            piece: None,
+        };
         let Some(seen) = self.seen(&entered) else {
             let asked = entered.mcus.len().min(MAX_WIDTH_SAMPLES);
-            return Some((begin(entered.mcus.len() - asked), None));
+            return Some(nothing_from(entered.mcus.len() - asked));
         };
         if seen.units.end < entered.mcus.len() {
-            return Some((begin(seen.units.end), None));
+            return Some(nothing_from(seen.units.end));
         }
-        let begins = begin(seen.units.start);
-        let piece = self.piece(entered, &seen, is_end);
-        Some(piece.unwrap_or((begins, None)))
+        let nothing = nothing_from(seen.units.start);
+        let piece = self.piece(entered, &seen, ends_image);
+        Some(piece.unwrap_or(nothing))
     }
 
-    /// Where the piece begins that the last units of `entered` are by what was `seen` in
-    /// them, and it when it shows enough.
+    /// The piece that the last units of `entered` are by what was `seen` in them. It is kept when
+    /// it shows enough.
     fn piece(
         &mut self,
         mut entered: DecodedTail<'_>,
         seen: &Seen,
         is_end: bool,
-    ) -> Option<(u64, Option<Graft>)> {
+    ) -> Option<LastPiece<Graft>> {
         /// Units by which the place that the rows say is off from where the piece begins.
         const NEAR: usize = 2 * EDGE_WINDOW_MCUS;
 
@@ -625,15 +624,18 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         } = &drawn;
         let borders = PieceBoundary::find_all(photograph, &entered, raster, *end)?;
         let header = photograph.header();
-        let (begins, mut piece) =
-            PieceBoundary::decode_piece(&borders, header, &entered, is_end, self.scratch)?;
+        let (start, mut piece) =
+            PieceBoundary::decode_piece(&borders, header, &entered, self.scratch)?;
         // A plain bar goes on in rows of any width, and shows nothing.
         let across = seen.across;
         let is_one = detect_mcus_per_row(&piece.mcus.samples, across + 1) == Some(across);
         let graft = is_one
             .then(|| self.graft(&drawn, &mut piece, is_end))
             .flatten();
-        Some((begins, graft))
+        Some(LastPiece {
+            start,
+            piece: graft,
+        })
     }
 
     /// The bytes of the medium in `range`.
@@ -706,7 +708,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             header = lender.header(self.scratch)?;
             entered.decode_again(&header, self.scratch)?;
         }
-        let values = starting_dc_values(&header, &mut entered.mcus)?;
+        let values = entered.mcus.centered_dc_values(&header)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
             to_usize(entered.mcus.start_position().mcu_index())
@@ -754,7 +756,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let is_wide = |lender: &Lender| to_usize(lender.across()) == seen.across;
         let near = self.lenders.iter();
         let mut near: Vec<&Lender> = near.filter(|lender| lender.unit == seen.unit).collect();
-        near.sort_by_key(|lender| (!is_wide(lender), lender.away(entered.start)));
+        near.sort_by_key(|lender| (!is_wide(lender), lender.away(entered.data.start)));
         let mut different: Vec<&Lender> = Vec::with_capacity(MOST + 1);
         for lender in near {
             let is_tried = different.len() < MOST || lender.origin == Origin::Typical;
@@ -784,7 +786,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     fn graft(&mut self, drawn: &Drawn, piece: &mut DecodedTail<'_>, is_end: bool) -> Option<Graft> {
         let header = drawn.photograph.header();
         let across = drawn.photograph.mcus_per_row();
-        let mut values = starting_dc_values(header, &mut piece.mcus)?;
+        let mut values = piece.mcus.centered_dc_values(header)?;
         let units = piece.mcus.len();
         let mut firsts = first_units(header, piece.mcus.start_position().mcu_index(), across);
         let first = if is_end {
@@ -804,7 +806,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         if first == 0 {
             piece.mcus.drop_first(1);
             first = 1;
-            values = starting_dc_values(header, &mut piece.mcus)?;
+            values = piece.mcus.centered_dc_values(header)?;
         }
 
         let (_, rows) = header.mcu_size();
@@ -816,13 +818,9 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         if !is_worth_a_file(width, own) {
             return None;
         }
-        let (at, skipped_bits) = piece.first_byte()?;
-        let bytes = piece.bytes.get(at..)?;
+        let (own, skipped_bits) = piece.own_data()?;
         let graft = Graft {
-            range: ByteRange::new(
-                ByteOffset::new(piece.start_on_medium()?),
-                bytes.len() as u64,
-            ),
+            range: own.range(),
             lent: DonatedHeader {
                 bytes: drawn.lender.sized(width, height)?,
                 donor: match drawn.lender.origin {
@@ -839,7 +837,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             dimensions: (width, height),
             is_own: false,
         };
-        self.is_image(&graft, bytes).then_some(graft)
+        self.is_image(&graft, own.bytes).then_some(graft)
     }
 
     /// Whether the file of `graft`, whose data `bytes` are, is an image.

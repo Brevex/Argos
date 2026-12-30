@@ -27,8 +27,8 @@ use std::io::{Read, Seek};
 use std::ops::Range;
 
 use super::compose::{
-    Composed, DecodedMcus, DecodedTail, EDGE_WINDOW_MCUS, PieceBoundary, compose,
-    continuation_evidence, find_picture, pieces_backwards, starting_dc_values,
+    Composed, DecodableRange, DecodedMcus, DecodedTail, EDGE_WINDOW_MCUS, LastPiece, MediumBytes,
+    PieceBoundary, compose, continuation_evidence, find_picture, start_of_picture_with,
 };
 use super::entropy::{DcValues, Level};
 use super::evidence::{
@@ -376,7 +376,13 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         let mut extents = extents.to_vec();
         let mut bytes = self.read(&extents)?;
         self.cost.add_path_decode(bytes.len() as u64);
-        let mut units = DecodedMcus::decode(&bytes, header, first, start.get(), self.scratch)?;
+        let mut units = {
+            let data = MediumBytes {
+                start: start.get(),
+                bytes: &bytes,
+            };
+            DecodedMcus::decode(data, header, first, self.scratch)?
+        };
         let across = self.photograph.mcus_per_row();
         if units.len() < MIN_ROWS * across {
             bytes.truncate(usize::try_from(first.byte_offset()).ok()?);
@@ -509,7 +515,11 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         let sectors = bytes.as_chunks().0;
         let blank = sectors.iter().rposition(is_blank::<SECTOR_BYTES>);
         let written = blank.map_or(0, |last| (last + 1) * SECTOR_BYTES);
-        let mut back = self.decode_tail(&head.gap, start, &bytes, written, true)?;
+        let data = MediumBytes {
+            start,
+            bytes: &bytes,
+        };
+        let mut back = self.decode_tail(&head.gap, data, written)?;
         let shown = views
             .iter()
             .filter_map(|guide| Some((self.match_as_last(guide, &back.mcus.samples)?, guide)));
@@ -520,7 +530,7 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         }
         let values = self.fit_dc_values(&mut back.mcus, shown.level_shift)?;
         let at = self.find_own_start(head, &back, values, &shown)?;
-        let mut back = self.decode_tail(&head.gap, start, &bytes, at, true)?;
+        let mut back = self.decode_tail(&head.gap, data, at)?;
         let off = self.match_as_last(guide, &back.mcus.samples)?.level_shift;
         let values = self.fit_dc_values(&mut back.mcus, off)?;
         let end = self.accept_end(&head.gap, back, values, shown.evidence)?;
@@ -597,22 +607,19 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         guide.match_from_end(looks, first)
     }
 
-    /// The last units of `bytes`, which lie at `start` of the medium and end with an
-    /// image when they say `is_end`: those behind the byte `at`, and no more than can be
-    /// the photograph's.
+    /// The last MCUs of `data`, with which an image ends: those behind the byte `at`, and no
+    /// more than can be the photograph's.
     fn decode_tail<'b>(
         &mut self,
         front: &GapStart,
-        start: u64,
-        bytes: &'b [u8],
+        data: MediumBytes<'b>,
         at: usize,
-        is_end: bool,
     ) -> Option<DecodedTail<'b>> {
         let header = self.photograph.header();
-        let mut entered = DecodedTail::decode(header, start, bytes, at, is_end, self.scratch)?;
-        let units = &mut entered.mcus;
-        units.drop_first(units.len().saturating_sub(self.max_end_mcus(front)));
-        Some(entered)
+        let mut tail = DecodedTail::decode(header, data, at, true, self.scratch)?;
+        let too_many = (tail.mcus.len()).saturating_sub(self.max_end_mcus(front));
+        tail.mcus.drop_first(too_many);
+        Some(tail)
     }
 
     /// The end of the photograph that `back` is when its first unit goes on from
@@ -642,10 +649,10 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             return None;
         }
 
-        let (range, bytes, skipped_bits) = own_bytes(&back)?;
+        let (own, skipped_bits) = back.own_data()?;
         Some(PlacedPart {
-            range,
-            bytes,
+            range: own.range(),
+            bytes: own.bytes.to_vec(),
             end: back.end_on_medium(),
             mcus: back.mcus,
             first_mcu: first,
@@ -670,36 +677,8 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             let is_near = off.iter().all(|off| off.abs() <= MOST_OFF);
             return is_near.then(DcValues::default);
         }
-        let (unfit, room) = header.dc_shift_range(&units.dc_ranges)?;
-        units.drop_first(unfit);
-        let mut values = units.start_position().dc_values();
-        let raised = self.dc_values_of_shift(off);
-        for ((value, raised), (least, most)) in values.iter_mut().zip(raised).zip(room) {
-            *value = value.wrapping_add(raised.clamp(least, most));
-        }
-        Some(values)
-    }
-
-    /// The DC values that raise the levels of what goes on from them by `off`.
-    fn dc_values_of_shift(&self, off: Level) -> DcValues {
-        let mut values = DcValues::default();
-        for (component, step) in self
-            .photograph
-            .header()
-            .level_per_dc_step()
-            .into_iter()
-            .enumerate()
-        {
-            if step > 0.0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "a few thousand steps at the most"
-                )]
-                let value = (off[component] / step).round() as i32;
-                values[component] = value;
-            }
-        }
-        values
+        let limits = units.drop_unfit(header)?;
+        Some(units.shifted_dc_values(header.dc_values_of_shift(off), limits))
     }
 
     /// Whether the photograph can end with `end`. Their pixels can say that they are not of
@@ -1145,14 +1124,15 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             return Vec::new();
         }
         let Range { start, end } = stray.range.into();
-        let mut pieces = pieces_backwards(
-            self,
-            start.max(head.gap.data_end)..end.min(until),
-            stray.ends_image && end <= until,
-            self.photograph.grids(),
-            Self::read_range,
-            |search, start, bytes, is_end| search.last_piece_in(head, start, bytes, is_end),
-        );
+        let decodable = DecodableRange {
+            range: start.max(head.gap.data_end)..end.min(until),
+            ends_image: stray.ends_image && end <= until,
+            grids: self.photograph.grids(),
+        };
+        let last_piece = |search: &mut Self, data: MediumBytes<'_>, ends_image| {
+            search.last_piece_in(head, data, ends_image)
+        };
+        let mut pieces = decodable.pieces_backwards(self, Self::read_range, last_piece);
         pieces.reverse();
         pieces
     }
@@ -1164,34 +1144,35 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         self.read(&[ByteRange::new(ByteOffset::new(range.start), length)])
     }
 
-    /// Where the last piece in `bytes` begins, which lie at `start` of the medium and end with
-    /// an image when they say `is_end`, and that piece. `None` when none of them is of a
-    /// picture as wide.
+    /// The last piece in `data`, with which an image ends when it says so. `None` when none of
+    /// that is of a picture as wide.
     fn last_piece_in(
         &mut self,
         head: &KnownParts,
-        start: u64,
-        bytes: &[u8],
-        is_end: bool,
-    ) -> Option<(u64, Option<UnplacedPiece>)> {
+        data: MediumBytes<'_>,
+        ends_image: bool,
+    ) -> Option<LastPiece<UnplacedPiece>> {
         let header = self.photograph.header();
-        let back = DecodedTail::decode(header, start, bytes, 0, is_end, self.scratch)?;
+        let back = DecodedTail::decode(header, data, 0, ends_image, self.scratch)?;
         let across = self.photograph.mcus_per_row();
         let too_many = back.mcus.len().saturating_sub(self.max_end_mcus(&head.gap));
         let (shown, _) = find_picture(&back.mcus.samples[too_many..], across);
         if shown.is_empty() {
             return None;
         }
-        let begin_of = |unit: usize| start + back.offset_of_mcu(too_many + unit) as u64;
+        let nothing_from = |mcu: usize| LastPiece {
+            start: back.mcu_on_medium(too_many + mcu),
+            piece: None,
+        };
         if too_many + shown.end < back.mcus.len() {
-            return Some((begin_of(shown.end), None));
+            return Some(nothing_from(shown.end));
         }
         if shown.len() < MIN_ROWS * across {
-            return Some((begin_of(shown.start), None));
+            return Some(nothing_from(shown.start));
         }
         let first = shown.start.saturating_sub(2 * EDGE_WINDOW_MCUS);
-        let piece = self.cut_out_piece(head, &back, too_many + first, is_end);
-        Some(piece.unwrap_or((begin_of(first), None)))
+        let piece = self.cut_out_piece(head, &back, too_many + first, ends_image);
+        Some(piece.unwrap_or(nothing_from(first)))
     }
 
     /// The same of `back`, whose last units are the piece, none in front of the `first`.
@@ -1200,14 +1181,14 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         head: &KnownParts,
         back: &DecodedTail<'_>,
         first: usize,
-        is_end: bool,
-    ) -> Option<(u64, Option<UnplacedPiece>)> {
+        ends_image: bool,
+    ) -> Option<LastPiece<UnplacedPiece>> {
         let photograph = self.photograph;
         let (header, across) = (photograph.header(), photograph.mcus_per_row());
         let mut fit = back.clone();
         fit.mcus.drop_first(first);
         let shown = fit.mcus.len();
-        let values = starting_dc_values(header, &mut fit.mcus)?;
+        let values = fit.mcus.centered_dc_values(header)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
             to_usize(fit.mcus.start_position().mcu_index())
@@ -1221,32 +1202,34 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         if let Some(last) = borders.iter().rposition(is_silent) {
             borders.drain(..last);
         }
-        let (begins, mut piece) =
-            PieceBoundary::decode_piece(&borders, header, &fit, is_end, self.scratch)?;
+        let (start, mut piece) = PieceBoundary::decode_piece(&borders, header, &fit, self.scratch)?;
         // A picture that goes on and has more contrast than there is between black and white
         // is another photograph's, written with finer steps.
         if fit.mcus.len() < shown
-            && let Some(begins) = PieceBoundary::picture_start(photograph, back, piece.mcus.len())
+            && let Some(start) = start_of_picture_with(photograph, back, piece.mcus.len())
         {
-            return Some((begins, None));
+            return Some(LastPiece { start, piece: None });
         }
-        starting_dc_values(header, &mut piece.mcus)?;
+        piece.mcus.centered_dc_values(header)?;
         if piece.mcus.len() < MIN_ROWS * across {
-            return Some((begins, None));
+            return Some(LastPiece { start, piece: None });
         }
-        let (range, bytes, skipped_bits) = own_bytes(&piece)?;
+        let (own, skipped_bits) = piece.own_data()?;
         let piece = UnplacedPiece {
-            range,
-            bytes,
+            range: own.range(),
+            bytes: own.bytes.to_vec(),
             end: piece.end_on_medium(),
             skipped_bits,
-            ends_image: is_end,
+            ends_image,
             window_levels: window_levels(&piece.mcus.samples),
             column_scores: drawn.column_scores(piece.mcus.len(), end),
             bytes_per_mcu: piece.mcus.bytes_per_mcu_at_start(across)?,
             mcus: piece.mcus,
         };
-        Some((begins, Some(piece)))
+        Some(LastPiece {
+            start,
+            piece: Some(piece),
+        })
     }
 
     /// Where in the picture `run` can lie, in front of unit `last`, by what the `guide` says,
@@ -1701,19 +1684,6 @@ impl ThumbnailAlignment {
 /// Two levels added up.
 fn add_levels(one: Level, other: Level) -> Level {
     std::array::from_fn(|component| one[component] + other[component])
-}
-
-/// The bytes from the first unit of `back` on: where they lie on the medium, themselves, and
-/// how many bits of the first are another unit's.
-fn own_bytes(back: &DecodedTail<'_>) -> Option<(ByteRange, Vec<u8>, u8)> {
-    let (at, skipped_bits) = back.first_byte()?;
-    let bytes = back.bytes.get(at..)?.to_vec();
-    let start = ByteOffset::new(back.start + at as u64);
-    Some((
-        ByteRange::new(start, bytes.len() as u64),
-        bytes,
-        skipped_bits,
-    ))
 }
 
 /// How likely it is that so many `bytes` are gone with `units` when what lies on both sides of

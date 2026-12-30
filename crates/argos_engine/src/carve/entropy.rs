@@ -333,6 +333,22 @@ impl JpegHeader {
         self.level_of(|component| f32::from(component.quantizers[0]) / DC_SCALE)
     }
 
+    pub(super) fn dc_values_of_shift(&self, level_shift: Level) -> DcValues {
+        let mut values = DcValues::default();
+        let steps = level_shift.into_iter().zip(self.level_per_dc_step());
+        for (value, (shift, step)) in values.iter_mut().zip(steps) {
+            if step > 0.0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a few thousand steps at the most"
+                )]
+                let steps = (shift / step).round() as i32;
+                *value = steps;
+            }
+        }
+        values
+    }
+
     #[must_use]
     pub fn vertical_scale(&self) -> Level {
         self.level_of(|component| f32::from(component.quantizers[1]))

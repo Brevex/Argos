@@ -784,6 +784,10 @@ impl<R: Read + Seek> Seek for ExtentReader<'_, R> {
     }
 }
 
+fn bytes_to_next_sector(offset: u64) -> u64 {
+    offset.wrapping_neg() % SECTOR_BYTES as u64
+}
+
 fn median(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
