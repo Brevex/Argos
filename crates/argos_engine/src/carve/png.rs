@@ -77,6 +77,219 @@ pub fn validate<R: Read + Seek>(
     })
 }
 
+/// Goes through the chunks after `IHDR` up to a whole `IEND`, and returns where
+/// the first begins that is not whole. `bytes` then stands where that shows.
+fn find_broken_chunk<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+    payload: &mut Vec<u8>,
+    inflater: &mut Inflater<'_>,
+) -> Result<Option<u64>, MediumError> {
+    let mut last_idat_end = None;
+    loop {
+        let start = bytes.position();
+        let Some(chunk) = read_chunk_header(bytes)? else {
+            return Ok(Some(start));
+        };
+        // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
+        if chunk.kind == IDAT && last_idat_end.is_some_and(|end| end != start) {
+            return Ok(Some(start));
+        }
+        if !read_chunk_data(bytes, &chunk, payload, inflater)? {
+            return Ok(Some(start));
+        }
+        match chunk.kind {
+            IDAT => last_idat_end = Some(bytes.position()),
+            IEND => return Ok((!inflater.is_finished).then_some(start)),
+            _ => {}
+        }
+    }
+}
+
+/// Reads the data of `chunk` and its checksum, and inflates that of an `IDAT`.
+/// `false` when it is not whole, and `bytes` then stands where that shows.
+fn read_chunk_data<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+    chunk: &ChunkHeader,
+    payload: &mut Vec<u8>,
+    inflater: &mut Inflater<'_>,
+) -> Result<bool, MediumError> {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&chunk.kind);
+    let mut remaining = chunk.length as usize;
+    while remaining > 0 {
+        let start = bytes.position();
+        let take = remaining.min(STEP_BYTES);
+        payload.clear();
+        if !bytes.read_into(payload, take)? {
+            return Ok(false);
+        }
+        crc.update(payload);
+        if chunk.kind == IDAT
+            && let Err(consumed) = inflater.feed(payload)
+        {
+            bytes.move_to(start + consumed as u64);
+            return Ok(false);
+        }
+        remaining -= take;
+    }
+    check_crc(bytes, crc)
+}
+
+/// Reads the stored chunk CRC and compares it to the computed one.
+fn check_crc<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+    crc: crc32fast::Hasher,
+) -> Result<bool, MediumError> {
+    let stored = bytes.read_array()?.map(u32::from_be_bytes);
+    Ok(stored == Some(crc.finalize()))
+}
+
+/// A chunk's length and type, as read from the stream.
+struct ChunkHeader {
+    length: u32,
+    kind: [u8; 4],
+}
+
+/// Reads the header of a chunk. `None` when it is none that the format allows.
+fn read_chunk_header<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+) -> Result<Option<ChunkHeader>, MediumError> {
+    let (Some(length), Some(kind)) = (bytes.read_array()?, bytes.read_array::<4>()?) else {
+        return Ok(None);
+    };
+    let length = u32::from_be_bytes(length);
+    let is_legal = length <= MAX_CHUNK_BYTES
+        && kind.iter().all(u8::is_ascii_alphabetic)
+        && (kind != IEND || length == 0);
+    Ok(is_legal.then_some(ChunkHeader { length, kind }))
+}
+
+/// Inflates the data of the `IDAT` chunks, one after the other, and drops the
+/// output.
+struct Inflater<'a> {
+    state: Box<InflateState>,
+    output: &'a mut Vec<u8>,
+    max_output_bytes: u64,
+    output_bytes: u64,
+    is_finished: bool,
+}
+
+impl<'a> Inflater<'a> {
+    fn new(output: &'a mut Vec<u8>, max_output_bytes: u64) -> Self {
+        output.resize(STEP_BYTES, 0);
+        Self {
+            state: InflateState::new_boxed(DataFormat::Zlib),
+            output,
+            max_output_bytes,
+            output_bytes: 0,
+            is_finished: false,
+        }
+    }
+
+    /// Takes the next `data`. The error is how much of it was good.
+    fn feed(&mut self, data: &[u8]) -> Result<(), usize> {
+        let mut consumed = 0;
+        while !self.is_finished {
+            let input = &data[consumed..];
+            let step = inflate(&mut self.state, input, self.output, MZFlush::None);
+            // One that fails has consumed up to where it noticed.
+            consumed += step.bytes_consumed;
+            self.output_bytes += step.bytes_written as u64;
+            if self.output_bytes > self.max_output_bytes {
+                return Err(consumed);
+            }
+            match step.status {
+                Ok(MZStatus::StreamEnd) => self.is_finished = true,
+                // With all of it taken in there can be more to come out.
+                Ok(_) if step.bytes_consumed + step.bytes_written > 0 => {}
+                Ok(_) | Err(MZError::Buf) if consumed == data.len() => return Ok(()),
+                Ok(_) | Err(_) => return Err(consumed),
+            }
+        }
+        // Nothing follows the stream inside its chunks.
+        if consumed == data.len() {
+            Ok(())
+        } else {
+            Err(consumed)
+        }
+    }
+}
+
+/// Reads the `IHDR` chunk, which must follow the signature. `None` when it is
+/// anything else, declares an image the format does not allow, or does not
+/// match its CRC.
+fn read_ihdr<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<Option<Ihdr>, MediumError> {
+    let Some(ChunkHeader {
+        kind: IHDR,
+        length: IHDR_BYTES,
+    }) = read_chunk_header(bytes)?
+    else {
+        return Ok(None);
+    };
+    let Some(payload) = bytes.read_array()? else {
+        return Ok(None);
+    };
+    let Some(ihdr) = Ihdr::parse(payload) else {
+        return Ok(None);
+    };
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&IHDR);
+    crc.update(&payload);
+    Ok(check_crc(bytes, crc)?.then_some(ihdr))
+}
+
+/// Length of the `IHDR` payload. Source: ISO 15948 §11.2.2.
+const IHDR_BYTES: u32 = 13;
+
+/// Colour types. Source: ISO 15948 §11.2.2.
+const GRAYSCALE: u8 = 0;
+const RGB: u8 = 2;
+const PALETTE: u8 = 3;
+const GRAYSCALE_ALPHA: u8 = 4;
+const RGBA: u8 = 6;
+
+/// What the validator needs of an `IHDR`. Source: ISO 15948 §11.2.2.
+struct Ihdr {
+    width: u32,
+    height: u32,
+    bits_per_pixel: u64,
+}
+
+impl Ihdr {
+    fn parse(payload: [u8; IHDR_BYTES as usize]) -> Option<Self> {
+        let [w0, w1, w2, w3, h0, h1, h2, h3, rest @ ..] = payload;
+        let [bit_depth, color_type, compression, filter, interlace] = rest;
+        let width = u32::from_be_bytes([w0, w1, w2, w3]);
+        let height = u32::from_be_bytes([h0, h1, h2, h3]);
+        let (samples_per_pixel, bit_depths): (u64, &[u8]) = match color_type {
+            GRAYSCALE => (1, &[1, 2, 4, 8, 16]),
+            PALETTE => (1, &[1, 2, 4, 8]),
+            GRAYSCALE_ALPHA => (2, &[8, 16]),
+            RGB => (3, &[8, 16]),
+            RGBA => (4, &[8, 16]),
+            _ => return None,
+        };
+        let is_legal = (1..=MAX_DIMENSION).contains(&width)
+            && (1..=MAX_DIMENSION).contains(&height)
+            && bit_depths.contains(&bit_depth)
+            && (compression, filter) == (0, 0)
+            && interlace <= 1;
+        is_legal.then_some(Self {
+            width,
+            height,
+            bits_per_pixel: samples_per_pixel * u64::from(bit_depth),
+        })
+    }
+
+    /// Most bytes that its data is inflated to. Per row there is one filter byte,
+    /// and the bits of the pixels rounded up to bytes. Twice that covers the filter
+    /// bytes that Adam7 adds.
+    fn max_inflated_bytes(&self) -> u64 {
+        let row_bytes = 1 + (u64::from(self.width) * self.bits_per_pixel).div_ceil(8);
+        (2 * u64::from(self.height) * row_bytes).min(MAX_INFLATED_BYTES)
+    }
+}
+
 /// Furthest that the next piece of a PNG is looked for from the one before.
 ///
 /// Every step is a chunk to be summed up, and nothing narrows them down.
@@ -263,29 +476,6 @@ impl<R: Read + Seek, F: Fn() -> bool> PieceSearch<'_, R, F> {
     }
 }
 
-/// Whether an extent list describes each byte at most once. A fragment proposed
-/// behind the header can run on across it, and no allocator gives a file the
-/// same bytes twice (`A-PROVENANCE`).
-fn are_disjoint(extents: &[ByteRange]) -> bool {
-    extents.iter().enumerate().all(|(index, first)| {
-        extents[index + 1..]
-            .iter()
-            .all(|second| !first.overlaps(*second))
-    })
-}
-
-/// Cuts an extent list down to `length` bytes, where the decoder found the end
-/// of the image. The manifest must not claim bytes the file does not contain.
-fn truncate_extents(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
-    let mut remaining = length;
-    let kept = extents.iter().map_while(|extent| {
-        let len = extent.len.min(remaining);
-        remaining -= len;
-        (len > 0).then_some(ByteRange::new(extent.start, len))
-    });
-    kept.collect()
-}
-
 /// The chunk in which a piece of the file ends.
 ///
 /// What lies between that piece and the next moves the rest of the chunk by as
@@ -436,215 +626,25 @@ fn checksum_up_to<R: Read + Seek>(
     }
 }
 
-/// Goes through the chunks after `IHDR` up to a whole `IEND`, and returns where
-/// the first begins that is not whole. `bytes` then stands where that shows.
-fn find_broken_chunk<R: Read + Seek>(
-    bytes: &mut ByteReader<'_, R>,
-    payload: &mut Vec<u8>,
-    inflater: &mut Inflater<'_>,
-) -> Result<Option<u64>, MediumError> {
-    let mut last_idat_end = None;
-    loop {
-        let start = bytes.position();
-        let Some(chunk) = read_chunk_header(bytes)? else {
-            return Ok(Some(start));
-        };
-        // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
-        if chunk.kind == IDAT && last_idat_end.is_some_and(|end| end != start) {
-            return Ok(Some(start));
-        }
-        if !read_chunk_data(bytes, &chunk, payload, inflater)? {
-            return Ok(Some(start));
-        }
-        match chunk.kind {
-            IDAT => last_idat_end = Some(bytes.position()),
-            IEND => return Ok((!inflater.is_finished).then_some(start)),
-            _ => {}
-        }
-    }
+/// Whether an extent list describes each byte at most once. A fragment proposed
+/// behind the header can run on across it, and no allocator gives a file the
+/// same bytes twice (`A-PROVENANCE`).
+fn are_disjoint(extents: &[ByteRange]) -> bool {
+    extents.iter().enumerate().all(|(index, first)| {
+        extents[index + 1..]
+            .iter()
+            .all(|second| !first.overlaps(*second))
+    })
 }
 
-/// Reads the data of `chunk` and its checksum, and inflates that of an `IDAT`.
-/// `false` when it is not whole, and `bytes` then stands where that shows.
-fn read_chunk_data<R: Read + Seek>(
-    bytes: &mut ByteReader<'_, R>,
-    chunk: &ChunkHeader,
-    payload: &mut Vec<u8>,
-    inflater: &mut Inflater<'_>,
-) -> Result<bool, MediumError> {
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&chunk.kind);
-    let mut remaining = chunk.length as usize;
-    while remaining > 0 {
-        let start = bytes.position();
-        let take = remaining.min(STEP_BYTES);
-        payload.clear();
-        if !bytes.read_into(payload, take)? {
-            return Ok(false);
-        }
-        crc.update(payload);
-        if chunk.kind == IDAT
-            && let Err(consumed) = inflater.feed(payload)
-        {
-            bytes.move_to(start + consumed as u64);
-            return Ok(false);
-        }
-        remaining -= take;
-    }
-    check_crc(bytes, crc)
-}
-
-/// A chunk's length and type, as read from the stream.
-struct ChunkHeader {
-    length: u32,
-    kind: [u8; 4],
-}
-
-/// Reads the header of a chunk. `None` when it is none that the format allows.
-fn read_chunk_header<R: Read + Seek>(
-    bytes: &mut ByteReader<'_, R>,
-) -> Result<Option<ChunkHeader>, MediumError> {
-    let (Some(length), Some(kind)) = (bytes.read_array()?, bytes.read_array::<4>()?) else {
-        return Ok(None);
-    };
-    let length = u32::from_be_bytes(length);
-    let is_legal = length <= MAX_CHUNK_BYTES
-        && kind.iter().all(u8::is_ascii_alphabetic)
-        && (kind != IEND || length == 0);
-    Ok(is_legal.then_some(ChunkHeader { length, kind }))
-}
-
-/// Inflates the data of the `IDAT` chunks, one after the other, and drops the
-/// output.
-struct Inflater<'a> {
-    state: Box<InflateState>,
-    output: &'a mut Vec<u8>,
-    max_output_bytes: u64,
-    output_bytes: u64,
-    is_finished: bool,
-}
-
-impl<'a> Inflater<'a> {
-    fn new(output: &'a mut Vec<u8>, max_output_bytes: u64) -> Self {
-        output.resize(STEP_BYTES, 0);
-        Self {
-            state: InflateState::new_boxed(DataFormat::Zlib),
-            output,
-            max_output_bytes,
-            output_bytes: 0,
-            is_finished: false,
-        }
-    }
-
-    /// Takes the next `data`. The error is how much of it was good.
-    fn feed(&mut self, data: &[u8]) -> Result<(), usize> {
-        let mut consumed = 0;
-        while !self.is_finished {
-            let input = &data[consumed..];
-            let step = inflate(&mut self.state, input, self.output, MZFlush::None);
-            // One that fails has consumed up to where it noticed.
-            consumed += step.bytes_consumed;
-            self.output_bytes += step.bytes_written as u64;
-            if self.output_bytes > self.max_output_bytes {
-                return Err(consumed);
-            }
-            match step.status {
-                Ok(MZStatus::StreamEnd) => self.is_finished = true,
-                // With all of it taken in there can be more to come out.
-                Ok(_) if step.bytes_consumed + step.bytes_written > 0 => {}
-                Ok(_) | Err(MZError::Buf) if consumed == data.len() => return Ok(()),
-                Ok(_) | Err(_) => return Err(consumed),
-            }
-        }
-        // Nothing follows the stream inside its chunks.
-        if consumed == data.len() {
-            Ok(())
-        } else {
-            Err(consumed)
-        }
-    }
-}
-
-/// Reads the `IHDR` chunk, which must follow the signature. `None` when it is
-/// anything else, declares an image the format does not allow, or does not
-/// match its CRC.
-fn read_ihdr<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<Option<Ihdr>, MediumError> {
-    let Some(ChunkHeader {
-        kind: IHDR,
-        length: IHDR_BYTES,
-    }) = read_chunk_header(bytes)?
-    else {
-        return Ok(None);
-    };
-    let Some(payload) = bytes.read_array()? else {
-        return Ok(None);
-    };
-    let Some(ihdr) = Ihdr::parse(payload) else {
-        return Ok(None);
-    };
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&IHDR);
-    crc.update(&payload);
-    Ok(check_crc(bytes, crc)?.then_some(ihdr))
-}
-
-/// Reads the stored chunk CRC and compares it to the computed one.
-fn check_crc<R: Read + Seek>(
-    bytes: &mut ByteReader<'_, R>,
-    crc: crc32fast::Hasher,
-) -> Result<bool, MediumError> {
-    let stored = bytes.read_array()?.map(u32::from_be_bytes);
-    Ok(stored == Some(crc.finalize()))
-}
-
-/// Length of the `IHDR` payload. Source: ISO 15948 §11.2.2.
-const IHDR_BYTES: u32 = 13;
-
-/// Colour types. Source: ISO 15948 §11.2.2.
-const GRAYSCALE: u8 = 0;
-const RGB: u8 = 2;
-const PALETTE: u8 = 3;
-const GRAYSCALE_ALPHA: u8 = 4;
-const RGBA: u8 = 6;
-
-/// What the validator needs of an `IHDR`. Source: ISO 15948 §11.2.2.
-struct Ihdr {
-    width: u32,
-    height: u32,
-    bits_per_pixel: u64,
-}
-
-impl Ihdr {
-    fn parse(payload: [u8; IHDR_BYTES as usize]) -> Option<Self> {
-        let [w0, w1, w2, w3, h0, h1, h2, h3, rest @ ..] = payload;
-        let [bit_depth, color_type, compression, filter, interlace] = rest;
-        let width = u32::from_be_bytes([w0, w1, w2, w3]);
-        let height = u32::from_be_bytes([h0, h1, h2, h3]);
-        let (samples_per_pixel, bit_depths): (u64, &[u8]) = match color_type {
-            GRAYSCALE => (1, &[1, 2, 4, 8, 16]),
-            PALETTE => (1, &[1, 2, 4, 8]),
-            GRAYSCALE_ALPHA => (2, &[8, 16]),
-            RGB => (3, &[8, 16]),
-            RGBA => (4, &[8, 16]),
-            _ => return None,
-        };
-        let is_legal = (1..=MAX_DIMENSION).contains(&width)
-            && (1..=MAX_DIMENSION).contains(&height)
-            && bit_depths.contains(&bit_depth)
-            && (compression, filter) == (0, 0)
-            && interlace <= 1;
-        is_legal.then_some(Self {
-            width,
-            height,
-            bits_per_pixel: samples_per_pixel * u64::from(bit_depth),
-        })
-    }
-
-    /// Most bytes that its data is inflated to. Per row there is one filter byte,
-    /// and the bits of the pixels rounded up to bytes. Twice that covers the filter
-    /// bytes that Adam7 adds.
-    fn max_inflated_bytes(&self) -> u64 {
-        let row_bytes = 1 + (u64::from(self.width) * self.bits_per_pixel).div_ceil(8);
-        (2 * u64::from(self.height) * row_bytes).min(MAX_INFLATED_BYTES)
-    }
+/// Cuts an extent list down to `length` bytes, where the decoder found the end
+/// of the image. The manifest must not claim bytes the file does not contain.
+fn truncate_extents(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
+    let mut remaining = length;
+    let kept = extents.iter().map_while(|extent| {
+        let len = extent.len.min(remaining);
+        remaining -= len;
+        (len > 0).then_some(ByteRange::new(extent.start, len))
+    });
+    kept.collect()
 }

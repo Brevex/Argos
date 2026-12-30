@@ -152,6 +152,9 @@ The offsets in the readers are those of these documents.
 | btrfs | btrfs on-disk format documentation, and `include/uapi/linux/btrfs_tree.h` of Linux | the former blocks of its trees. None is written over in place, so each stays until something takes its space |
 | APFS | Apple, Apple File System Reference | the former blocks of its trees, likewise |
 
+Images are described in ITU-T T.81 (JPEG), CIPA DC-008 with TIFF 6.0 (EXIF 2.32),
+CIPA DC-007 (several images in one file) and ISO/IEC 15948, which is RFC 2083 (PNG).
+
 ## What keeps the rules true
 
 | Rule | Held by |
