@@ -69,12 +69,12 @@ impl Disk {
             .filter(|_| node_kind(path) == Some(NodeKind::WholeDisk))
             .and_then(SectorSize::new);
         let info = MediumInfo {
-            geometry: Geometry::new(sector_size, length_bytes(&file)?),
+            geometry: Geometry::new(sector_size, device_size_bytes(&file)?),
             physical_sector: physical.unwrap_or(sector_size),
             // Several USB bridges and every virtual disk leave these two
             // unanswered. A rotational disk has a seek penalty.
-            class: DeviceClass::from_rotational(seek_penalty(&file)),
-            trim: TrimState::from_flag(trim_enabled(&file)),
+            class: DeviceClass::from_rotational(has_seek_penalty(&file)),
+            trim: TrimState::from_flag(is_trim_enabled(&file)),
         };
         Ok(Self {
             file,
@@ -153,9 +153,9 @@ fn open_handle(path: &Path, access: u32, flags: u32) -> io::Result<OwnedHandle> 
 }
 
 /// Total addressable length of the device behind `file`, in bytes.
-fn length_bytes(file: &File) -> io::Result<u64> {
+fn device_size_bytes(file: &File) -> io::Result<u64> {
     let mut reply = [0_u8; size_of::<GET_LENGTH_INFORMATION>()];
-    control(file, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut reply)?;
+    send_ioctl(file, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut reply)?;
     let at = std::mem::offset_of!(GET_LENGTH_INFORMATION, Length);
     let length = read_i64(&reply, at)
         .ok_or_else(|| io::Error::other("the storage driver answered a short length reply"))?;
@@ -167,7 +167,7 @@ fn length_bytes(file: &File) -> io::Result<u64> {
 /// Logical sector size of the device behind `file`, in bytes.
 fn logical_sector_bytes(file: &File) -> io::Result<u32> {
     let mut reply = [0_u8; size_of::<DISK_GEOMETRY>()];
-    control(file, IOCTL_DISK_GET_DRIVE_GEOMETRY, &[], &mut reply)?;
+    send_ioctl(file, IOCTL_DISK_GET_DRIVE_GEOMETRY, &[], &mut reply)?;
     let at = std::mem::offset_of!(DISK_GEOMETRY, BytesPerSector);
     read_u32(&reply, at)
         .ok_or_else(|| io::Error::other("the storage driver answered a short geometry reply"))
@@ -178,7 +178,7 @@ fn logical_sector_bytes(file: &File) -> io::Result<u32> {
 fn physical_sector_bytes(file: &File) -> Option<u32> {
     let mut reply = [0_u8; size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>()];
     let query = property_query(StorageAccessAlignmentProperty);
-    control(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
+    send_ioctl(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
     let offset = std::mem::offset_of!(
         STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
         BytesOffsetForSectorAlignment
@@ -188,19 +188,19 @@ fn physical_sector_bytes(file: &File) -> Option<u32> {
 }
 
 /// Whether the medium incurs a seek penalty, when the driver will say.
-fn seek_penalty(file: &File) -> Option<bool> {
+fn has_seek_penalty(file: &File) -> Option<bool> {
     let mut reply = [0_u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
     let query = property_query(StorageDeviceSeekPenaltyProperty);
-    control(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
+    send_ioctl(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
     let at = std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
     read_boolean(&reply, at)
 }
 
 /// Whether the medium reports TRIM enabled, when the driver will say.
-fn trim_enabled(file: &File) -> Option<bool> {
+fn is_trim_enabled(file: &File) -> Option<bool> {
     let mut reply = [0_u8; size_of::<DEVICE_TRIM_DESCRIPTOR>()];
     let query = property_query(StorageDeviceTrimProperty);
-    control(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
+    send_ioctl(file, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply).ok()?;
     let at = std::mem::offset_of!(DEVICE_TRIM_DESCRIPTOR, TrimEnabled);
     read_boolean(&reply, at)
 }
@@ -225,7 +225,7 @@ fn property_query(property: i32) -> [u8; size_of::<STORAGE_PROPERTY_QUERY>()] {
 ///
 /// The reply has to fill the buffer. What a shorter one leaves are the zeros
 /// the buffer began with, and nothing the medium said.
-fn control(file: &File, code: u32, input: &[u8], reply: &mut [u8]) -> io::Result<usize> {
+fn send_ioctl(file: &File, code: u32, input: &[u8], reply: &mut [u8]) -> io::Result<usize> {
     let mut returned: u32 = 0;
     let input_len = u32::try_from(input.len())
         .map_err(|_too_large| io::Error::other("ioctl input does not fit a u32 length"))?;
@@ -282,7 +282,7 @@ fn read_i64(buffer: &[u8], offset: usize) -> Option<i64> {
 const MAX_PHYSICAL_DRIVE: u32 = 64;
 
 /// Bytes of the `VOLUME_DISK_EXTENTS` head, before its extent array.
-const EXTENTS_HEAD_BYTES: usize = size_of::<VOLUME_DISK_EXTENTS>();
+const EXTENTS_HEADER_BYTES: usize = size_of::<VOLUME_DISK_EXTENTS>();
 
 /// Bytes of one `DISK_EXTENT` record.
 const EXTENT_BYTES: usize = size_of::<DISK_EXTENT>();
@@ -318,12 +318,14 @@ pub(crate) fn list() -> Vec<DeviceInfo> {
 /// letter opens the volume as well.
 pub(crate) fn list_mounts() -> Vec<BackedMount> {
     let mut found = Vec::new();
-    for volume in read_volumes() {
-        let letters = volume.mount_points.iter();
-        let letters = letters.map(|point| format!(r"\\.\{}", point.trim_end_matches('\\')));
-        let devices: BTreeSet<PathBuf> = drives(&volume.disks)
+    for volume in list_volumes() {
+        let letters = volume
+            .mount_points
+            .iter()
+            .map(|point| PathBuf::from(format!(r"\\.\{}", point.trim_end_matches('\\'))));
+        let devices: BTreeSet<PathBuf> = drive_paths(&volume.disks)
             .into_iter()
-            .chain(letters.map(PathBuf::from))
+            .chain(letters)
             .map(|path| canonical_node(&path))
             .collect();
         found.extend(volume.mount_points.iter().map(|target| BackedMount {
@@ -344,12 +346,15 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
         None => volume_disks(source),
     };
     let out = out.to_string_lossy();
-    let (destination, complete) = if let Some(share) = out.strip_prefix(r"\\?\UNC\") {
+    let (destination, is_complete) = if let Some(share) = out.strip_prefix(r"\\?\UNC\") {
         (Vec::new(), !is_loopback_share(share))
     } else {
-        let volumes = read_volumes();
-        let points = volumes.iter().flat_map(|volume| &volume.mount_points);
-        let point = windows_mount_point(&out, points.map(String::as_str));
+        let volumes = list_volumes();
+        let mount_points = volumes
+            .iter()
+            .flat_map(|volume| &volume.mount_points)
+            .map(String::as_str);
+        let point = windows_mount_point(&out, mount_points);
         let disks = volumes
             .iter()
             .find(|volume| {
@@ -359,14 +364,18 @@ pub(crate) fn overlap(source: &Path, out: &Path) -> Overlap {
                     .any(|own| Some(own.as_str()) == point)
             })
             .map_or_else(Vec::new, |volume| volume.disks.clone());
-        let complete = !disks.is_empty() && !disks.iter().any(|index| is_image(*index));
-        (disks, complete)
+        let is_complete = !disks.is_empty() && !disks.iter().any(|index| is_disk_image(*index));
+        (disks, is_complete)
     };
-    Overlap::compare(&drives(&medium), &drives(&destination), complete)
+    Overlap::compare(
+        &drive_paths(&medium),
+        &drive_paths(&destination),
+        is_complete,
+    )
 }
 
 /// The paths that open the drives numbered `indices`.
-fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
+fn drive_paths(indices: &[u32]) -> BTreeSet<PathBuf> {
     indices
         .iter()
         .map(|index| windows_drive_path(*index))
@@ -375,14 +384,14 @@ fn drives(indices: &[u32]) -> BTreeSet<PathBuf> {
 
 /// Whether drive `index` is an image file attached as one. Its file is on
 /// another drive, and this request does not say which.
-fn is_image(index: u32) -> bool {
+fn is_disk_image(index: u32) -> bool {
     let Some(handle) = query_handle(&windows_drive_path(index)) else {
         return false;
     };
     let mut reply = [0_u8; size_of::<STORAGE_DEVICE_DESCRIPTOR>()];
     let query = property_query(StorageDeviceProperty);
     let bus_at = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
-    control(&handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply)
+    send_ioctl(&handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut reply)
         .is_ok_and(|_| read_u32(&reply, bus_at) == Some(BusTypeFileBackedVirtual.cast_unsigned()))
 }
 
@@ -404,7 +413,7 @@ fn query_handle(path: &Path) -> Option<File> {
 }
 
 /// Every volume the OS knows, with its disks and mount points.
-fn read_volumes() -> Vec<Volume> {
+fn list_volumes() -> Vec<Volume> {
     let mut volumes = Vec::new();
     let mut name = [0_u16; VOLUME_NAME_UNITS as usize];
 
@@ -458,7 +467,7 @@ fn volume_disks(path: &Path) -> Vec<u32> {
 
     // `VOLUME_DISK_EXTENTS` is a count and as many `DISK_EXTENT`s. Each field
     // is read at its offset.
-    let mut buffer = vec![0_u8; EXTENTS_HEAD_BYTES + MAX_VOLUME_EXTENTS * EXTENT_BYTES];
+    let mut buffer = vec![0_u8; EXTENTS_HEADER_BYTES + MAX_VOLUME_EXTENTS * EXTENT_BYTES];
     let mut returned: u32 = 0;
 
     // SAFETY: the handle is open for the call. The input is null with a length
@@ -479,7 +488,7 @@ fn volume_disks(path: &Path) -> Vec<u32> {
     };
     // A count read from an answer that short would be the zeros of the buffer,
     // and put the volume on disk zero.
-    if ok == 0 || (returned as usize) < EXTENTS_HEAD_BYTES {
+    if ok == 0 || (returned as usize) < EXTENTS_HEADER_BYTES {
         return Vec::new();
     }
 
@@ -498,7 +507,7 @@ fn volume_disks(path: &Path) -> Vec<u32> {
 
 /// Drive letters and mounted folders the volume is reachable through.
 fn volume_mount_points(volume: &str) -> Vec<String> {
-    let wide_name = wide(volume);
+    let wide_name = to_wide(volume);
     let mut buffer = vec![0_u16; 1024];
     let mut needed: u32 = 0;
 
@@ -526,7 +535,7 @@ fn volume_mount_points(volume: &str) -> Vec<String> {
 
 /// Whether the volume is mounted read-only.
 fn volume_is_read_only(volume: &str) -> bool {
-    let wide_name = wide(volume);
+    let wide_name = to_wide(volume);
     let mut flags: u32 = 0;
     // SAFETY: the name is a null-terminated UTF-16 string that outlives the
     // call. The buffers are null with a length of zero, which is documented for
@@ -547,7 +556,7 @@ fn volume_is_read_only(volume: &str) -> bool {
 }
 
 /// A null-terminated UTF-16 encoding of `text`.
-fn wide(text: &str) -> Vec<u16> {
+fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
