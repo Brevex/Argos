@@ -1,33 +1,3 @@
-//! Puts a JPEG together whose pieces lie apart, at any distance and in any
-//! order.
-//!
-//! The decoder follows the first piece until it fails, or until the picture is
-//! no longer the photograph's. Somewhere before that the piece ends,
-//! where a cluster of the file system does. For each of the likely ends an index
-//! of what lies on the medium ([`DecodableRuns`]) proposes places to go on. Those are
-//! decoded, and the best is taken when it tells enough more than going on where
-//! the data does. Then the same is asked of the piece that begins there, until
-//! the last unit is followed by the end of the image.
-//!
-//! A decoder that fails says that a piece has ended, and never that another one
-//! belongs behind it. That is for the picture to say, at each join by itself.
-//! Another shot of the same scene shows the same, so the pixels on both sides of
-//! a join are asked as well (`Raster`).
-//!
-//! The data of another photograph can follow that of a piece without any fault,
-//! and once there is a row of it, its rows foretell each other as well as those of
-//! this one do. So each piece is asked by its pixels too where something else
-//! begins in it.
-//!
-//! The count of units is asked last. An image that ends with another number of
-//! them than its header states went wrong somewhere: where its pixels say so, or
-//! at the join for which least speaks. That one is taken back, with all behind
-//! it. What never gets to the last unit is kept as far as every join is sure.
-//!
-//! The right number comes out by chance as well, once in so many units. So the
-//! pixels of an image that has it are asked too, and where they are torn it is
-//! asked what else goes on there ([`find_break`]).
-
 use std::io::{Read, Seek};
 use std::ops::{ControlFlow, Range};
 use std::{iter, mem};
@@ -44,96 +14,39 @@ use super::{
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 
-/// Most units a photograph has that is put together: 67 million pixels of the
-/// smallest units there are. Their levels are in memory at once
-/// (`A-BOUNDED-ALLOC`).
 pub(super) const MAX_MCUS: usize = 1 << 20;
 
-/// Units that a place is judged by, and those by which the best few are
-/// weighed. A sky tells little, and what comes behind it more.
 const TRIAL_MCUS: usize = 512;
 const LONG_TRIAL_MCUS: usize = 4096;
 
-/// Places tried behind each end: at the least, one more for each so many there
-/// are, and at the most. On a hard disk each is a movement of its head.
-///
-/// Among 35,000 places sixteen find what forty-eight do, but for one photograph
-/// in nine hundred. The right one stands behind more others the more there are.
 const MIN_TRIED_PLACES: usize = 16;
 const CLUSTERS_PER_EXTRA_PLACE: usize = 1 << 15;
 const MAX_TRIED_PLACES: usize = 64;
 
-/// Places of those that are weighed.
 const MAX_LONG_TRIALS: usize = 4;
 
-/// What a place has to tell more than going on where the data does, to be
-/// weighed and to be taken.
-///
-/// Of a million places in photographs of other scenes ten tell the latter by
-/// chance, and a large disk holds more than that. A photograph is not to be
-/// followed into each of them.
 const MIN_PLAUSIBLE_EVIDENCE: f32 = 6.0;
 const MIN_JOIN_EVIDENCE: f32 = 15.0;
 
-/// What a join has to tell to stand, with a thumbnail and by the row above
-/// alone.
-///
-/// Of about 4,900 ends whose rest was gone, none found more than 21.4 among the
-/// 343,000 places of 1,700 photographs of other scenes with a thumbnail, nor 15
-/// without. Of 100 right joins 99 tell more than 47 with one, and more than 36
-/// without.
 const MIN_SURE_EVIDENCE: f32 = 30.0;
 pub(super) const MIN_SURE_ROW_EVIDENCE: f32 = 15.0;
 
-/// The most that the pixels count for a last piece within one block, of which the
-/// picture tells little.
-///
-/// Little speaks for a wrong one as well. Of 51,000 such ends of other
-/// photographs, each with exactly the units that were missing, none had more than
-/// 13.4 for it with this and 10.6 without. So [`MIN_SURE_ROW_EVIDENCE`] is enough, with a
-/// thumbnail too.
 const MAX_PIXEL_EVIDENCE: f32 = 10.0;
 
-/// What a join has to tell more than the best other place behind the same
-/// pieces, unless that has the same data.
-///
-/// The evidence is a logarithm, so this is 22,000 to one. Another photograph of
-/// the same scene can come nearer than that, and then neither is taken.
 const MIN_RIVAL_MARGIN: f32 = 10.0;
 
-/// What the pixels have to say against a join to refuse it, and what for one that
-/// stands without the count of units ([`Raster::discontinuity`](super::raster)).
-///
-/// In 97 photographs, each of another camera, a cluster ends at 38,900 places.
-/// None of these says more than 5 against itself, and 99 in 100 say 30 for
-/// themselves. Of the joins between two shots that lie 0.2% to 2% of the picture
-/// apart 94 in 100 are refused, and one says 30 for itself.
 pub(super) const MAX_DISCONTINUITY: f32 = 10.0;
 const MAX_SEAMLESS_DISCONTINUITY: f32 = -30.0;
 
-/// How far below nothing what follows a fall of the evidence may stay, with how
-/// far it fell, to pass for the photograph's own, and by how much it has to rise again
-/// behind the lowest it gets to.
-///
-/// Of 4,976 falls where the data of another photograph began 21 would pass by the first
-/// alone, and four do by both. Plain data says little against any picture, and nothing
-/// for it.
 const MIN_EVIDENCE_AFTER_DROP: f32 = -10.0;
 const MIN_RISE_AFTER_DROP: f32 = 4.0;
 
-/// The most that such a fall counts for in a photograph that has all its units.
-/// One whole photograph in a hundred has one.
 const MAX_COMPLETE_DROP_PENALTY: f32 = 5.0;
 
-/// Falls of the evidence that nothing explained before a photograph is given up.
-/// One with more has a thumbnail of another picture.
 const MAX_UNEXPLAINED_DROPS: usize = 24;
 
-/// How often one photograph is asked where it goes on. The bound keeps a
-/// crafted medium from driving the search.
 const MAX_SEARCH_STEPS: usize = 400;
 
-/// A JPEG whose pieces are looked for.
 #[derive(Clone, Debug)]
 pub struct Photograph {
     header: JpegHeader,
@@ -144,15 +57,6 @@ pub struct Photograph {
 }
 
 impl Photograph {
-    /// Reads the JPEG at `start` up to its data, with its thumbnail. Its pieces begin and end on
-    /// `grids`.
-    ///
-    /// `None` when no decoder here knows its coding, or when it is larger than any that a camera
-    /// takes.
-    ///
-    /// # Errors
-    ///
-    /// Fails when `src` cannot be read.
     pub fn read<R: Read + Seek>(
         src: &mut R,
         start: ByteOffset,
@@ -202,7 +106,6 @@ impl Photograph {
         self.thumbnail.as_ref()
     }
 
-    /// Where its pieces begin and end.
     pub(super) fn grids(&self) -> &ClusterGrids {
         &self.grids
     }
@@ -212,36 +115,18 @@ impl Photograph {
         self.data_start.rebased(header_len)
     }
 
-    /// Its pieces when it goes on at `joins`, and the last one ends at `end`.
     fn piece_ranges(&self, joins: &[Join], end: u64) -> impl Iterator<Item = ByteRange> {
         let starts = iter::once(self.start).chain(joins.iter().map(|join| join.offset));
         let ends = joins.iter().map(|join| join.cut.offset).chain([end]);
         (starts.zip(ends)).map(|(start, end)| ByteRange::from(start..end))
     }
 
-    /// What the row above tells for data that shows `samples` to go on behind MCU `first` by
-    /// itself, whatever photograph it is of.
-    ///
-    /// It is the most that it gets to, for a piece ends where a cluster does. What speaks against
-    /// the photograph behind MCUs of its own is something in the picture. It tells
-    /// [`MIN_SURE_ROW_EVIDENCE`] of 998 in 1,000 clusters within a photograph, and of 5 in a million
-    /// that begin with anything else.
     pub(super) fn row_evidence(&self, samples: &[McuSample], first: usize) -> f32 {
         let predictor = Predictor::new(&self.header, None, samples, first);
         let end = samples.len().min(first + self.mcus_per_row());
         highest(&predictor.evidence_curve(&samples[..end], first, RowsAbove::BeforeData))
     }
 
-    /// Whether another picture begins at MCU `first` of `samples` by what `overlay` and the row
-    /// above foretell, where the pixels say nothing.
-    ///
-    /// A sky that is all grain foretells no line of itself, so the pixels are silent there. The rows
-    /// of the other picture foretell each other, and soon make up for less than
-    /// [`MAX_EVIDENCE_DROP`]. So it is one where the evidence drops by `MIN_DROP`, and what does not
-    /// come from these rows never makes up for that.
-    ///
-    /// It is so at none of 82,000 ends of clusters where a photograph goes on, at four of 8,800 in
-    /// pictures with bars, and at 998 of 1,000 where another one begins.
     fn other_picture_begins_at(
         &self,
         overlay: &ThumbnailOverlay,
@@ -270,49 +155,30 @@ impl Photograph {
     }
 }
 
-/// The first piece of a photograph, as far as its evidence goes.
 #[derive(Clone, Copy, Debug)]
 pub struct FirstPiece {
-    /// The bytes of the piece, from the first of the header on.
     pub range: ByteRange,
-    /// How many of them the header has. They are the photograph's whatever else they are, as its
-    /// thumbnail is.
     pub header_len: u64,
-    /// MCUs of the image in the others.
     pub mcus: u32,
-    /// Whether the thumbnail in the header shows that image.
     pub matches_thumbnail: bool,
 }
 
-/// What a photograph is put together from.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchArea<'a> {
-    /// What lies on the medium of data with its coding.
     pub runs: &'a DecodableRuns,
-    /// Bytes of which it is known what they are. No piece holds any of them.
     pub taken: &'a Spans,
-    /// Where the medium ends.
     pub medium_len: u64,
 }
 
-/// A photograph as far as it was put together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assembly {
-    /// Its pieces in the order of the file, up to the end of the image when it is whole.
     pub extents: Vec<ByteRange>,
-    /// MCUs of the image in them, to within a cluster.
     pub mcus: u32,
-    /// Whether that is all of it.
     pub is_whole: bool,
-    /// What its weakest join tells. Less than nothing when it is whole as it lies and its pixels
-    /// say that something else begins in it.
     pub certainty: f32,
-    /// Two places where it may go on, when it ends because they tell as much. Once one of them is
-    /// another's it is no longer in doubt.
     pub possible_continuations: Option<[ByteOffset; 2]>,
 }
 
-/// Follows the first piece of `photograph`, and says how far it goes.
 pub fn follow_first_piece<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
@@ -338,11 +204,6 @@ pub fn follow_first_piece<R: Read + Seek>(
     (piece, decoder.cost)
 }
 
-/// Where a `photograph` that is whole as it lies, up to `end`, breaks all the same.
-///
-/// The halves of two photographs can lie one behind the other, and have the right number of MCUs
-/// together. Who opens the file sees two pictures. It breaks where its pixels say most that another
-/// shot begins, or where its levels leave what a picture has. `None` when neither says so.
 pub fn find_break<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
@@ -369,9 +230,6 @@ pub fn find_break<R: Read + Seek>(
     })
 }
 
-/// Puts `photograph` together from what lies in `area`.
-///
-/// `None` when `must_stop` said so before that was done.
 pub fn assemble<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
@@ -395,38 +253,22 @@ pub fn assemble<R: Read + Seek>(
     (assembly, search.decoder.cost)
 }
 
-/// Whether another picture begins where the pixels say so much against going on, and the row above
-/// tells so much for it ([`Photograph::row_evidence`]).
-///
-/// A program that made a photograph smaller and wrote it anew leaves its own lines in it, and a wall
-/// or a page has some too. In 1,774 whole pictures the pixels say more than [`MAX_DISCONTINUITY`] at
-/// 201 of 347,000 ends of clusters. Weighed like this they do at three, all of them in a page of
-/// text. Where the data of another photograph begins the row above tells nothing. Between shots that
-/// lie up to 2% of the picture apart the pixels say it at 682 of 792 joins, and the row above
-/// outweighs 19 of these.
 pub(super) fn is_discontinuous(discontinuity: f32, row_evidence: impl FnOnce() -> f32) -> bool {
-    /// How many times what the row above tells the pixels have to say.
     const OUTWEIGHED: f32 = 6.0;
 
     discontinuity > MAX_DISCONTINUITY
         && row_evidence() < MIN_PLAUSIBLE_EVIDENCE.max(discontinuity / OUTWEIGHED)
 }
 
-/// The search for the pieces of one photograph, as it stands.
 struct JoinSearch<'a, R> {
     decoder: PieceDecoder<'a, R>,
     area: SearchArea<'a>,
     must_stop: &'a dyn Fn() -> bool,
     prefix: DecodedPrefix<'a>,
-    /// The ends of clusters within the pieces before the last one.
     inner_cuts: Vec<CutPoint>,
-    /// Where the evidence dropped and nothing behind made up for it.
     unexplained_drops: Vec<Position>,
-    /// Places that led to something else, each behind the piece of that number.
     rejected: Vec<(usize, u64)>,
-    /// The MCUs where the last piece may have ended before, once nothing goes on behind it.
     earlier_ends: Option<Vec<usize>>,
-    /// The photograph as it had all its MCUs, when its pixels said that something else begins in it.
     discontinuous: Option<Assembly>,
 }
 
@@ -444,8 +286,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
                 break;
             }
         }
-        // It is that all the same when nothing else goes on there. But a part of it ends where the
-        // pixels say so.
         if let Some(assembly) = self.discontinuous.take_if(|assembly| assembly.is_whole) {
             return Ok(assembly);
         }
@@ -455,8 +295,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         Ok(self.assembly(None))
     }
 
-    /// The photograph when it has all its MCUs, unless its pixels say for the first time that
-    /// something else begins in it. Then it ends there.
     fn complete_assembly(&mut self) -> Option<Assembly> {
         let PieceEnd::Complete(end) = self.prefix.end else {
             return None;
@@ -476,8 +314,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         None
     }
 
-    /// Takes the best join behind the last piece. Without one it looks at where that may have ended
-    /// before, or behind a drop of the evidence, or goes back. `false` when nothing of that is left.
     fn advance(&mut self) -> Result<bool, Cancelled> {
         let evidence_end = match &mut self.earlier_ends {
             None => Some(self.prefix.evidence_end),
@@ -505,8 +341,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         Ok(true)
     }
 
-    /// The best place to go on, when the evidence of the last piece goes up to `evidence_end`.
-    /// `None` when none is worth more than what follows there.
     fn best_join(&mut self, evidence_end: EvidenceEnd) -> Result<Option<Join>, Cancelled> {
         let mut joins = Vec::new();
         for cut in self.prefix.likely_ends(evidence_end) {
@@ -542,10 +376,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         Ok(Some(best))
     }
 
-    /// The places that tell enough more behind `cut` than going on there does.
     fn find_joins_behind(&mut self, cut: CutPoint, is_drop: bool) -> Result<Vec<Join>, Cancelled> {
         let (prefix, first) = (&self.prefix, cut.mcu_index());
-        // No piece ends there. Nothing is known of what follows the last one.
         if !prefix.is_last_cut(cut)
             && prefix.photograph.row_evidence(&prefix.samples, first) >= MIN_SURE_ROW_EVIDENCE
         {
@@ -567,10 +399,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         Ok(joins.collect())
     }
 
-    /// The best places to go on behind `cut` by what the index says.
     fn propose(&self, cut: CutPoint, predictor: &Predictor<'_>) -> Vec<Proposal> {
         let (photograph, joins) = (self.decoder.photograph, &self.decoder.joins);
-        // Going on where the data does is no join.
         let own: Spans = (photograph.piece_ranges(joins, cut.offset.saturating_add(1))).collect();
         let is_excluded = |offset| {
             self.area.taken.contains(offset)
@@ -586,7 +416,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         proposals
     }
 
-    /// The photograph goes on at `join`.
     fn follow(&mut self, mut join: Join) {
         let first = join.cut.mcu_index();
         let own_end = self.decoder.own_end(&self.prefix);
@@ -601,9 +430,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         self.end_incomplete_at_discontinuity();
     }
 
-    /// Takes the evidence up again a row behind where it dropped. Unless what follows makes up for
-    /// that, the drop is noted. Less than a row never does: the decoder fails there because the
-    /// piece has ended.
     fn skip_drop(&mut self) {
         let dropped_at = self.prefix.evidence_end.mcu_index;
         let row = (self.decoder.photograph.mcus_per_row()).next_multiple_of(WINDOW_MCUS);
@@ -618,14 +444,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         self.prefix.evidence_end = self.prefix.find_evidence_end(next.min(mcus));
     }
 
-    /// Goes back to where the photograph went wrong, when nothing goes on behind its last piece.
-    /// `false` when it did not.
-    ///
-    /// Without a drop that piece shows the photograph up to its end. When it ends an image too soon,
-    /// has all MCUs and no end behind them, or goes on as no picture can, it is another part of the
-    /// photograph or another shot of the same scene. That began where the pixels say so, or else at
-    /// the join for which least speaks. One across which they go on is wrong only when that end is
-    /// surely the piece's own.
     fn undo_wrong_join(&mut self) -> bool {
         let piece = self.decoder.joins.len();
         if self.prefix.evidence_end.is_drop
@@ -655,7 +473,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         true
     }
 
-    /// The photograph goes only up to the piece of that number.
     fn go_back_to(&mut self, piece: usize) {
         self.decoder.joins.truncate(piece);
         let first = self.first_mcu();
@@ -672,19 +489,12 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         self.earlier_ends = None;
     }
 
-    /// Ends the last piece where its pixels say that something else begins and the row above does
-    /// not speak against that, unless the photograph has all its MCUs with it.
-    ///
-    /// The evidence can go on there. The rows of another photograph foretell each other as well as
-    /// those of this one, once there is one of them.
     fn end_incomplete_at_discontinuity(&mut self) {
         if !matches!(self.prefix.end, PieceEnd::Complete(_)) {
             self.end_at_discontinuity(RowEvidence::Counts);
         }
     }
 
-    /// Ends the photograph at the first place within a piece where its pixels say that something
-    /// else begins, and returns how much they do. `None` when they do so nowhere.
     fn end_at_discontinuity(&mut self, rows: RowEvidence) -> Option<f32> {
         let found = (self.decoder).locate_discontinuity(&self.prefix, &self.inner_cuts, rows);
         let (cut, discontinuity) = found?;
@@ -697,28 +507,22 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         Some(discontinuity)
     }
 
-    /// Ends the last piece at `cut`. What the evidence did behind that no longer counts.
     fn end_at(&mut self, cut: CutPoint) {
         self.prefix.truncate_at(cut);
         (self.unexplained_drops).retain(|drop| drop.mcu_index <= cut.mcu_index());
         self.earlier_ends = None;
     }
 
-    /// The MCU that the last piece begins with.
     fn first_mcu(&self) -> usize {
         self.decoder.last_piece_start().cut.mcu_index()
     }
 
-    /// Finds out which joins of a photograph that has all its MCUs have a rival that leads on to as
-    /// many: to the end of the image from the last one, and from any other to where the next piece
-    /// begins.
     fn check_rivals(&mut self) {
         let mcu_count = self.decoder.photograph.mcu_count();
         for index in 0..self.decoder.joins.len() {
             let join = self.decoder.joins[index];
             let Some(offset) = join.rival else { continue };
             let next = self.decoder.joins.get(index + 1).map(|next| next.cut);
-            // One more goes across the end of the piece.
             let end = next.map_or(mcu_count, |next| next.mcu_index() + 1);
             let start = Continuation {
                 cut: join.cut,
@@ -737,8 +541,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         }
     }
 
-    /// The photograph as far as every join is sure, and as far as every drop of the evidence is
-    /// made up for. It is whole when it ends at `end` then.
     fn assembly(&self, end: Option<u64>) -> Assembly {
         let (photograph, joins) = (self.decoder.photograph, &self.decoder.joins);
         let furthest = end.map_or_else(
@@ -770,12 +572,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         }
     }
 
-    /// The first place behind which the photograph may be put together wrong.
-    ///
-    /// The right number of MCUs speaks for all pieces together, so it makes up for what the picture
-    /// lacks at one place or another. But not where another place has the right number as well.
-    /// Without that number the picture may tell as much of another shot of the scene, unless the
-    /// pixels go on there.
     fn first_doubtful_position(&self, is_complete: bool) -> Option<Position> {
         let joins = (self.decoder.joins.iter().enumerate())
             .map(|(piece, join)| (Position::at(piece, join.own_end), join));
@@ -801,11 +597,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
             .min_by_key(|position| position.mcu_index)
     }
 
-    /// How much more the MCUs behind `drop` would have to tell the photograph to be as sure as a
-    /// join has to be.
-    ///
-    /// Nothing in the last piece of one that `is_complete`: with all its MCUs and its end, that is
-    /// the photograph's up to there.
     fn missing_evidence_behind(&self, drop: &Position, is_complete: bool) -> f32 {
         let (prefix, first) = (&self.prefix, drop.mcu_index);
         let next = self.decoder.joins.get(drop.piece);
@@ -814,8 +605,6 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         }
         let end = next.map_or(prefix.evidence_end.mcu_index, |join| join.cut.mcu_index());
         let samples = &prefix.samples[..end.clamp(first, prefix.samples.len())];
-        // The tones of the thumbnail are those it had up to the drop. Fitted to what follows they
-        // would come near to other data as well.
         let predictor = prefix.predictor(first);
         let curve = predictor.evidence_curve(samples, first, RowsAbove::BeforeData);
         let missing = (prefix.required_evidence() - highest(&curve)).max(0.0);
@@ -827,16 +616,12 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 }
 
-/// Whoever waits for the search has told it to stop.
 struct Cancelled;
 
-/// A place in a photograph as far as it is put together.
 #[derive(Clone, Copy, Debug)]
 struct Position {
-    /// Which piece it lies in.
     piece: usize,
     mcu_index: usize,
-    /// The end of the last cluster before it.
     offset: u64,
 }
 
@@ -850,13 +635,11 @@ impl Position {
     }
 }
 
-/// The trials of what may follow `cut`.
 struct CutTrials<'t, 'a, R> {
     decoder: &'t mut PieceDecoder<'a, R>,
     prefix: &'t DecodedPrefix<'a>,
     cut: CutPoint,
     predictor: Predictor<'t>,
-    /// Those of the MCUs in front of the cut, and behind them what the last trial decoded.
     samples: Vec<McuSample>,
 }
 
@@ -877,15 +660,12 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
         ContiguousEvidence { short, long }
     }
 
-    /// The `proposals` that tell enough more than going on where the data does to be tried at
-    /// length, the best first.
     fn short_trials(
         &mut self,
         proposals: Vec<Proposal>,
         contiguous: f32,
         must_stop: &dyn Fn() -> bool,
     ) -> Result<Vec<(Proposal, CandidateScore)>, Cancelled> {
-        /// What the data itself can tell more than the index of it does.
         const MAX_GAIN_OVER_INDEX: f32 = 16.0;
 
         let mut plausible: Vec<(Proposal, CandidateScore)> = Vec::new();
@@ -916,16 +696,12 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
         Ok(plausible)
     }
 
-    /// The join with `proposal`, whose short trial has this `score`, when a long one tells enough
-    /// more than going on where the data does.
     fn long_trial(
         &mut self,
         proposal: &Proposal,
         score: CandidateScore,
         contiguous: ContiguousEvidence,
     ) -> Option<Join> {
-        /// Share of what the MCUs far behind a join tell that counts for it, and most of it that
-        /// does. Those near say where the photograph goes on, and those far behind say that it does.
         const FAR_SHARE: f32 = 0.25;
         const MAX_FAR_EVIDENCE: f32 = 30.0;
 
@@ -963,10 +739,7 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
         })
     }
 
-    /// What the photograph tells of the data at `offset` when it goes on there: the most that the
-    /// evidence of its first `max_mcus` gets to.
     fn score(&mut self, offset: u64, max_mcus: usize) -> CandidateScore {
-        /// Windows in front of the last MCU that show whatever comes there.
         const LAST_WINDOWS: usize = 16;
 
         let (samples, first) = (&mut self.samples, self.cut.mcu_index());
@@ -983,7 +756,6 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
         let first_cluster = match (piece.first_cluster_end(photograph.grids.own()), piece.end) {
             (Some(end), _) => end.mcu_index() - first,
             (None, PieceEnd::Complete(_) | PieceEnd::LimitReached) => samples.len() - first,
-            // No piece ends before its first cluster does.
             (None, PieceEnd::Short | PieceEnd::Broke | PieceEnd::Discontinuity) => {
                 return CandidateScore::default();
             }
@@ -995,8 +767,6 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
             if matches!(piece.end, PieceEnd::Complete(_)) {
                 count = count_evidence(photograph.mcu_count());
             } else if (curve.last()).is_some_and(|last| picture - last < MAX_EVIDENCE_DROP) {
-                // What tells the photograph up to its last MCU and does not end there is another
-                // one. The evidence dropped before that where a piece ended.
                 picture = 0.0;
             } else {
                 let before_last = &curve[..curve.len().saturating_sub(LAST_WINDOWS)];
@@ -1012,17 +782,11 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
     }
 }
 
-/// What a photograph tells of a place where it may go on.
 #[derive(Clone, Copy, Debug, Default)]
 struct CandidateScore {
-    /// What the picture does.
     picture: f32,
-    /// What the number of MCUs does, when the image ends there with the last one of the photograph.
-    /// One end in so many does by chance.
     count: f32,
-    /// MCUs up to where the picture tells most.
     mcus: usize,
-    /// Bytes from the place on that were read for it.
     bytes: u64,
 }
 
@@ -1032,22 +796,18 @@ impl CandidateScore {
     }
 }
 
-/// What going on where the data does tells, and what it does in a long trial when the evidence
-/// dropped there.
 #[derive(Clone, Copy, Debug)]
 struct ContiguousEvidence {
     short: f32,
     long: f32,
 }
 
-/// Decodes a photograph along the medium, as far as it is put together.
 struct PieceDecoder<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
     photograph: &'a Photograph,
     taken: &'a Spans,
     medium_len: u64,
-    /// How each piece but the last goes on.
     joins: Vec<Join>,
     cost: Cost,
 }
@@ -1081,8 +841,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         Continuation { cut, offset }
     }
 
-    /// How far the last piece of `prefix` goes by what it shows itself. That is where it begins when
-    /// it shows nothing.
     fn own_end(&self, prefix: &DecodedPrefix<'_>) -> CutPoint {
         prefix.last_own_cut().unwrap_or_else(|| {
             let start = self.last_piece_start();
@@ -1093,13 +851,10 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         })
     }
 
-    /// Decodes the last piece to its end, and says how far it goes. `samples` are those of the MCUs
-    /// before it.
     fn read_last_piece(&mut self, samples: Vec<McuSample>) -> DecodedPrefix<'a> {
         let first = samples.len();
         let mut prefix = self.decode_last_piece(samples);
         prefix.evidence_end = prefix.find_evidence_end(first);
-        // The thumbnail is held to what the rows say is one picture.
         prefix.overlay = self.photograph.thumbnail.as_ref().and_then(|thumbnail| {
             let (header, one_picture) = (&self.photograph.header, prefix.evidence_end.mcu_index);
             ThumbnailOverlay::best_match(thumbnail, header, &prefix.samples, one_picture)
@@ -1127,10 +882,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         }
     }
 
-    /// Decodes at most `max_mcus` from `start` on, and adds what they show to `samples`.
-    ///
-    /// It ends in front of the next bytes that somebody has, or the photograph itself. A place that
-    /// cannot be read ends it too, as data does that does not decode.
     fn decode(
         &mut self,
         start: Continuation,
@@ -1140,7 +891,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         self.decode_with(&self.photograph.header, start, max_mcus, samples)
     }
 
-    /// The same for data that is read with `header`.
     fn decode_with(
         &mut self,
         header: &JpegHeader,
@@ -1148,8 +898,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         max_mcus: usize,
         samples: &mut Vec<McuSample>,
     ) -> DecodedPiece {
-        /// How far in front of the end of a cluster the data can fail and still have been the
-        /// photograph's: a code that goes across it is met whole.
         const MAX_CODE_BYTES: u64 = 8;
 
         let space_end = self.free_space_end(start.offset);
@@ -1171,7 +919,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
                 edge_rows: mcu.edge_rows,
             });
             left -= 1;
-            // Behind the last MCU the decoder still looks for the end.
             if left > 0 || mcu.next.mcu_index() == header.mcu_count() {
                 ControlFlow::Continue(())
             } else {
@@ -1204,8 +951,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         }
     }
 
-    /// The end of what may belong to a piece at `offset`: in front of the next bytes that somebody
-    /// has, or the photograph itself.
     fn free_space_end(&self, offset: u64) -> u64 {
         let limit = self.taken.next_covered(offset).min(self.medium_len);
         let own_starts = self.joins.iter().map(|join| join.offset);
@@ -1215,13 +960,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
             .fold(limit, u64::min)
     }
 
-    /// How surely the last piece is another photograph's from its first MCU on, when nothing in it
-    /// says so but how it ends: an image does so too soon or too late, or the levels leave what a
-    /// picture has. `None` when it is not.
-    ///
-    /// Something else can also have taken the place of its last cluster alone. So the row above says
-    /// whether the MCUs behind that cluster are of the image before it. Of 4,500 that are, 7 told
-    /// less than nothing, and of 3,200 that are not none told [`MIN_PLAUSIBLE_EVIDENCE`].
     fn foreign_piece_evidence(&mut self, prefix: &DecodedPrefix<'_>) -> Option<f32> {
         let cut = *prefix.cuts.last()?;
         let first = cut.mcu_index();
@@ -1244,15 +982,11 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         let curve = predictor.evidence_curve(&samples, first, RowsAbove::BeforeData);
         match curve.last() {
             Some(evidence) => (*evidence >= 0.0).then_some(*evidence),
-            // Other data rarely ends as an image does.
             None => (end == PieceEnd::Short).then_some(0.0),
         }
     }
 
-    /// Whether two joins behind `prefix` lead to the same data, as those to two copies of one
-    /// photograph do.
     fn lead_to_same_data(&mut self, prefix: &DecodedPrefix<'_>, one: &Join, other: &Join) -> bool {
-        /// MCUs behind both joins that are compared.
         const COMPARED_MCUS: usize = 256;
 
         let [a, b] = [one, other].map(|join| join.cut.mcu_index());
@@ -1270,8 +1004,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
             && iter::zip(&one, &other).all(|(one, other)| bits(one) == bits(other))
     }
 
-    /// The pixels of the photograph in `pieces`. `None` when these cannot be read, or nothing here
-    /// decodes them.
     fn decode_raster(&mut self, pieces: &[ByteRange]) -> Option<Raster> {
         let mut stream = ExtentReader::new(self.src, pieces);
         let length = usize::try_from(stream.len()).ok()?;
@@ -1279,7 +1011,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
             return None;
         }
         self.cost.add_exact_decode(stream.len());
-        // Of an image without its end the decoder leaves out the row where it stops.
         let end = [0xFF, jpeg::EOI];
         let mut bytes = Vec::with_capacity(length + end.len());
         stream.read_to_end(&mut bytes).ok()?;
@@ -1287,7 +1018,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         Raster::decode(&bytes, &self.photograph.header)
     }
 
-    /// What the pixels say against `join`, which is nothing when no decoder has them.
     fn discontinuity_at(&mut self, join: &Join) -> f32 {
         let next = ByteRange::new(ByteOffset::new(join.offset), join.checked_bytes);
         let pieces: Vec<_> = (self.photograph.piece_ranges(&self.joins, join.cut.offset))
@@ -1298,11 +1028,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         })
     }
 
-    /// The first cut where the pixels say that something else begins, and how much they do. It is
-    /// one of the `inner_cuts`, which lie in the pieces before the last one, or of `prefix`. `None`
-    /// when they say so nowhere.
-    ///
-    /// They say some of it at each cut in the row before the right one, and most of it there.
     fn locate_discontinuity(
         &mut self,
         prefix: &DecodedPrefix<'_>,
@@ -1329,8 +1054,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// The first cut in the last piece of `prefix` where neither the pixels nor the row above say
-    /// that the photograph goes on, and the thumbnail says that it does not.
     fn find_other_picture(&mut self, prefix: &DecodedPrefix<'_>) -> Option<CutPoint> {
         let (overlay, last) = (prefix.overlay.as_ref()?, prefix.cuts.last()?);
         let photograph = self.photograph;
@@ -1350,8 +1073,6 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         })
     }
 
-    /// The same assembly, which is whole only when the bytes are an image to who reads them from the
-    /// first on.
     fn confirm(&mut self, mut assembly: Assembly) -> Assembly {
         if assembly.is_whole {
             let mut stream = ExtentReader::new(self.src, &assembly.extents);
@@ -1364,37 +1085,23 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
     }
 }
 
-/// Whether the row above can outweigh what the pixels say.
 #[derive(Clone, Copy)]
 enum RowEvidence {
     Counts,
-    /// When it is known that something else is in the photograph.
     Ignored,
 }
 
-/// Where a photograph goes on.
 #[derive(Clone, Copy, Debug)]
 struct Join {
-    /// Where the piece before ends.
     cut: CutPoint,
-    /// How far that goes by what it shows itself, when the join does not stand.
     own_end: CutPoint,
-    /// Where the next one begins.
     offset: u64,
-    /// The MCU up to which that tells the photograph, as far as it was looked at, and the bytes
-    /// from there on that were read for it.
     checked_until: usize,
     checked_bytes: u64,
-    /// What that tells more than going on where the data does.
     evidence_gain: f32,
-    /// How much more the picture would have to tell for the join to stand by that.
     missing_evidence: f32,
-    /// A place that does not tell clearly less, and has other data.
     rival: Option<u64>,
-    /// Whether the photograph has as many MCUs by way of that place, so that their number does not
-    /// tell the two apart.
     is_rival_complete: bool,
-    /// What the pixels say against it.
     discontinuity: f32,
 }
 
@@ -1407,28 +1114,22 @@ impl Join {
     }
 }
 
-/// What is known of a photograph, up to where its last piece decodes.
 #[derive(Clone, Debug)]
 struct DecodedPrefix<'a> {
     photograph: &'a Photograph,
-    /// Of every MCU from the first on.
     samples: Vec<McuSample>,
-    /// The view of the thumbnail that foretells them.
     overlay: Option<ThumbnailOverlay>,
-    /// Where the last piece may end, and how it does.
     cuts: Vec<CutPoint>,
     end: PieceEnd,
     evidence_end: EvidenceEnd,
 }
 
 impl DecodedPrefix<'_> {
-    /// What foretells the photograph from MCU `first` on.
     fn predictor(&self, first: usize) -> Predictor<'_> {
         let overlay = self.overlay.as_ref();
         Predictor::new(&self.photograph.header, overlay, &self.samples, first)
     }
 
-    /// What a join has to tell to stand.
     fn required_evidence(&self) -> f32 {
         if self.overlay.is_some() {
             MIN_SURE_EVIDENCE
@@ -1441,8 +1142,6 @@ impl DecodedPrefix<'_> {
         self.cuts.last().map(CutPoint::mcu_index) == Some(cut.mcu_index())
     }
 
-    /// Up to which byte and which MCU its pixels are asked. `None` when the last piece has no
-    /// cluster.
     fn decodable_end(&self) -> Option<(u64, usize)> {
         let last = self.cuts.last()?;
         Some(match self.end {
@@ -1451,13 +1150,11 @@ impl DecodedPrefix<'_> {
         })
     }
 
-    /// Ends the last piece at `cut`, where something else begins.
     fn truncate_at(&mut self, cut: CutPoint) {
         let kept = (self.cuts).partition_point(|earlier| earlier.offset <= cut.offset);
         self.cuts.truncate(kept);
         self.samples.truncate(cut.mcu_index());
         self.end = PieceEnd::Discontinuity;
-        // Where the evidence dropped before that, it still did.
         if !self.evidence_end.is_drop || self.evidence_end.mcu_index > cut.mcu_index() {
             self.evidence_end = EvidenceEnd {
                 mcu_index: cut.mcu_index(),
@@ -1466,7 +1163,6 @@ impl DecodedPrefix<'_> {
         }
     }
 
-    /// How far the evidence goes from MCU `first` on.
     fn find_evidence_end(&self, first: usize) -> EvidenceEnd {
         let (mut highest, mut highest_at) = (0.0, first);
         let evidence = (self.predictor(first)).walk_evidence(&self.samples, first, RowsAbove::All);
@@ -1488,8 +1184,6 @@ impl DecodedPrefix<'_> {
         }
     }
 
-    /// Whether the evidence dropped along `mcus` within one cluster that is the photograph's. A
-    /// piece ends where a cluster does, so that is something in the picture.
     fn is_within_own_cluster(&self, mcus: Range<usize>) -> bool {
         let cluster = (self.cuts).partition_point(|cut| cut.mcu_index() <= mcus.start);
         let end = self.cuts.get(cluster);
@@ -1497,11 +1191,6 @@ impl DecodedPrefix<'_> {
             && self.cluster_continues_picture(cluster, mcus.start)
     }
 
-    /// Whether the MCUs up to `end` say that the cluster of that index in the last piece begins as
-    /// the photograph's.
-    ///
-    /// The first cluster of a piece is the photograph's by what led there, which is the header or a
-    /// join. Of any other its beginning has to say so.
     fn cluster_continues_picture(&self, cluster: usize, end: usize) -> bool {
         let Some(before) = cluster.checked_sub(1) else {
             return true;
@@ -1514,12 +1203,6 @@ impl DecodedPrefix<'_> {
         }
     }
 
-    /// The last cut up to which the last piece is the photograph's. The evidence is taken of
-    /// several MCUs at once, so it drops a few before a cluster ends that is.
-    ///
-    /// Clusters of two volumes can end within one block, and a decoder gets over the bytes in
-    /// between whatever they are: over 512 of noise in 2 of 100 cases, and of text in 58. So these
-    /// have to show that they are the photograph's.
     fn last_own_cut(&self) -> Option<CutPoint> {
         let (cuts, evidence_end) = (&self.cuts, self.evidence_end.mcu_index);
         let continues_picture =
@@ -1534,11 +1217,6 @@ impl DecodedPrefix<'_> {
         Some(cuts[own.unwrap_or(0)])
     }
 
-    /// The likeliest ends of the last piece when its evidence goes up to `evidence_end`, the first
-    /// first. Another piece can only go on where one of the photograph's own clusters ends.
-    ///
-    /// When the evidence dropped there, the piece ends near by. Otherwise the decoder failed, which
-    /// it does soon behind the end, but not always in the same cluster.
     fn likely_ends(&self, evidence_end: EvidenceEnd) -> Vec<CutPoint> {
         const MAX_ENDS: usize = 4;
 
@@ -1572,12 +1250,9 @@ impl DecodedPrefix<'_> {
         ends
     }
 
-    /// The MCUs from `first` on where the evidence dropped most and rose again, the deepest drop
-    /// last.
     fn deepest_drops(&self, first: usize) -> Vec<usize> {
         const MAX_DROPS: usize = 4;
         const MIN_DEPTH: f32 = 5.0;
-        /// Rows after which what follows a drop is looked at by itself.
         const MAX_ROWS: usize = 2;
 
         let max_mcus = MAX_ROWS * self.photograph.mcus_per_row();
@@ -1598,7 +1273,6 @@ impl DecodedPrefix<'_> {
         drops.into_iter().rev().map(|(_, at)| at).collect()
     }
 
-    /// Whether what follows the drop at MCU `at` makes up for it.
     fn makes_up_for_drop(&self, at: usize) -> bool {
         let end = self.samples.len().min(at + LONG_TRIAL_MCUS);
         let (samples, predictor) = (&self.samples[..end], self.predictor(at));
@@ -1610,17 +1284,13 @@ impl DecodedPrefix<'_> {
     }
 }
 
-/// How far the evidence goes.
 #[derive(Clone, Copy, Debug)]
 struct EvidenceEnd {
     mcu_index: usize,
-    /// Whether it drops there. Otherwise it goes to the last MCU that decoded.
     is_drop: bool,
 }
 
-/// What the decoder met along a piece.
 struct DecodedPiece {
-    /// Where the piece may end.
     cuts: Vec<CutPoint>,
     end: PieceEnd,
     bytes_read: u64,
@@ -1632,27 +1302,19 @@ impl DecodedPiece {
     }
 }
 
-/// How a run of the decoder ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PieceEnd {
-    /// Behind the last MCU, with the end of the image at this byte.
     Complete(u64),
-    /// At the end of an image that came too soon.
     Short,
-    /// Where the data was no longer of this coding, or none was left.
     Broke,
-    /// After as many MCUs as were asked for.
     LimitReached,
-    /// Where the pixels say that something else begins.
     Discontinuity,
 }
 
-/// Collects the places where a piece may end, while a decoder goes along it.
 struct CutCollector<'a> {
     start: Continuation,
     grids: &'a ClusterGrids,
     next_cluster_end: u64,
-    /// Before the first MCU of the piece ends, nothing can be told of what would follow it.
     boundary: Option<DecoderPosition>,
     cuts: Vec<CutPoint>,
 }
@@ -1668,7 +1330,6 @@ impl<'a> CutCollector<'a> {
         }
     }
 
-    /// The decoder is at `next`, between two MCUs.
     fn pass(&mut self, next: DecoderPosition) {
         if let Some(offset) = self.start.offset_on_medium(next.byte_offset()) {
             self.add_cuts_before(offset);
@@ -1686,7 +1347,6 @@ impl<'a> CutCollector<'a> {
     }
 }
 
-/// What lies in front of `cut`, and behind it the data at `offset`.
 #[derive(Clone, Copy, Debug)]
 struct Continuation {
     cut: CutPoint,
@@ -1694,7 +1354,6 @@ struct Continuation {
 }
 
 impl Continuation {
-    /// Bytes in front of the cut of the MCU that goes across it.
     fn split_mcu_bytes(&self) -> u64 {
         (self.cut.offset).saturating_sub(self.cut.boundary.byte_offset())
     }
@@ -1706,24 +1365,19 @@ impl Continuation {
         ]
     }
 
-    /// The first byte of these extents that a sector of the medium begins with.
     fn sector_start(&self) -> u64 {
         self.split_mcu_bytes() + bytes_to_next_sector(self.offset)
     }
 
-    /// Where the byte `at` of these extents lies, unless that is in front of the cut.
     fn offset_on_medium(&self, at: u64) -> Option<u64> {
         let behind_cut = at.checked_sub(self.split_mcu_bytes())?;
         Some(self.offset.saturating_add(behind_cut))
     }
 }
 
-/// Where a piece may end, and how to go on from there.
 #[derive(Clone, Copy, Debug)]
 struct CutPoint {
-    /// The end of a cluster.
     offset: u64,
-    /// The last place between two MCUs in front of that.
     boundary: DecoderPosition,
 }
 
@@ -1733,14 +1387,7 @@ impl CutPoint {
     }
 }
 
-/// Whether nothing at all changes in `samples` around MCU `first`, which goes across the end of a
-/// cluster.
-///
-/// Where a piece ends the data of something else goes on in the middle of an MCU, and the decoder
-/// makes something of both. So that is no such place, though a picture that rests on one level tells
-/// nothing of whose it is.
 fn is_flat_across(samples: &[McuSample], first: usize) -> bool {
-    /// MCUs behind it that have to be like it.
     const MCUS: usize = 16;
 
     let around = first
@@ -1749,17 +1396,14 @@ fn is_flat_across(samples: &[McuSample], first: usize) -> bool {
     around.is_some_and(|around| around.iter().all(|sample| *sample == around[0]))
 }
 
-/// What it tells that an image ends with the last of `mcu_count`.
 fn count_evidence(mcu_count: usize) -> f32 {
     to_f32(mcu_count).ln()
 }
 
-/// The most that the evidence gets to, or nothing when it only falls.
 fn highest(curve: &[f32]) -> f32 {
     curve.iter().copied().fold(0.0, f32::max)
 }
 
-/// By how much the evidence rises behind the lowest that it gets to.
 fn highest_rise(curve: &[f32]) -> f32 {
     let (mut lowest, mut rise) = (0.0_f32, 0.0_f32);
     for sum in curve {
@@ -1771,11 +1415,6 @@ fn highest_rise(curve: &[f32]) -> f32 {
     rise
 }
 
-/// The most that the evidence of a piece gets to before it drops so far that the piece would have
-/// ended there, and after how many MCUs it does.
-///
-/// It counts from where the first cluster ends, which has so many MCUs. All of that is the
-/// photograph's or nothing of the piece is.
 fn highest_before_drop(curve: &[f32], first_cluster: usize) -> (f32, usize) {
     let windows = (first_cluster / WINDOW_MCUS).clamp(1, curve.len().max(1));
     let (mut highest, mut highest_at) = (f32::NEG_INFINITY, windows);
@@ -1803,8 +1442,6 @@ mod tests {
     };
     use crate::fixture::images::photo_jpeg;
 
-    /// The search knows more of a photograph than its bytes. Who opens the file
-    /// has these alone.
     #[test]
     fn what_is_no_image_to_its_reader_is_not_whole() {
         let image = photo_jpeg(320, 240, 0x101E_0001);
@@ -1838,8 +1475,6 @@ mod tests {
         );
     }
 
-    /// All of the first cluster of a piece is the photograph's or nothing of the
-    /// piece is, so a coincidence in front of its end says nothing.
     #[test]
     fn evidence_counts_from_the_end_of_the_first_cluster() {
         let first = 4 * WINDOW_MCUS;
@@ -1848,10 +1483,8 @@ mod tests {
         let goes_on = [9.0, 25.0, 12.0, 20.0, 31.0, 18.0];
         let (most, units) = highest_before_drop(&goes_on, first);
         assert!((most - 31.0).abs() < 1e-6 && units == 5 * WINDOW_MCUS);
-        // Behind that it counts up to where the piece would have ended.
         let ends = [5.0, 9.0, 16.0, 22.0, 22.0 - MAX_EVIDENCE_DROP - 1.0, 80.0];
         assert!((highest_before_drop(&ends, first).0 - 22.0).abs() < 1e-6);
-        // A cluster that is not there to its end says what there is of it.
         assert!((highest_before_drop(&[3.0, 8.0], first).0 - 8.0).abs() < 1e-6);
         assert!(highest_before_drop(&[], first).0 <= 0.0);
     }

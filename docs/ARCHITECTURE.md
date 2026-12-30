@@ -64,12 +64,14 @@ other: the `argos` program joins them.
    exact, and a wall goes on like a wall wherever it comes from. So what counts
    is how much more likely they make the data than the windows before it do, in
    the same data. The numbers there were chosen on 210 photographs, most of them
-   of a camera of their own, cut at random into pieces that were then mixed.
-   Two shots of one scene look alike to both, and the pixels on both sides of a
-   join tell them apart
-   ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
-   places tell as much, neither is taken and the manifest names both. Of a
-   photograph that does not get whole, the part that is sure is kept. When some
+   of a camera of their own, cut at random into pieces that were then mixed. How
+   each limit was measured is in the comments of commit `f844fb4`. Two shots of
+   one scene look alike to both, and the pixels on both sides of a join tell them
+   apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
+   places tell as much, neither is taken and the manifest names both. The number
+   of units is asked last: a photograph that ends with another one than its header
+   states goes back to where its pixels are torn, or else to its weakest join. Of
+   a photograph that does not get whole, the part that is sure is kept. When some
    of it was written over, the rest is put around that, with grey for what is
    gone ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The end is
    counted back from the last unit. The thumbnail says that it is the

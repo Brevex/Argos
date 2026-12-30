@@ -1,27 +1,3 @@
-//! Puts a photograph together around what is gone of it.
-//!
-//! Of a photograph of which some was written over, the beginning says what it is
-//! and the rest is still its data. The header states how many units it has. So the
-//! units of the end are counted from the last one back, and each has its place in
-//! the picture, whatever became of those in between.
-//!
-//! An end belongs to a beginning when two things say so that know nothing of each
-//! other: the bytes that lie between the two are as many as the missing units
-//! take, and the thumbnail shows what the end does.
-//!
-//! Where less than a row is gone, what lies below the hole touches what lies above
-//! it. The lines at which they do say how many units are missing, and no thumbnail
-//! has to show these. So parts can go on from the beginning like a chain.
-//!
-//! What lies between two larger holes is counted from neither side. The bytes and
-//! the thumbnail say together in which row of the picture it belongs, and the
-//! pixels say in which column its first unit does, because each row goes on from
-//! the one above it.
-//!
-//! The data of a part says how much brighter each block is than the one before it,
-//! and that one is gone. How bright they are on the whole the thumbnail says, or
-//! the part that it touches.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::ops::{Add, Range, Sub};
@@ -44,90 +20,47 @@ use super::{
 };
 use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
-/// What the thumbnail has to tell for an end to be the photograph's, and how much more
-/// by the square of how far the bytes in between are from what is expected.
-///
-/// Of 864 ends 98 in 100 tell as much, and the others have one of 150 units that are
-/// left. Of 41 among 16,197 ends of other scenes that told half of it three do so,
-/// when their bytes are off by anything. Another shot of the scene tells as much as its
-/// own. Only the bytes refuse that.
 const MIN_END_EVIDENCE: f32 = 42.0;
 const EVIDENCE_PER_SQUARED_EXCESS: f32 = 400.0;
 
-/// The logarithm of how many times more bytes may lie between the two parts than
-/// the units take that are missing, and of how many times fewer.
-///
-/// The first is by [`MAX_EXCESS_REDUCTION`] less for a photograph of which all is missing,
-/// and by a share of that for any other. The end of the next file lies behind all
-/// of that one as well. So what is between has at least twice the bytes when all
-/// is missing, and many times as many when little is.
 const MAX_EXCESS: f32 = 0.55;
 const MAX_EXCESS_REDUCTION: f32 = 0.25;
 const MIN_EXCESS: f32 = -0.5;
 
-/// How much fewer they may be when nothing of the beginning says how many bytes a
-/// unit takes there. Above a meadow lies a sky.
 const UNKNOWN_RATE_ALLOWANCE: f32 = 0.4;
 
-/// Rows of units by which a thumbnail is asked how it lies over its picture, up and down.
-///
-/// Those of cameras lie up to three rows too low or too high at one end, and in a hundred
-/// one by more than six.
 const MAX_ROW_SHIFT: usize = 7;
 const ROW_SHIFTS: usize = 2 * MAX_ROW_SHIFT + 1;
 
-/// By how much less than the bytes the thumbnail and the pixels count for a place in the
-/// picture. Units that lie beside each other tell nearly the same.
 const PICTURE_EVIDENCE_DIVISOR: f32 = 10.0;
 
-/// How much may speak against a piece in the best of its places before it has none.
-///
-/// Of 784 pieces that got their place nothing spoke by more than 9 against that but for one,
-/// and by 20 at the least against seven of another shot of the scene.
 const UNPLACED_PENALTY: f32 = 11.0;
 
-/// What is less likely than any place in a picture.
 const NO_EVIDENCE: f32 = -1.0e9;
 
-/// Rows of units that a beginning has at the least, and what lies between two holes. Fewer
-/// say too little of whose they are.
 const MIN_ROWS: usize = 2;
 
-/// A photograph of which some is gone, put together around that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rebuilt {
-    /// Bytes of its beginning that the file has, in the order of the photograph.
     pub first_piece_len: u64,
-    /// Bytes of the medium between that and the first of the `parts`.
     pub gap_len: u64,
-    /// What it goes on with, in its order.
     pub parts: Box<[Part]>,
 }
 
-/// A part of a photograph with a hole in front of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
-    /// Its bytes, from the first on that the file has.
     pub range: ByteRange,
-    /// How the photograph goes on with it. The first part is the extent behind those of the
-    /// beginning, and each of the others the next one.
     pub resume_point: ResumePoint,
-    /// MCUs that it has.
     pub mcus: u32,
 }
 
-/// The data of a medium that has the coding of a photograph and is in no file.
 #[derive(Clone, Copy, Debug)]
 pub struct Leftovers<'a> {
-    /// Where images end in it.
     pub image_ends: &'a ImageEnds<'a>,
-    /// Where it lies.
     pub orphans: &'a [OrphanRun],
-    /// Bytes that somebody has.
     pub taken: &'a Spans,
 }
 
-/// Looks among the `leftovers` for what is left of `photograph` behind its `first_piece`.
 pub fn find_remaining_parts<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
@@ -146,7 +79,6 @@ pub fn find_remaining_parts<R: Read + Seek>(
     (rebuilt, search.cost)
 }
 
-/// The search for the parts of one photograph.
 struct LayoutSearch<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
@@ -169,10 +101,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         known.rebuilt()
     }
 
-    /// Reads the beginning of the photograph again.
-    ///
-    /// Up to where the second row shows whose data it is nothing but a fault does.
-    /// So of a beginning that ends before that nothing counts but the header.
     fn read_known(&mut self, first_piece: &[ByteRange]) -> Option<KnownParts> {
         let data_start = self.photograph.data_start_in_file();
         let mcus_per_row = self.photograph.mcus_per_row();
@@ -208,7 +136,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         })
     }
 
-    /// The bytes in `extents`, when a photograph can be as large.
     fn read(&mut self, extents: &[ByteRange]) -> Option<Vec<u8>> {
         let mut stream = ExtentReader::new(self.src, extents);
         let length = usize::try_from(stream.len()).ok()?;
@@ -220,15 +147,11 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         (bytes.len() == length).then_some(bytes)
     }
 
-    /// Adds to those `known` the parts of the photograph that go on from the last of them, one
-    /// after the other. They lie less than a row apart, so that what is below the hole touches
-    /// what is above it.
     fn extend_across_small_gaps(&mut self, known: &mut KnownParts) {
         let before = known.parts.len();
         while let Some(next) = self.next_touching_part(known) {
             known.parts.push(next);
         }
-        // All behind one that does not go on from there was counted from there.
         while known.parts.len() > before {
             let discontinuous = match self.compose_with(known, &[]) {
                 Some(composed) => {
@@ -244,8 +167,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         }
     }
 
-    /// The part of the photograph behind those `known`: the first piece of the leftovers that
-    /// goes on from the last of these.
     fn next_touching_part(&mut self, known: &KnownParts) -> Option<PlacedPart> {
         let gap = known.gap();
         if gap.mcu_index >= self.photograph.mcu_count() {
@@ -267,15 +188,12 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         None
     }
 
-    /// The parts that lie behind those `known` by what the `thumbnail` shows, and how many
-    /// of the last ones have their place by the end of the photograph.
     fn find_parts_by_thumbnail(
         &mut self,
         thumbnail: &Thumbnail,
         known: &KnownParts,
     ) -> (Vec<PlacedPart>, usize) {
         let (header, samples) = (self.photograph.header(), &known.mcus.samples);
-        // When the beginning does not say how the thumbnail lies, the end has to.
         let overlay = ThumbnailOverlay::best_match(thumbnail, header, samples, samples.len());
         let overlays = overlay.map_or_else(
             || ThumbnailOverlay::layouts(thumbnail, header).collect(),
@@ -289,12 +207,10 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         if let Some((part, predictor)) = self.find_end(known, &predictors) {
             (end, predictors) = (Some(part), vec![predictor]);
         } else if predictors.len() > 1 && !samples.is_empty() {
-            // A beginning that none of them shows speaks against the thumbnail.
             return (Vec::new(), 0);
         }
         let pieces = self.find_pieces(known, end.as_ref());
         let mut chains = PieceChain::join_touching(self.photograph, pieces);
-        // An end by itself has been looked at, and the photograph has only one.
         chains.retain(|chain| !chain.ends_image() || end.is_none() && chain.pieces.len() > 1);
         let mut parts = end.map_or_else(Vec::new, |end| self.parts_up_to(end, known, &mut chains));
         let counted = parts.len();
@@ -304,8 +220,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         (parts, counted)
     }
 
-    /// The `end` of the photograph, with the pieces in front of it that touch it: the last of
-    /// the `chains`, when its last piece does.
     fn parts_up_to(
         &mut self,
         end: PlacedPart,
@@ -321,7 +235,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             parts = chain.place(self.photograph.header(), offset);
         }
         parts.push(end);
-        // All in front of one that does not go on from there was counted from there.
         while parts.len() > 1 {
             let discontinuous = match self.compose_with(known, &parts) {
                 Some(composed) => self.first_discontinuous_part(&composed),
@@ -335,9 +248,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         parts
     }
 
-    /// Adds the `parts` to those `known`, but for those of which the pixels say that they are
-    /// not of one picture with the ones beside them. The last ones are `counted` from the end
-    /// and stay.
     fn add_consistent_parts(
         &mut self,
         known: &mut KnownParts,
@@ -347,7 +257,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         while !parts.is_empty() {
             let uncounted = parts.len().saturating_sub(counted);
             let Some(composed) = self.compose_with(known, &parts) else {
-                // Without them it was an image.
                 parts.drain(
                     ..if uncounted > 0 {
                         uncounted
@@ -365,7 +274,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
                 known.first_piece_len = composed.first_part_len;
                 break;
             };
-            // Of two that do not go together the shorter one goes, but none that is counted.
             let mcus = |part: usize| parts[part].data.mcus.len();
             let before = discontinuous
                 .checked_sub(1)
@@ -375,9 +283,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         known.parts.append(&mut parts);
     }
 
-    /// The first part of the photograph in `composed` of which the pixels say that it does
-    /// not go on with what is in front of it. What is below a hole touches what is above it
-    /// when less than a row is gone.
     fn first_discontinuous_part(&self, composed: &Composed) -> Option<usize> {
         let missing = &composed.missing_mcus;
         let is_small = |gap: &Range<usize>| gap.len() < self.photograph.mcus_per_row();
@@ -396,8 +301,6 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             .position(|(gap, end)| is_small(gap) && is_discontinuous(gap.end..end))
     }
 
-    /// Makes the file of the photograph with `parts` behind those `known`. `None` when it is
-    /// no image.
     fn compose_with(&mut self, known: &KnownParts, parts: &[PlacedPart]) -> Option<Composed> {
         let mut extents = known.extents.clone();
         let mut bytes = known.bytes.clone();
@@ -413,9 +316,7 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
     }
 }
 
-/// The end of the photograph, which the thumbnail shows.
 impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
-    /// The end of the photograph by one of the `predictors`, and that one.
     fn find_end<'t>(
         &mut self,
         known: &KnownParts,
@@ -424,23 +325,15 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let image_ends = self.likely_image_ends(&known.gap());
         image_ends.iter().find_map(|image_end| {
             let (end, predictor) = self.match_image_end(known, predictors, image_end)?;
-            // Their pixels can say that they are not of one picture.
             let composed = self.compose_with(known, slice::from_ref(&end))?;
             let is_consistent = self.first_discontinuous_part(&composed).is_none();
             is_consistent.then_some((end, predictor))
         })
     }
 
-    /// The ends of images behind the `gap` that can be the photograph's by what the index says
-    /// of them, the likeliest first.
     fn likely_image_ends(&self, gap: &GapStart) -> Vec<ImageEnd<'a>> {
-        /// Most that are read. Many of them are the ends of small images, which are
-        /// read in no time.
         const MAX_ENDS: usize = 8;
-        /// How far from what is expected the bytes in between are at the most, as a
-        /// logarithm.
         const MAX_DEVIATION: f32 = 1.0;
-        /// Places of an ending at which it is asked.
         const PLACES: u32 = 16;
 
         let missing = self.photograph.mcu_count() - gap.mcu_index;
@@ -468,12 +361,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         likely.into_iter().map(|(_, image_end)| image_end).collect()
     }
 
-    /// Where on the medium the photograph ends at the latest.
     fn max_photograph_end(&self, gap: &GapStart) -> u64 {
-        /// How many times more bytes the units that are missing may have than those
-        /// in the last rows in front of them: below a sky may lie a meadow.
         const MAX_RATE_INCREASE: f32 = 8.0;
-        /// Bytes to a unit that any photograph may have.
         const MIN_RATE: f32 = 16.0;
 
         let missing = to_f32(self.photograph.mcu_count() - gap.mcu_index);
@@ -481,13 +370,10 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         gap.offset.saturating_add(floor_to_usize(reach) as u64)
     }
 
-    /// The most MCUs that the end of the photograph can have. One is gone at least.
     fn max_end_mcus(&self, gap: &GapStart) -> usize {
         self.photograph.mcu_count() - gap.mcu_index - 1
     }
 
-    /// The part of `image_end` that is the end of the photograph, when one is by any of
-    /// the `predictors`, and that one.
     fn match_image_end<'t>(
         &mut self,
         known: &KnownParts,
@@ -498,8 +384,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let (start, bytes) = self.read_before_image_end(&gap, image_end)?;
         let bytes = bytes.as_slice();
         let data = MediumBytes { start, bytes };
-        // What was erased or never written has no data, and none in front of it is
-        // that of this ending.
         let sectors = bytes.as_chunks().0;
         let last_blank = sectors.iter().rposition(is_blank::<SECTOR_BYTES>);
         let written = last_blank.map_or(0, |sector| (sector + 1) * SECTOR_BYTES);
@@ -524,8 +408,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         Some((end, *predictor))
     }
 
-    /// The data in front of `image_end`, as far back as it can be the photograph's, and
-    /// where on the medium it lies.
     fn read_before_image_end(
         &mut self,
         gap: &GapStart,
@@ -546,8 +428,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         Some((start, bytes))
     }
 
-    /// The last MCUs of `data`, with which an image ends: those behind the byte `from`, and no
-    /// more than can be the photograph's.
     fn decode_tail<'b>(
         &mut self,
         gap: &GapStart,
@@ -561,7 +441,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         Some(tail)
     }
 
-    /// What `samples` show when they are the last ones of the photograph.
     fn match_as_last(
         &self,
         predictor: &Predictor<'_>,
@@ -571,16 +450,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         predictor.match_from_end(samples, first)
     }
 
-    /// The byte of `tail` from which on it is the photograph's, which its last MCUs
-    /// are by what they have `shown`. Its first one goes on from `dc_values`.
-    ///
-    /// More of it lies in front of those as a rule, and in front of that what was
-    /// written over the rest. That can be data of another photograph, and then it
-    /// decodes as well. Files are written in clusters, so the border is the end of one.
-    /// At each the pixels tell whether the picture goes on there, and the evidence
-    /// tells of the MCUs behind it whose they are. It is where both together say most.
-    ///
-    /// `None` when the picture goes on there all the same. Then all of it is another one.
     fn find_own_start(
         &self,
         known: &KnownParts,
@@ -588,9 +457,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         dc_values: DcValues,
         shown: &ThumbnailMatch,
     ) -> Option<usize> {
-        /// What a window may tell against the photograph besides what a plain one does.
-        /// Another shot of the scene tells less than that, and so goes on to where the
-        /// beginning ends. Nothing lies between the two then.
         const WINDOW_ALLOWANCE: f32 = 0.4;
 
         let (photograph, mcu_count) = (self.photograph, self.photograph.mcu_count());
@@ -605,17 +471,12 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         });
         let most = (evidence.enumerate()).max_by(|(_, one), (_, other)| one.total_cmp(other));
         let (best, _) = most?;
-        // In front of the first nothing decodes, or the picture is torn there. Nothing
-        // marks any other.
         if best > 0 && PieceBoundary::is_seamless(&boundaries, best) {
             return None;
         }
         PieceBoundary::piece_start(&boundaries[best..])
     }
 
-    /// The end of the photograph that `tail` is when its first MCU goes on from `dc_values`.
-    /// `None` when the bytes and the MCUs that are gone do not go together, or not as well as
-    /// they have to for one with so little `evidence`.
     fn accept_end(
         &self,
         gap: &GapStart,
@@ -627,7 +488,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
             (self.photograph.mcu_count(), self.photograph.mcus_per_row());
         let first_mcu = mcu_count.checked_sub(tail.mcus.len())?;
         let missing = first_mcu.checked_sub(gap.mcu_index)?;
-        // By less than a row nobody can tell how many bytes an MCU takes there.
         if missing == 0 || tail.mcus.len() < mcus_per_row {
             return None;
         }
@@ -644,10 +504,7 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
     }
 }
 
-/// The pieces of pictures in the leftovers.
 impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
-    /// The pieces between the parts `known` and the `end` of the photograph, or the furthest
-    /// place that this can have. They are in the order of the medium.
     fn find_pieces(&mut self, known: &KnownParts, end: Option<&PlacedPart>) -> Vec<UnplacedPiece> {
         let gap = known.gap();
         let until = end.map_or_else(|| self.max_photograph_end(&gap), |end| end.data.start());
@@ -657,7 +514,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
             .collect()
     }
 
-    /// The leftovers that end in the `range` or begin in it, or both.
     fn orphans_between(
         &self,
         range: Range<u64>,
@@ -668,8 +524,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         (orphans[first..].iter()).take_while(move |orphan| orphan.range.start.get() < range.end)
     }
 
-    /// The pieces in what `orphan` has behind the parts `known` and in front of the byte
-    /// `until` of the medium.
     fn pieces_in_run(
         &mut self,
         known: &KnownParts,
@@ -693,15 +547,12 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         pieces
     }
 
-    /// The bytes of the medium in `range`, to look for pieces in them.
     fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
         let range = ByteRange::from(range);
         self.cost.add_hypothesis(range.len);
         self.read(&[range])
     }
 
-    /// The last piece in `data`, with which an image ends when it says so. `None` when none of
-    /// that is of a picture as wide.
     fn last_piece_in(
         &mut self,
         known: &KnownParts,
@@ -730,7 +581,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         Some(piece.unwrap_or(nothing_from(first)))
     }
 
-    /// The piece that the last MCUs of `tail` are, none in front of the `first`.
     fn cut_out_piece(
         &mut self,
         known: &KnownParts,
@@ -743,7 +593,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         fitting.mcus.drop_first(first);
         let shown = fitting.mcus.len();
         let dc_values = fitting.mcus.centered_dc_values(header)?;
-        // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first_mcu = if header.restart_interval() > 0 {
             to_usize(fitting.mcus.start_position().mcu_index())
         } else {
@@ -758,8 +607,6 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         boundaries.drain(..last_without_evidence.unwrap_or(0));
         let (start, mut piece) =
             PieceBoundary::decode_piece(&boundaries, header, &fitting, self.scratch)?;
-        // A picture that goes on and has more contrast than there is between black and white
-        // is another photograph's, written with finer steps.
         if fitting.mcus.len() < shown
             && let Some(start) = start_of_picture_with(photograph, tail, piece.mcus.len())
         {
@@ -782,21 +629,16 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
     }
 }
 
-/// The beginning of the photograph, with the parts that go on from it.
 struct KnownParts {
     extents: Vec<ByteRange>,
     bytes: Vec<u8>,
     mcus: DecodedMcus,
-    /// Where these end.
     first_gap: GapStart,
-    /// Those that have their place, in the order of the photograph.
     parts: Vec<PlacedPart>,
-    /// Bytes of the beginning that the file of the photograph has with them.
     first_piece_len: u64,
 }
 
 impl KnownParts {
-    /// Where the last of them ends.
     fn gap(&self) -> GapStart {
         self.parts
             .last()
@@ -808,8 +650,6 @@ impl KnownParts {
         self.bytes.get(..usize::try_from(header_len).ok()?)
     }
 
-    /// Where `piece` lies in the picture when it goes on from the last of them. An image that
-    /// ends with it has to have as many MCUs as the photograph.
     fn offset_behind(
         &self,
         photograph: &Photograph,
@@ -853,34 +693,26 @@ impl KnownParts {
     }
 }
 
-/// Where what is known of the photograph ends, in front of a hole.
 #[derive(Clone, Copy)]
 struct GapStart {
-    /// How many MCUs of the photograph lie in front of there.
     mcu_index: usize,
-    /// Where on the medium the last whole one ends, and where the data does.
     offset: u64,
     data_end: u64,
-    /// Bytes to an MCU in the last rows. `None` when there are no MCUs.
     bytes_per_mcu: Option<f32>,
 }
 
 impl GapStart {
-    /// Bytes to an MCU in what is missing in front of data that has so many at its beginning.
     fn expected_rate(&self, rate_behind: f32) -> f32 {
         self.bytes_per_mcu
             .map_or(rate_behind, |own| own.midpoint(rate_behind))
     }
 
-    /// The logarithm of how many times more bytes lie in front of the byte `end` than so many
-    /// `missing` MCUs take.
     fn log_excess(&self, end: u64, missing: usize, rate_behind: f32) -> f32 {
         let bytes = usize::try_from(end.saturating_sub(self.offset)).unwrap_or(usize::MAX);
         let expected = to_f32(missing.max(1)) * self.expected_rate(rate_behind);
         (to_f32(bytes).max(1.0) / expected.max(1.0)).ln()
     }
 
-    /// The least that this is in front of any other part.
     fn min_excess(&self) -> f32 {
         match self.bytes_per_mcu {
             Some(_) => MIN_EXCESS,
@@ -888,13 +720,7 @@ impl GapStart {
         }
     }
 
-    /// How likely it is that so many MCUs are `missing` in front of the byte `end`: the
-    /// logarithm of a Student's t with four degrees of freedom.
     fn log_likelihood(&self, end: u64, missing: usize, rate_behind: f32) -> f32 {
-        /// By how much the bytes are off when both sides have as many to an MCU, and by what
-        /// share of the logarithm of how many times more one of them has. Of 2,007 holes half
-        /// were off by less than 0.016 where the two differed by less than a twentieth, and by
-        /// less than 0.175 where one had half as many again.
         const MIN_DEVIATION: f32 = 0.02;
         const DEVIATION_PER_LOG_RATIO: f32 = 0.25;
 
@@ -905,16 +731,12 @@ impl GapStart {
     }
 }
 
-/// Data of a picture, and the MCUs that it has.
 struct PieceData {
     range: ByteRange,
     bytes: Vec<u8>,
     mcus: DecodedMcus,
-    /// Where on the medium the last whole one of these ends.
     end: u64,
-    /// Bits of the first byte that are another MCU's.
     skipped_bits: u8,
-    /// Bytes to an MCU in the first rows, and in the last ones.
     bytes_per_mcu_at_start: f32,
     bytes_per_mcu_at_end: f32,
 }
@@ -937,7 +759,6 @@ impl PieceData {
         self.range.start.get()
     }
 
-    /// Where it ends when its first MCU is `first_mcu` of the photograph.
     fn gap_behind(&self, first_mcu: usize) -> GapStart {
         GapStart {
             mcu_index: first_mcu + self.mcus.len(),
@@ -948,7 +769,6 @@ impl PieceData {
     }
 }
 
-/// Data that may be a part of the photograph, with its place in that.
 struct PlacedPart {
     data: PieceData,
     first_mcu: usize,
@@ -960,7 +780,6 @@ impl PlacedPart {
         self.data.gap_behind(self.first_mcu)
     }
 
-    /// By how much its levels are raised to be those of the photograph.
     fn level_shift(&self, header: &JpegHeader) -> Level {
         let steps = header.level_per_dc_step();
         let own = self.data.mcus.start_position().dc_values();
@@ -975,7 +794,6 @@ impl PlacedPart {
         })
     }
 
-    /// How the photograph goes on with it when it begins with the extent of that number.
     fn resume_point(&self, extent: usize) -> Option<ResumePoint> {
         Some(ResumePoint {
             extent: u32::try_from(extent).ok()?,
@@ -986,27 +804,20 @@ impl PlacedPart {
     }
 }
 
-/// A piece of a picture as wide as the photograph's, with something else on both sides.
 struct UnplacedPiece {
     data: PieceData,
-    /// Whether an image ends with it.
     ends_image: bool,
-    /// The levels of its windows.
     window_levels: Vec<Level>,
-    /// How much the pixels speak for each column of MCUs to be that of its first one.
     column_scores: Vec<f32>,
 }
 
 impl UnplacedPiece {
-    /// Whether it can begin with the MCU `first_mcu` by what its data says of that. Nothing
-    /// does but a restart marker, whose eight numbers go round.
     fn can_begin_at(&self, header: &JpegHeader, first_mcu: usize) -> bool {
         let cycle = 8 * usize::from(header.restart_interval());
         let own_index = to_usize(self.data.mcus.start_position().mcu_index());
         cycle == 0 || first_mcu % cycle == own_index % cycle
     }
 
-    /// The part of the photograph that it is when it lies at `offset` in the picture.
     fn place(mut self, header: &JpegHeader, offset: PictureOffset) -> Option<PlacedPart> {
         let mcu_count = self.data.mcus.len();
         let dc_values = fit_dc_values(header, &mut self.data.mcus, offset.level_shift)?;
@@ -1018,19 +829,11 @@ impl UnplacedPiece {
     }
 }
 
-/// Leaves out the first of `mcus` that cannot be of one picture with the last ones.
-/// Returns the DC values from which the rest goes on when its levels are raised by
-/// `level_shift`, or by as little more or less as takes no block out of what lies between
-/// black and white.
-///
-/// Behind a marker the levels are those of the photograph, and it is the thumbnail
-/// that is off. `None` when it is by more than one of the same picture.
 fn fit_dc_values(
     header: &JpegHeader,
     mcus: &mut DecodedMcus,
     level_shift: Level,
 ) -> Option<DcValues> {
-    /// By how many levels a thumbnail is off at the most.
     const MAX_THUMBNAIL_DEVIATION: f32 = 12.0;
 
     if header.restart_interval() > 0 {
@@ -1041,8 +844,6 @@ fn fit_dc_values(
     Some(mcus.shifted_dc_values(header.dc_values_of_shift(level_shift), limits))
 }
 
-/// How many MCUs further on in a picture something lies, and by how much its levels are raised
-/// there.
 #[derive(Clone, Copy, Default)]
 struct PictureOffset {
     mcus: usize,
@@ -1073,26 +874,18 @@ impl Sub for PictureOffset {
     }
 }
 
-/// The last rows of some data, with what is missing behind it.
 struct BottomEdge<'a> {
     samples: &'a [McuSample],
     gap: GapStart,
 }
 
 impl BottomEdge<'_> {
-    /// How many MCUs are missing in front of `below`, fewer than a row, and by how much the
-    /// levels of that are raised to go on from these. Only some numbers are possible. `None`
-    /// when the lines at which the two touch do not say it.
-    ///
-    /// Of 1,544 holes of less than a row 1,414 were told to the unit, three by up to two
-    /// units off and three by more.
     fn step_to(
         &self,
         below: &PieceData,
         mcus_per_row: usize,
         is_possible: impl Fn(usize) -> bool,
     ) -> Option<PictureOffset> {
-        /// How much the lines have to tell, and how much more than for any other number.
         const MIN_EVIDENCE: f32 = 5.0;
         const MIN_MARGIN: f32 = 5.0;
 
@@ -1114,7 +907,6 @@ impl BottomEdge<'_> {
             .collect();
         steps.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
         let (&(most, evidence, step), others) = steps.split_first()?;
-        // When a row or more is gone, only the bytes say so.
         let further = (mcus_per_row..2 * mcus_per_row).filter(is_near);
         let second = (others.iter().map(|(all, ..)| *all))
             .chain(further.map(by_bytes))
@@ -1123,21 +915,16 @@ impl BottomEdge<'_> {
     }
 }
 
-/// Pieces that touch, with less than a row missing between each and the next. So they have one
-/// place in the picture together. There is always one at least.
 struct PieceChain {
     pieces: Vec<ChainedPiece>,
 }
 
 struct ChainedPiece {
     piece: UnplacedPiece,
-    /// Where it lies when the first piece of the chain is where the picture begins.
     offset: PictureOffset,
 }
 
 impl PieceChain {
-    /// The `pieces`, each together with those that touch it. They are in the order of the
-    /// medium, which is that of the photograph.
     fn join_touching(photograph: &Photograph, pieces: Vec<UnplacedPiece>) -> Vec<Self> {
         let mut chains: Vec<Self> = Vec::new();
         for piece in pieces {
@@ -1173,7 +960,6 @@ impl PieceChain {
         self.last().piece.ends_image
     }
 
-    /// Where it ends when its first piece is where the picture begins.
     fn end(&self) -> PictureOffset {
         let ChainedPiece { piece, offset } = self.last();
         PictureOffset {
@@ -1182,7 +968,6 @@ impl PieceChain {
         }
     }
 
-    /// Where it ends when its first MCU is `first_mcu` of the photograph.
     fn gap_behind(&self, first_mcu: usize) -> GapStart {
         let ChainedPiece { piece, offset } = self.last();
         piece.data.gap_behind(first_mcu + offset.mcus)
@@ -1195,14 +980,12 @@ impl PieceChain {
         }
     }
 
-    /// Where `piece` lies when it goes on from the last one of these.
     fn offset_behind(
         &self,
         photograph: &Photograph,
         piece: &UnplacedPiece,
     ) -> Option<PictureOffset> {
         let (above, end) = (self.bottom_edge(), self.end());
-        // Only what a restart marker says of the two counts, and that is their distance.
         let marked_end = to_usize((self.last().piece.data.mcus.end_position()).mcu_index());
         let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
             end.mcus + missing + piece.data.mcus.len() < photograph.mcu_count()
@@ -1211,8 +994,6 @@ impl PieceChain {
         Some(end + step)
     }
 
-    /// Where the chain lies in the picture when `below` goes on from the last piece of it. It
-    /// begins with the MCU `first_free` or behind that.
     fn offset_before(
         &self,
         photograph: &Photograph,
@@ -1235,7 +1016,6 @@ impl PieceChain {
         Some(below - (end + step))
     }
 
-    /// The parts of the photograph that its pieces are when it lies at `offset`.
     fn place(self, header: &JpegHeader, offset: PictureOffset) -> Vec<PlacedPart> {
         let pieces = self.pieces.into_iter();
         let parts =
@@ -1243,7 +1023,6 @@ impl PieceChain {
         parts.collect()
     }
 
-    /// How much the pixels of its pieces speak for `first_mcu` to be its first one.
     fn column_score(&self, first_mcu: usize, mcus_per_row: usize) -> f32 {
         let scores = self.pieces.iter().map(|ChainedPiece { piece, offset }| {
             piece.column_scores[(first_mcu + offset.mcus) % mcus_per_row]
@@ -1251,7 +1030,6 @@ impl PieceChain {
         scores.sum()
     }
 
-    /// How much the `predictor` tells for `first_mcu` to be its first one.
     fn thumbnail_evidence(&self, predictor: &Predictor<'_>, first_mcu: usize) -> Option<f32> {
         let evidence = self.pieces.iter().map(|ChainedPiece { piece, offset }| {
             let samples = &piece.data.mcus.samples;
@@ -1262,52 +1040,37 @@ impl PieceChain {
     }
 }
 
-/// The search for the places of chains between the first parts of the photograph and its end,
-/// by what the thumbnail shows of the picture there.
 struct MiddleSearch<'a> {
     photograph: &'a Photograph,
     gap: GapStart,
-    /// The part behind it. `None` when that is not known.
     end: Option<&'a PlacedPart>,
-    /// The parts that have their place: the first MCU of each, and the levels of its windows.
     known: Vec<(usize, Vec<Level>)>,
 }
 
-/// Where in the picture a chain can lie by one view of the thumbnail.
 struct ChainPlacements<'c> {
     chain: &'c PieceChain,
-    /// How much that tells of the chain in the best of them. Nought when there are none.
     evidence: f32,
     all: Vec<Placement>,
 }
 
-/// A place in the picture that a chain can have.
 struct Placement {
     first_mcu: usize,
-    /// How much the pixels speak for it, less what everything together says for the best one.
     column_score: f32,
     bands: Vec<RowBand>,
 }
 
-/// Some rows of MCUs, and how well a thumbnail shows them by how it lies.
 #[derive(Clone, Copy)]
 struct RowBand {
-    /// Where in the picture their middle is: nought at the top, and one at the bottom.
     vertical_position: f32,
-    /// How well when it lies so many rows lower than the picture, from `-MAX_ROW_SHIFT` to
-    /// `MAX_ROW_SHIFT`.
     evidence_by_shift: [f32; ROW_SHIFTS],
 }
 
-/// One way to lay all chains out: the first MCU of each that has a place.
 struct Layout {
     evidence: f32,
     alignment: ThumbnailAlignment,
     first_mcus: Vec<Option<usize>>,
 }
 
-/// How a thumbnail lies over its picture: how many rows too low at the top, and how many
-/// at the bottom.
 #[derive(Clone, Copy, Debug)]
 struct ThumbnailAlignment {
     top: f32,
@@ -1327,12 +1090,6 @@ impl<'a> MiddleSearch<'a> {
         }
     }
 
-    /// The parts of the photograph that the `chains` are by the one of the `predictors` that
-    /// shows most of them.
-    ///
-    /// Each lies behind the one in front of it, on the medium and in the picture. The
-    /// thumbnail can lie a little too low or too high over all of them, and then does so over
-    /// the parts of which it is known where they belong.
     fn place_chains(
         &self,
         predictors: &[Predictor<'_>],
@@ -1356,8 +1113,6 @@ impl<'a> MiddleSearch<'a> {
         parts.flatten().collect()
     }
 
-    /// Where each of the `chains` can lie by what the `predictor` shows, the map of that, and
-    /// how much it tells of all of them. `None` when it shows none.
     fn placements<'c>(
         &self,
         predictor: &Predictor<'_>,
@@ -1387,12 +1142,7 @@ impl<'a> MiddleSearch<'a> {
         (evidence > 0.0).then_some((evidence, map, placements))
     }
 
-    /// By how many MCUs the thumbnail shows the picture too far to the right in this `map`.
-    ///
-    /// That is what the parts say of which it is known where they are, and the `chains` that
-    /// have a place, whose pixels say in which column they begin.
     fn horizontal_shift(&self, map: &PredictionMap, chains: &[ChainPlacements<'_>]) -> isize {
-        /// The most. That is a pixel of the thumbnail, or two.
         const MAX_SHIFT: isize = 2;
 
         let mcus_per_row = self.photograph.mcus_per_row();
@@ -1437,15 +1187,12 @@ impl<'a> MiddleSearch<'a> {
         best.map_or(0, |(_, shift)| shift)
     }
 
-    /// Where in the picture `chain` can lie by what the `predictor` says, of which this is the
-    /// `map`, and how much that tells. `None` when that shows it in none of these places.
     fn find_placements(
         &self,
         predictor: &Predictor<'_>,
         map: &PredictionMap,
         chain: &PieceChain,
     ) -> Option<(f32, Vec<Placement>)> {
-        /// Places that are asked how much the thumbnail tells there.
         const MAX_ASKED: usize = 20;
 
         let possible = self.possible_first_mcus(chain)?;
@@ -1453,14 +1200,11 @@ impl<'a> MiddleSearch<'a> {
             .flat_map(|first_mcu| self.placements_in_column(map, chain, first_mcu..possible.end))
             .collect();
         all.sort_by(|one, other| (other.unshifted_evidence()).total_cmp(&one.unshifted_evidence()));
-        // The end of a photograph has one place in it. This has the best of many, and so has to
-        // tell more by as much as says which.
         let required = MIN_END_EVIDENCE + to_f32(all.len()).ln();
         let evidence = (all.iter().take(MAX_ASKED))
             .filter_map(|placement| chain.thumbnail_evidence(predictor, placement.first_mcu))
             .find(|evidence| *evidence >= required)?;
 
-        // A thumbnail can show a picture badly and yet show nothing else as well.
         let best = (all.iter().map(Placement::best_evidence)).fold(NO_EVIDENCE, f32::max);
         for placement in &mut all {
             placement.column_score -= best;
@@ -1470,7 +1214,6 @@ impl<'a> MiddleSearch<'a> {
         Some((evidence, all))
     }
 
-    /// The MCUs with which `chain` can begin by how many bytes lie in front of it.
     fn possible_first_mcus(&self, chain: &PieceChain) -> Option<Range<usize>> {
         let (known, first) = (self.gap.mcu_index, &chain.first().piece.data);
         let bytes = usize::try_from(first.start().checked_sub(self.gap.offset)?).ok()?;
@@ -1483,7 +1226,6 @@ impl<'a> MiddleSearch<'a> {
         let end = known
             + floor_to_usize(expected * (-self.gap.min_excess()).exp())
             + 2 * self.photograph.mcus_per_row();
-        // Something is gone behind it, or it is the end of the photograph.
         let behind = self
             .end
             .map_or(self.photograph.mcu_count(), |end| end.first_mcu);
@@ -1495,18 +1237,13 @@ impl<'a> MiddleSearch<'a> {
         })
     }
 
-    /// The columns in which `chain` begins most likely, by how well the `map` shows it in the
-    /// best of the rows and by its pixels: the first of the `possible` places in each.
     fn likely_columns(
         &self,
         map: &PredictionMap,
         chain: &PieceChain,
         possible: &Range<usize>,
     ) -> Vec<usize> {
-        /// Columns of units of which every row is looked at. Of 1,011 pieces the first one lay
-        /// in the best for 95 in 100, and in the second best for nearly all others.
         const MAX_COLUMNS: usize = 4;
-        /// Windows of the longest piece that the columns are judged by.
         const MAX_WINDOWS: usize = 128;
 
         let mcus_per_row = self.photograph.mcus_per_row();
@@ -1538,7 +1275,6 @@ impl<'a> MiddleSearch<'a> {
             .collect()
     }
 
-    /// The places of `chain` in all rows of a `column`, which has an MCU of each row.
     fn placements_in_column(
         &self,
         map: &PredictionMap,
@@ -1567,15 +1303,11 @@ impl<'a> MiddleSearch<'a> {
         placements.collect()
     }
 
-    /// Whether `chain` can begin with the MCU `first_mcu` by what its longest piece says.
     fn can_begin_at(&self, chain: &PieceChain, first_mcu: usize) -> bool {
         let ChainedPiece { piece, offset } = chain.longest();
         piece.can_begin_at(self.photograph.header(), first_mcu + offset.mcus)
     }
 
-    /// How well `map` shows some data whose windows have these `levels`, a few rows at a time,
-    /// for each of so many `rows` that its first MCU can lie in: that of `first_mcu`, and
-    /// those below.
     fn evidence_bands(
         &self,
         map: &PredictionMap,
@@ -1583,8 +1315,6 @@ impl<'a> MiddleSearch<'a> {
         first_mcu: usize,
         rows: usize,
     ) -> Vec<Vec<RowBand>> {
-        /// Rows of units in a band: so few that the thumbnail lies the same over all of them, and
-        /// enough to say how.
         const BAND_ROWS: usize = 8;
 
         let mcus_per_row = self.photograph.mcus_per_row();
@@ -1616,8 +1346,6 @@ impl<'a> MiddleSearch<'a> {
             };
             let middle = first_mcu + levels.len() * WINDOW_MCUS / 2;
             for (row, bands) in bands_by_row.iter_mut().enumerate() {
-                // Where that leads out of the picture it is as well as in the last row that
-                // does not.
                 let fit_at =
                     |shift: usize| fits[(row + shift).clamp(first, last)].unwrap_or_default();
                 bands.push(RowBand {
@@ -1629,16 +1357,10 @@ impl<'a> MiddleSearch<'a> {
         bands_by_row
     }
 
-    /// Where in the picture an MCU lies: nought at the top, and one at the bottom.
     fn vertical_position(&self, mcu_index: usize) -> f32 {
         to_f32(mcu_index) / to_f32(self.photograph.mcu_count())
     }
 
-    /// The first MCU of each of the `chains`, and how the thumbnail lies over the picture when
-    /// it is that. `None` for one that has no place that is likelier than all others together.
-    ///
-    /// Of 709 places in the picture 94 in 100 were the right one to the unit, and most others
-    /// lay a row away. Of 17 that were less likely than that four were right.
     fn most_likely_layout(
         &self,
         map: &PredictionMap,
@@ -1651,8 +1373,6 @@ impl<'a> MiddleSearch<'a> {
         let mut layouts: Vec<Layout> = ThumbnailAlignment::all()
             .map(|alignment| self.lay_out(alignment, &known, chains))
             .collect();
-        // The best ways for two rows can say nearly the same. So it is what all of them say
-        // together, each as likely as it is.
         layouts.sort_by(|one, other| other.evidence.total_cmp(&one.evidence));
         let highest = layouts.first().map_or(0.0, |layout| layout.evidence);
         let likelihoods: Vec<f32> = (layouts.iter())
@@ -1674,9 +1394,6 @@ impl<'a> MiddleSearch<'a> {
         places.collect()
     }
 
-    /// The likeliest place for each of the `chains`, behind those in front of it, when the
-    /// thumbnail lies over the picture as `alignment` says. The bands that are `known` say
-    /// how likely that is.
     fn lay_out(
         &self,
         alignment: ThumbnailAlignment,
@@ -1720,8 +1437,6 @@ impl<'a> MiddleSearch<'a> {
         }
     }
 
-    /// Where `chain` lies when it begins with the MCU `first_mcu`, for its longest piece to be
-    /// as bright as the `map` of the thumbnail shows it that lies so.
     fn offset_by_thumbnail(
         &self,
         map: &PredictionMap,
@@ -1742,7 +1457,6 @@ impl<'a> MiddleSearch<'a> {
     }
 }
 
-/// A gap with data in it that has no place, and may be the photograph's for all that.
 struct SkippingGap {
     start: GapStart,
     skipped_bytes: u64,
@@ -1758,8 +1472,6 @@ impl SkippingGap {
         }
     }
 
-    /// How likely it is that `behind` begins with the MCU `first_mcu`, as a logarithm. When
-    /// what was skipped is the photograph's only the others are to be guessed.
     fn log_likelihood(&self, first_mcu: usize, behind: &PieceData) -> f32 {
         let (end, rate) = (behind.start(), behind.bytes_per_mcu_at_start);
         let missing = first_mcu - self.start.mcu_index;
@@ -1772,7 +1484,6 @@ impl SkippingGap {
             .filter(|others| *others > 0);
         let around = others.map_or(0.0, |others| {
             let end = end.saturating_sub(self.skipped_bytes);
-            // Fewer MCUs are as many times surer.
             let surer = to_f32(missing) / to_f32(others);
             self.start.log_likelihood(end, others, rate).exp() * surer
         });
@@ -1781,12 +1492,10 @@ impl SkippingGap {
 }
 
 impl Placement {
-    /// What everything together says for it when the thumbnail lies as its picture does.
     fn unshifted_evidence(&self) -> f32 {
         self.column_score + self.evidence_at(MAX_ROW_SHIFT)
     }
 
-    /// The most that it says for it when that lies a little too low or too high.
     fn best_evidence(&self) -> f32 {
         let by_shift = (0..ROW_SHIFTS).map(|shift| self.evidence_at(shift));
         self.column_score + by_shift.fold(f32::MIN, f32::max)
@@ -1799,10 +1508,7 @@ impl Placement {
 }
 
 impl ThumbnailAlignment {
-    /// All that are asked about: in steps of a quarter of a row, as far as there is a row
-    /// beside it.
     fn all() -> impl Iterator<Item = Self> {
-        /// A band says it to a tenth of a row.
         const STEPS_PER_ROW: usize = 4;
 
         let max_shift = MAX_ROW_SHIFT - 1;
@@ -1813,13 +1519,7 @@ impl ThumbnailAlignment {
         shifts().flat_map(move |top| shifts().map(move |bottom| Self { top, bottom }))
     }
 
-    /// How usual it is for a picture that has so many `rows`, as a logarithm.
-    ///
-    /// In the middle a thumbnail is off by a part of one of its pixels, whichever of those of
-    /// the picture it was made from. From there up and down it is off by nothing as a rule,
-    /// and by a hundredth of the height when it shows a little more than the picture does.
     fn log_prior(self, rows: usize) -> f32 {
-        /// Rows of pixels in a thumbnail. The rule for the files of cameras demands 160 by 120.
         const THUMBNAIL_HEIGHT: f32 = 120.0;
         const MIDDLE_DEVIATION: f32 = 0.3;
         const STRETCH_DEVIATION: f32 = 0.3;
@@ -1834,8 +1534,6 @@ impl ThumbnailAlignment {
         self.top + (self.bottom - self.top) * vertical_position
     }
 
-    /// How well the thumbnail shows all of `bands` when it lies so. Between whole rows that
-    /// is on the parabola through the three that are nearest.
     fn evidence(self, bands: &[RowBand]) -> f32 {
         let evidence = bands.iter().map(|band| {
             let row = self.row_shift_at(band.vertical_position) + to_f32(MAX_ROW_SHIFT);
