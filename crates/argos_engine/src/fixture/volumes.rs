@@ -228,7 +228,7 @@ pub fn gpt_image(len: usize, partitions: &[RangeInclusive<u64>]) -> Vec<u8> {
 ///
 /// Entries outside the image keep the checksum they had, and so does a header
 /// that claims more than its sector.
-pub fn gpt_reseal(image: &mut [u8], at: usize) {
+pub fn update_gpt_checksums(image: &mut [u8], at: usize) {
     let field = |image: &[u8], offset: usize| {
         let raw = &image[at + offset..at + offset + 4];
         u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize
@@ -297,8 +297,8 @@ pub const NTFS_RECORD: usize = 1024;
 
 /// Number of the first record that is not one of the system's, and where it
 /// lies in the default [`NtfsLayout`].
-pub const NTFS_FILE: u64 = 24;
-pub const NTFS_FILE_AT: usize = 4 * NTFS_CLUSTER + NTFS_FILE as usize * NTFS_RECORD;
+pub const NTFS_FIRST_FILE: u64 = 24;
+pub const NTFS_FIRST_FILE_AT: usize = 4 * NTFS_CLUSTER + NTFS_FIRST_FILE as usize * NTFS_RECORD;
 
 /// When the files of NTFS fixtures were made, written and deleted: hundreds of
 /// nanoseconds since 1601.
@@ -327,20 +327,20 @@ impl NtfsVolume {
     /// An empty volume of `len` bytes.
     #[must_use]
     pub fn new(len: usize) -> Self {
-        Self::laid_out(len, NtfsLayout::default())
+        Self::with_layout(len, NtfsLayout::default())
     }
 
     /// The same, laid out as `layout` says.
     #[must_use]
-    pub fn laid_out(len: usize, layout: NtfsLayout) -> Self {
+    pub fn with_layout(len: usize, layout: NtfsLayout) -> Self {
         let table = layout.table.clone();
         let clusters: u64 = table.iter().map(|&(_, count)| count).sum();
-        let table_bytes = clusters * layout.cluster as u64;
+        let encoded_table = clusters * layout.cluster as u64;
         let mirror_bytes = 4 * layout.record;
         let mut volume = Self {
             bytes: vec![0; len],
             layout,
-            next: NTFS_FILE,
+            next: NTFS_FIRST_FILE,
             used: BTreeSet::from([0]),
         };
         let mirror = [(volume.mirror(), volume.clusters(mirror_bytes))];
@@ -349,13 +349,13 @@ impl NtfsVolume {
         let bitmap = [(Self::BITMAP, volume.clusters(bitmap_bytes as usize))];
         let space = counted * volume.layout.cluster as u64;
         for (number, name, stream, runs, size) in [
-            (0, "$MFT", "", table.as_slice(), table_bytes),
+            (0, "$MFT", "", table.as_slice(), encoded_table),
             (1, "$MFTMirr", "", &mirror, mirror_bytes as u64),
             (6, "$Bitmap", "", &bitmap, bitmap_bytes),
             // None of its clusters is bad, so all of them are a hole here.
             (8, "$BadClus", "$Bad", &[(NTFS_HOLE, counted)], space),
         ] {
-            let record = NtfsRecord::live(name).created(volume.layout.formatted);
+            let record = NtfsRecord::live(name).created_at(volume.layout.formatted);
             volume.set(number, record.stream(stream, runs, size));
         }
         volume
@@ -393,7 +393,7 @@ impl NtfsVolume {
 
     /// Makes `record` the one with this number.
     pub fn set(&mut self, number: u64, mut record: NtfsRecord) {
-        for (first, count) in record.live_runs() {
+        for (first, count) in record.clusters_in_use() {
             self.used.extend(first..first + count);
         }
         record.cluster = self.layout.cluster;
@@ -419,7 +419,7 @@ impl NtfsVolume {
 
     /// Writes the content of `file` where it lies, and adds it to `record`.
     #[must_use]
-    pub fn hold(&mut self, record: NtfsRecord, file: &FilePlan) -> NtfsRecord {
+    pub fn store_content(&mut self, record: NtfsRecord, file: &FilePlan) -> NtfsRecord {
         let mut content = file.content.as_slice();
         let mut runs = Vec::new();
         for &(at, len) in &file.parts {
@@ -489,11 +489,11 @@ impl NtfsVolume {
 }
 
 /// An NTFS volume of `len` bytes with one deleted file, in record
-/// [`NTFS_FILE`].
+/// [`NTFS_FIRST_FILE`].
 #[must_use]
 pub fn ntfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     let mut volume = NtfsVolume::new(len);
-    let record = volume.hold(NtfsRecord::deleted(&file.name), file);
+    let record = volume.store_content(NtfsRecord::deleted(&file.name), file);
     volume.add(record);
     volume.into_bytes()
 }
@@ -504,7 +504,7 @@ pub struct NtfsRecord {
     /// Bit 0 for a file that exists, and bit 1 for a folder.
     flags: u16,
     /// How many files have had the record.
-    count: u16,
+    sequence: u16,
     base: Option<u64>,
     sequence_at: usize,
     attributes: Vec<u8>,
@@ -544,7 +544,7 @@ impl NtfsRecord {
         if name.is_empty() {
             return record;
         }
-        record.attribute(0x30, &ntfs_name(name, NTFS_CREATED, 0))
+        record.attribute(0x30, &ntfs_file_name(name, NTFS_CREATED, 0))
     }
 
     /// The record of a deleted file that goes on with the one numbered `base`.
@@ -552,7 +552,7 @@ impl NtfsRecord {
     pub fn extension(base: u64) -> Self {
         Self {
             flags: 0,
-            count: 1,
+            sequence: 1,
             base: Some(base),
             sequence_at: 48,
             attributes: Vec::new(),
@@ -564,14 +564,14 @@ impl NtfsRecord {
 
     /// Makes `time` the one its file was made at.
     #[must_use]
-    pub fn created(mut self, time: u64) -> Self {
+    pub fn created_at(mut self, time: u64) -> Self {
         put(&mut self.attributes, 24, &time.to_le_bytes());
         self
     }
 
     /// Makes it the record of a folder.
     #[must_use]
-    pub fn folder(mut self) -> Self {
+    pub fn as_folder(mut self) -> Self {
         self.flags |= 2;
         put(&mut self.attributes, Self::NAME + 56, &NTFS_FOLDER);
         self
@@ -580,7 +580,7 @@ impl NtfsRecord {
     /// Puts its file in the folder that `reference` is of
     /// ([`ntfs_reference`]).
     #[must_use]
-    pub fn within(mut self, reference: u64) -> Self {
+    pub fn in_folder(mut self, reference: u64) -> Self {
         put(&mut self.attributes, Self::NAME, &reference.to_le_bytes());
         self
     }
@@ -588,7 +588,7 @@ impl NtfsRecord {
     /// Makes its file one that was made when `times` start, and changed for the
     /// last time when they end.
     #[must_use]
-    pub fn lasting(mut self, times: Range<u64>) -> Self {
+    pub fn with_times(mut self, times: Range<u64>) -> Self {
         for (at, time) in [(0, times.start), (16, times.end)] {
             put(&mut self.attributes, 24 + at, &time.to_le_bytes());
             let at = Self::NAME + 8 + at;
@@ -599,15 +599,15 @@ impl NtfsRecord {
 
     /// Makes `count` files have had the record, this one the last.
     #[must_use]
-    pub fn counted(mut self, count: u16) -> Self {
-        self.count = count;
+    pub fn with_sequence_number(mut self, sequence: u16) -> Self {
+        self.sequence = sequence;
         self
     }
 
     /// The record as Linux writes it: with its update sequence where others
     /// have the number of the record.
     #[must_use]
-    pub fn unnumbered(mut self) -> Self {
+    pub fn without_record_number(mut self) -> Self {
         self.sequence_at = 42;
         self
     }
@@ -621,7 +621,7 @@ impl NtfsRecord {
     }
 
     /// The clusters it holds while its file exists.
-    fn live_runs(&self) -> impl Iterator<Item = (u64, u64)> {
+    fn clusters_in_use(&self) -> impl Iterator<Item = (u64, u64)> {
         let is_live = self.flags & 1 != 0;
         let runs = self.runs.iter().copied().filter(move |_| is_live);
         runs.filter(|&(first, _)| first != NTFS_HOLE)
@@ -688,7 +688,7 @@ impl NtfsRecord {
     /// Adds an `$ATTRIBUTE_LIST`: which records hold the parts of a stream,
     /// each with the cluster it begins with.
     #[must_use]
-    pub fn list(self, stream: &str, parts: &[(u64, u64)]) -> Self {
+    pub fn attribute_list(self, stream: &str, parts: &[(u64, u64)]) -> Self {
         let name = utf16(stream);
         let entry = |&(first, record): &(u64, u64)| {
             let mut entry = vec![0; (26 + name.len()).next_multiple_of(8)];
@@ -706,9 +706,9 @@ impl NtfsRecord {
         self.attribute(0x20, &list)
     }
 
-    /// Says of each stream that begins here how many bytes were allotted to it,
+    /// Says of each stream that begins here how many bytes were allocated to it,
     /// in this record and in others.
-    fn allot(&mut self) {
+    fn update_allocated_sizes(&mut self) {
         let cluster = self.cluster as u64;
         let mut rest = self.attributes.as_mut_slice();
         while !rest.is_empty() {
@@ -716,8 +716,8 @@ impl NtfsRecord {
             let len = field(0) >> 32;
             if rest[8] == 1 && field(16) == 0 {
                 let held = field(24).wrapping_add(1) * cluster;
-                let allotted = field(48).next_multiple_of(cluster).max(held);
-                put(rest, 40, &allotted.to_le_bytes());
+                let allocated = field(48).next_multiple_of(cluster).max(held);
+                put(rest, 40, &allocated.to_le_bytes());
             }
             rest = &mut rest[len as usize..];
         }
@@ -726,7 +726,7 @@ impl NtfsRecord {
     /// The record as number `number` of a table with records of `len` bytes.
     #[must_use]
     pub fn into_bytes(mut self, number: u64, len: usize) -> Vec<u8> {
-        self.allot();
+        self.update_allocated_sizes();
         let mut raw = vec![0; len];
         let sectors = len / SECTOR;
         let sequence_at = self.sequence_at;
@@ -735,7 +735,7 @@ impl NtfsRecord {
         put(&mut raw, 0, b"FILE");
         put(&mut raw, 4, &(sequence_at as u16).to_le_bytes());
         put(&mut raw, 6, &(sectors as u16 + 1).to_le_bytes());
-        put(&mut raw, 16, &self.count.to_le_bytes());
+        put(&mut raw, 16, &self.sequence.to_le_bytes());
         put(&mut raw, 20, &(attributes_at as u16).to_le_bytes());
         put(&mut raw, 22, &self.flags.to_le_bytes());
         put(&mut raw, 24, &(end as u32 + 8).to_le_bytes());
@@ -747,7 +747,7 @@ impl NtfsRecord {
         }
         put(&mut raw, attributes_at, &self.attributes);
         put(&mut raw, end, &u32::MAX.to_le_bytes());
-        ntfs_seal(&mut raw);
+        apply_update_sequence(&mut raw);
         raw
     }
 }
@@ -755,17 +755,17 @@ impl NtfsRecord {
 /// A reference to a record: its number, and in the top bits how many files it
 /// has had.
 #[must_use]
-pub const fn ntfs_reference(number: u64, count: u16) -> u64 {
-    number | (count as u64) << 48
+pub const fn ntfs_reference(number: u64, sequence: u16) -> u64 {
+    number | (sequence as u64) << 48
 }
 
-/// The attribute of a folder in a [`ntfs_name`].
+/// The attribute of a folder in a [`ntfs_file_name`].
 const NTFS_FOLDER: [u8; 4] = 0x1000_0000_u32.to_le_bytes();
 
 /// The value of a `$FILE_NAME` attribute, which directory indexes copy. It is
 /// that of a file in the root.
 #[must_use]
-pub fn ntfs_name(name: &str, created: u64, size: u64) -> Vec<u8> {
+pub fn ntfs_file_name(name: &str, created: u64, size: u64) -> Vec<u8> {
     let units = utf16(name);
     let mut value = vec![0; 66];
     put(&mut value, 0, &ntfs_reference(5, 1).to_le_bytes());
@@ -782,8 +782,8 @@ pub fn ntfs_name(name: &str, created: u64, size: u64) -> Vec<u8> {
 /// ([`ntfs_reference`]), was made when `times` start and changed for the last
 /// time when they end.
 #[must_use]
-pub fn ntfs_folder(reference: u64, name: &str, times: Range<u64>) -> Vec<u8> {
-    let mut value = ntfs_name(name, times.start, 0);
+pub fn ntfs_folder_name(reference: u64, name: &str, times: Range<u64>) -> Vec<u8> {
+    let mut value = ntfs_file_name(name, times.start, 0);
     put(&mut value, 0, &reference.to_le_bytes());
     put(&mut value, 24, &times.end.to_le_bytes());
     put(&mut value, 56, &NTFS_FOLDER);
@@ -792,7 +792,7 @@ pub fn ntfs_folder(reference: u64, name: &str, times: Range<u64>) -> Vec<u8> {
 
 /// Stamps the update sequence of a file record or an index buffer: the last two
 /// bytes of each sector move into the array that its header gives the place of.
-fn ntfs_seal(raw: &mut [u8]) {
+fn apply_update_sequence(raw: &mut [u8]) {
     let field = |raw: &[u8], at: usize| usize::from(u16::from_le_bytes([raw[at], raw[at + 1]]));
     let (array_at, entries) = (field(raw, 4), field(raw, 6));
     raw[array_at] = 1;
@@ -828,14 +828,14 @@ pub fn run_list(runs: &[(u64, u64)]) -> Vec<u8> {
     list
 }
 
-/// A directory index buffer with an entry for each record and [`ntfs_name`]
+/// A directory index buffer with an entry for each record and [`ntfs_file_name`]
 /// given, from which those of the `removed` records were taken in that order.
 ///
 /// An entry is taken out by moving those behind it over it, the mark of the end
 /// among them. So older copies follow the list, and the first of them has lost
 /// its header to that mark.
 #[must_use]
-pub fn ntfs_indx(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
+pub fn ntfs_index_buffer(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
     const HEADER: usize = 0x18;
     const FIRST: usize = 0x40;
     const END: usize = 16;
@@ -873,7 +873,7 @@ pub fn ntfs_indx(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8> {
     );
     let used = (end + END - HEADER) as u32;
     put(&mut buffer, HEADER + 4, &used.to_le_bytes());
-    ntfs_seal(&mut buffer);
+    apply_update_sequence(&mut buffer);
     buffer
 }
 
@@ -908,13 +908,13 @@ const EXT4_INODE_BYTES: usize = 256;
 const EXT4_INODES_PER_GROUP: u32 = 16;
 
 /// Blocks per group in ext4 fixtures. The first block is in no group.
-pub const EXT4_GROUP: usize = 8192;
+pub const EXT4_BLOCKS_PER_GROUP: usize = 8192;
 
 /// First block of the inode table in ext4 fixtures.
 const EXT4_INODE_TABLE: usize = 3;
 
 /// Number of the deleted file's inode in ext4 fixtures.
-pub const EXT4_FILE: usize = 12;
+pub const EXT4_DELETED_FILE: usize = 12;
 
 /// First block of the journal in ext4 fixtures. Its superblock lies here, the
 /// log after it.
@@ -925,18 +925,18 @@ pub const EXT4_JOURNAL_BLOCKS: usize = 11;
 
 /// The block that holds the extents of a file in more than four parts in ext4
 /// fixtures.
-pub const EXT4_LEAF: usize = 19;
+pub const EXT4_EXTENT_LEAF: usize = 19;
 
-/// The block that [`ext4_in_use`] writes its bitmap to, and the one behind it,
+/// The block that [`mark_ext4_blocks_used`] writes its bitmap to, and the one behind it,
 /// which has the bitmap of the inodes. The fixtures mark none of these.
-pub const EXT4_BITMAP: usize = 40;
-const EXT4_INODE_BITMAP: usize = EXT4_BITMAP + 1;
+pub const EXT4_BLOCK_BITMAP: usize = 40;
+const EXT4_INODE_BITMAP: usize = EXT4_BLOCK_BITMAP + 1;
 
 /// Where ext4 fixtures hold the inode of the deleted file: as it is today, and
 /// as the transaction that wrote the file and the one that deleted it left it.
-pub const EXT4_FILE_AT: usize = ext4_inode_at(EXT4_FILE);
-pub const EXT4_FILE_WRITTEN_AT: usize = ext4_copied_at(EXT4_JOURNAL + 2);
-pub const EXT4_FILE_DELETED_AT: usize = ext4_copied_at(EXT4_JOURNAL + 6);
+pub const EXT4_DELETED_FILE_AT: usize = ext4_inode_at(EXT4_DELETED_FILE);
+pub const EXT4_JOURNALED_CREATION_AT: usize = ext4_copied_at(EXT4_JOURNAL + 2);
+pub const EXT4_JOURNALED_DELETION_AT: usize = ext4_copied_at(EXT4_JOURNAL + 6);
 
 /// Where the table of an ext4 fixture holds inode `number`.
 const fn ext4_inode_at(number: usize) -> usize {
@@ -945,7 +945,7 @@ const fn ext4_inode_at(number: usize) -> usize {
 
 /// Where a copy in `block` of the file's part of the table holds the file.
 const fn ext4_copied_at(block: usize) -> usize {
-    block * EXT4_BLOCK + EXT4_FILE_AT % EXT4_BLOCK
+    block * EXT4_BLOCK + EXT4_DELETED_FILE_AT % EXT4_BLOCK
 }
 
 /// An ext4 volume of `len` bytes where `file` was written and then deleted,
@@ -972,7 +972,7 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
     // An inode has room for four extents, or for the block that holds more.
     let in_leaf = parts.len() > 4;
     let extents = ext4_extent_node(&parts);
-    let index = ext4_index_node(EXT4_LEAF);
+    let index = ext4_index_node(EXT4_EXTENT_LEAF);
     let tree = if in_leaf { &index } else { &extents };
     let written = ext4_inode(EXT4_REGULAR, 1, file.content.len(), tree);
     let mut deleted = ext4_inode(EXT4_REGULAR, 0, 0, &ext4_extent_node(&[]));
@@ -982,24 +982,24 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
 
     let mut entries = vec![(EXT4_ROOT, "."), (EXT4_ROOT, ".."), (11, "lost+found")];
     let without_file = ext4_directory(&entries, |_| false);
-    entries.push((EXT4_FILE, &file.name));
+    entries.push((EXT4_DELETED_FILE, &file.name));
     let with_file = ext4_directory(&entries, |_| false);
 
     let block_with = |at: usize, bytes: &[u8]| Image::new(EXT4_BLOCK).with(at, bytes).into_bytes();
-    let table = EXT4_FILE_AT / EXT4_BLOCK;
-    let in_table = |inode: &[u8]| (table, block_with(EXT4_FILE_AT % EXT4_BLOCK, inode));
+    let table = EXT4_DELETED_FILE_AT / EXT4_BLOCK;
+    let in_table = |inode: &[u8]| (table, block_with(EXT4_DELETED_FILE_AT % EXT4_BLOCK, inode));
     let mut wrote = vec![in_table(&written), (EXT4_ROOT_BLOCK, with_file)];
     if in_leaf {
-        wrote.push((EXT4_LEAF, block_with(0, &extents)));
+        wrote.push((EXT4_EXTENT_LEAF, block_with(0, &extents)));
     }
     let erased = vec![in_table(&deleted), (EXT4_ROOT_BLOCK, without_file)];
 
     let mut volume = Ext4Volume::new(len);
-    volume.set(EXT4_FILE, &deleted);
+    volume.set(EXT4_DELETED_FILE, &deleted);
     let journal = jbd2_journal(features, &[wrote, erased]);
     put(&mut volume.bytes, EXT4_JOURNAL * EXT4_BLOCK, &journal);
     if in_leaf {
-        put(&mut volume.bytes, EXT4_LEAF * EXT4_BLOCK, &extents);
+        put(&mut volume.bytes, EXT4_EXTENT_LEAF * EXT4_BLOCK, &extents);
     }
     let data = volume.into_bytes();
     file.place(Image { data }).into_bytes()
@@ -1010,12 +1010,12 @@ pub fn ext4_volume_with_journal(len: usize, file: &FilePlan, features: u32) -> V
 ///
 /// They are marked in the bitmap of the group. Its descriptor says where that
 /// is and how many blocks are free.
-pub fn ext4_in_use(image: &mut [u8], used: &[Range<usize>]) {
+pub fn mark_ext4_blocks_used(image: &mut [u8], used: &[Range<usize>]) {
     let used = used.iter().cloned().flatten().collect();
     let (bitmap, free) = ext4_bitmap(0, image.len() / EXT4_BLOCK, &used);
-    put(image, EXT4_BITMAP * EXT4_BLOCK, &bitmap);
+    put(image, EXT4_BLOCK_BITMAP * EXT4_BLOCK, &bitmap);
     let descriptor = 2 * EXT4_BLOCK;
-    put(image, descriptor, &(EXT4_BITMAP as u32).to_le_bytes());
+    put(image, descriptor, &(EXT4_BLOCK_BITMAP as u32).to_le_bytes());
     put(image, descriptor + 12, &free.to_le_bytes());
 }
 
@@ -1024,10 +1024,10 @@ pub fn ext4_in_use(image: &mut [u8], used: &[Range<usize>]) {
 fn ext4_bitmap(group: usize, blocks: usize, used: &BTreeSet<usize>) -> (Vec<u8>, u16) {
     let mut bitmap = vec![0_u8; EXT4_BLOCK];
     let mut free = 0;
-    for bit in 0..EXT4_GROUP {
+    for bit in 0..EXT4_BLOCKS_PER_GROUP {
         // The first group begins with block 1. What would lie past the end of
         // the volume is marked as well.
-        let block = group * EXT4_GROUP + bit + 1;
+        let block = group * EXT4_BLOCKS_PER_GROUP + bit + 1;
         if block >= blocks || used.contains(&block) {
             bitmap[bit / 8] |= 1 << (bit % 8);
         } else {
@@ -1058,8 +1058,8 @@ pub const EXT4_DATA_AT: usize = 64 * EXT4_BLOCK;
 pub struct Ext4Volume {
     bytes: Vec<u8>,
     /// The numbers and the blocks that something has.
-    numbers: BTreeSet<usize>,
-    used: BTreeSet<usize>,
+    used_inodes: BTreeSet<usize>,
+    used_blocks: BTreeSet<usize>,
     /// Every directory, with its block and what it lists.
     folders: BTreeMap<usize, (usize, Vec<(usize, String)>)>,
 }
@@ -1078,22 +1078,22 @@ impl Ext4Volume {
         let mut volume = Self {
             bytes: vec![0; len],
             // Those that the system keeps for itself.
-            numbers: (1..11).collect(),
-            used: BTreeSet::from([0]),
+            used_inodes: (1..11).collect(),
+            used_blocks: BTreeSet::from([0]),
             folders: BTreeMap::new(),
         };
-        for group in 0..volume.groups() {
-            let first = group * EXT4_GROUP + 1;
+        for group in 0..volume.group_count() {
+            let first = group * EXT4_BLOCKS_PER_GROUP + 1;
             // Copies of the superblock and of the descriptors, and the table.
             volume
-                .used
+                .used_blocks
                 .extend(first..first + Self::TABLE + Self::TABLE_BLOCKS);
-            let bitmaps = [EXT4_BITMAP, EXT4_INODE_BITMAP];
-            let bitmaps = bitmaps.map(|block| group * EXT4_GROUP + block);
-            volume.used.extend(bitmaps);
+            let bitmaps = [EXT4_BLOCK_BITMAP, EXT4_INODE_BITMAP];
+            let bitmaps = bitmaps.map(|block| group * EXT4_BLOCKS_PER_GROUP + block);
+            volume.used_blocks.extend(bitmaps);
         }
-        volume.add_folder(EXT4_ROOT, EXT4_ROOT, EXT4_ROOT_BLOCK);
-        volume.folder_in(0, EXT4_ROOT, "lost+found");
+        volume.create_folder(EXT4_ROOT, EXT4_ROOT, EXT4_ROOT_BLOCK);
+        volume.folder_in_group(0, EXT4_ROOT, "lost+found");
 
         let journal = EXT4_JOURNAL..EXT4_JOURNAL + EXT4_JOURNAL_BLOCKS;
         let inode = ext4_inode(
@@ -1105,16 +1105,16 @@ impl Ext4Volume {
         volume.set(8, &inode);
         let log = jbd2_journal(JBD2_FEATURES, &[]);
         put(&mut volume.bytes, EXT4_JOURNAL * EXT4_BLOCK, &log);
-        volume.used.extend(journal);
+        volume.used_blocks.extend(journal);
         volume
     }
 
-    fn blocks(&self) -> usize {
+    fn block_count(&self) -> usize {
         self.bytes.len() / EXT4_BLOCK
     }
 
-    fn groups(&self) -> usize {
-        (self.blocks() - 1).div_ceil(EXT4_GROUP)
+    fn group_count(&self) -> usize {
+        (self.block_count() - 1).div_ceil(EXT4_BLOCKS_PER_GROUP)
     }
 
     /// Where the table holds inode `number`.
@@ -1122,8 +1122,11 @@ impl Ext4Volume {
     pub fn offset_of(&self, number: usize) -> usize {
         let per_group = EXT4_INODES_PER_GROUP as usize;
         let (group, index) = ((number - 1) / per_group, (number - 1) % per_group);
-        assert!(group < self.groups(), "the volume has no inode {number}");
-        let table = group * EXT4_GROUP + EXT4_INODE_TABLE;
+        assert!(
+            group < self.group_count(),
+            "the volume has no inode {number}"
+        );
+        let table = group * EXT4_BLOCKS_PER_GROUP + EXT4_INODE_TABLE;
         table * EXT4_BLOCK + index * EXT4_INODE_BYTES
     }
 
@@ -1133,48 +1136,48 @@ impl Ext4Volume {
     }
 
     /// Takes the first number of `group` that is free, or of one behind it.
-    fn take_number(&mut self, group: usize) -> usize {
+    fn allocate_inode(&mut self, group: usize) -> usize {
         let per_group = EXT4_INODES_PER_GROUP as usize;
-        let mut numbers = group * per_group + 1..=self.groups() * per_group;
-        let free = numbers.find(|number| !self.numbers.contains(number));
+        let mut numbers = group * per_group + 1..=self.group_count() * per_group;
+        let free = numbers.find(|number| !self.used_inodes.contains(number));
         let number = free.expect("a free inode");
-        self.numbers.insert(number);
+        self.used_inodes.insert(number);
         number
     }
 
     /// Takes the first block of `group` that is free in front of the content.
-    fn take_block(&mut self, group: usize) -> usize {
-        let first = group * EXT4_GROUP;
+    fn allocate_block(&mut self, group: usize) -> usize {
+        let first = group * EXT4_BLOCKS_PER_GROUP;
         let mut front = first + EXT4_INODE_BITMAP..first + EXT4_DATA_AT / EXT4_BLOCK;
-        let free = front.find(|block| !self.used.contains(block));
+        let free = front.find(|block| !self.used_blocks.contains(block));
         let block = free.expect("a free block");
-        self.used.insert(block);
+        self.used_blocks.insert(block);
         block
     }
 
-    fn add_folder(&mut self, number: usize, within: usize, block: usize) {
-        self.used.insert(block);
-        let listed = vec![(number, ".".to_owned()), (within, "..".to_owned())];
+    fn create_folder(&mut self, number: usize, parent: usize, block: usize) {
+        self.used_blocks.insert(block);
+        let listed = vec![(number, ".".to_owned()), (parent, "..".to_owned())];
         self.folders.insert(number, (block, listed));
         let tree = ext4_extent_node(&[(block, 1)]);
         self.set(number, &ext4_inode(0o040_755, 2, EXT4_BLOCK, &tree));
     }
 
-    fn list(&mut self, folder: usize, number: usize, name: &str) {
+    fn add_directory_entry(&mut self, folder: usize, number: usize, name: &str) {
         let (_, listed) = self.folders.get_mut(&folder).expect("a folder");
         listed.push((number, name.to_owned()));
     }
 
     /// Adds a folder to another, and returns its number. It lies in the last
     /// group: Linux spreads the folders over all of them.
-    pub fn folder(&mut self, within: usize, name: &str) -> usize {
-        self.folder_in(self.groups() - 1, within, name)
+    pub fn folder(&mut self, parent: usize, name: &str) -> usize {
+        self.folder_in_group(self.group_count() - 1, parent, name)
     }
 
-    fn folder_in(&mut self, group: usize, within: usize, name: &str) -> usize {
-        let (number, block) = (self.take_number(group), self.take_block(group));
-        self.add_folder(number, within, block);
-        self.list(within, number, name);
+    fn folder_in_group(&mut self, group: usize, parent: usize, name: &str) -> usize {
+        let (number, block) = (self.allocate_inode(group), self.allocate_block(group));
+        self.create_folder(number, parent, block);
+        self.add_directory_entry(parent, number, name);
         number
     }
 
@@ -1188,22 +1191,22 @@ impl Ext4Volume {
             put(&mut self.bytes, at, part);
             content = rest;
             let (first, count) = (at / EXT4_BLOCK, len.div_ceil(EXT4_BLOCK));
-            self.used.extend(first..first + count);
+            self.used_blocks.extend(first..first + count);
             parts.push((first, count));
         }
         let mut tree = ext4_extent_node(&parts);
         // An inode has room for four extents, or for the block that holds more.
         if parts.len() > 4 {
-            let leaf = self.take_block(0);
+            let leaf = self.allocate_block(0);
             put(&mut self.bytes, leaf * EXT4_BLOCK, &tree);
             tree = ext4_index_node(leaf);
         }
-        let number = self.take_number(0);
+        let number = self.allocate_inode(0);
         self.set(
             number,
             &ext4_inode(EXT4_REGULAR, 1, plan.content.len(), &tree),
         );
-        self.list(folder, number, &plan.name);
+        self.add_directory_entry(folder, number, &plan.name);
         number
     }
 
@@ -1223,22 +1226,30 @@ impl Ext4Volume {
             );
         }
         let mut descriptors = vec![0; EXT4_BLOCK];
-        for (group, descriptor) in descriptors.chunks_mut(64).take(self.groups()).enumerate() {
-            let first = group * EXT4_GROUP;
-            let (bitmap, free) = ext4_bitmap(group, self.blocks(), &self.used);
-            put(&mut self.bytes, (first + EXT4_BITMAP) * EXT4_BLOCK, &bitmap);
-            let places = [EXT4_BITMAP, EXT4_INODE_BITMAP, EXT4_INODE_TABLE];
+        for (group, descriptor) in descriptors
+            .chunks_mut(64)
+            .take(self.group_count())
+            .enumerate()
+        {
+            let first = group * EXT4_BLOCKS_PER_GROUP;
+            let (bitmap, free) = ext4_bitmap(group, self.block_count(), &self.used_blocks);
+            put(
+                &mut self.bytes,
+                (first + EXT4_BLOCK_BITMAP) * EXT4_BLOCK,
+                &bitmap,
+            );
+            let places = [EXT4_BLOCK_BITMAP, EXT4_INODE_BITMAP, EXT4_INODE_TABLE];
             for (at, block) in (0..).step_by(4).zip(places) {
                 put(descriptor, at, &((first + block) as u32).to_le_bytes());
             }
             put(descriptor, 12, &free.to_le_bytes());
         }
         // Groups 1, 3, 5, 7 and the powers of the last three have a copy.
-        let mut superblock = ext4_superblock(self.blocks());
-        let groups = self.groups();
+        let mut superblock = ext4_superblock(self.block_count());
+        let groups = self.group_count();
         for group in [0, 1, 3, 5, 7].into_iter().filter(|&group| group < groups) {
             superblock[90] = group as u8;
-            let at = (group * EXT4_GROUP + 1) * EXT4_BLOCK;
+            let at = (group * EXT4_BLOCKS_PER_GROUP + 1) * EXT4_BLOCK;
             put(&mut self.bytes, at, &superblock);
             put(&mut self.bytes, at + EXT4_BLOCK, &descriptors);
         }
@@ -1262,12 +1273,12 @@ pub fn ext4_superblock(blocks: usize) -> Vec<u8> {
     let mut sb = vec![0_u8; EXT4_BLOCK];
     // These agree with each other as `mke2fs` writes them, or the anchor would
     // be refused.
-    let groups = (blocks - 1).div_ceil(EXT4_GROUP as u32);
+    let groups = (blocks - 1).div_ceil(EXT4_BLOCKS_PER_GROUP as u32);
     sb[0..4].copy_from_slice(&(groups * EXT4_INODES_PER_GROUP).to_le_bytes());
     sb[4..8].copy_from_slice(&blocks.to_le_bytes());
     sb[20..24].copy_from_slice(&1_u32.to_le_bytes()); // first data block: 1 KiB blocks
     sb[24..28].copy_from_slice(&0_u32.to_le_bytes()); // log block size: 1 KiB
-    sb[32..36].copy_from_slice(&(EXT4_GROUP as u32).to_le_bytes());
+    sb[32..36].copy_from_slice(&(EXT4_BLOCKS_PER_GROUP as u32).to_le_bytes());
     sb[40..44].copy_from_slice(&EXT4_INODES_PER_GROUP.to_le_bytes());
     sb[56..58].copy_from_slice(&0xEF53_u16.to_le_bytes());
     sb[88..90].copy_from_slice(&(EXT4_INODE_BYTES as u16).to_le_bytes());
@@ -1530,9 +1541,9 @@ impl FatVolume {
         } else {
             0
         });
-        volume.join(&held);
+        volume.link_clusters(&held);
         let root = volume.allocate(usize::from(!has_root_area));
-        volume.join(&root);
+        volume.link_clusters(&root);
         volume.folders.push(FatFolder {
             clusters: root,
             ..FatFolder::default()
@@ -1542,7 +1553,7 @@ impl FatVolume {
             entry[0] = 0x81;
             entry[20..24].copy_from_slice(&first.to_le_bytes());
             entry[24..32].copy_from_slice(&(bitmap as u64).to_le_bytes());
-            volume.append(Self::ROOT, &[entry]);
+            volume.append_entries(Self::ROOT, &[entry]);
         }
         volume
     }
@@ -1585,7 +1596,7 @@ impl FatVolume {
     }
 
     /// Makes one chain of `clusters` in the allocation table.
-    fn join(&mut self, clusters: &[u32]) {
+    fn link_clusters(&mut self, clusters: &[u32]) {
         for (index, &cluster) in clusters.iter().enumerate() {
             let next = clusters.get(index + 1).copied();
             self.table[cluster as usize] = next.unwrap_or(self.end_of_chain());
@@ -1593,7 +1604,7 @@ impl FatVolume {
     }
 
     /// Writes `entries` behind those `folder` has, and says where each lies.
-    fn append(&mut self, folder: usize, entries: &[[u8; 32]]) -> Vec<usize> {
+    fn append_entries(&mut self, folder: usize, entries: &[[u8; 32]]) -> Vec<usize> {
         let mut places = Vec::new();
         for entry in entries {
             let at = self.next_entry(folder);
@@ -1620,45 +1631,51 @@ impl FatVolume {
             let start = self.at(next[0]);
             self.image[start..start + self.cluster_bytes].fill(0);
             self.folders[folder].clusters.extend(next);
-            self.join(&self.folders[folder].clusters.clone());
+            self.link_clusters(&self.folders[folder].clusters.clone());
         }
         self.at(self.folders[folder].clusters[count / room]) + count % room * 32
     }
 
     /// Lists `clusters` in `folder` as a file, or as a folder.
-    fn list(&mut self, folder: usize, name: &str, size: usize, clusters: &[u32]) -> Vec<usize> {
+    fn add_directory_entries(
+        &mut self,
+        folder: usize,
+        name: &str,
+        size: usize,
+        clusters: &[u32],
+    ) -> Vec<usize> {
         let first = clusters.first().copied().unwrap_or(0);
         let attributes = if size == 0 { 0x10 } else { 0x20 };
         let entries = if self.is_exfat() {
-            let in_one_piece = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
+            let is_contiguous = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
             // exFAT gives a folder the length of its clusters.
             let size = if size == 0 {
                 clusters.len() * self.cluster_bytes
             } else {
                 size
             };
-            exfat_entries(name, attributes, first, size, in_one_piece)
+            exfat_entries(name, attributes, first, size, is_contiguous)
         } else {
             fat_entries(name, attributes, first, size)
         };
-        self.append(folder, &entries)
+        self.append_entries(folder, &entries)
     }
 
     /// Takes the clusters of something new, joined as the family does it: exFAT
     /// writes no chain for what is in one piece.
-    fn take(&mut self, count: usize) -> Vec<u32> {
+    fn allocate_chained(&mut self, count: usize) -> Vec<u32> {
         let clusters = self.allocate(count);
-        let in_one_piece = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
-        if !(self.is_exfat() && in_one_piece) {
-            self.join(&clusters);
+        let is_contiguous = clusters.windows(2).all(|pair| pair[1] == pair[0] + 1);
+        if !(self.is_exfat() && is_contiguous) {
+            self.link_clusters(&clusters);
         }
         clusters
     }
 
     /// Makes a folder with room for the entries of `clusters` clusters.
-    pub fn folder(&mut self, within: usize, name: &str, clusters: usize) -> usize {
-        let clusters = self.take(clusters);
-        let entries = self.list(within, name, 0, &clusters);
+    pub fn folder(&mut self, parent: usize, name: &str, clusters: usize) -> usize {
+        let clusters = self.allocate_chained(clusters);
+        let entries = self.add_directory_entries(parent, name, 0, &clusters);
         self.folders.push(FatFolder {
             clusters: clusters.clone(),
             count: 0,
@@ -1666,10 +1683,10 @@ impl FatVolume {
         });
         let folder = self.folders.len() - 1;
         if !self.is_exfat() {
-            let above = if within == Self::ROOT {
+            let above = if parent == Self::ROOT {
                 0
             } else {
-                self.folders[within].clusters[0]
+                self.folders[parent].clusters[0]
             };
             let link = |name: &[u8; 11], first| {
                 let mut entry = fat_entry(name, 0x10, first, 0);
@@ -1680,7 +1697,7 @@ impl FatVolume {
                 link(b".          ", clusters[0]),
                 link(b"..         ", above),
             ];
-            self.append(folder, &links);
+            self.append_entries(folder, &links);
         }
         folder
     }
@@ -1691,7 +1708,7 @@ impl FatVolume {
             !content.is_empty(),
             "a file without content has no clusters"
         );
-        let clusters = self.take(content.len().div_ceil(self.cluster_bytes));
+        let clusters = self.allocate_chained(content.len().div_ceil(self.cluster_bytes));
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (&cluster, piece) in clusters.iter().zip(content.chunks(self.cluster_bytes)) {
             let at = self.at(cluster);
@@ -1701,7 +1718,7 @@ impl FatVolume {
                 _ => parts.push((at, piece.len())),
             }
         }
-        let entries = self.list(folder, name, content.len(), &clusters);
+        let entries = self.add_directory_entries(folder, name, content.len(), &clusters);
         let plan = FilePlan {
             name: name.to_owned(),
             content: content.to_vec(),
@@ -1717,8 +1734,9 @@ impl FatVolume {
     /// Lists `file` anew under `name` in `folder`. Its old entries stay behind
     /// as those of a deleted file do.
     pub fn rename(&mut self, file: &FatFile, folder: usize, name: &str) -> FatFile {
-        self.unlist(file);
-        let entries = self.list(folder, name, file.plan.content.len(), &file.clusters);
+        self.mark_entries_deleted(file);
+        let entries =
+            self.add_directory_entries(folder, name, file.plan.content.len(), &file.clusters);
         let mut renamed = FatFile {
             entries,
             ..file.clone()
@@ -1729,25 +1747,25 @@ impl FatVolume {
 
     /// Deletes `file`.
     pub fn delete(&mut self, file: &FatFile) {
-        self.unlist(file);
+        self.mark_entries_deleted(file);
         self.free(&file.clusters);
     }
 
     /// Deletes `folder`, which comes after the files in it.
     pub fn delete_folder(&mut self, folder: usize) {
         let folder = self.folders[folder].clone();
-        self.mark(&folder.entries);
+        self.mark_deleted(&folder.entries);
         self.free(&folder.clusters);
     }
 
     /// Marks the entries of `file` and leaves its clusters as they are, which is
     /// as far as a deletion gets when the power fails.
-    pub fn unlist(&mut self, file: &FatFile) {
-        self.mark(&file.entries);
+    pub fn mark_entries_deleted(&mut self, file: &FatFile) {
+        self.mark_deleted(&file.entries);
     }
 
     /// Marks `entries` as those of something deleted.
-    fn mark(&mut self, entries: &[usize]) {
+    fn mark_deleted(&mut self, entries: &[usize]) {
         for &at in entries {
             self.image[at] = if self.is_exfat() {
                 self.image[at] & 0x7F
@@ -1769,7 +1787,7 @@ impl FatVolume {
     /// An empty volume over the bytes of this one, as a quick format leaves it:
     /// all is new up to the end of the root directory.
     #[must_use]
-    pub fn formatted(self, cluster_bytes: usize) -> Self {
+    pub fn reformatted(self, cluster_bytes: usize) -> Self {
         let mut volume = Self::empty(self.kind, self.image.len(), cluster_bytes);
         let end = volume
             .data_at
@@ -1783,7 +1801,7 @@ impl FatVolume {
     pub fn overwrite(&mut self, file: &FatFile, index: usize) {
         let cluster = file.clusters[index];
         self.used[cluster as usize] = true;
-        self.join(&[cluster]);
+        self.link_clusters(&[cluster]);
         let at = self.at(cluster);
         self.image[at..at + self.cluster_bytes].fill(0xAA);
     }
@@ -1811,7 +1829,7 @@ impl FatVolume {
     }
 
     /// The allocation table as it lies on the medium.
-    fn table_bytes(&self) -> Vec<u8> {
+    fn encoded_table(&self) -> Vec<u8> {
         let bits = Self::link_bits(self.kind);
         let mut bytes = vec![0; (self.table.len() * bits).div_ceil(8)];
         for (index, next) in self.table.iter().enumerate() {
@@ -1829,7 +1847,7 @@ impl FatVolume {
     #[must_use]
     pub fn into_bytes(mut self) -> Vec<u8> {
         let boot = self.boot_sector();
-        let table = self.table_bytes();
+        let table = self.encoded_table();
         let tables = self.tables().into_iter();
         let mut places: Vec<_> = tables.map(|copy| (copy.start, table.clone())).collect();
         places.push((0, boot.clone()));
@@ -2001,7 +2019,7 @@ fn exfat_entries(
     attributes: u8,
     first: u32,
     size: usize,
-    in_one_piece: bool,
+    is_contiguous: bool,
 ) -> Vec<[u8; 32]> {
     let units: Vec<u16> = name.encode_utf16().collect();
     let parts = units.chunks(15).map(|part| {
@@ -2026,7 +2044,7 @@ fn exfat_entries(
 
     let mut stream = [0_u8; 32];
     stream[0] = 0xC0;
-    stream[1] = if in_one_piece { 0x03 } else { 0x01 };
+    stream[1] = if is_contiguous { 0x03 } else { 0x01 };
     stream[3] = units.len() as u8;
     stream[8..16].copy_from_slice(&(size as u64).to_le_bytes());
     stream[20..24].copy_from_slice(&first.to_le_bytes());
@@ -2068,7 +2086,7 @@ pub const APFS_WRITTEN: u64 = 1_700_000_500_000_000_000;
 
 /// Blocks of the ring of superblocks, which begins behind the first block. A
 /// checkpoint takes two of them, so there is room for four.
-const APFS_RING: usize = 8;
+const APFS_CHECKPOINT_RING_BLOCKS: usize = 8;
 
 /// Most records of a map's node, and most children of any. A few files make deep
 /// trees this way.
@@ -2076,12 +2094,12 @@ const APFS_FANOUT: usize = 3;
 
 /// What an object is, with how it is stored: one that never moves has the number
 /// of its block, and one that lives in memory is only stored at a checkpoint.
-const APFS_STAYS: u32 = 0x4000_0000;
-const APFS_CONTAINER: u32 = 0x8000_0001;
-const APFS_CHECKPOINT: u32 = APFS_STAYS | 0xC;
-const APFS_MAP: u32 = 0xB;
-const APFS_SUPERBLOCK: u32 = 0xD;
-const APFS_FILES: u32 = 0xE;
+const APFS_PHYSICAL: u32 = 0x4000_0000;
+const APFS_CONTAINER_SUPERBLOCK: u32 = 0x8000_0001;
+const APFS_CHECKPOINT_MAP: u32 = APFS_PHYSICAL | 0xC;
+const APFS_OBJECT_MAP: u32 = 0xB;
+const APFS_VOLUME_SUPERBLOCK: u32 = 0xD;
+const APFS_FILE_TREE: u32 = 0xE;
 
 /// A record of a tree: its key, and what it has.
 type ApfsRecord = (Vec<u8>, Vec<u8>);
@@ -2091,13 +2109,13 @@ type ApfsRecord = (Vec<u8>, Vec<u8>);
 pub struct ApfsFile {
     /// Number of its inode, and of the folder it is in.
     pub number: u64,
-    pub within: u64,
+    pub parent: u64,
     /// When it was made.
-    pub made: u64,
+    pub created: u64,
     pub name: String,
     pub size: u64,
     /// Bytes of all its blocks.
-    pub allotted: u64,
+    pub allocated: u64,
     /// How many names it has. It keeps its inode until nothing has it open.
     pub links: u32,
     /// The number its extents are listed under. A copy can share them.
@@ -2106,7 +2124,7 @@ pub struct ApfsFile {
     /// Whether it is a folder, which has no content.
     pub is_folder: bool,
     /// Whether these are only extents, whose inode is in another leaf.
-    pub is_rest: bool,
+    pub is_continuation: bool,
 }
 
 impl ApfsFile {
@@ -2116,7 +2134,7 @@ impl ApfsFile {
     pub fn split(&self, index: usize) -> (Self, Self) {
         let (mut first, mut rest) = (self.clone(), self.clone());
         rest.extents = first.extents.split_off(index);
-        rest.is_rest = true;
+        rest.is_continuation = true;
         (first, rest)
     }
 
@@ -2124,22 +2142,22 @@ impl ApfsFile {
         let mut records = Vec::new();
         if self.is_folder {
             let mut inode = apfs_inode(&self.name, 0o040_755, self.links);
-            put(&mut inode, 0, &self.within.to_le_bytes());
-            put(&mut inode, 16, &self.made.to_le_bytes());
+            put(&mut inode, 0, &self.parent.to_le_bytes());
+            put(&mut inode, 16, &self.created.to_le_bytes());
             // One extended field less moves the name to where the second would be.
             inode.drain(100..104);
             records.push((apfs_key(3, self.number), inode));
-        } else if !self.is_rest {
+        } else if !self.is_continuation {
             let mut inode = apfs_inode(&self.name, 0o100_644, self.links);
-            put(&mut inode, 0, &self.within.to_le_bytes());
+            put(&mut inode, 0, &self.parent.to_le_bytes());
             put(&mut inode, 8, &self.stream.to_le_bytes());
-            put(&mut inode, 16, &self.made.to_le_bytes());
+            put(&mut inode, 16, &self.created.to_le_bytes());
             put(&mut inode, 24, &APFS_WRITTEN.to_le_bytes());
             // The second extended field: the stream, behind the name.
             inode[92] = 2;
             put(&mut inode, 100, &[8, 0x20, 40, 0]);
             inode.extend(self.size.to_le_bytes());
-            inode.extend(self.allotted.to_le_bytes());
+            inode.extend(self.allocated.to_le_bytes());
             inode.extend([0; 24]);
             records.push((apfs_key(3, self.number), inode));
             records.push((apfs_key(6, self.stream), 1_u32.to_le_bytes().to_vec()));
@@ -2163,7 +2181,7 @@ pub struct ApfsExtent {
     pub len: u64,
     /// Its first block, or zero for a hole.
     pub block: u64,
-    /// Whether it is encrypted, or allotted and not written. Zero is neither.
+    /// Whether it is encrypted, or allocated and not written. Zero is neither.
     pub flags: u8,
     /// Number of the key it is encrypted with.
     pub key: u64,
@@ -2196,7 +2214,10 @@ fn apfs_folder(files: &[&ApfsFile]) -> Vec<ApfsRecord> {
     // One extended field less moves the name to where the second would be.
     folder.drain(100..104);
     let mut records = vec![(apfs_key(3, 2), folder)];
-    for file in files.iter().filter(|file| file.links > 0 && !file.is_rest) {
+    for file in files
+        .iter()
+        .filter(|file| file.links > 0 && !file.is_continuation)
+    {
         let mut key = apfs_key(9, 2);
         // The highest bits have a hash, for the order of the entries.
         key.extend(((file.name.len() as u32 + 1) | 0x5A5A_5400).to_le_bytes());
@@ -2225,7 +2246,7 @@ struct ApfsNode {
     transaction: u64,
     block: u64,
     /// Whether a snapshot has it.
-    is_kept: bool,
+    is_in_snapshot: bool,
 }
 
 /// What a volume holds in the running transaction.
@@ -2236,15 +2257,15 @@ struct ApfsVolume {
     /// The numbers of the leaves among them, in order.
     leaves: Vec<u64>,
     /// What its map has besides: the nodes that only snapshots need.
-    kept: Vec<ApfsRecord>,
-    map: ApfsMap,
+    snapshot_entries: Vec<ApfsRecord>,
+    map: ApfsObjectMap,
     /// Where its superblock was written, and by which transaction.
     superblock: Option<(u64, u64)>,
 }
 
 /// A map as it was written last.
 #[derive(Clone, Debug, Default)]
-struct ApfsMap {
+struct ApfsObjectMap {
     /// Its nodes, by what is behind the header, with the block of each.
     nodes: Vec<(Vec<u8>, u64)>,
     block: u64,
@@ -2260,10 +2281,10 @@ pub struct ApfsContainer {
     identity: u8,
     transaction: u64,
     /// Number of the next inode.
-    next: u64,
+    next_inode: u64,
     volumes: BTreeMap<u64, ApfsVolume>,
     /// The map that says where the superblocks of the volumes are.
-    map: ApfsMap,
+    map: ApfsObjectMap,
     checkpoints: usize,
     /// Where every object lies that was written, and the first free block.
     objects: Vec<usize>,
@@ -2280,19 +2301,19 @@ impl ApfsContainer {
             bytes: vec![0; len],
             identity: 1,
             transaction: 1,
-            next: 16,
+            next_inode: 16,
             volumes: volumes.into(),
-            map: ApfsMap::default(),
+            map: ApfsObjectMap::default(),
             checkpoints: 0,
             objects: Vec::new(),
-            free: 1 + APFS_RING,
+            free: 1 + APFS_CHECKPOINT_RING_BLOCKS,
         }
     }
 
     /// The same bytes after another container was made in them. It leaves the
     /// blocks alone that were in use.
     #[must_use]
-    pub fn formatted(self) -> Self {
+    pub fn reformatted(self) -> Self {
         Self {
             identity: self.identity + 1,
             free: self.free,
@@ -2323,7 +2344,7 @@ impl ApfsContainer {
             put(&mut self.bytes, offset, &plan.content[at..at + len]);
             let extent = ApfsExtent {
                 at: at as u64,
-                // Whole blocks are allotted, also to a file that ends in one.
+                // Whole blocks are allocated, also to a file that ends in one.
                 len: len.next_multiple_of(APFS_BLOCK) as u64,
                 block: (offset / APFS_BLOCK) as u64,
                 flags: 0,
@@ -2333,19 +2354,19 @@ impl ApfsContainer {
             extent
         });
         let extents: Vec<_> = extents.collect();
-        self.next += 1;
+        self.next_inode += 1;
         ApfsFile {
-            number: self.next - 1,
-            within: 2,
-            made: APFS_CREATED,
+            number: self.next_inode - 1,
+            parent: 2,
+            created: APFS_CREATED,
             name: plan.name.clone(),
             size: plan.content.len() as u64,
-            allotted: extents.iter().map(|extent| extent.len).sum(),
+            allocated: extents.iter().map(|extent| extent.len).sum(),
             links: 1,
-            stream: self.next - 1,
+            stream: self.next_inode - 1,
             extents,
             is_folder: false,
-            is_rest: false,
+            is_continuation: false,
         }
     }
 
@@ -2384,13 +2405,18 @@ impl ApfsContainer {
                 let node = match before.remove(&number) {
                     Some(node) if node.content == content => node,
                     old => {
-                        held.kept.extend(old.and_then(|node| node.kept(number)));
+                        held.snapshot_entries
+                            .extend(old.and_then(|node| node.snapshot_entry(number)));
                         let kind = if is_root { 2 } else { 3 };
                         ApfsNode {
-                            block: self.write_object(Some(number), [kind, APFS_FILES], &content),
+                            block: self.write_object(
+                                Some(number),
+                                [kind, APFS_FILE_TREE],
+                                &content,
+                            ),
                             transaction: self.transaction,
                             content,
-                            is_kept: false,
+                            is_in_snapshot: false,
                         }
                     }
                 };
@@ -2407,7 +2433,7 @@ impl ApfsContainer {
         }
         // The map does not say that nothing leads to these any more.
         for (number, node) in before {
-            held.kept.extend(node.kept(number));
+            held.snapshot_entries.extend(node.snapshot_entry(number));
         }
         self.volumes.insert(volume, held);
     }
@@ -2418,7 +2444,7 @@ impl ApfsContainer {
         volume
             .nodes
             .values_mut()
-            .for_each(|node| node.is_kept = true);
+            .for_each(|node| node.is_in_snapshot = true);
     }
 
     /// Deletes `volume`.
@@ -2434,9 +2460,9 @@ impl ApfsContainer {
             let nodes = volume.nodes.iter();
             let mut entries: Vec<_> = nodes
                 .map(|(number, node)| apfs_entry(*number, node.transaction, node.block))
-                .chain(volume.kept.iter().cloned())
+                .chain(volume.snapshot_entries.iter().cloned())
                 .collect();
-            let has_changed = self.write_map(&mut volume.map, &mut entries);
+            let has_changed = self.write_device_map(&mut volume.map, &mut entries);
             if has_changed || volume.superblock.is_none() {
                 let mut superblock = vec![0; APFS_BLOCK - 32];
                 put(&mut superblock, 0, b"APSB");
@@ -2444,7 +2470,8 @@ impl ApfsContainer {
                 put(&mut superblock, 104, &apfs_root(number).to_le_bytes());
                 // It is not encrypted.
                 put(&mut superblock, 232, &1_u64.to_le_bytes());
-                let block = self.write_object(Some(number), [APFS_SUPERBLOCK, 0], &superblock);
+                let block =
+                    self.write_object(Some(number), [APFS_VOLUME_SUPERBLOCK, 0], &superblock);
                 volume.superblock = Some((block, self.transaction));
             }
             let (block, transaction) = volume.superblock.expect("written above");
@@ -2452,17 +2479,21 @@ impl ApfsContainer {
             self.volumes.insert(number, volume);
         }
         let mut map = std::mem::take(&mut self.map);
-        self.write_map(&mut map, &mut superblocks);
+        self.write_device_map(&mut map, &mut superblocks);
         self.map = map;
 
-        let first = self.checkpoints * 2 % APFS_RING;
+        let first = self.checkpoints * 2 % APFS_CHECKPOINT_RING_BLOCKS;
         let mut superblock = vec![0; APFS_BLOCK - 32];
         let blocks = (self.bytes.len() / APFS_BLOCK) as u64;
         put(&mut superblock, 0, b"NXSB");
         put(&mut superblock, 4, &(APFS_BLOCK as u32).to_le_bytes());
         put(&mut superblock, 8, &blocks.to_le_bytes());
         put(&mut superblock, 40, &[self.identity; 16]);
-        put(&mut superblock, 72, &(APFS_RING as u32).to_le_bytes());
+        put(
+            &mut superblock,
+            72,
+            &(APFS_CHECKPOINT_RING_BLOCKS as u32).to_le_bytes(),
+        );
         put(&mut superblock, 80, &1_u64.to_le_bytes());
         put(&mut superblock, 104, &(first as u32).to_le_bytes());
         put(&mut superblock, 108, &2_u32.to_le_bytes());
@@ -2470,15 +2501,20 @@ impl ApfsContainer {
         for (index, number) in self.volumes.keys().enumerate() {
             put(&mut superblock, 152 + index * 8, &number.to_le_bytes());
         }
-        self.write_object_at(1 + first, None, [APFS_CHECKPOINT, 0], &[]);
-        self.write_object_at(2 + first, Some(1), [APFS_CONTAINER, 0], &superblock);
+        self.write_object_at(1 + first, None, [APFS_CHECKPOINT_MAP, 0], &[]);
+        self.write_object_at(
+            2 + first,
+            Some(1),
+            [APFS_CONTAINER_SUPERBLOCK, 0],
+            &superblock,
+        );
         self.checkpoints += 1;
         self.transaction += 1;
     }
 
     /// Writes `map` again with `entries`, except for the nodes that stay as they
     /// were, and says whether there are any others.
-    fn write_map(&mut self, map: &mut ApfsMap, entries: &mut Vec<ApfsRecord>) -> bool {
+    fn write_device_map(&mut self, map: &mut ApfsObjectMap, entries: &mut Vec<ApfsRecord>) -> bool {
         // The bytes of a number are in the wrong order to sort by.
         entries.sort_by_key(|(key, _)| {
             let (parts, _) = key.as_chunks::<8>();
@@ -2497,10 +2533,10 @@ impl ApfsContainer {
             for records in &nodes {
                 let content = apfs_node(level, is_root, true, records);
                 let same = map.nodes.iter().find(|(before, _)| *before == content);
-                let kind = APFS_STAYS | if is_root { 2 } else { 3 };
+                let kind = APFS_PHYSICAL | if is_root { 2 } else { 3 };
                 let block = match same {
                     Some(&(_, block)) => block,
-                    None => self.write_object(None, [kind, APFS_MAP], &content),
+                    None => self.write_object(None, [kind, APFS_OBJECT_MAP], &content),
                 };
                 written.push((content, block));
                 let first = records
@@ -2512,7 +2548,7 @@ impl ApfsContainer {
                 break;
             }
         }
-        let root = |map: &ApfsMap| map.nodes.last().map(|&(_, block)| block);
+        let root = |map: &ApfsObjectMap| map.nodes.last().map(|&(_, block)| block);
         let before = root(map);
         map.nodes = written;
         let has_changed = root(map) != before;
@@ -2520,7 +2556,7 @@ impl ApfsContainer {
             let mut object = vec![0; 24];
             let root = map.nodes[map.nodes.len() - 1].1;
             put(&mut object, 16, &root.to_le_bytes());
-            map.block = self.write_object(None, [APFS_STAYS | APFS_MAP, 0], &object);
+            map.block = self.write_object(None, [APFS_PHYSICAL | APFS_OBJECT_MAP, 0], &object);
         }
         has_changed
     }
@@ -2556,13 +2592,13 @@ impl ApfsContainer {
         object.resize(APFS_BLOCK, 0);
         let at = block * APFS_BLOCK;
         put(&mut self.bytes, at, &object);
-        apfs_reseal(&mut self.bytes, at);
+        update_apfs_checksum(&mut self.bytes, at);
         self.objects.push(at);
     }
 
     /// Where the leaves of `volume` lie.
     #[must_use]
-    pub fn leaves(&self, volume: u64) -> Vec<usize> {
+    pub fn leaf_offsets(&self, volume: u64) -> Vec<usize> {
         let volume = &self.volumes[&volume];
         let blocks = volume.leaves.iter().map(|leaf| volume.nodes[leaf].block);
         blocks.map(|block| block as usize * APFS_BLOCK).collect()
@@ -2570,7 +2606,7 @@ impl ApfsContainer {
 
     /// Where the nodes of the map of `volume` lie, the root last.
     #[must_use]
-    pub fn map_nodes(&self, volume: u64) -> Vec<usize> {
+    pub fn object_map_offsets(&self, volume: u64) -> Vec<usize> {
         let nodes = self.volumes[&volume].map.nodes.iter();
         nodes
             .map(|(_, block)| *block as usize * APFS_BLOCK)
@@ -2579,15 +2615,17 @@ impl ApfsContainer {
 
     /// Where every object was written, in turn.
     #[must_use]
-    pub fn objects(&self) -> &[usize] {
+    pub fn object_offsets(&self) -> &[usize] {
         &self.objects
     }
 
     /// Where the superblocks of the last checkpoints lie, the newest last.
     #[must_use]
-    pub fn superblocks(&self) -> Vec<usize> {
-        let last = self.checkpoints.saturating_sub(APFS_RING / 2)..self.checkpoints;
-        last.map(|index| (2 + index * 2 % APFS_RING) * APFS_BLOCK)
+    pub fn superblock_offsets(&self) -> Vec<usize> {
+        let last = self
+            .checkpoints
+            .saturating_sub(APFS_CHECKPOINT_RING_BLOCKS / 2)..self.checkpoints;
+        last.map(|index| (2 + index * 2 % APFS_CHECKPOINT_RING_BLOCKS) * APFS_BLOCK)
             .collect()
     }
 
@@ -2595,7 +2633,7 @@ impl ApfsContainer {
     /// of the last superblock.
     #[must_use]
     pub fn into_bytes(mut self) -> Vec<u8> {
-        let last = self.superblocks().pop().expect("a checkpoint");
+        let last = self.superblock_offsets().pop().expect("a checkpoint");
         self.bytes.copy_within(last..last + APFS_BLOCK, 0);
         self.bytes
     }
@@ -2603,9 +2641,9 @@ impl ApfsContainer {
 
 impl ApfsNode {
     /// The entry that a map keeps of a node which has changed, for a snapshot.
-    fn kept(&self, number: u64) -> Option<ApfsRecord> {
+    fn snapshot_entry(&self, number: u64) -> Option<ApfsRecord> {
         let entry = apfs_entry(number, self.transaction, self.block);
-        self.is_kept.then_some(entry)
+        self.is_in_snapshot.then_some(entry)
     }
 }
 
@@ -2672,19 +2710,19 @@ pub fn apfs_container(len: usize, file: &FilePlan) -> Vec<u8> {
 }
 
 /// Makes the object at `at` in `image` the node of a map that leads to itself.
-pub fn apfs_cycle(image: &mut [u8], at: usize) {
+pub fn make_apfs_node_cyclic(image: &mut [u8], at: usize) {
     let block = (at / APFS_BLOCK) as u64;
     let itself = (vec![0; 16], block.to_le_bytes().to_vec());
     put(image, at + 8, &block.to_le_bytes());
-    put(image, at + 24, &(APFS_STAYS | 3).to_le_bytes());
-    put(image, at + 28, &APFS_MAP.to_le_bytes());
+    put(image, at + 24, &(APFS_PHYSICAL | 3).to_le_bytes());
+    put(image, at + 28, &APFS_OBJECT_MAP.to_le_bytes());
     put(image, at + 32, &apfs_node(1, false, true, &[itself]));
-    apfs_reseal(image, at);
+    update_apfs_checksum(image, at);
 }
 
 /// Computes the checksum of the object at `at` in `image` again, so that an
 /// edited field reaches the reader.
-pub fn apfs_reseal(image: &mut [u8], at: usize) {
+pub fn update_apfs_checksum(image: &mut [u8], at: usize) {
     let sum = crate::fs::apfs::fletcher64(&image[at + 8..at + APFS_BLOCK]);
     put(image, at, &sum.to_le_bytes());
 }
@@ -2747,7 +2785,7 @@ pub const BTRFS_SUPERBLOCK_AT: usize = 0x1_0000;
 
 /// Where the first chunk of trees begins, which has room for 32 blocks, and the
 /// one of the chunk tree before it.
-pub const BTRFS_TREES_AT: usize = 0x4_0000;
+pub const BTRFS_METADATA_AT: usize = 0x4_0000;
 pub const BTRFS_CHUNK_TREE_AT: usize = 0x2_0000;
 
 /// First offset the content of a file may have.
@@ -2761,34 +2799,34 @@ pub const BTRFS_WRITTEN: u64 = 1_700_000_500;
 
 /// The tree of a volume's own files. Subvolumes and snapshots have numbers from
 /// 256 on.
-pub const BTRFS_FILES: u64 = 5;
+pub const BTRFS_FS_TREE: u64 = 5;
 
 /// What a chunk is for, and the profiles that spread it over two devices, keep
 /// it on each of them, and keep it twice on one.
 pub const BTRFS_DATA: u64 = 1 << 0;
 pub const BTRFS_SYSTEM: u64 = 1 << 1;
-pub const BTRFS_TREES: u64 = 1 << 2;
-pub const BTRFS_STRIPED: u64 = 1 << 3;
-pub const BTRFS_MIRRORED: u64 = 1 << 4;
-pub const BTRFS_TWICE: u64 = 1 << 5;
+pub const BTRFS_METADATA: u64 = 1 << 2;
+pub const BTRFS_RAID0: u64 = 1 << 3;
+pub const BTRFS_RAID1: u64 = 1 << 4;
+pub const BTRFS_DUP: u64 = 1 << 5;
 
 /// The trees a volume keeps about itself.
-const BTRFS_ROOTS: u64 = 1;
-const BTRFS_EXTENTS: u64 = 2;
-const BTRFS_CHUNKS: u64 = 3;
-const BTRFS_DEVICES: u64 = 4;
+const BTRFS_ROOT_TREE: u64 = 1;
+const BTRFS_EXTENT_TREE: u64 = 2;
+const BTRFS_CHUNK_TREE: u64 = 3;
+const BTRFS_DEVICE_TREE: u64 = 4;
 
 /// The identity that the blocks of a volume carry when it is given no other.
-const BTRFS_ID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
+const BTRFS_FSID: [u8; 16] = *b"ArgosBtrfsFixtr\x00";
 
 /// A file, as a leaf of a btrfs tree describes it.
 #[derive(Clone, Debug)]
 pub struct BtrfsFile {
     /// Number of its inode, and of the folder it is in.
     pub number: u64,
-    pub within: u64,
+    pub parent: u64,
     /// The generation that made it.
-    pub made: u64,
+    pub generation: u64,
     pub name: String,
     pub size: u64,
     /// How many names it has. It keeps its inode until nothing has it open.
@@ -2800,7 +2838,7 @@ pub struct BtrfsFile {
     pub is_folder: bool,
     /// Whether the inode is in the leaf before. That has the name of a file as
     /// well, but not that of a folder.
-    pub is_rest: bool,
+    pub is_continuation: bool,
 }
 
 impl BtrfsFile {
@@ -2810,15 +2848,15 @@ impl BtrfsFile {
     pub fn split(&self, index: usize) -> (Self, Self) {
         let (mut first, mut rest) = (self.clone(), self.clone());
         rest.extents = first.extents.split_off(index);
-        rest.is_rest = true;
+        rest.is_continuation = true;
         (first, rest)
     }
 
     fn items(&self) -> Vec<BtrfsItem> {
         let mut items = Vec::new();
-        if !self.is_rest {
+        if !self.is_continuation {
             let mut inode = vec![0; 160];
-            put(&mut inode, 0, &self.made.to_le_bytes());
+            put(&mut inode, 0, &self.generation.to_le_bytes());
             put(&mut inode, 16, &self.size.to_le_bytes());
             put(&mut inode, 40, &self.links.to_le_bytes());
             let mode: u32 = if self.is_folder { 0o040_755 } else { 0o100_644 };
@@ -2827,11 +2865,11 @@ impl BtrfsFile {
             put(&mut inode, 148, &BTRFS_CREATED.to_le_bytes());
             items.push(((self.number, 1, 0), inode));
         }
-        if self.links > 0 && (self.is_folder || !self.is_rest) {
+        if self.links > 0 && (self.is_folder || !self.is_continuation) {
             let mut name = vec![0; 8];
             name.extend((self.name.len() as u16).to_le_bytes());
             name.extend(self.name.as_bytes());
-            items.push(((self.number, 12, self.within), name));
+            items.push(((self.number, 12, self.parent), name));
         }
         if !self.inline.is_empty() {
             let mut extent = vec![0; 21];
@@ -2857,12 +2895,12 @@ pub struct BtrfsExtent {
     pub skip: u64,
     /// Bytes of it that the file has.
     pub len: u64,
-    /// The generation it was allotted in.
-    pub made: u64,
+    /// The generation it was allocated in.
+    pub generation: u64,
     /// How it is compressed and encrypted. Zero is not at all.
     pub compression: u8,
     pub encryption: u8,
-    /// Whether it was allotted and nothing was written to it.
+    /// Whether it was allocated and nothing was written to it.
     pub is_unwritten: bool,
 }
 
@@ -2870,7 +2908,7 @@ impl BtrfsExtent {
     fn item(&self) -> Vec<u8> {
         let mut item = vec![0; 53];
         let whole = self.skip + self.len;
-        put(&mut item, 0, &self.made.to_le_bytes());
+        put(&mut item, 0, &self.generation.to_le_bytes());
         put(&mut item, 8, &whole.to_le_bytes());
         item[16] = self.compression;
         item[17] = self.encryption;
@@ -2906,10 +2944,10 @@ impl BtrfsChunk {
     /// device 2, and a mirrored one is there first, further on.
     fn stripes(&self) -> Vec<(u64, usize)> {
         let mut stripes: Vec<(u64, usize)> = self.copies.iter().map(|&at| (1, at)).collect();
-        if self.kind & BTRFS_STRIPED != 0 {
+        if self.kind & BTRFS_RAID0 != 0 {
             stripes.push((2, self.copies[0]));
         }
-        if self.kind & BTRFS_MIRRORED != 0 {
+        if self.kind & BTRFS_RAID1 != 0 {
             stripes.insert(0, (2, self.copies[0] + self.len));
         }
         stripes
@@ -2917,11 +2955,11 @@ impl BtrfsChunk {
 
     /// The `btrfs_dev_extent` of each of its stripes.
     fn extents(&self) -> impl Iterator<Item = BtrfsItem> {
-        let is_striped = self.kind & BTRFS_STRIPED != 0;
+        let is_striped = self.kind & BTRFS_RAID0 != 0;
         let len = if is_striped { self.len / 2 } else { self.len };
         self.stripes().into_iter().map(move |(device, at)| {
             let mut item = vec![0; 48];
-            put(&mut item, 0, &BTRFS_CHUNKS.to_le_bytes());
+            put(&mut item, 0, &BTRFS_CHUNK_TREE.to_le_bytes());
             put(&mut item, 8, &256_u64.to_le_bytes());
             put(&mut item, 16, &self.address.to_le_bytes());
             put(&mut item, 24, &(len as u64).to_le_bytes());
@@ -2973,7 +3011,7 @@ pub struct BtrfsVolume {
     bytes: Vec<u8>,
     generation: u64,
     /// Number of the next inode.
-    next: u64,
+    next_inode: u64,
     chunks: Vec<BtrfsChunk>,
     /// The tree of chunks and the one of devices, unless a chunk came or went
     /// since they were written.
@@ -2984,10 +3022,10 @@ pub struct BtrfsVolume {
     /// Where tree blocks were written.
     blocks: Vec<usize>,
     /// Where the next block goes instead of a free place.
-    over: Option<usize>,
+    next_block_at: Option<usize>,
     /// The identity that its blocks state, and the one it was given since.
-    identity: [u8; 16],
-    id: Option<[u8; 16]>,
+    fsid: [u8; 16],
+    changed_fsid: Option<[u8; 16]>,
 }
 
 impl BtrfsVolume {
@@ -3003,27 +3041,27 @@ impl BtrfsVolume {
         let mut volume = Self {
             bytes: vec![0; len],
             generation: 5,
-            next: 257,
+            next_inode: 257,
             chunks: Vec::new(),
             map: None,
             trees: BTreeMap::new(),
             roots: Vec::new(),
             blocks: Vec::new(),
-            over: None,
-            identity: BTRFS_ID,
-            id: None,
+            next_block_at: None,
+            fsid: BTRFS_FSID,
+            changed_fsid: None,
         };
-        let (system, metadata) = (BTRFS_CHUNK_TREE_AT, BTRFS_TREES_AT);
+        let (system, metadata) = (BTRFS_CHUNK_TREE_AT, BTRFS_METADATA_AT);
         volume.add_chunk(BTRFS_SYSTEM, system, metadata - system);
-        volume.add_chunk(BTRFS_TREES | trees, metadata, BTRFS_DATA_AT - metadata);
+        volume.add_chunk(BTRFS_METADATA | trees, metadata, BTRFS_DATA_AT - metadata);
         volume.add_chunk(BTRFS_DATA | data, BTRFS_DATA_AT, len - BTRFS_DATA_AT);
         volume
     }
 
     /// The same, with an identity of its own. Every format gives another one.
     #[must_use]
-    pub fn with_identity(mut self, identity: [u8; 16]) -> Self {
-        self.identity = identity;
+    pub fn with_fsid(mut self, fsid: [u8; 16]) -> Self {
+        self.fsid = fsid;
         self
     }
 
@@ -3039,7 +3077,7 @@ impl BtrfsVolume {
             .chunks
             .iter()
             .map(|chunk| chunk.address + chunk.len as u64);
-        let (len, copies) = if kind & BTRFS_TWICE == 0 {
+        let (len, copies) = if kind & BTRFS_DUP == 0 {
             (len, vec![at])
         } else {
             (len / 2, vec![at, at + len / 2])
@@ -3076,10 +3114,10 @@ impl BtrfsVolume {
                 at: at as u64,
                 address: chunk.address + (offset - chunk.copies[0]) as u64,
                 skip: 0,
-                // Whole sectors are allotted, also to a file that ends inside
+                // Whole sectors are allocated, also to a file that ends inside
                 // one.
                 len: len.next_multiple_of(BTRFS_SECTOR) as u64,
-                made: self.generation,
+                generation: self.generation,
                 compression: 0,
                 encryption: 0,
                 is_unwritten: false,
@@ -3112,18 +3150,18 @@ impl BtrfsVolume {
         extents: Vec<BtrfsExtent>,
         inline: &[u8],
     ) -> BtrfsFile {
-        self.next += 1;
+        self.next_inode += 1;
         BtrfsFile {
-            number: self.next - 1,
-            within: 256,
-            made: self.generation,
+            number: self.next_inode - 1,
+            parent: 256,
+            generation: self.generation,
             name: name.to_owned(),
             size: size as u64,
             links: 1,
             extents,
             inline: inline.to_vec(),
             is_folder: false,
-            is_rest: false,
+            is_continuation: false,
         }
     }
 
@@ -3179,8 +3217,8 @@ impl BtrfsVolume {
     /// that leads to is shared.
     pub fn snapshot(&mut self, tree: u64, of: u64) {
         let mut copy = self.trees[&of].clone();
-        let root = self.place(copy.root.0) + BTRFS_HEADER_REST;
-        let root = self.bytes[root..root + BTRFS_NODE - BTRFS_HEADER_REST].to_vec();
+        let root = self.place(copy.root.0) + BTRFS_HEADER_BEFORE_COUNT;
+        let root = self.bytes[root..root + BTRFS_NODE - BTRFS_HEADER_BEFORE_COUNT].to_vec();
         let root = self.write_block(tree, &root);
         if let [leaf] = copy.leaves.as_mut_slice() {
             leaf.at = root;
@@ -3191,7 +3229,7 @@ impl BtrfsVolume {
 
     /// Takes the references of `tree` away, which is how it begins to be
     /// deleted.
-    pub fn release(&mut self, tree: u64) {
+    pub fn drop_references(&mut self, tree: u64) {
         self.trees.get_mut(&tree).expect("a tree").references = 0;
     }
 
@@ -3202,11 +3240,11 @@ impl BtrfsVolume {
 
     /// Writes the trees again in a new chunk of `len` bytes at `at`, and gives
     /// up the one they were in, as a balance does.
-    pub fn move_trees(&mut self, at: usize, len: usize) {
-        let is_theirs = |chunk: &&BtrfsChunk| chunk.kind & BTRFS_TREES != 0;
+    pub fn relocate_trees(&mut self, at: usize, len: usize) {
+        let is_theirs = |chunk: &&BtrfsChunk| chunk.kind & BTRFS_METADATA != 0;
         let before = self.chunks.iter().find(is_theirs).expect("a chunk");
         self.remove_chunk(before.copies[0]);
-        self.add_chunk(BTRFS_TREES, at, len);
+        self.add_chunk(BTRFS_METADATA, at, len);
         for (number, mut tree) in std::mem::take(&mut self.trees) {
             for leaf in &mut tree.leaves {
                 leaf.at = self.write_block(number, &leaf.content);
@@ -3229,21 +3267,24 @@ impl BtrfsVolume {
         let extents = extents.into_values().map(|extent| {
             let mut item = vec![0; 24];
             put(&mut item, 0, &1_u64.to_le_bytes());
-            put(&mut item, 8, &extent.made.to_le_bytes());
+            put(&mut item, 8, &extent.generation.to_le_bytes());
             put(&mut item, 16, &1_u64.to_le_bytes());
             ((extent.address, 168, extent.skip + extent.len), item)
         });
         let extents = btrfs_leaf(&extents.collect::<Vec<_>>());
-        let extents = self.write_block(BTRFS_EXTENTS, &extents);
-        let [_, devices] = self.map.unwrap_or_else(|| self.write_map());
-        let mut roots = vec![(BTRFS_EXTENTS, extents, 1), (BTRFS_DEVICES, devices, 1)];
+        let extents = self.write_block(BTRFS_EXTENT_TREE, &extents);
+        let [_, devices] = self.map.unwrap_or_else(|| self.write_device_map());
+        let mut roots = vec![
+            (BTRFS_EXTENT_TREE, extents, 1),
+            (BTRFS_DEVICE_TREE, devices, 1),
+        ];
         let trees = self.trees.iter();
         roots.extend(trees.map(|(&number, tree)| (number, tree.root, tree.references)));
         let roots = roots
             .into_iter()
-            .map(|(number, (address, made), references)| {
+            .map(|(number, (address, generation), references)| {
                 let mut item = vec![0; 439];
-                put(&mut item, 160, &made.to_le_bytes());
+                put(&mut item, 160, &generation.to_le_bytes());
                 put(&mut item, 176, &address.to_le_bytes());
                 put(&mut item, 216, &u32::to_le_bytes(references));
                 ((number, 132, 0), item)
@@ -3260,12 +3301,12 @@ impl BtrfsVolume {
                 let content = btrfs_leaf(items);
                 BtrfsLeaf {
                     first: items[0].0,
-                    at: self.write_block(BTRFS_ROOTS, &content),
+                    at: self.write_block(BTRFS_ROOT_TREE, &content),
                     content,
                 }
             })
             .collect();
-        let root = self.write_nodes(BTRFS_ROOTS, &leaves);
+        let root = self.write_nodes(BTRFS_ROOT_TREE, &leaves);
         self.roots.push(root);
         self.generation += 1;
     }
@@ -3278,7 +3319,7 @@ impl BtrfsVolume {
 
     /// Writes the tree of chunks and the one of devices, which say where the
     /// addresses lie.
-    fn write_map(&mut self) -> [BtrfsPointer; 2] {
+    fn write_device_map(&mut self) -> [BtrfsPointer; 2] {
         let mut chunks: Vec<BtrfsItem> = Vec::new();
         for device in 1..=self.devices() {
             let mut item = vec![0; 98];
@@ -3290,7 +3331,7 @@ impl BtrfsVolume {
         let mut extents: Vec<BtrfsItem> = Vec::new();
         extents.extend(self.chunks.iter().flat_map(BtrfsChunk::extents));
         extents.sort_unstable();
-        let map = [(BTRFS_CHUNKS, chunks), (BTRFS_DEVICES, extents)];
+        let map = [(BTRFS_CHUNK_TREE, chunks), (BTRFS_DEVICE_TREE, extents)];
         let map = map.map(|(tree, items)| self.write_block(tree, &btrfs_leaf(&items)));
         self.map = Some(map);
         map
@@ -3298,15 +3339,15 @@ impl BtrfsVolume {
 
     /// Writes a block of `tree`, given from the number of its entries on.
     fn write_block(&mut self, tree: u64, content: &[u8]) -> BtrfsPointer {
-        let kind = if tree == BTRFS_CHUNKS {
+        let kind = if tree == BTRFS_CHUNK_TREE {
             BTRFS_SYSTEM
         } else {
-            BTRFS_TREES
+            BTRFS_METADATA
         };
         let mut chunks = self.chunks.iter_mut();
         let chunk = chunks.rfind(|chunk| chunk.kind & kind != 0);
         let chunk = chunk.expect("a chunk for trees");
-        let skip = self.over.take().map_or_else(
+        let skip = self.next_block_at.take().map_or_else(
             || {
                 chunk.blocks += 1;
                 (chunk.blocks - 1) * BTRFS_NODE
@@ -3316,8 +3357,8 @@ impl BtrfsVolume {
         assert!(skip + BTRFS_NODE <= chunk.len, "no room for more blocks");
 
         let address = chunk.address + skip as u64;
-        let mut block = vec![0; BTRFS_HEADER_REST];
-        put(&mut block, 32, &self.identity);
+        let mut block = vec![0; BTRFS_HEADER_BEFORE_COUNT];
+        put(&mut block, 32, &self.fsid);
         put(&mut block, 48, &address.to_le_bytes());
         put(&mut block, 56, &(1_u64 << 56 | 1).to_le_bytes());
         put(&mut block, 80, &self.generation.to_le_bytes());
@@ -3333,13 +3374,13 @@ impl BtrfsVolume {
     }
 
     /// Makes the next block take the place of the one at `at`.
-    pub fn write_over(&mut self, at: usize) {
-        self.over = Some(at);
+    pub fn place_next_block_at(&mut self, at: usize) {
+        self.next_block_at = Some(at);
     }
 
     /// Gives the volume another identity, which its blocks do not get.
-    pub fn rename(&mut self) {
-        self.id = Some([0x7E; 16]);
+    pub fn change_fsid(&mut self) {
+        self.changed_fsid = Some([0x7E; 16]);
     }
 
     /// Where the first copy of an address lies.
@@ -3356,14 +3397,14 @@ impl BtrfsVolume {
 
     /// Where the leaves of `tree` lie.
     #[must_use]
-    pub fn leaves(&self, tree: u64) -> Vec<usize> {
+    pub fn leaf_offsets(&self, tree: u64) -> Vec<usize> {
         let leaves = self.trees[&tree].leaves.iter();
         leaves.map(|leaf| self.place(leaf.at.0)).collect()
     }
 
     /// Where every tree block lies that was written, also the copies.
     #[must_use]
-    pub fn blocks(&self) -> &[usize] {
+    pub fn tree_block_offsets(&self) -> &[usize] {
         &self.blocks
     }
 
@@ -3374,7 +3415,7 @@ impl BtrfsVolume {
         let (root, generation) = self.roots[self.roots.len() - 1];
         let [(chunk_root, _), _] = self.map.expect("a chunk tree");
         let len = self.bytes.len() as u64;
-        put(&mut block, 32, &self.id.unwrap_or(self.identity));
+        put(&mut block, 32, &self.changed_fsid.unwrap_or(self.fsid));
         put(&mut block, 64, b"_BHRfS_M");
         put(&mut block, 72, &generation.to_le_bytes());
         put(&mut block, 80, &root.to_le_bytes());
@@ -3383,9 +3424,9 @@ impl BtrfsVolume {
         put(&mut block, 136, &self.devices().to_le_bytes());
         put(&mut block, 144, &(BTRFS_SECTOR as u32).to_le_bytes());
         put(&mut block, 148, &(BTRFS_NODE as u32).to_le_bytes());
-        if self.id.is_some() {
+        if self.changed_fsid.is_some() {
             put(&mut block, 188, &0x400_u64.to_le_bytes());
-            put(&mut block, 571, &self.identity);
+            put(&mut block, 571, &self.fsid);
         }
         // This device: its number and its size.
         put(&mut block, 201, &1_u64.to_le_bytes());
@@ -3412,7 +3453,7 @@ impl BtrfsVolume {
             if at + BTRFS_SECTOR <= self.bytes.len() {
                 put(&mut block, 48, &(at as u64).to_le_bytes());
                 put(&mut self.bytes, at, &block);
-                btrfs_reseal(&mut self.bytes, at);
+                update_btrfs_checksum(&mut self.bytes, at);
             }
         }
         self.bytes
@@ -3424,16 +3465,16 @@ impl BtrfsVolume {
 pub fn btrfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     let mut volume = BtrfsVolume::new(len);
     let file = volume.add(file);
-    volume.write(BTRFS_FILES, &[&[&file]]);
+    volume.write(BTRFS_FS_TREE, &[&[&file]]);
     volume.commit();
-    volume.write(BTRFS_FILES, &[&[]]);
+    volume.write(BTRFS_FS_TREE, &[&[]]);
     volume.commit();
     volume.into_bytes()
 }
 
 /// Bytes of the header of a tree block before the number of its entries, and
 /// all of its bytes.
-const BTRFS_HEADER_REST: usize = 96;
+const BTRFS_HEADER_BEFORE_COUNT: usize = 96;
 const BTRFS_HEADER: usize = 101;
 
 /// A leaf with `items`, from the number of these on. They grow from its front,
@@ -3442,7 +3483,7 @@ fn btrfs_leaf(items: &[BtrfsItem]) -> Vec<u8> {
     let mut leaf = vec![0; BTRFS_NODE];
     put(
         &mut leaf,
-        BTRFS_HEADER_REST,
+        BTRFS_HEADER_BEFORE_COUNT,
         &(items.len() as u32).to_le_bytes(),
     );
     let mut end = BTRFS_NODE;
@@ -3461,7 +3502,7 @@ fn btrfs_leaf(items: &[BtrfsItem]) -> Vec<u8> {
         put(&mut leaf, at + 21, &(data.len() as u32).to_le_bytes());
         put(&mut leaf, end, data);
     }
-    leaf.split_off(BTRFS_HEADER_REST)
+    leaf.split_off(BTRFS_HEADER_BEFORE_COUNT)
 }
 
 /// A node of `level` above `children`, from the number of these on.
@@ -3469,23 +3510,23 @@ fn btrfs_node(level: u8, children: &[(BtrfsKey, BtrfsPointer)]) -> Vec<u8> {
     let mut node = vec![0; BTRFS_NODE];
     put(
         &mut node,
-        BTRFS_HEADER_REST,
+        BTRFS_HEADER_BEFORE_COUNT,
         &(children.len() as u32).to_le_bytes(),
     );
     node[BTRFS_HEADER - 1] = level;
-    for (index, ((number, kind, offset), (address, made))) in children.iter().enumerate() {
+    for (index, ((number, kind, offset), (address, generation))) in children.iter().enumerate() {
         let at = BTRFS_HEADER + index * 33;
         put(&mut node, at, &number.to_le_bytes());
         node[at + 8] = *kind;
         put(&mut node, at + 9, &offset.to_le_bytes());
         put(&mut node, at + 17, &address.to_le_bytes());
-        put(&mut node, at + 25, &made.to_le_bytes());
+        put(&mut node, at + 25, &generation.to_le_bytes());
     }
-    node.split_off(BTRFS_HEADER_REST)
+    node.split_off(BTRFS_HEADER_BEFORE_COUNT)
 }
 
 /// Makes the tree block at `at` in `image` a node that leads to itself.
-pub fn btrfs_cycle(image: &mut [u8], at: usize) {
+pub fn make_btrfs_node_cyclic(image: &mut [u8], at: usize) {
     let itself = |range: Range<usize>| -> [u8; 8] {
         let field = &image[at + range.start..at + range.end];
         field.try_into().expect("a field of eight bytes")
@@ -3495,13 +3536,13 @@ pub fn btrfs_cycle(image: &mut [u8], at: usize) {
         u64::from_le_bytes(itself(80..88)),
     );
     let node = btrfs_node(1, &[((0, 0, 0), pointer)]);
-    put(image, at + BTRFS_HEADER_REST, &node);
-    btrfs_reseal(image, at);
+    put(image, at + BTRFS_HEADER_BEFORE_COUNT, &node);
+    update_btrfs_checksum(image, at);
 }
 
 /// Computes the checksum of the superblock or tree block at `at` in `image`
 /// again, so that an edited field reaches the reader.
-pub fn btrfs_reseal(image: &mut [u8], at: usize) {
+pub fn update_btrfs_checksum(image: &mut [u8], at: usize) {
     let is_superblock = image[at + 64..at + 72] == *b"_BHRfS_M";
     let len = if is_superblock {
         BTRFS_SECTOR

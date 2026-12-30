@@ -14,8 +14,9 @@ use argos_engine::carve::{
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, idat_payload_offset, photo_jpeg,
-    photo_jpeg_in_scans, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png, png_from_raw,
-    png_reseal, with_appended, with_flipped_byte, with_u16_be, with_u32_be,
+    photo_jpeg_non_interleaved, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png,
+    png_from_scanlines, update_png_checksums, with_appended_images, with_flipped_byte, with_u16_be,
+    with_u32_be,
 };
 
 const START: ByteOffset = ByteOffset::new(0);
@@ -114,11 +115,11 @@ fn marker(image: &[u8], kind: u8) -> usize {
 
 /// A PNG of `rows`, filter bytes included, whose header states another frame.
 fn png_stating(width: u32, height: u32, depth: u8, colour: u8, rows: &[u8]) -> Vec<u8> {
-    let mut image = png_from_raw(1, 1, rows);
+    let mut image = png_from_scanlines(1, 1, rows);
     image[16..20].copy_from_slice(&width.to_be_bytes());
     image[20..24].copy_from_slice(&height.to_be_bytes());
     image[24..26].copy_from_slice(&[depth, colour]);
-    png_reseal(&mut image);
+    update_png_checksums(&mut image);
     image
 }
 
@@ -219,7 +220,7 @@ fn a_png_is_whole_however_much_its_last_bytes_inflate_to() {
     for flat in (0..200).step_by(10) {
         let raw = [pattern.clone(), vec![0; flat * row]].concat();
         let rows = u32::try_from(120 + flat).expect("a few hundred");
-        let image = png_from_raw(300, rows, &raw);
+        let image = png_from_scanlines(300, rows, &raw);
         let whole = Verdict::Whole(image.len() as u64);
         assert_eq!(verdict(Format::Png, &image), whole, "{flat} flat rows");
     }
@@ -248,7 +249,7 @@ fn a_png_breaks_off_at_a_chunk_that_the_format_does_not_allow() {
     ] {
         let mut wrong = image.clone();
         wrong.splice(at..at + replaced, new);
-        png_reseal(&mut wrong);
+        update_png_checksums(&mut wrong);
         assert!(broken(&wrong).break_at.get() > at as u64, "{what}");
     }
 }
@@ -454,7 +455,7 @@ fn a_picture_the_decoder_does_not_know_is_judged_by_its_markers() {
         ("without tables", Jpeg::new().without_tables().build()),
         (
             "a scan for each colour",
-            photo_jpeg_in_scans(64, 64, 0xDEAD_BEEF_CAFE_F00D),
+            photo_jpeg_non_interleaved(64, 64, 0xDEAD_BEEF_CAFE_F00D),
         ),
     ] {
         assert_eq!(scan(&image).stop, ScanStop::Unsupported, "{what}");
@@ -532,7 +533,7 @@ fn the_images_that_follow_one_are_where_its_index_says() {
             .expect("memory has no bad sectors")
     };
     let (photo, preview) = (photo_jpeg(320, 240, 0xA1B2_C3D4), png(8, 8));
-    let file = with_appended(&photo, &[&preview; 2], 4096);
+    let file = with_appended_images(&photo, &[&preview; 2], 4096);
     let last = (file.len() - preview.len()) as u64;
     let places = [last - 4096, last];
 

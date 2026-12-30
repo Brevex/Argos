@@ -151,7 +151,7 @@ impl Jpeg {
     }
 }
 
-/// A valid truecolour PNG of `width` x `height` with a pattern in a real
+/// A valid truecolor PNG of `width` x `height` with a pattern in a real
 /// compressed `IDAT`.
 #[must_use]
 #[expect(
@@ -171,23 +171,23 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
             raw.push(((x * 7 + y * 13) % 251) as u8);
         }
     }
-    png_from_raw(width, height, &raw)
+    png_from_scanlines(width, height, &raw)
 }
 
-/// Wraps scanlines that are already filtered into a truecolour PNG.
+/// Wraps scanlines that are already filtered into a truecolor PNG.
 #[must_use]
-pub fn png_from_raw(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
+pub fn png_from_scanlines(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
     png_in_chunks(width, height, raw, usize::MAX)
 }
 
-/// [`png_from_raw`] with its data in chunks of `chunk_bytes`.
+/// [`png_from_scanlines`] with its data in chunks of `chunk_bytes`.
 fn png_in_chunks(width: u32, height: u32, raw: &[u8], chunk_bytes: usize) -> Vec<u8> {
     assert!(width > 0 && height > 0, "a png needs both dimensions");
     let mut out = PNG_SIGNATURE.to_vec();
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    // 8-bit truecolour, deflate, adaptive filtering, no interlace.
+    // 8-bit truecolor, deflate, adaptive filtering, no interlace.
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     chunk(&mut out, *b"IHDR", &ihdr);
     for data in compress_to_vec_zlib(raw, 6).chunks(chunk_bytes) {
@@ -540,7 +540,7 @@ fn ifd_entry(tiff: &mut Vec<u8>, tag: u16, kind: u16, value: u32) {
 /// `picture` with `others` appended as cameras do: each from the next multiple
 /// of `align` on, where an index in the file says it is.
 #[must_use]
-pub fn with_appended(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) -> Vec<u8> {
+pub fn with_appended_images(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"MPF\0";
     /// Bytes of the index before its rows: its header and three entries.
     const HEAD: usize = 8 + 2 + 3 * 12 + 4;
@@ -595,7 +595,7 @@ pub fn with_appended(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) 
 /// `image` with another bit somewhere in `within`, from which on the picture is a
 /// little brighter or darker.
 #[must_use]
-pub fn a_little_off(image: &[u8], within: Range<usize>) -> Vec<u8> {
+pub fn with_brightness_shift(image: &[u8], within: Range<usize>) -> Vec<u8> {
     // How bright the picture is on the whole, when `image` is all of one.
     let brightness = |image: &[u8]| {
         let (src, end) = (&mut Cursor::new(image), image.len() as u64);
@@ -771,22 +771,22 @@ fn photo_pixels(width: u16, height: u16, seed: u64) -> Vec<u8> {
     pixels
 }
 
-/// A colour JPEG that decodes, with the 2x2 chroma subsampling a camera writes.
+/// A color JPEG that decodes, with the 2x2 chroma subsampling a camera writes.
 #[must_use]
 pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
     encoded_rgb(width, height, seed, |_| {})
 }
 
-/// [`photo_jpeg_rgb`] with each colour in a scan of its own.
+/// [`photo_jpeg_rgb`] with each color in a scan of its own.
 #[must_use]
-pub fn photo_jpeg_in_scans(width: u16, height: u16, seed: u64) -> Vec<u8> {
+pub fn photo_jpeg_non_interleaved(width: u16, height: u16, seed: u64) -> Vec<u8> {
     // Tables made for the picture are what this encoder does it for.
     encoded_rgb(width, height, seed, |encoder| {
         encoder.set_optimized_huffman_tables(true);
     })
 }
 
-/// The colour picture of `seed`, encoded as `set_up` says.
+/// The color picture of `seed`, encoded as `set_up` says.
 fn encoded_rgb(
     width: u16,
     height: u16,
@@ -823,7 +823,7 @@ pub struct Camera {
     pub make: &'static str,
     pub model: &'static str,
     quality: u8,
-    /// How many blocks of the brightness there are for one of each colour.
+    /// How many blocks of the brightness there are for one of each color.
     sampling: jpeg_encoder::SamplingFactor,
     /// MCUs between two restart markers, and none for zero.
     restarts: u16,
@@ -875,7 +875,7 @@ impl Camera {
     /// The same one with its pictures set to another `quality`. Only its quantizers are others
     /// then, so the data of either reads with the header of the other.
     #[must_use]
-    pub const fn set_to(self, quality: u8) -> Self {
+    pub const fn with_quality(self, quality: u8) -> Self {
         Self { quality, ..self }
     }
 
@@ -909,7 +909,7 @@ impl Camera {
     /// The file of a picture that has a black bar above and one below, both of `rows`
     /// pixels.
     #[must_use]
-    pub fn picture_in_bars(
+    pub fn letterboxed_picture(
         &self,
         width: u16,
         height: u16,
@@ -931,7 +931,7 @@ impl Camera {
     /// Sensors have more pixels than the pictures of a camera, and it makes the thumbnail
     /// from what it likes.
     #[must_use]
-    pub fn picture_within(
+    pub fn picture_with_wider_thumbnail(
         &self,
         width: u16,
         height: u16,
@@ -967,7 +967,7 @@ impl Camera {
         /// has bars beside it.
         const THUMBNAIL: (u16, u16) = (160, 120);
 
-        let small = framed(shown, shown_size, THUMBNAIL);
+        let small = letterboxed(shown, shown_size, THUMBNAIL);
         let thumbnail = self.encoded(&small, THUMBNAIL);
         let stated = (u32::from(size.0), u32::from(size.1));
         let exif = exif_capture(self.make, self.model, taken, stated);
@@ -1007,30 +1007,30 @@ impl Camera {
 /// whole picture, as a wrong join is. The camera has `moved` by so many pixels to
 /// the right and down.
 fn scene(width: usize, height: usize, seed: u64, moved: (usize, usize)) -> Vec<u8> {
-    /// Something in front: where it is, its colour, and how rough it is.
-    struct Thing {
+    /// Something in front: where it is, its color, and how rough it is.
+    struct SceneObject {
         columns: std::ops::Range<usize>,
         rows: std::ops::Range<usize>,
-        colour: [i64; 3],
+        color: [i64; 3],
         grain: i64,
     }
-    let colour = |noise: &mut Noise, from: i64| {
+    let color = |noise: &mut Noise, from: i64| {
         [(); 3].map(|()| from + i64::try_from(noise.below(90)).unwrap_or(0))
     };
 
     let mut noise = Noise::new(seed);
-    let sky = colour(&mut noise, 130);
-    let ground = colour(&mut noise, 50);
+    let sky = color(&mut noise, 130);
+    let ground = color(&mut noise, 50);
     let horizon = height * (30 + noise.below(40)) / 100;
-    let things: Vec<Thing> = (0..3 + noise.below(5))
+    let objects: Vec<SceneObject> = (0..3 + noise.below(5))
         .map(|_| {
             let (left, top) = (noise.below(width), noise.below(height));
             let across = width / 12 + noise.below(width / 4);
             let down = height / 12 + noise.below(height / 3);
-            Thing {
+            SceneObject {
                 columns: left..left + across,
                 rows: top..top + down,
-                colour: colour(&mut noise, 40),
+                color: color(&mut noise, 40),
                 grain: i64::try_from(noise.below(3)).unwrap_or(0),
             }
         })
@@ -1049,9 +1049,10 @@ fn scene(width: usize, height: usize, seed: u64, moved: (usize, usize)) -> Vec<u
             (ground, 2)
         };
         for x in moved.0..moved.0 + width {
-            let covers = |thing: &&Thing| thing.rows.contains(&y) && thing.columns.contains(&x);
-            let in_front = things.iter().rfind(covers);
-            let (colour, grain) = in_front.map_or(behind, |thing| (thing.colour, thing.grain));
+            let covers =
+                |object: &&SceneObject| object.rows.contains(&y) && object.columns.contains(&x);
+            let in_front = objects.iter().rfind(covers);
+            let (color, grain) = in_front.map_or(behind, |object| (object.color, object.grain));
             // Clouds everywhere, and what is rough at three sizes besides.
             let mut level = texture(seed, x, y, 8) / 8;
             if grain > 0 {
@@ -1059,7 +1060,7 @@ fn scene(width: usize, height: usize, seed: u64, moved: (usize, usize)) -> Vec<u
                 let layers = layers.map(|(size, part)| part * texture(seed, x, y, size));
                 level += grain * layers.iter().sum::<i64>() / 48;
             }
-            pixels.extend(colour.map(|colour| clamp_channel(colour + level + noise.jitter(5))));
+            pixels.extend(color.map(|color| clamp_channel(color + level + noise.jitter(5))));
         }
     }
     pixels
@@ -1071,28 +1072,28 @@ fn texture(seed: u64, x: usize, y: usize, size: u32) -> i64 {
     let cell = 1_usize << size;
     let corner = |right: usize, down: usize| {
         let place = ((y >> size) + down) << 32 | ((x >> size) + right);
-        i64::from(filler_word(seed, place as u64).to_le_bytes()[0]) - 128
+        i64::from(position_noise(seed, place as u64).to_le_bytes()[0]) - 128
     };
     let (across, down) = (x % cell, y % cell);
-    let weigh = |near: i64, far: i64, at: usize| {
+    let interpolate = |near: i64, far: i64, at: usize| {
         let at = i64::try_from(at).unwrap_or(0);
         near * ((1 << size) - at) + far * at
     };
-    let above = weigh(corner(0, 0), corner(1, 0), across);
-    let below = weigh(corner(0, 1), corner(1, 1), across);
-    weigh(above, below, down) >> (2 * size)
+    let above = interpolate(corner(0, 0), corner(1, 0), across);
+    let below = interpolate(corner(0, 1), corner(1, 1), across);
+    interpolate(above, below, down) >> (2 * size)
 }
 
-/// `pixels`, three bytes each, reduced from one size to what fits into another, in
+/// `pixels`, three bytes each, downscaled from one size to what fits into another, in
 /// the middle of black bars where that has another shape.
-fn framed(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+fn letterboxed(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
     let [width, height, across, down] = [from.0, from.1, to.0, to.1].map(u32::from);
     let within = |size: u32, most: u16| u16::try_from(size).unwrap_or(most).min(most);
     let filled = (
         within(down * width / height, to.0),
         within(across * height / width, to.1),
     );
-    let small = reduced(pixels, from, filled);
+    let small = downscaled(pixels, from, filled);
     let mut small = small.chunks_exact(usize::from(filled.0) * 3).peekable();
     let (left, top) = ((to.0 - filled.0) / 2, (to.1 - filled.1) / 2);
     let mut out = Vec::with_capacity(usize::from(to.0) * usize::from(to.1) * 3);
@@ -1107,9 +1108,9 @@ fn framed(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
     out
 }
 
-/// `pixels`, three bytes each, reduced from one size to another by the mean of
+/// `pixels`, three bytes each, downscaled from one size to another by the mean of
 /// what each new pixel stands for.
-fn reduced(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+fn downscaled(pixels: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
     let [width, height, across, down] = [from.0, from.1, to.0, to.1].map(usize::from);
     let mut out = Vec::with_capacity(across * down * 3);
     for y in 0..down {
@@ -1160,7 +1161,7 @@ pub fn noisy_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
             raw.extend_from_slice(&[noise.next_byte(), noise.next_byte(), noise.next_byte()]);
         }
     }
-    png_from_raw(width, height, &raw)
+    png_from_scanlines(width, height, &raw)
 }
 
 /// A PNG with content like a photograph's, its data in chunks of
@@ -1176,8 +1177,8 @@ pub fn photo_png(width: u16, height: u16, seed: u64, chunk_bytes: usize) -> Vec<
     png_in_chunks(u32::from(width), u32::from(height), &raw, chunk_bytes)
 }
 
-/// A PNG of flat colours with hard edges, as an icon: what every rule for
-/// assets agrees on. `seed` varies the colours, so that a disk full of these
+/// A PNG of flat colors with hard edges, as an icon: what every rule for
+/// assets agrees on. `seed` varies the colors, so that a disk full of these
 /// holds no two alike.
 #[must_use]
 pub fn icon_png(size: u32, seed: u32) -> Vec<u8> {
@@ -1189,43 +1190,39 @@ pub fn icon_png(size: u32, seed: u32) -> Vec<u8> {
         raw.push(0); // PNG per-row filter: none.
         for x in 0..size {
             let cell = (x / block) + (y / block) * 4 + seed;
-            let colour = palette[(cell % 4) as usize];
-            // The seed is in the colours themselves, or two seeds would give
+            let color = palette[(cell % 4) as usize];
+            // The seed is in the colors themselves, or two seeds would give
             // one picture in another order.
-            raw.extend_from_slice(&[
-                colour[0],
-                colour[1],
-                colour[2].wrapping_add((seed % 23) as u8),
-            ]);
+            raw.extend_from_slice(&[color[0], color[1], color[2].wrapping_add((seed % 23) as u8)]);
         }
     }
-    png_from_raw(size, size, &raw)
+    png_from_scanlines(size, size, &raw)
 }
 
 /// The filler of the eight bytes at `index`.
 ///
 /// It depends on the position alone (`splitmix64`), so a medium is the same in
 /// whatever order it is read. [`Noise`] is a stream and could not do that.
-fn filler_word(seed: u64, index: u64) -> u64 {
+fn position_noise(seed: u64, index: u64) -> u64 {
     let mut z = (seed ^ index).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
 
-/// Bytes one [`filler_word`] supplies.
+/// Bytes one [`position_noise`] supplies.
 const FILLER_WORD_BYTES: u64 = 8;
 
 /// The raw filler byte at `at`, before signatures are scrubbed.
 fn filler_raw(seed: u64, at: u64) -> u8 {
     let lane = usize::try_from(at % FILLER_WORD_BYTES).unwrap_or(0);
-    filler_word(seed, at / FILLER_WORD_BYTES).to_le_bytes()[lane]
+    position_noise(seed, at / FILLER_WORD_BYTES).to_le_bytes()[lane]
 }
 
 /// Removes a signature that came about by chance, so that only placed images
 /// give headers. `0xFF` itself stays, because it is what breaks an entropy
 /// scan.
-fn scrub_signature(previous: u8, byte: u8) -> u8 {
+fn without_signature(previous: u8, byte: u8) -> u8 {
     match (previous, byte) {
         (0xFF, 0xD8) => 0x55,
         (0x89, b'P') => 0x51,
@@ -1324,7 +1321,7 @@ impl SparseDisk {
             self.len
         );
         let mut lane = usize::try_from(start % FILLER_WORD_BYTES).unwrap_or(0);
-        let mut word = filler_word(self.seed, start / FILLER_WORD_BYTES).to_le_bytes();
+        let mut word = position_noise(self.seed, start / FILLER_WORD_BYTES).to_le_bytes();
         // Whether a byte is scrubbed depends on the one before it.
         let mut previous = if start == 0 {
             0
@@ -1334,10 +1331,10 @@ impl SparseDisk {
         for (at, slot) in (start..).zip(buf.iter_mut()) {
             if lane == word.len() {
                 lane = 0;
-                word = filler_word(self.seed, at / FILLER_WORD_BYTES).to_le_bytes();
+                word = position_noise(self.seed, at / FILLER_WORD_BYTES).to_le_bytes();
             }
             let raw = word[lane];
-            *slot = scrub_signature(previous, raw);
+            *slot = without_signature(previous, raw);
             previous = raw;
             lane += 1;
         }
@@ -1394,7 +1391,7 @@ impl std::io::Seek for SparseDisk {
     }
 }
 
-/// A fragmented image planted on a [`SparseDisk`], with the ground truth.
+/// A fragmented image planted on a [`SparseDisk`], with the answer.
 #[derive(Clone, Debug)]
 pub struct Planted {
     /// The whole image, as it was before being split.
@@ -1459,7 +1456,7 @@ pub fn planted(len: u64, image: &[u8], starts: &[u64], block: u64) -> Planted {
 
 /// Recomputes the checksum of every chunk of the PNG in `image`, for as long as
 /// the lengths they state stay inside it.
-pub fn png_reseal(image: &mut [u8]) {
+pub fn update_png_checksums(image: &mut [u8]) {
     let mut at = PNG_SIGNATURE.len();
     while let Some(raw) = image.get(at..at + 4) {
         let length = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
@@ -1492,14 +1489,14 @@ pub fn idat_payload_offset(bytes: &[u8]) -> usize {
     panic!("the fixture PNG has no IDAT chunk");
 }
 
-/// The slices the corpus is measured over.
+/// The kinds the corpus is measured over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Slice {
+pub enum SampleKind {
     /// A camera-class photograph.
     Photograph,
     /// A photograph at thumbnail resolution — small is not synthetic.
     PhotographThumbnail,
-    /// A monochrome photograph. Without colour, it is the one most easily taken
+    /// A monochrome photograph. Without color, it is the one most easily taken
     /// for flat artwork.
     PhotographGreyscale,
     /// A small icon: flat shapes, transparency.
@@ -1512,8 +1509,8 @@ pub enum Slice {
     HighResAsset,
 }
 
-impl Slice {
-    /// Every slice, in a fixed order.
+impl SampleKind {
+    /// Every kind, in a fixed order.
     pub const ALL: [Self; 7] = [
         Self::Photograph,
         Self::PhotographThumbnail,
@@ -1524,9 +1521,9 @@ impl Slice {
         Self::HighResAsset,
     ];
 
-    /// Ground-truth label of the slice.
+    /// The label that triage has to give it.
     #[must_use]
-    pub fn truth(self) -> TriageLabel {
+    pub fn expected_label(self) -> TriageLabel {
         match self {
             Self::Photograph | Self::PhotographThumbnail | Self::PhotographGreyscale => {
                 TriageLabel::Photograph
@@ -1537,7 +1534,7 @@ impl Slice {
         }
     }
 
-    /// Its position in [`Slice::ALL`], which keeps the seeds of two slices
+    /// Its position in [`SampleKind::ALL`], which keeps the seeds of two kinds
     /// apart.
     #[must_use]
     pub fn index(self) -> u8 {
@@ -1568,30 +1565,30 @@ impl Slice {
 pub struct Labeled {
     /// The image.
     pub image: PixelImage,
-    /// The slice it was drawn from; its truth is [`Slice::truth`].
-    pub slice: Slice,
+    /// The kind it was drawn from.
+    pub kind: SampleKind,
 }
 
-/// Draws the sample of `slice` at `seed`.
+/// Draws the sample of `kind` at `seed`.
 #[must_use]
-pub fn sample(slice: Slice, seed: u64) -> Labeled {
-    let mut noise = Noise::new(seed ^ u64::from(slice.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let image = match slice {
-        Slice::Photograph => {
+pub fn sample(kind: SampleKind, seed: u64) -> Labeled {
+    let mut noise = Noise::new(seed ^ u64::from(kind.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let image = match kind {
+        SampleKind::Photograph => {
             let (w, h) = [(640, 480), (800, 600), (1024, 768)][noise.below(3)];
             photograph(w, h, &mut noise)
         }
-        Slice::PhotographThumbnail => photograph(160, 120, &mut noise),
-        Slice::PhotographGreyscale => {
+        SampleKind::PhotographThumbnail => photograph(160, 120, &mut noise),
+        SampleKind::PhotographGreyscale => {
             let (w, h) = [(640, 480), (800, 600)][noise.below(2)];
             desaturated(&photograph(w, h, &mut noise))
         }
-        Slice::Icon => icon(&mut noise),
-        Slice::Sprite => sprite(&mut noise),
-        Slice::UiChrome => ui_chrome(&mut noise),
-        Slice::HighResAsset => high_res_asset(&mut noise),
+        SampleKind::Icon => icon(&mut noise),
+        SampleKind::Sprite => sprite(&mut noise),
+        SampleKind::UiChrome => ui_chrome(&mut noise),
+        SampleKind::HighResAsset => high_res_asset(&mut noise),
     };
-    Labeled { image, slice }
+    Labeled { image, kind }
 }
 
 /// A mutable RGBA canvas the generators draw on.

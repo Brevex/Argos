@@ -10,7 +10,8 @@ use std::num::NonZeroUsize;
 
 use argos_engine::finding::{Capture, PixelImage};
 use argos_engine::fixture::images::{
-    Disk, Noise, Slice, icon_png, photo_jpeg, photo_jpeg_quality, png_from_raw, png_reseal, sample,
+    Disk, Noise, SampleKind, icon_png, photo_jpeg, photo_jpeg_quality, png_from_scanlines, sample,
+    update_png_checksums,
 };
 use argos_engine::fixture::{Collected, Collector};
 use argos_engine::triage::{
@@ -128,9 +129,9 @@ fn a_png_is_all_there_however_much_shows_through() {
         let pixels = (0..96).flat_map(move |x| [shade(x * 2), shade(y * 2), 128, shade(x * 8)]);
         std::iter::once(0).chain(pixels)
     };
-    let mut icon = png_from_raw(96, 96, &(0..96).flat_map(row).collect::<Vec<_>>());
+    let mut icon = png_from_scanlines(96, 96, &(0..96).flat_map(row).collect::<Vec<_>>());
     icon[25] = 6; // Its colours have an alpha of their own.
-    png_reseal(&mut icon);
+    update_png_checksums(&mut icon);
 
     let (_, report) = scan(&disk_with(&[icon]), true, 0);
 
@@ -162,13 +163,13 @@ fn the_rules_keep_their_precision_and_recall() {
     const SAMPLES: u64 = 40;
     let (mut found, mut wrong, mut photographs) = (0, 0, 0);
 
-    for slice in Slice::ALL {
+    for kind in SampleKind::ALL {
         let mut correct = 0;
         for index in 0..SAMPLES {
-            let score = decide(&sample(slice, index * 7 + 1).image);
+            let score = decide(&sample(kind, index * 7 + 1).image);
             let called = score.label == TriageLabel::Photograph;
-            correct += u64::from(score.label == slice.truth());
-            match (slice.truth(), called) {
+            correct += u64::from(score.label == kind.expected_label());
+            match (kind.expected_label(), called) {
                 (TriageLabel::Photograph, _) => {
                     photographs += 1;
                     found += u64::from(called);
@@ -176,7 +177,7 @@ fn the_rules_keep_their_precision_and_recall() {
                         score.label,
                         TriageLabel::SyntheticAsset,
                         "a {} called an asset",
-                        slice.name()
+                        kind.name()
                     );
                 }
                 (_, true) => wrong += 1,
@@ -190,10 +191,14 @@ fn the_rules_keep_their_precision_and_recall() {
                 score.decided_by == Decision::Inconclusive
             );
         }
-        println!("{:<18} {correct} of {SAMPLES} right", slice.name());
+        println!("{:<18} {correct} of {SAMPLES} right", kind.name());
         // Large artwork is where a rule that had learnt sizes would fail.
-        let floor = if slice == Slice::HighResAsset { 95 } else { 90 };
-        assert!(correct * 100 >= floor * SAMPLES, "{}", slice.name());
+        let floor = if kind == SampleKind::HighResAsset {
+            95
+        } else {
+            90
+        };
+        assert!(correct * 100 >= floor * SAMPLES, "{}", kind.name());
     }
 
     println!("photograph precision {found}/{}", found + wrong);
@@ -260,7 +265,7 @@ fn hash_of(image: &PixelImage) -> u64 {
 #[test]
 fn a_copy_resized_or_encoded_again_hashes_near_its_original() {
     for seed in 0..10 {
-        let original = sample(Slice::Photograph, seed * 7 + 1).image;
+        let original = sample(SampleKind::Photograph, seed * 7 + 1).image;
         let (width, height) = (original.width() as usize, original.height() as usize);
         let pixels = original.rgba().as_chunks::<4>().0;
 
@@ -292,13 +297,13 @@ fn a_copy_resized_or_encoded_again_hashes_near_its_original() {
 /// the label of another.
 #[test]
 fn pictures_that_are_no_copies_hash_far_apart() {
-    let hashes = |slice, count: u64| -> Vec<u64> {
+    let hashes = |kind, count: u64| -> Vec<u64> {
         (0..count)
-            .map(|index| hash_of(&sample(slice, index * 7 + 1).image))
+            .map(|index| hash_of(&sample(kind, index * 7 + 1).image))
             .collect()
     };
-    let photographs = hashes(Slice::Photograph, 12);
-    let assets = hashes(Slice::HighResAsset, 10);
+    let photographs = hashes(SampleKind::Photograph, 12);
+    let assets = hashes(SampleKind::HighResAsset, 10);
 
     for (index, photograph) in photographs.iter().enumerate() {
         for other in photographs[index + 1..].iter().chain(&assets) {
@@ -385,7 +390,7 @@ fn every_standing_has_its_place_and_survives_being_written() {
 mod thresholds {
     use argos_engine::carve::raster::decode_rgba;
     use argos_engine::finding::Format;
-    use argos_engine::fixture::images::{Slice, png, sample};
+    use argos_engine::fixture::images::{SampleKind, png, sample};
     use argos_engine::triage::{
         FLAT_RUN_ASSET_FRACTION, Features, PHOTOGRAPH_MAX_FLAT_RUN, PHOTOGRAPH_MIN_TEXTURE,
         TriageLabel, decide, features,
@@ -394,7 +399,7 @@ mod thresholds {
     /// Enough for a steady first percentile.
     const SAMPLES: u64 = 200;
 
-    /// Every value of one feature over one slice, sorted.
+    /// Every value of one feature over one kind, sorted.
     struct Spread(Vec<f32>);
 
     impl Spread {
@@ -415,26 +420,26 @@ mod thresholds {
     fn every_threshold_lies_between_photographs_and_assets() {
         println!(
             "{:<18} {:<8} {:>7} {:>7} {:>7} {:>7} {:>7}",
-            "slice", "feature", "least", "p01", "p50", "p99", "most"
+            "kind", "feature", "least", "p01", "p50", "p99", "most"
         );
         let measured = std::thread::scope(|scope| {
-            let measure = |slice| {
-                let sample = move |index| sample(slice, 500_000 + index * 13).image;
+            let measure = |kind| {
+                let sample = move |index| sample(kind, 500_000 + index * 13).image;
                 let all = move || (0..SAMPLES).map(|index| features(&sample(index))).collect();
-                (slice, scope.spawn(all))
+                (kind, scope.spawn(all))
             };
-            Slice::ALL
+            SampleKind::ALL
                 .map(measure)
-                .map(|(slice, all)| -> (_, Vec<_>) { (slice, all.join().expect("no panic")) })
+                .map(|(kind, all)| -> (_, Vec<_>) { (kind, all.join().expect("no panic")) })
         });
-        for (slice, measured) in measured {
+        for (kind, measured) in measured {
             let spread = |name: &str, feature: fn(&Features) -> f32| {
                 let mut values: Vec<f32> = measured.iter().map(feature).collect();
                 values.sort_by(f32::total_cmp);
                 let spread = Spread(values);
                 println!(
                     "{:<18} {name:<8} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3}",
-                    slice.name(),
+                    kind.name(),
                     spread.least(),
                     spread.at(1),
                     spread.at(50),
@@ -451,7 +456,7 @@ mod thresholds {
             )]
             spread("luma", |of| of.distinct_luma as f32);
 
-            if slice.truth() == TriageLabel::Photograph {
+            if kind.expected_label() == TriageLabel::Photograph {
                 assert!(texture.least() >= PHOTOGRAPH_MIN_TEXTURE);
                 assert!(flat.most() <= PHOTOGRAPH_MAX_FLAT_RUN);
             } else {

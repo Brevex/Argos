@@ -644,10 +644,10 @@ mod disk_history {
     use argos_engine::finding::{ByteOffset, Confidence, Format, PixelImage};
     use argos_engine::fixture::images::{Camera, Noise};
     use argos_engine::fixture::volumes::{
-        APFS_VOLUME, ApfsContainer, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FILES, BTRFS_TREES,
-        BTRFS_TREES_AT, BtrfsVolume, EXT4_BLOCK, EXT4_DATA_AT, EXT4_GROUP, EXT4_ROOT, Ext4Volume,
-        FatVolume, FilePlan, NTFS_FILE, NTFS_RECORD, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR,
-        mbr,
+        APFS_VOLUME, ApfsContainer, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FS_TREE, BTRFS_METADATA,
+        BTRFS_METADATA_AT, BtrfsVolume, EXT4_BLOCK, EXT4_BLOCKS_PER_GROUP, EXT4_DATA_AT, EXT4_ROOT,
+        Ext4Volume, FatVolume, FilePlan, NTFS_FIRST_FILE, NTFS_RECORD, NtfsLayout, NtfsRecord,
+        NtfsVolume, SECTOR, mbr,
     };
     use argos_engine::fixture::{Collected, Collector};
     use argos_engine::{Discard, Medium, ScanConfig, ScanReport, ScanSession};
@@ -675,7 +675,7 @@ mod disk_history {
     const TOLERANCE: i32 = 2;
 
     /// What ext4 has at the start of every group.
-    const GROUP: usize = EXT4_GROUP * EXT4_BLOCK;
+    const GROUP: usize = EXT4_BLOCKS_PER_GROUP * EXT4_BLOCK;
     const TABLES: usize = EXT4_DATA_AT;
 
     /// How many percent of the units that are left may come back a row too high or too low.
@@ -902,7 +902,7 @@ mod disk_history {
         fn holding(self, files: &[FilePlan], before: usize) -> Vec<u8> {
             match self {
                 Self::Ntfs | Self::Mkntfs => {
-                    let own = usize::try_from(NTFS_FILE).expect("a small number");
+                    let own = usize::try_from(NTFS_FIRST_FILE).expect("a small number");
                     let records = own + before + files.len();
                     let clusters = (records * NTFS_RECORD).div_ceil(CLUSTER) as u64;
                     let table = if self == Self::Ntfs {
@@ -914,13 +914,13 @@ mod disk_history {
                         table: vec![((table / CLUSTER) as u64, clusters)],
                         ..NtfsLayout::default()
                     };
-                    let mut volume = NtfsVolume::laid_out(VOLUME, layout);
+                    let mut volume = NtfsVolume::with_layout(VOLUME, layout);
                     for number in 0..before {
                         let record = NtfsRecord::live(&format!("note-{number}.txt"));
                         volume.add(record.attribute(0x80, b"a few words"));
                     }
                     for file in files {
-                        let record = volume.hold(NtfsRecord::live(&file.name), file);
+                        let record = volume.store_content(NtfsRecord::live(&file.name), file);
                         volume.add(record);
                     }
                     volume.into_bytes()
@@ -937,10 +937,10 @@ mod disk_history {
                     // Every format gives another identity. The trees lie behind what
                     // the next one blanks.
                     let identity = [u8::from(before > 0); 16];
-                    let mut volume = BtrfsVolume::new(VOLUME).with_identity(identity);
-                    volume.remove_chunk(BTRFS_TREES_AT);
+                    let mut volume = BtrfsVolume::new(VOLUME).with_fsid(identity);
+                    volume.remove_chunk(BTRFS_METADATA_AT);
                     volume.remove_chunk(BTRFS_DATA_AT);
-                    volume.add_chunk(BTRFS_TREES, FILES.start - 3 * MIB / 4, 3 * MIB / 4);
+                    volume.add_chunk(BTRFS_METADATA, FILES.start - 3 * MIB / 4, 3 * MIB / 4);
                     volume.add_chunk(BTRFS_DATA, FILES.start, VOLUME - FILES.start);
                     let mut held = Vec::new();
                     for number in 0..before {
@@ -948,7 +948,7 @@ mod disk_history {
                     }
                     held.extend(files.iter().map(|file| volume.add(file)));
                     let files: Vec<_> = held.iter().collect();
-                    volume.write(BTRFS_FILES, &files.chunks(8).collect::<Vec<_>>());
+                    volume.write(BTRFS_FS_TREE, &files.chunks(8).collect::<Vec<_>>());
                     volume.commit();
                     volume.into_bytes()
                 }

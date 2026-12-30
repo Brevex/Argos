@@ -107,7 +107,7 @@ fn partition_tables() {
     let layout = [64..=127, 128..=191];
     let gpt = Input {
         bytes: volumes::gpt_image(128 * 1024, &layout),
-        seals: vec![(512..34 * 512, volumes::gpt_reseal)],
+        seals: vec![(512..34 * 512, volumes::update_gpt_checksums)],
     };
     // Three partitions, two of them logical ones.
     let tables = [
@@ -184,7 +184,7 @@ fn read_ntfs(medium: &[u8]) {
     let files = || files.deleted.iter().chain(&files.existing);
     let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
     assert_eq!(records.len(), files().count(), "one record reported twice");
-    let _ = volume.creation_time(volumes::NTFS_FILE);
+    let _ = volume.creation_time(volumes::NTFS_FIRST_FILE);
     volume.release_shared_table(&volume.clone());
     let files = volume.recover_deleted(src, &deletions, &mut folders);
     assert!(files.deleted.is_empty() && files.existing.is_empty());
@@ -194,10 +194,10 @@ fn read_ntfs(medium: &[u8]) {
 /// Two names in a directory index, the second of which was taken out, and those of
 /// two folders that are in each other.
 fn ntfs_index() -> Vec<u8> {
-    let name = |name| volumes::ntfs_name(name, volumes::NTFS_CREATED, 8192);
+    let name = |name| volumes::ntfs_file_name(name, volumes::NTFS_CREATED, 8192);
     let folder = |within, name| {
         let times = volumes::NTFS_CREATED..volumes::NTFS_WRITTEN;
-        volumes::ntfs_folder(volumes::ntfs_reference(within, 1), name, times)
+        volumes::ntfs_folder_name(volumes::ntfs_reference(within, 1), name, times)
     };
     let entries = [
         (40, folder(41, "one")),
@@ -205,7 +205,7 @@ fn ntfs_index() -> Vec<u8> {
         (24, name("seed.jpg")),
         (25, name("other.jpg")),
     ];
-    volumes::ntfs_indx(&entries, &[25])
+    volumes::ntfs_index_buffer(&entries, &[25])
 }
 
 /// Two deletions in a change journal.
@@ -223,20 +223,20 @@ fn ntfs_volume() -> Vec<u8> {
         table: vec![(4, 3), (8, 2), (7, 1), (10, 2)],
         ..NtfsLayout::default()
     };
-    let mut volume = NtfsVolume::laid_out(64 * 1024, layout);
-    let first = NtfsRecord::deleted("seed.jpg").list("", &[(0, 24), (1, 25)]);
+    let mut volume = NtfsVolume::with_layout(64 * 1024, layout);
+    let first = NtfsRecord::deleted("seed.jpg").attribute_list("", &[(0, 24), (1, 25)]);
     volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
     volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
     let folder = volumes::ntfs_reference(29, 1);
-    let small = NtfsRecord::deleted("small.png").within(folder);
+    let small = NtfsRecord::deleted("small.png").in_folder(folder);
     volume.add(small.attribute(0x80, &[7; 600]));
-    let kept = NtfsRecord::live("kept.jpg").within(folder);
+    let kept = NtfsRecord::live("kept.jpg").in_folder(folder);
     volume.add(kept.stream("", &[(13, 1), (3, 1)], 8000));
     let journal = ntfs_journal();
     let runs = [(volumes::NTFS_HOLE, 3), volume.write(1, &journal)];
     let size = 3 * volumes::NTFS_CLUSTER + journal.len();
     volume.add(NtfsRecord::live("$UsnJrnl").stream("$J", &runs, size as u64));
-    let folder = NtfsRecord::live("folder").folder().within(folder);
+    let folder = NtfsRecord::live("folder").as_folder().in_folder(folder);
     assert_eq!(volume.add(folder), 29);
     volume.write(2, &ntfs_index());
     volume.into_bytes()
@@ -257,9 +257,9 @@ fn ntfs_repeated_parts() -> Vec<u8> {
         table: vec![(4, 25)],
         ..NtfsLayout::default()
     };
-    let mut volume = NtfsVolume::laid_out(128 * 1024, layout);
-    for number in (volumes::NTFS_FILE..100).step_by(2) {
-        let file = NtfsRecord::deleted("seed.jpg").list("", &[(0, number + 1); 20]);
+    let mut volume = NtfsVolume::with_layout(128 * 1024, layout);
+    for number in (volumes::NTFS_FIRST_FILE..100).step_by(2) {
+        let file = NtfsRecord::deleted("seed.jpg").attribute_list("", &[(0, number + 1); 20]);
         volume.set(number, file);
         let part = NtfsRecord::extension(number).part("", 0, &[], 0, 0);
         volume.set(number + 1, part);
@@ -313,7 +313,7 @@ fn ext4_shared_tree(blocks: u32) -> Vec<u8> {
         }
         node
     };
-    let inode = volumes::EXT4_FILE_WRITTEN_AT;
+    let inode = volumes::EXT4_JOURNALED_CREATION_AT;
     put(&mut volume, inode + 4, &[0xFF; 4]);
     put(&mut volume, inode + 108, &[0xFF; 4]);
     put(&mut volume, inode + 40, &node(4, 5, 20));
@@ -372,7 +372,7 @@ fn ext4_volumes() {
     let scattered = blank(&[20, 22, 24, 26, 28].map(|block| (block * BLOCK, BLOCK)));
     let inputs = [whole, scattered].map(|file| {
         let mut volume = volumes::ext4_volume(64 * BLOCK, &file);
-        volumes::ext4_in_use(&mut volume, &[1..20, 21..23]);
+        volumes::mark_ext4_blocks_used(&mut volume, &[1..20, 21..23]);
         volume.into()
     });
     withstands(read_ext4, 1, inputs);
@@ -504,7 +504,7 @@ fn fat_looping_folders() -> Vec<u8> {
     let other = volume.folder(one, "other", 1);
     volume.write(other, "seed.jpg", &[0; 9000]);
     let up = volume.offset_of(other) + 32;
-    let mut bytes = volume.formatted(volumes::FAT_CLUSTER).into_bytes();
+    let mut bytes = volume.reformatted(volumes::FAT_CLUSTER).into_bytes();
     assert_eq!(&bytes[up..up + 3], b".. ");
     put(&mut bytes, up, b"UP ");
     bytes
@@ -553,7 +553,7 @@ fn apfs_container() -> (Vec<u8>, Vec<usize>) {
     let mut gone = container.add(&blank(&[(at, BLOCK), (at + 4 * BLOCK, BLOCK)]));
     let kept = container.add(&blank(&[(at + BLOCK, BLOCK)]));
     let [mut one, mut other] = ["one", "other"].map(|name| container.folder(name));
-    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
+    (one.parent, other.parent, gone.parent) = (other.number, one.number, one.number);
     let (first, rest) = gone.split(1);
     let leaf = [&rest, &kept, &one, &other];
     container.write(volumes::APFS_VOLUME, &[&[&first], &leaf]);
@@ -562,7 +562,7 @@ fn apfs_container() -> (Vec<u8>, Vec<usize>) {
     container.commit();
     container.write(volumes::APFS_VOLUME, &[&[&kept]]);
     container.commit();
-    let mut objects = container.objects().to_vec();
+    let mut objects = container.object_offsets().to_vec();
     objects.push(0);
     (container.into_bytes(), objects)
 }
@@ -572,11 +572,11 @@ fn apfs_containers() {
     let (bytes, objects) = apfs_container();
     let cyclic = objects.iter().map(|&at| {
         let mut bytes = bytes.clone();
-        volumes::apfs_cycle(&mut bytes, at);
+        volumes::make_apfs_node_cyclic(&mut bytes, at);
         Input::from(bytes)
     });
     withstands(read_apfs, 0, cyclic);
-    let seal = |&at| -> Seal { (at..at + volumes::APFS_BLOCK, volumes::apfs_reseal) };
+    let seal = |&at| -> Seal { (at..at + volumes::APFS_BLOCK, volumes::update_apfs_checksum) };
     let seals = objects.iter().map(seal).collect();
     withstands(read_apfs, 5, [Input { bytes, seals }]);
 }
@@ -603,28 +603,34 @@ fn btrfs_volume() -> (Vec<u8>, Vec<usize>) {
     let mut gone = volume.add(&blank(&[(at, 4096), (at + 16 * 1024, 4096)]));
     let kept = volume.add(&blank(&[(at + 4096, 4096)]));
     let [mut one, mut other] = ["one", "other"].map(|name| volume.folder(name));
-    (one.within, other.within, gone.within) = (other.number, one.number, one.number);
-    volume.write(volumes::BTRFS_FILES, &[&[&gone], &[&kept, &one, &other]]);
-    volume.snapshot(256, volumes::BTRFS_FILES);
+    (one.parent, other.parent, gone.parent) = (other.number, one.number, one.number);
+    volume.write(volumes::BTRFS_FS_TREE, &[&[&gone], &[&kept, &one, &other]]);
+    volume.snapshot(256, volumes::BTRFS_FS_TREE);
     volume.commit();
-    volume.write(volumes::BTRFS_FILES, &[&[&kept]]);
+    volume.write(volumes::BTRFS_FS_TREE, &[&[&kept]]);
     volume.commit();
-    let blocks = volume.blocks().to_vec();
+    let blocks = volume.tree_block_offsets().to_vec();
     (volume.into_bytes(), blocks)
 }
 
 #[test]
 fn btrfs_volumes() {
     let superblock = volumes::BTRFS_SUPERBLOCK_AT;
-    let mut seals: Vec<Seal> = vec![(superblock..superblock + 4096, volumes::btrfs_reseal)];
+    let mut seals: Vec<Seal> = vec![(
+        superblock..superblock + 4096,
+        volumes::update_btrfs_checksum,
+    )];
     let (bytes, blocks) = btrfs_volume();
     for &block in &blocks {
-        seals.push((block..block + volumes::BTRFS_NODE, volumes::btrfs_reseal));
+        seals.push((
+            block..block + volumes::BTRFS_NODE,
+            volumes::update_btrfs_checksum,
+        ));
     }
     let bare = bytes[superblock..superblock + 4096].to_vec();
     let cyclic = blocks.iter().map(|&block| {
         let mut bytes = bytes.clone();
-        volumes::btrfs_cycle(&mut bytes, block);
+        volumes::make_btrfs_node_cyclic(&mut bytes, block);
         Input::from(bytes)
     });
     withstands(read_btrfs, 0, cyclic);
@@ -717,7 +723,7 @@ fn jpeg_streams() {
     let inputs = [
         Jpeg::new().with_restart_interval(4).build(),
         Jpeg::new().with_exif_thumbnail(&thumbnail).build(),
-        images::with_appended(&thumbnail, &[&thumbnail; 2], 512),
+        images::with_appended_images(&thumbnail, &[&thumbnail; 2], 512),
         camera_jpeg(),
         photo_jpeg(32, 24, 0x51ED_2A11),
         photo_jpeg_rgb(32, 24, 0x0F1E_2D3C),
@@ -762,11 +768,11 @@ fn png_input(depth: u8) -> Input {
     let mut row = vec![0];
     row.extend((0..width * 3 * u32::from(depth) / 8).map(|at| (at * 37).to_le_bytes()[0]));
     let raw = row.repeat(height as usize);
-    let mut bytes = images::png_from_raw(width, height, &raw);
+    let mut bytes = images::png_from_scanlines(width, height, &raw);
     bytes[24] = depth;
-    images::png_reseal(&mut bytes);
+    images::update_png_checksums(&mut bytes);
     let seal: Seal = (0..bytes.len(), |bytes, _| {
-        images::png_reseal(bytes);
+        images::update_png_checksums(bytes);
     });
     Input {
         bytes,

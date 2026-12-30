@@ -12,7 +12,9 @@ use argos_engine::carve::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
     Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png, truncated,
 };
-use argos_engine::fixture::volumes::{NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_indx, ntfs_name};
+use argos_engine::fixture::volumes::{
+    NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_file_name, ntfs_index_buffer,
+};
 use argos_engine::triage::RULES_VERSION;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -644,13 +646,13 @@ fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
 fn a_photograph_put_together_later_is_probably_one_that_was_lost() {
     // An index has it as written at 12:26:40 in UTC.
     let photograph = Camera::COMPACT.picture(640, 480, "2019:08:11 09:26:35", 0x5E56);
-    let listed = ntfs_name("beach.jpg", NTFS_CREATED, photograph.len() as u64);
+    let listed = ntfs_file_name("beach.jpg", NTFS_CREATED, photograph.len() as u64);
     let pieces = [8 * BLOCK, 60 * BLOCK];
     let layout = fragmented(512 * BLOCK, &photograph, &pieces, BLOCK);
     let case = Case::of(
         Disk::filled(layout.disk.len())
             .with(0, &layout.disk)
-            .with(200 * BLOCK, &ntfs_indx(&[(900, listed)], &[])),
+            .with(200 * BLOCK, &ntfs_index_buffer(&[(900, listed)], &[])),
     );
 
     run(&mut case.scan_above("4000", "first"));
@@ -1169,8 +1171,8 @@ mod same_as_the_baseline {
     use argos_engine::fixture::images::Noise;
     use argos_engine::fixture::volumes::{
         APFS_BLOCK, APFS_DATA_AT, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SUPERBLOCK_AT, FatVolume,
-        FilePlan, SECTOR, apfs_container, apfs_reseal, btrfs_reseal, btrfs_volume, exfat_checksum,
-        ext4_volume, gpt_image, ntfs_volume,
+        FilePlan, SECTOR, apfs_container, btrfs_volume, exfat_checksum, ext4_volume, gpt_image,
+        ntfs_volume, update_apfs_checksum, update_btrfs_checksum,
     };
 
     use super::*;
@@ -1349,8 +1351,8 @@ mod same_as_the_baseline {
                 panic!("a medium with eight volumes");
             };
             let trees = BTRFS_SUPERBLOCK_AT..BTRFS_DATA_AT;
-            seal_again(btrfs, trees, BTRFS_NODE, btrfs_reseal);
-            seal_again(apfs, 0..APFS_DATA_AT, APFS_BLOCK, apfs_reseal);
+            seal_again(btrfs, trees, BTRFS_NODE, update_btrfs_checksum);
+            seal_again(apfs, 0..APFS_DATA_AT, APFS_BLOCK, update_apfs_checksum);
             seal_exfat_entries_again(exfat);
         });
     }
@@ -1460,10 +1462,10 @@ mod same_as_the_baseline {
         let (fields, _) = edited.as_chunks_mut::<2>();
         let tag = fields.iter_mut().find(|field| **field == DATE_TAKEN);
         *tag.expect("the field of a date") = DATE_CHANGED;
-        let listed = ntfs_name("beach.jpg", NTFS_CREATED, edited.len() as u64);
+        let listed = ntfs_file_name("beach.jpg", NTFS_CREATED, edited.len() as u64);
         everything().with(IMAGES * IMAGE_SPACING, &edited).with(
             (IMAGES + 1) * IMAGE_SPACING,
-            &ntfs_indx(&[(900, listed)], &[]),
+            &ntfs_index_buffer(&[(900, listed)], &[]),
         )
     }
 

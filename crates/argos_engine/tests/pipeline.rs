@@ -332,7 +332,7 @@ fn a_deleted_file_recovered_from_ntfs_keeps_its_name_and_beats_carving() {
     let file =
         volumes::FilePlan::new("holiday.jpg", 128 * 1024, jpeg.len()).with_content(jpeg.clone());
     let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
-    let record = volume.hold(volumes::NtfsRecord::deleted(&file.name), &file);
+    let record = volume.store_content(volumes::NtfsRecord::deleted(&file.name), &file);
     let number = volume.add(record);
     let entry = volumes::usn_deletion(&file.name, number, volumes::NTFS_DELETED);
     let run = volume.write(20, &entry);
@@ -409,7 +409,7 @@ fn a_truncated_png_is_recorded_as_a_break_and_never_written_as_a_header() {
             raw.push((seed >> 24) as u8);
         }
     }
-    let png = images::png_from_raw(width, height, &raw);
+    let png = images::png_from_scanlines(width, height, &raw);
     assert!(
         png.len() > 2048,
         "the fixture must be big enough that half of it is a meaningful prefix"
@@ -629,7 +629,7 @@ fn a_camera_file_from_before_a_format_is_told_by_its_last_image() {
     // of a file in it does when its images end exactly there.
     let photos = [5, 6].map(|seed| images::photo_jpeg(640, 480, seed));
     let previews = [(320, 7), (160, 8)].map(|(width, seed)| images::photo_jpeg(width, 120, seed));
-    let listed = images::with_appended(&photos[0], &previews, 512);
+    let listed = images::with_appended_images(&photos[0], &previews, 512);
     let trailed = [&*photos[1], &[7; 900]].concat();
     let (cluster, root) = (4096, volumes::FatVolume::ROOT);
     let mut card = volumes::FatVolume::exfat(4 * 1024 * 1024, cluster);
@@ -638,7 +638,7 @@ fn a_camera_file_from_before_a_format_is_told_by_its_last_image() {
         card.write(folder, name, content);
     }
 
-    let (artifacts, _) = scan(&card.formatted(cluster).into_bytes());
+    let (artifacts, _) = scan(&card.reformatted(cluster).into_bytes());
 
     let found: Vec<(Option<&str>, &[u8])> = artifacts
         .iter()
@@ -682,7 +682,7 @@ fn a_deleted_file_whose_volume_is_gone_is_still_named_and_dated() {
     assert_eq!(named.folder.as_deref(), Some("/"));
     assert_eq!(
         named.source_object,
-        Some(volumes::NTFS_FILE_AT as u64),
+        Some(volumes::NTFS_FIRST_FILE_AT as u64),
         "where the record lay is where the lost $MFT lay"
     );
 
@@ -739,12 +739,12 @@ fn volumes_with(files: &[(bool, volumes::FilePlan)]) -> Vec<(FsKind, Vec<u8>)> {
     const LEN: usize = 16 * CHUNK;
     const ROOT: u64 = 5;
     let mut ntfs = volumes::NtfsVolume::new(LEN);
-    let photos = ntfs.add(volumes::NtfsRecord::live("Photos").folder());
+    let photos = ntfs.add(volumes::NtfsRecord::live("Photos").as_folder());
     for (is_within, file) in files {
         let folder = if *is_within { photos } else { ROOT };
         let record = volumes::NtfsRecord::live(&file.name);
-        let record = record.within(volumes::ntfs_reference(folder, 1));
-        let record = ntfs.hold(record, file);
+        let record = record.in_folder(volumes::ntfs_reference(folder, 1));
+        let record = ntfs.store_content(record, file);
         ntfs.add(record);
     }
 
@@ -767,11 +767,11 @@ fn volumes_with(files: &[(bool, volumes::FilePlan)]) -> Vec<(FsKind, Vec<u8>)> {
     for (is_within, file) in files {
         let mut file = btrfs.add(file);
         if *is_within {
-            file.within = photos.number;
+            file.parent = photos.number;
         }
         held.push(file);
     }
-    btrfs.write(volumes::BTRFS_FILES, &[&held.iter().collect::<Vec<_>>()]);
+    btrfs.write(volumes::BTRFS_FS_TREE, &[&held.iter().collect::<Vec<_>>()]);
     btrfs.commit();
 
     let mut apfs = volumes::ApfsContainer::new(LEN);
@@ -780,7 +780,7 @@ fn volumes_with(files: &[(bool, volumes::FilePlan)]) -> Vec<(FsKind, Vec<u8>)> {
     for (is_within, file) in files {
         let mut file = apfs.add(file);
         if *is_within {
-            file.within = photos.number;
+            file.parent = photos.number;
         }
         held.push(file);
     }
@@ -860,9 +860,9 @@ fn what_came_back_is_not_called_lost() {
         volumes::NtfsRecord::deleted(name).stream("", &[(40, clusters)], size as u64)
     };
     let whole = |name| deleted(name, clusters, picture.len());
-    let photos = volumes::ntfs_reference(volumes::NTFS_FILE, 1);
-    let copy = || whole("copy.jpg").within(photos);
-    let folder = || volumes::NtfsRecord::live("Photos").folder();
+    let photos = volumes::ntfs_reference(volumes::NTFS_FIRST_FILE, 1);
+    let copy = || whole("copy.jpg").in_folder(photos);
+    let folder = || volumes::NtfsRecord::live("Photos").as_folder();
     for (content, records, back, lost) in [
         (&picture, vec![whole("one.jpg")], &["one.jpg"][..], &[][..]),
         // Of several names for one picture the report keeps one.
@@ -999,10 +999,13 @@ fn a_picture_without_a_name_is_probably_the_file_of_its_size_and_date() {
         let size = photo.len() as u64;
         (
             record,
-            volumes::ntfs_name(name, volumes::NTFS_CREATED + 1, size),
+            volumes::ntfs_file_name(name, volumes::NTFS_CREATED + 1, size),
         )
     });
-    volume.write(20, &volumes::ntfs_indx(&entries.collect::<Vec<_>>(), &[]));
+    volume.write(
+        20,
+        &volumes::ntfs_index_buffer(&entries.collect::<Vec<_>>(), &[]),
+    );
     for ((_, photo), cluster) in photos.iter().zip([40, 80, 120]) {
         volume.write(cluster, photo);
     }
@@ -1032,8 +1035,8 @@ fn a_picture_without_a_name_is_probably_the_file_of_its_size_and_date() {
 fn a_picture_that_only_an_index_lists_is_listed_too() {
     // Later than those of the system.
     const MADE: u64 = volumes::NTFS_CREATED + 100;
-    let own = volumes::NTFS_FILE;
-    let name = |name, made, size| volumes::ntfs_name(name, made, size);
+    let own = volumes::NTFS_FIRST_FILE;
+    let name = |name, made, size| volumes::ntfs_file_name(name, made, size);
     let then = || vec![(own, name("then.jpg", MADE, 9000))];
     // The same file as it was while it was written.
     let earlier = |size| {
@@ -1049,7 +1052,7 @@ fn a_picture_that_only_an_index_lists_is_listed_too() {
         ]
     };
     let live = |name, made| {
-        let record = volumes::NtfsRecord::live(name).created(made);
+        let record = volumes::NtfsRecord::live(name).created_at(made);
         vec![record.stream("", &[(40, 1)], 4096)]
     };
     // The records of a volume, and its indexes with the numbers of what was taken
@@ -1096,7 +1099,7 @@ fn a_picture_that_only_an_index_lists_is_listed_too() {
             volume.add(record.clone());
         }
         for (cluster, (entries, removed)) in (20..).zip(&indexes) {
-            let index = volumes::ntfs_indx(entries, removed.as_slice());
+            let index = volumes::ntfs_index_buffer(entries, removed.as_slice());
             volume.write(cluster, &index);
         }
 
@@ -1152,8 +1155,8 @@ fn what_a_folder_without_a_card_lists_is_listed() {
 #[test]
 fn what_a_file_of_today_has_in_it_is_not_called_lost() {
     let root = volumes::FatVolume::ROOT;
-    let listed = volumes::ntfs_name("listed.jpg", volumes::NTFS_CREATED, 9000);
-    let index = volumes::ntfs_indx(&[(40, listed)], &[]);
+    let listed = volumes::ntfs_file_name("listed.jpg", volumes::NTFS_CREATED, 9000);
+    let index = volumes::ntfs_index_buffer(&[(40, listed)], &[]);
     let record = volumes::NtfsRecord::live("recorded.jpg").stream("", &[(9, 1)], 3000);
     let record = record.into_bytes(41, volumes::NTFS_RECORD);
     for (_, mut card) in cards() {
@@ -1169,7 +1172,7 @@ fn what_a_file_of_today_has_in_it_is_not_called_lost() {
             (volumes::NtfsRecord::deleted(&copy.name), &all[..]),
         ] {
             let mut today = volumes::NtfsVolume::new(8 << 20);
-            let record = today.hold(record, &copy);
+            let record = today.store_content(record, &copy);
             today.add(record);
 
             let (artifacts, report) = scan(&today.into_bytes());
@@ -1192,7 +1195,7 @@ fn a_deleted_file_is_not_given_what_another_has_now() {
     let now = volumes::FilePlan::new("now.jpg", 40 * cluster, picture.len());
     let now = now.with_content(picture.clone());
     let mut ntfs = volumes::NtfsVolume::new(CHUNK * 6);
-    let record = ntfs.hold(volumes::NtfsRecord::live("now.jpg"), &now);
+    let record = ntfs.store_content(volumes::NtfsRecord::live("now.jpg"), &now);
     ntfs.add(record);
     let before = volumes::NtfsRecord::deleted("before.jpg");
     ntfs.add(before.stream("", &[(40, 4)], 4 * cluster as u64));
@@ -1200,7 +1203,7 @@ fn a_deleted_file_is_not_given_what_another_has_now() {
     let before = volumes::FilePlan::new("before.jpg", 64 * block, 16 * block);
     let mut ext4 = volumes::ext4_volume(CHUNK * 6, &before);
     ext4[64 * block..][..picture.len()].copy_from_slice(&picture);
-    volumes::ext4_in_use(&mut ext4, &[1..20, 64..72]);
+    volumes::mark_ext4_blocks_used(&mut ext4, &[1..20, 64..72]);
 
     let place = volumes::BTRFS_DATA_AT;
     let before = volumes::FilePlan::new("before.jpg", place, 4 * volumes::BTRFS_SECTOR);
@@ -1209,7 +1212,7 @@ fn a_deleted_file_is_not_given_what_another_has_now() {
     let mut apfs = volumes::ApfsContainer::new(CHUNK * 16);
     for plan in [before, now.with_content(picture.clone())] {
         let file = btrfs.add(&plan);
-        btrfs.write(volumes::BTRFS_FILES, &[&[&file]]);
+        btrfs.write(volumes::BTRFS_FS_TREE, &[&[&file]]);
         btrfs.commit();
         let file = apfs.add(&plan);
         apfs.write(volumes::APFS_VOLUME, &[&[&file]]);
@@ -1239,7 +1242,7 @@ fn of_the_files_that_had_one_place_the_last_to_write_there_has_what_it_holds() {
     let last = last.with_content(picture.clone());
     for is_listed_first in [true, false] {
         let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
-        let last = volume.hold(volumes::NtfsRecord::deleted("last.jpg"), &last);
+        let last = volume.store_content(volumes::NtfsRecord::deleted("last.jpg"), &last);
         let before = volumes::NtfsRecord::deleted("before.jpg");
         let before = before.stream("", &[(40, 4)], 4 * cluster as u64);
         let mut records = [last, before];
@@ -1269,7 +1272,7 @@ fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
     let mut appended = picture.clone();
     appended.resize(8 * block, 0x5A);
     // Its images end where the file does, as the picture alone would.
-    let listed = images::with_appended(&picture, &[images::Jpeg::new().build()], block);
+    let listed = images::with_appended_images(&picture, &[images::Jpeg::new().build()], block);
     for (content, kept) in [
         (&picture, &picture),
         (&appended, &picture),
@@ -1278,7 +1281,7 @@ fn a_picture_in_blocks_that_were_only_given_away_is_still_whole() {
         let file = volumes::FilePlan::new("photo.jpg", 64 * block, content.len());
         let file = file.with_content(content.clone());
         let mut image = volumes::ext4_volume(CHUNK * 6, &file);
-        volumes::ext4_in_use(&mut image, &[1..20, 66..72]);
+        volumes::mark_ext4_blocks_used(&mut image, &[1..20, 66..72]);
 
         let (artifacts, _) = scan(&image);
 
@@ -1297,7 +1300,8 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
     let mut appended = picture.clone();
     appended.resize((clusters + 3) * cluster, 0x5A);
     // That the last image is whole says nothing of what lies before it.
-    let listed = images::with_appended(&picture, &[images::photo_jpeg(320, 240, 7)], cluster);
+    let listed =
+        images::with_appended_images(&picture, &[images::photo_jpeg(320, 240, 7)], cluster);
     // The first of these stops a decoder. The other decodes for a while.
     let others = [
         vec![0xFF; cluster],
@@ -1320,7 +1324,7 @@ fn a_deleted_file_ends_before_the_first_bytes_of_another() {
                 (volumes::NtfsRecord::deleted("photo.jpg"), &file),
                 (volumes::NtfsRecord::live("other"), &other),
             ] {
-                let record = volume.hold(record, file);
+                let record = volume.store_content(record, file);
                 volume.add(record);
             }
 
@@ -1346,7 +1350,7 @@ fn a_volume_without_a_boot_sector_has_lost_its_files() {
     let parts = [(60 * cluster, half), (30 * cluster, photo.len() - half)];
     let file = volumes::FilePlan::fragmented("holiday.jpg", &parts).with_content(photo.clone());
     let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
-    let record = volume.hold(volumes::NtfsRecord::live("holiday.jpg"), &file);
+    let record = volume.store_content(volumes::NtfsRecord::live("holiday.jpg"), &file);
     volume.add(record);
     let mut image = volume.into_bytes();
     let end = image.len() - volumes::SECTOR;
@@ -1373,7 +1377,7 @@ fn a_btrfs_volume_without_a_superblock_has_lost_its_files() {
     const AT: usize = 1 << 20;
     const LEN: usize = 32 * CHUNK;
     // The second copy of the trees begins here.
-    const COPY_AT: usize = usize::midpoint(volumes::BTRFS_TREES_AT, volumes::BTRFS_DATA_AT);
+    const COPY_AT: usize = usize::midpoint(volumes::BTRFS_METADATA_AT, volumes::BTRFS_DATA_AT);
     let sector = volumes::BTRFS_SECTOR;
     let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0009);
     let half = (photo.len() / 2).next_multiple_of(sector);
@@ -1382,22 +1386,22 @@ fn a_btrfs_volume_without_a_superblock_has_lost_its_files() {
     let file = volumes::FilePlan::fragmented("holiday.jpg", &parts).with_content(photo.clone());
     let volume = |identity, profile, files: &[&volumes::FilePlan]| {
         let volume = volumes::BtrfsVolume::with_profiles(LEN, profile, 0);
-        let mut volume = volume.with_identity([identity; 16]);
+        let mut volume = volume.with_fsid([identity; 16]);
         let files: Vec<_> = files.iter().map(|file| volume.add(file)).collect();
-        volume.write(volumes::BTRFS_FILES, &[&files.iter().collect::<Vec<_>>()]);
+        volume.write(volumes::BTRFS_FS_TREE, &[&files.iter().collect::<Vec<_>>()]);
         volume.commit();
         volume.into_bytes()
     };
-    let before = volume(1, volumes::BTRFS_TWICE, &[&file]);
+    let before = volume(1, volumes::BTRFS_DUP, &[&file]);
     let mut formatted = before.clone();
     formatted[..COPY_AT].copy_from_slice(&volume(2, 0, &[])[..COPY_AT]);
     // By the first copy alone it could also begin before the partition does.
     let mut damaged = before.clone();
-    damaged[..volumes::BTRFS_TREES_AT].fill(0);
+    damaged[..volumes::BTRFS_METADATA_AT].fill(0);
     damaged[COPY_AT..data].fill(0);
     // This one has a superblock, and is where no partition begins any more.
     let mut unmapped = before;
-    unmapped[volumes::BTRFS_CHUNK_TREE_AT..volumes::BTRFS_TREES_AT].fill(0);
+    unmapped[volumes::BTRFS_CHUNK_TREE_AT..volumes::BTRFS_METADATA_AT].fill(0);
 
     let sectors = |len: usize| u32::try_from(len / volumes::SECTOR).expect("a small disk");
     let whole = ByteRange::new(ByteOffset::new(AT as u64), LEN as u64);
@@ -1441,16 +1445,16 @@ fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
     };
     let cluster = volumes::NTFS_CLUSTER;
     let mut ntfs = volumes::NtfsVolume::new(8 * CHUNK);
-    let record = ntfs.hold(volumes::NtfsRecord::live("kept.jpg"), &plan(80 * cluster));
+    let record = ntfs.store_content(volumes::NtfsRecord::live("kept.jpg"), &plan(80 * cluster));
     ntfs.add(record);
     let ntfs = ntfs.into_bytes();
-    let group = volumes::EXT4_GROUP * volumes::EXT4_BLOCK;
+    let group = volumes::EXT4_BLOCKS_PER_GROUP * volumes::EXT4_BLOCK;
     let mut ext4 = volumes::Ext4Volume::new(2 * group);
     ext4.add(volumes::EXT4_ROOT, &plan(group + group / 2));
     let ext4 = ext4.into_bytes();
     let mut btrfs = volumes::BtrfsVolume::new(32 * CHUNK);
     let kept = btrfs.add(&plan(volumes::BTRFS_DATA_AT));
-    btrfs.write(volumes::BTRFS_FILES, &[&[&kept]]);
+    btrfs.write(volumes::BTRFS_FS_TREE, &[&[&kept]]);
     btrfs.commit();
     let btrfs = btrfs.into_bytes();
 
@@ -1459,7 +1463,7 @@ fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
         (&ntfs, volumes::SECTOR..ntfs.len() - volumes::SECTOR),
         (&ntfs, 40 * cluster..ntfs.len()),
         (&ext4, group..ext4.len()),
-        (&btrfs, volumes::BTRFS_TREES_AT..btrfs.len()),
+        (&btrfs, volumes::BTRFS_METADATA_AT..btrfs.len()),
     ] {
         let [start, end] = [range.start, range.end].map(|at| ByteOffset::new(at as u64));
         let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
@@ -1480,7 +1484,7 @@ fn a_scan_of_a_part_of_a_volume_calls_none_of_its_files_lost() {
 #[test]
 fn what_is_left_of_a_format_of_the_same_size_is_no_volume_of_its_own() {
     let block = volumes::EXT4_BLOCK;
-    let group = volumes::EXT4_GROUP * block;
+    let group = volumes::EXT4_BLOCKS_PER_GROUP * block;
     let picture = images::Jpeg::new().with_entropy_bytes(6000).build();
     let file = volumes::FilePlan::new("kept.jpg", 100 * block, picture.len());
     let mut volume = volumes::Ext4Volume::new(2 * group);
@@ -1530,12 +1534,12 @@ fn a_file_of_a_lost_volume_ends_before_what_others_have_there() {
             plan("", 70 + kept, &one_cluster),
         ),
     ] {
-        let record = before.hold(record, &file);
+        let record = before.store_content(record, &file);
         before.add(record);
     }
     let mut today = volumes::NtfsVolume::new(16 * CHUNK);
     let at = before_at / cluster + 40 + kept;
-    let record = today.hold(
+    let record = today.store_content(
         volumes::NtfsRecord::live("today"),
         &plan("", at, &one_cluster),
     );
@@ -1570,7 +1574,7 @@ fn a_volume_that_has_another_size_now_has_lost_nothing() {
     let plan = |at| plan(at).with_content(picture.clone());
 
     let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
-    let record = volume.hold(volumes::NtfsRecord::live("kept.jpg"), &plan(40 * cluster));
+    let record = volume.store_content(volumes::NtfsRecord::live("kept.jpg"), &plan(40 * cluster));
     volume.add(record);
     let mut ntfs = volume.into_bytes();
     let counted = 16 * CHUNK - volumes::SECTOR;
@@ -1579,7 +1583,7 @@ fn a_volume_that_has_another_size_now_has_lost_nothing() {
     ntfs.resize(counted, 0);
     ntfs.extend(boot);
 
-    let group = volumes::EXT4_GROUP * block;
+    let group = volumes::EXT4_BLOCKS_PER_GROUP * block;
     let mut volume = volumes::Ext4Volume::new(2 * group);
     volume.add(volumes::EXT4_ROOT, &plan(100 * block));
     let mut ext4 = volume.into_bytes();
@@ -1588,7 +1592,7 @@ fn a_volume_that_has_another_size_now_has_lost_nothing() {
     }
     // One group of sixteen inodes, and the block before it.
     let ext4 = volumes::with_u32_le(&ext4, block, 16);
-    let blocks = u32::try_from(volumes::EXT4_GROUP + 1).expect("a small volume");
+    let blocks = u32::try_from(volumes::EXT4_BLOCKS_PER_GROUP + 1).expect("a small volume");
     let ext4 = volumes::with_u32_le(&ext4, block + 4, blocks);
 
     for (image, listed) in [(ntfs, 2), (ext4, 1)] {
@@ -1618,13 +1622,13 @@ fn the_pictures_say_which_volume_an_orphaned_record_was_in() {
         ..volumes::NtfsLayout::default()
     };
     let disk_with = |photos: &[&Vec<u8>]| {
-        let mut before = volumes::NtfsVolume::laid_out(3 << 20, layout.clone());
+        let mut before = volumes::NtfsVolume::with_layout(3 << 20, layout.clone());
         for (index, photo) in photos.iter().enumerate() {
             let name = format!("{index}.jpg");
             let at = (400 + 40 * index) * cluster;
             let file = volumes::FilePlan::new(&name, at, photo.len());
             let file = file.with_content((*photo).clone());
-            let record = before.hold(volumes::NtfsRecord::live(&name), &file);
+            let record = before.store_content(volumes::NtfsRecord::live(&name), &file);
             before.add(record);
         }
         let mut before = before.into_bytes();
@@ -1694,9 +1698,9 @@ fn without_a_beginning(files: &[volumes::FilePlan]) -> Vec<u8> {
         table: vec![(300, 7), (1300, 4)],
         ..volumes::NtfsLayout::default()
     };
-    let mut volume = volumes::NtfsVolume::laid_out(6 << 20, layout);
+    let mut volume = volumes::NtfsVolume::with_layout(6 << 20, layout);
     for file in files {
-        let record = volume.hold(volumes::NtfsRecord::live(&file.name), file);
+        let record = volume.store_content(volumes::NtfsRecord::live(&file.name), file);
         volume.add(record);
     }
     let mut volume = volume.into_bytes();
@@ -1790,10 +1794,10 @@ fn an_index_names_the_records_that_no_table_has() {
     ] {
         let entries = files.iter().enumerate().map(|(index, file)| {
             let size = file.content.len() as u64;
-            let name = volumes::ntfs_name(&format!("{index}.jpg"), made, size);
-            (volumes::NTFS_FILE + index as u64, name)
+            let name = volumes::ntfs_file_name(&format!("{index}.jpg"), made, size);
+            (volumes::NTFS_FIRST_FILE + index as u64, name)
         });
-        let index = volumes::ntfs_indx(&entries.collect::<Vec<_>>(), &[]);
+        let index = volumes::ntfs_index_buffer(&entries.collect::<Vec<_>>(), &[]);
         let image = volumes::Image::new(disk.len()).with(0, &disk);
 
         let (artifacts, report) = scan(&image.with(7 << 20, &index).into_bytes());
@@ -1915,8 +1919,8 @@ fn a_picture_that_is_in_use_shows_no_earlier_volume() {
     for index in 0..3 {
         let copy = numbered(index, 600 + 40 * index);
         // A copy is made when it is copied.
-        let record = volumes::NtfsRecord::live(&copy.name).created(volumes::NTFS_WRITTEN);
-        let record = today.hold(record, &copy);
+        let record = volumes::NtfsRecord::live(&copy.name).created_at(volumes::NTFS_WRITTEN);
+        let record = today.store_content(record, &copy);
         today.add(record);
         let (at, len) = numbered(index, 400 + 40 * index).parts[0];
         files.push(volumes::FilePlan::new(&copy.name, at, len));
@@ -1955,7 +1959,7 @@ fn a_file_of_a_volume_that_pictures_showed_ends_before_later_ones() {
     ] {
         let mut today = volumes::NtfsVolume::new(8 << 20);
         let file = volumes::FilePlan::new("later.jpg", later_at * cluster, later.len());
-        let record = today.hold(record, &file.with_content(later.clone()));
+        let record = today.store_content(record, &file.with_content(later.clone()));
         today.add(record);
 
         let (artifacts, _) = scan(&with_today(before.clone(), today));
@@ -2186,7 +2190,7 @@ fn a_card_in_a_file_of_today_is_no_volume_that_is_gone() {
             } else {
                 volumes::NtfsRecord::live(&copy.name)
             };
-            let record = today.hold(record, &copy);
+            let record = today.store_content(record, &copy);
             today.add(record);
 
             let (artifacts, report) = scan(&today.into_bytes());
@@ -2241,7 +2245,7 @@ fn a_file_of_today_in_pieces_comes_back_from_what_its_volume_says() {
     let runs = [(300 * cluster, first), (40 * cluster, photo.len() - first)];
     let file = volumes::FilePlan::fragmented("today.jpg", &runs).with_content(photo.clone());
     let mut volume = volumes::NtfsVolume::new(32 * CHUNK);
-    let record = volume.hold(volumes::NtfsRecord::live("today.jpg"), &file);
+    let record = volume.store_content(volumes::NtfsRecord::live("today.jpg"), &file);
     volume.add(record);
 
     let (artifacts, report) = scan(&volume.into_bytes());
@@ -2301,7 +2305,7 @@ fn a_photograph_that_may_go_on_at_two_places_says_so() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     let torn = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_1015);
     let half = torn.len() / 2 / BLOCK * BLOCK;
-    let other = images::a_little_off(&torn, half + 100..torn.len());
+    let other = images::with_brightness_shift(&torn, half + 100..torn.len());
     let (header, one, two) = (4 * BLOCK, 100 * BLOCK, 200 * BLOCK);
     let disk = || {
         images::Disk::noisy(300 * BLOCK, 0x51ED_0AAE)
@@ -2339,7 +2343,7 @@ fn a_file_is_not_lost_when_a_former_copy_of_its_record_is_found() {
     let file = volumes::FilePlan::new("kept.jpg", 40 * cluster, picture.len());
     let file = file.with_content(picture.clone());
     let mut volume = volumes::NtfsVolume::new(8 * CHUNK);
-    let record = volume.hold(volumes::NtfsRecord::live("kept.jpg"), &file);
+    let record = volume.store_content(volumes::NtfsRecord::live("kept.jpg"), &file);
     let number = volume.add(record.clone());
     let copy = record.into_bytes(number, volumes::NTFS_RECORD);
     volume.write(80, &copy);
@@ -2427,7 +2431,7 @@ fn the_further_pictures_of_a_file_stay_in_it() {
     described.splice(2..2, segment);
 
     for mut content in [
-        images::with_appended(&picture, &[&preview], cluster),
+        images::with_appended_images(&picture, &[&preview], cluster),
         [&*picture, &preview].concat(),
         described,
         // Shorter than a cluster.
@@ -2456,9 +2460,9 @@ fn two_files_that_share_their_first_bytes_both_come_back() {
     for row in rows.chunks_mut(385) {
         row[0] = 0; // Not filtered.
     }
-    let original = images::png_from_raw(128, 128, &rows);
+    let original = images::png_from_scanlines(128, 128, &rows);
     *rows.last_mut().expect("a row") ^= 1;
-    let changed = images::png_from_raw(128, 128, &rows);
+    let changed = images::png_from_scanlines(128, 128, &rows);
     assert_eq!(original[..cluster], changed[..cluster]);
 
     let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
@@ -2466,7 +2470,7 @@ fn two_files_that_share_their_first_bytes_both_come_back() {
     let files = [("original.png", original, 41), ("changed.png", changed, 80)];
     for (age, (name, content, rest)) in files.iter().enumerate() {
         let created = volumes::NTFS_CREATED + age as u64;
-        let record = volumes::NtfsRecord::deleted(name).created(created);
+        let record = volumes::NtfsRecord::deleted(name).created_at(created);
         let rest = volume.write(*rest, &content[cluster..]);
         volume.add(record.stream("", &[first, rest], content.len() as u64));
     }
@@ -2501,7 +2505,7 @@ fn of_two_files_with_one_beginning_the_later_has_the_picture() {
         for (index, name) in ["before.jpg", "after.jpg"].into_iter().enumerate() {
             let created = second(volumes::NTFS_CREATED, created[index]);
             let clusters = clusters - index as u64;
-            let record = volumes::NtfsRecord::deleted(name).created(created);
+            let record = volumes::NtfsRecord::deleted(name).created_at(created);
             let size = clusters * cluster as u64;
             let number = volume.add(record.stream("", &[(40, clusters)], size));
             if let Some(deleted) = deleted {
@@ -2556,7 +2560,10 @@ fn a_file_from_the_filesystem_before_the_last_format_still_comes_back() {
     let jpeg = images::Jpeg::new().with_entropy_bytes(2048).build();
     let plan = |at| volumes::FilePlan::new("older.jpg", at, jpeg.len()).with_content(jpeg.clone());
     let block = volumes::EXT4_BLOCK;
-    let ext4 = volumes::ext4_volume((volumes::EXT4_GROUP + 256) * block, &plan(64 * block));
+    let ext4 = volumes::ext4_volume(
+        (volumes::EXT4_BLOCKS_PER_GROUP + 256) * block,
+        &plan(64 * block),
+    );
     let at = volumes::APFS_DATA_AT;
     let apfs = volumes::apfs_container(2 * at, &plan(at));
     let first_object = 9 * volumes::APFS_BLOCK;
@@ -2604,7 +2611,7 @@ fn a_volume_is_listed_once_and_says_whether_it_is_current() {
     let apfs_at = 11 * 1024 * 1024;
     let file = volumes::FilePlan::new("gone.jpg", 128 * 1024, 4096);
     let ntfs = volumes::ntfs_volume(sectors as usize * volumes::SECTOR, &file);
-    let ext4_blocks = volumes::EXT4_GROUP + 256;
+    let ext4_blocks = volumes::EXT4_BLOCKS_PER_GROUP + 256;
     let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
     let content = volumes::FilePlan::new("kept.jpg", volumes::APFS_DATA_AT, 4096);
     let apfs = volumes::apfs_container(1024 * 1024, &content);
@@ -3063,7 +3070,7 @@ fn the_balance_says_what_every_byte_of_the_medium_is() {
     let volume_at = CHUNK;
     let kept = volumes::FilePlan::new("kept.txt", 20 * BLOCK, 3 * BLOCK);
     let mut volume = volumes::NtfsVolume::new(2 * CHUNK);
-    let record = volume.hold(volumes::NtfsRecord::live("kept.txt"), &kept);
+    let record = volume.store_content(volumes::NtfsRecord::live("kept.txt"), &kept);
     volume.add(record);
     let sectors = |bytes: usize| u32::try_from(bytes / volumes::SECTOR).expect("a small disk");
     let table = volumes::mbr(sectors(volume_at), sectors(2 * CHUNK), 0x07);
@@ -3412,7 +3419,7 @@ fn a_lost_picture_is_found_behind_more_anchors_than_are_kept() {
     let mut volume = volumes::NtfsVolume::new(6 * CHUNK);
     let file = volumes::FilePlan::new("beach.jpg", 3 * CHUNK, photo.len());
     let record = volumes::NtfsRecord::live("beach.jpg");
-    let record = volume.hold(record, &file.with_content(photo.clone()));
+    let record = volume.store_content(record, &file.with_content(photo.clone()));
     volume.add(record);
     let volume = volume.into_bytes();
     let image = volumes::Image::new(at + volume.len());
@@ -3537,10 +3544,10 @@ fn a_cancelled_run_calls_nothing_lost_that_it_did_not_look_for() {
     let at = 40 * volumes::NTFS_CLUSTER;
     let photo = volumes::FilePlan::new("photo.jpg", at, photo.len()).with_content(photo);
     let mut volume = volumes::NtfsVolume::new(CHUNK * 8);
-    let record = volume.hold(volumes::NtfsRecord::deleted("photo.jpg"), &photo);
+    let record = volume.store_content(volumes::NtfsRecord::deleted("photo.jpg"), &photo);
     volume.add(record);
-    let listed = volumes::ntfs_name("listed.jpg", volumes::NTFS_CREATED + 100, 9000);
-    volume.write(20, &volumes::ntfs_indx(&[(900, listed)], &[]));
+    let listed = volumes::ntfs_file_name("listed.jpg", volumes::NTFS_CREATED + 100, 9000);
+    volume.write(20, &volumes::ntfs_index_buffer(&[(900, listed)], &[]));
     let record = volumes::NtfsRecord::live("recorded.jpg").stream("", &[(9, 1)], 3000);
     volume.write(22, &record.into_bytes(901, volumes::NTFS_RECORD));
     let image = volume.into_bytes();
@@ -4421,7 +4428,7 @@ fn of_two_photographs_with_one_rest_the_surer_has_it() {
     const BLOCK: usize = carve::BLOCK_BYTES;
     let sound = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_3003);
     let half = sound.len() / 2 / BLOCK * BLOCK;
-    let bad = images::a_little_off(&sound, half / 2..half);
+    let bad = images::with_brightness_shift(&sound, half / 2..half);
     assert!(bad[half..] == sound[half..], "their rests are one");
     let (first, second, near, far) = (4 * BLOCK, 60 * BLOCK, 100 * BLOCK, 200 * BLOCK);
     let disk = images::Disk::noisy(300 * BLOCK, 0x51ED_0AB0)
@@ -4997,10 +5004,10 @@ fn named_by_an_index(
     let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
     for (record, at) in records.iter().zip((CHUNK * 2..).step_by(CHUNK / 2)) {
         let file = volumes::FilePlan::new("", at, jpeg.len()).with_content(jpeg.clone());
-        let record = volume.hold(record.clone(), &file);
+        let record = volume.store_content(record.clone(), &file);
         volume.add(record);
     }
-    volume.write(20, &volumes::ntfs_indx(names, removed));
+    volume.write(20, &volumes::ntfs_index_buffer(names, removed));
     let (artifacts, _) = scan(&volume.into_bytes());
     let of_records = artifacts
         .iter()
@@ -5021,8 +5028,8 @@ fn a_file_whose_record_lost_its_name_gets_the_one_its_folder_had_for_it() {
     const MADE: u64 = volumes::NTFS_CREATED;
     let size = images::Jpeg::new().build().len() as u64;
     let nameless = || volumes::NtfsRecord::deleted("");
-    let own = volumes::NTFS_FILE;
-    let name = |name, made, size| volumes::ntfs_name(name, made, size);
+    let own = volumes::NTFS_FIRST_FILE;
+    let name = |name, made, size| volumes::ntfs_file_name(name, made, size);
     let photo = || name("childhood.jpg", MADE, size);
     // The same file under another name, which it had since `changed`.
     let since = |mut entry: Vec<u8>, changed: u64| {
@@ -5116,16 +5123,22 @@ fn a_file_that_an_index_names_is_in_the_folder_that_had_the_index() {
     const MADE: u64 = volumes::NTFS_CREATED;
     let jpeg = images::Jpeg::new().build();
     let [root, photos, year] = [5, 40, 41].map(|number| volumes::ntfs_reference(number, 1));
-    let mut photo = volumes::ntfs_name("childhood.jpg", MADE, jpeg.len() as u64);
+    let mut photo = volumes::ntfs_file_name("childhood.jpg", MADE, jpeg.len() as u64);
     photo[..8].copy_from_slice(&year.to_le_bytes());
     photo[24..32].copy_from_slice(&(MADE + 1).to_le_bytes());
-    let photo = (volumes::NTFS_FILE, photo);
-    let outer = (40, volumes::ntfs_folder(root, "Photos", MADE - 9..MADE + 9));
-    let inner = (41, volumes::ntfs_folder(photos, "2008", MADE - 5..MADE + 5));
+    let photo = (volumes::NTFS_FIRST_FILE, photo);
+    let outer = (
+        40,
+        volumes::ntfs_folder_name(root, "Photos", MADE - 9..MADE + 9),
+    );
+    let inner = (
+        41,
+        volumes::ntfs_folder_name(photos, "2008", MADE - 5..MADE + 5),
+    );
     // An index of a volume that was gone before the picture was made.
     let before = (
         41,
-        volumes::ntfs_folder(root, "Windows", MADE - 90..MADE - 50),
+        volumes::ntfs_folder_name(root, "Windows", MADE - 90..MADE - 50),
     );
     for (indexes, expected) in [
         (vec![&photo, &before, &inner, &outer], Some("/Photos/2008")),
@@ -5135,10 +5148,13 @@ fn a_file_that_an_index_names_is_in_the_folder_that_had_the_index() {
         let mut volume = volumes::NtfsVolume::new(CHUNK * 6);
         let file = volumes::FilePlan::new("", CHUNK * 2, jpeg.len());
         let file = file.with_content(jpeg.clone());
-        let record = volume.hold(volumes::NtfsRecord::deleted(""), &file);
+        let record = volume.store_content(volumes::NtfsRecord::deleted(""), &file);
         volume.add(record);
         for (cluster, entry) in (20..).zip(indexes) {
-            volume.write(cluster, &volumes::ntfs_indx(slice::from_ref(entry), &[]));
+            volume.write(
+                cluster,
+                &volumes::ntfs_index_buffer(slice::from_ref(entry), &[]),
+            );
         }
 
         let (artifacts, _) = scan(&volume.into_bytes());

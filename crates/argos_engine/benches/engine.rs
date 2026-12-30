@@ -15,7 +15,7 @@ use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{self, BLOCK_BYTES, BlockMap, ClusterGrid, Detector, Scratch};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
-use argos_engine::fixture::images::{Camera, Disk, Slice, noisy_png, photo_jpeg, sample};
+use argos_engine::fixture::images::{Camera, Disk, SampleKind, noisy_png, photo_jpeg, sample};
 use argos_engine::fs::{self, FsStructures};
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession, triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -186,7 +186,7 @@ fn reassembly(c: &mut Criterion) {
 /// What triage costs per artifact: its statistics, its label, and its
 /// perceptual hash.
 fn triage_of_one(c: &mut Criterion) {
-    let image = sample(Slice::Photograph, 12_345).image;
+    let image = sample(SampleKind::Photograph, 12_345).image;
     let mut group = c.benchmark_group("triage");
     group.throughput(Throughput::Elements(image.pixel_count()));
     group.bench_function("features", |b| {
