@@ -1157,7 +1157,7 @@ mod disk_history {
         let (volume, plans) = history.first.first(album);
         let mut disk = vec![0; PARTITION_AT + VOLUME];
         let sector = |at: usize| u32::try_from(at / SECTOR).expect("a small disk");
-        disk[..SECTOR].copy_from_slice(&mbr(sector(PARTITION_AT), sector(VOLUME), 7));
+        disk[..SECTOR].copy_from_slice(&mbr(&[(sector(PARTITION_AT), sector(VOLUME), 7)]));
         disk[PARTITION_AT..].copy_from_slice(&volume);
         let (percent, run) = history.written;
         let today = later(percent, run, others);

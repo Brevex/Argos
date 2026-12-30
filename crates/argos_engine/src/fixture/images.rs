@@ -197,49 +197,6 @@ fn png_in_chunks(width: u32, height: u32, raw: &[u8], chunk_bytes: usize) -> Vec
     out
 }
 
-/// `bytes` cut off after `keep` bytes.
-#[must_use]
-pub fn truncated(bytes: &[u8], keep: usize) -> Vec<u8> {
-    assert!(
-        keep <= bytes.len(),
-        "cannot keep {keep} bytes of a {}-byte fixture",
-        bytes.len()
-    );
-    bytes[..keep].to_vec()
-}
-
-/// `bytes` with a big-endian `u16` written at `at`.
-#[must_use]
-pub fn with_u16_be(bytes: &[u8], at: usize, value: u16) -> Vec<u8> {
-    assert!(
-        at + 2 <= bytes.len(),
-        "cannot write u16 at {at} of a {}-byte fixture",
-        bytes.len()
-    );
-    let mut out = bytes.to_vec();
-    out[at..at + 2].copy_from_slice(&value.to_be_bytes());
-    out
-}
-
-/// `bytes` with a big-endian `u32` written at `at`.
-#[must_use]
-pub fn with_u32_be(bytes: &[u8], at: usize, value: u32) -> Vec<u8> {
-    assert!(
-        at + 4 <= bytes.len(),
-        "cannot write u32 at {at} of a {}-byte fixture",
-        bytes.len()
-    );
-    let mut out = bytes.to_vec();
-    out[at..at + 4].copy_from_slice(&value.to_be_bytes());
-    out
-}
-
-/// A buffer of `len` zero bytes — the zero-filled structure variant.
-#[must_use]
-pub fn zero_filled(len: usize) -> Vec<u8> {
-    vec![0_u8; len]
-}
-
 /// The payload of an EXIF `APP1` that embeds `thumbnail`. With `cyclic`, the
 /// pointer to the next directory leads back to the first.
 #[must_use]
@@ -254,19 +211,6 @@ pub fn exif_payload(thumbnail: &[u8], cyclic: bool) -> Vec<u8> {
     payload
 }
 
-/// `bytes` with every bit of the byte at `at` flipped.
-#[must_use]
-pub fn with_flipped_byte(bytes: &[u8], at: usize) -> Vec<u8> {
-    assert!(
-        at < bytes.len(),
-        "cannot flip byte {at} of a {}-byte fixture",
-        bytes.len()
-    );
-    let mut out = bytes.to_vec();
-    out[at] ^= 0xFF;
-    out
-}
-
 /// A synthetic medium with images at chosen offsets.
 #[derive(Clone, Debug)]
 pub struct Disk {
@@ -274,6 +218,12 @@ pub struct Disk {
 }
 
 impl Disk {
+    /// A disk of `len` zeros.
+    #[must_use]
+    pub fn zeroed(len: usize) -> Self {
+        Self { data: vec![0; len] }
+    }
+
     /// A disk of `len` filler bytes with no signature among them, so only what
     /// is placed is ever found.
     #[must_use]

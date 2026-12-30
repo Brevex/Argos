@@ -16,7 +16,7 @@ use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, LostFile, Spans, Stage,
 };
-use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
+use argos_engine::fixture::{Collected, Collector, Events, images, volumes, with_bytes};
 use argos_engine::fs::{FsKind, Origin};
 use argos_engine::store::{Balance, Ceiling, Coverage};
 use argos_engine::triage::Standing;
@@ -824,7 +824,7 @@ fn what_a_lost_volume_had_and_did_not_come_back_is_listed() {
         (false, file("party.avi", 12, 20_000)),
     ];
     for (kind, volume) in volumes_with(&files) {
-        let image = volumes::Image::new(AT + volume.len()).with(AT, &volume);
+        let image = images::Disk::zeroed(AT + volume.len()).with(AT, &volume);
 
         let (artifacts, report) = scan(&image.into_bytes());
 
@@ -1410,8 +1410,11 @@ fn a_btrfs_volume_without_a_superblock_has_lost_its_files() {
         (damaged, AT, &[Origin::Residual]),
         (unmapped, AT / 2, &[Origin::Residual]),
     ] {
-        let image = volumes::Image::new(AT + LEN)
-            .with(0, &volumes::mbr(sectors(partition_at), sectors(LEN), 0x83))
+        let image = images::Disk::zeroed(AT + LEN)
+            .with(
+                0,
+                &volumes::mbr(&[(sectors(partition_at), sectors(LEN), 0x83)]),
+            )
             .with(AT, &volume)
             .into_bytes();
 
@@ -1490,7 +1493,11 @@ fn what_is_left_of_a_format_of_the_same_size_is_no_volume_of_its_own() {
     let mut volume = volumes::Ext4Volume::new(2 * group);
     volume.add(volumes::EXT4_ROOT, &file.with_content(picture.clone()));
     let copy = group + block;
-    let mut image = volumes::with_u32_le(&volume.into_bytes(), copy + 264, 1_230_076_800);
+    let mut image = with_bytes(
+        &volume.into_bytes(),
+        copy + 264,
+        &1_230_076_800_u32.to_le_bytes(),
+    );
     image[copy + 104..][..16].fill(7);
 
     let (artifacts, report) = scan(&image);
@@ -1591,9 +1598,9 @@ fn a_volume_that_has_another_size_now_has_lost_nothing() {
         ext4[superblock + 104..][..16].fill(7);
     }
     // One group of sixteen inodes, and the block before it.
-    let ext4 = volumes::with_u32_le(&ext4, block, 16);
+    let ext4 = with_bytes(&ext4, block, &16_u32.to_le_bytes());
     let blocks = u32::try_from(volumes::EXT4_BLOCKS_PER_GROUP + 1).expect("a small volume");
-    let ext4 = volumes::with_u32_le(&ext4, block + 4, blocks);
+    let ext4 = with_bytes(&ext4, block + 4, &blocks.to_le_bytes());
 
     for (image, listed) in [(ntfs, 2), (ext4, 1)] {
         let (artifacts, report) = scan(&image);
@@ -1642,10 +1649,10 @@ fn the_pictures_say_which_volume_an_orphaned_record_was_in() {
         let today = volumes::NtfsVolume::new(3 << 20).into_bytes();
         let sectors = u32::try_from(today.len() / volumes::SECTOR).expect("a small disk");
         // Nothing was written yet to most of the volume of today.
-        let mut image = volumes::Image::new(today_at + today.len())
+        let mut image = images::Disk::zeroed(today_at + today.len())
             .with(today_at, &today)
             .with(before_at, &before)
-            .with(0, &volumes::mbr(2048, sectors, 0x07))
+            .with(0, &volumes::mbr(&[(2048, sectors, 0x07)]))
             .into_bytes();
         for (new, old) in image[today_at..]
             .chunks_mut(cluster)
@@ -1713,7 +1720,7 @@ fn without_a_beginning(files: &[volumes::FilePlan]) -> Vec<u8> {
         volume[gone].fill(0);
     }
     let start = 63 * volumes::SECTOR;
-    let image = volumes::Image::new(8 << 20).with(start, &volume);
+    let image = images::Disk::zeroed(8 << 20).with(start, &volume);
     image.into_bytes()
 }
 
@@ -1798,7 +1805,7 @@ fn an_index_names_the_records_that_no_table_has() {
             (volumes::NTFS_FIRST_FILE + index as u64, name)
         });
         let index = volumes::ntfs_index_buffer(&entries.collect::<Vec<_>>(), &[]);
-        let image = volumes::Image::new(disk.len()).with(0, &disk);
+        let image = images::Disk::zeroed(disk.len()).with(0, &disk);
 
         let (artifacts, report) = scan(&image.with(7 << 20, &index).into_bytes());
 
@@ -1836,7 +1843,7 @@ fn pictures_that_agree_on_no_beginning_name_nothing() {
             files.push(volumes::FilePlan::fragmented(&file.name, parts));
             held.push((63 * volumes::SECTOR + at + moved, file.content));
         }
-        let mut image = volumes::Image::new(8 << 20).with(0, &without_a_beginning(&files));
+        let mut image = images::Disk::zeroed(8 << 20).with(0, &without_a_beginning(&files));
         for (at, photo) in held {
             image = image.with(at, &photo);
         }
@@ -1996,7 +2003,7 @@ fn without_boot_sectors(kind: FsKind, card: volumes::FatVolume) -> Vec<u8> {
 const CARD_AT: usize = 63 * volumes::SECTOR;
 
 fn disk_with_card(held: &[u8]) -> Vec<u8> {
-    let disk = volumes::Image::new(8 << 20).with(CARD_AT, held);
+    let disk = images::Disk::zeroed(8 << 20).with(CARD_AT, held);
     disk.into_bytes()
 }
 
@@ -2615,8 +2622,8 @@ fn a_volume_is_listed_once_and_says_whether_it_is_current() {
     let ext4 = volumes::ext4_volume(ext4_blocks * volumes::EXT4_BLOCK, &file);
     let content = volumes::FilePlan::new("kept.jpg", volumes::APFS_DATA_AT, 4096);
     let apfs = volumes::apfs_container(1024 * 1024, &content);
-    let image = volumes::Image::new(13 * 1024 * 1024)
-        .with(0, &volumes::mbr(first, sectors, 0x07))
+    let image = images::Disk::zeroed(13 * 1024 * 1024)
+        .with(0, &volumes::mbr(&[(first, sectors, 0x07)]))
         .with(ntfs_at, &ntfs)
         .with(ext4_at, &ext4)
         .with(apfs_at, &apfs)
@@ -2660,13 +2667,13 @@ fn a_corrupt_candidate_is_counted_and_never_reported() {
     let survivor = images::png(16, 16);
     let image = images::Disk::filled(CHUNK * 4)
         // Its picture is gone.
-        .with(4096, &images::truncated(&jpeg, 256))
+        .with(4096, &jpeg[..256])
         // The length of its first segment, then a byte its header's checksum
         // covers.
-        .with(CHUNK, &images::with_flipped_byte(&jpeg, 4))
+        .with(CHUNK, &with_bytes(&jpeg, 4, &[!jpeg[4]]))
         .with(
             2 * CHUNK,
-            &images::with_flipped_byte(&images::png(32, 32), 20),
+            &with_bytes(&images::png(32, 32), 20, &[!images::png(32, 32)[20]]),
         )
         .with(3 * CHUNK, &survivor)
         .into_bytes();
@@ -2706,7 +2713,7 @@ fn an_image_is_found_wherever_its_signature_falls() {
 
 #[test]
 fn a_medium_of_zeros_holds_nothing_to_find_or_to_reject() {
-    let (artifacts, report) = scan(&images::zero_filled(CHUNK * 2));
+    let (artifacts, report) = scan(&vec![0; CHUNK * 2]);
     assert_eq!(artifacts, []);
     assert_eq!(report.rejected_candidates, 0);
 }
@@ -2726,11 +2733,8 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
     let photo = images::photo_jpeg(1600, 1200, 0x9E11_0000_0000_0007);
     let cache = images::photo_jpeg(258, 258, 0x9E11_0000_0000_0009);
     let disk = images::Disk::noisy(3 * 1024 * 1024, 0x0FF1_CE00_0000_0001)
-        .with(64 * 1024, &images::truncated(&photo, photo.len() * 6 / 10))
-        .with(
-            2 * 1024 * 1024,
-            &images::truncated(&cache, cache.len() * 6 / 10),
-        )
+        .with(64 * 1024, &photo[..photo.len() * 6 / 10])
+        .with(2 * 1024 * 1024, &cache[..cache.len() * 6 / 10])
         .into_bytes();
 
     let config = ScanConfig::builder()
@@ -2822,7 +2826,7 @@ fn every_fragmentation_point_is_offered_to_reassembly() {
     let mut disk = images::Disk::noisy(stride * (BROKEN_CANDIDATES + 2), 0x0BEE_F00D_0000_0001);
     for index in 0..BROKEN_CANDIDATES {
         let photo = images::photo_jpeg(160, 120, 0x51ED_0000_0000_0001 + index as u64);
-        let truncated = images::truncated(&photo, photo.len() / 2);
+        let truncated = photo[..photo.len() / 2].to_vec();
         disk = disk.with(stride * (index + 1), &truncated);
     }
 
@@ -3073,11 +3077,11 @@ fn the_balance_says_what_every_byte_of_the_medium_is() {
     let record = volume.store_content(volumes::NtfsRecord::live("kept.txt"), &kept);
     volume.add(record);
     let sectors = |bytes: usize| u32::try_from(bytes / volumes::SECTOR).expect("a small disk");
-    let table = volumes::mbr(sectors(volume_at), sectors(2 * CHUNK), 0x07);
+    let table = volumes::mbr(&[(sectors(volume_at), sectors(2 * CHUNK), 0x07)]);
     let (damaged, photo_at, copy_at) = (3 * CHUNK, 4 * CHUNK, 5 * CHUNK);
     let (erased, orphaned, noise) = (6 * CHUNK, 7 * CHUNK, 8 * CHUNK);
     let image = images::Disk::noisy(9 * CHUNK, 0x51ED_2A11_0000_0072)
-        .with(0, &images::zero_filled(CHUNK))
+        .with(0, &vec![0; CHUNK])
         .with(0, &table)
         .with(volume_at, &volume.into_bytes())
         .with(damaged, &photo)
@@ -3422,7 +3426,7 @@ fn a_lost_picture_is_found_behind_more_anchors_than_are_kept() {
     let record = volume.store_content(record, &file.with_content(photo.clone()));
     volume.add(record);
     let volume = volume.into_bytes();
-    let image = volumes::Image::new(at + volume.len());
+    let image = images::Disk::zeroed(at + volume.len());
     let image = image.with(0, &front).with(at, &volume).into_bytes();
 
     let (artifacts, report) = scan_with(&image, config(1));
@@ -4149,7 +4153,7 @@ fn an_embedded_thumbnail_outlives_the_picture_it_was_made_of() {
         .position(|bytes| bytes == thumbnail)
         .expect("the parent carries it");
     let image = images::Disk::filled(CHUNK * 2)
-        .with(4096, &images::truncated(&parent, at + thumbnail.len()))
+        .with(4096, &parent[..at + thumbnail.len()])
         .into_bytes();
 
     let (artifacts, report) = scan(&image);
@@ -4176,7 +4180,7 @@ fn header_of(image: &[u8]) -> Vec<u8> {
     const SOS_BYTES: usize = 14;
 
     let data = image.windows(2).rposition(|pair| pair == [0xFF, 0xDA]);
-    images::truncated(image, data.expect("a scan") + SOS_BYTES)
+    image[..data.expect("a scan") + SOS_BYTES].to_vec()
 }
 
 /// It says when and with what the photograph was taken, as this would. Of a photograph
@@ -4356,7 +4360,7 @@ fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
     let starts = [4 * block, 20 * block, 44 * block];
     let layout = images::fragmented(96 * block, &image, &starts, block);
     // A picture at any offset, as inside a document, in front of it.
-    let document = images::truncated(&images::photo_jpeg(320, 240, 7), 5000);
+    let document = images::photo_jpeg(320, 240, 7)[..5000].to_vec();
     let before = images::Disk::noisy(63 * 512, 0x51ED_2A11_0000_0064).with(700, &document);
     let medium = [before.into_bytes(), layout.disk].concat();
 

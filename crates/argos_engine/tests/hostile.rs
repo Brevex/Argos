@@ -117,8 +117,8 @@ fn partition_tables() {
     ];
     let mbr = [0, 1, 3].iter().zip(&tables);
     let mbr = mbr.fold(
-        volumes::Image::new(7 * volumes::SECTOR),
-        |disk, (at, table)| disk.with(at * volumes::SECTOR, &volumes::mbr_with(table)),
+        images::Disk::zeroed(7 * volumes::SECTOR),
+        |disk, (at, table)| disk.with(at * volumes::SECTOR, &volumes::mbr(table)),
     );
     withstands(read_partitions, 1, [gpt, mbr.into_bytes().into()]);
 }
@@ -225,8 +225,8 @@ fn ntfs_volume() -> Vec<u8> {
     };
     let mut volume = NtfsVolume::with_layout(64 * 1024, layout);
     let first = NtfsRecord::deleted("seed.jpg").attribute_list("", &[(0, 24), (1, 25)]);
-    volume.add(first.part("", 0, &[(12, 1)], 8192, 8192));
-    volume.add(NtfsRecord::extension(24).part("", 1, &[(13, 1)], 0, 0));
+    volume.add(first.stream("", &[(12, 1)], 8192));
+    volume.add(NtfsRecord::extension(24).continued_stream("", 1, &[(13, 1)]));
     let folder = volumes::ntfs_reference(29, 1);
     let small = NtfsRecord::deleted("small.png").in_folder(folder);
     volume.add(small.attribute(0x80, &[7; 600]));
@@ -261,7 +261,7 @@ fn ntfs_repeated_parts() -> Vec<u8> {
     for number in (volumes::NTFS_FIRST_FILE..100).step_by(2) {
         let file = NtfsRecord::deleted("seed.jpg").attribute_list("", &[(0, number + 1); 20]);
         volume.set(number, file);
-        let part = NtfsRecord::extension(number).part("", 0, &[], 0, 0);
+        let part = NtfsRecord::extension(number).continued_stream("", 0, &[]);
         volume.set(number + 1, part);
     }
     volume.into_bytes()

@@ -20,15 +20,15 @@ use argos_engine::fixture::volumes::{
     BtrfsVolume, EXFAT_TABLE_AT, EXT4_BLOCK, EXT4_BLOCK_BITMAP, EXT4_BLOCKS_PER_GROUP,
     EXT4_DELETED_FILE, EXT4_DELETED_FILE_AT, EXT4_EXTENT_LEAF, EXT4_FORMATTED, EXT4_JOURNAL,
     EXT4_JOURNAL_BLOCKS, EXT4_JOURNALED_CREATION_AT, EXT4_JOURNALED_DELETION_AT, EXT4_ROOT,
-    Ext4Volume, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, Image, NTFS_CLUSTER,
+    Ext4Volume, FAT_CLUSTER, FAT32_TABLE_AT, FatFile, FatVolume, FilePlan, NTFS_CLUSTER,
     NTFS_CREATED, NTFS_DELETED, NTFS_FIRST_FILE, NTFS_FIRST_FILE_AT, NTFS_HOLE, NTFS_RECORD,
     NTFS_WRITTEN, NtfsLayout, NtfsRecord, NtfsVolume, SECTOR, apfs_container, btrfs_volume,
     exfat_checksum, ext4_directory, ext4_superblock, ext4_volume, ext4_volume_with_journal,
-    gpt_image, make_apfs_node_cyclic, make_btrfs_node_cyclic, mark_ext4_blocks_used, mbr, mbr_with,
-    ntfs_file_name, ntfs_folder_name, ntfs_index_buffer, ntfs_reference, ntfs_volume, truncated,
-    update_apfs_checksum, update_btrfs_checksum, usn_deletion, with_u16_le, with_u32_le,
-    zero_filled,
+    gpt_image, make_apfs_node_cyclic, make_btrfs_node_cyclic, mark_ext4_blocks_used, mbr,
+    ntfs_file_name, ntfs_folder_name, ntfs_index_buffer, ntfs_reference, ntfs_volume,
+    update_apfs_checksum, update_btrfs_checksum, usn_deletion,
 };
+use argos_engine::fixture::with_bytes;
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock};
 use argos_engine::fs::ext4::Ext4;
@@ -372,7 +372,7 @@ fn a_truncated_gpt_yields_nothing_rather_than_a_partial_table() {
     )]
     let image = gpt_image(4 * 1024 * 1024, &[2048..=4095]);
     for keep in [0_usize, 100, SECTOR, SECTOR + 200, 3 * SECTOR] {
-        let cut = truncated(&image, keep);
+        let cut = image[..keep].to_vec();
         assert_eq!(
             partitions(&cut),
             undivided(&cut),
@@ -389,8 +389,8 @@ fn sectors(first: u64, count: u64) -> ByteRange {
 
 #[test]
 fn plain_mbr_partitions_are_listed() {
-    let image = Image::new(1024 * 1024)
-        .with(0, &mbr(2048, 1024, 0x83))
+    let image = Disk::zeroed(1024 * 1024)
+        .with(0, &mbr(&[(2048, 1024, 0x83)]))
         .into_bytes();
 
     assert_eq!(partitions(&image), [sectors(2048, 1024)]);
@@ -404,14 +404,11 @@ fn logical_partitions_are_found_through_the_tables_before_them() {
     let lba = |at: u32| at as usize * SECTOR;
     for (extended_kind, link_kind) in [(0x05, 0x05), (0x0F, 0x05), (0x85, 0x85)] {
         let image = |last: &[(u32, u32, u8)]| {
-            let first = mbr_with(&[(63, 200, 0x07), (second, 400, link_kind)]);
-            Image::new(4 * 1024 * 1024)
-                .with(
-                    0,
-                    &mbr_with(&[(64, 100, 0x07), (extended, 6000, extended_kind)]),
-                )
+            let first = mbr(&[(63, 200, 0x07), (second, 400, link_kind)]);
+            Disk::zeroed(4 * 1024 * 1024)
+                .with(0, &mbr(&[(64, 100, 0x07), (extended, 6000, extended_kind)]))
                 .with(lba(extended), &first)
-                .with(lba(extended + second), &mbr_with(last))
+                .with(lba(extended + second), &mbr(last))
                 .into_bytes()
         };
         let primary = sectors(64, 100);
@@ -438,7 +435,7 @@ fn a_medium_without_a_table_is_one_place_for_a_volume() {
         ntfs,
         card.into_bytes(),
         ext4_with_a_deleted_file().0,
-        Image::new(1024 * 1024).with(0, &mbr_with(&[])).into_bytes(),
+        Disk::zeroed(1024 * 1024).with(0, &mbr(&[])).into_bytes(),
         Vec::new(),
     ] {
         assert_eq!(partitions(&image), undivided(&image));
@@ -523,7 +520,7 @@ fn ntfs_layouts() -> impl Iterator<Item = (NtfsLayout, Range<usize>, Vec<u8>, Fi
         let number = volume.add(record);
         let record_at = VOLUME_AT + volume.offset_of(number);
         let volume = volume.into_bytes();
-        let image = Image::new(2 * VOLUME_AT + volume.len()).with(VOLUME_AT, &volume);
+        let image = Disk::zeroed(2 * VOLUME_AT + volume.len()).with(VOLUME_AT, &volume);
         let place = VOLUME_AT..VOLUME_AT + volume.len();
         (layout, place, image.into_bytes(), file, record_at)
     })
@@ -608,9 +605,12 @@ fn the_size_of_a_cluster_is_known_where_the_table_does_not_say_it() {
     let mut volume = NtfsVolume::with_layout(NTFS_VOLUME, layout);
     let first = NtfsRecord::live("$MFT")
         .attribute_list("", &[(0, 0), (4, 15)])
-        .part("", 0, &[(4, 4)], size, size);
+        .stream("", &[(4, 4)], size);
     volume.set(0, first);
-    volume.set(15, NtfsRecord::extension(0).part("", 4, &[(40, 4)], 0, 0));
+    volume.set(
+        15,
+        NtfsRecord::extension(0).continued_stream("", 4, &[(40, 4)]),
+    );
     let file = with_content(NtfsRecord::live("photo.jpg"));
     let number = volume.add(file);
     let mut image = volume.into_bytes();
@@ -721,10 +721,16 @@ fn a_table_whose_runs_outgrew_its_record_is_read_to_its_end() {
     let mut volume = NtfsVolume::with_layout(NTFS_VOLUME, layout);
     let first = NtfsRecord::live("$MFT")
         .attribute_list("", &[(0, 0), (4, 15), (8, 26)])
-        .part("", 0, &[(4, 4)], size, size);
+        .stream("", &[(4, 4)], size);
     volume.set(0, first);
-    volume.set(15, NtfsRecord::extension(0).part("", 4, &[(40, 4)], 0, 0));
-    volume.set(26, NtfsRecord::extension(0).part("", 8, &[(60, 4)], 0, 0));
+    volume.set(
+        15,
+        NtfsRecord::extension(0).continued_stream("", 4, &[(40, 4)]),
+    );
+    volume.set(
+        26,
+        NtfsRecord::extension(0).continued_stream("", 8, &[(60, 4)]),
+    );
     volume.set(
         40,
         NtfsRecord::deleted("late.jpg").stream("", &[(100, 1)], 4000),
@@ -770,7 +776,7 @@ fn a_boot_sector_with_no_volume_behind_it_locates_none() {
     // records would be placed by it.
     let boot = &NtfsVolume::new(NTFS_VOLUME).into_bytes()[..SECTOR];
     let stray = ByteOffset::new(1 << 20);
-    let image = Image::new(4 << 20).with(1 << 20, boot).into_bytes();
+    let image = Disk::zeroed(4 << 20).with(1 << 20, boot).into_bytes();
 
     assert!(Ntfs::from_boot_sector(boot, stray).is_some());
     assert_eq!(Ntfs::locate(&mut Cursor::new(&image), stray), None);
@@ -783,7 +789,10 @@ fn an_ntfs_file_ends_where_its_own_bytes_do() {
     let deleted = || NtfsRecord::deleted("photo.jpg");
     for (record, len) in [
         // Room was made for all of it, and a part was written.
-        (deleted().part("", 0, &[(40, 20)], size, 5000), 5000),
+        (
+            deleted().stream("", &[(40, 20)], size).initialized_to(5000),
+            5000,
+        ),
         // What the last run holds is three clusters into the file, not one.
         (
             deleted().stream("", &[(40, 1), (NTFS_HOLE, 2), (41, 17)], size),
@@ -818,7 +827,9 @@ fn what_an_ntfs_file_wrote_is_in_use() {
     let mut volume = NtfsVolume::new(NTFS_VOLUME);
     for record in [
         // Nothing was written yet to the last of these.
-        live("half.jpg").part("", 0, &[(40, 4)], 4 * cluster, 3 * cluster),
+        live("half.jpg")
+            .stream("", &[(40, 4)], 4 * cluster)
+            .initialized_to(3 * cluster),
         live("holed.jpg").stream("", &[(50, 1), (NTFS_HOLE, 2), (60, 1)], 4 * cluster),
         // Three clusters hold what sixteen would.
         live("packed.txt")
@@ -859,8 +870,8 @@ fn content_in_a_record_is_put_together_from_where_its_bytes_are() {
         let len = u32::try_from(content.len()).expect("fits a record");
         let at = u16::try_from(24 + skip).expect("fits a record");
         let attribute = NTFS_FIRST_FILE_AT + begins - 24;
-        let image = with_u32_le(&image, attribute + 16, len);
-        let image = with_u16_le(&image, attribute + 20, at);
+        let image = with_bytes(&image, attribute + 16, &len.to_le_bytes());
+        let image = with_bytes(&image, attribute + 20, &at.to_le_bytes());
 
         let found = from_ntfs(&image);
 
@@ -901,9 +912,9 @@ fn a_file_whose_runs_outgrew_its_record_is_read_from_the_others() {
     let cluster = NTFS_CLUSTER as u64;
     let size = 4 * cluster;
     let deleted = || NtfsRecord::deleted("scattered.jpg");
-    let first = |record: NtfsRecord| record.part("", 0, &[(40, 1)], size, size);
-    let part = |base, from| NtfsRecord::extension(base).part("", from, &[(60, 2)], 0, 0);
-    let last = NtfsRecord::extension(NTFS_FIRST_FILE).part("", 3, &[(50, 1)], 0, 0);
+    let first = |record: NtfsRecord| record.stream("", &[(40, 1)], size);
+    let part = |base, from| NtfsRecord::extension(base).continued_stream("", from, &[(60, 2)]);
+    let last = NtfsRecord::extension(NTFS_FIRST_FILE).continued_stream("", 3, &[(50, 1)]);
     let whole = [(40, 1), (60, 2), (50, 1)];
 
     for (own, list, second, expected) in [
@@ -1032,8 +1043,8 @@ fn a_change_journal_is_read_wherever_it_lies() {
     let runs = [volume.write(80, start), volume.write(90, rest)];
     let size = journal.len() as u64;
     let record = NtfsRecord::live("$UsnJrnl").attribute_list("$J", &[(0, 24), (1, 25)]);
-    volume.add(record.part("$J", 0, &runs[..1], size, size));
-    volume.add(NtfsRecord::extension(24).part("$J", 1, &runs[1..], 0, 0));
+    volume.add(record.stream("$J", &runs[..1], size));
+    volume.add(NtfsRecord::extension(24).continued_stream("$J", 1, &runs[1..]));
     assert_eq!(journaled(Cursor::new(volume.into_bytes())), names(0..100));
 
     // From the middle of an entry on, which is where a long one is cut. What
@@ -1158,8 +1169,12 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
     // Lengths that do not fit its name are something else's, and so is the
     // number beside them. The next entry is not where they say.
     let first = 64;
-    let index = with_u16_le(&ntfs_index_buffer(&entries, &[]), first + 8, 400);
-    let index = with_u16_le(&index, first + 10, 300);
+    let index = with_bytes(
+        &ntfs_index_buffer(&entries, &[]),
+        first + 8,
+        &400_u16.to_le_bytes(),
+    );
+    let index = with_bytes(&index, first + 10, &300_u16.to_le_bytes());
     let found = ntfs::index_entries(&index, at).into_iter();
     let records: Vec<_> = found
         .map(|entry| entry.record.map(FileReference::number))
@@ -1517,7 +1532,7 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     // Written again where no table is.
     let record = &volume[NTFS_FIRST_FILE_AT..NTFS_FIRST_FILE_AT + NTFS_RECORD];
     let record_at = VOLUME_AT + 100 * NTFS_CLUSTER;
-    let image = Image::new(VOLUME_AT + NTFS_VOLUME)
+    let image = Disk::zeroed(VOLUME_AT + NTFS_VOLUME)
         .with(VOLUME_AT, &volume)
         .with(record_at, record)
         .into_bytes();
@@ -1564,7 +1579,7 @@ fn an_orphan_lies_nowhere_by_a_volume_with_other_clusters() {
     assert_eq!(pieces(photo().stream("", &runs, 16000)), [2, 0]);
     // The bytes of all clusters are no such size for those of the first part.
     let listed = photo().attribute_list("", &[(0, 77), (4, 78)]);
-    assert_eq!(pieces(listed.part("", 0, &runs, 32000, 32000)), [2, 2]);
+    assert_eq!(pieces(listed.stream("", &runs, 32000)), [2, 2]);
 }
 
 #[test]
@@ -1582,7 +1597,9 @@ fn an_orphaned_record_says_what_it_can_without_a_volume() {
         record().without_record_number().into_bytes(77, NTFS_RECORD),
     ] {
         let record_at = 5 * SECTOR;
-        let image = Image::new(64 * 1024).with(record_at, &record).into_bytes();
+        let image = Disk::zeroed(64 * 1024)
+            .with(record_at, &record)
+            .into_bytes();
 
         let expected = ntfs_file("split.jpg", record_at, size, Vec::new());
         assert_eq!(without_a_volume(&image), [expected]);
@@ -1597,13 +1614,13 @@ fn a_record_that_is_not_all_there_is_void() {
 
     // Written over from somewhere in it on.
     for keep in (0..NTFS_RECORD - 1).step_by(7) {
-        let mut cut = truncated(&record, keep);
+        let mut cut = record[..keep].to_vec();
         cut.resize(NTFS_RECORD, 0);
         assert_eq!(without_a_volume(&cut), [], "{keep} bytes are left");
     }
     // Its first attribute says that it is longer than the record.
     let first = usize::from(u16::from_le_bytes([record[20], record[21]]));
-    let too_long = with_u32_le(&record, first + 4, 0xFFFF);
+    let too_long = with_bytes(&record, first + 4, &0xFFFF_u32.to_le_bytes());
     assert_eq!(without_a_volume(&too_long), []);
 }
 
@@ -1614,7 +1631,7 @@ fn a_file_that_was_not_deleted_is_lost_with_its_volume() {
     let live = record(NtfsRecord::live("live.jpg"), &[(20, 1)]);
     let note = record(NtfsRecord::deleted("notes.txt"), &[(30, 1)]);
     let small = NtfsRecord::deleted("small.txt").attribute(0x80, b"held in the record");
-    let mut image = Image::new(64 * 1024);
+    let mut image = Disk::zeroed(64 * 1024);
     let records = [deleted, live, note, small];
     for (at, record) in (0..).step_by(NTFS_RECORD).zip(records) {
         image = image.with(at, &record.into_bytes(24, NTFS_RECORD));
@@ -1740,7 +1757,7 @@ fn a_transaction_that_was_cut_short_proves_nothing() {
     // there, and no copies of what the descriptor lists.
     let (image, _) = ext4_with_a_deleted_file();
     let number_at = (EXT4_JOURNAL + 1) * EXT4_BLOCK + 8;
-    let cut_short = with_u32_le(&image, number_at, 500_u32.swap_bytes());
+    let cut_short = with_bytes(&image, number_at, &500_u32.to_be_bytes());
     assert_eq!(from_ext4(&cut_short), []);
 }
 
@@ -1759,14 +1776,14 @@ fn an_ext4_file_is_deleted_when_the_volume_has_it_no_more() {
     assert_eq!(from_ext4(&existing), []);
 
     // The same inode given out again, which its generation shows.
-    let reused = with_u32_le(&existing, EXT4_DELETED_FILE_AT + 100, 7);
+    let reused = with_bytes(&existing, EXT4_DELETED_FILE_AT + 100, &7_u32.to_le_bytes());
     assert_eq!(from_ext4(&reused), deleted);
 
     // A volume that was not unmounted: its journal has a deletion that did not
     // get into place yet.
     let superblock = EXT4_JOURNAL * EXT4_BLOCK;
-    let first_not_in_place = with_u32_le(&existing, superblock + 24, 2_u32.swap_bytes());
-    let dirty = with_u32_le(&first_not_in_place, superblock + 28, 1_u32.swap_bytes());
+    let first_not_in_place = with_bytes(&existing, superblock + 24, &2_u32.to_be_bytes());
+    let dirty = with_bytes(&first_not_in_place, superblock + 28, &1_u32.to_be_bytes());
     assert_eq!(from_ext4(&dirty), deleted);
 }
 
@@ -1794,12 +1811,12 @@ fn an_ext4_volume_says_which_of_its_blocks_are_in_use() {
     // The descriptor counts other blocks than the bitmap has: one of the two
     // was written over, or is older.
     let bitmap_at = EXT4_BLOCK_BITMAP * EXT4_BLOCK;
-    let overwritten = with_u32_le(&image, bitmap_at, 0x5A5A_5A5A);
+    let overwritten = with_bytes(&image, bitmap_at, &0x5A5A_5A5A_u32.to_le_bytes());
     assert_eq!(ext4_blocks_in_use(&overwritten), none);
 
     // The group says that nobody has written its bitmap.
     let flags_at = EXT4_DESCRIPTORS * EXT4_BLOCK + 18;
-    let unwritten = with_u16_le(&image, flags_at, 2);
+    let unwritten = with_bytes(&image, flags_at, &2_u16.to_le_bytes());
     assert_eq!(ext4_blocks_in_use(&unwritten), none);
 
     // The bitmap has room for a whole group, and marks the blocks behind the end
@@ -1817,12 +1834,12 @@ fn the_part_of_an_ext4_table_that_nobody_wrote_is_not_in_use() {
     // Of the sixteen inodes, in the blocks from the third on, five were never
     // given out.
     let descriptor = EXT4_DESCRIPTORS * EXT4_BLOCK;
-    let image = with_u16_le(&image, descriptor + 28, 5);
+    let image = with_bytes(&image, descriptor + 28, &5_u16.to_le_bytes());
     let used: Vec<usize> = (1..6).chain(7..20).collect();
     assert_eq!(ext4_blocks_in_use(&image), used);
 
     // The first mount writes zeros there, and says so.
-    let zeroed = with_u16_le(&image, descriptor + 18, 4);
+    let zeroed = with_bytes(&image, descriptor + 18, &4_u16.to_le_bytes());
     assert_eq!(ext4_blocks_in_use(&zeroed), (1..20).collect::<Vec<_>>());
 }
 
@@ -1838,7 +1855,7 @@ fn the_blocks_in_use_are_those_a_replay_would_leave() {
     for (block, listed_at, copy) in [(EXT4_DESCRIPTORS, 1, 3), (EXT4_BLOCK_BITMAP, 5, 7)] {
         let tag = u32::try_from(block).expect("a small volume");
         let tag_at = (EXT4_JOURNAL + listed_at) * EXT4_BLOCK + 44;
-        image = with_u32_le(&image, tag_at, tag.swap_bytes());
+        image = with_bytes(&image, tag_at, &tag.to_be_bytes());
         let newer = &newer[block * EXT4_BLOCK..][..EXT4_BLOCK];
         image[(EXT4_JOURNAL + copy) * EXT4_BLOCK..][..EXT4_BLOCK].copy_from_slice(newer);
     }
@@ -1847,7 +1864,7 @@ fn the_blocks_in_use_are_those_a_replay_would_leave() {
     // The volume was not unmounted, and both transactions wait for a replay.
     for field in [24, 28] {
         let at = EXT4_JOURNAL * EXT4_BLOCK + field;
-        image = with_u32_le(&image, at, 1_u32.swap_bytes());
+        image = with_bytes(&image, at, &1_u32.to_be_bytes());
     }
     assert_eq!(ext4_blocks_in_use(&image), [30, 50]);
 }
@@ -1860,12 +1877,9 @@ fn an_ext4_file_comes_back_as_it_was_last() {
         EXT4_JOURNALED_CREATION_AT..EXT4_JOURNALED_CREATION_AT + 256,
         EXT4_JOURNALED_DELETION_AT,
     );
-    let shorter = 2053;
-    let found = from_ext4(&with_u32_le(
-        &image,
-        EXT4_JOURNALED_DELETION_AT + 4,
-        shorter,
-    ));
+    let shorter: u32 = 2053;
+    let size_at = EXT4_JOURNALED_DELETION_AT + 4;
+    let found = from_ext4(&with_bytes(&image, size_at, &shorter.to_le_bytes()));
 
     let [recovered] = found.as_slice() else {
         panic!("expected one file, got {}", found.len());
@@ -1887,17 +1901,29 @@ fn an_ext4_file_says_when_it_was_made_written_and_deleted() {
     assert_eq!(times(&image), expected);
 
     // Two bits of the next field carry a time past 2038.
-    let late = with_u32_le(&image, EXT4_JOURNALED_CREATION_AT + 144, 1 << 31);
-    let late = with_u32_le(&late, EXT4_JOURNALED_CREATION_AT + 148, 1);
+    let late = with_bytes(
+        &image,
+        EXT4_JOURNALED_CREATION_AT + 144,
+        &(1_u32 << 31).to_le_bytes(),
+    );
+    let late = with_bytes(
+        &late,
+        EXT4_JOURNALED_CREATION_AT + 148,
+        &1_u32.to_le_bytes(),
+    );
     assert_eq!(times(&late).created, at(1 << 31));
 
     // The inodes of an older file system have no time of creation.
-    let older = with_u16_le(&image, EXT4_JOURNALED_CREATION_AT + 128, 0);
+    let older = with_bytes(
+        &image,
+        EXT4_JOURNALED_CREATION_AT + 128,
+        &0_u16.to_le_bytes(),
+    );
     assert_eq!(times(&older).created, None);
 
     // Until the space of the file is free, the field for the time of its
     // deletion holds the number of another inode.
-    let unfinished = with_u32_le(&image, EXT4_DELETED_FILE_AT + 20, 9);
+    let unfinished = with_bytes(&image, EXT4_DELETED_FILE_AT + 20, &9_u32.to_le_bytes());
     assert_eq!(times(&unfinished).deleted, expected.deleted);
 }
 
@@ -1944,9 +1970,9 @@ fn ext4_written_and_named(named_first: bool, number: u32) -> Vec<u8> {
     );
     // The first tag was for the inode, and now is for a block of no interest.
     let first_tag = named - 2 * EXT4_BLOCK + 12;
-    image = with_u32_le(&image, first_tag, 200_u32.swap_bytes());
+    image = with_bytes(&image, first_tag, &200_u32.to_be_bytes());
     for header in [second - 2 * EXT4_BLOCK, second + EXT4_BLOCK] {
-        image = with_u32_le(&image, header + 8, number.swap_bytes());
+        image = with_bytes(&image, header + 8, &number.to_be_bytes());
     }
     image
 }
@@ -1982,7 +2008,7 @@ fn an_ext4_name_is_not_given_to_another_file() {
             EXT4_JOURNALED_CREATION_AT..EXT4_JOURNALED_CREATION_AT + 256,
             at,
         );
-        image = with_u32_le(&image, at + 100, 7);
+        image = with_bytes(&image, at + 100, &7_u32.to_le_bytes());
     }
     assert_eq!(name_from_ext4(&image), Some(file.name));
     image[EXT4_DIRECTORY_AT[0]..][..EXT4_BLOCK].fill(0xEE);
@@ -2023,8 +2049,8 @@ fn a_block_that_is_no_directory_names_no_file() {
     let length_at = EXT4_DIRECTORY_AT[0] + 24 + 4;
     let image = with_ext4_name(&image, EXT4_DIRECTORY_AT[0], "a.jpg");
     assert!(name_from_ext4(&image).is_some());
-    for wrong in [0, 7, 12, 987, 992, 1004, 0xFFFF] {
-        let image = with_u16_le(&image, length_at, wrong);
+    for wrong in [0_u16, 7, 12, 987, 992, 1004, 0xFFFF] {
+        let image = with_bytes(&image, length_at, &wrong.to_le_bytes());
         assert_eq!(name_from_ext4(&image), None, "an entry of {wrong} bytes");
     }
 
@@ -2066,7 +2092,7 @@ fn ext4_recovers_a_file_whose_extents_outgrew_its_inode() {
     only_in_journal[EXT4_EXTENT_LEAF * EXT4_BLOCK..][..EXT4_BLOCK].fill(0xEE);
     // The third tag, after two of 16 bytes and the identity behind the first.
     let third_tag = (EXT4_JOURNAL + 1) * EXT4_BLOCK + 12 + 2 * 16 + 16;
-    let only_in_place = with_u32_le(&image, third_tag, 1_u32.swap_bytes());
+    let only_in_place = with_bytes(&image, third_tag, &1_u32.to_be_bytes());
 
     for (image, held) in [
         (image, "both"),
@@ -2085,7 +2111,7 @@ fn a_superblock_with_no_filesystem_behind_it_locates_nothing() {
     // What settles an anchor is whether the root directory or the journal it
     // implies is there.
     let sb = ext4_superblock(256);
-    let stray = Image::new(256 * EXT4_BLOCK)
+    let stray = Disk::zeroed(256 * EXT4_BLOCK)
         .with(EXT4_BLOCK, &sb)
         .into_bytes();
 
@@ -2327,7 +2353,7 @@ fn an_ext4_volume_is_as_large_as_its_superblock_says() {
         let superblock = fields
             .iter()
             .fold(ext4_superblock(256), |raw, &(at, value)| {
-                with_u32_le(&raw, at, value)
+                with_bytes(&raw, at, &value.to_le_bytes())
             });
         let fs = Ext4::from_superblock(&superblock, EXT4_ANCHOR)?;
         Some(fs.volume().range.len / EXT4_BLOCK as u64)
@@ -2350,14 +2376,14 @@ fn an_ext4_volume_is_as_large_as_its_superblock_says() {
 fn an_ext4_inode_is_numbered_through_the_groups_before_its_own() {
     // The tables of the two groups, in blocks 3 and 8195, trade places. So the
     // file is in the second. Their bitmaps are where they were.
-    let groups = [[40, 41, 8195], [8232, 8233, 3]];
+    let groups = [[40_u32, 41, 8195], [8232, 8233, 3]];
     let image = ext4_of_two_groups();
-    for (features, descriptor_bytes) in [(0, 32), (0x80, 64)] {
-        let mut image = with_u32_le(&image, EXT4_BLOCK + 96, features);
+    for (features, descriptor_bytes) in [(0_u32, 32), (0x80, 64)] {
+        let mut image = with_bytes(&image, EXT4_BLOCK + 96, &features.to_le_bytes());
         for (group, places) in groups.iter().enumerate() {
             let descriptor = EXT4_DESCRIPTORS * EXT4_BLOCK + group * descriptor_bytes;
             for (at, &block) in (descriptor..).step_by(4).zip(places) {
-                image = with_u32_le(&image, at, block);
+                image = with_bytes(&image, at, &block.to_le_bytes());
             }
         }
         let numbers: Vec<_> = from_ext4(&image)
@@ -2372,7 +2398,11 @@ fn an_ext4_inode_is_numbered_through_the_groups_before_its_own() {
 fn an_extent_tree_claiming_an_impossible_depth_yields_no_extents() {
     // Nine levels, where the format stops at five.
     let (image, _) = ext4_with_a_deleted_file();
-    let too_deep = with_u16_le(&image, EXT4_JOURNALED_CREATION_AT + 46, 9);
+    let too_deep = with_bytes(
+        &image,
+        EXT4_JOURNALED_CREATION_AT + 46,
+        &9_u16.to_le_bytes(),
+    );
     assert_eq!(from_ext4(&too_deep), []);
 }
 
@@ -4943,7 +4973,7 @@ fn the_checksum_of_apfs_is_the_one_that_macos_writes() {
         (48, 0x56),
     ];
     let reaper = [
-        (0, 0x7FB3_0311),
+        (0, 0x7FB3_0311_u32),
         (4, 0x004C_E949),
         (8, 0x401),
         (16, 1),
@@ -4953,9 +4983,9 @@ fn the_checksum_of_apfs_is_the_one_that_macos_writes() {
         (108, 0xF90),
     ];
     for words in [map, reaper] {
-        let mut object = zero_filled(APFS_BLOCK);
+        let mut object = vec![0; APFS_BLOCK];
         for (at, word) in words {
-            object = with_u32_le(&object, at, word);
+            object = with_bytes(&object, at, &word.to_le_bytes());
         }
         let whole = ByteRange::new(ByteOffset::new(0), APFS_BLOCK as u64);
         assert_eq!(residue(&object).apfs_objects, [whole]);
@@ -4999,7 +5029,7 @@ fn an_apfs_node_that_leads_to_itself_has_an_end() {
 #[test]
 fn an_apfs_node_has_no_more_records_than_fit() {
     let (image, objects) = apfs_with_a_former_leaf();
-    let mut image = with_u32_le(&image, objects[0] + 36, u32::MAX);
+    let mut image = with_bytes(&image, objects[0] + 36, &u32::MAX.to_le_bytes());
     update_apfs_checksum(&mut image, objects[0]);
 
     let expected = ("shot.jpg", apfs_place(0), Confidence::FsMetadata);
@@ -5011,14 +5041,14 @@ fn an_apfs_superblock_that_does_not_add_up_locates_no_container() {
     let (image, _) = apfs_with_a_former_leaf();
     let start = ByteOffset::new(0);
     for keep in [0, 64, 1000, APFS_BLOCK - 1] {
-        let cut = truncated(&image, keep);
+        let cut = image[..keep].to_vec();
         let container = Apfs::locate(&mut Cursor::new(&cut), start);
         assert_eq!(container, None, "cut at {keep}");
     }
 
     // Blocks of 8 KiB, a ring without any blocks, and one in pieces.
-    for (at, value) in [(36, 8192), (104, 0), (104, 0x8000_0008)] {
-        let mut image = with_u32_le(&image, at, value);
+    for (at, value) in [(36, 8192_u32), (104, 0), (104, 0x8000_0008)] {
+        let mut image = with_bytes(&image, at, &value.to_le_bytes());
         update_apfs_checksum(&mut image, 0);
         let container = Apfs::locate(&mut Cursor::new(&image), start);
         assert_eq!(container, None, "{value:#x} at {at}");
@@ -5711,7 +5741,7 @@ fn a_btrfs_leaf_has_no_more_items_than_fit() {
 fn a_btrfs_superblock_that_is_not_all_there_locates_no_volume() {
     let (image, _) = btrfs_with_a_former_leaf();
     for keep in [0, 64, 100, BTRFS_SUPERBLOCK_AT, BTRFS_SUPERBLOCK_AT + 2048] {
-        let cut = truncated(&image, keep);
+        let cut = image[..keep].to_vec();
         let volume = Btrfs::locate(&mut Cursor::new(&cut), BTRFS_ANCHOR, &[]);
         assert_eq!(volume, None, "cut at {keep}");
     }
@@ -6299,7 +6329,7 @@ fn a_volume_says_when_it_was_formatted() {
         assert_eq!(ext4.expect("a superblock").volume().formatted, expected);
     }
     // Older programs left the field empty.
-    let superblock = with_u32_le(&ext4_superblock(256), 264, 0);
+    let superblock = with_bytes(&ext4_superblock(256), 264, &0_u32.to_le_bytes());
     let ext4 = Ext4::from_superblock(&superblock, EXT4_ANCHOR);
     assert_eq!(ext4.expect("a superblock").volume().formatted, None);
 
@@ -6457,7 +6487,7 @@ fn a_volume_is_still_found_under_a_later_format() {
 #[test]
 fn a_region_of_records_is_as_long_as_they_say() {
     let record = |len| NtfsRecord::deleted("photo.jpg").into_bytes(NTFS_FIRST_FILE, len);
-    let image = Image::new(64 * 1024)
+    let image = Disk::zeroed(64 * 1024)
         .with(8192, &record(1024))
         .with(9216, &record(1024))
         .with(16384, &record(4096))
@@ -6483,7 +6513,7 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     let folder = card.into_bytes()[entry..entry + 32].repeat(WINDOW / 32);
     let file = FilePlan::new("shot.jpg", APFS_DATA_AT, 1);
     let container = apfs_container(APFS_CONTAINER, &file);
-    let mut image = Image::new(volume.len() + container.len()).with(0, &volume);
+    let mut image = Disk::zeroed(volume.len() + container.len()).with(0, &volume);
     image = image.with(volume.len(), &container);
     image = image.with(80 * 1024, &folder);
     for at in (128 * 1024..256 * 1024).step_by(24 * 1024) {
@@ -6606,7 +6636,8 @@ fn superblock_of(larger: u32) -> Vec<u8> {
         (32, 32_768),
         (40, 8192),
     ];
-    let set = |raw: Vec<u8>, &(at, value): &(usize, u32)| with_u32_le(&raw, at, value);
+    let set =
+        |raw: Vec<u8>, &(at, value): &(usize, u32)| with_bytes(&raw, at, &value.to_le_bytes());
     fields.iter().fold(ext4_superblock(256), set)
 }
 
@@ -6643,9 +6674,9 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
     }
 
     // The bitmaps and the table of the first group, as `mke2fs` places them.
-    let places = [(0, 1025), (4, 1041), (8, 1057)].into_iter();
+    let places = [(0, 1025_u32), (4, 1041), (8, 1057)].into_iter();
     let descriptors = places.fold(vec![0; EXT4_BLOCK], |raw, (at, block)| {
-        with_u32_le(&raw, at, block)
+        with_bytes(&raw, at, &block.to_le_bytes())
     });
     let own = small(&block(EXT4_DESCRIPTORS));
     assert_eq!(anchors(&own), 1);
@@ -6665,7 +6696,7 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
 
 #[test]
 fn what_no_file_system_wrote_leaves_no_residue() {
-    let zeros = zero_filled(512 * 1024);
+    let zeros = vec![0; 512 * 1024];
     // An erased one can be all ones, and their sum is right in APFS.
     let ones = vec![0xFF; 512 * 1024];
     let patterned = (0..512_u32 * 1024)
@@ -6722,7 +6753,7 @@ fn an_absurd_gpt_entry_size_is_rejected_before_any_allocation() {
     )]
     let image = gpt_image(4 * 1024 * 1024, &[2048..=4095]);
     // Claim 2 MiB per entry: the array would be gigabytes.
-    let mut broken = with_u32_le(&image, SECTOR + 84, 1 << 21);
+    let mut broken = with_bytes(&image, SECTOR + 84, &(1_u32 << 21).to_le_bytes());
     // Recompute the header CRC so only the size cap can reject it.
     let mut crc = crc32fast::Hasher::new();
     broken[SECTOR + 16..SECTOR + 20].fill(0);

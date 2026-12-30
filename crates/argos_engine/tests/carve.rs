@@ -15,9 +15,9 @@ use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, idat_payload_offset, photo_jpeg,
     photo_jpeg_non_interleaved, photo_jpeg_rgb, photo_jpeg_with_restarts, photo_png, png,
-    png_from_scanlines, update_png_checksums, with_appended_images, with_flipped_byte, with_u16_be,
-    with_u32_be,
+    png_from_scanlines, update_png_checksums, with_appended_images,
 };
+use argos_engine::fixture::with_bytes;
 
 const START: ByteOffset = ByteOffset::new(0);
 
@@ -127,7 +127,11 @@ fn png_stating(width: u32, height: u32, depth: u8, colour: u8, rows: &[u8]) -> V
 fn jpeg_stating(width: u16, height: u16) -> Vec<u8> {
     let photo = photo_jpeg(64, 48, 0xDECD_0001);
     let frame = marker(&photo, 0xC0);
-    with_u16_be(&with_u16_be(&photo, frame + 5, height), frame + 7, width)
+    with_bytes(
+        &with_bytes(&photo, frame + 5, &height.to_be_bytes()),
+        frame + 7,
+        &width.to_be_bytes(),
+    )
 }
 
 #[test]
@@ -263,10 +267,11 @@ fn a_png_breaks_off_inside_the_first_chunk_that_does_not_add_up() {
     let first = idat_payload_offset(&image) - 8;
     for (index, at) in [(0, 40), (1, 0), (3, chunk - 1)] {
         let begins = first + index * (chunk + 12);
-        let broken = broken(&with_flipped_byte(&image, begins + 8 + at));
+        let damaged_at = begins + 8 + at;
+        let broken = broken(&with_bytes(&image, damaged_at, &[!image[damaged_at]]));
 
         assert_eq!(broken.decoded_end.get(), begins as u64, "{broken:?}");
-        let inside = (begins + 8 + at) as u64..=(begins + chunk + 12) as u64;
+        let inside = damaged_at as u64..=(begins + chunk + 12) as u64;
         assert!(inside.contains(&broken.break_at.get()), "{broken:?}");
     }
 }
@@ -275,9 +280,15 @@ fn a_png_breaks_off_inside_the_first_chunk_that_does_not_add_up() {
 fn a_header_whose_length_runs_past_the_image_begins_nothing() {
     for (format, image) in [
         // The length of the APP0 segment.
-        (Format::Jpeg, with_u16_be(&Jpeg::new().build(), 4, u16::MAX)),
+        (
+            Format::Jpeg,
+            with_bytes(&Jpeg::new().build(), 4, &u16::MAX.to_be_bytes()),
+        ),
         // The length of the IHDR chunk, at the most the format allows.
-        (Format::Png, with_u32_be(&png(8, 8), 8, 0x7FFF_FFFF)),
+        (
+            Format::Png,
+            with_bytes(&png(8, 8), 8, &0x7FFF_FFFF_u32.to_be_bytes()),
+        ),
     ] {
         assert_eq!(verdict(format, &image), Verdict::NotAnImage, "{format:?}");
     }
@@ -586,7 +597,7 @@ fn a_photograph_that_lost_its_picture_still_says_when_it_was_taken() {
 fn a_description_whose_offsets_point_outside_it_yields_nothing() {
     let payload = exif_capture("Make", "Model", "2009:01:01 00:00:00", (4, 4));
     // Past "Exif\0\0", the TIFF header states where the first directory is.
-    let outside = with_u32_be(&payload, 6 + 4, u32::MAX);
+    let outside = with_bytes(&payload, 6 + 4, &u32::MAX.to_be_bytes());
 
     assert!(!jpeg::exif::metadata(&payload[6..]).is_empty());
     assert!(jpeg::exif::metadata(&outside[6..]).is_empty());
@@ -814,7 +825,7 @@ fn an_image_that_goes_on_behind_its_last_unit_is_not_whole() {
     assert_eq!(verdict(Format::Jpeg, &image), whole);
     // One row of units less than it has.
     let height = marker(&image, 0xC0) + 5;
-    image = with_u16_be(&image, height, 72);
+    image = with_bytes(&image, height, &72_u16.to_be_bytes());
 
     let outcome = scan(&image);
     assert_eq!(outcome.stop, ScanStop::Long);
@@ -881,9 +892,9 @@ mod recording {
     use argos_engine::carve::Scratch;
     use argos_engine::carve::entropy::{self, JpegHeader, ScanOutcome, ScanSource};
     use argos_engine::fixture::images::{
-        Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts, truncated,
-        with_flipped_byte,
+        Disk, photo_jpeg, photo_jpeg_quality, photo_jpeg_rgb, photo_jpeg_with_restarts,
     };
+    use argos_engine::fixture::with_bytes;
 
     use super::START;
 
@@ -919,11 +930,12 @@ mod recording {
 
         let whole = photo_jpeg(256, 192, 0x2222_0000_0000_0001);
         for eighths in [1, 2, 3, 7] {
-            let cut = truncated(&whole, whole.len() * eighths / 8);
+            let cut = whole[..whole.len() * eighths / 8].to_vec();
             cases.push((format!("truncated-{eighths}-8"), cut));
         }
         for percent in [55, 70, 85] {
-            let damaged = with_flipped_byte(&whole, whole.len() * percent / 100);
+            let at = whole.len() * percent / 100;
+            let damaged = with_bytes(&whole, at, &[!whole[at]]);
             cases.push((format!("flipped-at-{percent}pc"), damaged));
         }
 

@@ -12,6 +12,13 @@ use std::sync::{Arc, Mutex};
 use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile, debug_redacting};
 use crate::{ProgressSink, ScanEvent};
 
+#[must_use]
+pub fn with_bytes(bytes: &[u8], at: usize, value: &[u8]) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    changed[at..at + value.len()].copy_from_slice(value);
+    changed
+}
+
 /// One artifact as a [`Collector`] received it: provenance plus the bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Collected {

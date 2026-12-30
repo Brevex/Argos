@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use argos_engine::carve::BLOCK_BYTES as BLOCK;
-use argos_engine::fixture::images::{
-    Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png, truncated,
-};
+use argos_engine::fixture::images::{Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png};
 use argos_engine::fixture::volumes::{
     NTFS_CREATED, NtfsRecord, NtfsVolume, ntfs_file_name, ntfs_index_buffer,
 };
@@ -1120,10 +1118,7 @@ fn everything() -> Disk {
         .with(0x38_0000, &in_three[three..2 * three])
         .with(0x3A_0000, &in_three[2 * three..])
         // The rest of this one was written over.
-        .with(
-            0x40_0000,
-            &truncated(&photo_jpeg(640, 480, 0x93), 2 * BLOCK),
-        )
+        .with(0x40_0000, &photo_jpeg(640, 480, 0x93)[..2 * BLOCK])
         .with(0x48_0000, &icon_png(32, 7))
 }
 
