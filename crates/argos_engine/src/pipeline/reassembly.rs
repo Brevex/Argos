@@ -229,7 +229,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 damage: &damage,
                 whole: &self.torn,
                 lenders: &self.lenders,
-                given: self.config.lender.as_ref(),
+                given: self.config.reference.as_ref(),
                 end,
             };
             let near = look_around(&around, &mut views[0], &taken, setting);

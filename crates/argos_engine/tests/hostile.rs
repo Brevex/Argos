@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::entropy::ScanSource;
-use argos_engine::carve::graft::{self, Lender};
+use argos_engine::carve::graft::{self, HeaderDonor};
 use argos_engine::carve::join::{self, Photograph, SearchArea};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
 use argos_engine::carve::rebuild::{self, Leftovers, Rebuilt};
@@ -673,7 +673,7 @@ fn read_jpeg(bytes: &[u8]) {
     assert_eq!(scan.is_complete(), scan.stop == entropy::ScanStop::Complete);
 
     let _ = jpeg::metadata(bytes);
-    if let Some(lender) = Lender::given(bytes) {
+    if let Some(lender) = HeaderDonor::from_reference(bytes) {
         assert!(lender.header(scratch).is_some(), "it reads nothing");
     }
 }
@@ -1141,8 +1141,8 @@ fn with_gaps(camera: images::Camera, size: (u16, u16), seed: u64, gone: &[usize]
 fn show_pieces(medium: &[u8]) -> usize {
     let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
     let mut shown = 0;
-    let own = Lender::read(&mut Metered::new(medium), START, len, scratch);
-    let typical = Lender::typical().swap_remove(0);
+    let own = HeaderDonor::read(&mut Metered::new(medium), START, len, scratch);
+    let typical = HeaderDonor::typical().swap_remove(0);
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     for lender in own.expect("read").into_iter().chain([typical]) {
         let src = &mut Metered::new(medium);
@@ -1158,15 +1158,15 @@ fn show_pieces(medium: &[u8]) -> usize {
         for stray in strands.orphans(&Spans::default()) {
             let src = &mut Metered::new(medium);
             let lenders = std::slice::from_ref(&lender);
-            let (grafts, _) = graft::pieces(src, stray, lenders, &grids, scratch, &|| false);
+            let (grafts, _) = graft::find_pieces(src, stray, lenders, &grids, scratch, &|| false);
             let ranges: Vec<ByteRange> = grafts.iter().map(|graft| graft.range).collect();
             check_once(&ranges, medium);
             for graft in &grafts {
                 let extents = [graft.range];
                 let data = bytes_in(&extents, medium);
-                let lent = Some(&*graft.lent.bytes);
+                let lent = Some(&*graft.donated_header.bytes);
                 assert!(
-                    is_image_of(lent, &data, &extents, &[graft.rest]),
+                    is_image_of(lent, &data, &extents, &[graft.resume_point]),
                     "{graft:?}"
                 );
             }

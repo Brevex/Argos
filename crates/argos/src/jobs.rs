@@ -30,7 +30,7 @@ use argos_device::acquire::{Passes, Progress, Step};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
 use argos_device::map::{Map, State};
 use argos_device::{DeviceClass, Lba, SectorRange, Source};
-use argos_engine::carve::graft::Lender;
+use argos_engine::carve::graft::HeaderDonor;
 use argos_engine::finding::{Digest, Stage};
 use argos_engine::fs::Origin;
 use argos_engine::manifest::Manifest;
@@ -69,10 +69,10 @@ pub fn budget(seconds: u64) -> Option<Duration> {
 /// # Errors
 ///
 /// Fails when it does not read, or is not one that can lend its header.
-pub fn lender(path: &Path) -> anyhow::Result<Lender> {
+pub fn read_reference(path: &Path) -> anyhow::Result<HeaderDonor> {
     let photograph =
         fs::read(path).with_context(|| format!("cannot read the reference {}", path.display()))?;
-    Lender::given(&photograph).with_context(|| {
+    HeaderDonor::from_reference(&photograph).with_context(|| {
         format!(
             "{} cannot lend its header: a reference must be a baseline or extended sequential \
              JPEG, as cameras write them, and from the camera whose photographs are missing",

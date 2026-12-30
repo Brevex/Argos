@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
 use crate::carve::BrokenImage;
-use crate::carve::graft::Lender;
+use crate::carve::graft::HeaderDonor;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Coverage, Manifest, TriageRun};
@@ -101,7 +101,7 @@ pub struct ScanConfig {
     pub(crate) triage: bool,
     pub(crate) min_long_side: u32,
     pub(crate) reassembly_budget: Option<Duration>,
-    pub(crate) lender: Option<Lender>,
+    pub(crate) reference: Option<HeaderDonor>,
 }
 
 impl Default for ScanConfig {
@@ -118,7 +118,7 @@ impl Default for ScanConfig {
             triage: false,
             min_long_side: DEFAULT_MIN_LONG_SIDE,
             reassembly_budget: Some(DEFAULT_REASSEMBLY_BUDGET),
-            lender: None,
+            reference: None,
         }
     }
 }
@@ -205,8 +205,8 @@ impl ScanConfigBuilder {
     /// reads the data of those whose own header is gone, as those of the photographs that
     /// come back do.
     #[must_use]
-    pub fn lender(mut self, lender: Lender) -> Self {
-        self.config.lender = Some(lender);
+    pub fn reference(mut self, lender: HeaderDonor) -> Self {
+        self.config.reference = Some(lender);
         self
     }
 

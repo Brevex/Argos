@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
 use crate::carve::entropy::{JpegHeader, ScanSource};
-use crate::carve::graft::{self, Lender};
+use crate::carve::graft::{self, HeaderDonor};
 use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
 use crate::carve::rebuild::{self, Leftovers, Rebuilt};
 use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
@@ -96,7 +96,7 @@ pub(super) struct Setting<'a> {
     /// Where photographs begin that came back, in the order of the medium. Their headers
     /// read the data of others, and so does the one that was `given`.
     pub(super) lenders: &'a [ByteOffset],
-    pub(super) given: Option<&'a Lender>,
+    pub(super) given: Option<&'a HeaderDonor>,
     /// Where the last piece ends at the latest.
     pub(super) end: u64,
 }
@@ -143,7 +143,7 @@ struct Coding {
     /// Those that are put together, as places in the list of all.
     photographs: Vec<usize>,
     /// The headers of photographs that have it.
-    lenders: Vec<Lender>,
+    lenders: Vec<HeaderDonor>,
 }
 
 /// One thread of the search.
@@ -300,7 +300,11 @@ fn begin<V: Read + Seek + Send>(
         setting.counter,
         |worker, &start| worker.lender(start, setting),
     );
-    let not_found = setting.given.cloned().into_iter().chain(Lender::typical());
+    let not_found = setting
+        .given
+        .cloned()
+        .into_iter()
+        .chain(HeaderDonor::typical());
     let scratch = &mut Scratch::new();
     for lender in lent.into_iter().flatten().flatten().chain(not_found) {
         if let Some(header) = lender.header(scratch) {
@@ -316,7 +320,7 @@ fn begin<V: Read + Seek + Send>(
     }
     most_first(&mut codings, &wanted, |coding| coding.photographs[0]);
     // A program that makes tables for each image makes them for that alone.
-    let is_common = |coding: &Coding| !coding.lenders.iter().all(Lender::is_found);
+    let is_common = |coding: &Coding| !coding.lenders.iter().all(HeaderDonor::is_on_medium);
     others.retain(|coding| coding.lenders.len() > 1 || is_common(coding));
     others.sort_by_key(|coding| Reverse((is_common(coding), coding.lenders.len())));
     others.truncate(CODINGS_AT_ONCE);
@@ -414,14 +418,14 @@ fn search<V: Read + Seek + Send>(
     let known = go_around(broken, &index, wanted, workers, taken, setting, outcome);
 
     // Data that reads as that of two codings is there for each of them.
-    let mut alike: BTreeMap<Box<[u8]>, (&DecodableRuns, Vec<Lender>)> = BTreeMap::new();
+    let mut alike: BTreeMap<Box<[u8]>, (&DecodableRuns, Vec<HeaderDonor>)> = BTreeMap::new();
     for ((header, coding), strands) in codings.iter().zip(&index) {
         let (_, lenders) = alike
             .entry(header.coding_key_without_layout())
             .or_insert_with(|| (strands, Vec::new()));
         lenders.extend(coding.lenders.iter().cloned());
     }
-    let strays: Vec<(OrphanRun, &[Lender])> = alike
+    let strays: Vec<(OrphanRun, &[HeaderDonor])> = alike
         .values()
         .flat_map(|(strands, lenders)| {
             let strays = strands.orphans(&known).into_iter();
@@ -433,7 +437,7 @@ fn search<V: Read + Seek + Send>(
 
 /// Shows the pieces of photographs in `strays`, each with one of the headers beside it.
 fn show<V: Read + Seek + Send>(
-    strays: &[(OrphanRun, &[Lender])],
+    strays: &[(OrphanRun, &[HeaderDonor])],
     workers: &mut [Worker<'_, V>],
     setting: Setting<'_>,
     outcome: &mut Outcome,
@@ -447,19 +451,19 @@ fn show<V: Read + Seek + Send>(
         view.fetch_in(&turn, start.max(end.saturating_sub(STRETCH_BYTES))..end);
         let grids = grids_around(setting.volumes, stray.range.start);
         let stop = || counter.must_stop();
-        graft::pieces(view, stray, lenders, &grids, scratch, &stop)
+        graft::find_pieces(view, stray, lenders, &grids, scratch, &stop)
     });
     for (grafts, cost) in shown.into_iter().flatten() {
         outcome.cost.merge(cost);
         outcome.grafts.extend(grafts.into_iter().map(|graft| {
-            let confidence = if graft.is_own {
+            let confidence = if graft.has_own_header {
                 Confidence::Rebuilt
             } else {
                 Confidence::Grafted
             };
             Finding {
-                resume_points: Box::new([graft.rest]),
-                donated_header: Some(graft.lent),
+                resume_points: Box::new([graft.resume_point]),
+                donated_header: Some(graft.donated_header),
                 ..Finding::new(Format::Jpeg, Stage::Reassembly, confidence, [graft.range])
             }
         }));
@@ -741,9 +745,9 @@ impl<V: Read + Seek> Worker<'_, V> {
     }
 
     /// The header of the photograph at `start`, for the data of others.
-    fn lender(&mut self, start: ByteOffset, setting: Setting<'_>) -> Option<Lender> {
+    fn lender(&mut self, start: ByteOffset, setting: Setting<'_>) -> Option<HeaderDonor> {
         let Self { view, scratch } = self;
-        Lender::read(view, start, limit_of(start, setting.end), scratch).ok()?
+        HeaderDonor::read(view, start, limit_of(start, setting.end), scratch).ok()?
     }
 }
 

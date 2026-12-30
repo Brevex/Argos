@@ -318,7 +318,7 @@ impl Settings {
             config = config.workers(jobs);
         }
         if let Some(reference) = &self.reference {
-            config = config.lender(jobs::lender(reference)?);
+            config = config.reference(jobs::read_reference(reference)?);
         }
         Ok(config)
     }

@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::entropy::ScanSource;
-use argos_engine::carve::graft::{self, Graft, Lender};
+use argos_engine::carve::graft::{self, Graft, HeaderDonor};
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
@@ -53,12 +53,12 @@ fn blocks(image: &[u8], first: usize, end: usize) -> &[u8] {
 
 /// The pictures of all that `disk` has of photographs whose header is gone, read with those
 /// of `lenders`, by where they begin.
-fn shown_with(disk: &[u8], lenders: &[Lender]) -> Vec<Graft> {
+fn shown_with(disk: &[u8], lenders: &[HeaderDonor]) -> Vec<Graft> {
     shown_until(disk, lenders, &|| false)
 }
 
 /// The same up to where the search `is_stopped`.
-fn shown_until(disk: &[u8], lenders: &[Lender], is_stopped: &dyn Fn() -> bool) -> Vec<Graft> {
+fn shown_until(disk: &[u8], lenders: &[HeaderDonor], is_stopped: &dyn Fn() -> bool) -> Vec<Graft> {
     let (src, end) = (&mut Cursor::new(disk), disk.len() as u64);
     let scratch = &mut Scratch::new();
     let header = lenders[0].header(scratch).expect("a header");
@@ -73,23 +73,23 @@ fn shown_until(disk: &[u8], lenders: &[Lender], is_stopped: &dyn Fn() -> bool) -
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     let mut grafts: Vec<Graft> = Vec::new();
     for stray in strands.orphans(&Spans::default()) {
-        let (pieces, _) = graft::pieces(src, stray, lenders, &grids, scratch, is_stopped);
+        let (pieces, _) = graft::find_pieces(src, stray, lenders, &grids, scratch, is_stopped);
         grafts.extend(pieces);
     }
     grafts.sort_by_key(|graft| graft.range.start);
     grafts
 }
 
-fn lender(photograph: &[u8]) -> Lender {
-    Lender::given(photograph).expect("a header that reads others")
+fn lender(photograph: &[u8]) -> HeaderDonor {
+    HeaderDonor::from_reference(photograph).expect("a header that reads others")
 }
 
 /// The headers that no photograph lends which read the data of `camera`.
-fn typical_for(camera: Camera) -> Vec<Lender> {
+fn typical_for(camera: Camera) -> Vec<HeaderDonor> {
     let scratch = &mut Scratch::new();
-    let mut coding = |lender: &Lender| lender.header(scratch).expect("a header").coding_key();
+    let mut coding = |lender: &HeaderDonor| lender.header(scratch).expect("a header").coding_key();
     let own = coding(&lender(&camera.picture(64, 48, TAKEN, 1)));
-    let mut typical = Lender::typical();
+    let mut typical = HeaderDonor::typical();
     typical.retain(|typical| coding(typical) == own);
     typical
 }
@@ -100,10 +100,10 @@ fn file_of(disk: &[u8], graft: &Graft) -> Composed {
     let data = &disk[inside(graft.range.start)..inside(graft.range.end_saturating())];
     let scratch = &mut Scratch::new();
     let made = compose(
-        Some(&graft.lent.bytes),
+        Some(&graft.donated_header.bytes),
         data,
         &[graft.range],
-        &[graft.rest],
+        &[graft.resume_point],
         scratch,
     );
     let made = made.expect("the piece of a photograph");
@@ -140,7 +140,7 @@ fn part_of(photograph: &[u8], disk: &[u8], graft: &Graft) -> Shown {
     assert_eq!(made.width(), own.width());
     let header = lender(photograph).header(&mut Scratch::new());
     let (wide, high) = header.expect("a header").mcu_size();
-    let grey = graft.rest.mcu_index / made.width().div_ceil(wide);
+    let grey = graft.resume_point.mcu_index / made.width().div_ceil(wide);
     assert!(grey < 2, "{grey} rows of units with nothing in them");
     // The rows of units that the piece has as a whole.
     let first = (grey + 1) * high;
@@ -204,7 +204,7 @@ fn assert_shows(graft: &Graft, photograph: &[u8], disk: &[u8], planted: Range<us
     );
     let ends = graft.range.end_saturating().get();
     assert!((end - NEAR..=end).contains(&ends), "{ends} of {planted:?}");
-    assert!(!graft.is_own);
+    assert!(!graft.has_own_header);
     let shown = part_of(photograph, disk, graft);
     // At a wrong place, or with a wrong first column, it has next to no contrast.
     assert!(shown.off < 6.0 * shown.contrast, "{shown:?}");
@@ -259,7 +259,7 @@ fn a_piece_is_shown_as_it_was_with_the_header_of_another_photograph() {
 /// How much redder and bluer than grey the units are together that `graft` has in the
 /// `picture` of it.
 fn tint(picture: &PixelImage, graft: &Graft) -> [f64; 2] {
-    let first = graft.rest.mcu_index / 64 * 16 + 16;
+    let first = graft.resume_point.mcu_index / 64 * 16 + 16;
     let rows = (first..picture.height()).step_by(4);
     let places = rows.flat_map(|row| (0..picture.width()).step_by(4).map(move |x| (row, x)));
     let off = |channel: usize| {
@@ -287,7 +287,7 @@ fn a_piece_is_shown_when_no_photograph_lends_its_header() {
         let [graft] = &*grafts else {
             panic!("not one piece of {}: {grafts:?}", camera.model);
         };
-        assert_eq!(graft.lent.donor, None);
+        assert_eq!(graft.donated_header.donor, None);
         let shown = assert_shows(graft, &image, &disk, lying(40, left));
         assert_reaches_from_black_to_white(&shown);
     }
@@ -345,7 +345,7 @@ fn the_header_is_that_of_the_camera_that_took_it() {
         let start = block * BLOCK;
         let medium = [vec![0; start], photograph.clone()].concat();
         let (at, end) = (ByteOffset::new(start as u64), medium.len() as u64);
-        let read = Lender::read(&mut Cursor::new(medium), at, end, &mut Scratch::new());
+        let read = HeaderDonor::read(&mut Cursor::new(medium), at, end, &mut Scratch::new());
         read.expect(MEMORY).expect("a header that reads others")
     });
 
@@ -354,7 +354,10 @@ fn the_header_is_that_of_the_camera_that_took_it() {
     let [graft] = &*grafts else {
         panic!("not one piece: {grafts:?}");
     };
-    assert_eq!(graft.lent.donor, Some(ByteOffset::new(120 * BLOCK as u64)));
+    assert_eq!(
+        graft.donated_header.donor,
+        Some(ByteOffset::new(120 * BLOCK as u64))
+    );
 }
 
 /// `image` with other numbers in its tables of steps, which are those of one byte.
@@ -464,7 +467,7 @@ fn a_piece_that_begins_with_a_row_is_shown() {
         let [graft] = &*grafts else {
             panic!("not one piece: {grafts:?}");
         };
-        assert_eq!(graft.rest.mcu_index, 1);
+        assert_eq!(graft.resume_point.mcu_index, 1);
         assert_shows(graft, &image, &disk, lying(40, left));
     }
 }
@@ -609,13 +612,17 @@ fn a_photograph_that_lost_the_front_of_its_header_comes_back_as_it_was() {
             let [graft] = &*grafts else {
                 panic!("not one piece: {grafts:?}");
             };
-            assert!(graft.is_own);
+            assert!(graft.has_own_header);
             assert_eq!(graft.dimensions, (1024, 768));
-            let by = graft.lent.donor.expect("a place on the medium").get();
+            let by = graft
+                .donated_header
+                .donor
+                .expect("a place on the medium")
+                .get();
             let first = usize::try_from(by).expect("inside the disk");
             assert!((40 * BLOCK..42 * BLOCK).contains(&first), "{by}");
-            assert_eq!(graft.lent.bytes[2..6], disk[first..first + 4]);
-            assert_eq!(graft.rest.mcu_index, 0);
+            assert_eq!(graft.donated_header.bytes[2..6], disk[first..first + 4]);
+            assert_eq!(graft.resume_point.mcu_index, 0);
 
             let made = file_of(&disk, graft);
             let gone = made.missing_rows.first().map_or(768, |[first, _]| *first);
@@ -644,7 +651,7 @@ fn a_header_with_which_no_picture_opens_is_not_kept() {
     let [graft] = &*grafts else {
         panic!("not one piece: {grafts:?}");
     };
-    assert!(!graft.is_own);
+    assert!(!graft.has_own_header);
     assert_eq!(graft.dimensions, (1024, 768));
     assert!(pixels(&file_of(&disk, graft).bytes).height() > 700);
 }
@@ -713,7 +720,7 @@ fn a_search_shows_no_more_when_it_is_told_to_stop() {
 #[test]
 fn a_header_that_reads_no_other_data_is_not_lent() {
     let image = picture(Camera::COMPACT, 0x0C_0002);
-    assert!(Lender::given(&image).is_some());
+    assert!(HeaderDonor::from_reference(&image).is_some());
     // Each scan of a progressive photograph has tables of its own.
     let mut progressive = image.clone();
     progressive[position(&image, 0xC0) + 1] = 0xC2;
@@ -726,6 +733,6 @@ fn a_header_that_reads_no_other_data_is_not_lent() {
         ("half a table", &image[..position(&image, 0xC4) + 10]),
     ];
     for (what, bytes) in others {
-        assert_eq!(Lender::given(bytes), None, "{what}");
+        assert_eq!(HeaderDonor::from_reference(bytes), None, "{what}");
     }
 }

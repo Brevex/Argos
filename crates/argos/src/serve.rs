@@ -337,7 +337,7 @@ fn requested(request: &dto::ScanRequest) -> anyhow::Result<jobs::Request> {
         config = config.reassembly_budget(jobs::budget(seconds));
     }
     if let Some(reference) = &request.reference {
-        config = config.lender(jobs::lender(Path::new(reference))?);
+        config = config.reference(jobs::read_reference(Path::new(reference))?);
     }
     let workers = request.jobs.and_then(|jobs| usize::try_from(jobs).ok());
     if let Some(workers) = workers.and_then(NonZeroUsize::new) {

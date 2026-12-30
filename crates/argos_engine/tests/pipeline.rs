@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use std::{iter, slice};
 
 use argos_engine::carve::compose::compose;
-use argos_engine::carve::graft::Lender;
+use argos_engine::carve::graft::HeaderDonor;
 use argos_engine::carve::raster::{MAX_DECODE_BYTES, decode_rgba};
 use argos_engine::carve::{self, Scratch, Verdict};
 use argos_engine::finding::{
@@ -4837,9 +4837,9 @@ fn a_photograph_that_is_given_lends_its_header() {
     let left = report.leftovers.as_deref().unwrap_or_default();
     assert!(!left.is_empty(), "and it is known that something is there");
 
-    let lender = Lender::given(&given).expect("a header");
+    let lender = HeaderDonor::from_reference(&given).expect("a header");
     let builder = ScanConfig::builder().chunk_bytes(CHUNK).min_long_side(0);
-    let config = builder.lender(lender).build().expect("valid");
+    let config = builder.reference(lender).build().expect("valid");
     let (artifacts, report) = scan_with(&disk, config);
     let [piece] = &*artifacts else {
         panic!("one piece, not {artifacts:?}");
