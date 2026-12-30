@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 use crate::{DeviceClass, TrimState, platform};
 
 const SHADOW_COPY_PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
-
 const MAX_SHADOW_COPY_INDEX: u32 = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
