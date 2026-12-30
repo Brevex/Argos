@@ -18,8 +18,8 @@ use crossbeam_channel::{Receiver, Sender};
 
 use super::{Cached, Counter, Run, judge, photographs, read_exact_at, share_out};
 use crate::carve::{
-    self, BLOCK_BYTES, BlockMap, BrokenImage, Candidate, Detector, SIGNATURE_OVERLAP_BYTES,
-    Scratch, Verdict, jpeg,
+    self, BLOCK_BYTES, BlockMap, BrokenImage, Candidate, Detector, MAX_SIGNATURE_BYTES, Scratch,
+    Verdict, jpeg,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::{self, FsStructures, Volume, WINDOW_OVERLAP_BYTES};
@@ -29,7 +29,7 @@ use crate::session::{ScanEvent, Stages, Unit};
 /// Bytes two consecutive chunks share, so that what lies across the boundary is
 /// whole in one of them.
 const CHUNK_OVERLAP_BYTES: usize = WINDOW_OVERLAP_BYTES;
-const _: () = assert!(CHUNK_OVERLAP_BYTES >= SIGNATURE_OVERLAP_BYTES);
+const _: () = assert!(CHUNK_OVERLAP_BYTES >= MAX_SIGNATURE_BYTES);
 const _: () = assert!(CHUNK_OVERLAP_BYTES >= BLOCK_BYTES);
 
 /// Bytes of a chunk that every detector looks at before any of them goes on.
