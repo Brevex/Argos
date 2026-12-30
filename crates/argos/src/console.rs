@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use argos_device::TrimState;
 use argos_device::disks::{self, NodeKind};
 use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
-use argos_engine::fs::{FsKind, Origin, Volume};
+use argos_engine::fs::{FsKind, Volume};
 use argos_engine::store::{
     ArtifactRecord, Balance, Ceiling, Coverage, Manifest, PREVIEW_DIR, TriageStatus,
 };
@@ -29,9 +29,10 @@ use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
 use crate::jobs::{
     Acquisition, AcquisitionProgress, ExportReport, FinishedAcquisition, FinishedScan, Scan,
+    count_residual, standing_of,
 };
-use crate::lock_ignoring_poison;
-use crate::results::{self, Filter};
+use crate::results;
+use crate::{Filter, lock_ignoring_poison};
 
 /// Artifacts, volumes and folders listed before `--all` is needed.
 ///
@@ -269,7 +270,7 @@ fn metadata(report: &ScanReport) {
             format_args!(
                 "{} found ({} left by earlier formats)",
                 report.volumes.len(),
-                residual(&report.volumes)
+                count_residual(&report.volumes)
             ),
         );
     }
@@ -484,14 +485,6 @@ fn damage(unreadable: &[ByteRange], consequence: &str) {
     }
 }
 
-/// How many of `volumes` a format came after.
-fn residual(volumes: &[Volume]) -> usize {
-    volumes
-        .iter()
-        .filter(|volume| volume.origin == Origin::Residual)
-        .count()
-}
-
 /// Prints what a session recovered, read back from its manifest: all of it with an
 /// account of the run, or what `filter` admits.
 pub fn manifest(manifest: &Manifest, filter: &Filter, all: bool) {
@@ -608,7 +601,7 @@ fn pictures(records: &[&ArtifactRecord], all: bool) {
             record.length,
             record.confidence,
             record.source_offset,
-            results::standing_of(record)
+            standing_of(record)
         );
         if let (Some(width), Some(height)) = (record.width, record.height) {
             print!("  {width}x{height}");
@@ -815,7 +808,7 @@ fn volumes(volumes: &[Volume]) {
         format_args!(
             "{} located ({} left by earlier formats)",
             volumes.len(),
-            residual(volumes)
+            count_residual(volumes)
         ),
     );
     let mut families: Vec<(FsKind, usize)> = Vec::new();

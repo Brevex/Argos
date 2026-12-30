@@ -13,95 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use argos_engine::finding::LostFile;
 use argos_engine::store::{ArtifactRecord, Manifest};
-use argos_engine::triage::{self, Evidence, Standing};
 
-/// Which of a session's artifacts to list or to export: all that meet every
-/// criterion given.
-///
-/// A scan of a used disk finds hundreds of thousands of pictures, and a hash
-/// only helps whoever already knows which one they want. The rest are the
-/// questions of someone looking for their own: which camera, what year, how
-/// large.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Filter {
-    /// Hashes, or prefixes no two artifacts share.
-    pub hashes: Vec<String>,
-    /// Smallest long side, in pixels. An artifact nothing measured passes, as
-    /// it does during a scan.
-    pub min_long_side: Option<u32>,
-    /// Weakest standing.
-    pub standing: Option<Standing>,
-    /// Text the camera's make or model must contain, whatever the case.
-    pub camera: Option<String>,
-    /// Earliest and latest capture date, compared as the text EXIF stores.
-    /// `YYYY:MM:DD HH:MM:SS` sorts by date as it is, so `2009` is that whole
-    /// year.
-    pub taken_from: Option<String>,
-    pub taken_until: Option<String>,
-}
-
-impl Filter {
-    /// Whether `record` meets every criterion but the hashes.
-    pub fn admits(&self, record: &ArtifactRecord) -> bool {
-        let long_side = long_side(record);
-        let is_large = self
-            .min_long_side
-            .is_none_or(|floor| long_side == 0 || long_side >= floor);
-        let stands = self
-            .standing
-            .is_none_or(|floor| standing_of(record) >= floor);
-        let is_from_camera = self.camera.as_ref().is_none_or(|camera| {
-            let wanted = camera.to_lowercase();
-            [&record.camera_make, &record.camera_model]
-                .into_iter()
-                .flatten()
-                .any(|name| name.to_lowercase().contains(&wanted))
-        });
-        let taken = record.taken.as_deref();
-        let is_late = self
-            .taken_from
-            .as_deref()
-            .is_none_or(|from| taken.is_some_and(|taken| taken >= from));
-        let is_early = self.taken_until.as_deref().is_none_or(|until| {
-            taken.is_some_and(|taken| taken <= until || taken.starts_with(until))
-        });
-        is_large && stands && is_from_camera && is_late && is_early
-    }
-}
-
-/// The standing of `record`: the one the scan recorded, or the one its other
-/// fields imply.
-///
-/// A session written before standings existed carries none, and the four facts
-/// one is made of are beside it in the manifest. So an older session sorts and
-/// filters as a new one does, without reading the medium again.
-pub fn standing_of(record: &ArtifactRecord) -> Standing {
-    record.standing.unwrap_or_else(|| {
-        triage::standing(&Evidence {
-            pixels: record
-                .width
-                .or(record.declared_width)
-                .zip(record.height.or(record.declared_height)),
-            camera_named: record.camera_make.is_some() || record.camera_model.is_some(),
-            dated: record.taken.is_some(),
-            same_size_neighbours: record.same_size_neighbours,
-        })
-    })
-}
-
-/// Long side of a picture, zero when nothing said what it was.
-fn long_side(record: &ArtifactRecord) -> u32 {
-    [
-        record.width,
-        record.height,
-        record.declared_width,
-        record.declared_height,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(0)
-}
+use crate::Filter;
+use crate::jobs::{long_side, standing_of};
 
 /// A folder with files that did not come back.
 pub struct LostFolder<'a> {
@@ -144,7 +58,7 @@ pub fn lost_folders(manifest: &Manifest) -> Vec<LostFolder<'_>> {
 /// equal and the same session always lists the same way.
 pub fn ordered<'a>(manifest: &'a Manifest, filter: &Filter) -> Vec<&'a ArtifactRecord> {
     let records = manifest.artifacts.iter();
-    let mut records: Vec<&ArtifactRecord> = records.filter(|one| filter.admits(one)).collect();
+    let mut records: Vec<&ArtifactRecord> = records.filter(|one| filter.matches(one)).collect();
     let places = cameras(&records).into_iter().map(|camera| camera.name);
     let places: HashMap<String, usize> = places.zip(0..).collect();
     records.sort_by_cached_key(|record| {
