@@ -440,7 +440,7 @@ session: they are places on the medium, and files that are not there.
 | What a disk did not give passes for nothing else | `argos/tests/cli.rs` scans an image with its map, and `argos_engine/tests/pipeline.rs` a medium with bad sectors |
 | A copy that was stopped goes on with the same disk only, and to the same end | `argos_device/tests/device.rs`, with media that fail, drop out and are taken for each other |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
-| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `argos_engine/tests/disk_history.rs` gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
+| A disk that was formatted gives back what is left on it, and nothing of today is called lost | `mod disk_history` in the same file gives disks two lives, writes into the middle of pictures, and counts the pixels that are left and those that come back |
 | Deleted files come back from what Linux really writes | `argos/tests/real_volumes.rs` makes, fills and empties volumes, and CI runs it as root |
 | A label hides nothing and decides nothing | a picture is labelled after it was written, and `argos/tests/cli.rs` compares a scan with labels and previews to one without |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
