@@ -9,43 +9,11 @@
 //! export write outside its destination.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context, bail, ensure};
-use argos_engine::finding::{Digest, LostFile};
-use argos_engine::store::{ArtifactRecord, Folder, Manifest, PREVIEW_DIR};
+use argos_engine::finding::LostFile;
+use argos_engine::store::{ArtifactRecord, Manifest};
 use argos_engine::triage::{self, Evidence, Standing};
-use sha2::{Digest as _, Sha256};
-
-use crate::jobs::{owner, refuse_writing_onto_results};
-
-/// Bytes copied per step while hashing.
-const COPY_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Fewest digits of a hash that name an artifact: short enough to type, and at
-/// 32 bits long enough that two artifacts of one session do not share them by
-/// accident. One that is shared is refused, never resolved.
-const MIN_PREFIX_LEN: usize = 8;
-
-/// What an export copied, and what it did not.
-#[derive(Clone, Debug, Default)]
-pub struct Exported {
-    /// Artifacts copied and verified.
-    pub copied: usize,
-    /// Previews copied beside them.
-    pub previews: usize,
-    /// Artifacts the scan recorded and was told not to write. Their bytes are
-    /// still on the medium, where the manifest says.
-    pub omitted: usize,
-    /// Artifacts whose file is not in the session directory.
-    pub missing: Vec<String>,
-    /// Artifacts whose bytes no longer reproduce the recorded digest.
-    pub tampered: Vec<String>,
-}
 
 /// Which of a session's artifacts to list or to export: all that meet every
 /// criterion given.
@@ -74,7 +42,7 @@ pub struct Filter {
 
 impl Filter {
     /// Whether `record` meets every criterion but the hashes.
-    fn admits(&self, record: &ArtifactRecord) -> bool {
+    pub fn admits(&self, record: &ArtifactRecord) -> bool {
         let long_side = long_side(record);
         let is_large = self
             .min_long_side
@@ -98,151 +66,6 @@ impl Filter {
             taken.is_some_and(|taken| taken <= until || taken.starts_with(until))
         });
         is_large && stands && is_from_camera && is_late && is_early
-    }
-}
-
-/// Copies the artifacts `filter` chooses from the session in `from` into `to`,
-/// with a manifest of exactly what landed there.
-///
-/// # Errors
-///
-/// Fails when the manifest cannot be read or names a file outside the session,
-/// when a hash names no artifact or several, or when the destination cannot be
-/// written or holds results already, those of this session among them.
-pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exported> {
-    refuse_writing_onto_results(to)?;
-    let manifest = read(from)?;
-    let chosen = select(&manifest, filter)?;
-    // Before the first copy, so that a refused export leaves nothing behind.
-    for record in &chosen {
-        let name = record.name.as_ref().filter(|name| !is_file_name(name));
-        let preview = record.preview.as_ref();
-        let preview = preview.filter(|path| preview_name(path).is_none());
-        if let Some(outside) = name.or(preview) {
-            bail!(
-                "the manifest in {} names {outside:?}, which is not a file inside the session: it \
-                 is not as the scan wrote it, and nothing was exported",
-                from.display()
-            );
-        }
-    }
-    let mut folder = Folder::create(to, owner())?;
-    let mut exported = Exported::default();
-    let mut kept = Vec::with_capacity(chosen.len());
-    for record in chosen {
-        let Some(name) = &record.name else {
-            exported.omitted += 1;
-            continue;
-        };
-        let source = from.join(name);
-        if !source.is_file() {
-            exported.missing.push(name.clone());
-            continue;
-        }
-        let digest = folder
-            .write_file(name, |copy| copy_hashed(&source, copy))
-            .with_context(|| format!("cannot copy {}", source.display()))?;
-        if digest != record.sha256 {
-            // Left there, it would be a file the manifest does not describe.
-            folder.remove_file(name);
-            exported.tampered.push(name.clone());
-            continue;
-        }
-        // A preview can be made again from the artifact, which is what has to
-        // arrive.
-        if let Some(path) = &record.preview
-            && let Some(name) = preview_name(path)
-            && let Ok(mut previews) = folder.subfolder(PREVIEW_DIR)
-            && previews
-                .write_file(name, |copy| copy_hashed(&from.join(path), copy))
-                .is_ok()
-        {
-            exported.previews += 1;
-        }
-        exported.copied += 1;
-        kept.push(record.clone());
-    }
-
-    // What describes the run stays true of a part of it: whoever reads the
-    // export still has to know that the scan left eleven thousand artifacts
-    // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
-    // Fragmentation points and leftovers are places on the medium, and of a lost
-    // file nothing is here, so all of these stay with the session.
-    Manifest {
-        fragmentation: Vec::new(),
-        leftovers: None,
-        lost_files: Vec::new(),
-        artifacts: kept,
-        ..manifest
-    }
-    .write(&mut folder)?;
-    Ok(exported)
-}
-
-/// Reads the manifest of the session in `dir`.
-pub fn read(dir: &Path) -> anyhow::Result<Manifest> {
-    Manifest::read(dir)
-        .with_context(|| format!("cannot read the session manifest in {}", dir.display()))
-}
-
-/// Whether `name` is the name of a file and not the way to one.
-fn is_file_name(name: &str) -> bool {
-    Path::new(name).file_name() == Some(OsStr::new(name))
-}
-
-/// What the preview at `path` is called, when it is where a scan puts one.
-fn preview_name(path: &str) -> Option<&str> {
-    let name = path.strip_prefix(PREVIEW_DIR)?.strip_prefix('/')?;
-    is_file_name(name).then_some(name)
-}
-
-/// The artifacts `filter` chooses, in the order of the manifest.
-fn select<'a>(manifest: &'a Manifest, filter: &Filter) -> anyhow::Result<Vec<&'a ArtifactRecord>> {
-    let mut named = HashSet::new();
-    for hash in &filter.hashes {
-        let hash = hash.to_ascii_lowercase();
-        ensure!(
-            hash.len() >= MIN_PREFIX_LEN,
-            "{hash} is too short to name an artifact; use at least {MIN_PREFIX_LEN} hex digits of \
-             its SHA-256"
-        );
-        let matched: Vec<String> = manifest
-            .artifacts
-            .iter()
-            .map(|record| record.sha256.to_string())
-            .filter(|digest| digest.starts_with(&hash))
-            .collect();
-        match matched.as_slice() {
-            [] => bail!("no artifact in this session has a hash starting {hash}"),
-            [_] => named.extend(matched),
-            several => bail!(
-                "{hash} names {} artifacts ({}); use more of the hash",
-                several.len(),
-                several.join(", ")
-            ),
-        }
-    }
-    Ok(manifest
-        .artifacts
-        .iter()
-        .filter(|record| named.is_empty() || named.contains(&record.sha256.to_string()))
-        .filter(|record| filter.admits(record))
-        .collect())
-}
-
-/// Copies the file at `from` into `to`, and returns the SHA-256 of what was
-/// copied.
-fn copy_hashed(from: &Path, to: &mut File) -> io::Result<Digest> {
-    let mut from = File::open(from)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; COPY_CHUNK_BYTES];
-    loop {
-        let read = from.read(&mut buf)?;
-        if read == 0 {
-            return Ok(Digest::new(hasher.finalize().into()));
-        }
-        hasher.update(&buf[..read]);
-        to.write_all(&buf[..read])?;
     }
 }
 

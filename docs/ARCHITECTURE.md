@@ -239,7 +239,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | record something new | `src/store.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/lib.rs`, then the flag in `argos/src/main.rs` |
 | offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
-| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads and for what is known of each byte, `argos/src/image.rs` for the two files |
+| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads and for what is known of each byte, `argos/src/jobs.rs` for the image and its map |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
 

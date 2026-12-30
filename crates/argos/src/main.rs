@@ -2,15 +2,14 @@
 //! needed for any of them (`A-CLI-FIRST`).
 //!
 //! This file defines the commands and joins each to what does its work:
-//! [`jobs`] reads media, [`mod@image`] is what one is copied into, [`results`]
-//! reads finished sessions, [`serve`] talks to a window, and [`console`] is the
-//! only one that prints.
+//! [`jobs`] reads media and copies pictures out of finished sessions, [`results`]
+//! puts what a session holds in order, [`serve`] talks to a window, and
+//! [`console`] is the only one that prints.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod console;
-mod image;
 mod jobs;
 mod results;
 mod serve;
@@ -407,7 +406,7 @@ fn main() -> anyhow::Result<()> {
             all,
             lost,
         } => {
-            let manifest = results::read(&session)?;
+            let manifest = jobs::read(&session)?;
             if lost {
                 console::lost(&manifest, all);
             } else {
@@ -427,7 +426,7 @@ fn main() -> anyhow::Result<()> {
             hashes,
             choice,
         } => {
-            let exported = results::export(&from, &to, &choice.among(hashes))?;
+            let exported = jobs::export(&from, &to, &choice.among(hashes))?;
             console::exported(&exported);
             ensure!(
                 exported.tampered.is_empty(),
@@ -473,7 +472,7 @@ fn reassemble(
     out: PathBuf,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let earlier = results::read(from)?;
+    let earlier = jobs::read(from)?;
     let broken = earlier.fragmentation.len();
     let left = earlier.leftovers.as_ref().map_or(0, Vec::len);
     ensure!(

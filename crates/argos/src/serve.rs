@@ -30,7 +30,7 @@ use argos_ipc::{
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{self, Acquisition, Advance, DEFAULT_RETRIES, Scan};
-use crate::{lock, results};
+use crate::lock;
 
 /// Answers requests until the client goes away, then stops the job running and
 /// waits for it.
@@ -208,7 +208,7 @@ impl Engine {
             }
             // Read back, so the client is told what any other reader of that
             // directory would find.
-            match results::read(&session) {
+            match jobs::read(&session) {
                 Ok(manifest) => {
                     last.push(Notification::Finished(Box::new(summary(
                         &manifest, &session,

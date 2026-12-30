@@ -27,9 +27,9 @@ use argos_engine::store::{
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 
-use crate::jobs::{Acquisition, Advance, Copied, Finished, Scan};
+use crate::jobs::{Acquisition, Advance, Copied, Exported, Finished, Scan};
 use crate::lock;
-use crate::results::{self, Exported, Filter};
+use crate::results::{self, Filter};
 
 /// Artifacts, volumes and folders listed before `--all` is needed.
 ///
