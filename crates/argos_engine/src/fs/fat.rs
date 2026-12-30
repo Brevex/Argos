@@ -15,14 +15,12 @@ use crate::finding::{
 };
 
 const BOOT_SIGNATURE: u16 = 0xAA55;
-
 const EXFAT_NAME: &[u8; 8] = b"EXFAT   ";
 
 const DELETED_MARK: u8 = 0xE5;
 const ESCAPED_E5: u8 = 0x05;
-
 const DOT_ENTRY_NAME: &[u8; 11] = b".          ";
-
+const LAST_NAME_PART_BIT: u8 = 0x40;
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_LONG_NAME: u8 = 0x0F;
@@ -42,16 +40,13 @@ const FAT32_LINK_MASK: u32 = 0x0FFF_FFFF;
 
 const MIN_FAT16_CLUSTERS: u64 = 4085;
 const MIN_FAT32_CLUSTERS: u64 = 65_525;
-
 const FIRST_CLUSTER: u64 = 2;
+const LOW_HALF_VALUES: u64 = 1 << 16;
 
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FAT32_CLUSTER_BYTES: u64 = 128 * 4096;
-
 const MAX_TABLES_BYTES: u64 = 512 * 1024 * 1024;
-
 const MAX_ALIGNMENT_BYTES: u64 = 32 * 1024 * 1024;
-
 const MAX_BITMAP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UPCASE_BYTES: u64 = 128 * 1024;
 
@@ -59,13 +54,9 @@ const MAX_FOLDERS: usize = 65_536;
 const MAX_FOLDER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LISTED_FILES: usize = 1 << 20;
 const MAX_CHAIN_RUNS: usize = 1 << 20;
-
 const MAX_SEARCH_ROUNDS: usize = 32;
 
-const LOW_HALF_VALUES: u64 = 1 << 16;
-
 type RawEntry = [u8; 32];
-
 const ENTRIES_PER_SECTOR: usize = SECTOR / size_of::<RawEntry>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,12 +476,13 @@ impl Fat {
     }
 
     fn has_table<R: Read + Seek>(&self, src: &mut R) -> bool {
-        self.table_offsets().into_iter().any(|at| {
-            read_exact_at(src, at, 8).is_some_and(|links| {
-                u32_le(&links, 0).is_some_and(|kind| kind | 0xF000_0000 >= 0xFFFF_FFF0)
-                    && u32_le(&links, 4).is_some_and(|state| state | 0xFC00_0000 == u32::MAX)
-            })
-        })
+        let begins_table = |links: Vec<u8>| {
+            let (media_link, state_link) = (u32_le(&links, 0), u32_le(&links, 4));
+            media_link.is_some_and(|link| link | 0xF000_0000 >= 0xFFFF_FFF0)
+                && state_link.is_some_and(|link| link | 0xFC00_0000 == u32::MAX)
+        };
+        let mut offsets = self.table_offsets().into_iter();
+        offsets.any(|at| read_exact_at(src, at, 8).is_some_and(begins_table))
     }
 }
 
@@ -689,13 +681,13 @@ impl AllocationTable {
 impl Fat {
     fn read_table<R: Read + Seek>(&self, src: &mut R, origin: Origin) -> AllocationTable {
         let len = (self.cluster_numbers().end * self.link_bits()).div_ceil(8);
-        let unit = match self.kind {
+        let whole_links_bytes = match self.kind {
             FsKind::Fat12 => 3 * SECTOR,
             _ => SECTOR,
         };
         match origin {
-            Origin::Current => self.read_current_table(src, len, unit),
-            Origin::Residual => self.read_residual_table(src, len, unit),
+            Origin::Current => self.read_current_table(src, len, whole_links_bytes),
+            Origin::Residual => self.read_residual_table(src, len, whole_links_bytes),
         }
     }
 
@@ -912,9 +904,9 @@ impl Fat {
         };
         let ClusterMap { table, used, owned } = &mut listing.clusters;
         let mut runs = table.chain(file, file.first, needed).peekable();
-        let first = file.first..file.first.saturating_add(1);
-        let first = runs.peek().is_none().then_some(first);
-        for run in first.into_iter().chain(runs) {
+        let stated_run = file.first..file.first.saturating_add(1);
+        let unrecorded = runs.peek().is_none().then_some(stated_run);
+        for run in unrecorded.into_iter().chain(runs) {
             used.insert(run.clone());
             if !owned.insert(run) {
                 break;
@@ -1015,10 +1007,11 @@ impl Fat {
             }
         }
 
-        let next_cluster = |at: u64| (at - data.start).div_ceil(self.cluster_bytes) + FIRST_CLUSTER;
-        for region in regions {
-            let begun = next_cluster(region.start)..next_cluster(region.end);
-            listing.clusters.used.insert(begun);
+        let first_cluster_from =
+            |at: u64| (at - data.start).div_ceil(self.cluster_bytes) + FIRST_CLUSTER;
+        for Range { start, end } in regions {
+            let clusters = first_cluster_from(start)..first_cluster_from(end);
+            listing.clusters.used.insert(clusters);
         }
         is_proven
     }
@@ -1165,12 +1158,12 @@ impl Fat {
         recorded: &[Range<u64>],
         clusters: &ClusterMap,
     ) -> Option<ContentLocation> {
-        let is_held = |run: &Range<u64>| {
+        let is_unclaimed = |run: &Range<u64>| {
             clusters.used.next_uncovered(run.start) >= run.end
                 && !clusters.owned.overlaps(run.clone())
         };
         let content = self.recorded_content(file, recorded);
-        let is_whole = content.is_complete() && recorded.iter().all(is_held);
+        let is_whole = content.is_complete() && recorded.iter().all(is_unclaimed);
         is_whole.then_some(ContentLocation {
             extents: content.extents,
             is_recorded: true,
@@ -1495,16 +1488,16 @@ fn long_name(before: &[RawEntry], entry: &RawEntry) -> Option<String> {
         .collect();
     let name = utf16le_name(&name, MAX_NAME_CHARS)?;
 
-    let first = entry[1..11]
+    let first_by_checksum = entry[1..11]
         .iter()
         .rev()
         .fold(checksum, |sum, byte| sum.wrapping_sub(*byte).rotate_left(1));
     let is_own = match name.chars().next() {
-        _ if entry[0] != DELETED_MARK => first == entry[0],
+        _ if entry[0] != DELETED_MARK => first_by_checksum == entry[0],
         Some(letter) if letter.is_ascii_alphanumeric() => {
-            char::from(first) == letter.to_ascii_uppercase()
+            char::from(first_by_checksum) == letter.to_ascii_uppercase()
         }
-        _ => first > b' ' && is_short_name_byte(first),
+        _ => first_by_checksum > b' ' && is_short_name_byte(first_by_checksum),
     };
     is_own.then_some(name)
 }
@@ -1515,9 +1508,12 @@ fn is_long_name_part(entry: &RawEntry) -> bool {
 
 fn skip_truncated_name(entries: &[RawEntry]) -> &[RawEntry] {
     let parts = entries.iter().take_while(|entry| is_long_name_part(entry));
-    let is_whole = entries.first().is_some_and(|last| match last[0] {
-        DELETED_MARK => matches!(last[30..], [0, 0] | [0xFF, 0xFF]),
-        number => number & 0x40 != 0,
+    let is_whole = entries.first().is_some_and(|last_part| {
+        let is_padded = matches!(last_part[30..], [0, 0] | [0xFF, 0xFF]);
+        match last_part[0] {
+            DELETED_MARK => is_padded,
+            number => number & LAST_NAME_PART_BIT != 0,
+        }
     });
     if is_whole {
         entries
@@ -1582,8 +1578,9 @@ fn is_fat_entry(entry: &RawEntry) -> bool {
     }
     let (first, attributes) = (entry[0], entry[11]);
     if attributes == ATTR_LONG_NAME {
-        let is_part = (1..=MAX_NAME_ENTRIES).contains(&usize::from(first & !0x40));
-        return entry[26..28] == [0; 2] && (is_part || first == DELETED_MARK);
+        let number = usize::from(first & !LAST_NAME_PART_BIT);
+        let is_numbered = (1..=MAX_NAME_ENTRIES).contains(&number);
+        return entry[26..28] == [0; 2] && (is_numbered || first == DELETED_MARK);
     }
     let is_time = |at: usize| {
         let time = u16_le(entry, at).unwrap_or(u16::MAX);
