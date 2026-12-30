@@ -1,11 +1,3 @@
-//! Argos on the command line: every capability the tool has, with no window
-//! needed for any of them (`A-CLI-FIRST`).
-//!
-//! This file defines the commands and joins each to what does its work:
-//! [`jobs`] reads media and copies pictures out of finished sessions, [`results`]
-//! puts what a session holds in order, [`serve`] talks to a window, and
-//! [`console`] is the only one that prints.
-
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
@@ -444,7 +436,6 @@ struct Filter {
 }
 
 impl Filter {
-    /// Whether `record` meets every condition.
     fn matches(&self, record: &ArtifactRecord) -> bool {
         let long_side = long_side(record);
         let is_large_enough = self
@@ -472,15 +463,8 @@ impl Filter {
     }
 }
 
-/// The part of a medium a job covers.
 type ByteBounds = (Bound<ByteOffset>, Bound<ByteOffset>);
 
-/// Parses `START..END`, where either end can be left out.
-///
-/// Underscores separate digits, because a person copies these from a report:
-/// `53_350_498_304` is where a photograph was found. Anything else is refused
-/// and never read generously, or the wrong part of a medium would be scanned
-/// and reported as the right one.
 fn parse_range(text: &str) -> anyhow::Result<ByteBounds> {
     let (start, end) = text
         .split_once("..")
@@ -507,10 +491,6 @@ fn parse_offset(text: &str) -> anyhow::Result<Option<ByteOffset>> {
     Ok(Some(ByteOffset::new(offset)))
 }
 
-/// Runs one scan, listening to the keys that pause and stop it.
-///
-/// `q` stops the search and lets the run write what it found; a second one,
-/// while it writes, stops that too.
 fn run_scan(request: ScanRequest) -> anyhow::Result<()> {
     let scan = Scan::open(request)?;
     console::opened(&scan);
@@ -527,16 +507,12 @@ fn run_scan(request: ScanRequest) -> anyhow::Result<()> {
 
     let finished = finished?;
     console::finished(&finished);
-    // After the account of what was written, never instead of it.
     finished
         .outcome
         .context("the scan failed; the manifest describes what reached the output directory")?;
     Ok(())
 }
 
-/// Locks `mutex` whatever happened to the thread that held it last. What this
-/// program protects with one is a line on a screen or the hour of a message,
-/// and a job goes on without either.
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

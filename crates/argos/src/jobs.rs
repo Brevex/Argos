@@ -1,41 +1,3 @@
-//! What this program does to a medium: scan it, and copy it.
-//!
-//! The terminal and `argos serve` run these same jobs, so a window cannot
-//! recover anything the command line does not (`A-CLI-FIRST`). Nothing here
-//! prints: under `serve` stdout is the protocol, and one stray byte on it ends
-//! the conversation.
-//!
-//! A job has two steps. *Opening* it refuses all that can be refused before
-//! the medium is read, above all an output that would land on the disk being
-//! read: `argos scan /dev/sda --out /mnt/sda2` would destroy the deleted data
-//! still to be found (`A-READ-ONLY`). *Running* it takes hours, and whoever
-//! runs it can stop it.
-//!
-//! Reading a raw device takes administrator rights, so whatever a job creates
-//! is the administrator's. It is given to the account that asked, and a
-//! destination that does not allow that is said out loud.
-//!
-//! The image of a medium as a file, and the map beside it that says what was read.
-//!
-//! A copy writes both, and the map is written so that GNU `ddrescue` can go on from it as well
-//! as this program. Whoever reads an image finds its map without being told of it: what the
-//! copy did not read is then damage, as it was on the medium, and not the zeros that hold its
-//! place.
-//!
-//! A copy of a disk runs as the administrator, in a folder that any program of the person who
-//! asked can write to. So a map is a new file each time, which takes the place of the one
-//! before, and an image that is there is only written to when it belongs to whom its map does.
-//!
-//! Reading a finished session back: which of its pictures come first, which did
-//! not come back, and copying the chosen ones out.
-//!
-//! An export is where recovered evidence leaves the tool, so it verifies
-//! instead of trusting: each picture is hashed again while it is copied, and
-//! one that no longer reproduces the digest the scan recorded is named and not
-//! exported (`A-PROVENANCE`). The names in a manifest are checked too. A
-//! manifest is a file anybody can edit, and one naming `../x` must not make an
-//! export write outside its destination.
-
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Display;
@@ -66,73 +28,39 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Filter, lock_ignoring_poison};
 
-/// Shortest time between two reports of how far a copy is. It can make thousands of reads a
-/// second, and each report costs a client a redraw.
 const MIN_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Time between two savings of the map of a copy. One that is cut off reads again what it read
-/// since the last. Each waits until the image is on the disk, so they are as far apart as the
-/// system lets data wait by itself.
 const MAP_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Shortest time between two progress lines of the log: short enough that a
-/// stalled stage shows as a gap, long enough that a day's run stays a page.
 const LOG_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How often a sector that cannot be read is tried again when nobody says otherwise.
-///
-/// It is what the manual of `ddrescue` proposes for a disk. Some sectors read after all, and
-/// what the tries cost comes when nothing else is left to read, so a person can end them.
 pub const DEFAULT_RETRIES: u32 = 3;
 
-/// How the file of a map begins, whoever wrote it. The second is what `ddrescue` wrote before
-/// version 1.20.
 const MAP_HEADINGS: [&str; 2] = ["# Mapfile.", "# Rescue Logfile."];
 
-/// What stands in front of the digest of an image in its map. To `ddrescue` it is a comment.
 const DIGEST_COMMENT: &str = "# SHA-256 of the image: ";
 
-/// Largest map that is read. One with as many runs as a map may have is smaller.
 const MAX_MAP_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Bytes read at once from an image to compute its digest.
 const DIGEST_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// Bytes copied per step while hashing.
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Fewest digits of a hash that name an artifact: short enough to type, and at
-/// 32 bits long enough that two artifacts of one session do not share them by
-/// accident. One that is shared is refused, never resolved.
 const MIN_HASH_PREFIX_LEN: usize = 8;
 
-/// A scan, or one more search of what an earlier scan left in pieces.
 #[derive(Debug)]
 pub struct ScanRequest {
-    /// Disk or image file to read.
     pub source: PathBuf,
-    /// The map of the copy that made the image, when it does not lie beside it.
     pub map: Option<PathBuf>,
-    /// Directory receiving the recovered files, the manifest and `scan.log`.
     pub out: PathBuf,
-    /// What the scan covers and how hard it looks.
     pub config: ScanConfig,
-    /// What an earlier scan recorded, to search again without sweeping the
-    /// medium: finding that is what a scan spends its hours on.
     pub resume_from: Option<Manifest>,
 }
 
-/// How long reassembly may search, from the seconds a person chose. Zero is no
-/// limit: the search ends when it runs out of candidates.
 pub fn reassembly_budget(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-/// The header of the photograph at `path`, for the data of those that lost their own.
-///
-/// # Errors
-///
-/// Fails when it does not read, or is not one that can lend its header.
 pub fn read_reference(path: &Path) -> anyhow::Result<HeaderDonor> {
     let photograph =
         fs::read(path).with_context(|| format!("cannot read the reference {}", path.display()))?;
@@ -145,15 +73,10 @@ pub fn read_reference(path: &Path) -> anyhow::Result<HeaderDonor> {
     })
 }
 
-/// A scan with everything it needs in hand.
 pub struct Scan {
-    /// What pauses and stops the scan from another thread while it runs.
     pub session: ScanSession,
-    /// One line naming the medium, as the manifest records it.
     pub description: String,
-    /// Threads the scan will use.
     pub workers: NonZeroUsize,
-    /// What to know about the medium before trusting the result.
     pub warnings: Vec<String>,
     medium: Medium<Source>,
     store: Store,
@@ -161,24 +84,13 @@ pub struct Scan {
     resume_from: Option<Manifest>,
 }
 
-/// What became of a scan.
 #[derive(Debug)]
 pub struct FinishedScan {
-    /// What it found, or what ended it.
     pub outcome: Result<ScanReport, ScanError>,
-    /// The manifest, which describes what reached the output directory either
-    /// way.
     pub manifest_path: PathBuf,
 }
 
 impl Scan {
-    /// Opens the medium and prepares the output directory.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the output could land on the medium or on the results of an
-    /// earlier run, when the medium cannot be used, or when the output directory
-    /// cannot be written.
     pub fn open(request: ScanRequest) -> anyhow::Result<Self> {
         let ScanRequest {
             source,
@@ -201,7 +113,6 @@ impl Scan {
         }
         let medium = Medium::new(views, len).context("cannot read the source")?;
         let mut folder = Folder::create(&out, invoking_user())?;
-        // The first file in it, which shows whether the person can have them.
         let log = ScanLog::create(&mut folder)?;
         if let Some(refusal) = folder.refusal() {
             warnings.insert(0, ownership_warning(&out, refusal));
@@ -219,14 +130,6 @@ impl Scan {
         })
     }
 
-    /// Runs the scan and writes its manifest, whatever became of it: files
-    /// nothing describes are bytes nobody can attribute to a sector
-    /// (`A-PROVENANCE`).
-    ///
-    /// # Errors
-    ///
-    /// Fails when the manifest cannot be written. What ended a scan that
-    /// failed on the way is in [`FinishedScan`], beside the manifest it left.
     pub fn run(self, progress: &dyn ProgressSink) -> anyhow::Result<FinishedScan> {
         let Self {
             session,
@@ -257,11 +160,6 @@ impl Scan {
     }
 }
 
-/// Writes the manifest, as a stage of its own.
-///
-/// On a whole disk this takes the last minute of a run that has already said
-/// it stored everything, and one that goes quiet there looks like one that has
-/// stopped. It is a single step because nothing inside it can be counted.
 fn write_manifest(
     store: Store,
     report: Option<&ScanReport>,
@@ -284,18 +182,9 @@ fn write_manifest(
     Ok(written)
 }
 
-/// A run's own account, `scan.log`, beside what it recovers.
-///
-/// A scan of a large medium runs for hours in stages nobody can see into, and
-/// one started from a window has no terminal. The log says what the run did and
-/// when: stages, counts and ceilings, never a recovered byte, a recovered name
-/// or a path from the medium (`A-NO-CONTENT-IN-LOGS`). Each line goes to the
-/// file as it is written, so it can be read while the run goes on and after one
-/// that had to be killed.
 struct ScanLog {
     file: File,
     started_at: Instant,
-    /// When the last progress line was written, so they can be spaced.
     last_progress: Mutex<Option<Instant>>,
 }
 
@@ -310,11 +199,8 @@ impl ScanLog {
         Ok(log)
     }
 
-    /// Writes one line, stamped with how long the run has been going. Whole and
-    /// at once, so that two threads cannot mix theirs.
     fn write_line(&self, text: impl Display) {
         let elapsed = self.started_at.elapsed().as_secs_f64();
-        // A log that cannot be written is no reason to end the run it is of.
         let _ = (&self.file).write_all(format!("[{elapsed:9.3}s] {text}\n").as_bytes());
     }
 
@@ -322,8 +208,6 @@ impl ScanLog {
         self.write_line(format_args!("{label:<15}{text}"));
     }
 
-    /// Records an event: every stage as it begins and ends, and how far it is
-    /// every few seconds.
     fn record_event(&self, event: ScanEvent) {
         match event {
             ScanEvent::StageStarted { stage, unit, total } => {
@@ -347,14 +231,10 @@ impl ScanLog {
                 self.write_line(format_args!("{stage} ended, {findings} findings"));
             }
             ScanEvent::StateChanged { state } => self.write_line(format_args!("state {state}")),
-            // One per region and per artifact. The summary counts them: with a
-            // line each, a failing disk would write a log longer than what was
-            // recovered from it.
             ScanEvent::RegionUnreadable { .. } | ScanEvent::ArtifactStored { .. } => {}
         }
     }
 
-    /// Records the final counts, every ceiling the run hit among them.
     fn record_summary(&self, report: &ScanReport) {
         let coverage = &report.coverage;
         self.write_field("state", report.state);
@@ -402,8 +282,6 @@ impl ScanLog {
         self.write_line("scan ended");
     }
 
-    /// Records what the search for pieces cost. A run that spent two days on it
-    /// should not leave a log that only says how many attempts there were.
     fn record_reassembly(&self, coverage: &Coverage) {
         const MIB: u64 = 1024 * 1024;
         let cost = coverage.reassembly_cost;
@@ -428,9 +306,6 @@ impl ScanLog {
         );
     }
 
-    /// Records whether the metadata of an earlier format could be read at all: a
-    /// residual anchor is its trace, and an unattributed region is a run list
-    /// without the geometry it is counted in.
     fn record_file_systems(&self, volumes: &[Volume], coverage: &Coverage) {
         let census = coverage.residue_census;
         self.write_field(
@@ -477,7 +352,6 @@ impl ScanLog {
     }
 }
 
-/// Sends a run's events to its log on their way to whoever watches it.
 struct LoggingSink<'a> {
     inner: &'a dyn ProgressSink,
     log: &'a ScanLog,
@@ -490,32 +364,20 @@ impl ProgressSink for LoggingSink<'_> {
     }
 }
 
-/// A copy of a medium into a raw image, which goes on where an earlier one ended.
-///
-/// An image can be copied as well. What the copy that made it did not read is missing from the
-/// new one too.
 pub struct Acquisition {
-    /// Sectors the medium holds.
     pub sectors: u64,
-    /// How many of them an earlier copy has read.
     pub already_copied: u64,
-    /// What to know about the medium before trusting the copy.
     pub warnings: Vec<String>,
     sector_bytes: u64,
     passes: CopyPasses,
     image: DiskImage,
     map_writer: MapWriter,
-    /// The digest of the image as it is, when that is known.
     digest: Option<Digest>,
     save_interval: Duration,
 }
 
-/// How far a part of a copy is, in sectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcquisitionProgress {
-    /// `sweep` for the first pass, over the whole medium. `refine` for those over what it left
-    /// behind, `retry` for each one more over the bad sectors, and `checksum` for the digest of
-    /// the image.
     pub phase: &'static str,
     pub done: u64,
     pub total: u64,
@@ -532,35 +394,26 @@ impl From<CopyProgress> for AcquisitionProgress {
     }
 }
 
-/// What a copy has of its medium when it ends.
 pub struct FinishedAcquisition {
-    /// What was read and what was not.
     pub map: CopyMap,
-    /// Where that is kept, beside the image.
     pub map_path: PathBuf,
-    /// The SHA-256 of the image. There is none while something is left to read, and when nobody
-    /// waited for it.
     pub digest: Option<Digest>,
     sector_bytes: u64,
 }
 
 impl FinishedAcquisition {
-    /// Sectors of the medium.
     pub fn sectors(&self) -> u64 {
         self.map.size() / self.sector_bytes
     }
 
-    /// Those that were read, now or by an earlier copy.
     pub fn recovered(&self) -> u64 {
         self.map.bytes_in(RegionState::Read) / self.sector_bytes
     }
 
-    /// Those that nobody tried by themselves. They say nothing against the medium.
     pub fn not_attempted(&self) -> u64 {
         self.map.unresolved_bytes() / self.sector_bytes
     }
 
-    /// Those that failed by themselves, in runs.
     pub fn unreadable(&self) -> impl Iterator<Item = SectorRange> {
         self.map
             .runs()
@@ -572,7 +425,6 @@ impl FinishedAcquisition {
     }
 }
 
-/// Why a copy no longer reads its medium.
 enum CopyEnd {
     Complete,
     Stopped,
@@ -580,18 +432,8 @@ enum CopyEnd {
 }
 
 impl Acquisition {
-    /// Opens `source`, and the image at `to`: a new one, or one that a copy of the same medium
-    /// left there. A sector that cannot be read will be tried `retries` times more.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the image could land on the medium, when `to` is not a place for an ordinary
-    /// file or holds anything but a copy of this medium with its map, and when either cannot be
-    /// opened.
     pub fn open(source: &Path, to: &Path, retries: u32) -> anyhow::Result<Self> {
         refuse_writing_onto_source(source, to)?;
-        // Before the image is created, or a medium that does not open would
-        // leave an empty one in the way of the next try.
         let input = Input::resolve(source, None)?;
         let medium = input.open()?;
         let mut warnings = medium_warnings(&input, &medium);
@@ -612,7 +454,6 @@ impl Acquisition {
         let map_writer = image.map_writer()?;
         if let Err(error) = map_writer.write(passes.map(), None) {
             if is_new {
-                // It was created a moment ago, and would be in the way of the next try.
                 let _ = fs::remove_file(&image.path);
             }
             return Err(error)
@@ -631,15 +472,6 @@ impl Acquisition {
         })
     }
 
-    /// Copies the medium. `progress` hears how each part advances, and `cancelled` is asked
-    /// before every read.
-    ///
-    /// What was read stays in the image, whatever ends the copy, and its map says what that is.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the image or its map cannot be written, and when the medium no longer
-    /// answers.
     pub fn run(
         mut self,
         report: impl FnMut(AcquisitionProgress),
@@ -649,7 +481,6 @@ impl Acquisition {
         let read_before = self.passes.map().bytes_in(RegionState::Read);
         let ended = self.read_remaining(&mut report, cancelled);
 
-        // Whatever ended it, what it has is kept.
         let map = self.passes.map().clone();
         let has_read_more = map.bytes_in(RegionState::Read) != read_before;
         let mut digest = self.digest.filter(|_| !has_read_more);
@@ -680,11 +511,6 @@ impl Acquisition {
         })
     }
 
-    /// Reads what is left to read into the image, and keeps the map of it now and then.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the image or its map cannot be written.
     fn read_remaining(
         &mut self,
         report: &mut dyn FnMut(AcquisitionProgress),
@@ -693,9 +519,6 @@ impl Acquisition {
         let (passes, image) = (&mut self.passes, &mut self.image);
         let (map_writer, save_interval) = (&self.map_writer, self.save_interval);
         thread::scope(|scope| {
-            // The image has to reach the disk before its map, which can take as long as to
-            // fill it did, and the medium is read meanwhile. A map that is due before that is
-            // done is left out.
             let (map_sender, maps) = mpsc::sync_channel::<CopyMap>(0);
             let saving =
                 scope.spawn(move || maps.iter().try_for_each(|map| map_writer.write(&map, None)));
@@ -714,7 +537,6 @@ impl Acquisition {
                     image.extend_to(0)?;
                     let sent = map_sender.try_send(passes.map().clone());
                     if matches!(sent, Err(TrySendError::Disconnected(_))) {
-                        // It failed to write one, and says below why.
                         break CopyEnd::Stopped;
                     }
                 }
@@ -725,15 +547,12 @@ impl Acquisition {
         })
     }
 
-    /// Keeps `map`, and an image that is as long as what it says.
     fn save(&mut self, map: &CopyMap, digest: Option<Digest>) -> io::Result<()> {
-        // The image of a medium that was gone over is as long, whatever that ends with.
         let is_over = map.unresolved_bytes() == 0;
         self.image.extend_to(if is_over { map.size() } else { 0 })?;
         self.map_writer.write(map, digest)
     }
 
-    /// The digest of the whole image, kept in its map. `None` when that was cancelled.
     fn hash_image(
         &mut self,
         map: &CopyMap,
@@ -763,11 +582,6 @@ impl Acquisition {
     }
 }
 
-/// The passes over what `kept` says that the copy in `image` did not read of `medium`.
-///
-/// # Errors
-///
-/// Fails when that is not the map of this image, or not the image of this medium.
 fn resume_copy(
     medium: Source,
     earlier: MapFile,
@@ -805,8 +619,6 @@ fn resume_copy(
     Ok(passes)
 }
 
-/// Passes on what `report` is to hear, but no more often than anybody can look at, and the end
-/// of each phase always.
 fn limit_rate(mut report: impl FnMut(AcquisitionProgress)) -> impl FnMut(AcquisitionProgress) {
     let mut last_report: Option<Instant> = None;
     move |progress| {
@@ -818,18 +630,12 @@ fn limit_rate(mut report: impl FnMut(AcquisitionProgress)) -> impl FnMut(Acquisi
     }
 }
 
-/// What a job reads: a disk, or an image with the map of the copy that made it.
 struct Input {
     path: PathBuf,
     map: Option<MapFile>,
 }
 
 impl Input {
-    /// The medium at `path`, with the map at `map` or else the one beside it.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a disk is given a map, and when a map cannot be read or is none.
     fn resolve(path: &Path, map: Option<&Path>) -> anyhow::Result<Self> {
         let is_disk = disks::is_device(path);
         let map = match map {
@@ -849,7 +655,6 @@ impl Input {
         })
     }
 
-    /// Opens it, once for every thread that is to read it.
     fn open(&self) -> anyhow::Result<Source> {
         let Some(MapFile { path, map, .. }) = &self.map else {
             return Ok(Source::open(&self.path)?);
@@ -863,20 +668,14 @@ impl Input {
     }
 }
 
-/// The map of a copy, and the file it was read from.
 struct MapFile {
     path: PathBuf,
     map: CopyMap,
-    /// The digest of the image, when the copy was over and somebody waited for it.
     digest: Option<Digest>,
     file: File,
 }
 
 impl MapFile {
-    /// The map of `image`, if it lies beside it.
-    ///
-    /// A copy calls it `<image>.map`, and the manual of `ddrescue` calls the one of `hd.img`
-    /// `hd.map`. A file of either name that does not begin as a map does is something else.
     fn find_beside(image: &Path) -> anyhow::Result<Option<Self>> {
         for path in [default_map_path(image), image.with_extension("map")] {
             if path.is_file() && begins_as_map(&path)? {
@@ -886,7 +685,6 @@ impl MapFile {
         Ok(None)
     }
 
-    /// The map in the file at `path`.
     fn read(path: &Path) -> anyhow::Result<Self> {
         let read_failure = || format!("cannot read {}", path.display());
         let file = File::open(path).with_context(read_failure)?;
@@ -900,7 +698,6 @@ impl MapFile {
             "{} is too large to be the map of a copy",
             path.display()
         );
-        // The comments can hold the name of a file, in any encoding.
         let text = String::from_utf8_lossy(&bytes);
         let map = text
             .parse()
@@ -918,7 +715,6 @@ impl MapFile {
     }
 }
 
-/// Whether the file at `path` begins as the map of a copy does.
 fn begins_as_map(path: &Path) -> anyhow::Result<bool> {
     let longest_heading = MAP_HEADINGS.map(str::len).into_iter().max().unwrap_or(0);
     let mut beginning = Vec::new();
@@ -931,7 +727,6 @@ fn begins_as_map(path: &Path) -> anyhow::Result<bool> {
         .any(|heading| beginning.starts_with(heading.as_bytes())))
 }
 
-/// Where a copy keeps the map of `image`.
 fn default_map_path(image: &Path) -> PathBuf {
     with_suffix(image, ".map")
 }
@@ -942,8 +737,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// The file that `path` leads to when it is a link. The map of an image lies beside that file,
-/// which can be on another disk than the link.
 fn resolve_link(path: &Path) -> PathBuf {
     if path.is_symlink()
         && let Ok(target) = fs::canonicalize(path)
@@ -953,29 +746,19 @@ fn resolve_link(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// The image that a copy writes, and the file that keeps its map.
 struct DiskImage {
     path: PathBuf,
     map_path: PathBuf,
     file: File,
     owner: Option<Owner>,
-    /// Where the next write goes.
     position: u64,
-    /// Where the file ends, and where what was written does. What lies between is zeros.
     file_len: u64,
     content_len: u64,
-    /// The digest of the first bytes, as far as they came one behind the other.
     hasher: Sha256,
     hashed_len: u64,
 }
 
 impl DiskImage {
-    /// Creates the image at `path`, or opens the one that a copy left there with its map.
-    ///
-    /// # Errors
-    ///
-    /// Fails when an image is there without a map or a map without an image, when anything
-    /// else is in the place of either, and when the image cannot be written.
     fn open(path: &Path) -> anyhow::Result<(Self, Option<MapFile>)> {
         if fs::metadata(path).is_ok_and(|found| !found.is_file()) {
             bail!(
@@ -1007,13 +790,11 @@ impl DiskImage {
         Ok((image, earlier))
     }
 
-    /// Gives the image to the account that asked, if there is one.
     fn transfer_ownership(&self) -> io::Result<()> {
         self.owner
             .map_or(Ok(()), |owner| owner.take_ownership(&self.file))
     }
 
-    /// What keeps the map of the image from another thread, while the image is written.
     fn map_writer(&self) -> io::Result<MapWriter> {
         Ok(MapWriter {
             image_file: self.file.try_clone()?,
@@ -1022,7 +803,6 @@ impl DiskImage {
         })
     }
 
-    /// Makes the file as long as what was written, which can end in zeros, and at least `size`.
     fn extend_to(&mut self, min_len: u64) -> io::Result<()> {
         self.content_len = self.content_len.max(min_len);
         if self.file_len < self.content_len {
@@ -1032,8 +812,6 @@ impl DiskImage {
         Ok(())
     }
 
-    /// The SHA-256 of the whole image, reading back what did not come in order. `advance` hears
-    /// how many bytes it covers by then, and says whether to go on. `None` when it says no.
     fn compute_digest(
         &mut self,
         mut may_continue: impl FnMut(u64) -> bool,
@@ -1054,8 +832,6 @@ impl DiskImage {
     }
 }
 
-/// Zeros behind the end of the file are not written: it is made longer when it is of use, and
-/// takes no more room than the medium has content.
 impl Write for DiskImage {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let end = self.position + buf.len() as u64;
@@ -1090,14 +866,12 @@ impl Seek for DiskImage {
     }
 }
 
-/// Creates the image at `path`, whose map will be at `map`.
 fn create_image(path: &Path, map_path: &Path) -> anyhow::Result<File> {
     ensure!(
         fs::symlink_metadata(map_path).is_err(),
         "refusing to write the map of the copy over {}, which is something else",
         map_path.display()
     );
-    // Never over an earlier image, which may be the only copy of a medium that no longer reads.
     File::create_new(path).with_context(|| {
         format!(
             "cannot create the image {} (it must not already exist, unless a copy left it there \
@@ -1108,7 +882,6 @@ fn create_image(path: &Path, map_path: &Path) -> anyhow::Result<File> {
     })
 }
 
-/// Opens the image that a copy left at `path` with the map `kept`.
 fn reopen_image(path: &Path, map: &MapFile) -> anyhow::Result<File> {
     let file = File::options()
         .read(true)
@@ -1122,8 +895,6 @@ fn reopen_image(path: &Path, map: &MapFile) -> anyhow::Result<File> {
                 path.display()
             )
         })?;
-    // Any program of whoever asked can leave a link here that leads to a file of the
-    // administrator, and a map that would have it written over.
     ensure!(
         have_same_owner(&file, &map.file)?,
         "refusing to go on with {}: it belongs to another account than its map {}",
@@ -1133,14 +904,12 @@ fn reopen_image(path: &Path, map: &MapFile) -> anyhow::Result<File> {
     Ok(file)
 }
 
-/// Whether two files belong to the same account.
 fn have_same_owner(one: &File, other: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
         Ok(one.metadata()?.uid() == other.metadata()?.uid())
     }
-    // Windows has no way for one account to become another that a link here could abuse.
     #[cfg(not(unix))]
     {
         let _ = (one, other);
@@ -1148,7 +917,6 @@ fn have_same_owner(one: &File, other: &File) -> io::Result<bool> {
     }
 }
 
-/// Writes the map of an image that is being written.
 struct MapWriter {
     image_file: File,
     map_path: PathBuf,
@@ -1156,14 +924,9 @@ struct MapWriter {
 }
 
 impl MapWriter {
-    /// Keeps `map`, and the `digest` of the image if it is known.
-    ///
-    /// What the map has as read is on the disk before the map is, so that one that is found
-    /// after a power cut says nothing that is not true of its image.
     fn write(&self, map: &CopyMap, digest: Option<Digest>) -> io::Result<()> {
         self.image_file.sync_data()?;
         let part = with_suffix(&self.map_path, ".part");
-        // What has this name was left by a copy that was killed, or it is a link.
         if let Err(error) = fs::remove_file(&part)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -1171,7 +934,6 @@ impl MapWriter {
         }
         let mut file = File::create_new(&part)?;
         if let Some(owner) = self.owner {
-            // A destination without owners refused it for the image too, and that was said.
             let _ = owner.take_ownership(&file);
         }
         let heading = MAP_HEADINGS[0];
@@ -1184,30 +946,15 @@ impl MapWriter {
     }
 }
 
-/// What an export copied, and what it did not.
 #[derive(Clone, Debug, Default)]
 pub struct ExportReport {
-    /// Artifacts copied and verified.
     pub copied: usize,
-    /// Previews copied beside them.
     pub previews: usize,
-    /// Artifacts the scan recorded and was told not to write. Their bytes are
-    /// still on the medium, where the manifest says.
     pub omitted: usize,
-    /// Artifacts whose file is not in the session directory.
     pub missing: Vec<String>,
-    /// Artifacts whose bytes no longer reproduce the recorded digest.
     pub tampered: Vec<String>,
 }
 
-/// Copies the artifacts `filter` chooses from the session in `from` into `to`,
-/// with a manifest of exactly what landed there.
-///
-/// # Errors
-///
-/// Fails when the manifest cannot be read or names a file outside the session,
-/// when a hash names no artifact or several, or when the destination cannot be
-/// written or holds results already, those of this session among them.
 pub fn export(
     session: &Path,
     to: &Path,
@@ -1217,7 +964,6 @@ pub fn export(
     refuse_writing_onto_results(to)?;
     let manifest = read_manifest(session)?;
     let selected = select_artifacts(&manifest, hashes, filter)?;
-    // Before the first copy, so that a refused export leaves nothing behind.
     refuse_names_outside_session(session, &selected)?;
 
     let mut folder = Folder::create(to, invoking_user())?;
@@ -1229,11 +975,6 @@ pub fn export(
         }
     }
 
-    // What describes the run stays true of a part of it: whoever reads the
-    // export still has to know that the scan left eleven thousand artifacts
-    // under its floor, and what volumes it found (`A-CONFIDENCE-HONEST`).
-    // Fragmentation points and leftovers are places on the medium, and of a lost
-    // file nothing is here, so all of these stay with the session.
     Manifest {
         fragmentation: Vec::new(),
         leftovers: None,
@@ -1245,8 +986,6 @@ pub fn export(
     Ok(report)
 }
 
-/// Copies one artifact and its preview, and says whether the artifact arrived as
-/// the scan recorded it.
 fn export_artifact(
     session: &Path,
     record: &ArtifactRecord,
@@ -1266,13 +1005,10 @@ fn export_artifact(
         .write_file(name, |copy| copy_and_hash(&stored, copy))
         .with_context(|| format!("cannot copy {}", stored.display()))?;
     if digest != record.sha256 {
-        // Left there, it would be a file the manifest does not describe.
         folder.remove_file(name);
         report.tampered.push(name.clone());
         return Ok(false);
     }
-    // A preview can be made again from the artifact, which is what has to
-    // arrive.
     if let Some(path) = &record.preview
         && let Some(name) = preview_file_name(path)
         && let Ok(mut previews) = folder.subfolder(PREVIEW_DIR)
@@ -1302,8 +1038,6 @@ fn refuse_names_outside_session(session: &Path, records: &[&ArtifactRecord]) -> 
     Ok(())
 }
 
-/// The artifacts that `filter` admits and that have one of `hashes`, when any is
-/// given, in the order of the manifest.
 fn select_artifacts<'a>(
     manifest: &'a Manifest,
     hashes: &[String],
@@ -1341,19 +1075,15 @@ fn select_artifacts<'a>(
         .collect())
 }
 
-/// Whether `name` is the name of a file and not the way to one.
 fn is_file_name(name: &str) -> bool {
     Path::new(name).file_name() == Some(OsStr::new(name))
 }
 
-/// What the preview at `path` is called, when it is where a scan puts one.
 fn preview_file_name(path: &str) -> Option<&str> {
     let name = path.strip_prefix(PREVIEW_DIR)?.strip_prefix('/')?;
     is_file_name(name).then_some(name)
 }
 
-/// Copies the file at `from` into `to`, and returns the SHA-256 of what was
-/// copied.
 fn copy_and_hash(from: &Path, to: &mut File) -> io::Result<Digest> {
     let mut from = File::open(from)?;
     let mut hasher = Sha256::new();
@@ -1368,18 +1098,11 @@ fn copy_and_hash(from: &Path, to: &mut File) -> io::Result<Digest> {
     }
 }
 
-/// Reads the manifest of the session in `dir`.
 pub fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
     Manifest::read(dir)
         .with_context(|| format!("cannot read the session manifest in {}", dir.display()))
 }
 
-/// The standing of `record`: the one the scan recorded, or the one its other
-/// fields imply.
-///
-/// A session written before standings existed carries none, and the four facts
-/// one is made of are beside it in the manifest. So an older session sorts and
-/// filters as a new one does, without reading the medium again.
 pub fn standing_of(record: &ArtifactRecord) -> Standing {
     record.standing.unwrap_or_else(|| {
         triage::standing(&Evidence {
@@ -1394,7 +1117,6 @@ pub fn standing_of(record: &ArtifactRecord) -> Standing {
     })
 }
 
-/// Long side of a picture, zero when nothing said what it was.
 pub fn long_side(record: &ArtifactRecord) -> u32 {
     [
         record.width,
@@ -1408,7 +1130,6 @@ pub fn long_side(record: &ArtifactRecord) -> u32 {
     .unwrap_or(0)
 }
 
-/// How many of `volumes` a format came after.
 pub fn count_residual(volumes: &[Volume]) -> usize {
     volumes
         .iter()
@@ -1416,11 +1137,6 @@ pub fn count_residual(volumes: &[Volume]) -> usize {
         .count()
 }
 
-/// Refuses an output location that could write onto the source.
-///
-/// The output may not contain the source. When the source is a disk, it may
-/// not be on the same one either, nor on one the system cannot name: that one
-/// might be the disk being read.
 fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
     let is_device = disks::is_device(source);
     let resolved_out = disks::resolve(out)
@@ -1432,15 +1148,12 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
             source.display()
         ),
         Ok(_) => {}
-        // Windows names its disks outside the file tree, where nothing can
-        // resolve them and no directory can contain them.
         Err(_) if is_device => {}
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("cannot resolve source path {}", source.display()));
         }
     }
-    // An image is just a file, and the check above covers it.
     if !is_device {
         return Ok(());
     }
@@ -1454,9 +1167,6 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
             disk.display(),
             source.display()
         ),
-        // Windows does not say which volume a shadow copy was taken from, and
-        // it keeps the copy intact through writes to that volume. The job warns
-        // about the room those take instead.
         Overlap::Unknown if disks::is_shadow_copy(source) => Ok(()),
         Overlap::Unknown => bail!(
             "refusing to write output to {}: the system does not say which disk it is on, and \
@@ -1468,12 +1178,6 @@ fn refuse_writing_onto_source(source: &Path, out: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Refuses a folder that holds what an earlier run recovered.
-///
-/// The files of every run have the same names, so this one would write over
-/// them. They may be the only copies left of what a medium held when it still
-/// read, and those that were not replaced would stay there with no manifest to
-/// say where they came from (`A-PROVENANCE`).
 fn refuse_writing_onto_results(out: &Path) -> anyhow::Result<()> {
     let has_results =
         store::holds_results(out).with_context(|| format!("cannot read {}", out.display()))?;
@@ -1486,12 +1190,8 @@ fn refuse_writing_onto_results(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The account this process works for, when it was given administrator rights
-/// on somebody's behalf. Without a trace of one there is nobody to give
-/// anything to.
 fn invoking_user() -> Option<Owner> {
     let id = |name| std::env::var(name).ok()?.parse().ok();
-    // The window says both, `sudo` publishes both, and `pkexec` only the user.
     [
         ("ARGOS_INVOKER_UID", "ARGOS_INVOKER_GID"),
         ("SUDO_UID", "SUDO_GID"),
@@ -1501,8 +1201,6 @@ fn invoking_user() -> Option<Owner> {
     .or_else(|| Some(Owner::new(id("PKEXEC_UID")?, None)))
 }
 
-/// Said before a job runs: whoever learns it at the end of four hours learns it
-/// too late to choose another destination.
 fn ownership_warning(path: &Path, refusal: &io::Error) -> String {
     format!(
         "what is written will belong to the administrator account rather than to you, because the \
@@ -1512,7 +1210,6 @@ fn ownership_warning(path: &Path, refusal: &io::Error) -> String {
     )
 }
 
-/// One line naming a medium, for the manifest and whoever asked for the job.
 fn describe_medium(input: &Input, medium: &Source) -> String {
     let kind = if medium.class() == DeviceClass::ImageFile {
         "image file"
@@ -1533,8 +1230,6 @@ fn describe_medium(input: &Input, medium: &Source) -> String {
     )
 }
 
-/// What to know about a medium before trusting what is read from it: what may
-/// be gone already, what can change meanwhile, and what is not on it.
 fn medium_warnings(input: &Input, medium: &Source) -> Vec<String> {
     let mut warnings = Vec::new();
     if !medium.expects_deleted_content() {
@@ -1564,7 +1259,6 @@ fn medium_warnings(input: &Input, medium: &Source) -> Vec<String> {
                 .to_owned(),
         );
     }
-    // A name under `/dev/disk` is a link to the node.
     let node = disks::resolve(path).unwrap_or_else(|_unresolvable| path.clone());
     if disks::node_kind(&node) == Some(NodeKind::Partition) {
         warnings.push(
@@ -1578,7 +1272,6 @@ fn medium_warnings(input: &Input, medium: &Source) -> Vec<String> {
     warnings
 }
 
-/// What it means for the image of a medium that its `map` has not all of it as read.
 fn incomplete_image_warning(map: &CopyMap) -> Option<String> {
     let missing = map.size() - map.bytes_in(RegionState::Read);
     if missing == 0 {
@@ -1594,7 +1287,6 @@ fn incomplete_image_warning(map: &CopyMap) -> Option<String> {
     ))
 }
 
-/// What it means for a medium to be mounted in all of `mounts`.
 fn mount_warning(mounts: &[MountPoint]) -> Option<String> {
     let names: Vec<String> = mounts.iter().map(ToString::to_string).collect();
     let names = names.join(", ");
@@ -1629,14 +1321,10 @@ mod tests {
         Acquisition, AcquisitionProgress, FinishedAcquisition, Input, MapFile, mount_warning,
     };
 
-    /// Sector size every fixture here is sized in multiples of.
     const SECTOR: usize = 512;
 
-    /// Sectors the fixture medium holds: eight steps of a copy.
     const SECTORS: u64 = 16_384;
 
-    /// A medium whose every sector is distinguishable from every other near it, so a copy that
-    /// reorders or drops one cannot compare equal. It ends in zeros, as most disks do.
     fn medium() -> Vec<u8> {
         let mark = |sector| u8::try_from(sector % 251).expect("the modulus fits a byte");
         let mut bytes: Vec<u8> = (0..SECTORS)
@@ -1647,7 +1335,6 @@ mod tests {
         bytes
     }
 
-    /// A folder with the image of a medium, `source.img`, and room for `copy.img`.
     fn planted(medium: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
         let paths = ["source.img", "copy.img"].map(|name| dir.path().join(name));
@@ -1656,7 +1343,6 @@ mod tests {
         (dir, source, to)
     }
 
-    /// Copies all of `source`, and hears how.
     fn copy(source: &Path, to: &Path) -> (FinishedAcquisition, Vec<AcquisitionProgress>) {
         let mut heard = Vec::new();
         let copy = Acquisition::open(source, to, 1).expect("open both");
@@ -1668,7 +1354,6 @@ mod tests {
         Digest::new(Sha256::digest(bytes).into())
     }
 
-    /// The map that lies beside `image`.
     fn map_of(image: &Path) -> MapFile {
         let map = MapFile::find_beside(image).expect("it reads");
         map.expect("a copy leaves a map")
@@ -1710,7 +1395,6 @@ mod tests {
     fn what_a_medium_refuses_is_zeros_in_its_copy_and_named_in_its_map() {
         let mut bytes = medium();
         let (_dir, source, to) = planted(&bytes);
-        // The image of a medium of which another copy did not get two runs refuses them too.
         let holes = "0 + 1\n 0 0x100000 +\n 0x100000 0x600 -\n 0x100600 0x3FFA00 +\n \
                      0x500000 0x300000 ?";
         let text = format!("# Mapfile. Created by GNU ddrescue version 1.30\n{holes}");
@@ -1730,7 +1414,6 @@ mod tests {
             "only what was read, and in its place"
         );
         assert_eq!(copied.digest, Some(sha256(&bytes)));
-        // Everything was tried once more, and what did not come in order was read back.
         for part in ["sweep", "refine", "retry", "checksum"] {
             let ended = |advance: &&AcquisitionProgress| {
                 advance.phase == part && advance.done == advance.total
@@ -1775,7 +1458,6 @@ mod tests {
         copy_of.save_interval = Duration::ZERO;
         let seen = Cell::new(0);
         let look = || {
-            // What a power cut at this moment would leave.
             let MapFile { map, digest, .. } = map_of(&to);
             assert_eq!(digest, None);
             let held = fs::read(&to).expect("the image");
@@ -1788,7 +1470,6 @@ mod tests {
                 );
             }
             seen.set(seen.get().max(map.bytes_in(RegionState::Read)));
-            // Time for the other thread to write the next one.
             thread::sleep(Duration::from_millis(20));
             false
         };
@@ -1808,20 +1489,17 @@ mod tests {
         };
         let map_path = dir.path().join("copy.img.map");
 
-        // The earlier image may be the only copy of a medium that no longer reads.
         fs::write(&to, b"an earlier acquisition").expect("write an image");
         assert!(
             refusal().contains("must not already exist"),
             "{}",
             refusal()
         );
-        // A map says that it goes on, and has more as read than there is.
         let whole = format!("# Mapfile.\n 0 + 1\n 0 {} +\n", bytes.len());
         fs::write(&map_path, &whole).expect("write a map");
         assert!(refusal().contains("ends before"), "{}", refusal());
         assert_eq!(fs::read(&to).expect("the image"), b"an earlier acquisition");
 
-        // The image of another medium of the same size.
         let other: Vec<u8> = bytes.iter().map(|byte| byte ^ 0x5A).collect();
         fs::write(&to, &other).expect("write an image");
         assert!(refusal().contains("another one"), "{}", refusal());
@@ -1831,7 +1509,6 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&map_path).expect("the map"), whole);
 
-        // The map of a copy that is gone, and something that has only the name of a map.
         fs::remove_file(&to).expect("remove the image");
         assert!(refusal().contains("cannot be opened"), "{}", refusal());
         fs::write(&map_path, "a chart of the sea").expect("write a file");
@@ -1875,18 +1552,14 @@ mod tests {
         write("hd.img.map", &MAP.replace("Mapfile", "Rescue Logfile"));
         assert_eq!(found(), Some(at("hd.img.map")));
 
-        // One that begins as a map and does not go on as one is not passed over in silence, or
-        // the zeros of the image would pass for data.
         write(
             "hd.img.map",
             "# Mapfile. Created by GNU ddrescue version 1.30\n0 + 1\n0 5",
         );
         assert!(MapFile::find_beside(&at("hd.img")).is_err());
         assert!(Input::resolve(&at("hd.img"), None).is_err());
-        // Any file can be named, however it begins.
         write("saved", "0 + 1\n0 512 +\n");
         Input::resolve(&at("hd.img"), Some(&at("saved"))).expect("a map with another beginning");
-        // To a disk a map says nothing. Its name is enough to refuse it.
         let disk = Path::new(r"\\.\PhysicalDrive0");
         assert!(Input::resolve(disk, Some(&at("saved"))).is_err());
     }
