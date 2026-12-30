@@ -16,7 +16,7 @@
 //! One thread reads because a disk that has to seek between several is slower
 //! than any processor here.
 
-use std::cmp::Reverse;
+use std::cmp::{self, Reverse};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -515,180 +515,156 @@ impl<'a> Counter<'a> {
     }
 }
 
-/// Drops what cannot be reported and orders the rest.
+/// Drops what cannot be reported and orders the rest. Returns how many findings lost bytes to
+/// `unreadable`.
 ///
-/// Two stages often find the same image: the filesystem names it, and carving
-/// finds its signature. The strongest evidence for each set of bytes is kept.
-/// Duplicates by content come later, because telling them takes the bytes.
-///
-/// What goes, in this order: findings without bytes, findings the medium could
-/// not read, all but the strongest of those that begin at one byte, and
-/// findings inside another at least as strong. An embedded thumbnail stays,
-/// because it always lies inside its parent and is another picture.
-///
-/// Returns how many were lost to unreadable bytes, so that a damaged medium
-/// does not read like an empty one (`A-CONFIDENCE-HONEST`). The order is total
+/// Two stages often find the same image: the filesystem names it, and carving finds its signature.
+/// The strongest evidence for each set of bytes is kept, and nothing raises it. The order is total
 /// over the findings' own fields, so two runs write the same manifest.
-pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange]) -> u64 {
+fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange]) -> u64 {
     let unreadable: Spans = unreadable.iter().copied().collect();
-    let mut dropped_unreadable = 0_u64;
-    findings.retain_mut(|finding| {
-        let (held, whole) = (finding.length(), finding.file_length());
-        finding.extents = unreadable.uncovered_prefix(&finding.extents).into();
-        if finding.length() < held {
-            // What lies before the damage reads and is the beginning of the
-            // picture. Nothing is padded, and the length the whole should have
-            // states what is missing.
-            dropped_unreadable += 1;
-            let left = finding.extents.len();
-            let is_there =
-                |rest: &&ResumePoint| usize::try_from(rest.extent).is_ok_and(|at| at < left);
-            finding.resume_points = finding
-                .resume_points
-                .iter()
-                .filter(is_there)
-                .copied()
-                .collect();
-            if finding.resume_points.is_empty() {
-                finding.confidence = Confidence::PartialOrThumbnail;
-            }
-            finding.declared_size.get_or_insert(whole.unwrap_or(held));
+    let mut damaged = 0;
+    for finding in findings.iter_mut() {
+        damaged += u64::from(cut_at_damage(finding, &unreadable));
+    }
+    findings.retain(|finding| finding.length() > 0);
+    findings.sort_by(by_start_then_strength);
+    findings.dedup_by(|weaker, stronger| {
+        let is_repeated = is_same_picture(weaker, stronger);
+        if is_repeated {
+            inherit_metadata(stronger, weaker);
         }
-        finding.length() > 0
+        is_repeated
     });
-
-    // Of a picture that is not whole, the parts on both sides of what is gone show
-    // more than one of them does.
-    let strength = |finding: &Finding| {
-        let confidence = finding.confidence;
-        let is_whole = confidence > Confidence::PartialOrThumbnail;
-        (is_whole, confidence == Confidence::Rebuilt, confidence)
-    };
-    findings.sort_by(|a, b| {
-        a.start()
-            .cmp(&b.start())
-            // Strongest evidence first, so it is the one kept. Of two parts of a
-            // picture, the file system knows where its own ends.
-            .then(strength(b).cmp(&strength(a)))
-            .then(a.stage.cmp(&b.stage))
-            .then(b.length().cmp(&a.length()))
-            .then(a.format.cmp(&b.format))
-            .then(a.extents.cmp(&b.extents))
-    });
-
-    // The strongest stays, with what only the others knew.
-    findings.dedup_by(|dropped, kept| {
-        if !dropped.is_picture_of(kept) {
-            return false;
-        }
-        // No picture is longer than its file. This one took the place of the
-        // file the other is about.
-        if dropped
-            .declared_size
-            .is_some_and(|size| size < kept.length())
-        {
-            return true;
-        }
-        // A name goes with the object it was read from. On another it would
-        // claim what stands nowhere on the medium (`A-PROVENANCE`).
-        if kept.name.is_none() && kept.source_object.is_none() {
-            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
-            kept.source_object = dropped.source_object;
-        } else if kept.name.is_none() && kept.source_object == dropped.source_object {
-            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
-        } else if kept.source_object.is_none() && dropped.name.is_none() {
-            kept.source_object = dropped.source_object;
-        }
-        if kept.timestamps.is_empty() && kept.source_object == dropped.source_object {
-            kept.timestamps = dropped.timestamps;
-        }
-        if kept.declared_size.is_none() && kept.source_object == dropped.source_object {
-            kept.declared_size = dropped.declared_size;
-        }
-        if kept.parent.is_none() && dropped.parent.is_some() {
-            kept.parent = dropped.parent;
-            // A thumbnail that carves on its own is still a thumbnail. That
-            // says what the bytes are, and only metadata knows better.
-            if kept.stage == Stage::Carve {
-                kept.confidence = kept.confidence.min(dropped.confidence);
-            }
-        }
-        true
-    });
-
-    drop_parts(findings);
-    dropped_unreadable
+    drop_covered(findings);
+    damaged
 }
 
-/// Drops the findings that are part of another at least as strong. `findings`
-/// are in the order of where they begin.
+/// Leaves of `finding` what lies before the first unreadable byte, with the length that the whole
+/// should have, and says whether anything was lost.
+fn cut_at_damage(finding: &mut Finding, unreadable: &Spans) -> bool {
+    let (found, whole) = (finding.length(), finding.file_length());
+    finding.extents = unreadable.uncovered_prefix(&finding.extents).into();
+    if finding.length() == found {
+        return false;
+    }
+    let left = finding.extents.len();
+    let is_left =
+        |point: &ResumePoint| usize::try_from(point.extent).is_ok_and(|extent| extent < left);
+    let points = finding.resume_points.iter().copied();
+    finding.resume_points = points.filter(is_left).collect();
+    if finding.resume_points.is_empty() {
+        finding.confidence = Confidence::PartialOrThumbnail;
+    }
+    finding.declared_size.get_or_insert(whole.unwrap_or(found));
+    true
+}
+
+/// Of the findings that begin at one byte the strongest comes first, so that it is the one kept.
+/// Of a picture that is not whole, the parts on both sides of a gap show more than one of them.
+/// Of two parts, the file system knows where its own ends.
+fn by_start_then_strength(a: &Finding, b: &Finding) -> cmp::Ordering {
+    let strength = |finding: &Finding| {
+        let is_rebuilt = finding.confidence == Confidence::Rebuilt;
+        (finding.is_whole(), is_rebuilt, finding.confidence)
+    };
+    a.start()
+        .cmp(&b.start())
+        .then(strength(b).cmp(&strength(a)))
+        .then(a.stage.cmp(&b.stage))
+        .then(b.length().cmp(&a.length()))
+        .then(a.format.cmp(&b.format))
+        .then(a.extents.cmp(&b.extents))
+}
+
+/// Two files can share their first bytes and go on apart, where a file system copies on write.
+/// Both are whole then. A thumbnail begins inside its parent and is another picture.
+fn is_same_picture(weaker: &Finding, stronger: &Finding) -> bool {
+    let is_whole_file = weaker.stage == Stage::Filesystem && weaker.is_whole();
+    let is_own = is_whole_file || weaker.parent.is_some();
+    weaker.extents == stronger.extents || weaker.start() == stronger.start() && !is_own
+}
+
+/// Gives `kept` what only `dropped` knew. A name and its folder go with the filesystem object they
+/// were read from: on another one they would claim what stands nowhere on the medium.
+fn inherit_metadata(kept: &mut Finding, dropped: &mut Finding) {
+    // No picture is longer than its file: this one took the place of the file of the other.
+    let is_of_another_file = |size| size < kept.length();
+    if dropped.declared_size.is_some_and(is_of_another_file) {
+        return;
+    }
+    let may_be_same_object =
+        kept.source_object.is_none() || kept.source_object == dropped.source_object;
+    if kept.name.is_none() && may_be_same_object {
+        kept.name = dropped.name.take();
+        kept.folder = dropped.folder.take();
+        kept.source_object = dropped.source_object;
+    } else if kept.source_object.is_none() && dropped.name.is_none() {
+        kept.source_object = dropped.source_object;
+    }
+    if kept.source_object == dropped.source_object {
+        if kept.timestamps.is_empty() {
+            kept.timestamps = dropped.timestamps;
+        }
+        kept.declared_size = kept.declared_size.or(dropped.declared_size);
+    }
+    if kept.parent.is_none() && dropped.parent.is_some() {
+        kept.parent = dropped.parent;
+        // A thumbnail that carves on its own is still a thumbnail, and only metadata knows better.
+        if kept.stage == Stage::Carve {
+            kept.confidence = kept.confidence.min(dropped.confidence);
+        }
+    }
+}
+
+/// Drops the findings that lie inside another at least as strong. `findings` are in the order of
+/// where they begin.
 ///
-/// Each is compared only with those that have a run of bytes around its first
-/// one. Without that, one weak carve that spans thousands of files the file
-/// system named would have each compared with all the others: hours, on a real
-/// disk, in a stage that says nothing.
-fn drop_parts(findings: &mut Vec<Finding>) {
+/// Each is compared only with those that have a run of bytes around its first one. Compared with
+/// all the others, a carve that spans thousands of files would take hours on a real disk.
+fn drop_covered(findings: &mut Vec<Finding>) {
     let mut runs: Vec<(ByteRange, usize)> = Vec::new();
     for (index, finding) in findings.iter().enumerate() {
         runs.extend(finding.extents.iter().map(|&extent| (extent, index)));
     }
     runs.sort_unstable();
     let mut runs = runs.into_iter().peekable();
-    // Those that begin no later than the finding at hand, by where they end and
-    // whose they are, the furthest first.
+    // Those that begin no later than the finding at hand, the one that ends last first.
     let mut begun: BTreeSet<(Reverse<ByteOffset>, usize)> = BTreeSet::new();
 
-    let mut is_part = Vec::with_capacity(findings.len());
+    let mut is_covered = Vec::with_capacity(findings.len());
     for (index, finding) in findings.iter().enumerate() {
         while let Some((run, owner)) = runs.next_if(|(run, _)| run.start <= finding.start()) {
             begun.insert((Reverse(run.end_saturating()), owner));
         }
         let first = finding.extents.first();
-        let end = first.map_or(finding.start(), |extent| extent.end_saturating());
+        let first_end = first.map_or(finding.start(), |extent| extent.end_saturating());
         let mut around = begun
             .iter()
-            .take_while(|(Reverse(reach), _)| *reach >= end)
-            .map(|&(_, owner)| owner);
-        is_part.push(
-            finding.parent.is_none()
-                && around.any(|owner| {
-                    let other = &findings[owner];
-                    // Of two with the same bytes, the one that comes first stays.
-                    let rank = |of: &Finding, index| (Reverse(of.length()), index);
-                    rank(other, owner) < rank(finding, index)
-                        && other.confidence >= finding.confidence
-                        && finding.is_part_of(other)
-                }),
-        );
+            .take_while(|(Reverse(end), _)| *end >= first_end);
+        let covers = |&(_, owner): &(_, usize)| {
+            let other = &findings[owner];
+            // Of two with the same bytes, the one that comes first stays.
+            (Reverse(other.length()), owner) < (Reverse(finding.length()), index)
+                && other.confidence >= finding.confidence
+                && is_within(finding, other)
+        };
+        is_covered.push(finding.parent.is_none() && around.any(covers));
     }
-    let mut is_part = is_part.into_iter();
-    findings.retain(|_| is_part.next() == Some(false));
+    let mut is_covered = is_covered.into_iter();
+    findings.retain(|_| is_covered.next() == Some(false));
 }
 
-impl Finding {
-    /// Whether it is the picture that `other`, which is no weaker, is. No two
-    /// begin at one byte.
-    ///
-    /// Two files can share their first bytes and go on apart, where a file
-    /// system copies on write. Both are whole then, and it says so of each.
-    fn is_picture_of(&self, other: &Self) -> bool {
-        let is_whole_file =
-            self.stage == Stage::Filesystem && self.confidence > Confidence::PartialOrThumbnail;
-        let is_own = is_whole_file || self.parent.is_some();
-        self.extents == other.extents || self.start() == other.start() && !is_own
-    }
-
-    /// Whether every byte of it is one of `other`'s. Those that lie between two
-    /// extents of a file belong to another.
-    fn is_part_of(&self, other: &Self) -> bool {
-        let mut runs = other.extents.clone();
-        runs.sort_unstable();
-        self.extents.iter().all(|extent| {
-            let after = runs.partition_point(|run| run.start <= extent.start);
-            let around = runs[..after].last();
-            around.is_some_and(|run| run.contains(*extent))
-        })
-    }
+/// Whether each extent of `finding` lies in one of `other`. What lies between two extents of a
+/// file belongs to another.
+fn is_within(finding: &Finding, other: &Finding) -> bool {
+    let mut runs = other.extents.clone();
+    runs.sort_unstable();
+    finding.extents.iter().all(|extent| {
+        let after = runs.partition_point(|run| run.start <= extent.start);
+        let nearest = runs[..after].last();
+        nearest.is_some_and(|run| run.contains(*extent))
+    })
 }
 
 #[cfg(test)]

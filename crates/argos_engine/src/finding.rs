@@ -148,6 +148,20 @@ impl From<ByteRange> for Range<u64> {
     }
 }
 
+impl From<Range<u64>> for ByteRange {
+    fn from(range: Range<u64>) -> Self {
+        let len = range.end.saturating_sub(range.start);
+        Self::new(ByteOffset::new(range.start), len)
+    }
+}
+
+/// How many bytes `extents` have together.
+pub(crate) fn total_len(extents: &[ByteRange]) -> u64 {
+    extents
+        .iter()
+        .fold(0, |sum, extent| sum.saturating_add(extent.len))
+}
+
 /// Adds the `len` bytes at `at` to `runs`, and to the last of them when they
 /// begin where that ends.
 pub(crate) fn push_coalescing(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
@@ -236,18 +250,18 @@ impl Spans {
 
     /// `extents` up to the first byte that is in the set.
     pub(crate) fn uncovered_prefix(&self, extents: &[ByteRange]) -> Vec<ByteRange> {
-        let mut free = Vec::with_capacity(extents.len());
+        let mut prefix = Vec::with_capacity(extents.len());
         for &extent in extents {
             let Range { start, end } = extent.into();
             let until = self.next_covered(start).min(end);
             if until > start {
-                free.push(ByteRange::new(extent.start, until - start));
+                prefix.push(ByteRange::from(start..until));
             }
             if until < end {
                 break;
             }
         }
-        free
+        prefix
     }
 
     /// The runs of the set, in order.
@@ -271,15 +285,15 @@ impl Spans {
         if self.contains(from) {
             return from;
         }
-        let next = self.0.range(from..).next();
-        next.map_or(u64::MAX, |(&start, _)| start)
+        let mut behind = self.0.range(from..);
+        behind.next().map_or(u64::MAX, |(&start, _)| start)
     }
 
     /// The first position from `from` on that is not in the set.
     #[must_use]
     pub fn next_uncovered(&self, from: u64) -> u64 {
-        let within = self.0.range(..=from).next_back();
-        within.map_or(from, |(_, &end)| end.max(from))
+        let mut up_to = self.0.range(..=from);
+        up_to.next_back().map_or(from, |(_, &end)| end.max(from))
     }
 
     /// Whether `at` is in the set.
@@ -381,16 +395,11 @@ impl Format {
     #[must_use]
     pub fn of_name(name: &str) -> Option<Self> {
         let (_, extension) = name.rsplit_once('.')?;
-        let known = [
-            ("jpg", Self::Jpeg),
-            ("jpeg", Self::Jpeg),
-            ("jpe", Self::Jpeg),
-            ("jfif", Self::Jpeg),
-            ("png", Self::Png),
-        ];
-        let mut known = known.into_iter();
-        let is_its = |(known, _): &(&str, Self)| extension.eq_ignore_ascii_case(known);
-        known.find(is_its).map(|(_, format)| format)
+        match extension.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "jpe" | "jfif" => Some(Self::Jpeg),
+            "png" => Some(Self::Png),
+            _ => None,
+        }
     }
 }
 
@@ -729,17 +738,18 @@ impl PixelImage {
     /// The rows that are not `missing`, as an image of their own. Of each run of
     /// those the first is given, and the one behind the last.
     pub(crate) fn without_rows(&self, missing: &[[u32; 2]]) -> Self {
-        let rows = self
-            .pixels
-            .chunks_exact(self.width as usize * Self::BYTES_PER_PIXEL);
-        let held = (0..self.height).zip(rows).filter(|(row, _)| {
-            let is_in = |[first, behind]: &[u32; 2]| (*first..*behind).contains(row);
-            !missing.iter().any(is_in)
-        });
+        let row_bytes = self.width as usize * Self::BYTES_PER_PIXEL;
+        let is_missing = |row| {
+            missing
+                .iter()
+                .any(|&[first, end]| (first..end).contains(&row))
+        };
         let (mut height, mut pixels) = (0, Vec::with_capacity(self.pixels.len()));
-        for (_, row) in held {
-            height += 1;
-            pixels.extend_from_slice(row);
+        for (row, bytes) in (0..self.height).zip(self.pixels.chunks_exact(row_bytes)) {
+            if !is_missing(row) {
+                height += 1;
+                pixels.extend_from_slice(bytes);
+            }
         }
         Self::new(self.width, height, pixels)
     }
@@ -855,9 +865,12 @@ impl Finding {
     /// Total length in bytes: the sum of the extent lengths.
     #[must_use]
     pub fn length(&self) -> u64 {
-        self.extents
-            .iter()
-            .fold(0_u64, |sum, extent| sum.saturating_add(extent.len))
+        total_len(&self.extents)
+    }
+
+    /// Whether the evidence is that all of the picture is there.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.confidence > Confidence::PartialOrThumbnail
     }
 
     /// How long the file was that had these bytes. `None` when nothing tells.
@@ -865,22 +878,21 @@ impl Finding {
     /// What is gone in the middle of a photograph lies between its parts, in a
     /// file that lay in one piece.
     pub(crate) fn file_length(&self) -> Option<u64> {
-        let is_whole = self.confidence > Confidence::PartialOrThumbnail;
-        if !is_whole && self.confidence != Confidence::Rebuilt {
+        if !self.is_whole() && self.confidence != Confidence::Rebuilt {
             return None;
         }
         if self.declared_size.is_some() {
             return self.declared_size;
         }
-        let gaps = self.resume_points.iter().map(|rest| {
-            let at = usize::try_from(rest.extent).ok()?;
-            let before = self.extents.get(at.checked_sub(1)?)?;
-            let behind = self.extents.get(at)?;
+        let gap_before = |point: &ResumePoint| {
+            let extent = usize::try_from(point.extent).ok()?;
+            let before = self.extents.get(extent.checked_sub(1)?)?;
+            let behind = self.extents.get(extent)?;
             let end = before.end_saturating().get();
             behind.start.get().checked_sub(end)
-        });
-        let gaps = gaps.sum::<Option<u64>>()?;
-        Some(self.length().saturating_add(gaps))
+        };
+        let gaps: Option<u64> = self.resume_points.iter().map(gap_before).sum();
+        Some(self.length().saturating_add(gaps?))
     }
 
     /// Bytes the metadata expected and the extents do not cover. Not zero means
@@ -929,10 +941,9 @@ pub struct LostFile {
 
 debug_redacting!(LostFile { size, timestamps, source_object } hides { name, folder });
 
-/// Whether a picture of `pixels` is at least `floor` on its long side. One of
-/// unknown size is not known to be small and clears every floor.
-pub(crate) fn meets_min_long_side(pixels: Option<(u32, u32)>, floor: u32) -> bool {
-    pixels.is_none_or(|(width, height)| width.max(height) >= floor)
+/// Whether a picture of `pixels` is large enough. One of unknown size is not known to be small.
+pub(crate) fn meets_min_long_side(pixels: Option<(u32, u32)>, min_long_side: u32) -> bool {
+    pixels.is_none_or(|(width, height)| width.max(height) >= min_long_side)
 }
 
 /// A finding whose bytes were read back, on its way to an [`ArtifactSink`].
