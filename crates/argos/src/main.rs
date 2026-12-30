@@ -119,7 +119,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Devices => {
-            console::devices();
+            console::print_devices();
             Ok(())
         }
         Command::Report(args) => args.run(),
@@ -219,17 +219,17 @@ impl AcquireArgs {
         console::copying(&acquisition);
         let stop = Arc::new(AtomicBool::new(false));
         let requested = Arc::clone(&stop);
-        console::on_key(move |key| {
-            if key == "q" {
+        console::on_command(move |command| {
+            if command == "q" {
                 requested.store(true, Ordering::Release);
             }
         });
         let status = Status::new();
-        let finished = acquisition.run(|progress| status.copying(progress), &|| {
+        let finished = acquisition.run(|progress| status.show_copy_progress(progress), &|| {
             stop.load(Ordering::Acquire)
         });
         status.finish();
-        console::acquired(&finished?);
+        console::print_copy_result(&finished?);
         Ok(())
     }
 }
@@ -253,9 +253,9 @@ impl ReportArgs {
     fn run(self) -> anyhow::Result<()> {
         let manifest = jobs::read_manifest(&self.session)?;
         if self.lost {
-            console::lost(&manifest, self.all);
+            console::print_lost_files(&manifest, self.all);
         } else {
-            console::manifest(&manifest, &self.filter, self.all);
+            console::print_session(&manifest, &self.filter, self.all);
         }
         Ok(())
     }
@@ -288,7 +288,7 @@ impl ReassembleArgs {
              did not record them",
             self.from.display()
         );
-        console::resuming(broken, leftovers);
+        console::print_resumption(broken, leftovers);
         let stages = Stages {
             filesystem: false,
             ..Stages::default()
@@ -329,7 +329,7 @@ struct ExportArgs {
 impl ExportArgs {
     fn run(self) -> anyhow::Result<()> {
         let report = jobs::export(&self.from, &self.to, &self.hashes, &self.filter)?;
-        console::exported(&report);
+        console::print_export(&report);
         ensure!(
             report.tampered.is_empty(),
             "{} artifacts changed since the scan and were not exported",
@@ -490,9 +490,9 @@ fn parse_offset(text: &str) -> anyhow::Result<Option<ByteOffset>> {
 
 fn run_scan(request: ScanRequest) -> anyhow::Result<()> {
     let scan = Scan::open(request)?;
-    console::opened(&scan);
+    console::print_scan_start(&scan);
     let session = scan.session.clone();
-    console::on_key(move |key| match key {
+    console::on_command(move |command| match command {
         "p" => session.pause(),
         "r" => session.resume(),
         "q" => session.cancel(),
@@ -503,7 +503,7 @@ fn run_scan(request: ScanRequest) -> anyhow::Result<()> {
     status.finish();
 
     let finished = finished?;
-    console::finished(&finished);
+    console::print_scan_result(&finished);
     finished
         .outcome
         .context("the scan failed; the manifest describes what reached the output directory")?;
