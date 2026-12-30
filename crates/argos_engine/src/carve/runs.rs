@@ -20,9 +20,8 @@ use super::entropy::{
 };
 use super::evidence::{
     Evidence, Expectation, McuSample, Predictor, WINDOW_MCUS, Window, bottom_row_at,
-    floor_to_usize, to_f32, to_usize,
 };
-use super::{BLOCK_BYTES, ClusterGrid, Scratch};
+use super::{BLOCK_BYTES, ClusterGrid, Scratch, floor_to_usize, to_f32, to_usize};
 use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
 
 /// Bytes behind which a decoder that was let in anywhere is in step. Half of

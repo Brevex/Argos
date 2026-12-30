@@ -34,13 +34,12 @@ use std::ops::ControlFlow;
 use super::entropy::{DecoderPosition, JpegHeader, ScanSource, ScanStop};
 use super::evidence::{
     MAX_EVIDENCE_DROP, McuSample, Predictor, RowsAbove, Thumbnail, ThumbnailOverlay, WINDOW_MCUS,
-    to_f32, to_usize,
 };
 use super::raster::Raster;
 use super::runs::{DecodableRuns, Proposal};
 use super::{
     BLOCK_BYTES, BrokenImage, ClusterGrid, ClusterGrids, Cost, ExtentReader, MAX_FRAGMENTS,
-    SECTOR_BYTES, Scratch, Verdict, jpeg, raster,
+    SECTOR_BYTES, Scratch, Verdict, jpeg, raster, to_f32, to_usize,
 };
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 

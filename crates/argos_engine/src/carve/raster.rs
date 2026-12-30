@@ -22,7 +22,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::entropy::JpegHeader;
-use super::evidence::{to_f32, to_usize};
+use super::{to_f32, to_usize};
 use crate::finding::{Format, PixelImage};
 
 /// Largest image this module decodes. Its bytes and its pixels are in memory at
@@ -476,8 +476,8 @@ mod tests {
     use std::io::Cursor;
     use std::ops::Range;
 
-    use super::{JpegHeader, Raster, to_usize};
-    use crate::carve::Scratch;
+    use super::{JpegHeader, Raster};
+    use crate::carve::{Scratch, to_usize};
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
 

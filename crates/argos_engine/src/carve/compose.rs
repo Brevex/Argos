@@ -12,10 +12,10 @@ use std::io::Cursor;
 use std::ops::{ControlFlow, Range};
 
 use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanSource, ScanStop};
-use super::evidence::{McuSample, to_f32, to_usize};
+use super::evidence::McuSample;
 use super::join::MAX_UNITS;
 use super::raster::Raster;
-use super::{Cost, SECTOR_BYTES, Scratch, Verdict, jpeg, raster};
+use super::{Cost, SECTOR_BYTES, Scratch, Verdict, jpeg, raster, to_f32, to_usize};
 use crate::finding::{ByteOffset, ByteRange, Format, ResumePoint};
 
 /// A photograph with grey where some of it is gone.

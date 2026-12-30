@@ -26,14 +26,16 @@ use std::ops::{Range, RangeInclusive};
 
 use super::compose::{Entered, Units, compose};
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
-use super::evidence::{McuSample, to_f32, to_usize};
+use super::evidence::McuSample;
 use super::join::{self, Photograph};
 use super::piece::{
     APART, Border, MOST_ASKED, WINDOW, across_of, from_the_end, shown_in, values_of,
 };
 use super::raster::Raster;
 use super::runs::OrphanRun;
-use super::{ByteReader, ClusterGrids, Cost, ExtentReader, Scratch, Verdict, jpeg};
+use super::{
+    ByteReader, ClusterGrids, Cost, ExtentReader, Scratch, Verdict, jpeg, to_f32, to_usize,
+};
 use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is

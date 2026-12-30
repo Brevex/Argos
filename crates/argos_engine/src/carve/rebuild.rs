@@ -30,13 +30,15 @@ use super::compose::{Composed, Entered, Units, compose};
 use super::entropy::{DcValues, Level};
 use super::evidence::{
     McuSample, PredictionMap, Predictor, Thumbnail, ThumbnailMatch, ThumbnailOverlay, WINDOW_MCUS,
-    floor_to_usize, to_f32, to_usize, window_levels,
+    window_levels,
 };
 use super::join::{Photograph, TORN};
 use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
 use super::runs::{ImageEnd, ImageEnds, OrphanRun};
-use super::{Cost, ExtentReader, SECTOR_BYTES, Scratch, is_blank, raster};
+use super::{
+    Cost, ExtentReader, SECTOR_BYTES, Scratch, floor_to_usize, is_blank, raster, to_f32, to_usize,
+};
 use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
 /// What the thumbnail has to tell for an end to be the photograph's, and how much more

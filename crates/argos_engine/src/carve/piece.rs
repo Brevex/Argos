@@ -14,10 +14,10 @@ use std::ops::Range;
 
 use super::compose::{Entered, Units};
 use super::entropy::{DcValues, JpegHeader, Level, MID_LEVEL, RowLevel};
-use super::evidence::{McuSample, mean_level, median};
+use super::evidence::{McuSample, mean_level};
 use super::join::{self, Photograph, SURE_BY_ROWS};
 use super::raster::Raster;
-use super::{ClusterGrids, SECTOR_BYTES, Scratch};
+use super::{ClusterGrids, SECTOR_BYTES, Scratch, median};
 
 /// Bytes of some data that are read at a time, its last ones. No piece of a photograph
 /// is longer.

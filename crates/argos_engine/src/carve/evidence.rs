@@ -21,7 +21,7 @@
 //! their own, cut at random into pieces that were then mixed with each other.
 
 use super::entropy::{EdgeRows, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, RowLevel};
-use super::raster;
+use super::{median, raster, to_f32, to_usize};
 
 /// Units whose levels are taken together. One alone shows its own texture more
 /// than the picture.
@@ -1533,42 +1533,9 @@ fn median_level(levels: &(impl Iterator<Item = Level> + Clone)) -> Level {
     })
 }
 
-/// The median of `values`, which are put out of order. Zero when there is none.
-pub(super) fn median(values: &mut [f32]) -> f32 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let middle = values.len() / 2;
-    *values.select_nth_unstable_by(middle, f32::total_cmp).1
-}
-
-/// A count as a number to compute with.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "every count here is below 2^24, up to which they are exact"
-)]
-pub(super) fn to_f32(count: usize) -> f32 {
-    count as f32
-}
-
-/// The whole part of a number that is not negative.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the callers keep it from being negative, and a cast saturates"
-)]
-pub(super) fn floor_to_usize(number: f32) -> usize {
-    number as usize
-}
-
-/// The same for pixels.
+/// Pixels as a number to compute with.
 fn pixels_to_f32(pixels: u32) -> f32 {
     to_f32(to_usize(pixels))
-}
-
-/// Units or pixels as a place in memory.
-pub(super) fn to_usize(units: u32) -> usize {
-    usize::try_from(units).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -1578,10 +1545,9 @@ mod tests {
 
     use super::{
         EdgeRows, Evidence, Expectation, INITIAL_ROW_STEP, JpegHeader, LEVEL_COMPONENTS, Level,
-        MID_LEVEL, McuSample, Predictor, RowLevel, Thumbnail, ThumbnailOverlay, Window, to_f32,
-        to_usize,
+        MID_LEVEL, McuSample, Predictor, RowLevel, Thumbnail, ThumbnailOverlay, Window,
     };
-    use crate::carve::Scratch;
+    use crate::carve::{Scratch, to_f32, to_usize};
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
 

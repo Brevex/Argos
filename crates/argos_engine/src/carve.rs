@@ -784,3 +784,32 @@ impl<R: Read + Seek> Seek for ExtentReader<'_, R> {
         Ok(self.position())
     }
 }
+
+fn median(values: &mut [f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let middle = values.len() / 2;
+    *values.select_nth_unstable_by(middle, f32::total_cmp).1
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "every count here is below 2^24, up to which f32 is exact"
+)]
+fn to_f32(count: usize) -> f32 {
+    count as f32
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "no caller passes a negative number, and the cast saturates"
+)]
+fn floor_to_usize(number: f32) -> usize {
+    number as usize
+}
+
+fn to_usize(count: u32) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
