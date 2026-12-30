@@ -596,6 +596,10 @@ impl PixelImage {
         &self.pixels
     }
 
+    pub(crate) fn pixels(&self) -> &[[u8; Self::BYTES_PER_PIXEL]] {
+        self.pixels.as_chunks().0
+    }
+
     pub(crate) fn without_rows(&self, missing: &[[u32; 2]]) -> Self {
         let row_bytes = self.width as usize * Self::BYTES_PER_PIXEL;
         let is_missing = |row| {

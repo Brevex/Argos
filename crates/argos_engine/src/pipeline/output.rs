@@ -26,10 +26,11 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::io::{self, Cursor, Read, Seek};
+use std::io::{self, Read, Seek};
+use std::mem;
 use std::ops::Range;
+use std::thread::{self, Scope};
 use std::time::SystemTime;
-use std::{mem, thread};
 
 use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
@@ -40,8 +41,8 @@ use crate::carve::compose::compose;
 use crate::carve::raster::{self, MAX_DECODE_BYTES};
 use crate::carve::{BLOCK_BYTES, ExtentReader, Scratch, jpeg};
 use crate::finding::{
-    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    LostFile, PixelImage, Spans, Stage, Timestamps, composite_over_white, days_since_epoch,
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Digest, Finding, Format, LostFile,
+    PixelImage, Spans, Stage, Timestamps, composite_over_white, days_since_epoch,
     meets_min_long_side, unix_seconds,
 };
 use crate::fs::{KnownFile, is_media_name};
@@ -62,139 +63,127 @@ const MAX_HEADER_BYTES: u64 = 2 * 64 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 impl<V: Read + Seek + Send> Scan<'_, V> {
-    /// Merges the findings, hashes them and hands them to `sink`.
-    ///
-    /// One after the other, because this is the order of the manifest, and it
-    /// must not depend on how many workers the machine has. Of several with the
-    /// same bytes the first is kept. So those come first that a file system
-    /// names, then those with the most evidence, and those with as much in medium
-    /// order. The last are the thumbnails that are written whatever their size: one
-    /// of a photograph that came back elsewhere is not needed.
     pub(super) fn write<S: ArtifactSink>(&mut self, sink: &mut S) -> Result<(), ScanError> {
+        let findings = self.merge_findings();
+        let recovered = self.store_findings(&findings, sink)?;
+        self.report.coverage.balance = self.balance(&recovered);
+        self.report.lost_files = mem::take(&mut self.inventory).into_lost_files();
+        if self.config.triage {
+            let annotations = &self.report.annotations;
+            let scored = annotations.iter().filter(|row| row.score.is_some()).count();
+            let unscored = annotations.len() - scored;
+            self.report.triage = TriageRun::scored(RULES_VERSION, scored as u64, unscored as u64);
+        }
+        Ok(())
+    }
+
+    fn merge_findings(&mut self) -> Vec<MergedFinding> {
         let mut findings = mem::take(&mut self.findings);
-        let mut inventory = mem::take(&mut self.inventory);
-        // Of several names for one image it keeps one, and all of them came back.
-        // The broken ones wait: what is there may be another file's.
-        for finding in &findings {
-            if finding.confidence > Confidence::PartialOrThumbnail {
-                inventory.mark_recovered(finding);
-            }
+        for finding in findings.iter().filter(|finding| finding.is_whole()) {
+            self.inventory.mark_recovered(finding);
         }
-        self.report.coverage.dropped_unreadable +=
-            consolidate(&mut findings, &self.report.unreadable);
+        let cut_count = consolidate(&mut findings, &self.report.unreadable);
+        self.report.coverage.dropped_unreadable += cut_count;
         for finding in &findings {
-            inventory.mark_recovered(finding);
+            self.inventory.mark_recovered(finding);
         }
-        let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
-        let whole = findings.iter().filter(is_whole).map(Finding::start);
-        let whole: HashSet<ByteOffset> = whole.collect();
-        findings.sort_by_key(|finding| {
-            let evidence = Reverse(finding.confidence);
-            let is_last = unrecovered_parent(finding, &whole).is_some();
-            (finding.name.is_none(), evidence, is_last, finding.start())
-        });
-        if inventory.is_full {
-            let ceilings = &mut self.report.coverage.ceilings;
-            ceilings.insert(Ceiling::Metadata);
+        if self.inventory.is_full {
+            self.report.coverage.ceilings.insert(Ceiling::Metadata);
         }
 
-        // Cancelling means to stop searching and write what was found, which on
-        // a large medium took hours. A second request, made while the writing
-        // runs, stops that too.
-        let Monitor { control, progress } = self.monitor;
-        let asked_before = control.stops_requested();
-        // Counts what was settled and not what was stored, or the bar would
-        // never fill.
-        let total = findings
+        let whole_starts: HashSet<ByteOffset> = findings
             .iter()
-            .fold(0_u64, |sum, finding| sum.saturating_add(finding.length()));
-        let unit = Unit::Bytes;
-        let stage = self
-            .monitor
-            .start(Stage::Report, StageBound::Work { total, unit });
+            .filter(|finding| finding.is_whole())
+            .map(Finding::start)
+            .collect();
+        let mut merged: Vec<MergedFinding> = findings
+            .into_iter()
+            .map(|finding| MergedFinding {
+                lost_photograph: finding.parent.filter(|start| !whole_starts.contains(start)),
+                finding,
+            })
+            .collect();
+        merged.sort_by_key(|merged| {
+            let finding = &merged.finding;
+            let is_last = merged.lost_photograph.is_some();
+            let strength = Reverse(finding.confidence);
+            (finding.name.is_none(), strength, is_last, finding.start())
+        });
+        merged
+    }
 
-        let config = self.config;
+    fn store_findings<S: ArtifactSink>(
+        &mut self,
+        findings: &[MergedFinding],
+        sink: &mut S,
+    ) -> Result<Spans, ScanError> {
+        let Monitor { control, progress } = self.monitor;
+        let stops_before = control.stops_requested();
+        let lengths = findings.iter().map(|merged| merged.finding.length());
+        let bound = StageBound::Work {
+            total: lengths.fold(0, u64::saturating_add),
+            unit: Unit::Bytes,
+        };
+        let stage = self.monitor.start(Stage::Report, bound);
         let recovered = thread::scope(|scope| {
-            // One artifact waits beside the one being looked at: the thread
-            // stays busy, and memory stays bounded (`A-BOUNDED-ALLOC`).
-            let (jobs, queue) = crossbeam_channel::bounded(1);
-            let (out, described) = crossbeam_channel::unbounded();
-            let wanted = config.previews || config.triage;
-            if wanted {
-                scope.spawn(move || annotate_artifacts(&queue, &out, config));
-            }
             let mut writer = ArtifactWriter {
                 view: &mut self.medium.views[0],
                 sink,
                 progress,
                 report: &mut self.report,
-                inventory: &mut inventory,
-                min_long_side: config.min_long_side,
-                whole_starts: &whole,
-                to_annotate: wanted.then_some(jobs),
-                annotated: described,
+                inventory: &mut self.inventory,
+                min_long_side: self.config.min_long_side,
+                annotator: Annotator::start(scope, self.config),
                 stored_digests: HashSet::with_capacity(findings.len()),
-                content: Vec::new(),
-                spare_buffers: Vec::new(),
-                scratch: Scratch::new(),
                 stored_bytes: 0,
                 recovered: Spans::default(),
-                evidence: Vec::new(),
+                buffer: Vec::new(),
+                scratch: Scratch::new(),
             };
             let mut done = 0_u64;
-            for finding in &findings {
-                // Between two artifacts, so that no file is left half written.
+            for merged in findings {
                 control.wait_while_paused(progress);
-                if control.stops_requested() > asked_before {
+                if control.stops_requested() > stops_before {
                     break;
                 }
-                writer.store_or_omit(finding)?;
-                done = done.saturating_add(finding.length());
+                writer.store_or_omit(merged)?;
+                done = done.saturating_add(merged.finding.length());
                 stage.report(done);
             }
             Ok::<_, ScanError>(writer.finish())
         })?;
-        self.report.coverage.balance = self.balance(&recovered);
-        self.report.lost_files = inventory.into_lost_files();
-
-        if config.triage {
-            let rows = &self.report.annotations;
-            let scored = rows.iter().filter(|row| row.score.is_some()).count();
-            let unscored = rows.len() - scored;
-            self.report.triage = TriageRun::scored(RULES_VERSION, scored as u64, unscored as u64);
-        }
         stage.finish(self.report.artifacts);
-        Ok(())
+        Ok(recovered)
     }
 
-    /// What the bytes that were swept are, of which some were `recovered`.
     fn balance(&self, recovered: &Spans) -> Option<Balance> {
-        let surface = self.block_map.as_ref()?;
-        let len = |run: Range<u64>| run.end - run.start;
+        let block_map = self.block_map.as_ref()?;
+        let length = |run: Range<u64>| run.end - run.start;
         let swept = self.report.coverage.bytes_swept;
         let start = self.range.start.get();
+        let end = start.saturating_add(swept);
         let mut owned = Spans::default();
         let mut claim = |run: Range<u64>| -> u64 {
-            let run = run.start.max(start)..run.end.min(start.saturating_add(swept));
-            let new = owned.gaps_in(run.clone()).map(len).sum();
+            let run = run.start.max(start)..run.end.min(end);
+            let claimed = owned.gaps_in(run.clone()).map(length).sum();
             owned.insert(run);
-            new
+            claimed
         };
         let unreadable = self.report.unreadable.iter();
         let unreadable = unreadable.map(|&run| claim(run.into())).sum();
         let recovered = recovered.runs().map(&mut claim).sum();
         let in_use = self.in_use.runs().map(&mut claim).sum();
 
-        let free = |runs: &[ByteRange], least: u64| -> u64 {
-            let runs = runs.iter().flat_map(|&run| owned.gaps_in(run));
-            runs.map(len).filter(|len| *len >= least).sum()
+        let unowned = |runs: &[ByteRange], min_length: u64| -> u64 {
+            let gaps = runs.iter().flat_map(|&run| owned.gaps_in(run));
+            gaps.map(length).filter(|len| *len >= min_length).sum()
         };
-        let blank = free(&surface.blank, 1);
-        // Less than a block is what lies behind the end of somebody's picture.
-        let orphaned_jpeg = free(&surface.jpeg, BLOCK_BYTES as u64);
-        let orphaned_jpeg = orphaned_jpeg.saturating_add(surface.unlisted_jpeg_bytes);
-        let known = [unreadable, recovered, in_use, blank, orphaned_jpeg];
-        let known = known.into_iter().fold(0, u64::saturating_add);
+        let blank = unowned(&block_map.blank, 1);
+        let orphaned_jpeg = unowned(&block_map.jpeg, BLOCK_BYTES as u64)
+            .saturating_add(block_map.unlisted_jpeg_bytes);
+        let known = [unreadable, recovered, in_use, blank, orphaned_jpeg]
+            .into_iter()
+            .fold(0, u64::saturating_add);
         Some(Balance {
             unreadable,
             recovered,
@@ -206,257 +195,187 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     }
 }
 
-/// Where the photograph begins that `finding` is the thumbnail of, when it is not among those
-/// that came back `whole`.
-fn unrecovered_parent(finding: &Finding, whole: &HashSet<ByteOffset>) -> Option<ByteOffset> {
-    finding.parent.filter(|parent| !whole.contains(parent))
+struct MergedFinding {
+    finding: Finding,
+    lost_photograph: Option<ByteOffset>,
 }
 
-/// What the writing stage carries from one finding to the next.
 struct ArtifactWriter<'a, V, S> {
     view: &'a mut V,
     sink: &'a mut S,
     progress: &'a dyn ProgressSink,
     report: &'a mut ScanReport,
-    /// What says which file an image without a name was.
     inventory: &'a mut Inventory,
     min_long_side: u32,
-    /// Where those photographs begin that came back whole.
-    whole_starts: &'a HashSet<ByteOffset>,
-    /// Stored artifacts on their way to be described, if anybody asked for
-    /// that.
-    to_annotate: Option<Sender<AnnotationJob>>,
-    /// The same artifacts, coming back.
-    annotated: Receiver<AnnotationJob>,
-    /// Digests already stored, so one file recovered twice is stored once.
+    annotator: Annotator,
     stored_digests: HashSet<Digest>,
-    /// One whole artifact, read once for its digest, its size in pixels and the
-    /// sink.
-    content: Vec<u8>,
-    /// Buffers to be `whole` again, once what they held has been described.
-    spare_buffers: Vec<Vec<u8>>,
-    /// Buffers for the decoder of an image that has to be made of its parts.
-    scratch: Scratch,
-    /// Bytes handed to the sink so far.
     stored_bytes: u64,
-    /// Where the findings lie that could be read back, stored or not.
     recovered: Spans,
-    /// Where each stored artifact starts and what is known about it, one for
-    /// each of the report's annotations.
-    evidence: Vec<(u64, Evidence)>,
+    buffer: Vec<u8>,
+    scratch: Scratch,
+}
+
+struct Content {
+    sha256: Digest,
+    length: u64,
+    missing_rows: Vec<[u32; 2]>,
+    is_buffered: bool,
 }
 
 impl<V: Read + Seek, S: ArtifactSink> ArtifactWriter<'_, V, S> {
-    /// Settles one finding: stores it, records it unwritten or drops it, and
-    /// counts which.
-    ///
-    /// Fails when the sink refuses or the medium changed under the run. Both
-    /// end the scan.
-    fn store_or_omit(&mut self, finding: &Finding) -> Result<(), ScanError> {
-        let length = finding.length();
-        // Whether it fits in memory. The bound is the engine's own and not a
-        // length the medium gives (`A-BOUNDED-ALLOC`).
-        let held = usize::try_from(length)
-            .ok()
-            .filter(|length| *length <= MAX_DECODE_BYTES);
-        let bytes = ExtentReader::new(self.view, &finding.extents);
-        let mut digest = match held {
-            Some(length) => read_whole(bytes, length, &mut self.content),
-            None => digest_of(bytes, length),
-        };
-        let mut missing_rows = None;
-        if !finding.resume_points.is_empty() {
-            // The file is what is made of these bytes.
-            let is_held = digest.is_some() && held.is_some();
-            let composed = is_held.then(|| self.compose(finding)).flatten();
-            (digest, missing_rows) = composed.unzip();
-        }
-        let missing_rows = missing_rows.unwrap_or_default();
-        let coverage = &mut self.report.coverage;
-        let Some(sha256) = digest else {
-            // The bytes cannot be read back, so nothing is reported.
-            coverage.unrecoverable += 1;
+    fn store_or_omit(&mut self, merged: &MergedFinding) -> Result<(), ScanError> {
+        let finding = &merged.finding;
+        let Some(content) = self.read_content(finding) else {
+            self.report.coverage.unrecoverable += 1;
             return Ok(());
         };
         self.recovered.extend(finding.extents.iter().copied());
-        if !self.stored_digests.insert(sha256) {
-            coverage.duplicates += 1;
+        if !self.stored_digests.insert(content.sha256) {
+            self.report.coverage.duplicates += 1;
             return Ok(());
         }
 
-        // Both come from the header. An artifact too large to hold has none
-        // read, and nothing is said about its picture.
-        let (pixels, mut capture) = if held.is_some() {
-            let pixels = raster::dimensions(finding.format, &self.content);
-            (pixels, jpeg::metadata(&self.content))
+        let (pixels, mut capture) = if content.is_buffered {
+            read_header(finding.format, &self.buffer)
         } else {
             (None, Capture::default())
         };
         let mut is_wanted = meets_min_long_side(pixels, self.min_long_side);
-        if let Some(photograph) = unrecovered_parent(finding, self.whole_starts) {
-            let size;
-            (size, capture) = self.read_photograph_header(photograph);
-            is_wanted |= meets_min_long_side(size, self.min_long_side);
+        if let Some(start) = merged.lost_photograph {
+            let photograph = self.read_photograph_header(start);
+            is_wanted |= meets_min_long_side(photograph.0, self.min_long_side);
+            capture = photograph.1;
         }
         let probable_file = self.inventory.find_probable_file(finding, &capture);
-        let length = if finding.resume_points.is_empty() {
-            length
-        } else {
-            self.content.len() as u64
-        };
         let artifact = Artifact {
             finding,
-            length,
-            sha256,
+            length: content.length,
+            sha256: content.sha256,
             pixels,
-            missing_rows: &missing_rows,
+            missing_rows: &content.missing_rows,
             capture: &capture,
             probable_file: probable_file.as_ref(),
         };
-        // Settled before anything is written. What is left out is recorded with
-        // its extents, and a scan with a lower floor finds the same bytes.
         if !is_wanted {
             self.sink.omit(&artifact).map_err(ScanError::sink)?;
             self.report.coverage.omitted_assets += 1;
             return Ok(());
         }
-
-        if held.is_some() {
-            // The very bytes the digest was taken over.
-            self.sink
-                .accept(&artifact, &mut Cursor::new(&self.content))
-                .map_err(ScanError::sink)?;
+        if content.is_buffered {
+            let accepted = self.sink.accept(&artifact, &mut self.buffer.as_slice());
+            accepted.map_err(ScanError::sink)?;
         } else {
-            let mut again = VerifyingReader {
-                inner: ExtentReader::new(self.view, &finding.extents),
-                hasher: Sha256::new(),
-                expected: sha256,
-                has_differed: false,
-            };
-            let taken = self.sink.accept(&artifact, &mut again);
-            // A medium that gives other bytes the second time cannot be trusted
-            // with anything, so the run stops.
-            if again.has_differed || (taken.is_ok() && !again.matches()) {
-                return Err(ScanError::UnstableMedium(finding.start()));
-            }
-            taken.map_err(ScanError::sink)?;
+            self.store_by_second_read(&artifact)?;
         }
-
-        let at = self.report.annotations.len();
-        self.report.annotations.push(Annotation::new(sha256));
-        // What lies in a photograph is no entry of a cache, however many of its size there
-        // are around.
         let pixels = pixels.filter(|_| finding.parent.is_none());
-        self.evidence
-            .push((finding.start().get(), Evidence::measured(pixels, &capture)));
-        if held.is_some() {
-            self.queue_for_annotation(at, finding.format, missing_rows);
-        }
+        self.record_stored(finding, content, Evidence::measured(pixels, &capture));
+        Ok(())
+    }
 
+    fn read_content(&mut self, finding: &Finding) -> Option<Content> {
+        let length = finding.length();
+        let buffered_length = usize::try_from(length)
+            .ok()
+            .filter(|length| *length <= MAX_DECODE_BYTES);
+        let Some(buffered_length) = buffered_length else {
+            let sha256 = digest_of(ExtentReader::new(self.view, &finding.extents), length)?;
+            return finding.resume_points.is_empty().then_some(Content {
+                sha256,
+                length,
+                missing_rows: Vec::new(),
+                is_buffered: false,
+            });
+        };
+        let missing_rows = self.fill_buffer(finding, buffered_length)?;
+        Some(Content {
+            sha256: Digest::new(Sha256::digest(&self.buffer).into()),
+            length: self.buffer.len() as u64,
+            missing_rows,
+            is_buffered: true,
+        })
+    }
+
+    fn fill_buffer(&mut self, finding: &Finding, length: usize) -> Option<Vec<[u32; 2]>> {
+        let buffer = &mut self.buffer;
+        buffer.clear();
+        buffer.shrink_to(MAX_IDLE_BUFFER_BYTES.max(length));
+        buffer.reserve(length);
+        let mut bytes = ExtentReader::new(self.view, &finding.extents);
+        let read = bytes.read_to_end(buffer).ok()?;
+        if read != length {
+            return None;
+        }
+        if finding.resume_points.is_empty() {
+            return Some(Vec::new());
+        }
+        let header = finding.donated_header.as_ref();
+        let composed = compose(
+            header.map(|header| &*header.bytes),
+            buffer,
+            &finding.extents,
+            &finding.resume_points,
+            &mut self.scratch,
+        )?;
+        *buffer = composed.bytes;
+        Some(composed.missing_rows)
+    }
+
+    fn read_photograph_header(&mut self, start: ByteOffset) -> (Option<(u32, u32)>, Capture) {
+        let header = ByteRange::new(start, MAX_HEADER_BYTES);
+        let mut readable = Vec::new();
+        let _ = ExtentReader::new(self.view, &[header]).read_to_end(&mut readable);
+        read_header(Format::Jpeg, &readable)
+    }
+
+    fn store_by_second_read(&mut self, artifact: &Artifact<'_>) -> Result<(), ScanError> {
+        let mut second_read = VerifyingReader {
+            inner: ExtentReader::new(self.view, &artifact.finding.extents),
+            hasher: Sha256::new(),
+            expected: artifact.sha256,
+            has_differed: false,
+        };
+        let accepted = self.sink.accept(artifact, &mut second_read);
+        if second_read.has_differed || (accepted.is_ok() && !second_read.matches()) {
+            return Err(ScanError::UnstableMedium(artifact.finding.start()));
+        }
+        accepted.map_err(ScanError::sink)
+    }
+
+    fn record_stored(&mut self, finding: &Finding, content: Content, evidence: Evidence) {
+        let annotation = Annotation::new(content.sha256);
+        let index = self.report.annotations.len();
+        self.report.annotations.push(annotation);
+        let start = finding.start().get();
+        self.annotator.evidence.push((start, evidence));
+        if content.is_buffered {
+            let job = AnnotationJob {
+                index,
+                annotation,
+                format: finding.format,
+                missing_rows: content.missing_rows,
+                bytes: mem::take(&mut self.buffer),
+                preview: None,
+            };
+            self.buffer = self.annotator.annotate(job, self.report, self.sink);
+        }
         self.report.artifacts += 1;
-        self.stored_bytes = self.stored_bytes.saturating_add(length);
+        self.stored_bytes = self.stored_bytes.saturating_add(content.length);
         self.progress.emit(ScanEvent::ArtifactStored {
             artifacts: self.report.artifacts,
             bytes: self.stored_bytes,
         });
-        Ok(())
     }
 
-    /// Makes the file that `finding` is of its parts, which are held. This gives back its
-    /// digest and the rows of it that show nothing.
-    fn compose(&mut self, finding: &Finding) -> Option<(Digest, Vec<[u32; 2]>)> {
-        let lent = finding.donated_header.as_ref().map(|lent| &*lent.bytes);
-        let (extents, rests) = (&finding.extents, &finding.resume_points);
-        let composed = compose(lent, &self.content, extents, rests, &mut self.scratch)?;
-        self.content = composed.bytes;
-        let digest = Digest::new(Sha256::digest(&self.content).into());
-        Some((digest, composed.missing_rows))
-    }
-
-    /// How large the photograph is that begins at `start`, and when and with what it was
-    /// taken, as far as what is left of its header says it.
-    fn read_photograph_header(&mut self, start: ByteOffset) -> (Option<(u32, u32)>, Capture) {
-        let header = ByteRange::new(start, MAX_HEADER_BYTES);
-        let mut bytes = Vec::new();
-        // What lies in front of a place that does not read is kept.
-        let _ = ExtentReader::new(self.view, &[header]).read_to_end(&mut bytes);
-        let size = raster::dimensions(Format::Jpeg, &bytes);
-        (size, jpeg::metadata(&bytes))
-    }
-
-    /// Sends the artifact just stored to be described, with the buffer that
-    /// holds it, and takes in what has come back.
-    fn queue_for_annotation(&mut self, at: usize, format: Format, missing_rows: Vec<[u32; 2]>) {
-        let Some(jobs) = &self.to_annotate else {
-            return;
-        };
-        let job = AnnotationJob {
-            index: at,
-            annotation: self.report.annotations[at],
-            format,
-            missing_rows,
-            bytes: mem::replace(
-                &mut self.content,
-                self.spare_buffers.pop().unwrap_or_default(),
-            ),
-            preview: None,
-        };
-        // A thread that is gone panicked, and the scope that owns it says so.
-        let _ = jobs.send(job);
-        while let Ok(described) = self.annotated.try_recv() {
-            self.record_annotation(described);
-        }
-    }
-
-    /// Records what the pixels of one artifact said, and stores its preview.
-    fn record_annotation(&mut self, described: AnnotationJob) {
-        self.report.annotations[described.index] = described.annotation;
-        self.spare_buffers.push(described.bytes);
-        if let Some(jpeg) = described.preview {
-            match self.sink.preview(described.annotation.sha256, &jpeg) {
-                Ok(()) => self.report.previews_written += 1,
-                // The artifact is stored and recorded. Only its preview is
-                // lost.
-                Err(_) => self.report.previews_failed += 1,
-            }
-        }
-    }
-
-    /// Waits for what is still being described, then gives every artifact its
-    /// standing. It depends on the artifacts around it, so it is known only
-    /// now. Returns where the medium held what was recovered.
-    fn finish(mut self) -> Spans {
-        if self.to_annotate.take().is_some() {
-            while let Ok(described) = self.annotated.recv() {
-                self.record_annotation(described);
-            }
-        }
-        let rows = self.report.annotations.iter_mut().zip(self.evidence);
-        let mut rows: Vec<_> = rows.collect();
-        rows.sort_by_key(|(_, (at, _))| *at);
-        let (rows, mut evidence): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        triage::count_neighbours(&mut evidence);
-        for (row, (_, evidence)) in rows.into_iter().zip(&evidence) {
-            row.same_size_neighbours = evidence.same_size_neighbours;
-            row.standing = triage::standing(evidence);
-        }
+    fn finish(self) -> Spans {
+        self.annotator.finish(self.report, self.sink);
         self.recovered
     }
 }
 
-/// Reads all of `bytes` into `buf` and returns their digest.
-///
-/// `None` when the medium refuses a part of them or does not hold `length`: the
-/// finding describes something that is not there.
-fn read_whole(mut bytes: impl Read, length: usize, buf: &mut Vec<u8>) -> Option<Digest> {
-    buf.clear();
-    buf.shrink_to(MAX_IDLE_BUFFER_BYTES.max(length));
-    buf.reserve(length);
-    bytes.read_to_end(buf).ok()?;
-    (buf.len() == length).then(|| Digest::new(Sha256::digest(&*buf).into()))
+fn read_header(format: Format, bytes: &[u8]) -> (Option<(u32, u32)>, Capture) {
+    (raster::dimensions(format, bytes), jpeg::metadata(bytes))
 }
 
-/// The digest of `bytes`, on the same terms, without holding them.
 fn digest_of(mut bytes: impl Read, length: u64) -> Option<Digest> {
     let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut hasher = Sha256::new();
@@ -471,16 +390,10 @@ fn digest_of(mut bytes: impl Read, length: u64) -> Option<Digest> {
     }
 }
 
-/// The second read of an artifact too large to hold, which has to give the
-/// bytes the first one did.
-///
-/// It fails otherwise, so a sink never keeps a file that its digest does not
-/// describe.
 struct VerifyingReader<R> {
     inner: R,
     hasher: Sha256,
     expected: Digest,
-    /// Whether the bytes ended without being the ones expected.
     has_differed: bool,
 }
 
@@ -504,172 +417,183 @@ impl<R: Read> Read for VerifyingReader<R> {
     }
 }
 
-/// One stored artifact, on its way to be described and back.
+struct Annotator {
+    channel: Option<(Sender<AnnotationJob>, Receiver<AnnotationJob>)>,
+    spare_buffers: Vec<Vec<u8>>,
+    evidence: Vec<(u64, Evidence)>,
+}
+
 struct AnnotationJob {
-    /// Its row in the report's annotations, by position and as it stands.
     index: usize,
     annotation: Annotation,
     format: Format,
-    /// Its rows of pixels that show nothing.
     missing_rows: Vec<[u32; 2]>,
-    /// The bytes it was stored from.
     bytes: Vec<u8>,
-    /// Its preview, encoded, once rendered.
     preview: Option<Vec<u8>>,
 }
 
-/// Decodes each stored artifact once, for its preview and for its label.
-///
-/// One that does not decode goes back as it came. It is still an artifact, and
-/// the manifest says that it was not scored.
+impl Annotator {
+    fn start<'scope>(scope: &'scope Scope<'scope, '_>, config: &'scope ScanConfig) -> Self {
+        let channel = (config.previews || config.triage).then(|| {
+            let (jobs, queue) = crossbeam_channel::bounded(1);
+            let (done, annotated) = crossbeam_channel::unbounded();
+            scope.spawn(move || annotate_artifacts(&queue, &done, config));
+            (jobs, annotated)
+        });
+        Self {
+            channel,
+            spare_buffers: Vec::new(),
+            evidence: Vec::new(),
+        }
+    }
+
+    fn annotate(
+        &mut self,
+        job: AnnotationJob,
+        report: &mut ScanReport,
+        sink: &mut impl ArtifactSink,
+    ) -> Vec<u8> {
+        let Some((jobs, annotated)) = &self.channel else {
+            return job.bytes;
+        };
+        let _ = jobs.send(job);
+        for job in annotated.try_iter() {
+            self.spare_buffers
+                .push(record_annotation(job, report, sink));
+        }
+        self.spare_buffers.pop().unwrap_or_default()
+    }
+
+    fn finish(self, report: &mut ScanReport, sink: &mut impl ArtifactSink) {
+        if let Some((jobs, annotated)) = self.channel {
+            drop(jobs);
+            for job in annotated {
+                record_annotation(job, report, sink);
+            }
+        }
+        assign_standings(&mut report.annotations, self.evidence);
+    }
+}
+
+fn assign_standings(annotations: &mut [Annotation], evidence: Vec<(u64, Evidence)>) {
+    let mut in_medium_order: Vec<_> = annotations.iter_mut().zip(evidence).collect();
+    in_medium_order.sort_by_key(|(_, (start, _))| *start);
+    let (annotations, mut evidence): (Vec<_>, Vec<_>) = in_medium_order.into_iter().unzip();
+    triage::count_neighbours(&mut evidence);
+    for (annotation, (_, evidence)) in annotations.into_iter().zip(&evidence) {
+        annotation.same_size_neighbours = evidence.same_size_neighbours;
+        annotation.standing = triage::standing(evidence);
+    }
+}
+
+fn record_annotation(
+    job: AnnotationJob,
+    report: &mut ScanReport,
+    sink: &mut impl ArtifactSink,
+) -> Vec<u8> {
+    report.annotations[job.index] = job.annotation;
+    if let Some(jpeg) = job.preview {
+        match sink.preview(job.annotation.sha256, &jpeg) {
+            Ok(()) => report.previews_written += 1,
+            Err(_) => report.previews_failed += 1,
+        }
+    }
+    job.bytes
+}
+
 fn annotate_artifacts(
     queue: &Receiver<AnnotationJob>,
-    out: &Sender<AnnotationJob>,
+    done: &Sender<AnnotationJob>,
     config: &ScanConfig,
 ) {
     let mut groups = Groups::default();
-    for mut artifact in queue {
-        if let Some(image) = raster::decode_rgba(artifact.format, &artifact.bytes) {
+    for mut job in queue {
+        if let Some(image) = raster::decode_rgba(job.format, &job.bytes) {
             if config.previews {
-                artifact.preview = encode_preview(&image);
+                job.preview = encode_preview(&image);
             }
             if config.triage {
-                let held = raster::rows_held(artifact.format, &image);
-                let missing = &mut artifact.missing_rows;
-                if held < image.height() {
-                    missing.push([held, image.height()]);
-                }
-                if missing.is_empty() {
-                    groups.describe(&mut artifact.annotation, &image);
-                } else {
-                    // What it lost is no part of the picture. Nor can what is
-                    // left be told from the top of another: skies look alike.
-                    artifact.annotation.score = Some(triage::decide(&image.without_rows(missing)));
-                }
+                label(&mut job, &image, &mut groups);
             }
         }
-        if out.send(artifact).is_err() {
+        if done.send(job).is_err() {
             return;
         }
     }
 }
 
-/// Longest edge of a preview, in pixels: enough to recognise a photograph, and
-/// thousands of them cost less than one recovered image.
-const MAX_PREVIEW_EDGE: u32 = 256;
-
-/// JPEG quality of a preview. At this size more of it cannot be seen.
-const PREVIEW_QUALITY: u8 = 80;
-
-/// Channels in the encoder's input.
-const RGB_CHANNELS: usize = 3;
-
-/// A small JPEG of `image`, or `None` when it has no pixels to show.
-///
-/// Transparency is laid over white, as a file manager shows it. A black square
-/// would look like an overwritten region.
-fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
-    let (width, height) = (image.width(), image.height());
-    let (target_width, target_height) = preview_size(width, height)?;
-
-    let mut rgb = vec![
-        0_u8;
-        usize::try_from(target_width)
-            .ok()?
-            .checked_mul(usize::try_from(target_height).ok()?)?
-            .checked_mul(RGB_CHANNELS)?
-    ];
-    resample(image, target_width, target_height, &mut rgb);
-
-    let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, PREVIEW_QUALITY)
-        .encode(
-            &rgb,
-            u16::try_from(target_width).ok()?,
-            u16::try_from(target_height).ok()?,
-            jpeg_encoder::ColorType::Rgb,
-        )
-        .ok()?;
-    Some(out)
+fn label(job: &mut AnnotationJob, image: &PixelImage, groups: &mut Groups) {
+    let held_rows = raster::rows_held(job.format, image);
+    if held_rows < image.height() {
+        job.missing_rows.push([held_rows, image.height()]);
+    }
+    if job.missing_rows.is_empty() {
+        groups.describe(&mut job.annotation, image);
+    } else {
+        let shown = image.without_rows(&job.missing_rows);
+        job.annotation.score = Some(triage::decide(&shown));
+    }
 }
 
-/// `width`×`height` scaled to fit [`MAX_PREVIEW_EDGE`], never enlarged and never zero.
-/// `None` for an image with no pixels.
+const MAX_PREVIEW_EDGE: u32 = 256;
+const PREVIEW_QUALITY: u8 = 80;
+
+fn encode_preview(image: &PixelImage) -> Option<Vec<u8>> {
+    let (width, height) = preview_size(image.width(), image.height())?;
+    let rgb = resample(image, width, height);
+    let (width, height) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, PREVIEW_QUALITY)
+        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .ok()?;
+    Some(jpeg)
+}
+
 fn preview_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let longest = width.max(height);
-    if longest <= MAX_PREVIEW_EDGE {
-        return Some((width, height));
-    }
-    // In `u64`: the medium gives these numbers, and their product can exceed
-    // `u32` (`A-UNTRUSTED-ONDISK`).
-    let scale = |edge: u32| -> u32 {
+    let longest = width.max(height).max(MAX_PREVIEW_EDGE);
+    let scale = |edge: u32| {
         let scaled = u64::from(edge) * u64::from(MAX_PREVIEW_EDGE) / u64::from(longest);
         u32::try_from(scaled).unwrap_or(MAX_PREVIEW_EDGE).max(1)
     };
     Some((scale(width), scale(height)))
 }
 
-/// Averages each pixel of the preview over the part of the source it covers.
-///
-/// A photograph reduced by taking single pixels gets hard edges it does not
-/// have, and can look like a drawing.
-fn resample(image: &PixelImage, target_width: u32, target_height: u32, out: &mut [u8]) {
-    let (width, height) = (image.width(), image.height());
-    let pixels = image.rgba();
-    let stride = usize::try_from(width).unwrap_or(0) * PixelImage::BYTES_PER_PIXEL;
-
-    for ty in 0..target_height {
-        let (top, bottom) = source_span(ty, target_height, height);
-        for tx in 0..target_width {
-            let (left, right) = source_span(tx, target_width, width);
-
-            let (mut red, mut green, mut blue, mut count) = (0_u64, 0_u64, 0_u64, 0_u64);
-            for y in top..bottom {
-                let row = usize::try_from(y).unwrap_or(0) * stride;
-                for x in left..right {
-                    let at = row + usize::try_from(x).unwrap_or(0) * PixelImage::BYTES_PER_PIXEL;
-                    let Some(pixel) = pixels.get(at..).and_then(|rest| rest.first_chunk()) else {
-                        continue;
-                    };
-                    let shown = composite_over_white(*pixel);
-                    red += u64::from(shown[0]);
-                    green += u64::from(shown[1]);
-                    blue += u64::from(shown[2]);
-                    count += 1;
-                }
-            }
-
-            let at = (usize::try_from(ty).unwrap_or(0)
-                * usize::try_from(target_width).unwrap_or(0)
-                + usize::try_from(tx).unwrap_or(0))
-                * RGB_CHANNELS;
-            let Some(target) = out.get_mut(at..at + RGB_CHANNELS) else {
-                continue;
-            };
-            // No part is empty, but a preview must not panic over one.
-            let mean = |sum: u64| u8::try_from(sum / count.max(1)).unwrap_or(u8::MAX);
-            target[0] = mean(red);
-            target[1] = mean(green);
-            target[2] = mean(blue);
+fn resample(image: &PixelImage, width: u32, height: u32) -> Vec<u8> {
+    let columns: Vec<Range<usize>> = (0..width)
+        .map(|column| source_span(column, width, image.width()))
+        .collect();
+    let mut rgb = Vec::new();
+    for row in 0..height {
+        let rows = source_span(row, height, image.height());
+        for columns in &columns {
+            rgb.extend(mean_color(image, columns, &rows));
         }
     }
+    rgb
 }
 
-/// The half-open part of a source of `source_len` pixels that pixel `at` of
-/// `target_len` covers. Never empty, never past the source.
-fn source_span(at: u32, target_len: u32, source_len: u32) -> (u32, u32) {
-    let span = |index: u64| -> u32 {
-        let scaled = index * u64::from(source_len) / u64::from(target_len.max(1));
-        u32::try_from(scaled).unwrap_or(source_len).min(source_len)
-    };
-    let start = span(u64::from(at));
-    let end = span(u64::from(at) + 1)
-        .max(start.saturating_add(1))
-        .min(source_len);
-    (start, end)
+fn source_span(index: u32, target_len: u32, source_len: u32) -> Range<usize> {
+    let [index, target_len, source_len] = [index, target_len, source_len].map(|len| len as usize);
+    let start = index * source_len / target_len;
+    let end = (index + 1) * source_len / target_len;
+    start..end.max(start + 1)
+}
+
+fn mean_color(image: &PixelImage, columns: &Range<usize>, rows: &Range<usize>) -> [u8; 3] {
+    let all_rows = image.pixels().chunks(image.width() as usize);
+    let mut sums = [0_u64; 3];
+    for row in all_rows.skip(rows.start).take(rows.len()) {
+        for pixel in &row[columns.clone()] {
+            for (sum, value) in sums.iter_mut().zip(composite_over_white(*pixel)) {
+                *sum += u64::from(value);
+            }
+        }
+    }
+    let count = (columns.len() * rows.len()) as u64;
+    sums.map(|sum| u8::try_from(sum / count).unwrap_or(u8::MAX))
 }
 
 /// Most files that are noted, and most of those that are there today
@@ -757,10 +681,9 @@ impl Inventory {
         match self.files.entry(key) {
             Entry::Vacant(_) if is_full => self.is_full = true,
             Entry::Vacant(free) => {
-                let is_back = false;
                 free.insert(NotedFile {
                     file,
-                    is_recovered: is_back,
+                    is_recovered: false,
                 });
             }
             Entry::Occupied(held) => {
@@ -797,20 +720,26 @@ impl Inventory {
             return None;
         }
         let size = finding.file_length()?;
-        let stated = [&capture.taken, &capture.modified].into_iter().flatten();
-        let stated = stated.filter_map(|text| parse_calendar_seconds(text));
-        let own = finding.timestamps.modified.map(unix_seconds);
-        let times: Vec<i64> = stated.chain(own).collect();
+        let times: Vec<i64> = [&capture.taken, &capture.modified]
+            .into_iter()
+            .flatten()
+            .filter_map(|text| parse_calendar_seconds(text))
+            .chain(finding.timestamps.modified.map(unix_seconds))
+            .collect();
+        let is_probable = |file: &LostFile| {
+            Format::of_name(&file.name) == Some(finding.format)
+                && file.timestamps.modified.is_some_and(|written| {
+                    times
+                        .iter()
+                        .any(|&time| matches_capture_time(written, time))
+                })
+        };
 
         let mut best: Option<&LostFile> = None;
-        let of_size = self.files.range_mut((size, Box::default())..);
-        for (_, noted) in of_size.take_while(|((held, _), _)| *held == size) {
+        let from_size = self.files.range_mut((size, Box::default())..);
+        for (_, noted) in from_size.take_while(|((held, _), _)| *held == size) {
             let file = &noted.file;
-            let is_named_for_it = Format::of_name(&file.name) == Some(finding.format);
-            let written = file.timestamps.modified;
-            let is_of_its_time =
-                |&time: &i64| written.is_some_and(|at| matches_capture_time(at, time));
-            if is_named_for_it && times.iter().any(is_of_its_time) {
+            if is_probable(file) {
                 noted.is_recovered = true;
                 if best.is_none_or(|best| informativeness(best) < informativeness(file)) {
                     best = Some(file);
@@ -823,15 +752,12 @@ impl Inventory {
     /// What is left, folder by folder. Those of which no folder is known come
     /// last.
     pub(super) fn into_lost_files(self) -> Vec<LostFile> {
-        let Self {
-            files: noted,
-            current: today,
-            ..
-        } = self;
-        let lost = noted
+        let mut lost: Vec<LostFile> = self
+            .files
             .into_iter()
-            .filter(|(key, noted)| !noted.is_recovered && !today.contains(key));
-        let mut lost: Vec<LostFile> = lost.map(|(_, noted)| noted.file).collect();
+            .filter(|(key, noted)| !noted.is_recovered && !self.current.contains(key))
+            .map(|(_, noted)| noted.file)
+            .collect();
         lost.sort_unstable_by(|one, other| listing_order(one).cmp(&listing_order(other)));
         lost
     }
