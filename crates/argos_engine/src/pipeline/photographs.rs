@@ -35,7 +35,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use super::reassembly::{grids, grids_around};
-use super::{CACHE_BLOCK_BYTES, CachedView, MAX_CACHED_BLOCKS, StageProgress, map_parallel};
+use super::{CACHE_BLOCK_BYTES, CachedView, MAX_CACHED_BLOCKS, RunningStage, map_parallel};
 use crate::carve::entropy::{JpegHeader, ScanSource};
 use crate::carve::graft::{self, HeaderDonor, OrphanData};
 use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
@@ -84,7 +84,7 @@ pub(super) const MIN_PART: f64 = 0.05;
 /// What the search goes by.
 #[derive(Clone, Copy)]
 pub(super) struct Setting<'a> {
-    pub(super) counter: &'a StageProgress<'a>,
+    pub(super) counter: &'a RunningStage<'a>,
     /// The volumes there are and were, on whose clusters the pieces begin.
     pub(super) volumes: &'a [Volume],
     /// Where the data of JPEGs lies that nobody has ([`leftovers`]).

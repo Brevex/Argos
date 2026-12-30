@@ -22,13 +22,13 @@ use crossbeam_channel::RecvTimeoutError;
 
 use super::inventory::Inventory;
 use super::photographs::{self, MIN_PART, Outcome, Setting, range_of};
-use super::{SECTOR, Scan, StageProgress, map_parallel, read_exact_at};
+use super::{ReassemblyInput, SECTOR, Scan, StageBound, map_parallel, read_exact_at};
 use crate::carve::png::{MAX_GAP_BYTES, PieceSearch, SearchLimits};
 use crate::carve::{BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Scratch};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Manifest};
-use crate::session::{ScanEvent, Unit};
+use crate::session::Unit;
 
 /// Bytes of the medium held in memory while its headers are searched.
 ///
@@ -62,13 +62,12 @@ const LENDER_BYTES: u64 = 64 * 1024;
 impl<V: Read + Seek + Send> Scan<'_, V> {
     /// Takes up what the run found out that wrote the manifest `earlier`. What came
     /// back then has its bytes.
-    pub(super) fn resume_from_manifest(&mut self, earlier: Manifest) {
+    pub(super) fn resume_from_manifest(&mut self, earlier: Manifest) -> ReassemblyInput {
         let images = earlier.artifacts.iter();
         let images = images.map(|image| (image.confidence, &*image.extents));
         self.in_use = bytes_of(images, &earlier.fragmentation);
         let images = earlier.artifacts.iter();
-        self.donors =
-            lenders(images.map(|image| (image.format, image.confidence, &*image.extents)));
+        let donors = lenders(images.map(|image| (image.format, image.confidence, &*image.extents)));
         let begun: HashSet<ByteOffset> = (earlier.fragmentation.iter())
             .map(|broken| broken.start)
             .collect();
@@ -76,7 +75,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         let whole = whole.filter(|image| image.confidence == Confidence::ContiguousCarve);
         let whole = whole.filter_map(|image| image.extents.first().copied());
         let torn = whole.filter(|image| begun.contains(&image.start));
-        self.discontinuous = torn.map(|image| (image.start, image)).collect();
+        let discontinuous = torn.map(|image| (image.start, image)).collect();
         let report = &mut self.report;
         let mut broken = earlier.fragmentation;
         let all = broken.len();
@@ -94,11 +93,15 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             report.coverage.ceilings.insert(Ceiling::ReassemblyMemory);
         }
         self.inventory = Inventory::of(&earlier.lost_files);
+        ReassemblyInput {
+            discontinuous,
+            donors,
+        }
     }
 
     /// Searches for the missing pieces of every image that broke, and reports
     /// what there is of those it could not complete.
-    pub(super) fn reassemble(&mut self) {
+    pub(super) fn reassemble(&mut self, mut input: ReassemblyInput) {
         let mut broken = mem::take(&mut self.report.fragmentation);
         let taken = self.taken(&broken);
         let open = broken.iter().copied();
@@ -112,11 +115,11 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         }
         let images = self.findings.iter();
         let images = images.map(|image| (image.format, image.confidence, &*image.extents));
-        self.donors.extend(lenders(images));
-        self.donors.sort_unstable();
+        input.donors.extend(lenders(images));
+        input.donors.sort_unstable();
         let has_strays = (self.report.leftovers.as_ref()).is_some_and(|left| !left.is_empty());
         if self.config.stages.reassembly && (!open.is_empty() || has_strays) {
-            let found = self.search(open, taken);
+            let found = self.search(open, taken, &input);
             broken.retain(|broken| !found.begun.contains(&broken.start));
             // Of one that was whole as it lay the search says what it is.
             self.findings.retain(|finding| {
@@ -124,10 +127,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 finding.confidence != Confidence::ContiguousCarve
                     || !found.begun.contains(&start)
                     || found.as_they_lie.contains(&start)
-            });
-            self.progress.emit(ScanEvent::StageFinished {
-                stage: Stage::Reassembly,
-                findings: found.whole.len() as u64,
             });
             let coverage = &mut self.report.coverage;
             coverage.reassembly_attempted += found.attempted;
@@ -142,7 +141,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             }
             // What there is of the others can still be a piece of something.
             let as_they_lie = found.as_they_lie.iter();
-            let as_they_lie = as_they_lie.filter_map(|start| self.discontinuous.get(start));
+            let as_they_lie = as_they_lie.filter_map(|start| input.discontinuous.get(start));
             let whole = found.whole.iter().flat_map(|image| &image.extents);
             let whole: Spans = whole.chain(as_they_lie).copied().collect();
             if let Some(left) = &mut self.report.leftovers {
@@ -154,7 +153,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             self.findings.extend(found.grafts);
         }
         // One that is whole as it lies is reported as that.
-        broken.retain(|broken| !self.discontinuous.contains_key(&broken.start));
+        broken.retain(|broken| !input.discontinuous.contains_key(&broken.start));
         self.report_decoded_prefixes(&broken);
         if let Some(left) = &mut self.report.leftovers {
             keep_longest(left);
@@ -178,7 +177,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// One budget of time covers the whole stage, or a medium with thousands of
     /// broken images would turn a scan into days of work. The report says when
     /// it ran out.
-    fn search(&mut self, mut broken: Vec<BrokenImage>, mut taken: Spans) -> Outcome {
+    fn search(
+        &mut self,
+        mut broken: Vec<BrokenImage>,
+        mut taken: Spans,
+        input: &ReassemblyInput,
+    ) -> Outcome {
         // A frame says how large it is in its header. On a used disk the thumbnail
         // caches outnumber the photographs a hundred to one, and would use up the
         // time.
@@ -200,35 +204,36 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
 
         // The steps are not equal, so no display may take them for a share of
         // the time. With a budget, the time itself is what is counted.
-        let (control, progress) = (self.control, self.progress);
-        let counter = if let Some(budget) = self.config.reassembly_budget {
-            StageProgress::until(control, progress, Stage::Reassembly, budget)
-        } else {
-            // One more is what is shown of what nobody has.
-            let steps = photographs.len() * 3 + 1 + around.len() + regions.len() + others.len();
-            let steps = steps as u64;
-            StageProgress::start(control, progress, Stage::Reassembly, steps, Unit::Steps)
+        // One more is what is shown of what nobody has.
+        let steps = photographs.len() * 3 + 1 + around.len() + regions.len() + others.len();
+        let bound = match self.config.reassembly_budget {
+            Some(budget) => StageBound::Deadline { budget },
+            None => StageBound::Work {
+                total: steps as u64,
+                unit: Unit::Steps,
+            },
         };
+        let stage = self.monitor.start(Stage::Reassembly, bound);
         let damage = self.unreadable();
 
         // A thread that only watches the clock, because one item may take
         // minutes. It ends when the channel closes, on every way out of the
         // search.
-        let views = &mut self.views;
+        let views = &mut self.medium.views;
         let (searching, ended) = crossbeam_channel::bounded::<()>(0);
         let outcome = thread::scope(|scope| {
             scope.spawn(|| {
                 while ended.recv_timeout(TICK_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-                    counter.tick();
+                    stage.tick();
                 }
             });
             let mut setting = Setting {
-                counter: &counter,
+                counter: &stage,
                 volumes: &self.report.volumes,
                 leftovers: known.unwrap_or_default(),
                 unreadable: &damage,
-                whole: &self.discontinuous,
-                lenders: &self.donors,
+                whole: &input.discontinuous,
+                lenders: &input.donors,
                 given: self.config.reference.as_ref(),
                 end,
             };
@@ -242,12 +247,13 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             outcome
         });
         let ceilings = &mut self.report.coverage.ceilings;
-        if counter.is_out_of_time() {
+        if stage.is_out_of_time() {
             ceilings.insert(Ceiling::ReassemblyBudget);
         }
         if outcome.is_index_full {
             ceilings.insert(Ceiling::ReassemblyMemory);
         }
+        stage.finish(outcome.whole.len() as u64);
         outcome
     }
 

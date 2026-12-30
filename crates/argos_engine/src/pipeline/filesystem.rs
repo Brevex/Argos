@@ -15,10 +15,10 @@ use std::time::SystemTime;
 use std::{mem, slice};
 
 use super::inventory::Inventory;
-use super::{SECTOR, Scan, StageProgress, SweepResult, read_exact_at, validate_within_readable};
+use super::{SECTOR, Scan, StageBound, SweepResult, read_exact_at, validate_within_readable};
 use crate::carve::{self, ExtentReader, Scratch, Verdict, jpeg};
 use crate::finding::{
-    ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, Timestamps,
+    ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, Timestamps, total_len,
 };
 use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
@@ -29,7 +29,7 @@ use crate::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
 };
 use crate::manifest::Ceiling;
-use crate::session::{ScanEvent, Unit};
+use crate::session::Unit;
 
 impl<V: Read + Seek + Send> Scan<'_, V> {
     /// Recovers the files that are gone from every volume the sweep located, and
@@ -38,23 +38,21 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// all of these tell of are noted, whether or not they are found.
     pub(super) fn recover_filesystems<'s>(&mut self, swept: &'s SweepResult) -> OrphanRecords<'s> {
         let sweep = &swept.fs_structures;
-        let starts = self.starts(swept);
-        let (control, progress) = (self.control, self.progress);
-        let view = &mut self.views[0];
-        let mut volumes = locate_volumes(view, sweep, self.medium_len, self.range);
+        let starts = self.signature_index(swept);
+        let medium_len = self.medium.len;
+        let view = &mut self.medium.views[0];
+        let mut volumes = locate_volumes(view, sweep, medium_len, self.range);
         self.report.volumes = volumes.iter().map(|located| located.volume).collect();
 
         // Counted in volumes, the only number known before they are read.
-        let counter = StageProgress::start(
-            control,
-            progress,
-            Stage::Filesystem,
-            volumes.len() as u64,
-            Unit::Items,
-        );
+        let bound = StageBound::Work {
+            total: volumes.len() as u64,
+            unit: Unit::Items,
+        };
+        let stage = self.monitor.start(Stage::Filesystem, bound);
         let goes_on = || {
-            counter.tick();
-            control.wait_while_paused(progress)
+            stage.tick();
+            !stage.must_stop()
         };
         let images = ImageProbe::new(&starts, &goes_on);
         let mut claims = FileRecovery::new(images, &mut self.inventory);
@@ -66,7 +64,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             }
             let journaled = &mut coverage.journal_deletions;
             claims.add_volume(view, located, sweep, &mut folders, journaled);
-            counter.step();
+            stage.step();
         }
         let census = &mut coverage.residue_census;
         let mut orphans = OrphanRecords::read(view, sweep, &volumes, folders, &mut claims, census);
@@ -77,12 +75,9 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         name_by_times_and_size(&mut orphans.folders, &mut found);
         // Any record can be that of a listed file until all have been read.
         if goes_on() {
-            self.note_mentioned(orphans.folders.files_without_record());
+            self.note_lost_files(orphans.folders.files_without_record());
         }
-        self.progress.emit(ScanEvent::StageFinished {
-            stage: Stage::Filesystem,
-            findings: found.len() as u64,
-        });
+        stage.finish(found.len() as u64);
         self.findings.extend(found);
         orphans
     }
@@ -90,7 +85,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// Notes `files` of which only what mentions them is known, and where on the
     /// medium that lies. Within a file of today it can be a part of the image of a
     /// disk, whose files are not lost.
-    fn note_mentioned(&mut self, files: impl IntoIterator<Item = KnownFile>) {
+    fn note_lost_files(&mut self, files: impl IntoIterator<Item = KnownFile>) {
         for file in files {
             if !file
                 .source_object
@@ -102,7 +97,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     }
 
     /// Where the images begin that were `swept`.
-    fn starts(&self, swept: &SweepResult) -> SignatureIndex {
+    fn signature_index(&self, swept: &SweepResult) -> SignatureIndex {
         let has_all = self.config.stages.carving && !swept.ceilings.contains(&Ceiling::Detection);
         SignatureIndex {
             offsets: swept.candidates.iter().map(|image| image.offset).collect(),
@@ -816,10 +811,8 @@ impl<'a> ImageProbe<'a> {
         let scratch = &mut self.scratch;
         let mut bytes = ExtentReader::new(view, extents);
         let (start, limit) = (ByteOffset::new(0), bytes.len());
-        let sound = self.signatures.unreadable.uncovered_prefix(extents);
-        let sound = sound.iter().map(|extent| extent.len).sum();
-        let (verdict, _) =
-            validate_within_readable(format, &mut bytes, start, limit, sound, scratch);
+        let sound = total_len(&self.signatures.unreadable.uncovered_prefix(extents));
+        let (verdict, _) = validate_within_readable(format, &mut bytes, 0..limit, sound, scratch);
         let (len, end) = match verdict {
             Verdict::Whole(length) => (Some(length), length),
             Verdict::Broken(broken) => (None, broken.decoded_end.get()),
@@ -863,13 +856,13 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// `orphans`, and those in FAT folders that were `swept`. The pictures among
     /// what is left are noted. The images are those that were validated, so it
     /// comes after that.
-    pub(super) fn place_orphans(&mut self, swept: &SweepResult, mut orphans: OrphanRecords<'_>) {
+    pub(super) fn recover_orphans(&mut self, swept: &SweepResult, mut orphans: OrphanRecords<'_>) {
         let images = self.images_by_length();
         let volumes = orphans.infer_volumes(&images);
-        let (clues, listed) = self.fat_folders(&swept.fs_structures);
-        let mut cards = self.fat_volumes(&clues, &images);
+        let (clues, listed) = self.read_fat_folders(&swept.fs_structures);
+        let mut cards = self.locate_fat_volumes(&clues, &images);
         if !volumes.is_empty() || !cards.is_empty() {
-            let found = self.recover_from(swept, &volumes, &mut cards, &mut orphans);
+            let found = self.recover_files_of(swept, &volumes, &mut cards, &mut orphans);
             let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
             let whole = found.iter().filter(is_whole).map(Finding::start);
             let whole: HashSet<ByteOffset> = whole.collect();
@@ -887,17 +880,17 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             coverage.unattributed_residue += u64::from(region.has_orphans && !region.is_known);
         }
         // Of what a cancelled run did not look for, none is known to be lost.
-        if !self.control.wait_while_paused(self.progress) {
+        if self.monitor.must_stop() {
             return;
         }
         let mut folders = orphans.folders;
         let records = orphans.records.into_iter();
-        self.note_mentioned(records.map(|(_, orphan)| orphan.into_file(None, &mut folders)));
+        self.note_lost_files(records.map(|(_, orphan)| orphan.into_file(None, &mut folders)));
         // A volume that is known has read the folders in it itself, and knows which
         // of these files it still had.
         let known: Spans = self.report.volumes.iter().filter_map(fat_range).collect();
         let is_known = |file: &KnownFile| file.source_object.is_some_and(|at| known.contains(at));
-        self.note_mentioned(listed.into_iter().filter(|file| !is_known(file)));
+        self.note_lost_files(listed.into_iter().filter(|file| !is_known(file)));
     }
 
     /// Where the images begin that were carved whole and that nothing of today
@@ -919,12 +912,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
 
     /// What the FAT folders that the `sweep` found say of the clusters of their
     /// volumes, and the pictures that they list.
-    fn fat_folders(&mut self, sweep: &FsStructures) -> (Vec<LayoutClue>, Vec<KnownFile>) {
-        let view = &mut self.views[0];
+    fn read_fat_folders(&mut self, sweep: &FsStructures) -> (Vec<LayoutClue>, Vec<KnownFile>) {
+        let view = &mut self.medium.views[0];
         let (mut clues, mut listed) = (Vec::new(), Vec::new());
         for &region in &sweep.fat_folders {
             let is_full = clues.len().max(listed.len()) >= MAX_ORPHANS;
-            if is_full || !self.control.wait_while_paused(self.progress) {
+            if is_full || self.monitor.must_stop() {
                 break;
             }
             // A file of today can be the image of a card.
@@ -940,12 +933,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
     /// The FAT volumes that have lost both copies of their boot sector, by the
     /// `clues` that their folders give: which cluster these are in, and in which a
     /// file begins. `images` says where those of each length are.
-    fn fat_volumes(
+    fn locate_fat_volumes(
         &mut self,
         clues: &[LayoutClue],
         images: &HashMap<u64, Vec<ByteOffset>>,
     ) -> Vec<LocatedVolume> {
-        let view = &mut self.views[0];
+        let view = &mut self.medium.views[0];
         let known = self.report.volumes.iter().map(Volume::layout);
         let known: HashSet<Layout> = known.collect();
         let mut found = Vec::new();
@@ -978,7 +971,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                     found.push(LocatedVolume::new(
                         None,
                         VolumeReader::Fat(fat),
-                        self.medium_len,
+                        self.medium.len,
                     ));
                 }
             }
@@ -988,22 +981,23 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
 
     /// The files of `orphans` that were in one of `volumes`, which no longer has
     /// a table, and those of the `cards`.
-    fn recover_from(
+    fn recover_files_of(
         &mut self,
         swept: &SweepResult,
         volumes: &[Volume],
         cards: &mut [LocatedVolume],
         orphans: &mut OrphanRecords<'_>,
     ) -> Vec<Finding> {
-        let (control, progress) = (self.control, self.progress);
-        let count = (volumes.len() + cards.len()) as u64;
-        let counter =
-            StageProgress::start(control, progress, Stage::Filesystem, count, Unit::Items);
-        let goes_on = || {
-            counter.tick();
-            control.wait_while_paused(progress)
+        let bound = StageBound::Work {
+            total: (volumes.len() + cards.len()) as u64,
+            unit: Unit::Items,
         };
-        let starts = self.starts(swept);
+        let stage = self.monitor.start(Stage::Filesystem, bound);
+        let goes_on = || {
+            stage.tick();
+            !stage.must_stop()
+        };
+        let starts = self.signature_index(swept);
         let mut images = ImageProbe::new(&starts, &goes_on);
         let is_whole = |finding: &&Finding| finding.confidence > Confidence::PartialOrThumbnail;
         let (mut recovered, mut carved) = (Spans::default(), Vec::new());
@@ -1022,17 +1016,17 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         let tried = volumes.iter().map(|volume| {
             let start = volume.range.start;
             // Nothing says where it ended.
-            let left = self.medium_len.saturating_sub(start.get());
+            let left = self.medium.len.saturating_sub(start.get());
             CandidateLayout {
                 layout: volume.layout(),
                 ranges: vec![ByteRange::new(start, left)],
                 in_use: &none,
             }
         });
-        let view = &mut self.views[0];
+        let view = &mut self.medium.views[0];
         orphans.assign_to_volumes(view, &tried.collect::<Vec<_>>(), &mut claims);
         for _ in volumes {
-            counter.step();
+            stage.step();
         }
         let coverage = &mut self.report.coverage;
         for located in cards {
@@ -1043,17 +1037,14 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 &mut orphans.folders,
                 &mut coverage.journal_deletions,
             );
-            counter.step();
+            stage.step();
         }
         claims.end_before(&recovered);
 
         self.in_use = claims.in_use;
         let (found, contradicted) = resolve_overlaps(claims.claims);
         coverage.metadata_unconfirmed += claims.unconfirmed + contradicted;
-        progress.emit(ScanEvent::StageFinished {
-            stage: Stage::Filesystem,
-            findings: found.len() as u64,
-        });
+        stage.finish(found.len() as u64);
         found
     }
 }

@@ -13,6 +13,7 @@ use crate::carve::graft::HeaderDonor;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Coverage, Manifest, TriageRun};
+use crate::pipeline::Monitor;
 use crate::triage::Annotation;
 use crate::{ScanError, pipeline};
 
@@ -442,7 +443,7 @@ impl ScanSession {
         progress.emit(ScanEvent::StateChanged {
             state: RunState::Running,
         });
-        let outcome = pipeline::run(config, control, medium, earlier, sink, progress);
+        let outcome = pipeline::run(config, Monitor { control, progress }, medium, earlier, sink);
         let state = control.end();
         // A run that failed neither finished nor was cancelled. The error says
         // so.

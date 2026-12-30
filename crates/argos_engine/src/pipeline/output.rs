@@ -25,7 +25,7 @@ use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
 use super::inventory::Inventory;
-use super::{Scan, consolidate};
+use super::{Monitor, Scan, StageBound, consolidate};
 use crate::ScanError;
 use crate::carve::compose::compose;
 use crate::carve::raster::{self, MAX_DECODE_BYTES};
@@ -90,17 +90,17 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         // Cancelling means to stop searching and write what was found, which on
         // a large medium took hours. A second request, made while the writing
         // runs, stops that too.
-        let asked_before = self.control.stops_requested();
+        let Monitor { control, progress } = self.monitor;
+        let asked_before = control.stops_requested();
         // Counts what was settled and not what was stored, or the bar would
         // never fill.
         let total = findings
             .iter()
             .fold(0_u64, |sum, finding| sum.saturating_add(finding.length()));
-        self.progress.emit(ScanEvent::StageStarted {
-            stage: Stage::Report,
-            unit: Unit::Bytes,
-            total,
-        });
+        let unit = Unit::Bytes;
+        let stage = self
+            .monitor
+            .start(Stage::Report, StageBound::Work { total, unit });
 
         let config = self.config;
         let recovered = thread::scope(|scope| {
@@ -113,9 +113,9 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 scope.spawn(move || describe(&queue, &out, config));
             }
             let mut writer = Writer {
-                view: &mut self.views[0],
+                view: &mut self.medium.views[0],
                 sink,
-                progress: self.progress,
+                progress,
                 report: &mut self.report,
                 inventory: &mut inventory,
                 min_long_side: config.min_long_side,
@@ -133,18 +133,13 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             let mut done = 0_u64;
             for finding in &findings {
                 // Between two artifacts, so that no file is left half written.
-                self.control.wait_while_paused(self.progress);
-                if self.control.stops_requested() > asked_before {
+                control.wait_while_paused(progress);
+                if control.stops_requested() > asked_before {
                     break;
                 }
                 writer.dispose(finding)?;
                 done = done.saturating_add(finding.length());
-                self.progress.emit(ScanEvent::StageProgress {
-                    stage: Stage::Report,
-                    unit: Unit::Bytes,
-                    done,
-                    total,
-                });
+                stage.report(done);
             }
             Ok::<_, ScanError>(writer.finish())
         })?;
@@ -157,10 +152,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             let unscored = rows.len() - scored;
             self.report.triage = TriageRun::scored(RULES_VERSION, scored as u64, unscored as u64);
         }
-        self.progress.emit(ScanEvent::StageFinished {
-            stage: Stage::Report,
-            findings: self.report.artifacts,
-        });
+        stage.finish(self.report.artifacts);
         Ok(())
     }
 
