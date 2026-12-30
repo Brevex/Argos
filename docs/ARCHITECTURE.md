@@ -71,26 +71,37 @@ other: the `argos` program joins them.
    each limit was measured is in the comments of commit `f844fb4`. Two shots of
    one scene look alike to both, and the pixels on both sides of a join tell them
    apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
-   places tell as much, neither is taken and the manifest names both. The number
-   of units is asked last: a photograph that ends with another one than its header
-   states goes back to where its pixels are torn, or else to its weakest join. Of
-   a photograph that does not get whole, the part that is sure is kept. When some
-   of it was written over, the rest is put around that, with grey for what is
-   gone ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The end is
+   places tell as much, neither is taken and the manifest names both. Files are
+   stored in whole clusters, so a piece is looked for only where one of these
+   begins. The number of units is asked last: a photograph that ends with another
+   one than its header states goes back to where its pixels are torn, or else to
+   its weakest join. Of a photograph that does not get whole, the part that is
+   sure is kept. When some of it was written over, the rest is put around that,
+   with grey for what is gone
+   ([rebuild.rs](../crates/argos_engine/src/carve/rebuild.rs)). The end is
    counted back from the last unit. The thumbnail says that it is the
    photograph's own, and so does the number of bytes in between. Where less than
    a row is gone, the lines above and below the hole say how much. The place of
    any other piece between two holes is where the thumbnail shows it. Where such
    a piece begins and ends its pixels say
-   ([compose.rs](../crates/argos_engine/src/carve/compose.rs)). With nothing behind
-   the first hole the beginning is reported as partial. What nobody has then are
-   pieces of photographs whose header is gone. Each is shown as a picture of its
-   own, with the header of another photograph or the one that most cameras write
+   ([compose.rs](../crates/argos_engine/src/carve/compose.rs)). With nothing
+   behind the first hole the beginning is reported as partial. Broken images
+   below the least size are not searched for: on a used disk the thumbnail caches
+   outnumber the photographs a hundred to one. What nobody has then are pieces of
+   photographs whose header is gone. Each is shown as a picture of its own, with
+   the header of another photograph or the one that most cameras write
    ([graft.rs](../crates/argos_engine/src/carve/graft.rs)). The halves of two
    photographs that lie one behind the other can pass for a whole one, so those
    that validated are asked for their pixels too, and searched for like the
-   others when these are torn. The chunks of a PNG prove their joins by checksum
-   ([png.rs](../crates/argos_engine/src/carve/png.rs)).
+   others when these are torn. Where two photographs come to the same bytes, the
+   one with the surer joins has them, and the other is put together again
+   without. Every worker starts from the same claims, which change only between
+   two rounds, so any number of them gives the same result
+   ([reassembly.rs](../crates/argos_engine/src/pipeline/reassembly.rs)). The
+   chunks of a PNG prove their joins by checksum
+   ([png.rs](../crates/argos_engine/src/carve/png.rs)). Thousands of places are
+   tried for each, so its part of the disk is read once and they are tried in
+   memory.
 6. **Report.** Findings of the same bytes become one: the one with a name, or
    else the one with the best evidence. Each ends before the first byte that did
    not read, and one that lies inside another at least as strong is left out.

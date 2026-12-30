@@ -1,44 +1,3 @@
-//! Rebuilding images whose bytes are not contiguous.
-//!
-//! This decides which images are searched for, spends the time of the stage, and
-//! says what is left of those that stay incomplete. The search is two. A
-//! photograph is put together by what its picture shows ([`reassemble_photographs`]), and a
-//! PNG by the checksums of its chunks ([`PieceSearch`]).
-//!
-//! The latter tries thousands of places for each image, and reads a few dozen
-//! bytes at each. On a spinning disk the seeks would cost a thousand times more
-//! than the rest. So the medium is read in regions, in order, and the places are
-//! tried in memory.
-//!
-//! Putting together the photographs that the medium holds in pieces.
-//!
-//! [`join`] does that for one of them. It has to know what lies on the medium,
-//! and what all the others take of it. So the work goes in steps:
-//!
-//! 1. The first piece of each photograph is followed to its end. That says which
-//!    bytes are the photograph's own, and how surely.
-//! 2. The data of JPEGs that nobody has is read once for each coding, in the
-//!    order of the medium, and what it says is kept in memory ([`DecodableRuns`]).
-//! 3. Each photograph is put together as if there were no other. Where two of them
-//!    come to the same bytes, the one with the surer joins has them, and the other
-//!    is put together again without.
-//! 4. Of one that is not whole then, the middle can be gone. Its end is looked for
-//!    behind that ([`rebuild`]).
-//! 5. What is sure of those that are not whole is reported.
-//! 6. What nobody has then are pieces of photographs whose header is gone, or that
-//!    have no place in their own. Each is shown as a picture of its own ([`graft`]),
-//!    with the header of another photograph of its coding, or with what most cameras
-//!    write. A photograph of whose header only the front is gone comes back with the rest
-//!    of that.
-//!
-//! An image that is whole as it lies can be the halves of two photographs all the
-//! same. One whose pixels say so ([`find_break`]) is looked at as the others are. It
-//! stays what it is when nothing else goes on there and nobody has a surer claim
-//! to its bytes.
-//!
-//! What a thread finds does not depend on what the others are at. So the result
-//! is the same with any number of them.
-
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,53 +28,19 @@ use crate::finding::{
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Manifest};
 
-/// Bytes of the medium held in memory while its headers are searched. Four times
-/// [`MAX_GAP_BYTES`]: a region holds the whole reach of every header in it, on both
-/// sides, so nothing is read more than twice.
 const REGION_BYTES: u64 = 4 * MAX_GAP_BYTES;
-
-/// Large enough to stay sequential, small enough that an unreadable sector costs a
-/// piece and not the region.
 const REGION_READ_BYTES: usize = 4 * 1024 * 1024;
-
-/// Most runs of leftover data that a manifest lists, in about 20 MB of it. The
-/// estimate for a disk of 1 TB in use for ten years is half as many.
 const MAX_LEFTOVERS: usize = 1 << 18;
-
-/// Most photographs whose headers are read for the data of others, the largest ones, and
-/// how large one of them is at the least. Each is a place for a hard disk to go to, and all
-/// cameras together have a few dozen headers.
 const MAX_DONORS: usize = 1 << 12;
 const MIN_DONOR_BYTES: u64 = 64 * 1024;
-
-/// Codings that the medium is read for at once. Nearly all cameras share a handful.
-/// Programs that make tables of their own for each image have as many as they made images.
 const MAX_CODINGS_PER_PASS: usize = 32;
-
-/// Most bytes of memory for what the data of a medium says. It takes a thirteenth of that
-/// data, so this is enough for 13 GB.
 const MAX_INDEX_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Bytes of the medium that one thread reads for the index in one go, and most bytes of
-/// memory for what they say. Only a crafted medium says as much as it has bytes.
 const MAX_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Bytes between two pieces of data that are read for nothing, because a hard disk takes
-/// as long to go past them.
 const MAX_READ_THROUGH_BYTES: u64 = 1024 * 1024;
-
-const _: () = assert!((MAX_CACHED_BLOCKS * CACHE_BLOCK_BYTES) as u64 > MAX_WINDOW_BYTES);
-
-/// How far a run is followed out of the window that it begins in: further than any piece
-/// of a photograph goes.
 const MAX_RUN_OVERREACH_BYTES: u64 = 16 * 1024 * 1024;
-
-/// How often photographs are put together that another one had an influence on.
 const MAX_ROUNDS: usize = 4;
-
-/// Less than this of a photograph is a few rows at the top and grey below. The candidate
-/// is in the manifest either way.
 const MIN_SHOWN_FRACTION: f64 = 0.05;
+const _: () = assert!((MAX_CACHED_BLOCKS * CACHE_BLOCK_BYTES) as u64 > MAX_WINDOW_BYTES);
 
 type RecoveredImage<'a> = (Format, Confidence, &'a [ByteRange]);
 
@@ -132,15 +57,11 @@ struct ReassemblyContext<'a> {
 
 #[derive(Default)]
 struct ReassemblyOutcome {
-    /// The bytes of which it is known what they are. Two artifacts over the same bytes
-    /// would be two reports of one file.
     taken: Spans,
     whole: Vec<Finding>,
     partial: Vec<Finding>,
     grafts: Vec<Finding>,
-    /// Where those begin that were looked at. Of any other nothing is said.
     examined: HashSet<ByteOffset>,
-    /// Where those of them begin that are whole as they lie after all.
     contiguous: HashSet<ByteOffset>,
     attempted: u64,
     cost: Cost,
@@ -148,8 +69,6 @@ struct ReassemblyOutcome {
 }
 
 impl<V: Read + Seek + Send> Scan<'_, V> {
-    /// Takes up what the run found out that wrote the manifest `earlier`. What came
-    /// back then has its bytes.
     pub(super) fn resume_from_manifest(&mut self, earlier: Manifest) -> ReassemblyInput {
         let images = || {
             let images = earlier.artifacts.iter();
@@ -184,8 +103,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         input
     }
 
-    /// Searches for the missing pieces of every image that broke, and reports
-    /// what there is of those it could not complete.
     pub(super) fn reassemble(&mut self, mut input: ReassemblyInput) {
         let mut broken = mem::take(&mut self.report.fragmentation);
         let taken = self.known_bytes(&broken);
@@ -233,9 +150,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         images.map(|image| (image.format, image.confidence, &*image.extents))
     }
 
-    /// The bytes of which it is known what they are, before any of the `broken`
-    /// images is searched for: those of what came back, those that files have
-    /// today, and all that lies outside of the scan or does not read.
     fn known_bytes(&self, broken: &[BrokenImage]) -> Spans {
         let mut known = self.in_use.clone();
         known.insert(0..self.range.start.get());
@@ -245,20 +159,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         known
     }
 
-    /// Recovers images the medium holds in pieces, of which `broken` are the
-    /// beginnings. The bytes in `taken` are not theirs.
-    ///
-    /// One budget of time covers the whole stage, or a medium with thousands of
-    /// broken images would turn a scan into days of work. The report says when
-    /// it ran out.
     fn search_for_pieces(
         &mut self,
         mut broken: Vec<BrokenImage>,
         taken: Spans,
         input: &ReassemblyInput,
     ) -> ReassemblyOutcome {
-        // On a used disk the thumbnail caches outnumber the photographs a hundred to
-        // one, and would use up the time.
         let all = broken.len();
         broken.retain(|broken| broken.meets_min_long_side(self.config.min_long_side));
         self.report.coverage.reassembly_skipped_small = (all - broken.len()) as u64;
@@ -267,7 +173,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             (broken.into_iter()).partition(|broken| broken.format == Format::Jpeg);
         let scan_end = self.range.end_saturating().get();
         let regions = plan_regions(&pngs, scan_end);
-        // Only an earlier version does not say where to look.
         let around = match self.report.leftovers {
             Some(_) => Vec::new(),
             None => plan_regions(&photographs, scan_end),
@@ -317,7 +222,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         outcome: ReassemblyOutcome,
         discontinuous: &HashMap<ByteOffset, ByteRange>,
     ) {
-        // Of one that was whole as it lay the search says what it is.
         self.findings.retain(|finding| {
             let start = finding.start();
             finding.confidence != Confidence::ContiguousCarve
@@ -335,7 +239,6 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
                 _ => coverage.partial_prefixes += 1,
             }
         }
-        // What there is of the others can still be a piece of something.
         if let Some(leftovers) = &mut self.report.leftovers {
             let contiguous = outcome.contiguous.iter();
             let contiguous = contiguous.filter_map(|start| discontinuous.get(start));
@@ -354,9 +257,6 @@ fn starts_of(broken: &[BrokenImage]) -> HashSet<ByteOffset> {
     broken.iter().map(|broken| broken.start).collect()
 }
 
-/// The bytes of `images`, but for what there is of those that are `broken`: that says
-/// nothing of one but where it begins. One that is whole as it lies is among them when its
-/// pixels are torn.
 fn claimed_bytes<'a>(
     images: impl Iterator<Item = RecoveredImage<'a>>,
     broken: &[BrokenImage],
@@ -376,8 +276,6 @@ fn claimed_bytes<'a>(
         .collect()
 }
 
-/// Where the photographs of `images` begin whose header reads the data of others: the
-/// largest of those that came back whole.
 fn donor_starts<'a>(images: impl Iterator<Item = RecoveredImage<'a>>) -> Vec<ByteOffset> {
     let mut donors: Vec<(Reverse<u64>, ByteOffset)> = images
         .filter_map(|(format, confidence, extents)| {
@@ -392,10 +290,6 @@ fn donor_starts<'a>(images: impl Iterator<Item = RecoveredImage<'a>>) -> Vec<Byt
     donors.into_iter().map(|(_, start)| start).collect()
 }
 
-/// What decoded of an image that could not be completed. The bytes are the medium's own,
-/// from the header to the last whole unit. Only a JPEG is reported this way: its decoder
-/// accounts for the frame unit by unit, and nothing says how many rows the chunks of a PNG
-/// hold.
 fn decoded_prefix(broken: &BrokenImage) -> Option<Finding> {
     if broken.format != Format::Jpeg || broken.decoded_fraction() < MIN_SHOWN_FRACTION {
         return None;
@@ -407,7 +301,6 @@ fn decoded_prefix(broken: &BrokenImage) -> Option<Finding> {
     })
 }
 
-/// Leaves the longest [`MAX_LEFTOVERS`] of `runs`, in the order of the medium.
 fn keep_longest(runs: &mut Vec<ByteRange>) {
     if runs.len() > MAX_LEFTOVERS {
         runs.sort_unstable_by_key(|run| (Reverse(run.len), run.start));
@@ -416,12 +309,6 @@ fn keep_longest(runs: &mut Vec<ByteRange>) {
     }
 }
 
-/// Where the pieces of photographs can lie that nobody has: the blocks that hold the data of
-/// a JPEG and are not `taken`, with those next to them.
-///
-/// The clusters of a volume need not begin where the blocks do, so the first block of a
-/// piece and the last one can be half another file's. A flat part of a picture does not look
-/// like the data of one, and neither does its end.
 fn locate_leftovers(block_map: &BlockMap, taken: &Spans) -> Vec<ByteRange> {
     const BLOCK: u64 = BLOCK_BYTES as u64;
     const MAX_FLAT_BYTES: u64 = 16 * BLOCK;
@@ -433,7 +320,6 @@ fn locate_leftovers(block_map: &BlockMap, taken: &Spans) -> Vec<ByteRange> {
     };
     let mut pieces: Vec<Range<u64>> = Vec::new();
     for free in block_map.jpeg.iter().flat_map(|&run| taken.gaps_in(run)) {
-        // What is left of a block that somebody has a part of is seldom a piece.
         if free.end - free.start < BLOCK {
             continue;
         }
@@ -458,8 +344,6 @@ fn locate_leftovers(block_map: &BlockMap, taken: &Spans) -> Vec<ByteRange> {
         .collect()
 }
 
-/// The same for a manifest that does not say where the data of JPEGs lies. Each of the
-/// `regions` is a step.
 fn locate_leftovers_in<V: Read + Seek>(
     regions: &[RegionPlan],
     view: &mut V,
@@ -481,7 +365,6 @@ fn locate_leftovers_in<V: Read + Seek>(
     locate_leftovers(&block_map, taken)
 }
 
-/// Where the JPEG that is whole as `image` breaks all the same ([`join::find_break`]).
 pub(super) fn find_break<V: Read + Seek>(
     view: &mut V,
     image: ByteRange,
@@ -500,23 +383,6 @@ pub(super) fn find_break<V: Read + Seek>(
     join::find_break(view, &photograph, end, scratch)
 }
 
-/// Puts the photographs together that the medium holds in pieces.
-///
-/// 1. The first piece of each photograph is followed to its end. That says which
-///    bytes are the photograph's own, and how surely.
-/// 2. The data of JPEGs that nobody has is read once for each coding, in the
-///    order of the medium, and what it says is kept in memory ([`DecodableRuns`]).
-/// 3. Each photograph is put together as if there were no other. Where two of them
-///    come to the same bytes, the one with the surer joins has them, and the other
-///    is put together again without.
-/// 4. Of one that is not whole then, the middle can be gone. Its end is looked for
-///    behind that ([`rebuild`]).
-/// 5. What nobody has then are pieces of photographs whose header is gone, or that
-///    have no place in their own. Each is shown as a picture of its own ([`graft`]).
-/// 6. What is sure of those that are not whole is reported.
-///
-/// What a thread finds does not depend on what the others are at. So the result
-/// is the same with any number of them.
 struct PhotographSearch<'a, V> {
     context: ReassemblyContext<'a>,
     workers: Vec<Worker<'a, V>>,
@@ -533,11 +399,9 @@ struct PhotographCandidate {
     start: ByteOffset,
     mcu_count: u32,
     first_piece: FirstPiece,
-    /// All of it, when it is whole as it lies.
     contiguous: Option<ByteRange>,
     assembly: Assembly,
     rebuilt: Option<Rebuilt>,
-    /// Whether it is whole and has its bytes.
     is_settled: bool,
 }
 
@@ -550,14 +414,12 @@ struct FollowedPhotograph {
 
 type CodingGroups = BTreeMap<Box<[u8]>, CodingGroup>;
 
-/// Photographs whose data is read with the same tables.
 #[derive(Default)]
 struct CodingGroup {
     photographs: Vec<usize>,
     donors: Vec<HeaderDonor>,
 }
 
-/// A photograph by its place among the candidates, and its coding by its place in the index.
 #[derive(Clone, Copy)]
 struct IndexedPhotograph {
     candidate: usize,
@@ -582,7 +444,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         }
     }
 
-    /// Each photograph is three steps of the stage, and what nobody has is one.
     fn run(mut self, broken: &[BrokenImage]) {
         let codings = self.group_by_coding(broken);
         for codings in codings.chunks(MAX_CODINGS_PER_PASS) {
@@ -595,16 +456,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         self.finish();
     }
 
-    /// Groups the photographs by the coding of their data. In both orders those come first
-    /// of which the most is there, and those last that are whole as they lie. Behind them
-    /// come the codings that others have, first the common ones: that of the reference and
-    /// those that cameras use.
     fn group_by_coding(&mut self, broken: &[BrokenImage]) -> Vec<CodingGroup> {
         let mut groups = CodingGroups::new();
-        // Some headers have another one in them, for the same data. The outer one
-        // comes first, and has all that the inner one has. But when only the
-        // thumbnail of the inner one shows the picture, the outer header broke off in
-        // front of that and led into it by chance.
         let mut by_data: BTreeMap<u64, (PhotographCandidate, Box<[u8]>)> = BTreeMap::new();
         for followed in self.follow_first_pieces(broken) {
             let FollowedPhotograph {
@@ -615,8 +468,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
             } = followed;
             let group = groups.entry(coding_key.clone()).or_default();
             group.donors.extend(donor);
-            // One that breaks off before its first cluster ends was cut short as a file,
-            // and has nowhere to go on. What decodes of it is all that is said.
             if candidate.first_piece.mcus > 0 {
                 self.outcome.examined.insert(candidate.start);
             }
@@ -645,7 +496,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
             stage.step();
             let followed = worker.follow_first_piece(broken.start, taken, context);
             if followed.is_none() {
-                // Nobody searches for it either.
                 stage.step();
                 stage.step();
             }
@@ -670,11 +520,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         }
     }
 
-    /// Puts together the photographs of a few `codings`, for which the medium is
-    /// read once.
     fn reassemble_codings(&mut self, codings: &[CodingGroup]) {
         let scratch = &mut Scratch::new();
-        // Any of them has the header for the data of all.
         let codings: Vec<(JpegHeader, &CodingGroup)> = codings
             .iter()
             .filter_map(|coding| Some((coding.donors.first()?.header(scratch)?, coding)))
@@ -693,8 +540,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         self.graft_orphans(&codings, &index, &claimed);
     }
 
-    /// What the data says that is left, read as that of each of the `codings`. Of one that
-    /// no photograph is put together for it is only where its data lies.
     fn read_index(&mut self, codings: &[(JpegHeader, &CodingGroup)]) -> Vec<DecodableRuns> {
         const WINDOWS_PER_WORKER: usize = 8;
 
@@ -715,7 +560,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                     worker.read_window(window, codings, taken, context)
                 },
             );
-            // In the order of the medium, so that chance has no part in what is left out.
             for runs_by_coding in read.into_iter().flatten() {
                 held_bytes += memory_bytes(&runs_by_coding);
                 if held_bytes > MAX_INDEX_BYTES {
@@ -753,7 +597,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                     continue;
                 };
                 self.outcome.cost.merge(cost);
-                // One that was told to stop was not searched for to the end.
                 let Some(assembly) = assembly else { continue };
                 self.outcome.attempted += u64::from(round == 0);
                 let candidate = &mut self.candidates[open.candidate];
@@ -772,9 +615,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         }
     }
 
-    /// Gives the photographs that are `whole` their bytes, and returns these. The one
-    /// with the surest joins comes first, and one that has bytes of those before it
-    /// stays as it is.
     fn claim_whole(&mut self, mut whole: Vec<usize>) -> Spans {
         let certainty = |index: usize| self.candidates[index].assembly.certainty;
         whole.sort_by(|&one, &other| {
@@ -795,7 +635,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                 self.outcome.contiguous.insert(candidate.start);
                 continue;
             }
-            // One in a single piece did not read the first time.
             let (stage, confidence) = if is_contiguous {
                 (Stage::Carve, Confidence::ContiguousCarve)
             } else {
@@ -807,10 +646,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         claimed
     }
 
-    /// Looks for what is left of the `open` photographs behind what is gone of them. Of two
-    /// that come to the same bytes those are the ones of the photograph that they lie
-    /// nearest to. The other looks again. Returns what is taken then, with what is known of
-    /// all.
     fn recover_after_gaps(
         &mut self,
         mut open: Vec<IndexedPhotograph>,
@@ -853,8 +688,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         claimed
     }
 
-    /// What is known of those that are not whole is theirs, and of what two claim the one with
-    /// the surer joins has it.
     fn claim_partial(&mut self) -> Spans {
         let partial = self.candidates.iter_mut();
         let mut partial: Vec<&mut PhotographCandidate> = partial
@@ -888,15 +721,12 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         refused
     }
 
-    /// Shows the pieces of photographs that nobody has, each with one of the headers that read
-    /// its data.
     fn graft_orphans(
         &mut self,
         codings: &[(JpegHeader, &CodingGroup)],
         index: &[DecodableRuns],
         claimed: &Spans,
     ) {
-        // Data that reads as that of two codings is there for each of them.
         let mut by_key: BTreeMap<Box<[u8]>, (&DecodableRuns, Vec<HeaderDonor>)> = BTreeMap::new();
         for ((header, coding), runs) in codings.iter().zip(index) {
             let same_data = by_key.entry(header.coding_key_without_layout());
@@ -926,7 +756,6 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     }
 
     fn finish(mut self) {
-        // One that nobody could search for to the end is what it was.
         let taken = &self.outcome.taken;
         let whole = (self.candidates.iter().enumerate()).filter(|(_, candidate)| {
             !candidate.is_settled
@@ -945,14 +774,11 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         } = self.outcome;
         taken.unite(claimed);
         *partial = partial_findings(self.candidates, taken);
-        // Whoever turned out to have the bytes of one has them.
         grafts.retain(|graft| graft.extents.iter().all(|&extent| taken.insert(extent)));
     }
 }
 
 impl<V: Read + Seek> Worker<'_, V> {
-    /// The photograph at `start`, when it reads up to its data and there is a
-    /// decoder for that.
     fn read_photograph(
         &mut self,
         start: ByteOffset,
@@ -1032,7 +858,6 @@ impl<V: Read + Seek> Worker<'_, V> {
                         .min(reach),
                     scratch: &mut self.scratch,
                 };
-                // What lies before a place that does not read is kept.
                 let _ = runs.read(source, starts.clone());
             }
             if coding.photographs.is_empty() {
@@ -1085,7 +910,6 @@ impl<V: Read + Seek> Worker<'_, V> {
         context: ReassemblyContext<'_>,
     ) -> (Vec<Graft>, Cost) {
         let Self { view, scratch } = self;
-        // The last of its pieces is looked at first.
         let Range { start, end } = run.range.into();
         view.fetch_exclusively(turn, start.max(end.saturating_sub(MAX_WINDOW_BYTES))..end);
         let grids = &grids_of_orphan(context.volumes, run.range.start);
@@ -1095,8 +919,6 @@ impl<V: Read + Seek> Worker<'_, V> {
 }
 
 impl PhotographCandidate {
-    /// Lets one that is whole as it lies be that when nothing better came of it,
-    /// unless some of it is `taken` by now.
     fn restore_contiguous_if_free(&mut self, taken: &Spans) {
         let Some(image) = self.contiguous.filter(|_| !self.assembly.is_whole) else {
             return;
@@ -1105,7 +927,6 @@ impl PhotographCandidate {
             extents: vec![image],
             mcus: self.mcu_count,
             is_whole: true,
-            // It would not be here if nothing spoke against it.
             certainty: f32::MIN,
             possible_continuations: None,
         };
@@ -1119,8 +940,6 @@ impl PhotographCandidate {
         unclaimed_prefix(&assembly.extents, header_len, taken) == assembly.extents
     }
 
-    /// Leaves it what nobody has of the pieces that were put together, up to the
-    /// first byte that is `taken`.
     fn drop_claimed(&mut self, taken: &Spans) {
         let assembly = &mut self.assembly;
         let left = unclaimed_prefix(&assembly.extents, self.first_piece.header_len, taken);
@@ -1131,13 +950,10 @@ impl PhotographCandidate {
         let mcus = u128::from(assembly.mcus) * u128::from(left_len) / u128::from(held_len);
         assembly.mcus = u32::try_from(mcus).unwrap_or(assembly.mcus);
         assembly.extents = left;
-        // These were found behind all of it.
         assembly.possible_continuations = None;
         self.rebuilt = None;
     }
 
-    /// Whether it can turn out otherwise now that the `claimed` bytes have an owner: some of
-    /// its own, or one of two places between which it could not choose.
     fn is_open_after(&self, claimed: &Spans) -> bool {
         let mut continuations = self.assembly.possible_continuations.iter().flatten();
         let has_changed = (self.assembly.extents.iter()).any(|&extent| claimed.overlaps(extent))
@@ -1182,7 +998,6 @@ impl PhotographCandidate {
     }
 }
 
-/// In both orders those come first of which the most is there.
 fn order_by_gain(groups: CodingGroups, candidates: &[PhotographCandidate]) -> Vec<CodingGroup> {
     let (mut codings, mut others): (Vec<_>, Vec<_>) =
         (groups.into_values()).partition(|coding| !coding.photographs.is_empty());
@@ -1190,7 +1005,6 @@ fn order_by_gain(groups: CodingGroups, candidates: &[PhotographCandidate]) -> Ve
         sort_by_most_gain(&mut coding.photographs, candidates, |index| *index);
     }
     sort_by_most_gain(&mut codings, candidates, |coding| coding.photographs[0]);
-    // A program that makes tables for each image makes them for that alone.
     let is_common = |coding: &CodingGroup| {
         (coding.donors.iter()).any(|donor| donor.start_on_medium().is_none())
     };
@@ -1201,9 +1015,6 @@ fn order_by_gain(groups: CodingGroups, candidates: &[PhotographCandidate]) -> Ve
     codings
 }
 
-/// Sorts `items` by how much there is of the photograph that each stands for.
-/// Those with as much stay in the order of the medium. One that is whole as it
-/// lies has nothing to gain in most cases, so it comes behind all others.
 fn sort_by_most_gain<T>(
     items: &mut [T],
     candidates: &[PhotographCandidate],
@@ -1217,11 +1028,7 @@ fn sort_by_most_gain<T>(
     });
 }
 
-/// What is sure of photographs that are not whole, up to the first byte that is
-/// `taken`. Of two that come to the same bytes the one with the surer joins has
-/// them.
 fn partial_findings(mut candidates: Vec<PhotographCandidate>, taken: &mut Spans) -> Vec<Finding> {
-    // The sort is stable, so those that are as sure stay in the order of the medium.
     candidates.sort_by(|one, other| {
         let [one, other] = [one, other].map(|candidate| candidate.assembly.certainty);
         other.total_cmp(&one)
@@ -1240,8 +1047,6 @@ fn partial_findings(mut candidates: Vec<PhotographCandidate>, taken: &mut Spans)
     partial
 }
 
-/// What nobody has of the pieces of a photograph, up to the first byte that is
-/// `taken`. The first `header_len` bytes are its own.
 fn unclaimed_prefix(extents: &[ByteRange], header_len: u64, taken: &Spans) -> Vec<ByteRange> {
     let mut data = extents.to_vec();
     if let Some(first) = data.first_mut() {
@@ -1277,14 +1082,12 @@ fn memory_bytes(runs_by_coding: &[DecodableRuns]) -> usize {
     runs_by_coding.iter().map(DecodableRuns::memory_bytes).sum()
 }
 
-/// A part of the medium that is read in one go, and the leftovers in it.
 #[derive(Debug, PartialEq, Eq)]
 struct ReadWindow {
     range: Range<u64>,
     runs: Vec<Range<u64>>,
 }
 
-/// Divides `runs`, which are in the order of the medium, into windows.
 fn plan_read_windows(runs: impl Iterator<Item = Range<u64>>) -> Vec<ReadWindow> {
     let mut windows: Vec<ReadWindow> = Vec::new();
     for Range { mut start, end } in runs {
@@ -1310,11 +1113,6 @@ fn plan_read_windows(runs: impl Iterator<Item = Range<u64>>) -> Vec<ReadWindow> 
     windows
 }
 
-/// Puts the PNG images together of which `broken` are the beginnings, `regions` after each
-/// other. Each of both is a step. The search tries thousands of places for each image, and
-/// reads a few dozen bytes at each. On a spinning disk the seeks would cost a thousand times
-/// more than the rest. So the medium is read in regions, in order, and the places are tried
-/// in memory.
 fn reassemble_pngs<V: Read + Seek + Send>(
     broken: &[BrokenImage],
     regions: &[RegionPlan],
@@ -1324,8 +1122,6 @@ fn reassemble_pngs<V: Read + Seek + Send>(
 ) {
     let stage = context.stage;
     let mut workers: Vec<Scratch> = views.iter().map(|_| Scratch::new()).collect();
-    // Allocated once at the size of the largest region: while a buffer grows, the
-    // old and the new one both exist.
     let largest = regions.iter().map(|plan| plan.range.len).max();
     let mut buffer = Vec::with_capacity(usize::try_from(largest.unwrap_or(0)).unwrap_or(0));
     for plan in regions {
@@ -1341,11 +1137,7 @@ fn reassemble_pngs<V: Read + Seek + Send>(
             stage.step();
             attempt
         });
-        // Every thread started from the same bytes that are taken. A result holds
-        // if it still does after those before it, and is looked for again
-        // otherwise. So any number of threads gives what one would.
         for (broken, attempt) in broken.iter().zip(attempts) {
-            // An image that the search never reached is not one it failed on.
             let Some(mut attempt) = attempt else { continue };
             outcome.attempted += 1;
             outcome.cost.merge(attempt.cost);
@@ -1365,22 +1157,13 @@ fn reassemble_pngs<V: Read + Seek + Send>(
     }
 }
 
-/// A stretch of the medium to hold in memory, and the images whose pieces are searched for
-/// in it, by their places in the order of the medium.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RegionPlan {
     range: ByteRange,
     images: Range<usize>,
 }
 
-/// Groups fragmentation points into regions, in medium order.
-///
-/// A region takes a header only if it holds the header's whole reach, so where
-/// a region ends never shortens a search. A header whose reach is wider than a
-/// region is taken alone and searched as far as the region goes.
 fn plan_regions(broken: &[BrokenImage], medium_len: u64) -> Vec<RegionPlan> {
-    // The hypotheses begin at the header, so a region that ended before the break
-    // point would hold none that decodes.
     let reach_of = |broken: &BrokenImage| {
         let from = broken.break_at.max(broken.start).get();
         from.saturating_add(MAX_GAP_BYTES).min(medium_len)
@@ -1394,8 +1177,6 @@ fn plan_regions(broken: &[BrokenImage], medium_len: u64) -> Vec<RegionPlan> {
         let within = reaches.take_while(|reach| *reach <= limit);
         let images = first..first + within.clone().count().max(1);
         first = images.end;
-        // The furthest reach is not always the last header's: one that broke early
-        // can follow one that broke late.
         let end = within.max().unwrap_or(limit);
         if end > start {
             let range = ByteRange::from(start..end);
@@ -1407,13 +1188,10 @@ fn plan_regions(broken: &[BrokenImage], medium_len: u64) -> Vec<RegionPlan> {
 
 struct LoadedRegion {
     start: u64,
-    /// Handed on to the next region once this one is searched.
     bytes: Vec<u8>,
 }
 
 impl LoadedRegion {
-    /// Reads `range` but for what is `unreadable`, reusing `bytes`. What was not read, or
-    /// could not be, stays zero and gives no candidate blocks.
     fn load<V: Read + Seek>(
         view: &mut V,
         range: ByteRange,
@@ -1464,13 +1242,10 @@ impl LoadedRegion {
             must_stop: || context.stage.must_stop(),
             scratch,
         };
-        // A first piece that runs out of the region is not all there to decode.
         search.run(broken).unwrap_or_default()
     }
 }
 
-/// A region addressed as the medium is. An offset outside it reads as the end
-/// of the input, so a hypothesis that reaches out of it fails.
 struct RegionView<'a> {
     region: &'a LoadedRegion,
     position: u64,
@@ -1501,20 +1276,6 @@ impl Seek for RegionView<'_> {
     }
 }
 
-/// The grid of the image that begins at `header`: the allocation units of the
-/// volume it lies in.
-///
-/// A fragment begins on one of them and nowhere else. On 32 KiB clusters that
-/// is an eighth of the hypotheses a 4 KiB grid needs for the same reach.
-///
-/// Volumes of several formats can lie over one another. A file begins where a
-/// unit does, so of theirs only the grids that hold the header count, and the
-/// finest of those holds every place of the others. When none does, the volume of
-/// the file is not known, and the smallest cluster in ordinary use is taken,
-/// counted from the header.
-///
-/// An image inside another file begins at any byte and tells nothing. Then it
-/// is the grid of the one volume there, or that of the medium.
 fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> ClusterGrid {
     let at = header.get();
     let mut grids: Vec<ClusterGrid> = volume_grids_at(volumes, header).collect();
@@ -1530,15 +1291,11 @@ fn allocation_grid(volumes: &[Volume], header: ByteOffset) -> ClusterGrid {
     }
 }
 
-/// The same with the grids of all volumes that it lies in. Any of them can have
-/// written over the image since.
 fn grids_of_image(volumes: &[Volume], header: ByteOffset) -> ClusterGrids {
     let own = allocation_grid(volumes, header);
     ClusterGrids::new(own, volume_grids_at(volumes, header))
 }
 
-/// The grids of all volumes that `at` lies in, for data of which it is not known where
-/// its file begins.
 fn grids_of_orphan(volumes: &[Volume], at: ByteOffset) -> ClusterGrids {
     ClusterGrids::new(ClusterGrid::default(), volume_grids_at(volumes, at))
 }
@@ -1576,8 +1333,6 @@ mod tests {
     use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
     use crate::fs::{FsKind, Origin, Volume};
 
-    /// A volume of 64 MiB at sector `first`, with units of `unit` bytes that
-    /// begin `behind` its start.
     fn volume(first: u64, unit: u64, behind: u64) -> Volume {
         Volume {
             kind: FsKind::Fat32,
@@ -1595,22 +1350,17 @@ mod tests {
         let (old, new) = (volume(63, 32 * KIB, 0), volume(0, 4 * KIB, 0));
         let tables = volume(63, 32 * KIB, 7 * 512);
         let sector = |sector: u64| sector * 512;
-        // The volumes, the header, and the unit and the origin of the grid.
         let cases: [(&[Volume], u64, u64, u64); 13] = [
             (&[], 40 * KIB, 4 * KIB, 0),
             (&[], sector(63), 4 * KIB, 3584),
-            // Inside a document, which tells nothing.
             (&[], 40 * KIB + 100, 4 * KIB, 0),
             (&[old], sector(63 + 64), 32 * KIB, sector(63)),
             (&[old], sector(63 + 64) + 100, 32 * KIB, sector(63)),
             (&[tables], sector(63 + 7 + 64), 32 * KIB, sector(6)),
-            // In front of the volume and behind it.
             (&[old], sector(62), 4 * KIB, 3072),
             (&[old], 65 << 20, 4 * KIB, 0),
-            // One format over another: the one whose file this can be.
             (&[new, old], sector(63 + 64), 32 * KIB, sector(63)),
             (&[new, old], 40 * KIB, 4 * KIB, 0),
-            // The only one there is not the one whose file this is.
             (&[new], sector(63 + 64), 4 * KIB, 3584),
             (&[volume(0, 32 * KIB, 0), new], 64 * KIB, 4 * KIB, 0),
             (&[volume(0, KIB, 0)], 3 * KIB, KIB, 0),
@@ -1645,8 +1395,6 @@ mod tests {
 
     #[test]
     fn clustered_headers_are_read_once_instead_of_once_each() {
-        // Measured: 203 fragmentation points inside eight megabytes. A region
-        // for each would read the same bytes 203 times.
         let medium = 1 << 40;
         let base = 100 * 1024 * 1024;
         let broken: Vec<_> = (0..203)
@@ -1671,7 +1419,6 @@ mod tests {
 
     #[test]
     fn every_header_gets_its_whole_reach_either_side() {
-        // A header can search as far in its region as it could on the medium.
         let medium = 1 << 40;
         let broken: Vec<_> = (0..40)
             .map(|index| broken_at(1_000_000_000 + index * 7 * 1024 * 1024))
@@ -1695,12 +1442,8 @@ mod tests {
 
     #[test]
     fn a_region_holds_the_first_fragment_of_every_header_it_takes() {
-        // The hypotheses begin at the header, so the region must hold it and
-        // the break point both.
         let medium = 1 << 40;
         let base = 2_000_000_000;
-        // Break points out of step with the headers: one that broke far follows
-        // ones that broke near.
         let broken: Vec<_> = (0..60)
             .map(|index| BrokenImage {
                 start: ByteOffset::new(base + index * 2 * 1024 * 1024),
@@ -1742,8 +1485,6 @@ mod tests {
 
     #[test]
     fn the_medium_is_read_at_most_twice_over() {
-        // Regions overlap, which gives every header its reach. What is
-        // guaranteed is by how much.
         let medium = 1 << 40;
         let broken: Vec<_> = (0..500)
             .map(|index| broken_at(1_000_000 + index * 3 * 1024 * 1024))
@@ -1798,7 +1539,6 @@ mod tests {
 
     const BLOCK: u64 = BLOCK_BYTES as u64;
 
-    /// Runs of blocks, given by the first and the one behind the last.
     fn blocks(runs: &[Range<u64>]) -> Vec<ByteRange> {
         let runs = runs.iter();
         runs.map(|run| ByteRange::from(run.start * BLOCK..run.end * BLOCK))
@@ -1809,7 +1549,6 @@ mod tests {
     fn a_medium_is_read_in_stretches_that_leave_nothing_out() {
         let runs = [
             0..10,
-            // As near as a disk goes past, and a little further.
             10 + MAX_READ_THROUGH_BYTES..20 + MAX_READ_THROUGH_BYTES,
             21 + 2 * MAX_READ_THROUGH_BYTES..3 * MAX_WINDOW_BYTES,
         ];
@@ -1830,8 +1569,6 @@ mod tests {
         assert_eq!(plan_read_windows(std::iter::empty()), []);
     }
 
-    /// The clusters of a file need not begin where the blocks do, and a flat part
-    /// of a picture does not look like one.
     #[test]
     fn what_is_left_reaches_into_the_blocks_beside_it() {
         let surface = |jpeg: &[Range<u64>], blank: &[Range<u64>]| {
@@ -1862,8 +1599,6 @@ mod tests {
             blocks(&[9..13, 27..31])
         );
 
-        // What somebody has is not left, nor what remains of a block they have a
-        // part of.
         let taken: Spans = [ByteRange::from(11 * BLOCK..12 * BLOCK + 100)]
             .into_iter()
             .collect();
@@ -1871,8 +1606,6 @@ mod tests {
         assert_eq!(locate_leftovers(&mostly, &taken), blocks(&[9..11]));
     }
 
-    /// A photograph of 1,000 units of which the search has put these `pieces`
-    /// together, with so many `units` in them.
     fn left(pieces: &[Range<u64>], units: u32, weakest: f32) -> PhotographCandidate {
         let extents = blocks(pieces);
         let header = extents[0].start;
@@ -1898,8 +1631,6 @@ mod tests {
         }
     }
 
-    /// Whoever has most of a photograph gains most by the rest of it. One that is
-    /// whole as it lies has all there is in most cases.
     #[test]
     fn those_with_most_to_gain_are_searched_for_first() {
         let mut wanted = [(300, 0), (500, 10), (1000, 20), (500, 30)]
@@ -1910,8 +1641,6 @@ mod tests {
         assert_eq!(order, [1, 3, 0, 2]);
     }
 
-    /// Another photograph that became whole says something new of one that went on
-    /// into its bytes, and of one that could not choose between them and others.
     #[test]
     fn a_photograph_is_looked_at_again_when_what_it_went_by_has_an_owner() {
         let mut photograph = left(&[10..14, 40..44], 500, 31.0);
@@ -1927,9 +1656,6 @@ mod tests {
         assert!(!is_open(&photograph, 43..50));
     }
 
-    /// Two photographs that are not whole can come to the same bytes. The one
-    /// whose joins are surer has them, and the other ends in front of them. So it
-    /// no longer says where it may go on behind them.
     #[test]
     fn a_part_has_no_byte_of_one_that_is_surer() {
         let doubtful = left(&[10..14, 40..44], 500, 31.0);
@@ -1957,7 +1683,6 @@ mod tests {
         );
     }
 
-    /// Less than a twentieth of a picture is a few rows and grey below.
     #[test]
     fn a_part_that_shows_next_to_nothing_is_none() {
         let count = |units, taken: &[Range<u64>]| {
@@ -1966,13 +1691,10 @@ mod tests {
         };
         assert_eq!(count(50, &[]), 1);
         assert_eq!(count(49, &[]), 0);
-        // What is left of it counts, and not what the search came to.
         assert_eq!(count(100, &[15..30]), 1);
         assert_eq!(count(100, &[14..30]), 0);
     }
 
-    /// What lies behind a hole was found by where the beginning ends. So it is reported
-    /// behind that, and not at all when somebody else has some of the beginning.
     #[test]
     fn what_was_found_by_a_beginning_goes_with_it() {
         let parts = |units, taken: &[Range<u64>]| {
@@ -2027,7 +1749,6 @@ mod tests {
             unclaimed_prefix(&pieces, 100, &taken(22..23)),
             blocks(&[10..12, 20..22])
         );
-        // The thumbnail in the header can have been found by itself.
         let thumbnail: Spans = [ByteRange::from(10 * BLOCK + 20..10 * BLOCK + 80)]
             .into_iter()
             .collect();
