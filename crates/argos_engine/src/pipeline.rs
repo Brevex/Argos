@@ -713,6 +713,16 @@ impl StageBound {
             unit: Unit::Items,
         }
     }
+
+    const fn steps(count: usize, budget: Option<Duration>) -> Self {
+        match budget {
+            Some(budget) => Self::Deadline { budget },
+            None => Self::Work {
+                total: count as u64,
+                unit: Unit::Steps,
+            },
+        }
+    }
 }
 
 struct RunningStage<'a> {

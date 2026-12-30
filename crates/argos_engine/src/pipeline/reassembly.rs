@@ -68,7 +68,6 @@ use crate::finding::{
 };
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Manifest};
-use crate::session::Unit;
 
 /// Bytes of the medium held in memory while its headers are searched. Four times
 /// [`MAX_GAP_BYTES`]: a region holds the whole reach of every header in it, on both
@@ -274,13 +273,7 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             None => plan_regions(&photographs, scan_end),
         };
         let steps = photographs.len() * 3 + 1 + around.len() + regions.len() + pngs.len();
-        let bound = match self.config.reassembly_budget {
-            Some(budget) => StageBound::Deadline { budget },
-            None => StageBound::Work {
-                total: steps as u64,
-                unit: Unit::Steps,
-            },
-        };
+        let bound = StageBound::steps(steps, self.config.reassembly_budget);
         let stage = &self.monitor.start(Stage::Reassembly, bound);
         let unreadable = &self.unreadable();
         let views = &mut self.medium.views;
