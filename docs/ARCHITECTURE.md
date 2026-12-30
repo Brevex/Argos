@@ -53,15 +53,21 @@ other: the `argos` program joins them.
    lengths say it
    ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
 5. **Reassembly.** The JPEG data that nothing has is read once, and what every
-   place of it shows is kept in memory
-   ([runs.rs](../crates/argos_engine/src/carve/runs.rs)). Each photograph
+   place of it shows is kept in memory, without the quantizers. So one reading
+   serves all photographs that share their Huffman tables, whatever their
+   quality ([runs.rs](../crates/argos_engine/src/carve/runs.rs)). Each photograph
    that breaks off is held against all of these places, at any distance and in
    any order ([join.rs](../crates/argos_engine/src/carve/join.rs)). The decoder
    cannot tell two photographs of one camera apart, so the picture has to: the
    thumbnail in the header and the row above say what comes next
-   ([evidence.rs](../crates/argos_engine/src/carve/evidence.rs)). Two shots of
-   one scene are alike in that, and the pixels on both sides of a join tell them
-   apart ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
+   ([evidence.rs](../crates/argos_engine/src/carve/evidence.rs)). Neither is
+   exact, and a wall goes on like a wall wherever it comes from. So what counts
+   is how much more likely they make the data than the windows before it do, in
+   the same data. The numbers there were chosen on 210 photographs, most of them
+   of a camera of their own, cut at random into pieces that were then mixed.
+   Two shots of one scene look alike to both, and the pixels on both sides of a
+   join tell them apart
+   ([raster.rs](../crates/argos_engine/src/carve/raster.rs)). When two
    places tell as much, neither is taken and the manifest names both. Of a
    photograph that does not get whole, the part that is sure is kept. When some
    of it was written over, the rest is put around that, with grey for what is
@@ -169,7 +175,7 @@ Wiseman, "Parallel Huffman Decoding with Applications to JPEG Files" (2003).
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | A damaged field, or a sector that does not read, costs only the structure it is in | the reads in `argos_engine/src/fs.rs` return `Option`, and the same tests |
-| What a medium says does not decide how much memory a scan takes | the `MAX_` constants beside the code that allocates, and the limit of 128 MiB in the same tests |
+| What a medium says does not decide how much memory a scan takes | the `MAX_` constants beside the code that allocates, `FrameLimits` in `argos_engine/src/carve/raster.rs` for the pictures that are decoded, and the limit of 128 MiB in the same tests |
 | Nothing is reported with more confidence than its evidence | a finding gets its `Confidence` where it is made, and `consolidate` in `argos_engine/src/pipeline.rs` can only lower it |
 | A name, a folder and a date stay with the object they were read from | `inherit_metadata` in the same file, and its tests |
 | What identifies a person is in no log and no panic message | `debug_redacting!` in `argos_engine/src/finding.rs` hides it, and a new field does not compile until somebody says whether it shows |
