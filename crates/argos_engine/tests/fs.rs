@@ -31,7 +31,7 @@ use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Fat, LayoutClue};
-use argos_engine::fs::ntfs::{self, FileReference, FolderCatalog, Ntfs, Orphan};
+use argos_engine::fs::ntfs::{self, FileRecord, FileReference, FolderCatalog, Ntfs};
 use argos_engine::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
 };
@@ -1475,7 +1475,7 @@ fn the_folders_above_a_file_are_known_from_wherever_they_are_named() {
 
 /// The records in `range` of `image` that describe a file, read as if no table
 /// had them, and what the pass counted.
-fn orphans(image: &[u8], range: Range<usize>) -> (Vec<Orphan>, ntfs::Census) {
+fn orphans(image: &[u8], range: Range<usize>) -> (Vec<FileRecord>, ntfs::Census) {
     let start = ByteOffset::new(range.start as u64);
     let range = ByteRange::new(start, range.len() as u64);
     let (mut found, mut census) = (Vec::new(), ntfs::Census::default());
@@ -1542,7 +1542,7 @@ fn an_orphan_lies_nowhere_by_a_volume_with_other_clusters() {
                 start: ByteOffset::new(0),
                 cluster_bytes: cluster as u64,
             };
-            found[0].extents(layout).len()
+            found[0].extents_in(layout).len()
         })
     };
     let runs = [(40, 2), (50, 2)];
@@ -1619,7 +1619,7 @@ fn a_file_that_was_not_deleted_is_lost_with_its_volume() {
             found.push(orphan);
         });
 
-        let named = found.iter().map(ntfs::Orphan::has_media_name);
+        let named = found.iter().map(FileRecord::has_media_name);
         assert_eq!(named.collect::<Vec<_>>(), [true, true, false, false]);
         let expected = ntfs::Census {
             seen: 5 * pass,

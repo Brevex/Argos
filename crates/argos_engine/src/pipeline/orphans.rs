@@ -24,7 +24,7 @@ use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 use crate::fs::fat::{self, Fat, LayoutClue};
-use crate::fs::ntfs::{self, Census, FolderCatalog, Orphan};
+use crate::fs::ntfs::{self, Census, FileRecord, FolderCatalog};
 use crate::fs::{FsKind, FsStructures, KnownFile, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
 
@@ -255,7 +255,7 @@ fn places_of(images: &HashMap<u64, Vec<ByteOffset>>, size: u64) -> &[ByteOffset]
 pub(super) struct Orphans<'a> {
     /// Those that can lead to a picture and whose volume is not known, each with
     /// the region that it is in.
-    records: Vec<(usize, Orphan)>,
+    records: Vec<(usize, FileRecord)>,
     regions: Vec<Region>,
     /// The folders that these and all others may have been in.
     pub(super) folders: FolderCatalog<'a>,
@@ -344,7 +344,7 @@ impl<'a> Orphans<'a> {
                         return;
                     }
                     let begins_in = |tried: &Tried<'_>| {
-                        let extents = orphan.extents(tried.layout);
+                        let extents = orphan.extents_in(tried.layout);
                         let first = extents.first();
                         first.is_some_and(|first| images.are_known_at(first.start))
                     };
@@ -406,7 +406,7 @@ impl<'a> Orphans<'a> {
         let mut places = Vec::new();
         'all: for (record, (_, orphan)) in self.records.iter().enumerate() {
             for (index, tried) in tried.iter().enumerate() {
-                let extents = orphan.extents(tried.layout);
+                let extents = orphan.extents_in(tried.layout);
                 let first = extents.first();
                 if first.is_some_and(|first| images.can_be_at(first.start)) {
                     places.push((extents, record, index));
@@ -495,7 +495,7 @@ impl<'a> Orphans<'a> {
         for (record, (_, orphan)) in self.records.iter().enumerate() {
             for &image in places_of(images, orphan.size()) {
                 if let Some(layout) = orphan.layout_with_content_at(image)
-                    && orphan.extents(layout) == [ByteRange::new(image, orphan.size())]
+                    && orphan.extents_in(layout) == [ByteRange::new(image, orphan.size())]
                 {
                     votes.push(Vote {
                         layout,

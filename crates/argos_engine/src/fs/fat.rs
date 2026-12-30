@@ -6,15 +6,14 @@ use std::time::{Duration, SystemTime};
 use std::{iter, mem};
 
 use super::{
-    ExtentBuilder, Files, FsKind, KnownFile, Layout, MAX_EXTENTS_PER_FILE, Origin, PathInterner,
-    SECTOR, Volume, is_media_name, read_exact_at, read_zero_filled, readable_blocks,
+    BOOT_SIGNATURE, ExtentBuilder, Files, FsKind, KnownFile, Layout, MAX_EXTENTS_PER_FILE, Origin,
+    PathInterner, SECTOR, Volume, is_media_name, read_exact_at, read_zero_filled, readable_blocks,
     readable_chunks, u16_le, u32_le, u64_le, unix_time, utf16le_name,
 };
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, days_since_epoch,
 };
 
-const BOOT_SIGNATURE: u16 = 0xAA55;
 const EXFAT_NAME: &[u8; 8] = b"EXFAT   ";
 
 const DELETED_MARK: u8 = 0xE5;

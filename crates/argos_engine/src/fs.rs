@@ -454,6 +454,7 @@ pub(crate) fn is_media_name(name: &str) -> bool {
 }
 
 const SECTOR: usize = 512;
+const BOOT_SIGNATURE: u16 = 0xAA55;
 
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 

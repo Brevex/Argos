@@ -144,7 +144,7 @@ fn read_ntfs(medium: &[u8]) {
             start: START,
             cluster_bytes: 4096,
         };
-        let pieces = orphan.extents(layout);
+        let pieces = orphan.extents_in(layout);
         let count = pieces.len();
         assert!(3 * count <= medium.len(), "a file of {count} pieces");
         // Where it begins by a layout says that it is that layout.
