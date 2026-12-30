@@ -2287,11 +2287,14 @@ fn an_ext4_volume_that_was_resized_is_the_same() {
         Ext4::from_superblock(&superblock, at).expect("a superblock")
     };
     let now = volume(256, 7, 0);
-    assert!(volume(512, 7, 0).is_same(&now));
-    assert!(!volume(512, 8, 0).is_same(&now), "another volume");
-    assert!(!volume(512, 7, 4096).is_same(&now), "a copy of it");
+    assert!(volume(512, 7, 0).is_same_volume(&now));
+    assert!(!volume(512, 8, 0).is_same_volume(&now), "another volume");
+    assert!(!volume(512, 7, 4096).is_same_volume(&now), "a copy of it");
     let nameless = volume(256, 0, 0);
-    assert!(!volume(512, 0, 0).is_same(&nameless), "nothing says so");
+    assert!(
+        !volume(512, 0, 0).is_same_volume(&nameless),
+        "nothing says so"
+    );
 }
 
 #[test]

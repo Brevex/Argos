@@ -382,7 +382,7 @@ pub fn scan_window(window: &[u8], start: ByteOffset, found: &mut FsStructures) -
         let raw = &window[sector..];
         let place = ByteOffset::new(start.get().saturating_add(sector as u64));
         if let Some(header) = identify_header(raw, place) {
-            if header.kind != FsKind::Ext4 || !Ext4::is_journal_copy(raw, place) {
+            if header.kind != FsKind::Ext4 || !Ext4::is_journaled_superblock(raw, place) {
                 found.headers.push(header);
             }
         } else if let Some(len) = ntfs::record_len(raw) {

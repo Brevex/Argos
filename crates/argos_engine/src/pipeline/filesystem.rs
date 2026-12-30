@@ -196,7 +196,7 @@ impl Reader {
                 fs.release_shared_table(other);
                 false
             }
-            (Self::Ext4(fs), Self::Ext4(other)) => fs.is_same(other),
+            (Self::Ext4(fs), Self::Ext4(other)) => fs.is_same_volume(other),
             _ => false,
         }
     }
