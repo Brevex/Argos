@@ -22,8 +22,12 @@ struct Case(TempDir);
 
 impl Case {
     fn of(medium: Disk) -> Self {
+        Self::holding(&medium.into_bytes())
+    }
+
+    fn holding(medium: &[u8]) -> Self {
         let case = Self(tempfile::tempdir().expect("a temporary folder"));
-        std::fs::write(case.image(), medium.into_bytes()).expect("room for the medium");
+        std::fs::write(case.image(), medium).expect("room for the medium");
         case
     }
 
@@ -1151,4 +1155,521 @@ fn a_scan_brings_back_what_was_recorded() {
     let recorded: Value =
         serde_json::from_str(include_str!("manifest.snapshot.json")).expect("JSON");
     assert_eq!(manifest, recorded);
+}
+
+mod same_as_the_baseline {
+    use std::ffi::OsStr;
+    use std::fmt::Write as _;
+    use std::io::{BufRead, BufReader};
+    use std::num::NonZeroUsize;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use argos_engine::fixture::images::Noise;
+    use argos_engine::fixture::volumes::{
+        APFS_BLOCK, APFS_DATA_AT, BTRFS_DATA_AT, BTRFS_NODE, BTRFS_SUPERBLOCK_AT, FatVolume,
+        FilePlan, SECTOR, apfs_container, apfs_reseal, btrfs_reseal, btrfs_volume, exfat_checksum,
+        ext4_volume, gpt_image, ntfs_volume,
+    };
+
+    use super::*;
+
+    const VOLUME: usize = 3 << 20;
+    const IMAGES: usize = 10;
+    const IMAGE_SPACING: usize = 0x08_0000;
+    const TAKEN: &str = "2008:07:12 15:30:00";
+
+    const RUNS: [&str; 24] = [
+        "scan medium.img --out results/scan --jobs 1 --min-long-side 0 --reassembly-budget 0 --previews",
+        "scan medium.img --out results/sweep --jobs 1 --min-long-side 320 --no-reassemble --no-triage",
+        "scan medium.img --out results/carved --jobs 1 --carve-only --range 0x80000..",
+        "scan medium.img --out results/named --jobs 1 --metadata-only --range 4096..0x1800000",
+        "scan medium.img --out results/lent --jobs 1 --reassembly-budget 0 --reference kept.jpg",
+        "reassemble --from results/sweep medium.img --out results/again --jobs 1 --min-long-side 0 --reassembly-budget 0",
+        "report results/scan",
+        "report results/scan --all",
+        "report results/scan --lost",
+        "report results/scan --lost --all",
+        "report results/scan --standing camera-named --camera phone --taken-from 2008 --taken-until 2008:07",
+        "report results/sweep --all",
+        "report results/again --all --min-long-side 640",
+        "export --from results/scan --to results/exported",
+        "export --from results/scan --to results/dated --standing dated",
+        "acquire medium.img --to results/copy.img",
+        "acquire medium.img --to results/copy.img --retries 0",
+        "scan medium.img --out results/scan",
+        "scan medium.img --out results/refused --map kept.jpg",
+        "scan medium.img --out results/refused --reference medium.img",
+        "scan medium.img --out results/nothing --range 1000000000000..",
+        "reassemble --from results/again medium.img --out results/again",
+        "reassemble --from results/scan kept.jpg --out results/refused",
+        "export --from results/scan --to results/exported",
+    ];
+
+    const COMMANDS: [&str; 7] = [
+        "scan",
+        "acquire",
+        "serve",
+        "devices",
+        "report",
+        "reassemble",
+        "export",
+    ];
+
+    const WITHOUT_A_MEDIUM: [&str; 14] = [
+        "",
+        "-h",
+        "--help",
+        "--version",
+        "devices",
+        "teleport",
+        "scan missing.img --out results/refused",
+        "scan . --out results/refused",
+        "scan kept.jpg --out results/refused --range 9..3",
+        "scan kept.jpg --out results/refused --carve-only --metadata-only",
+        "acquire missing.img --to results/copy.img",
+        "report missing",
+        "report . --lost --camera phone",
+        "export --from . --to results/refused --sha256 00",
+    ];
+
+    const PACED: [&str; 4] = ["progress", "stored", "unreadable", "acquireProgress"];
+
+    const CALLS: [(&str, &str); 9] = [
+        (r#"{"jsonrpc":"2.0","id":1,"method":"devices.list"}"#, "1"),
+        (
+            r#"{"jsonrpc":"2.0","id":2,"method":"handshake","params":{"schema":99}}"#,
+            "2",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"method":"handshake","params":{"schema":12}}"#,
+            "3",
+        ),
+        (r#"{"jsonrpc":"2.0","id":4,"method":"devices.list"}"#, "4"),
+        (r#"{"jsonrpc":"2.0","id":5,"method":"scan.teleport"}"#, "5"),
+        (r#"{"jsonrpc":"2.0","id":6,"method":"scan.pause"}"#, "6"),
+        (
+            r#"{"jsonrpc":"2.0","id":7,"method":"acquire.start","params":{"source":"missing.img","to":"results/copy.img"}}"#,
+            "7",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":8,"method":"acquire.start","params":{"source":"medium.img","to":"results/copy.img"}}"#,
+            "acquired",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"scan.start","params":{"source":"medium.img","out":"results/scan","jobs":1,"filesystem":true,"carving":true,"reassembly":true,"triage":true,"minLongSide":0,"previews":true,"reassemblyBudgetSeconds":0}}"#,
+            "finished",
+        ),
+    ];
+
+    type Outcome = Vec<(String, Vec<u8>)>;
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn without_a_medium() {
+        let help = COMMANDS
+            .iter()
+            .flat_map(|command| [format!("{command} -h"), format!("{command} --help")]);
+        let lines: Vec<String> = WITHOUT_A_MEDIUM
+            .map(str::to_owned)
+            .into_iter()
+            .chain(help)
+            .collect();
+        compare(
+            &with_a_photograph(Case::of(Disk::filled(BLOCK))),
+            |program, folder| answers(program, folder, &lines),
+        );
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn over_the_wire() {
+        compare(&Case::of(every_image()), conversation);
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn carved_images() {
+        compare_runs(Case::of(every_image()));
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn photographs_in_pieces() {
+        compare_runs(Case::of(photographs()));
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn deleted_files_of_every_file_system() {
+        compare_runs(Case::holding(&partitioned(&volumes_with(photograph))));
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn volumes_without_their_first_blocks() {
+        let mut volumes = volumes_with(photograph);
+        for volume in &mut volumes {
+            volume[..BLOCK].fill(0);
+            volume[BTRFS_SUPERBLOCK_AT..][..BLOCK].fill(0);
+        }
+        let noise = Disk::noisy((volumes.len() + 1) * VOLUME, 0x5EED_0011).into_bytes();
+        compare_runs(Case::holding(&one_after_another(noise, &volumes)));
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn a_copy_with_unreadable_sectors() {
+        let volumes = volumes_with(photograph);
+        let case = Case::holding(&partitioned(&volumes));
+        std::fs::write(
+            case.at("medium.map"),
+            map_with_a_hole_per_volume(volumes.len()),
+        )
+        .expect("room for a map");
+        compare_runs(case);
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn volumes_with_a_changed_byte() {
+        let intact = partitioned(&volumes_with(photograph));
+        let structures = volumes_with(|seed| vec![0; photograph(seed).len()])
+            .each_ref()
+            .map(|volume| places_of_structure(volume));
+        let longest = structures.iter().map(Vec::len).max().expect("a volume");
+        let stages = "--metadata-only --no-triage";
+        compare_changed(&intact, longest, stages, |medium, index| {
+            let (slots, _) = medium.as_chunks_mut::<VOLUME>();
+            for (volume, places) in slots[1..].iter_mut().zip(&structures) {
+                change(volume, places, index);
+            }
+            let [_, _, _, btrfs, apfs, .., exfat] = slots else {
+                panic!("a medium with eight volumes");
+            };
+            let trees = BTRFS_SUPERBLOCK_AT..BTRFS_DATA_AT;
+            seal_again(btrfs, trees, BTRFS_NODE, btrfs_reseal);
+            seal_again(apfs, 0..APFS_DATA_AT, APFS_BLOCK, apfs_reseal);
+            seal_exfat_entries_again(exfat);
+        });
+    }
+
+    #[test]
+    #[ignore = "compares with the program that ARGOS_BASELINE names"]
+    fn images_with_a_changed_byte() {
+        let header: Vec<usize> = (0..1024).collect();
+        let intact = every_image().into_bytes();
+        let stages = "--carve-only --no-reassemble";
+        compare_changed(&intact, header.len(), stages, |medium, index| {
+            for image in 1..=IMAGES {
+                change(&mut medium[image * IMAGE_SPACING..], &header, index);
+            }
+        });
+    }
+
+    fn compare_changed(
+        intact: &[u8],
+        places: usize,
+        stages: &str,
+        change_at: impl Fn(&mut [u8], usize) + Sync,
+    ) {
+        let scan =
+            format!("scan medium.img --out results/scan --jobs 1 --min-long-side 0 {stages}");
+        let runs = [scan, "report results/scan --lost --all".to_owned()];
+        let difference_at = |medium: &mut [u8], index: usize| {
+            change_at(medium, index);
+            difference(&Case::holding(medium), |program, folder| {
+                answers(program, folder, &runs)
+            })
+            .map(|difference| format!("medium {index}: {difference}"))
+        };
+        let rounds = std::env::var("ARGOS_HOSTILE_ROUNDS").map_or(1, |rounds| {
+            rounds.parse().expect("ARGOS_HOSTILE_ROUNDS is a number")
+        });
+        let media = places * rounds;
+        let started = AtomicUsize::new(0);
+        let next = || Some(started.fetch_add(1, Ordering::Relaxed)).filter(|index| *index < media);
+        let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut medium = intact.to_vec();
+                    while let Some(index) = next() {
+                        medium.copy_from_slice(intact);
+                        assert_eq!(difference_at(&mut medium, index), None);
+                    }
+                });
+            }
+        });
+    }
+
+    fn change(bytes: &mut [u8], places: &[usize], index: usize) {
+        let flipped = match index / places.len() {
+            0 => 0xFF,
+            _ => 1 + Noise::new(index as u64).below(255),
+        };
+        bytes[places[index % places.len()]] ^= u8::try_from(flipped).expect("a byte");
+    }
+
+    fn places_of_structure(volume: &[u8]) -> Vec<usize> {
+        const FIELD_BYTES: usize = 8;
+
+        let is_written = |bytes: &[u8]| bytes.iter().any(|byte| *byte != 0);
+        (0..volume.len())
+            .filter(|&at| is_written(&volume[at.saturating_sub(FIELD_BYTES)..=at]))
+            .collect()
+    }
+
+    fn seal_again(volume: &mut [u8], within: Range<usize>, len: usize, seal: fn(&mut [u8], usize)) {
+        for at in within.step_by(len) {
+            if volume[at..][..len].iter().any(|&byte| byte != 0) {
+                seal(volume, at);
+            }
+        }
+    }
+
+    fn seal_exfat_entries_again(volume: &mut [u8]) {
+        const FILE: u8 = 0x05;
+        const STREAM: u8 = 0x40;
+        const IN_USE: u8 = 0x80;
+
+        let (entries, _) = volume.as_chunks_mut::<32>();
+        for first in 0..entries.len() - 1 {
+            let kinds = [first, first + 1].map(|index| entries[index][0] & !IN_USE);
+            let last = first + usize::from(entries[first][1]);
+            if kinds == [FILE, STREAM] && last < entries.len() {
+                let mut set = entries[first..=last].to_vec();
+                for entry in &mut set {
+                    entry[0] |= IN_USE;
+                }
+                entries[first][2..4].copy_from_slice(&exfat_checksum(&set).to_le_bytes());
+            }
+        }
+    }
+
+    fn photograph(seed: u64) -> Vec<u8> {
+        Camera::PHONE.picture(640, 480, TAKEN, seed)
+    }
+
+    fn every_image() -> Disk {
+        const DATE_TAKEN: [u8; 2] = [0x03, 0x90];
+        const DATE_CHANGED: [u8; 2] = [0x32, 0x01];
+
+        let mut edited = Camera::COMPACT.picture(320, 240, "2019:08:11 09:26:35", 0x5E56);
+        let (fields, _) = edited.as_chunks_mut::<2>();
+        let tag = fields.iter_mut().find(|field| **field == DATE_TAKEN);
+        *tag.expect("the field of a date") = DATE_CHANGED;
+        let listed = ntfs_name("beach.jpg", NTFS_CREATED, edited.len() as u64);
+        everything().with(IMAGES * IMAGE_SPACING, &edited).with(
+            (IMAGES + 1) * IMAGE_SPACING,
+            &ntfs_indx(&[(900, listed)], &[]),
+        )
+    }
+
+    fn photographs() -> Disk {
+        let place = |disk: Disk, at: usize, bytes: &[u8]| disk.with(at * BLOCK, bytes);
+        let shots = [(0, 0), (2, 0)]
+            .map(|moved| Camera::PHONE.picture_moved(1024, 768, TAKEN, 0x5C0E_0000, moved));
+        let [(first, rest), (second, last)] =
+            shots.each_ref().map(|shot| shot.split_at(33 * BLOCK));
+        let whole = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E50);
+        let without_header = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E4F);
+        let with_a_hole = Camera::COMPACT.picture(1024, 768, TAKEN, 0x6E52);
+        let hole = with_a_hole.len() / 2 / BLOCK;
+
+        let disk = Disk::noisy(10 << 20, 0x5EED_0010);
+        let disk = place(disk, 4, first);
+        let disk = place(disk, 37, second);
+        let disk = place(disk, 37 + second.len().div_ceil(BLOCK), rest);
+        let disk = place(disk, 200, last);
+        let disk = place(disk, 400, &whole);
+        let disk = place(disk, 800, &without_header[5 * BLOCK..]);
+        let disk = place(disk, 1200, &with_a_hole[..hole * BLOCK]);
+        place(disk, 1200 + hole + 4, &with_a_hole[(hole + 4) * BLOCK..])
+    }
+
+    fn volumes_with(picture: impl Fn(u64) -> Vec<u8>) -> [Vec<u8>; 8] {
+        let file = |seed| {
+            let picture = picture(seed);
+            let first = picture.len() / 2 / BLOCK * BLOCK;
+            let second_at = BTRFS_DATA_AT + first + 8 * BLOCK;
+            let parts = [(BTRFS_DATA_AT, first), (second_at, picture.len() - first)];
+            FilePlan::fragmented("beach.jpg", &parts).with_content(picture)
+        };
+        [
+            ntfs_volume(VOLUME, &file(1)),
+            ext4_volume(VOLUME, &file(2)),
+            btrfs_volume(VOLUME, &file(3)),
+            apfs_container(VOLUME, &file(4)),
+            card(FatVolume::fat16(VOLUME, 4096), &picture(5)),
+            card(FatVolume::fat16(VOLUME, 512), &picture(6)),
+            card(FatVolume::fat32(VOLUME, 4096), &picture(7)),
+            card(FatVolume::exfat(VOLUME, 4096), &picture(8)),
+        ]
+    }
+
+    fn card(mut card: FatVolume, picture: &[u8]) -> Vec<u8> {
+        let trip = card.folder(FatVolume::ROOT, "trip", 1);
+        let overwritten = card.write(trip, "first.jpg", &picture[..3 * BLOCK]);
+        card.write(trip, "kept.txt", &[0; 2 * BLOCK]);
+        card.delete(&overwritten);
+        let in_two_parts = card.write(trip, "second.jpg", picture);
+        card.delete(&in_two_parts);
+        card.into_bytes()
+    }
+
+    fn one_after_another(mut medium: Vec<u8>, volumes: &[Vec<u8>]) -> Vec<u8> {
+        let (slots, _) = medium.as_chunks_mut::<VOLUME>();
+        for (slot, volume) in slots.iter_mut().skip(1).zip(volumes) {
+            slot.copy_from_slice(volume);
+        }
+        medium
+    }
+
+    fn partitioned(volumes: &[Vec<u8>]) -> Vec<u8> {
+        let len = (volumes.len() + 1) * VOLUME + (1 << 20);
+        let sectors = (VOLUME / SECTOR) as u64;
+        let partitions: Vec<_> = (1..=volumes.len() as u64)
+            .map(|index| index * sectors..=(index + 1) * sectors - 1)
+            .collect();
+        one_after_another(gpt_image(len, &partitions), volumes)
+    }
+
+    fn map_with_a_hole_per_volume(volumes: usize) -> String {
+        let hole = BTRFS_DATA_AT + 5 * BLOCK;
+        let mut map = "# Mapfile. Created by GNU ddrescue version 1.30\n0x0 + 1\n".to_owned();
+        for at in (0..volumes).map(|index| index * VOLUME) {
+            writeln!(map, "{at:#x} {hole:#x} +").expect("room in a text");
+            writeln!(map, "{:#x} {BLOCK:#x} -", at + hole).expect("room in a text");
+            let rest = at + hole + BLOCK;
+            writeln!(map, "{rest:#x} {:#x} +", at + VOLUME - rest).expect("room in a text");
+        }
+        map + &format!("{:#x} {:#x} +\n", volumes * VOLUME, VOLUME + (1 << 20))
+    }
+
+    fn with_a_photograph(case: Case) -> Case {
+        let photograph = Camera::UNCOMMON.picture(1024, 768, TAKEN, 0x6E50);
+        std::fs::write(case.at("kept.jpg"), photograph).expect("room for a photograph");
+        case
+    }
+
+    fn compare_runs(case: Case) {
+        compare(&with_a_photograph(case), |program, folder| {
+            answers(program, folder, &RUNS.map(str::to_owned))
+        });
+    }
+
+    fn compare(case: &Case, outcome: impl Fn(&OsStr, &Path) -> Outcome) {
+        assert_eq!(difference(case, outcome), None);
+    }
+
+    fn difference(case: &Case, outcome: impl Fn(&OsStr, &Path) -> Outcome) -> Option<String> {
+        let baseline = std::env::var_os("ARGOS_BASELINE").expect("ARGOS_BASELINE names a program");
+        let [before, now] = [baseline.as_os_str(), env!("CARGO_BIN_EXE_argos").as_ref()]
+            .map(|program| with_the_files(case, program, &outcome));
+        let names = |outcome: &Outcome| -> Vec<String> {
+            outcome.iter().map(|(name, _)| name.clone()).collect()
+        };
+        if names(&before) != names(&now) {
+            return Some(format!("{:#?} and {:#?}", names(&before), names(&now)));
+        }
+        let mut pairs = before.iter().zip(&now);
+        pairs
+            .find(|(before, now)| before != now)
+            .map(|((name, before), (_, now))| {
+                let [was, is] = [before, now].map(|bytes| String::from_utf8_lossy(bytes));
+                let lines = was.lines().zip(is.lines()).find(|(was, is)| was != is);
+                format!("{name}: {lines:#?}")
+            })
+    }
+
+    fn with_the_files(
+        case: &Case,
+        program: &OsStr,
+        outcome: impl Fn(&OsStr, &Path) -> Outcome,
+    ) -> Outcome {
+        let results = case.at("results");
+        std::fs::create_dir(&results).expect("an empty folder");
+        let mut outcome = outcome(program, case.0.path());
+        let mut folders = vec![results.clone()];
+        let mut files = BTreeMap::new();
+        while let Some(folder) = folders.pop() {
+            for (name, bytes) in contents(&folder) {
+                let path = folder.join(name);
+                let bytes = if path.ends_with("scan.log") {
+                    without_times(&bytes)
+                } else {
+                    bytes
+                };
+                files.insert(path.display().to_string(), bytes);
+            }
+            let entries = std::fs::read_dir(&folder).expect("a folder");
+            let paths = entries.map(|entry| entry.expect("an entry").path());
+            folders.extend(paths.filter(|path| path.is_dir()));
+        }
+        outcome.extend(files);
+        std::fs::remove_dir_all(results).expect("a folder of this test");
+        outcome
+    }
+
+    fn without_times(log: &[u8]) -> Vec<u8> {
+        let is_count = |text: &str| {
+            text.split_once('/')
+                .is_some_and(|(done, total)| [done, total].iter().all(|n| n.parse::<u64>().is_ok()))
+        };
+        String::from_utf8_lossy(log)
+            .lines()
+            .filter_map(|line| line.split_once("] "))
+            .filter(|(_, text)| !text.split_whitespace().nth(1).is_some_and(is_count))
+            .flat_map(|(_, text)| [text.as_bytes(), b"\n"].concat())
+            .collect()
+    }
+
+    fn answers(program: &OsStr, folder: &Path, lines: &[String]) -> Outcome {
+        let answer = |line: &String| {
+            let mut command = Command::new(program);
+            let output = command
+                .args(line.split_whitespace())
+                .current_dir(folder)
+                .output()
+                .expect("the program starts");
+            let status = output.status.to_string().into_bytes();
+            let said = [status, output.stdout, output.stderr].join(&b'\n');
+            (line.clone(), said)
+        };
+        lines.iter().map(answer).collect()
+    }
+
+    fn conversation(program: &OsStr, folder: &Path) -> Outcome {
+        let mut engine = Command::new(program)
+            .arg("serve")
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the program starts");
+        let mut calls = engine.stdin.take().expect("a pipe to write to");
+        let messages = BufReader::new(engine.stdout.take().expect("a pipe to read from"));
+        let mut messages = messages.lines().map(|line| line.expect("text"));
+        let mut heard = Vec::new();
+        for (call, last) in CALLS {
+            writeln!(calls, "{call}").expect("a program that reads calls");
+            for line in messages.by_ref() {
+                let message: Value = serde_json::from_str(&line).expect("JSON");
+                let method = message["method"].as_str();
+                let kind = method.map_or_else(|| message["id"].to_string(), str::to_owned);
+                if !PACED.contains(&kind.as_str()) {
+                    heard.push((format!("{last}: {kind}"), line.into_bytes()));
+                }
+                if kind == last {
+                    break;
+                }
+            }
+        }
+        drop(calls);
+        assert!(engine.wait().expect("the program ends").success());
+        heard.sort_unstable();
+        heard
+    }
 }
