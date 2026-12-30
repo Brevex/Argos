@@ -57,68 +57,46 @@ interface Progress {
   total: number;
 }
 
-/** What one run leaves on screen. */
-interface Run {
-  /** The stage under way, by the engine's name for it. */
-  stage: string;
-  /** What that stage counts. */
-  unit: string;
-  /** How far that stage is. */
-  stageProgress: Progress;
-  /** When `stageProgress` last changed, which is not when it last arrived. */
-  advancedAt: number;
-  /** How much of the medium has been read. */
-  readProgress: Progress;
-  /**
-   * How far the saving is, in bytes gone through. More than were saved: a
-   * duplicate, or a picture too small to keep, costs the same reading and
-   * reaches no folder.
-   */
-  saveProgress: Progress;
-  /** Pictures in the destination folder. */
-  pictureCount: number;
-  /** Their bytes. */
-  storedBytes: number;
-  /** Pictures recorded in the manifest and kept out of the folder. */
-  omittedCount: number;
-  /** What a copy produced, once it has ended. */
-  copyResult: Acquired | null;
-  /** The engine's last warning, which is the reason when a failure follows. */
-  lastWarning: string;
-  /** What went wrong. */
-  problem: string;
-  /** A stop was asked for, and the engine is finishing what it was writing. */
-  isStopping: boolean;
-  /** The engine says that it is suspended. A press alone does not make it so. */
-  isPaused: boolean;
-  /** When it was suspended, and the milliseconds it had been before that. */
-  pausedAt: number;
-  pausedMs: number;
-  /** When the run was asked for, and the time as far as the screen knows. */
-  startedAt: number;
-  now: number;
-}
-
 /** What a window that has run nothing shows. */
-function emptyRun(): Run {
-  const none = { done: 0, total: 0 };
+function emptyRun() {
+  const none: Progress = { done: 0, total: 0 };
   return {
+    /** The stage under way, by the engine's name for it. */
     stage: '',
+    /** What that stage counts. */
     unit: '',
+    /** How far that stage is. */
     stageProgress: none,
+    /** When `stageProgress` last changed, which is not when it last arrived. */
     advancedAt: 0,
+    /** How much of the medium has been read. */
     readProgress: none,
+    /**
+     * How far the saving is, in bytes gone through. More than were saved: a
+     * duplicate, or a picture too small to keep, costs the same reading and
+     * reaches no folder.
+     */
     saveProgress: none,
+    /** Pictures in the destination folder. */
     pictureCount: 0,
+    /** Their bytes. */
     storedBytes: 0,
+    /** Pictures recorded in the manifest and kept out of the folder. */
     omittedCount: 0,
-    copyResult: null,
+    /** What a copy produced, once it has ended. */
+    copyResult: null as Acquired | null,
+    /** The engine's last warning, which is the reason when a failure follows. */
     lastWarning: '',
+    /** What went wrong. */
     problem: '',
+    /** A stop was asked for, and the engine is finishing what it was writing. */
     isStopping: false,
+    /** The engine says that it is suspended. A press alone does not make it so. */
     isPaused: false,
+    /** When it was suspended, and the milliseconds it had been before that. */
     pausedAt: 0,
     pausedMs: 0,
+    /** When the run was asked for, and the time as far as the screen knows. */
     startedAt: 0,
     now: 0,
   };

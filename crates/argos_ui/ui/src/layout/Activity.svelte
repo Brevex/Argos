@@ -32,32 +32,39 @@
     switch (session.phase) {
       case 'connecting':
         return 'Starting the recovery engine…';
-      case 'scanning': {
-        // Said from the press on, or the wait would look like a button that
-        // did nothing.
-        if (run.isStopping) {
-          return isCopy
-            ? 'Stopping. What has been copied stays in the file.'
-            : 'Stopping. Saving the pictures found so far.';
-        }
-        const stage = session.stageLabel || 'Starting…';
-        const progress = session.stagePercentage === null ? stage : `${stage}: ${session.stagePercentage}%`;
-        if (run.isPaused) return `Paused. ${progress}`;
-        return session.isStalled ? `${stage}: still working` : progress;
-      }
+      case 'scanning':
+        return describeProgress();
       case 'done':
-        if (!isCopy) return 'Finished. Every candidate on the drive was examined.';
-        if (run.copyResult?.stoppedEarly) return 'Stopped. The file ends where the copy did.';
-        if (run.copyResult?.complete) return 'Finished. Every sector was read into the file.';
-        return 'Finished. The drive was copied.';
+        return isCopy ? describeFinishedCopy() : 'Finished. Every candidate on the drive was examined.';
       case 'cancelled':
         return 'Recovery cancelled. What it had saved is in the destination folder.';
       case 'failed':
         return isCopy ? 'The copy failed.' : 'The scan failed.';
-      default:
+      case 'idle':
         return missingInput === null ? 'Ready to start.' : NEXT_STEP[missingInput];
     }
   });
+
+  function describeProgress(): string {
+    // Said from the press on, or the wait would look like a button that
+    // did nothing.
+    if (run.isStopping) {
+      return isCopy
+        ? 'Stopping. What has been copied stays in the file.'
+        : 'Stopping. Saving the pictures found so far.';
+    }
+    const stage = session.stageLabel || 'Starting…';
+    const percentage = session.stagePercentage;
+    const progress = percentage === null ? stage : `${stage}: ${percentage}%`;
+    if (run.isPaused) return `Paused. ${progress}`;
+    return session.isStalled ? `${stage}: still working` : progress;
+  }
+
+  function describeFinishedCopy(): string {
+    if (run.copyResult?.stoppedEarly) return 'Stopped. The file ends where the copy did.';
+    if (run.copyResult?.complete) return 'Finished. Every sector was read into the file.';
+    return 'Finished. The drive was copied.';
+  }
 
   /**
    * What the figures leave out of a run that ended. The part of a drive that
@@ -66,27 +73,26 @@
    */
   const outcome = $derived.by(() => {
     if (session.phase !== 'done') return '';
+    const { omittedCount, copyResult } = run;
     const sentences = [];
-    if (run.omittedCount > 0) {
-      sentences.push(`${formatCount(run.omittedCount)} system assets were recorded in the manifest and not saved.`);
+    if (omittedCount > 0) {
+      sentences.push(`${formatCount(omittedCount)} system assets were recorded in the manifest and not saved.`);
     }
-    if (run.copyResult?.stoppedEarly) sentences.push(`${formatCount(run.copyResult.notAttempted)} sectors were never read.`);
-    if (run.copyResult && run.copyResult.unreadableRegions > 0) {
+    if (copyResult?.stoppedEarly) sentences.push(`${formatCount(copyResult.notAttempted)} sectors were never read.`);
+    if (copyResult && copyResult.unreadableRegions > 0) {
       sentences.push(
-        `${formatCount(run.copyResult.unreadableRegions)} runs of sectors could not be read and are filled with zeroes in the file.`,
+        `${formatCount(copyResult.unreadableRegions)} runs of sectors could not be read and are filled with zeroes in the file.`,
       );
     }
     return sentences.join(' ');
   });
 
   /** What the arcs take their colour from. */
-  const progressState = $derived(
-    session.phase === 'failed' || session.phase === 'cancelled' || session.phase === 'done'
-      ? session.phase
-      : run.isPaused
-        ? 'paused'
-        : 'running',
-  );
+  const progressState = $derived.by(() => {
+    const { phase } = session;
+    if (phase === 'done' || phase === 'cancelled' || phase === 'failed') return phase;
+    return run.isPaused ? 'paused' : 'running';
+  });
 </script>
 
 {#snippet statistic(name: string, value: string)}
@@ -99,7 +105,7 @@
 <section>
   <p class="status" role="status">{statusText}</p>
 
-  <div class="rings" data-state={progressState}>
+  <div class="rings" style:--ring="var(--progress-{progressState})">
     {#if isCopy}
       <Ring label="Copy" fraction={session.readFraction} />
     {:else}
@@ -156,26 +162,6 @@
     display: flex;
     gap: var(--ring-gap);
     margin-bottom: var(--block-gap);
-  }
-
-  .rings[data-state='running'] {
-    --ring: var(--progress-running);
-  }
-
-  .rings[data-state='paused'] {
-    --ring: var(--progress-paused);
-  }
-
-  .rings[data-state='done'] {
-    --ring: var(--progress-done);
-  }
-
-  .rings[data-state='cancelled'] {
-    --ring: var(--progress-cancelled);
-  }
-
-  .rings[data-state='failed'] {
-    --ring: var(--progress-failed);
   }
 
   .stats {

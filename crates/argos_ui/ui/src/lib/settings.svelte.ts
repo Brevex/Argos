@@ -60,7 +60,7 @@ export function changeSettings(changes: Partial<ScanSettings>): void {
 
 /** Whether any choice is not the default. */
 export function areCustomized(): boolean {
-  return SETTING_NAMES.some((field) => settings[field] !== DEFAULTS[field]);
+  return SETTING_NAMES.some((name) => settings[name] !== DEFAULTS[name]);
 }
 
 /** Goes back to the defaults. */
@@ -71,17 +71,17 @@ export function resetSettings(): void {
 /** Takes up what was chosen last time, as far as it can be used. */
 export async function restoreSettings(): Promise<void> {
   const saved = asRecord((await loadPreferences())['recovery']);
-  for (const field of SETTING_NAMES) {
-    const value = saved[field];
-    const usable =
-      typeof DEFAULTS[field] === 'boolean'
-        ? typeof value === 'boolean'
-        : field === 'reference'
-          ? typeof value === 'string'
-          : Number.isSafeInteger(value) && Number(value) >= 0;
-    if (usable) Object.assign(settings, { [field]: value });
+  for (const name of SETTING_NAMES) {
+    if (isUsable(name, saved[name])) Object.assign(settings, { [name]: saved[name] });
   }
   if (!settings.carving) settings.reassembly = false;
+}
+
+/** Whether a stored value is one that the setting can have. */
+function isUsable(name: keyof ScanSettings, value: unknown): boolean {
+  if (name === 'reference') return typeof value === 'string';
+  if (typeof DEFAULTS[name] === 'boolean') return typeof value === 'boolean';
+  return Number.isSafeInteger(value) && Number(value) >= 0;
 }
 
 /** The scan these choices ask for. */
