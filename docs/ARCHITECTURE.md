@@ -43,7 +43,11 @@ other: the `argos` program joins them.
 4. **Validation.** Every signature is followed to the end of its image, or to
    the point where the image breaks
    ([jpeg.rs](../crates/argos_engine/src/carve/jpeg.rs),
-   [png.rs](../crates/argos_engine/src/carve/png.rs)). Of some volumes only
+   [png.rs](../crates/argos_engine/src/carve/png.rs)). The segments of a JPEG do
+   not tell whether its data is a picture, so that is decoded
+   ([entropy.rs](../crates/argos_engine/src/carve/entropy.rs)). It is whole only
+   when every unit that its header states decodes and the end marker is behind the
+   last one. Of some volumes only
    folders or the records of files are left, and nothing that says where they
    began. Once the length of every image is known, the files that have these
    lengths say it
@@ -154,6 +158,8 @@ The offsets in the readers are those of these documents.
 
 Images are described in ITU-T T.81 (JPEG), CIPA DC-008 with TIFF 6.0 (EXIF 2.32),
 CIPA DC-007 (several images in one file) and ISO/IEC 15948, which is RFC 2083 (PNG).
+A decoder that is let into JPEG data anywhere is soon in step with it: Klein and
+Wiseman, "Parallel Huffman Decoding with Applications to JPEG Files" (2003).
 
 ## What keeps the rules true
 
