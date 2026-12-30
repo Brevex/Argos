@@ -35,100 +35,19 @@
 
   const appWindow = getCurrentWindow();
 
+  /** Whether there is an engine to ask. */
+  let isConnected = $state(false);
+  let listingState = $state<'reading' | 'failed' | 'read'>('reading');
   let devices = $state<Device[]>([]);
   /** Images opened in this window, in the order they were. */
   let images = $state<string[]>([]);
-  let listingState = $state<'reading' | 'failed' | 'read'>('reading');
-  /** Whether there is an engine to ask. */
-  let isConnected = $state(false);
-
   let source = $state('');
-  let job = $state<Job>('scan');
-  /** Where each job writes, apart, so that changing jobs loses neither. */
-  let destinations = $state<Record<Job, string>>({ scan: '', acquire: '' });
-
-  /** Whether the system says that this is the window being worked in. */
-  let isFocused = $state(true);
-  let isSettingsOpen = $state(false);
-  /** What is being asked before a run loses something for good. */
-  let pendingQuestion = $state<'quit' | 'skip' | null>(null);
-
-  /** What has to be chosen next, one thing at a time. */
-  const missingInput = $derived.by(() => {
-    if (source === '') return 'drive';
-    if (destinations[job] === '') return job === 'acquire' ? 'copy' : 'folder';
-    return null;
-  });
-
-  /**
-   * The one button: what it says, whether it can be pressed, and what it does.
-   *
-   * Cancel ends the search, and the run then saves what the search found. That
-   * can take minutes, so it can be given up as well, but only after a question:
-   * the button sits where Cancel was, and a double press would throw away what
-   * Cancel promised to keep. A copy has nothing left to do after its stop.
-   */
-  const mainAction = $derived.by(() => {
-    const canRequest = !session.isRequestPending;
-    if (session.run.isStopping) {
-      return session.job === 'acquire'
-        ? { label: 'Stopping…', isEnabled: false, run: () => undefined }
-        : { label: 'Skip saving…', isEnabled: canRequest, run: () => (pendingQuestion = 'skip') };
-    }
-    if (session.isRunning) return { label: 'Cancel', isEnabled: canRequest, run: () => session.stop() };
-    return {
-      label: job === 'acquire' ? 'Copy drive' : 'Start scan',
-      isEnabled: canRequest && isConnected && missingInput === null,
-      run: () => session.start(job, source, destinations[job]),
-    };
-  });
-
-  const question = $derived.by(() => {
-    if (pendingQuestion === 'quit') {
-      return {
-        title: 'Close Argos?',
-        text:
-          session.job === 'acquire'
-            ? 'The drive is still being copied. Closing now leaves the file unfinished. Copying the drive to the same file goes on from there.'
-            : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.',
-        confirmLabel: 'Close anyway',
-        dismissLabel: 'Keep running',
-        // Asking the window to close would bring this question back.
-        confirm: () => appWindow.destroy(),
-      };
-    }
-    if (pendingQuestion === 'skip') {
-      return {
-        title: 'Skip saving?',
-        text: 'Pictures that were found and not saved yet will be lost. Finding them again means scanning the drive again.',
-        confirmLabel: 'Skip saving',
-        dismissLabel: 'Keep saving',
-        confirm: () => session.stop(),
-      };
-    }
-    return null;
-  });
-
-  // A run that ended while the question was up answered it.
-  $effect(() => {
-    if (!session.isRunning) pendingQuestion = null;
-  });
 
   // A finished copy is what to scan next, so it joins the list by itself.
   $effect(() => {
     const image = session.run.copyResult?.image;
     if (image !== undefined) untrack(() => addImage(image));
   });
-
-  function addImage(path: string): void {
-    if (!images.includes(path)) images.push(path);
-  }
-
-  /** Changes the job, and the figures shown while there are none to lose. */
-  function chooseJob(chosen: Job): void {
-    job = chosen;
-    if (session.phase === 'idle') session.job = chosen;
-  }
 
   /**
    * Lists the drives, starting the engine when there is none: the same button
@@ -178,6 +97,88 @@
       session.run.problem = String(err);
     }
   }
+
+  function addImage(path: string): void {
+    if (!images.includes(path)) images.push(path);
+  }
+
+  let job = $state<Job>('scan');
+  /** Where each job writes, apart, so that changing jobs loses neither. */
+  let destinations = $state<Record<Job, string>>({ scan: '', acquire: '' });
+
+  /** What has to be chosen next, one thing at a time. */
+  const missingInput = $derived.by(() => {
+    if (source === '') return 'drive';
+    if (destinations[job] === '') return job === 'acquire' ? 'copy' : 'folder';
+    return null;
+  });
+
+  /**
+   * The one button: what it says, whether it can be pressed, and what it does.
+   *
+   * Cancel ends the search, and the run then saves what the search found. That
+   * can take minutes, so it can be given up as well, but only after a question:
+   * the button sits where Cancel was, and a double press would throw away what
+   * Cancel promised to keep. A copy has nothing left to do after its stop.
+   */
+  const mainAction = $derived.by(() => {
+    const canRequest = !session.isRequestPending;
+    if (session.run.isStopping && session.job === 'acquire') {
+      return { label: 'Stopping…', isEnabled: false, run: () => undefined };
+    }
+    if (session.run.isStopping) {
+      return { label: 'Skip saving…', isEnabled: canRequest, run: () => (pendingQuestion = 'skip') };
+    }
+    if (session.isRunning) return { label: 'Cancel', isEnabled: canRequest, run: () => session.stop() };
+    return {
+      label: job === 'acquire' ? 'Copy drive' : 'Start scan',
+      isEnabled: canRequest && isConnected && missingInput === null,
+      run: () => session.start(job, source, destinations[job]),
+    };
+  });
+
+  /** Changes the job, and the figures shown while there are none to lose. */
+  function chooseJob(chosen: Job): void {
+    job = chosen;
+    if (session.phase === 'idle') session.job = chosen;
+  }
+
+  /** Whether the system says that this is the window being worked in. */
+  let isFocused = $state(true);
+  let isSettingsOpen = $state(false);
+  /** What is being asked before a run loses something for good. */
+  let pendingQuestion = $state<'quit' | 'skip' | null>(null);
+
+  const question = $derived.by(() => {
+    if (pendingQuestion === 'quit') {
+      return {
+        title: 'Close Argos?',
+        text:
+          session.job === 'acquire'
+            ? 'The drive is still being copied. Closing now leaves the file unfinished. Copying the drive to the same file goes on from there.'
+            : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.',
+        confirmLabel: 'Close anyway',
+        dismissLabel: 'Keep running',
+        // Asking the window to close would bring this question back.
+        confirm: () => appWindow.destroy(),
+      };
+    }
+    if (pendingQuestion === 'skip') {
+      return {
+        title: 'Skip saving?',
+        text: 'Pictures that were found and not saved yet will be lost. Finding them again means scanning the drive again.',
+        confirmLabel: 'Skip saving',
+        dismissLabel: 'Keep saving',
+        confirm: () => session.stop(),
+      };
+    }
+    return null;
+  });
+
+  // A run that ended while the question was up answered it.
+  $effect(() => {
+    if (!session.isRunning) pendingQuestion = null;
+  });
 
   onMount(() => {
     void restoreTheme();
