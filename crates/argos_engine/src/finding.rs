@@ -189,10 +189,9 @@ pub(crate) fn sort_and_coalesce(runs: &mut Vec<ByteRange>) {
 /// They count bytes of a medium or clusters of a volume. A question takes
 /// logarithmic time, because some are asked about every block of a medium.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Spans(
-    /// Where each run begins, and where it ends.
-    BTreeMap<u64, u64>,
-);
+pub struct Spans {
+    end_by_start: BTreeMap<u64, u64>,
+}
 
 impl Spans {
     /// Most runs a set keeps, in about 100 MB: a crafted medium could ask for
@@ -203,35 +202,34 @@ impl Spans {
     /// Adds `run`, and says whether there was room and it held none of it.
     pub fn insert(&mut self, run: impl Into<Range<u64>>) -> bool {
         let Range { mut start, mut end } = run.into();
-        if start >= end || self.0.len() >= Self::MAX_RUNS {
+        if start >= end || self.end_by_start.len() >= Self::MAX_RUNS {
             return false;
         }
         let is_new = !self.overlaps(start..end);
-        while let Some((&before, &until)) = self.0.range(..=end).next_back()
+        while let Some((&before, &until)) = self.end_by_start.range(..=end).next_back()
             && until >= start
         {
-            self.0.remove(&before);
+            self.end_by_start.remove(&before);
             start = start.min(before);
             end = end.max(until);
         }
-        self.0.insert(start, end);
+        self.end_by_start.insert(start, end);
         is_new
     }
 
-    /// Adds what `bitmap` marks. Each of its bits stands for `unit` positions,
-    /// from `first` on and the lowest of a byte first.
-    pub(crate) fn insert_bitmap(&mut self, first: u64, unit: u64, bitmap: &[u8]) {
+    /// Adds what `bitmap` marks, from position `first` on and the lowest bit of a byte first.
+    pub(crate) fn insert_bitmap(&mut self, first: u64, positions_per_bit: u64, bitmap: &[u8]) {
         let bits = bitmap
             .iter()
             .flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1 == 1));
         let mut run = first..first;
         for (index, is_marked) in (0_u64..).zip(bits) {
             if is_marked {
-                let start = first.saturating_add(index.saturating_mul(unit));
+                let start = first.saturating_add(index.saturating_mul(positions_per_bit));
                 if run.end != start {
                     self.insert(mem::replace(&mut run, start..start));
                 }
-                run.end = start.saturating_add(unit);
+                run.end = start.saturating_add(positions_per_bit);
             }
         }
         self.insert(run);
@@ -239,10 +237,10 @@ impl Spans {
 
     /// Adds what is in `other`.
     pub(crate) fn unite(&mut self, other: Self) {
-        if self.0.is_empty() {
+        if self.end_by_start.is_empty() {
             *self = other;
         } else {
-            for (start, end) in other.0 {
+            for (start, end) in other.end_by_start {
                 self.insert(start..end);
             }
         }
@@ -266,7 +264,7 @@ impl Spans {
 
     /// The runs of the set, in order.
     pub(crate) fn runs(&self) -> impl Iterator<Item = Range<u64>> {
-        self.0.iter().map(|(&start, &end)| start..end)
+        self.end_by_start.iter().map(|(&start, &end)| start..end)
     }
 
     /// The parts of `run` that are not in the set, in order.
@@ -285,14 +283,14 @@ impl Spans {
         if self.contains(from) {
             return from;
         }
-        let mut behind = self.0.range(from..);
+        let mut behind = self.end_by_start.range(from..);
         behind.next().map_or(u64::MAX, |(&start, _)| start)
     }
 
     /// The first position from `from` on that is not in the set.
     #[must_use]
     pub fn next_uncovered(&self, from: u64) -> u64 {
-        let mut up_to = self.0.range(..=from);
+        let mut up_to = self.end_by_start.range(..=from);
         up_to.next_back().map_or(from, |(_, &end)| end.max(from))
     }
 
@@ -522,18 +520,18 @@ pub fn unix_seconds(at: SystemTime) -> i64 {
 /// It is `days_from_civil` of Howard Hinnant's *chrono-Compatible Low-Level Date
 /// Algorithms*: a year begins in March, so that a leap day comes last.
 pub(crate) fn days_since_epoch(year: u16, month: u16, day: u16) -> Option<u64> {
-    /// Days in 400 years, and those from the first of March of year 0 to 1970.
-    const ERA: u64 = 146_097;
-    const TO_1970: u64 = 719_468;
+    const DAYS_IN_400_YEARS: u64 = 146_097;
+    const DAYS_FROM_MARCH_OF_YEAR_0_TO_1970: u64 = 719_468;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let (year, month, day) = (u64::from(year), u64::from(month), u64::from(day));
     let year = year.checked_sub(u64::from(month <= 2))?;
     let (era, year_of_era) = (year / 400, year % 400);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    (era * ERA + day_of_era).checked_sub(TO_1970)
+    (era * DAYS_IN_400_YEARS + day_of_era).checked_sub(DAYS_FROM_MARCH_OF_YEAR_0_TO_1970)
 }
 
 /// A recorded time as [`unix_seconds`] states it.
@@ -1088,7 +1086,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(spans.0.len(), 2, "runs that touch are one");
+        assert_eq!(spans.end_by_start.len(), 2, "runs that touch are one");
 
         for (start, end) in [(0, 90), (15, 45), (45, 75), (5, 10), (50, 70), (7, 7)] {
             let parts: Vec<u64> = spans.gaps_in(start..end).flatten().collect();

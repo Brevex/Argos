@@ -143,6 +143,9 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
+| Nothing is reported with more confidence than its evidence | a finding gets its `Confidence` where it is made, and `consolidate` in `argos_engine/src/pipeline.rs` can only lower it |
+| A name, a folder and a date stay with the object they were read from | `inherit_metadata` in the same file, and its tests |
+| What identifies a person is in no log and no panic message | `debug_redacting!` in `argos_engine/src/finding.rs` hides it, and a new field does not compile until somebody says whether it shows |
 | What a disk did not give passes for nothing else | `argos/tests/cli.rs` scans an image with its map, and `argos_engine/tests/pipeline.rs` a medium with bad sectors |
 | A copy that was stopped goes on with the same disk only, and to the same end | `argos_device/tests/device.rs`, with media that fail, drop out and are taken for each other |
 | No picture is invented, and as many come back as before | `argos_engine/tests/recovery_rate.rs`, for photographs in pieces |
