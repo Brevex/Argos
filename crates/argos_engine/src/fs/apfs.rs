@@ -20,9 +20,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
-use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use std::{iter, mem};
 
 use super::{
     ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
@@ -106,10 +106,10 @@ impl Apfs {
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let found = Superblock::parse(&read_exact_at(src, anchor.get(), BLOCK_LEN)?)?;
         let own_offset = found.own_block.saturating_mul(BLOCK_BYTES);
-        let starts = [Some(anchor.get()), anchor.get().checked_sub(own_offset)];
-        let (start, mut superblocks) = starts
-            .into_iter()
-            .flatten()
+        let start_if_first_block = anchor.get();
+        let start_if_checkpoint = anchor.get().checked_sub(own_offset);
+        let (start, mut superblocks) = iter::once(start_if_first_block)
+            .chain(start_if_checkpoint)
             .map(|start| (start, found.read_checkpoints(src, start)))
             .max_by_key(|(_, superblocks)| superblocks.len())?;
         superblocks.sort_by_key(|superblock| Reverse(superblock.transaction));
@@ -134,11 +134,14 @@ impl Apfs {
     pub fn from_objects<R: Read + Seek>(
         src: &mut R,
         objects: &[ByteRange],
-        others: &Spans,
+        known_containers: &Spans,
     ) -> Option<Self> {
         let mut votes = BTreeMap::new();
         let mut object_count = 0_u64;
-        for range in objects.iter().filter(|range| !others.overlaps(**range)) {
+        for range in objects
+            .iter()
+            .filter(|range| !known_containers.overlaps(**range))
+        {
             for (at, raw) in readable_blocks::<BLOCK_LEN>(src, range.start.get(), range.len) {
                 let object = Object::parse(&raw).filter(|object| object.is_physical);
                 let own_offset = object.and_then(|object| object.id.checked_mul(BLOCK_BYTES));
@@ -154,11 +157,11 @@ impl Apfs {
         }
         let (start, agreed) = votes.into_iter().max_by_key(|(_, votes)| *votes)?;
         let has_majority = agreed * 2 > object_count;
-        if !has_majority || others.contains(start) {
+        if !has_majority || known_containers.contains(start) {
             return None;
         }
         Some(Self {
-            range: ByteRange::from(start..others.next_covered(start)),
+            range: ByteRange::from(start..known_containers.next_covered(start)),
             superblocks: Vec::new(),
         })
     }
@@ -569,9 +572,9 @@ struct MappedNodes {
 }
 
 impl MappedNodes {
-    fn add_volume(&mut self, nodes: Vec<MappedObject>, file_tree: u64, is_current: bool) {
+    fn add_volume(&mut self, oldest_first: Vec<MappedObject>, file_tree: u64, is_current: bool) {
         self.roots.extend(is_current.then_some(file_tree));
-        for node in nodes {
+        for node in oldest_first {
             if self.known.len() < MAX_ITEMS_IN_MEMORY {
                 self.known.insert(node);
                 if is_current {
@@ -818,7 +821,7 @@ struct FileVersions {
     split_files: Vec<SplitFile>,
     /// The extents in a leaf that does not have the file, by stream, where they
     /// begin and the transaction.
-    other_extents: BTreeMap<(u64, u64, u64), Extent>,
+    extents_without_inode: BTreeMap<(u64, u64, u64), Extent>,
 }
 
 /// How much is known of where the content of a file lies.
@@ -866,9 +869,9 @@ impl FileVersions {
                     has_file = true;
                 }
             }
-            if !has_file && self.other_extents.len() < MAX_DELETED_ITEMS {
+            if !has_file && self.extents_without_inode.len() < MAX_DELETED_ITEMS {
                 let version = (extent.stream, extent.file_offset, transaction);
-                self.other_extents.insert(version, extent);
+                self.extents_without_inode.insert(version, extent);
             }
         }
         files.retain(|(inode, _)| inode.size > 0 && is_wanted(inode));
@@ -905,21 +908,25 @@ impl FileVersions {
             .last()
             .map_or(0, |last| last.file_offset.saturating_add(last.len));
         let rest = (file.stream, end, 0)..=(file.stream, u64::MAX, u64::MAX);
-        let others = self.other_extents.range(rest).take(MAX_EXTENTS_PER_FILE);
+        let others = self
+            .extents_without_inode
+            .range(rest)
+            .take(MAX_EXTENTS_PER_FILE);
         for (&(_, file_offset, transaction), extent) in others {
             if transaction > file.transaction {
                 continue;
             }
             // Of several versions of one, the last is the one it had.
             match extents.last_mut() {
-                Some(last) if last.file_offset == file_offset => *last = *extent,
+                Some(older) if older.file_offset == file_offset => *older = *extent,
                 _ => extents.push(*extent),
             }
         }
         let allocated = extents
             .iter()
             .fold(0_u64, |sum, extent| sum.saturating_add(extent.len));
-        (allocated == file.allocated).then_some(extents)
+        let are_of_same_file = allocated == file.allocated;
+        are_of_same_file.then_some(extents)
     }
 
     /// The files, in the `folders` they are in.

@@ -110,6 +110,7 @@ const EXTENT_INLINE: u8 = 0;
 const EXTENT_REGULAR: u8 = 1;
 
 /// What a chunk is for: the chunk tree, or the other trees.
+const UNKNOWN_FLAGS: u64 = 0;
 const BLOCK_GROUP_SYSTEM: u64 = 1 << 1;
 const BLOCK_GROUP_METADATA: u64 = 1 << 2;
 const BLOCK_GROUP_RAID0: u64 = 1 << 3;
@@ -670,7 +671,10 @@ impl Btrfs {
     /// them in that generation.
     fn chunks_by_generation(&self, address: u64, len: u64, generation: u64) -> Vec<&Chunk> {
         let mut chunks: Vec<_> = self.chunks_covering(address, len).collect();
-        chunks.sort_by_key(|(_, first)| (*first > generation, first.abs_diff(generation)));
+        chunks.sort_by_key(|(_, first)| {
+            let is_newer = *first > generation;
+            (is_newer, first.abs_diff(generation))
+        });
         chunks.into_iter().map(|(chunk, _)| chunk).collect()
     }
 
@@ -749,7 +753,8 @@ impl ChunkMap {
     /// is a copy when the volume has one device, and then it says as much as the
     /// chunk does.
     fn into_chunks(mut self, device_count: u64) -> Vec<(Chunk, u64)> {
-        if device_count == 1 && self.is_on_one_device() {
+        let extents_are_copies = device_count == 1 && self.is_on_one_device();
+        if extents_are_copies {
             let mut copies: BTreeMap<(u64, u64, u64), Vec<DeviceOffset>> = BTreeMap::new();
             for (extent, first_generation) in self.device_extents {
                 let chunk = (extent.chunk_address, extent.len, first_generation);
@@ -762,7 +767,7 @@ impl ChunkMap {
                 let chunk = Chunk {
                     address,
                     len,
-                    flags: 0,
+                    flags: UNKNOWN_FLAGS,
                     copies,
                 };
                 (chunk, first)
@@ -826,7 +831,8 @@ impl Btrfs {
                 .chunks_covering(block.address, self.node_bytes)
                 .flat_map(|(chunk, _)| self.medium_offsets(chunk, block.address))
                 .peekable();
-            offsets.peek().is_none() || offsets.any(|offset| offset == block.at.get())
+            let is_unmapped = offsets.peek().is_none();
+            is_unmapped || offsets.any(|offset| offset == block.at.get())
         };
         blocks
             .iter()
@@ -1272,16 +1278,17 @@ struct FolderCatalog {
 impl FolderCatalog {
     /// Adds the folders that `leaf` names.
     fn add_leaf(&mut self, leaf: &VerifiedBlock<'_>) {
-        let mut last_file = None;
+        let mut known_file = None;
         for item in leaf.items() {
             if item.key_type == KEY_INODE_ITEM {
                 let is_directory = inode_type(item.data) == Some(MODE_DIRECTORY);
-                last_file = (!is_directory).then_some(item.object_id);
+                known_file = (!is_directory).then_some(item.object_id);
             }
             // A name can be the first thing in a leaf, with the inode in the one
             // before it. Nothing is in a file, so that of one does no harm.
+            let may_be_directory = known_file != Some(item.object_id);
             if item.key_type == KEY_INODE_REF
-                && last_file != Some(item.object_id)
+                && may_be_directory
                 && let Some(name) = InodeRef::parse(&item)
             {
                 let folder = (leaf.tree, item.object_id);
@@ -1344,7 +1351,8 @@ impl FileVersions {
             }
             let id = (leaf.tree, number);
             if let Some(Some(inode)) = inode {
-                let version = (inode.size > 0, generation);
+                let has_content = inode.size > 0;
+                let version = (has_content, generation);
                 let file = inode.into_known_file(number, confidence);
                 keep_newest(&mut self.files, id, version, file);
             } else if item.key_type == KEY_INODE_REF
@@ -1353,9 +1361,10 @@ impl FileVersions {
                 keep_newest(&mut self.names, id, generation, name);
             } else if item.key_type == KEY_EXTENT_DATA {
                 let extent = volume.locate_extent(leaf, &item);
-                has_inline_content |= extent
+                let is_inline = extent
                     .as_ref()
                     .is_some_and(|extent| extent.address.is_none());
+                has_inline_content |= is_inline;
                 keep_newest(&mut self.extents, (id, item.offset), generation, extent);
             }
         }
