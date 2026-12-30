@@ -1,30 +1,3 @@
-//! btrfs: files that are gone, from the blocks its trees use and used before.
-//!
-//! btrfs never overwrites a tree block in place. What changes is written
-//! elsewhere, and the block it replaces stays on the medium until something
-//! takes its place. Each block states its volume, its address, the generation
-//! that wrote it and the tree it was written for, all under a checksum. So the
-//! former ones are found by reading where trees lie, and they are told from
-//! those of today by following the trees of today.
-//!
-//! A file is deleted when a former leaf describes it and its tree has it no
-//! more. Snapshots share the blocks they have in common with their source, so
-//! which tree a leaf was written for matters as much as which tree leads to it.
-//! Of a residual volume, the files that its last trees have are lost as well.
-//!
-//! Every address in a tree is **logical**. The chunk tree turns it into a
-//! position on this device, and an address that no chunk has is never guessed
-//! at.
-//!
-//! The superblocks and the chunk tree lie where a volume begins, and a later
-//! format writes there first. Where the chunks lie is also in the tree of
-//! devices, which is among all the others, and every block states its volume and
-//! its address. So the blocks that a sweep of the medium finds are enough to put
-//! a volume together that has lost the rest.
-//!
-//! Layout from the btrfs on-disk format documentation and from
-//! `include/uapi/linux/btrfs_tree.h`.
-
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::collections::btree_map::{BTreeMap, Entry};
@@ -45,41 +18,29 @@ use super::{
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
-/// Superblock magic: `_BHRfS_M`.
 const SUPERBLOCK_MAGIC: u64 = u64::from_le_bytes(*b"_BHRfS_M");
 
-/// Bytes of one superblock copy.
 const SUPERBLOCK_BYTES: usize = 4096;
 
-/// Where the copies of the superblock lie in a volume, the primary first. Each
-/// states which of these it is, so any copy fixes where the volume begins.
 pub(super) const MIRROR_OFFSETS: [u64; 4] =
     [0x1_0000, 0x400_0000, 0x40_0000_0000, 0x4_0000_0000_0000];
 
-/// The checksum this reader verifies. A volume sealed with another one yields
-/// nothing, rather than something unverified.
 const CSUM_TYPE_CRC32C: u16 = 0;
 
-/// The feature of a volume that was given another identity: its blocks keep the
-/// one they had, which the superblock then states as well.
 const INCOMPAT_METADATA_UUID: u64 = 1 << 10;
 
 const BLOCK_SIZES: [u64; 5] = [4096, 8192, 16_384, 32_768, 65_536];
 const MAX_BLOCK_BYTES: u64 = 65_536;
 const USUAL_SECTOR_BYTES: u64 = 4096;
 
-/// Bytes of a tree block's header, of a leaf's item, of an interior node's
-/// pointer, and of the key each of those two begins with.
 const HEADER_BYTES: usize = 101;
 const ITEM_BYTES: usize = 25;
 const KEY_PTR_BYTES: usize = 33;
 const KEY_BYTES: usize = 17;
 
-/// Where the stripes begin in a `btrfs_chunk`, and the bytes of each.
 const CHUNK_STRIPES_AT: usize = 48;
 const STRIPE_BYTES: usize = 32;
 
-/// Key types read here.
 const KEY_INODE_ITEM: u8 = 1;
 const KEY_INODE_REF: u8 = 12;
 const KEY_EXTENT_DATA: u8 = 108;
@@ -89,9 +50,6 @@ const KEY_DEVICE_EXTENT: u8 = 204;
 const KEY_DEVICE_ITEM: u8 = 216;
 const KEY_CHUNK_ITEM: u8 = 228;
 
-/// The trees read here: the one of roots, the one of extents, the one of chunks,
-/// the one of devices, the files of the volume itself, and the range subvolumes
-/// and snapshots are numbered in.
 const ROOT_TREE: u64 = 1;
 const EXTENT_TREE: u64 = 2;
 const CHUNK_TREE: u64 = 3;
@@ -99,17 +57,11 @@ const DEVICE_TREE: u64 = 4;
 const FS_TREE: u64 = 5;
 const SUBVOLUME_TREES: RangeInclusive<u64> = 256..=u64::MAX - 255;
 
-/// The folder in the tree of roots, whose only entry is the tree that is mounted.
-/// It is made with the volume, and nothing writes its inode again
-/// (`BTRFS_ROOT_TREE_DIR_OBJECTID`).
 const ROOT_TREE_DIRECTORY: u64 = 6;
 
-/// The kinds of file extent that hold content. The third is space allotted and
-/// not written yet.
 const EXTENT_INLINE: u8 = 0;
 const EXTENT_REGULAR: u8 = 1;
 
-/// What a chunk is for: the chunk tree, or the other trees.
 const UNKNOWN_FLAGS: u64 = 0;
 const BLOCK_GROUP_SYSTEM: u64 = 1 << 1;
 const BLOCK_GROUP_METADATA: u64 = 1 << 2;
@@ -118,64 +70,37 @@ const BLOCK_GROUP_RAID10: u64 = 1 << 6;
 const BLOCK_GROUP_RAID5: u64 = 1 << 7;
 const BLOCK_GROUP_RAID6: u64 = 1 << 8;
 
-/// Chunk profiles that spread one stripe over several devices: RAID 0, 10, 5
-/// and 6. Part of each is on a device this scan does not see, so where the
-/// content of such a chunk lies is not known.
 const STRIPED_PROFILES: u64 =
     BLOCK_GROUP_RAID0 | BLOCK_GROUP_RAID10 | BLOCK_GROUP_RAID5 | BLOCK_GROUP_RAID6;
 
-/// Most copies of a chunk. `DUP` keeps two on one device, and `RAID1C4` one on
-/// each of four.
 const MAX_COPIES: usize = 4;
 
-/// Most chunks that begin at or before an address and are asked whether they
-/// had it. Chunks do not overlap, but one that is given up can leave its
-/// addresses to several others in turn.
 const MAX_OVERLAPPING_CHUNKS: usize = 16;
 
-/// Most volumes without a superblock that are put together, and most of the
-/// blocks of one that are tried for how large they are.
 const MAX_VOLUMES: usize = 64;
 const MAX_BLOCKS_TRIED: usize = 16;
 
-/// Most places that are held of where one of them could begin. Its blocks all
-/// show the same, and each copy one other for every chunk.
 const MAX_START_CANDIDATES: usize = 1 << 16;
 
-/// Generations that a superblock leads to: the last, and the three before it
-/// that btrfs keeps for recovery.
 const KEPT_GENERATIONS: usize = 4;
 
-/// The file-type bits of a mode, and the value for a regular file.
 const MODE_TYPE_MASK: u32 = 0xF000;
 const MODE_DIRECTORY: u32 = 0x4000;
 const MODE_REGULAR_FILE: u32 = 0x8000;
 
-/// The number of the uppermost folder of every tree of files.
 const ROOT_DIRECTORY: u64 = 256;
 
-/// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
 
-/// A tree block as a sweep of the medium notes it, by its header alone.
-///
-/// Its checksum is not verified: how much it covers is for the volume to say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TreeBlock {
-    /// The identity that its volume gives to blocks.
     volume: [u8; 16],
-    /// The tree it was written for.
     tree: u64,
-    /// Where it lies on the medium, and its address in the volume.
     at: ByteOffset,
     address: u64,
 }
 
 impl TreeBlock {
-    /// Reads the header that `raw`, which lies at `at`, begins with.
-    ///
-    /// The sweep asks this of every sector, so the flags come first: they are
-    /// the same in every block.
     pub(super) fn parse(raw: &[u8], at: ByteOffset) -> Option<Self> {
         const WRITTEN: u64 = 1;
         const RELOCATED: u64 = 1 << 1;
@@ -194,43 +119,23 @@ impl TreeBlock {
     }
 }
 
-/// Whether `block` is a superblock, the first or a copy.
 pub(super) fn is_superblock(block: &[u8]) -> bool {
     Superblock::parse(block).is_some()
 }
 
-/// A btrfs volume, with the map from its addresses to this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Btrfs {
     range: ByteRange,
-    /// The identity that its tree blocks state.
     metadata_uuid: [u8; 16],
     sector_bytes: u64,
     node_bytes: u64,
-    /// The number of this device.
     device_id: u64,
-    /// The trees of roots, of the last generation and of those before it that
-    /// are known, the newest first.
     root_trees: Vec<BlockPointer>,
-    /// By address, each with the first generation known to have it. Those that
-    /// were given up are among them.
     chunks: Vec<(Chunk, u64)>,
     formatted: Option<SystemTime>,
 }
 
 impl Btrfs {
-    /// Reads the volume that the superblock at `anchor` belongs to, and maps its
-    /// chunks.
-    ///
-    /// A superblock says which of its copies it is, and so where the volume
-    /// begins. The newest copy that verifies is the one read, so a volume whose
-    /// primary was overwritten still opens.
-    ///
-    /// The superblock has the chunks that hold the chunk tree. The former leaves
-    /// of that tree are there too, with the chunks that were given up since, and
-    /// some of these held the chunk tree before. Then the leaves are read that
-    /// tell of chunks and lie elsewhere. They are among `blocks`, the tree blocks
-    /// that a sweep of the medium found.
     pub fn locate<R: Read + Seek>(
         src: &mut R,
         anchor: ByteOffset,
@@ -257,10 +162,6 @@ impl Btrfs {
         Some(volume)
     }
 
-    /// The volumes that have lost their superblocks, by what their tree `blocks`
-    /// say, which a sweep of the medium found and which are in order.
-    ///
-    /// `known` are those that have one, and `starts` is where partitions begin.
     pub fn from_blocks<R: Read + Seek>(
         src: &mut R,
         blocks: &[TreeBlock],
@@ -280,7 +181,6 @@ impl Btrfs {
             .collect()
     }
 
-    /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
         let ByteRange { start, len } = self.range;
@@ -290,11 +190,6 @@ impl Btrfs {
         }
     }
 
-    /// The files that former leaves describe and their tree has no more, and those
-    /// that it has.
-    ///
-    /// The leaves are those in the chunks for trees, and those among `blocks`,
-    /// which a sweep of the medium found, that lie anywhere else.
     pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, blocks: &[TreeBlock]) -> Files {
         let Some(reachable) = self.read_generations(src) else {
             return Files::default();
@@ -314,8 +209,6 @@ impl Btrfs {
 }
 
 impl Btrfs {
-    /// The volume that all of `blocks` are of, if any of them says where its
-    /// addresses lie.
     fn assemble<R: Read + Seek>(
         src: &mut R,
         blocks: &[TreeBlock],
@@ -347,13 +240,6 @@ impl Btrfs {
         Some(volume)
     }
 
-    /// The device that `blocks` lie on, and where the volume begins there: so that
-    /// the most of them are where a chunk has the address that they state.
-    ///
-    /// Of a chunk with a copy, each block shows a second beginning, as far from
-    /// the first as the copies are from each other. The two are equals when
-    /// all of one copy is gone, or on another device. Then it is the one among
-    /// `starts`, if any is, or else the first.
     fn locate_start(
         &self,
         blocks: &[TreeBlock],
@@ -361,7 +247,6 @@ impl Btrfs {
     ) -> Option<DeviceOffset> {
         let mut votes: BTreeMap<DeviceOffset, usize> = BTreeMap::new();
         for block in blocks {
-            // A chunk and the extents of devices for it say the same.
             let copies: BTreeSet<DeviceOffset> = self
                 .chunks_covering(block.address, self.node_bytes)
                 .flat_map(|(chunk, _)| chunk.copies_of(block.address))
@@ -393,8 +278,6 @@ impl Btrfs {
         ends.max().unwrap_or(0)
     }
 
-    /// The trees of roots of the last generations that `blocks` have any of. The
-    /// root of one is written in every generation, and is its uppermost block.
     fn find_root_trees<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -418,7 +301,6 @@ impl Btrfs {
             .collect()
     }
 
-    /// When the volume was formatted, by the last tree of roots that says it.
     fn read_format_time<R: Read + Seek>(&self, src: &mut R) -> Option<SystemTime> {
         let mut seen = BTreeSet::new();
         self.root_trees.iter().find_map(|root| {
@@ -435,8 +317,6 @@ impl Btrfs {
     }
 }
 
-/// Bytes of the tree blocks of the volume that `blocks` are of: as many as the
-/// checksum of one of them is for.
 fn detect_node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Option<u64> {
     blocks.iter().take(MAX_BLOCKS_TRIED).find_map(|block| {
         let raw = read_zero_filled(src, block.at.get(), MAX_BLOCK_BYTES);
@@ -449,26 +329,18 @@ fn detect_node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Optio
     })
 }
 
-/// What a superblock says of its volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Superblock {
-    /// Which of [`MIRROR_OFFSETS`] this copy is.
     own_offset: u64,
-    /// The identity of the volume, and the one its tree blocks state.
     fsid: [u8; 16],
     metadata_uuid: [u8; 16],
     sector_bytes: u64,
     node_bytes: u64,
-    /// How many devices there are, the number of this one, and its share. The
-    /// size of the whole pool would reach past it.
     device_count: u64,
     device_id: u64,
     device_bytes: u64,
-    /// The tree of roots of today, and those of the generations before it that
-    /// btrfs keeps for recovery, the newest first.
     root_tree: BlockPointer,
     backup_root_trees: Vec<BlockPointer>,
-    /// The chunks that hold the chunk tree itself.
     system_chunks: Vec<Chunk>,
 }
 
@@ -535,8 +407,6 @@ impl Superblock {
     }
 }
 
-/// Where a tree leads to: an address, and the generation that wrote there. A
-/// block found at the address is the one meant only when it states both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct BlockPointer {
     address: u64,
@@ -552,21 +422,15 @@ impl BlockPointer {
     }
 }
 
-/// A range of addresses, and which devices hold it where.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Chunk {
     address: u64,
     len: u64,
-    /// What it is for, and its profile. Zero when only a device tells of it.
     flags: u64,
-    /// The device that each of its copies is on, and where that begins. There is
-    /// none of a chunk of which each device has only stripes.
     copies: Vec<DeviceOffset>,
 }
 
 impl Chunk {
-    /// Reads the `btrfs_chunk` at the start of `raw`, which has the addresses
-    /// from `address` on, and returns it with its length in bytes.
     fn parse(raw: &[u8], address: u64) -> Option<(Self, usize)> {
         let flags = u64_le(raw, 24)?;
         let stripe_count = usize::from(u16_le(raw, 44)?);
@@ -590,7 +454,6 @@ impl Chunk {
         Some((chunk, end))
     }
 
-    /// Reads the superblock's array of keys and chunks.
     fn parse_array(mut array: &[u8]) -> Vec<Self> {
         let mut chunks = Vec::new();
         while let Some((key, rest)) = array.split_at_checked(KEY_BYTES)
@@ -654,8 +517,6 @@ impl Btrfs {
         });
     }
 
-    /// The chunks that had the `len` bytes at `address`, each with the first
-    /// generation known to have it.
     fn chunks_covering(&self, address: u64, len: u64) -> impl Iterator<Item = &(Chunk, u64)> {
         let end = self
             .chunks
@@ -667,8 +528,6 @@ impl Btrfs {
             .filter(move |(chunk, _)| chunk.len.saturating_sub(address - chunk.address) >= len)
     }
 
-    /// The chunks that had the `len` bytes at an address, first the one that had
-    /// them in that generation.
     fn chunks_by_generation(&self, address: u64, len: u64, generation: u64) -> Vec<&Chunk> {
         let mut chunks: Vec<_> = self.chunks_covering(address, len).collect();
         chunks.sort_by_key(|(_, first)| {
@@ -678,7 +537,6 @@ impl Btrfs {
         chunks.into_iter().map(|(chunk, _)| chunk).collect()
     }
 
-    /// Where this device holds each copy of an address that `chunk` has.
     fn medium_offsets(&self, chunk: &Chunk, address: u64) -> impl Iterator<Item = u64> {
         chunk
             .copies_of(address)
@@ -686,7 +544,6 @@ impl Btrfs {
             .map(|copy| self.range.start.get().saturating_add(copy.offset))
     }
 
-    /// Every place that has the `len` bytes at an address today.
     fn current_copies(&self, address: u64, len: u64) -> impl Iterator<Item = ByteRange> {
         self.chunks_by_generation(address, len, u64::MAX)
             .into_iter()
@@ -696,21 +553,14 @@ impl Btrfs {
     }
 }
 
-/// What the leaves of two trees say of where the addresses of a volume lie: the
-/// tree of chunks, and the one of devices.
 #[derive(Clone, Default)]
 struct ChunkMap {
-    /// Each chunk, with the first generation known to have it.
     chunks: BTreeMap<Chunk, u64>,
-    /// The extents that devices have for a chunk, likewise.
     device_extents: BTreeMap<DeviceExtent, u64>,
-    /// The bytes of each device, as the last generation that is known says.
     device_bytes: BTreeMap<u64, (u64, u64)>,
 }
 
 impl ChunkMap {
-    /// Adds what `leaf` says, and returns the chunks it adds that are for the
-    /// chunk tree.
     fn add_leaf(&mut self, leaf: &VerifiedBlock<'_>) -> Vec<Chunk> {
         let generation = leaf.pointer.generation;
         let mut new_system_chunks = Vec::new();
@@ -736,7 +586,6 @@ impl ChunkMap {
         new_system_chunks
     }
 
-    /// Whether all that is known is of one device.
     fn is_on_one_device(&self) -> bool {
         let of_copies = self.chunks.keys().flat_map(|chunk| &chunk.copies);
         let of_extents = self.device_extents.keys().map(|extent| &extent.start);
@@ -747,11 +596,6 @@ impl ChunkMap {
             .is_none_or(|first| devices.all(|device| device == first))
     }
 
-    /// The chunks by address, each with the first generation known to have it.
-    ///
-    /// An extent does not say whether it is a copy of its chunk or a stripe. It
-    /// is a copy when the volume has one device, and then it says as much as the
-    /// chunk does.
     fn into_chunks(mut self, device_count: u64) -> Vec<(Chunk, u64)> {
         let extents_are_copies = device_count == 1 && self.is_on_one_device();
         if extents_are_copies {
@@ -798,8 +642,6 @@ impl DeviceExtent {
     }
 }
 
-/// Notes that `fact` was so in `generation`, unless an earlier one is known, and
-/// says whether it is new.
 fn note_first_generation<K: Ord>(known: &mut BTreeMap<K, u64>, fact: K, generation: u64) -> bool {
     let is_full = known.len() >= MAX_DELETED_ITEMS;
     match known.entry(fact) {
@@ -816,11 +658,6 @@ fn note_first_generation<K: Ord>(known: &mut BTreeMap<K, u64>, fact: K, generati
 }
 
 impl Btrfs {
-    /// Where those of `blocks` lie that are of this volume and of one of these
-    /// trees.
-    ///
-    /// One that does not lie where a chunk has its address is of a copy of the
-    /// volume. When no chunk is known to have that, it can be anywhere.
     fn own_blocks(
         &self,
         blocks: &[TreeBlock],
@@ -841,7 +678,6 @@ impl Btrfs {
             .map(|block| block.at)
     }
 
-    /// Hands `visit` the tree blocks at `places`, in the order of the medium.
     fn visit_blocks<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -857,11 +693,6 @@ impl Btrfs {
         });
     }
 
-    /// Hands `visit` every tree block where `chunk` lies, those that no tree has
-    /// any more included. A block that was written twice comes twice.
-    ///
-    /// `swept` has the places read before, which chunks can have in turn. None is
-    /// read twice.
     fn sweep_chunk<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -896,11 +727,6 @@ impl Btrfs {
         }
     }
 
-    /// Follows the tree at `root`. `visit` gets each block, and adds those it
-    /// leads to that are to be followed as well.
-    ///
-    /// `seen` has the places read, over every tree that shares it. None is read
-    /// twice, so a cycle ends (`A-UNTRUSTED-ONDISK`).
     fn walk_tree<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -929,8 +755,6 @@ impl Btrfs {
         }
     }
 
-    /// The tree block that `raw` is, which lies at `at`, when its volume and its
-    /// checksum are right.
     fn verify<'a>(&self, raw: &'a [u8], at: ByteOffset) -> Option<VerifiedBlock<'a>> {
         if array(raw, 32)? != self.metadata_uuid || u32_le(raw, 0)? != crc32c(raw.get(32..)?) {
             return None;
@@ -949,28 +773,21 @@ impl Btrfs {
     }
 }
 
-/// A block of a tree, whose volume and checksum are right.
 struct VerifiedBlock<'a> {
     raw: &'a [u8],
-    /// Where it lies on the medium.
     range: ByteRange,
     pointer: BlockPointer,
-    /// The tree it was written for. Its snapshots have it as well.
     tree: u64,
     level: u8,
 }
 
 impl<'a> VerifiedBlock<'a> {
-    /// Where its entries begin, each `size` bytes long: as many as it states,
-    /// and never more than it holds.
     fn entry_offsets(&self, size: usize) -> impl Iterator<Item = usize> + use<> {
         let stated = u32_le(self.raw, 96).map_or(0, |count| count as usize);
         let held = self.raw.len().saturating_sub(HEADER_BYTES) / size;
         (0..stated.min(held)).map(move |index| HEADER_BYTES + index * size)
     }
 
-    /// The items of a leaf, up to the first that reaches past it. An interior
-    /// node has none.
     fn items(&self) -> impl Iterator<Item = Item<'a>> + use<'a> {
         let leaf = if self.level == 0 { self.raw } else { &[] };
         self.entry_offsets(ITEM_BYTES).map_while(move |at| {
@@ -986,7 +803,6 @@ impl<'a> VerifiedBlock<'a> {
         })
     }
 
-    /// The blocks an interior node leads to. A leaf leads to none.
     fn children(&self) -> impl Iterator<Item = BlockPointer> + use<'a> {
         let node = if self.level > 0 { self.raw } else { &[] };
         self.entry_offsets(KEY_PTR_BYTES)
@@ -994,20 +810,15 @@ impl<'a> VerifiedBlock<'a> {
     }
 }
 
-/// One item of a leaf, with its key.
 struct Item<'a> {
-    /// The object it is about: an inode, a tree, or the address of an extent.
     object_id: u64,
     key_type: u8,
     offset: u64,
-    /// Where `data` begins in the block.
     data_at: usize,
     data: &'a [u8],
 }
 
 impl Btrfs {
-    /// The blocks that the generations that are known lead to, and the trees of
-    /// the last. `None` when these are more than are held.
     fn read_generations<R: Read + Seek>(&self, src: &mut R) -> Option<ReachableBlocks> {
         let mut seen = BTreeSet::new();
         let mut reachable = ReachableBlocks::default();
@@ -1032,8 +843,6 @@ impl Btrfs {
         is_complete.then_some(reachable)
     }
 
-    /// The trees that the tree of roots at `root` leads to: those of files, and
-    /// the one of extents. One without references is being deleted.
     fn read_tree_roots<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -1057,18 +866,13 @@ fn parse_root_item(item: &Item<'_>) -> Option<(u64, BlockPointer)> {
     (is_relevant && reference_count > 0).then_some((tree, root))
 }
 
-/// Whether the tree with this number holds files, rather than what the
-/// filesystem keeps about itself.
 fn is_file_tree(tree: u64) -> bool {
     tree == FS_TREE || SUBVOLUME_TREES.contains(&tree)
 }
 
 #[derive(Default)]
 struct ReachableBlocks {
-    /// The trees of today.
     current_trees: BTreeSet<u64>,
-    /// Every block, with the first tree of today that has it. There is none when
-    /// only an earlier generation does.
     owners: BTreeMap<BlockPointer, Option<u64>>,
 }
 
@@ -1215,21 +1019,15 @@ impl ClassifiedBlocks {
     }
 }
 
-/// The files that the trees of today have.
 #[derive(Default)]
 struct CurrentFiles {
-    /// By tree and number. A tree gives no number twice.
     by_tree: Vec<InodeId>,
-    /// By number and the generation that made them, which a snapshot takes over
-    /// from its source.
     by_creation: Vec<(u64, u64)>,
 }
 
 type InodeId = (u64, u64);
 
 impl CurrentFiles {
-    /// Adds the files in a leaf, and says whether each has a name. One without
-    /// is deleted, and there until nothing has it open.
     fn add_leaf(&mut self, leaf: &VerifiedBlock<'_>) -> bool {
         let mut have_names = true;
         for item in leaf.items().filter(|item| item.key_type == KEY_INODE_ITEM) {
@@ -1266,9 +1064,6 @@ impl CurrentFiles {
     }
 }
 
-/// What leaves say of the folders of a volume, by tree and number: what each is
-/// called and which one it is in. A tree gives no number twice, so what a former
-/// leaf says of one is of the same folder.
 #[derive(Default)]
 struct FolderCatalog {
     folders: BTreeMap<InodeId, (u64, InodeRef)>,
@@ -1276,7 +1071,6 @@ struct FolderCatalog {
 }
 
 impl FolderCatalog {
-    /// Adds the folders that `leaf` names.
     fn add_leaf(&mut self, leaf: &VerifiedBlock<'_>) {
         let mut known_file = None;
         for item in leaf.items() {
@@ -1284,8 +1078,6 @@ impl FolderCatalog {
                 let is_directory = inode_type(item.data) == Some(MODE_DIRECTORY);
                 known_file = (!is_directory).then_some(item.object_id);
             }
-            // A name can be the first thing in a leaf, with the inode in the one
-            // before it. Nothing is in a file, so that of one does no harm.
             let may_be_directory = known_file != Some(item.object_id);
             if item.key_type == KEY_INODE_REF
                 && may_be_directory
@@ -1297,7 +1089,6 @@ impl FolderCatalog {
         }
     }
 
-    /// The path of the folder that has this number in `tree`.
     fn path(&mut self, tree: u64, number: u64) -> Option<Arc<str>> {
         let folders = &self.folders;
         self.paths.resolve(&number, |&number| {
@@ -1312,19 +1103,12 @@ impl FolderCatalog {
 
 #[derive(Default)]
 struct FileVersions {
-    /// A file is emptied while it is deleted, so an inode with a size goes
-    /// before a later one without.
     files: BTreeMap<InodeId, ((bool, u64), KnownFile)>,
     names: BTreeMap<InodeId, (u64, InodeRef)>,
-    /// By where they begin in the file as well. A gap is kept, so that what an
-    /// older leaf had there does not fill it.
     extents: BTreeMap<(InodeId, u64), (u64, Option<ExtentLocation>)>,
 }
 
 impl FileVersions {
-    /// Adds what `leaf` says of the files that are wanted, and says whether it
-    /// holds content of one. `is_wanted` tells by the number of a file, and by its
-    /// inode when the leaf has that.
     fn add_leaf(
         &mut self,
         volume: &Btrfs,
@@ -1371,8 +1155,6 @@ impl FileVersions {
         has_inline_content
     }
 
-    /// The files that are not empty, in the `folders` they are in, and the last
-    /// generation that led to each of their extents.
     fn into_files(mut self, folders: &mut FolderCatalog) -> (Vec<KnownFile>, BTreeMap<u64, u64>) {
         let mut files = Vec::new();
         let mut last_references = BTreeMap::new();
@@ -1402,18 +1184,14 @@ impl FileVersions {
     }
 }
 
-/// What the inode of a regular file says.
 struct Inode {
-    /// The generation that made it.
     created_in: u64,
     size: u64,
-    /// How many names it has.
     link_count: u32,
     timestamps: Timestamps,
 }
 
 impl Inode {
-    /// Reads a `btrfs_inode_item`, unless it is that of anything else.
     fn parse(raw: &[u8]) -> Option<Self> {
         if inode_type(raw)? != MODE_REGULAR_FILE {
             return None;
@@ -1465,11 +1243,6 @@ impl InodeRef {
 }
 
 impl Btrfs {
-    /// Where the content of a file extent lies.
-    ///
-    /// `None` when what lies there are not the file's own bytes, because the
-    /// extent is compressed, encrypted, a hole or not written yet, and when no
-    /// chunk on this device has it.
     fn locate_extent(&self, leaf: &VerifiedBlock<'_>, item: &Item<'_>) -> Option<ExtentLocation> {
         let (compression, encryption) = (*item.data.get(16)?, *item.data.get(17)?);
         if (compression, encryption) != (0, 0) {
@@ -1497,11 +1270,8 @@ impl Btrfs {
     }
 }
 
-/// Where one extent of a file lies.
 struct ExtentLocation {
     range: ByteRange,
-    /// The address of the whole extent. There is none when the leaf that
-    /// describes the file holds it.
     address: Option<u64>,
 }
 
@@ -1537,7 +1307,6 @@ mod tests {
                 address: 0,
             });
             let of = |medium: &[u8], blocks| detect_node_bytes(&mut Cursor::new(medium), blocks);
-            // The first was written over in part, and the next one is asked.
             assert_eq!(of(&medium, &blocks), Some(bytes as u64));
             assert_eq!(of(&medium, &blocks[..1]), None);
             assert_eq!(of(&medium[..AT + bytes - 1], &blocks), None);

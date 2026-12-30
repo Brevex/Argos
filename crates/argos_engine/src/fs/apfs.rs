@@ -1,22 +1,3 @@
-//! APFS: files that are gone, from the blocks its trees use and used before.
-//!
-//! APFS never overwrites a block of a tree in place. What changes is written
-//! elsewhere, and the block it replaces stays on the medium until something
-//! takes its place. Each states its number, the transaction that wrote it and
-//! what it is, under a checksum. So the former ones are found by reading the
-//! medium.
-//!
-//! What is there today is what the root of each tree of files leads to. The
-//! nodes lead to each other by number, and the map of their volume says which
-//! block a number is in. The map alone does not tell, because it also has what
-//! only a snapshot needs.
-//!
-//! A file is deleted when a former leaf describes it and no volume of the
-//! container has it any more. Of a residual container, the files that its last
-//! trees have are lost as well.
-//!
-//! Layout from Apple's *Apple File System Reference*.
-
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
@@ -31,23 +12,17 @@ use super::{
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_coalescing};
 
-/// Bytes of a block. The format allows larger ones, but a container only has
-/// them when somebody asked `newfs_apfs` for it.
 const BLOCK_LEN: usize = 4096;
 pub(super) const BLOCK_BYTES: u64 = BLOCK_LEN as u64;
 
-/// What an object is: a superblock of the container, the root or another node
-/// of a tree, a map, or the superblock of a volume.
 const TYPE_CONTAINER_SUPERBLOCK: u32 = 0x1;
 const TYPE_BTREE_ROOT: u32 = 0x2;
 const TYPE_BTREE_NODE: u32 = 0x3;
 const TYPE_OBJECT_MAP: u32 = 0xB;
 const TYPE_VOLUME_SUPERBLOCK: u32 = 0xD;
 
-/// What a tree of files holds. A map is a tree as well, of [`TYPE_OBJECT_MAP`].
 const TYPE_FILE_TREE: u32 = 0xE;
 
-/// Magic of the two superblocks: `NXSB` and `APSB`.
 const CONTAINER_MAGIC: u32 = u32::from_le_bytes(*b"NXSB");
 const VOLUME_MAGIC: u32 = u32::from_le_bytes(*b"APSB");
 
@@ -55,54 +30,35 @@ const NODE_ROOT: u16 = 0x1;
 const NODE_LEAF: u16 = 0x2;
 const NODE_FIXED_SIZES: u16 = 0x4;
 
-/// Most blocks of the ring that superblocks are written to. The ring of a disk
-/// of 500 GB has 280.
 const MAX_CHECKPOINT_BLOCKS: u32 = 1 << 14;
 
-/// Most volumes in a container.
 const MAX_VOLUMES: usize = 100;
 
-/// Most places that are held of where a container could begin. The objects of
-/// one all name the same.
 const MAX_START_CANDIDATES: usize = 1 << 16;
 
-/// Kinds of record in a tree of files.
 const RECORD_INODE: u64 = 3;
 const RECORD_FILE_EXTENT: u64 = 8;
 
-/// What the mode of an inode says of a folder, and the bits that say it.
 const MODE_TYPE_MASK: u16 = 0xF000;
 const MODE_DIRECTORY: u16 = 0x4000;
 
-/// The number of the uppermost folder of every volume.
 const ROOT_DIRECTORY: u64 = 2;
 
-/// Whether `raw` begins with an object, of today or a former one.
 pub(super) fn is_object(raw: &[u8]) -> bool {
     Object::parse(raw).is_some()
 }
 
-/// Whether `raw` begins with the superblock of a container.
 pub(super) fn is_superblock(raw: &[u8]) -> bool {
     Superblock::parse(raw).is_some()
 }
 
-/// An APFS container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Apfs {
     range: ByteRange,
-    /// The superblocks that are left, the newest first. Without any, all of its
-    /// files are deleted.
     superblocks: Vec<Superblock>,
 }
 
 impl Apfs {
-    /// Reads the superblocks of the container that the one at `anchor` belongs
-    /// to.
-    ///
-    /// The copy in the first block states the place of the one it was made
-    /// from, as that one does itself. So either is taken to be the first, and
-    /// the container begins where more of the others are in their place.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let found = Superblock::parse(&read_exact_at(src, anchor.get(), BLOCK_LEN)?)?;
         let own_offset = found.own_block.saturating_mul(BLOCK_BYTES);
@@ -120,17 +76,6 @@ impl Apfs {
         })
     }
 
-    /// The container that has lost its superblocks, by what its `objects` say.
-    ///
-    /// Superblocks are only where a container begins, and a later format writes
-    /// there first. But an object that never moves states its block, and so
-    /// where the container began. It is there when most of them agree. Those of
-    /// a container that lies in pieces inside a file do not.
-    ///
-    /// `others` is the space of the containers that have a superblock, and what
-    /// lies in it is theirs. So is what lies behind one and counts from its
-    /// beginning, because a container can be made smaller. How large one without
-    /// a superblock was is not known. It is taken to reach up to the next one.
     pub fn from_objects<R: Read + Seek>(
         src: &mut R,
         objects: &[ByteRange],
@@ -166,17 +111,12 @@ impl Apfs {
         })
     }
 
-    /// The bytes it covers, and the unit it allocates in.
     #[must_use]
     pub fn volume(&self) -> Volume {
         let ByteRange { start, len } = self.range;
         Volume::residual(FsKind::Apfs, start, len, BLOCK_BYTES)
     }
 
-    /// The files that former leaves describe and no volume has any more, and those
-    /// that one has.
-    ///
-    /// `objects` are the blocks in which a sweep of the medium found objects.
     pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, objects: &[ByteRange]) -> Files {
         let Some(mut nodes) = self.read_mapped_nodes(src) else {
             return Files::default();
@@ -188,7 +128,6 @@ impl Apfs {
         let former = self.find_former_leaves(src, objects, &nodes, &trees.in_use);
         let deleted = self.read_deleted_files(src, &former, &nodes, &mut trees);
         let existing = self.read_existing_files(src, &mut trees);
-        // Each object is the last that was written where it lies.
         trees.in_use.extend(objects.iter().copied());
         Files {
             deleted,
@@ -199,7 +138,6 @@ impl Apfs {
 }
 
 impl Apfs {
-    /// Where `len` bytes from `block` on lie, when the container has them.
     fn block_range(&self, block: u64, len: u64) -> Option<ByteRange> {
         let skip = block.checked_mul(BLOCK_BYTES)?;
         let range = ByteRange::new(self.range.start.checked_add(skip)?, len);
@@ -212,10 +150,6 @@ impl Apfs {
         }
     }
 
-    /// Reads `block`, unless it was read before.
-    ///
-    /// `seen` has the blocks read, over every map that shares them. So a cycle
-    /// ends (`A-UNTRUSTED-ONDISK`).
     fn read_new_block<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -230,9 +164,6 @@ impl Apfs {
         read_exact_at(src, range.start.get(), BLOCK_LEN)
     }
 
-    /// Hands `visit` every object in `places`, with the node that it is.
-    ///
-    /// What does not begin on a block of the container is none of its objects.
     fn for_each_object<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -258,25 +189,16 @@ impl Apfs {
     }
 }
 
-/// A block whose header and checksum are those of an object.
 struct Object<'a> {
     raw: &'a [u8],
-    /// Its number. That of an object that never moves is its block.
     id: u64,
-    /// The transaction that wrote it.
     transaction: u64,
-    /// What it is, and what the tree holds that it is a node of.
     kind: u32,
     subtype: u32,
-    /// Whether it never moves, so that its number is its block.
     is_physical: bool,
 }
 
 impl<'a> Object<'a> {
-    /// Reads the object that `raw` begins with.
-    ///
-    /// The sweep asks this of every sector, so the few values that a type has
-    /// come before the checksum.
     fn parse(raw: &'a [u8]) -> Option<Self> {
         const TYPE_MASK: u32 = 0x1F;
         const UNUSED_BITS: u32 = 0x07FF_FFE0;
@@ -302,7 +224,6 @@ impl<'a> Object<'a> {
         })
     }
 
-    /// Whether it is a leaf of a tree that holds `content`.
     fn is_leaf_of(&self, tree: u32) -> bool {
         self.is_node_of(tree) && self.has_flag(NODE_LEAF)
     }
@@ -315,8 +236,6 @@ impl<'a> Object<'a> {
         u16_le(self.raw, 32).is_some_and(|flags| flags & flag != 0)
     }
 
-    /// The records of a node: the key of each, and what it leads to or holds.
-    /// One whose place is outside the node is left out.
     fn records(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + use<'a> {
         const HEADER_BYTES: usize = 56;
         const ROOT_FOOTER_BYTES: usize = 40;
@@ -348,8 +267,6 @@ impl<'a> Object<'a> {
         self.records().filter_map(|(_, child)| u64_le(child, 0))
     }
 
-    /// The records of one kind in a leaf of files, each with the number that it
-    /// is about.
     fn records_of_type(
         &self,
         record_type: u64,
@@ -372,10 +289,6 @@ impl<'a> Object<'a> {
     }
 }
 
-/// The checksum an object carries of what follows it: Fletcher's of 64 bits,
-/// over words of 32. It is the two words that bring both of its sums to zero.
-///
-/// The sums of a block stay far below what a `u64` holds.
 #[must_use]
 pub(crate) fn fletcher64(body: &[u8]) -> u64 {
     const MODULUS: u64 = 0xFFFF_FFFF;
@@ -390,23 +303,14 @@ pub(crate) fn fletcher64(body: &[u8]) -> u64 {
     high << 32 | low
 }
 
-/// What a superblock says of its container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Superblock {
-    /// The transaction that wrote it. That of the last is the container of
-    /// today.
     transaction: u64,
-    /// The identity of the container, and the blocks it has.
     uuid: [u8; 16],
     block_count: u64,
-    /// The ring that superblocks are written to in turn: its first block, and
-    /// how many it has.
     checkpoint_area: u64,
     checkpoint_blocks: u32,
-    /// Which block of the ring it was written to. The first block of the
-    /// container has a copy of the last one.
     own_block: u64,
-    /// The block of the map that has the volumes, and their numbers.
     object_map: u64,
     volume_ids: Vec<u64>,
 }
@@ -441,7 +345,6 @@ impl Superblock {
         })
     }
 
-    /// Every superblock of its container, if that begins at `start`.
     fn read_checkpoints<R: Read + Seek>(&self, src: &mut R, start: u64) -> Vec<Self> {
         let area = start.saturating_add(self.checkpoint_area.saturating_mul(BLOCK_BYTES));
         let area_bytes = u64::from(self.checkpoint_blocks) * BLOCK_BYTES;
@@ -478,11 +381,6 @@ impl VolumeSuperblock {
 }
 
 impl Apfs {
-    /// The nodes that the superblocks lead to. `None` when they are more than
-    /// are held.
-    ///
-    /// The newest superblock whose map reads says which volumes there are. Each
-    /// is as the newest one has it from which its own map reads.
     fn read_mapped_nodes<R: Read + Seek>(&self, src: &mut R) -> Option<MappedNodes> {
         let mut seen = BTreeSet::new();
         let mut nodes = MappedNodes::default();
@@ -520,10 +418,6 @@ impl Apfs {
         VolumeSuperblock::parse(&object).filter(|_| is_meant)
     }
 
-    /// Every node that the map in `block` has for `transaction`, by number. Of
-    /// those with one number, all but the last are there for snapshots.
-    ///
-    /// `None` when that is no map, and when it was read before.
     fn read_object_map<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -531,8 +425,6 @@ impl Apfs {
         transaction: u64,
         seen: &mut BTreeSet<u64>,
     ) -> Option<Vec<MappedObject>> {
-        // A map and its nodes never move, and what a later transaction wrote to
-        // the place is another one.
         let is_meant =
             |object: &Object<'_>, block| object.id == block && object.transaction <= transaction;
         let raw = self.read_new_block(src, block, seen)?;
@@ -560,13 +452,10 @@ impl Apfs {
     }
 }
 
-/// The nodes that the maps of a container have.
 #[derive(Default)]
 struct MappedNodes {
     known: BTreeSet<MappedObject>,
-    /// The leaves of today whose files all exist.
     leaves_without_deleted_files: BTreeSet<MappedObject>,
-    /// What each number leads to today, and the numbers of the roots.
     current: BTreeMap<u64, MappedObject>,
     roots: Vec<u64>,
 }
@@ -585,8 +474,6 @@ impl MappedNodes {
     }
 }
 
-/// A node as a map has it: the block it is in, and the number and transaction
-/// that it states there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct MappedObject {
     block: u64,
@@ -613,20 +500,17 @@ impl MappedObject {
 }
 
 impl Apfs {
-    /// What the trees of today have. The `folders` they name are added.
     fn read_current_trees<R: Read + Seek>(
         &self,
         src: &mut R,
         nodes: &mut MappedNodes,
     ) -> CurrentTrees {
         let mut trees = CurrentTrees::default();
-        // A number is followed once, so a cycle ends (`A-UNTRUSTED-ONDISK`).
         let roots = mem::take(&mut nodes.roots).into_iter();
         let mut level: BTreeSet<MappedObject> = roots
             .filter_map(|root| nodes.current.remove(&root))
             .collect();
         while !level.is_empty() {
-            // Each level of the trees is read in the order of the medium.
             let mut ranges = Vec::new();
             for node in &level {
                 self.push_block(&mut ranges, node.block);
@@ -652,16 +536,11 @@ impl Apfs {
     }
 }
 
-/// What the trees of today have.
 #[derive(Default)]
 struct CurrentTrees {
-    /// The files, by number and when they were made. Volumes give the same
-    /// numbers.
     files: Vec<InodeId>,
     folders: FolderCatalog,
-    /// The space these take.
     in_use: Spans,
-    /// The leaves that describe them.
     leaves: Vec<ByteRange>,
 }
 
@@ -669,7 +548,6 @@ impl CurrentTrees {
     fn add_leaf(&mut self, container: &Apfs, block: u64, leaf: &Object<'_>) -> bool {
         self.folders.add_leaf(leaf);
         container.push_block(&mut self.leaves, block);
-        // A file without a name is deleted, and there until nothing has it open.
         let (named, unnamed): (Vec<_>, Vec<_>) =
             leaf.inodes().partition(|inode| inode.link_count > 0);
         if self.files.len() < MAX_ITEMS_IN_MEMORY {
@@ -751,8 +629,6 @@ impl Apfs {
 #[derive(Default)]
 struct FormerLeaves {
     leaves: Vec<ByteRange>,
-    /// Those that the map of a container has that begins elsewhere: a former one,
-    /// or one in a file that is the image of a disk.
     blocks_of_other_containers: BTreeSet<u64>,
 }
 
@@ -769,11 +645,6 @@ impl FormerLeaves {
     }
 }
 
-/// What leaves say of the folders of a container, as the last that has it: what
-/// each is called and which one it is in, by its number and when it was made.
-///
-/// A volume gives no number twice, but another has the same ones, and no leaf
-/// says of which it is. So a number that two folders have says nothing.
 #[derive(Default)]
 struct FolderCatalog {
     folders: BTreeMap<InodeId, (u64, Folder)>,
@@ -786,7 +657,6 @@ struct Folder {
 }
 
 impl FolderCatalog {
-    /// Adds the folders that `leaf` has.
     fn add_leaf(&mut self, leaf: &Object<'_>) {
         for inode in leaf.inodes().filter(|inode| inode.is_directory) {
             if let Some(name) = inode.name {
@@ -799,7 +669,6 @@ impl FolderCatalog {
         }
     }
 
-    /// The path of the folder that has this number.
     fn path(&mut self, number: u64) -> Option<Arc<str>> {
         let folders = &self.folders;
         self.paths.resolve(&number, |&number| {
@@ -817,14 +686,10 @@ impl FolderCatalog {
 #[derive(Default)]
 struct FileVersions {
     files: BTreeMap<InodeId, ((Completeness, u64), FileInFolder)>,
-    /// Those whose leaf does not have all of their extents.
     split_files: Vec<SplitFile>,
-    /// The extents in a leaf that does not have the file, by stream, where they
-    /// begin and the transaction.
     extents_without_inode: BTreeMap<(u64, u64, u64), Extent>,
 }
 
-/// How much is known of where the content of a file lies.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Completeness {
     Unlocated,
@@ -832,13 +697,11 @@ enum Completeness {
     Complete,
 }
 
-/// A file, and the number of the folder it is in.
 struct FileInFolder {
     file: KnownFile,
     parent: u64,
 }
 
-/// One as a leaf has it that goes on in another.
 struct SplitFile {
     id: InodeId,
     transaction: u64,
@@ -850,8 +713,6 @@ struct SplitFile {
 }
 
 impl FileVersions {
-    /// Adds what `leaf` says of the files that are wanted, as `is_wanted` tells by
-    /// their inodes.
     fn add_leaf(
         &mut self,
         container: &Apfs,
@@ -898,10 +759,6 @@ impl FileVersions {
         }
     }
 
-    /// The extents of `file` that other leaves had when its own was written.
-    ///
-    /// Another volume can have a file of the same number. So they are only
-    /// taken when all of the extents come to what the file was allotted.
     fn gather_extents(&self, file: &SplitFile) -> Option<Vec<Extent>> {
         let mut extents = file.extents.clone();
         let end = extents
@@ -916,7 +773,6 @@ impl FileVersions {
             if transaction > file.transaction {
                 continue;
             }
-            // Of several versions of one, the last is the one it had.
             match extents.last_mut() {
                 Some(older) if older.file_offset == file_offset => *older = *extent,
                 _ => extents.push(*extent),
@@ -929,7 +785,6 @@ impl FileVersions {
         are_of_same_file.then_some(extents)
     }
 
-    /// The files, in the `folders` they are in.
     fn into_files(mut self, container: &Apfs, folders: &mut FolderCatalog) -> Vec<KnownFile> {
         for mut split in mem::take(&mut self.split_files) {
             let mut is_complete = false;
@@ -960,7 +815,6 @@ impl FileVersions {
     }
 }
 
-/// The content of a file of `size` bytes with these extents.
 fn locate_content(container: &Apfs, size: u64, extents: &[Extent]) -> ExtentBuilder {
     let mut content = ExtentBuilder::new(size);
     for extent in extents.iter().filter(|extent| extent.is_readable) {
@@ -971,21 +825,14 @@ fn locate_content(container: &Apfs, size: u64, extents: &[Extent]) -> ExtentBuil
     content
 }
 
-/// What an inode says. That of a folder has no stream, and so no content.
 struct Inode<'a> {
     number: u64,
-    /// The number of the folder it is in.
     parent: u64,
     is_directory: bool,
-    /// When it was made, in nanoseconds.
     created: u64,
     modified: u64,
-    /// How many names it has.
     link_count: u32,
-    /// The number that its extents are listed under. Copies of a file can share
-    /// them.
     stream: u64,
-    /// Bytes of its content, and of the blocks it was allotted.
     size: u64,
     allocated: u64,
     name: Option<&'a str>,
@@ -994,7 +841,6 @@ struct Inode<'a> {
 type InodeId = (u64, u64);
 
 impl<'a> Inode<'a> {
-    /// Reads a `j_inode_val_t`.
     fn parse(number: u64, raw: &'a [u8]) -> Option<Self> {
         const FIELD_NAME: u8 = 4;
         const FIELD_DATA_STREAM: u8 = 8;
@@ -1038,7 +884,6 @@ impl<'a> Inode<'a> {
     }
 }
 
-/// The extended field of an inode with this type.
 fn extended_field(inode: &[u8], field_type: u8) -> Option<&[u8]> {
     const TABLE_AT: usize = 96;
     const ENTRY_BYTES: usize = 4;
@@ -1055,27 +900,21 @@ fn extended_field(inode: &[u8], field_type: u8) -> Option<&[u8]> {
     None
 }
 
-/// A time in nanoseconds from the Unix epoch. What was before that is not told.
 fn from_unix_nanoseconds(nanoseconds: u64) -> Option<SystemTime> {
     let since_epoch = i64::try_from(nanoseconds).ok()?;
     unix_time(Duration::from_nanos(since_epoch.unsigned_abs()))
 }
 
-/// An extent of a file.
 #[derive(Clone, Copy)]
 struct Extent {
     stream: u64,
-    /// Where in the file it begins.
     file_offset: u64,
     len: u64,
-    /// Its first block. A hole has none.
     block: Option<u64>,
-    /// Whether the medium has the bytes as they are in the file.
     is_readable: bool,
 }
 
 impl Extent {
-    /// Reads the key and the value of a `j_file_extent`.
     fn parse(stream: u64, key: &[u8], value: &[u8]) -> Option<Self> {
         let len_and_flags = u64_le(value, 0)?;
         let has_flags = len_and_flags >> 56 != 0;
