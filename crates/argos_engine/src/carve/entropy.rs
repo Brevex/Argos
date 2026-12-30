@@ -305,7 +305,7 @@ pub fn wander<R: Read + Seek>(
                 |place, column| {
                     header.add_to_line(&mut line, place, column);
                 },
-            )?;
+            );
             if let Some(sums) = unit.filter(|_| interval == 0 || since < interval) {
                 since += 1;
                 reader.settle();
@@ -313,6 +313,7 @@ pub fn wander<R: Read + Seek>(
                 each(Met::Unit(sums, line), at);
                 continue;
             }
+            reader.check()?;
             let marker = reader.marker_at(at);
             if let Some(code @ jpeg::RST0..=jpeg::RST7) = marker
                 && interval > 0
@@ -406,7 +407,6 @@ fn places_from(
     while reader.halt == Halt::None {
         let predictors = &mut DcValues::default();
         let unit = decode_mcu(&mut reader, header, predictors, &ANY_REACH, |_, _| {});
-        let Ok(unit) = unit else { return };
         if unit.is_none() {
             continue;
         }
@@ -1525,6 +1525,8 @@ struct BitReader<'a, 'b, R> {
     /// counted.
     clean: u32,
     halt: Halt,
+    /// Why the medium could not be read, when that ended the data.
+    failure: Option<MediumError>,
     /// Fill bytes in the marker that ended the data.
     fill: u64,
     /// Whether there was fill in the data itself, where no marker followed it.
@@ -1542,6 +1544,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
             // A cursor is taken settled, with no whole byte to hand back.
             clean: 0,
             halt: cursor.halt,
+            failure: None,
             fill: 0,
             is_filled: false,
         }
@@ -1578,12 +1581,27 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         self.clean -= whole;
     }
 
+    /// The next byte of entropy data. `None` once that has ended, or could not be
+    /// read ([`BitReader::check`]).
+    fn next_data_byte(&mut self) -> Option<u8> {
+        if self.halt != Halt::None {
+            return None;
+        }
+        self.read_data_byte().unwrap_or_else(|failure| {
+            self.halt = Halt::Ended;
+            self.failure = Some(failure);
+            None
+        })
+    }
+
+    /// Fails when the data ended because the medium could not be read.
+    fn check(&mut self) -> Result<(), MediumError> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
     /// Pulls the next byte of entropy data, resolving `FF 00` and noting the
     /// marker that ends the scan. Source: T.81 §B.1.1.5.
-    fn next_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
-        if self.halt != Halt::None {
-            return Ok(None);
-        }
+    fn read_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
         match self.bytes.next()? {
             // It introduces either stuffing, fill bytes, or a marker.
             Some(0xFF) => {}
@@ -1614,25 +1632,22 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
 
     /// One bit, most significant first; `None` once the data ends.
     #[inline]
-    fn bit(&mut self) -> Result<Option<u32>, MediumError> {
+    fn bit(&mut self) -> Option<u32> {
         if self.bits == 0 && !self.fast_fill() {
-            let Some(byte) = self.next_data_byte()? else {
-                return Ok(None);
-            };
-            self.accumulator = u64::from(byte);
+            self.accumulator = u64::from(self.next_data_byte()?);
             self.bits = 8;
             self.clean = 0;
         }
         self.bits -= 1;
-        Ok(Some(((self.accumulator >> self.bits) & 1) as u32))
+        Some(((self.accumulator >> self.bits) & 1) as u32)
     }
 
     /// `count` bits as an unsigned value: in one piece when they are buffered,
     /// and otherwise bit by bit, which refills and meets the markers.
     #[inline]
-    fn receive(&mut self, count: u32) -> Result<Option<u32>, MediumError> {
+    fn receive(&mut self, count: u32) -> Option<u32> {
         if count == 0 {
-            return Ok(Some(0));
+            return Some(0);
         }
         if self.bits >= count {
             self.bits -= count;
@@ -1641,16 +1656,13 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
                 clippy::cast_possible_truncation,
                 reason = "count is at most the 16 bits a coefficient category can ask for"
             )]
-            return Ok(Some(((self.accumulator >> self.bits) & mask) as u32));
+            return Some(((self.accumulator >> self.bits) & mask) as u32);
         }
         let mut value = 0_u32;
         for _ in 0..count {
-            let Some(bit) = self.bit()? else {
-                return Ok(None);
-            };
-            value = (value << 1) | bit;
+            value = (value << 1) | self.bit()?;
         }
-        Ok(Some(value))
+        Some(value)
     }
 
     /// Decodes one Huffman-coded symbol. Source: T.81 §F.2.2.3.
@@ -1658,7 +1670,7 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
     /// Most codes are short and buffered, and the lookup resolves them without
     /// reading anything. The walk below decides the others.
     #[inline]
-    fn symbol(&mut self, table: &HuffTable) -> Result<Option<u8>, MediumError> {
+    fn symbol(&mut self, table: &HuffTable) -> Option<u8> {
         if self.bits >= LUT_BITS {
             // The mask bounds the value to LUT_SIZE, so the table indexes it.
             let prefix = usize::try_from(
@@ -1672,28 +1684,25 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
                     clippy::cast_possible_truncation,
                     reason = "the low byte of the entry is the symbol"
                 )]
-                return Ok(Some(entry as u8));
+                return Some(entry as u8);
             }
         }
         let mut code = 0_i32;
         for length in 1..=MAX_CODE_BITS {
-            let Some(bit) = self.bit()? else {
-                return Ok(None);
-            };
-            code = (code << 1) | i32::try_from(bit).unwrap_or(0);
+            code = (code << 1) | i32::try_from(self.bit()?).unwrap_or(0);
             if table.maxcode[length] >= code {
                 let offset = usize::try_from(code - table.mincode[length]).unwrap_or(usize::MAX);
-                return Ok(table
+                return table
                     .valptr
                     .get(length)
                     .and_then(|base| base.checked_add(offset))
                     .filter(|at| *at < table.symbols)
                     .and_then(|at| table.values.get(at))
-                    .copied());
+                    .copied();
             }
         }
         // Sixteen bits without matching a code: not this table's data.
-        Ok(None)
+        None
     }
 
     /// Drops the bits up to the next byte boundary, as a restart marker or the
@@ -1861,7 +1870,8 @@ fn decode_scan<R: Read + Seek>(
                 },
             ),
         };
-        let Some(sums) = unit? else {
+        let Some(sums) = unit else {
+            reader.check()?;
             break reader.broke();
         };
         if odd == Odd::Ends && reader.is_filled {
@@ -1961,8 +1971,9 @@ fn goes_on<R: Read + Seek>(
     let mut predictors = last.cursor.predictors;
     let mut end = None;
     for _ in 0..MOST {
-        let unit = decode_mcu(&mut reader, header, &mut predictors, &ANY_REACH, |_, _| {})?;
+        let unit = decode_mcu(&mut reader, header, &mut predictors, &ANY_REACH, |_, _| {});
         if unit.is_none() {
+            reader.check()?;
             break;
         }
         reader.settle();
@@ -1987,34 +1998,30 @@ fn decode_mcu<R: Read + Seek>(
     predictors: &mut [i32; MAX_COMPONENTS],
     reach: &Reach,
     mut each: impl FnMut(BlockPlace, &Column),
-) -> Result<Option<Sums>, MediumError> {
+) -> Option<Sums> {
     let Header { scan, tables, .. } = header;
     let mut sums: Sums = [0; MAX_COMPONENTS];
     let entries = scan.entries.iter().take(scan.count).zip(reach);
     let entries = entries.zip(predictors.iter_mut()).zip(&mut sums);
     for (component, (((entry, reach), predictor), sum)) in entries.enumerate() {
-        let (Some(dc), Some(ac)) = (
-            tables.dc[entry.dc_table].as_ref(),
-            tables.ac[entry.ac_table].as_ref(),
-        ) else {
-            return Ok(None);
-        };
+        let dc = tables.dc[entry.dc_table].as_ref()?;
+        let ac = tables.ac[entry.ac_table].as_ref()?;
         for block in 0..entry.blocks {
             let mut column = Column::default();
-            let is_whole = decode_block(reader, dc, ac, predictor, |coefficient, raw, size| {
+            decode_block(reader, dc, ac, predictor, |coefficient, raw, size| {
                 if let Some(value) = column.get_mut(LINE_PLACES[coefficient]) {
                     *value = extend(raw, size);
                 }
             })?;
-            if !is_whole || predictor.saturating_abs() > *reach {
-                return Ok(None);
+            if predictor.saturating_abs() > *reach {
+                return None;
             }
             column[0] = *predictor;
             each(BlockPlace { component, block }, &column);
             *sum = sum.wrapping_add(*predictor);
         }
     }
-    Ok(Some(sums))
+    Some(sums)
 }
 
 /// Which of `LINE_COEFFICIENTS` each coefficient of a block is, and more than
@@ -2055,20 +2062,16 @@ fn decode_block<R: Read + Seek>(
     ac: &HuffTable,
     predictor: &mut i32,
     mut each: impl FnMut(usize, u32, u32),
-) -> Result<bool, MediumError> {
+) -> Option<()> {
     // DC coefficient: a category, then that many bits of difference.
     // Source: T.81 §F.2.2.1.
-    let Some(category) = reader.symbol(dc)? else {
-        return Ok(false);
-    };
+    let category = reader.symbol(dc)?;
     // The difference category cannot exceed the coefficient's bit width.
     if category > 15 {
-        return Ok(false);
+        return None;
     }
     if category > 0 {
-        let Some(raw) = reader.receive(u32::from(category))? else {
-            return Ok(false);
-        };
+        let raw = reader.receive(u32::from(category))?;
         *predictor = predictor.wrapping_add(extend(raw, u32::from(category)));
     }
 
@@ -2076,9 +2079,7 @@ fn decode_block<R: Read + Seek>(
     // Source: T.81 §F.2.2.2.
     let mut coefficient = 1_usize;
     while coefficient < BLOCK_COEFFICIENTS {
-        let Some(symbol) = reader.symbol(ac)? else {
-            return Ok(false);
-        };
+        let symbol = reader.symbol(ac)?;
         let run = usize::from(symbol >> 4);
         let size = u32::from(symbol & 0x0F);
         if size == 0 {
@@ -2088,19 +2089,17 @@ fn decode_block<R: Read + Seek>(
                 continue;
             }
             // End of block.
-            return Ok(true);
+            return Some(());
         }
         coefficient += run;
         if coefficient >= BLOCK_COEFFICIENTS {
-            return Ok(false);
+            return None;
         }
-        let Some(raw) = reader.receive(size)? else {
-            return Ok(false);
-        };
+        let raw = reader.receive(size)?;
         each(coefficient, raw, size);
         coefficient += 1;
     }
-    Ok(coefficient == BLOCK_COEFFICIENTS)
+    (coefficient == BLOCK_COEFFICIENTS).then_some(())
 }
 
 /// Sign-extends a `size`-bit value the way T.81 §F.2.2.1 defines.
