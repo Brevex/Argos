@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{iter, panic, thread};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use crate::ScanError;
 use crate::carve::{
@@ -668,6 +668,7 @@ fn map_parallel<T: Sync, W: Send, A: Send>(
 
 const MAX_PROGRESS_EVENTS: u64 = 200;
 const MAX_SILENCE_MS: u64 = 5_000;
+const TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Monitor<'a> {
@@ -768,6 +769,20 @@ impl RunningStage<'_> {
             done,
             total,
         });
+    }
+
+    fn tick_while<T>(&self, work: impl FnOnce() -> T) -> T {
+        let (working, ended) = crossbeam_channel::bounded::<()>(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while ended.recv_timeout(TICK_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                    self.tick();
+                }
+            });
+            let result = work();
+            drop(working);
+            result
+        })
     }
 
     fn finish(&self, findings: u64) {
