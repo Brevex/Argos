@@ -1034,7 +1034,7 @@ mod tests {
         stage.started -= Duration::from_hours(8);
         assert!(stage.is_out_of_time(), "the premise: hours went by");
 
-        control.pretend_paused_for(Duration::from_mins(8 * 60 - 1));
+        control.add_paused_time(Duration::from_mins(8 * 60 - 1));
         assert!(!stage.is_out_of_time());
         stage.tick();
         let (_, done, _) = sink.last().expect("the tick reported");

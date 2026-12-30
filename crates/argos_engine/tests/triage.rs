@@ -335,7 +335,7 @@ fn an_artifact_stands_where_the_strongest_fact_about_it_puts_it() {
         model: Some("SM-G610M".to_owned()),
         ..dated.clone()
     };
-    let stands = |pixels, capture| standing(&Evidence::measured(pixels, capture));
+    let stands = |pixels, capture| standing(&Evidence::new(pixels, capture));
 
     assert_eq!(stands(Some((320, 240)), &nothing), Standing::Unremarkable);
     // The smallest frame a camera of the time took, and one pixel less.
@@ -354,7 +354,7 @@ fn an_artifact_stands_where_the_strongest_fact_about_it_puts_it() {
     // them apart is the run of entries of one size around it.
     let cached = Evidence {
         same_size_neighbours: Some(51),
-        ..Evidence::measured(Some((258, 258)), &named)
+        ..Evidence::new(Some((258, 258)), &named)
     };
     assert_eq!(standing(&cached), Standing::CacheNeighbour);
 }

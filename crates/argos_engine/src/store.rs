@@ -64,7 +64,7 @@ pub struct Store {
     /// the same. A run writes hundreds of thousands, and each is found again
     /// for its preview and its label.
     by_digest: HashMap<Digest, usize>,
-    copy_buf: Vec<u8>,
+    copy_buffer: Vec<u8>,
 }
 
 impl Store {
@@ -75,7 +75,7 @@ impl Store {
             folder,
             records: Vec::new(),
             by_digest: HashMap::new(),
-            copy_buf: Vec::new(),
+            copy_buffer: Vec::new(),
         }
     }
 
@@ -93,7 +93,7 @@ impl Store {
     }
 
     /// The record `digest` was stored under, if this store holds one.
-    fn record_of(&mut self, digest: Digest) -> Option<&mut ArtifactRecord> {
+    fn find_record(&mut self, digest: Digest) -> Option<&mut ArtifactRecord> {
         let index = *self.by_digest.get(&digest)?;
         self.records.get_mut(index)
     }
@@ -112,9 +112,9 @@ impl Store {
         tool_version: &str,
         source: &str,
         report: Option<&ScanReport>,
-    ) -> Result<PathBuf, ReportError> {
+    ) -> Result<PathBuf, StoreError> {
         for annotation in report.iter().flat_map(|report| &report.annotations) {
-            if let Some(record) = self.record_of(annotation.sha256) {
+            if let Some(record) = self.find_record(annotation.sha256) {
                 record.annotate(annotation);
             }
         }
@@ -147,7 +147,7 @@ impl Store {
 }
 
 impl ArtifactSink for Store {
-    type Error = ReportError;
+    type Error = StoreError;
 
     /// Streams `bytes` into the output directory and records the artifact.
     ///
@@ -161,8 +161,8 @@ impl ArtifactSink for Store {
             artifact.finding.format.extension()
         );
         let length = artifact.length;
-        self.folder.write(&name, |file| {
-            stream(bytes, file, &mut self.copy_buf, length)
+        self.folder.write_file(&name, |file| {
+            copy_exactly(bytes, file, &mut self.copy_buffer, length)
         })?;
         self.push(ArtifactRecord::new(artifact, Some(name)));
         Ok(())
@@ -181,9 +181,9 @@ impl ArtifactSink for Store {
         }
         let name = format!("{sha256}.jpg");
         self.folder
-            .folder(PREVIEW_DIR)?
-            .write(&name, |file| file.write_all(jpeg))?;
-        if let Some(record) = self.record_of(sha256) {
+            .subfolder(PREVIEW_DIR)?
+            .write_file(&name, |file| file.write_all(jpeg))?;
+        if let Some(record) = self.find_record(sha256) {
             record.preview = Some(format!("{PREVIEW_DIR}/{name}"));
         }
         Ok(())
@@ -217,7 +217,12 @@ pub fn holds_results(path: impl AsRef<Path>) -> io::Result<bool> {
 }
 
 /// Copies `bytes`, which must be `length` of them, into `file`.
-fn stream(bytes: &mut dyn Read, file: &mut File, buf: &mut Vec<u8>, length: u64) -> io::Result<()> {
+fn copy_exactly(
+    bytes: &mut dyn Read,
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    length: u64,
+) -> io::Result<()> {
     buf.resize(COPY_CHUNK_BYTES, 0);
     let mut written = 0_u64;
     loop {
@@ -240,14 +245,14 @@ fn stream(bytes: &mut dyn Read, file: &mut File, buf: &mut Vec<u8>, length: u64)
 /// A session directory could not be written, or read back.
 #[derive(Debug, thiserror::Error)]
 #[error("cannot {verb} {path}: {cause}")]
-pub struct ReportError {
+pub struct StoreError {
     /// What was being done to the path, as the message says it.
     verb: &'static str,
     path: PathBuf,
     cause: io::Error,
 }
 
-impl ReportError {
+impl StoreError {
     pub(crate) fn reading(path: &Path, cause: io::Error) -> Self {
         Self::new("read", path, cause)
     }
@@ -289,7 +294,7 @@ impl Owner {
     ///
     /// Fails when the file system has no owners (FAT, exFAT), or when this
     /// process may not change them.
-    pub fn give(self, file: &File) -> io::Result<()> {
+    pub fn take_ownership(self, file: &File) -> io::Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::fchown(file, Some(self.uid), self.gid);
         #[cfg(not(unix))]
@@ -314,7 +319,7 @@ impl Owner {
 pub struct Folder {
     path: PathBuf,
     #[cfg(target_os = "linux")]
-    open: File,
+    handle: File,
     /// Who the files are given to. `None` when nobody was named, and after the
     /// first refusal, which every other file would meet too.
     owner: Option<Owner>,
@@ -334,9 +339,9 @@ impl Folder {
     /// # Errors
     ///
     /// Fails when the folder cannot be created or read.
-    pub fn create(path: impl AsRef<Path>, owner: Option<Owner>) -> Result<Self, ReportError> {
+    pub fn create(path: impl AsRef<Path>, owner: Option<Owner>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let failed = |error| ReportError::writing(path, error);
+        let failed = |error| StoreError::writing(path, error);
         #[cfg(unix)]
         let new: Vec<&Path> = path
             .ancestors()
@@ -346,13 +351,13 @@ impl Folder {
         #[cfg(unix)]
         let open = File::open(path).map_err(failed)?;
         #[cfg(unix)]
-        let refusal = owner.and_then(|owner| hand_over(owner, &open, path, &new).err());
+        let refusal = owner.and_then(|owner| transfer_ownership(owner, &open, path, &new).err());
         #[cfg(not(unix))]
         let refusal = None;
         Ok(Self {
             path: path.to_path_buf(),
             #[cfg(target_os = "linux")]
-            open,
+            handle: open,
             owner: owner.filter(|_| refusal.is_none()),
             refusal,
         })
@@ -363,10 +368,10 @@ impl Folder {
     /// # Errors
     ///
     /// Fails when it cannot be created or read.
-    pub fn folder(&self, name: &str) -> Result<Self, ReportError> {
-        let at = self.at(name);
+    pub fn subfolder(&self, name: &str) -> Result<Self, StoreError> {
+        let at = self.system_path(name);
         if fs::symlink_metadata(&at).is_ok_and(|found| !found.is_dir()) {
-            self.remove(name);
+            self.remove_file(name);
         }
         let mut folder = Self::create(at, self.owner)?;
         folder.path = self.path.join(name);
@@ -378,14 +383,14 @@ impl Folder {
     /// # Errors
     ///
     /// Fails when it cannot be created.
-    pub fn file(&mut self, name: &str) -> Result<File, ReportError> {
-        self.remove(name);
+    pub fn create_file(&mut self, name: &str) -> Result<File, StoreError> {
+        self.remove_file(name);
         let file = File::options()
             .write(true)
             .create_new(true)
-            .open(self.at(name))
-            .map_err(|error| ReportError::writing(&self.path.join(name), error))?;
-        if let Some(Err(refusal)) = self.owner.map(|owner| owner.give(&file)) {
+            .open(self.system_path(name))
+            .map_err(|error| StoreError::writing(&self.path.join(name), error))?;
+        if let Some(Err(refusal)) = self.owner.map(|owner| owner.take_ownership(&file)) {
             self.owner = None;
             self.refusal = Some(refusal);
         }
@@ -398,21 +403,21 @@ impl Folder {
     /// # Errors
     ///
     /// Fails when it cannot be created, and when `with` does.
-    pub fn write<T>(
+    pub fn write_file<T>(
         &mut self,
         name: &str,
         with: impl FnOnce(&mut File) -> io::Result<T>,
-    ) -> Result<T, ReportError> {
-        with(&mut self.file(name)?).map_err(|error| {
-            self.remove(name);
-            ReportError::writing(&self.path.join(name), error)
+    ) -> Result<T, StoreError> {
+        with(&mut self.create_file(name)?).map_err(|error| {
+            self.remove_file(name);
+            StoreError::writing(&self.path.join(name), error)
         })
     }
 
     /// Removes the file `name`, if there is one. Whoever creates another in its
     /// place finds out whether that worked.
-    pub fn remove(&self, name: &str) {
-        let _ = fs::remove_file(self.at(name));
+    pub fn remove_file(&self, name: &str) {
+        let _ = fs::remove_file(self.system_path(name));
     }
 
     /// Where this folder is, as it was named.
@@ -428,10 +433,10 @@ impl Folder {
     }
 
     /// The path that leads the system to `name` in this folder.
-    fn at(&self, name: &str) -> PathBuf {
+    fn system_path(&self, name: &str) -> PathBuf {
         #[cfg(target_os = "linux")]
         return Path::new("/proc/self/fd")
-            .join(self.open.as_raw_fd().to_string())
+            .join(self.handle.as_raw_fd().to_string())
             .join(name);
         #[cfg(not(target_os = "linux"))]
         self.path.join(name)
@@ -445,14 +450,14 @@ impl Folder {
 /// that is not theirs: whoever made the link would come to own files among
 /// those of the system.
 #[cfg(unix)]
-fn hand_over(owner: Owner, open: &File, path: &Path, new: &[&Path]) -> io::Result<()> {
+fn transfer_ownership(owner: Owner, open: &File, path: &Path, new: &[&Path]) -> io::Result<()> {
     for folder in new {
         let created = File::open(folder)?;
         let (found, named) = (created.metadata()?, fs::symlink_metadata(folder)?);
         if (found.dev(), found.ino()) != (named.dev(), named.ino()) {
             return Err(io::Error::other("a link has taken its place"));
         }
-        owner.give(&created)?;
+        owner.take_ownership(&created)?;
     }
     if open.metadata()?.uid() == owner.uid {
         return Ok(());
@@ -467,7 +472,7 @@ fn hand_over(owner: Owner, open: &File, path: &Path, new: &[&Path]) -> io::Resul
         ));
     }
     if fs::read_dir(path)?.next().is_none() {
-        owner.give(open)?;
+        owner.take_ownership(open)?;
     }
     Ok(())
 }
@@ -549,11 +554,11 @@ impl Manifest {
     ///
     /// Fails when it is missing, cannot be read, or is not what this tool
     /// writes.
-    pub fn read(dir: impl AsRef<Path>) -> Result<Self, ReportError> {
+    pub fn read(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = dir.as_ref().join(MANIFEST_FILE);
-        let bytes = fs::read(&path).map_err(|source| ReportError::reading(&path, source))?;
+        let bytes = fs::read(&path).map_err(|source| StoreError::reading(&path, source))?;
         serde_json::from_slice(&bytes)
-            .map_err(|source| ReportError::reading(&path, io::Error::other(source)))
+            .map_err(|source| StoreError::reading(&path, io::Error::other(source)))
     }
 
     /// Writes this manifest into `folder` and returns its path. It is streamed,
@@ -563,8 +568,8 @@ impl Manifest {
     /// # Errors
     ///
     /// Fails when it cannot be written.
-    pub fn write(&self, folder: &mut Folder) -> Result<PathBuf, ReportError> {
-        folder.write(MANIFEST_FILE, |file| {
+    pub fn write(&self, folder: &mut Folder) -> Result<PathBuf, StoreError> {
+        folder.write_file(MANIFEST_FILE, |file| {
             let mut out = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
             serde_json::to_writer_pretty(&mut out, self)?;
             out.flush()
@@ -882,7 +887,7 @@ pub struct ArtifactRecord {
     /// Whether the bytes were stored. They are not when the picture is under
     /// the size floor. The extents then say where they are, for a scan with a
     /// lower one.
-    #[serde(default = "stored_by_default")]
+    #[serde(default = "written_by_default")]
     pub written: bool,
     /// Why the bytes were not stored, when they were not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -993,6 +998,6 @@ impl ArtifactRecord {
 }
 
 /// Manifests from before this field describe stored artifacts only.
-const fn stored_by_default() -> bool {
+const fn written_by_default() -> bool {
     true
 }

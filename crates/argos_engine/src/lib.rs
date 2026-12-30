@@ -483,12 +483,12 @@ impl ScanSession {
         S: ArtifactSink,
     {
         let Inner { config, control } = &*self.inner;
-        control.begin();
+        control.start();
         progress.emit(ScanEvent::StateChanged {
             state: RunState::Running,
         });
         let outcome = pipeline::run(config, Monitor { control, progress }, medium, earlier, sink);
-        let state = control.end();
+        let state = control.finish();
         // A run that failed neither finished nor was cancelled. The error says
         // so.
         let report = outcome?;
@@ -509,7 +509,7 @@ pub(crate) struct Control {
     /// How many stops were asked for, so that a stage can tell one meant for
     /// itself from one that ended the stage before.
     stops: AtomicU64,
-    pauses: Mutex<Pauses>,
+    pause_clock: Mutex<PauseClock>,
     /// Held to wait on `resumed`. Apart from `pauses`, so that a listener told
     /// of a pause can end it there and then.
     gate: Mutex<()>,
@@ -518,11 +518,11 @@ pub(crate) struct Control {
 
 /// The pauses that took effect.
 #[derive(Debug, Default)]
-struct Pauses {
+struct PauseClock {
     /// When the one in force did, while there is one.
-    since: Option<Instant>,
+    paused_since: Option<Instant>,
     /// Time spent in those that ended.
-    spent: Duration,
+    total: Duration,
 }
 
 impl Control {
@@ -535,7 +535,7 @@ impl Control {
     }
 
     /// Moves the run from one state to another, unless it is in a third.
-    fn change(&self, from: RunState, to: RunState) -> bool {
+    fn transition(&self, from: RunState, to: RunState) -> bool {
         self.state
             .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -543,32 +543,32 @@ impl Control {
 
     /// Puts a finished session back to running. A cancelled one stays
     /// cancelled.
-    fn begin(&self) {
-        self.change(RunState::Finished, RunState::Running);
+    fn start(&self) {
+        self.transition(RunState::Finished, RunState::Running);
     }
 
     /// Ends the run and says how it ended. A pause asked for too late ends with
     /// it.
-    fn end(&self) -> RunState {
+    fn finish(&self) -> RunState {
         loop {
             let state = self.state();
             if state == RunState::Cancelled {
                 return state;
             }
             // Not so when it was paused, resumed or cancelled just now.
-            if self.change(state, RunState::Finished) {
+            if self.transition(state, RunState::Finished) {
                 return RunState::Finished;
             }
         }
     }
 
     fn pause(&self) {
-        self.change(RunState::Running, RunState::Paused);
+        self.transition(RunState::Running, RunState::Paused);
     }
 
     fn resume(&self) {
-        if self.change(RunState::Paused, RunState::Running) {
-            self.wake();
+        if self.transition(RunState::Paused, RunState::Running) {
+            self.wake_paused_threads();
         }
     }
 
@@ -578,14 +578,14 @@ impl Control {
         self.stops.fetch_add(1, Ordering::AcqRel);
         self.state
             .store(RunState::Cancelled as u8, Ordering::Release);
-        self.wake();
+        self.wake_paused_threads();
     }
 
     /// Wakes whoever is waiting for the end of a pause. Through the gate, or a
     /// thread that has read the state and is not asleep yet would sleep for
     /// ever.
-    fn wake(&self) {
-        drop(lock(&self.gate));
+    fn wake_paused_threads(&self) {
+        drop(lock_ignoring_poison(&self.gate));
         self.resumed.notify_all();
     }
 
@@ -602,15 +602,17 @@ impl Control {
 
     /// Time this run has spent paused, any pause in force included.
     pub(crate) fn time_paused(&self) -> Duration {
-        let pauses = lock(&self.pauses);
-        let now = pauses.since.map_or(Duration::ZERO, |since| since.elapsed());
-        pauses.spent.saturating_add(now)
+        let pauses = lock_ignoring_poison(&self.pause_clock);
+        let now = pauses
+            .paused_since
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        pauses.total.saturating_add(now)
     }
 
     /// Adds a pause that ended to this run's past.
     #[cfg(test)]
-    pub(crate) fn pretend_paused_for(&self, spent: Duration) {
-        lock(&self.pauses).spent += spent;
+    pub(crate) fn add_paused_time(&self, spent: Duration) {
+        lock_ignoring_poison(&self.pause_clock).total += spent;
     }
 
     /// Waits while the run is paused and says whether it goes on: `false` when
@@ -618,17 +620,17 @@ impl Control {
     /// the first to wake.
     pub(crate) fn wait_while_paused(&self, progress: &dyn ProgressSink) -> bool {
         while self.state() == RunState::Paused {
-            let mut pauses = lock(&self.pauses);
+            let mut pauses = lock_ignoring_poison(&self.pause_clock);
             // The pause can have ended while another thread held the lock.
-            if pauses.since.is_none() && self.state() == RunState::Paused {
-                pauses.since = Some(Instant::now());
+            if pauses.paused_since.is_none() && self.state() == RunState::Paused {
+                pauses.paused_since = Some(Instant::now());
                 progress.emit(ScanEvent::StateChanged {
                     state: RunState::Paused,
                 });
             }
             drop(pauses);
 
-            let mut gate = lock(&self.gate);
+            let mut gate = lock_ignoring_poison(&self.gate);
             while self.state() == RunState::Paused {
                 gate = self
                     .resumed
@@ -637,9 +639,9 @@ impl Control {
             }
             drop(gate);
 
-            let mut pauses = lock(&self.pauses);
-            if let Some(since) = pauses.since.take() {
-                pauses.spent = pauses.spent.saturating_add(since.elapsed());
+            let mut pauses = lock_ignoring_poison(&self.pause_clock);
+            if let Some(since) = pauses.paused_since.take() {
+                pauses.total = pauses.total.saturating_add(since.elapsed());
                 if !self.is_cancelled() {
                     progress.emit(ScanEvent::StateChanged {
                         state: RunState::Running,
@@ -653,7 +655,7 @@ impl Control {
 
 /// Locks `mutex` whatever happened to the thread that held it last: a run that
 /// unwinds still has to stop the others.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -865,7 +867,7 @@ mod tests {
     use std::time::Duration;
     use std::{fs, hint, thread};
 
-    use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock};
+    use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock_ignoring_poison};
 
     /// The modules of this crate that `code` names through `crate::`.
     fn reached(code: &str) -> Vec<String> {
@@ -1002,7 +1004,7 @@ mod tests {
             let ScanEvent::StateChanged { state } = event else {
                 return;
             };
-            lock(&self.told).push(state);
+            lock_ignoring_poison(&self.told).push(state);
             if state == RunState::Paused {
                 while self.waiting.load(Ordering::Acquire) < THREADS {
                     hint::spin_loop();
@@ -1036,7 +1038,7 @@ mod tests {
                     });
                 }
             });
-            let told = lock(&listener.told);
+            let told = lock_ignoring_poison(&listener.told);
             assert_eq!(
                 *told,
                 [RunState::Paused, RunState::Running],

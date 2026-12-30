@@ -114,7 +114,7 @@ pub const RULES_VERSION: &str = "rules-v2";
 /// The label the rules give one image.
 #[must_use]
 pub fn decide(image: &PixelImage) -> TriageScore {
-    screen(&features(image), image.pixel_count())
+    apply_rules(&features(image), image.pixel_count())
 }
 
 /// Fraction of transparent pixels above which an image is an asset.
@@ -122,13 +122,13 @@ pub fn decide(image: &PixelImage) -> TriageScore {
 /// A JPEG has none, and photographs stored as PNG are opaque. The two percent
 /// allow for a stray edge. In the corpus every photograph measures zero and
 /// every asset with transparency far more.
-const TRANSPARENT_ASSET_FRACTION: f32 = 0.02;
+const MIN_ASSET_TRANSPARENT_FRACTION: f32 = 0.02;
 
 /// Colours up to which a large image may be an asset. Flat design stays under
 /// the 256 of a PNG palette even at the size of a wallpaper, and the noise of a
 /// photograph alone makes thousands. Never enough by itself, see
-/// [`PALETTE_LUMA_ASSET_MAX`].
-const PALETTE_ASSET_MAX: u32 = 256;
+/// [`MAX_ASSET_LUMA_LEVELS`].
+const MAX_ASSET_COLORS: u32 = 256;
 
 /// Luminance levels under which the palette rule may fire.
 ///
@@ -140,11 +140,11 @@ const PALETTE_ASSET_MAX: u32 = 256;
 /// No photograph of the validation range has fewer than 59 levels, which leaves
 /// a margin on the side where a mistake costs more. Drawings reach 156, and the
 /// ones above this limit are for the rule of flat runs.
-const PALETTE_LUMA_ASSET_MAX: u32 = 48;
+const MAX_ASSET_LUMA_LEVELS: u32 = 48;
 
 /// Pixels an image needs before the palette rule may fire. In a small one a
 /// small palette proves nothing.
-const PALETTE_RULE_MIN_PIXELS: u64 = 128 * 128;
+const MIN_PALETTE_RULE_PIXELS: u64 = 128 * 128;
 
 /// Fraction of pixels identical to the one beside them above which an image is
 /// an asset.
@@ -183,7 +183,7 @@ pub const PHOTOGRAPH_MAX_FLAT_RUN: f32 = 0.20;
 /// Just under the least varied photograph of the validation range, which has
 /// 59. It turns away what has the texture of a photograph in a handful of
 /// shades, as a dithered drawing does.
-const PHOTOGRAPH_MIN_LUMA: u32 = 56;
+const PHOTOGRAPH_MIN_LUMA_LEVELS: u32 = 56;
 
 /// Most pixels sampled per image (`A-BOUNDED-ALLOC`). The figures settle long
 /// before it, and a frame of 64 megapixels costs no more than one of a single
@@ -193,7 +193,7 @@ const MAX_SAMPLES: u64 = 1 << 20;
 /// Smallest second difference in luma counted as texture. One level is the
 /// quantizer's own step. Three is above that, and far below what an eye would
 /// call detail.
-const TEXTURE_FLOOR: u32 = 3;
+const MIN_TEXTURE_DIFFERENCE: u32 = 3;
 
 /// Figures of a whole image, from one pass that allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,8 +259,8 @@ pub fn features(image: &PixelImage) -> Features {
             seen[slot] |= 1 << bit;
             distinct += 1;
         }
-        let luma = luma_of(px) as usize;
-        let (luma_slot, luma_bit) = (luma / 64, luma % 64);
+        let level = luma(px) as usize;
+        let (luma_slot, luma_bit) = (level / 64, level % 64);
         if luma_seen[luma_slot] & (1 << luma_bit) == 0 {
             luma_seen[luma_slot] |= 1 << luma_bit;
             distinct_luma += 1;
@@ -278,10 +278,9 @@ pub fn features(image: &PixelImage) -> Features {
                 textured_eligible += 1;
                 let right =
                     &rgba[at + PixelImage::BYTES_PER_PIXEL..at + 2 * PixelImage::BYTES_PER_PIXEL];
-                let second_difference = 2 * i32::from(luma_of(px))
-                    - i32::from(luma_of(left))
-                    - i32::from(luma_of(right));
-                if second_difference.unsigned_abs() >= TEXTURE_FLOOR {
+                let second_difference =
+                    2 * i32::from(luma(px)) - i32::from(luma(left)) - i32::from(luma(right));
+                if second_difference.unsigned_abs() >= MIN_TEXTURE_DIFFERENCE {
                     textured += 1;
                 }
             }
@@ -317,7 +316,7 @@ pub fn features(image: &PixelImage) -> Features {
 }
 
 /// Integer BT.601 luma of one RGBA pixel, at full eight-bit resolution.
-fn luma_of(px: &[u8]) -> u8 {
+fn luma(px: &[u8]) -> u8 {
     // The weights add up to 256, so this fits a byte.
     let luma = (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
     u8::try_from(luma.min(255)).unwrap_or(u8::MAX)
@@ -327,16 +326,16 @@ fn luma_of(px: &[u8]) -> u8 {
 ///
 /// The asset rules come first. A dithered sprite has as much noise as a
 /// photograph, and only the flat runs around the dithering tell.
-fn screen(features: &Features, pixel_count: u64) -> TriageScore {
+fn apply_rules(features: &Features, pixel_count: u64) -> TriageScore {
     let label = |label, decided_by| TriageScore { label, decided_by };
 
-    if features.transparent_fraction > TRANSPARENT_ASSET_FRACTION {
+    if features.transparent_fraction > MIN_ASSET_TRANSPARENT_FRACTION {
         return label(TriageLabel::SyntheticAsset, Decision::Transparency);
     }
-    let palette_poor = pixel_count >= PALETTE_RULE_MIN_PIXELS
+    let palette_poor = pixel_count >= MIN_PALETTE_RULE_PIXELS
         && !features.palette_saturated
-        && features.distinct_colors <= PALETTE_ASSET_MAX
-        && features.distinct_luma <= PALETTE_LUMA_ASSET_MAX;
+        && features.distinct_colors <= MAX_ASSET_COLORS
+        && features.distinct_luma <= MAX_ASSET_LUMA_LEVELS;
     if palette_poor {
         return label(TriageLabel::SyntheticAsset, Decision::Palette);
     }
@@ -346,7 +345,7 @@ fn screen(features: &Features, pixel_count: u64) -> TriageScore {
 
     let photographic = features.textured_fraction >= PHOTOGRAPH_MIN_TEXTURE
         && features.flat_run_fraction <= PHOTOGRAPH_MAX_FLAT_RUN
-        && features.distinct_luma >= PHOTOGRAPH_MIN_LUMA;
+        && features.distinct_luma >= PHOTOGRAPH_MIN_LUMA_LEVELS;
     if photographic {
         return label(TriageLabel::Photograph, Decision::SensorTexture);
     }
@@ -355,7 +354,7 @@ fn screen(features: &Features, pixel_count: u64) -> TriageScore {
 }
 
 /// Grid edge of the hash: 8x8 blocks, one bit each.
-const GRID: usize = 8;
+const BLOCKS_PER_SIDE: usize = 8;
 
 /// Most bits in which two hashes differ and are still of one picture.
 ///
@@ -381,29 +380,29 @@ pub fn perceptual_hash(image: &PixelImage) -> Option<u64> {
     let width = image.width() as usize;
     let height = image.height() as usize;
     let rgba = image.rgba();
-    let stride_y = height.div_ceil(GRID * SAMPLES_PER_BLOCK).max(1);
-    let stride_x = width.div_ceil(GRID * SAMPLES_PER_BLOCK).max(1);
+    let stride_y = height.div_ceil(BLOCKS_PER_SIDE * SAMPLES_PER_BLOCK).max(1);
+    let stride_x = width.div_ceil(BLOCKS_PER_SIDE * SAMPLES_PER_BLOCK).max(1);
 
-    let mut sums = [0_u64; GRID * GRID];
-    let mut counts = [0_u64; GRID * GRID];
+    let mut sums = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
+    let mut counts = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
     let mut y = 0;
     while y < height {
-        let cell_y = y * GRID / height;
+        let cell_y = y * BLOCKS_PER_SIDE / height;
         let row = &rgba[y * width * PixelImage::BYTES_PER_PIXEL..];
         let mut x = 0;
         while x < width {
-            let cell_x = x * GRID / width;
+            let cell_x = x * BLOCKS_PER_SIDE / width;
             let px = &row[x * PixelImage::BYTES_PER_PIXEL..][..PixelImage::BYTES_PER_PIXEL];
             let shown = composite_over_white([px[0], px[1], px[2], px[3]]);
-            let cell = cell_y * GRID + cell_x;
-            sums[cell] += u64::from(luma_of(&shown));
+            let cell = cell_y * BLOCKS_PER_SIDE + cell_x;
+            sums[cell] += u64::from(luma(&shown));
             counts[cell] += 1;
             x += stride_x;
         }
         y += stride_y;
     }
 
-    let mut means = [0_u64; GRID * GRID];
+    let mut means = [0_u64; BLOCKS_PER_SIDE * BLOCKS_PER_SIDE];
     for (mean, (sum, count)) in means.iter_mut().zip(sums.iter().zip(&counts)) {
         *mean = if *count == 0 { 0 } else { sum / count };
     }
@@ -435,12 +434,12 @@ pub fn hamming(a: u64, b: u64) -> u32 {
 /// thumbnail and its original, or a file found in two places. The first one
 /// speaks for its group.
 #[derive(Debug, Default)]
-pub(crate) struct Groups {
+pub(crate) struct DuplicateGroups {
     /// Who speaks for each group, in the order they were met.
-    first: Vec<(u64, Digest, TriageScore)>,
+    groups: Vec<(u64, Digest, TriageScore)>,
     /// Positions of the groups by band and its value. Comparing each hash with
     /// every group would be quadratic.
-    index: HashMap<(u32, u16), Vec<usize>>,
+    by_band: HashMap<(u32, u16), Vec<usize>>,
 }
 
 /// Bands the hash is split into for that. Two hashes that differ in three bits
@@ -461,15 +460,15 @@ const fn band(hash: u64, band: u32) -> u16 {
     value
 }
 
-impl Groups {
+impl DuplicateGroups {
     /// Fills in what the pixels of `image` say about the artifact `row` names.
-    pub(crate) fn describe(&mut self, row: &mut Annotation, image: &PixelImage) {
+    pub(crate) fn annotate(&mut self, row: &mut Annotation, image: &PixelImage) {
         // Without a hash there is no group, and the image gets a label of its
         // own.
         row.perceptual_hash = perceptual_hash(image);
-        let group = row.perceptual_hash.and_then(|hash| self.nearest(hash));
+        let group = row.perceptual_hash.and_then(|hash| self.find_group(hash));
         if let Some(at) = group {
-            let (_, first, score) = self.first[at];
+            let (_, first, score) = self.groups[at];
             row.near_duplicate_of = Some(first);
             row.score = Some(score);
             return;
@@ -477,32 +476,32 @@ impl Groups {
         let score = decide(image);
         row.score = Some(score);
         if let Some(hash) = row.perceptual_hash {
-            self.add(hash, row.sha256, score);
+            self.insert(hash, row.sha256, score);
         }
     }
 
     /// The earliest group within the distance of `hash`. The earliest, so that
     /// two runs record the same copies of the same original.
-    fn nearest(&self, hash: u64) -> Option<usize> {
+    fn find_group(&self, hash: u64) -> Option<usize> {
         (0..BANDS)
-            .filter_map(|at| self.index.get(&(at, band(hash, at))))
+            .filter_map(|at| self.by_band.get(&(at, band(hash, at))))
             // Groups are added in order, so the first match in a bucket is its
             // earliest.
             .filter_map(|bucket| {
                 bucket
                     .iter()
                     .copied()
-                    .find(|&at| hamming(hash, self.first[at].0) <= NEAR_DUPLICATE_DISTANCE)
+                    .find(|&at| hamming(hash, self.groups[at].0) <= NEAR_DUPLICATE_DISTANCE)
             })
             .min()
     }
 
     /// Records a new group and files it under each of its bands.
-    fn add(&mut self, hash: u64, sha256: Digest, score: TriageScore) {
-        let position = self.first.len();
-        self.first.push((hash, sha256, score));
+    fn insert(&mut self, hash: u64, sha256: Digest, score: TriageScore) {
+        let position = self.groups.len();
+        self.groups.push((hash, sha256, score));
         for at in 0..BANDS {
-            self.index
+            self.by_band
                 .entry((at, band(hash, at)))
                 .or_default()
                 .push(position);
@@ -532,7 +531,7 @@ impl Evidence {
     /// The evidence in `capture` and `pixels`. The neighbours are known once
     /// every artifact has been written.
     #[must_use]
-    pub fn measured(pixels: Option<(u32, u32)>, capture: &Capture) -> Self {
+    pub fn new(pixels: Option<(u32, u32)>, capture: &Capture) -> Self {
         Self {
             pixels,
             camera_named: capture.make.is_some() || capture.model.is_some(),
@@ -605,11 +604,11 @@ pub fn standing(evidence: &Evidence) -> Standing {
 /// Artifacts of one size in a row that make a cache. Two are a coincidence and
 /// a cache has hundreds. A burst from one camera varies in orientation and does
 /// not get here.
-const MIN_RUN: usize = 8;
+const MIN_CACHE_ENTRIES: usize = 8;
 
 /// How far apart two entries of one cache may lie, to allow for what is between
 /// them and for entries that did not come back.
-const MAX_GAP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHE_GAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Tells each stored artifact how many of the same size it was found among,
 /// when it was.
@@ -624,10 +623,12 @@ const MAX_GAP_BYTES: u64 = 4 * 1024 * 1024;
 /// medium order.
 pub(crate) fn count_neighbours(stored: &mut [(u64, Evidence)]) {
     let same_run = |(before, a): &(u64, Evidence), (after, b): &(u64, Evidence)| {
-        a.pixels.is_some() && a.pixels == b.pixels && after.saturating_sub(*before) <= MAX_GAP_BYTES
+        a.pixels.is_some()
+            && a.pixels == b.pixels
+            && after.saturating_sub(*before) <= MAX_CACHE_GAP_BYTES
     };
     for run in stored.chunk_by_mut(same_run) {
-        if run.len() >= MIN_RUN {
+        if run.len() >= MIN_CACHE_ENTRIES {
             let neighbours = u32::try_from(run.len()).unwrap_or(u32::MAX);
             for (_, evidence) in run {
                 evidence.same_size_neighbours = Some(neighbours);
@@ -639,8 +640,8 @@ pub(crate) fn count_neighbours(stored: &mut [(u64, Evidence)]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BAND_BITS, BANDS, Decision, Evidence, Groups, MIN_RUN, NEAR_DUPLICATE_DISTANCE,
-        TriageLabel, TriageScore, band, count_neighbours, hamming,
+        BAND_BITS, BANDS, Decision, DuplicateGroups, Evidence, MIN_CACHE_ENTRIES,
+        NEAR_DUPLICATE_DISTANCE, TriageLabel, TriageScore, band, count_neighbours, hamming,
     };
     use crate::finding::Digest;
 
@@ -677,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_handful_of_one_size_is_not_a_cache() {
-        let entries: Vec<_> = (0..MIN_RUN as u64 - 1)
+        let entries: Vec<_> = (0..MIN_CACHE_ENTRIES as u64 - 1)
             .map(|index| entry(index * 5_000, Some((640, 480))))
             .collect();
         assert!(
@@ -763,7 +764,7 @@ mod tests {
     #[test]
     fn the_banded_lookup_finds_exactly_what_comparing_against_everything_found() {
         // The lookup must not change which artifact speaks for a group.
-        let mut groups = Groups::default();
+        let mut groups = DuplicateGroups::default();
         let mut mirror: Vec<u64> = Vec::new();
         let score = TriageScore {
             label: TriageLabel::Ambiguous,
@@ -771,14 +772,14 @@ mod tests {
         };
 
         for (at, hash) in hashes(4000).into_iter().enumerate() {
-            let indexed = groups.nearest(hash);
+            let indexed = groups.find_group(hash);
             let scanned = exhaustive(&mirror, hash);
             assert_eq!(
                 indexed, scanned,
                 "the index and the exhaustive scan disagreed at {at} on {hash:#018x}"
             );
             if indexed.is_none() {
-                groups.add(hash, Digest::new([0; Digest::LEN]), score);
+                groups.insert(hash, Digest::new([0; Digest::LEN]), score);
                 mirror.push(hash);
             }
         }

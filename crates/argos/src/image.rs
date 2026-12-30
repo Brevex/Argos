@@ -211,7 +211,8 @@ impl Image {
 
     /// Gives the image to the account that asked, if there is one.
     pub fn give(&self) -> io::Result<()> {
-        self.owner.map_or(Ok(()), |owner| owner.give(&self.file))
+        self.owner
+            .map_or(Ok(()), |owner| owner.take_ownership(&self.file))
     }
 
     /// The file itself, which can be read.
@@ -323,7 +324,7 @@ impl Keeper {
         let mut file = File::options().write(true).create_new(true).open(&part)?;
         if let Some(owner) = self.owner {
             // A destination without owners refused it for the image too, and that was said.
-            let _ = owner.give(&file);
+            let _ = owner.take_ownership(&file);
         }
         let version = env!("CARGO_PKG_VERSION");
         let digest = digest.map_or_else(String::new, |digest| format!("{DIGEST}{digest}\n"));

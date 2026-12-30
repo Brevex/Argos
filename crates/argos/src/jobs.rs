@@ -33,7 +33,7 @@ use argos_device::{DeviceClass, Lba, SectorRange, Source};
 use argos_engine::carve::graft::HeaderDonor;
 use argos_engine::finding::{Digest, Stage};
 use argos_engine::fs::Origin;
-use argos_engine::store::{self, Folder, Manifest, Owner, ReportError, Store};
+use argos_engine::store::{self, Folder, Manifest, Owner, Store, StoreError};
 use argos_engine::{
     Medium, ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };
@@ -733,9 +733,9 @@ struct ScanLog {
 }
 
 impl ScanLog {
-    fn create(folder: &mut Folder) -> Result<Self, ReportError> {
+    fn create(folder: &mut Folder) -> Result<Self, StoreError> {
         let log = Self {
-            file: folder.file("scan.log")?,
+            file: folder.create_file("scan.log")?,
             started: Instant::now(),
             last_progress: Mutex::new(None),
         };

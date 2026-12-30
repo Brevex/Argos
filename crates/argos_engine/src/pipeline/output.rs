@@ -21,7 +21,7 @@ use crate::finding::{
 };
 use crate::fs::{KnownFile, is_media_name};
 use crate::store::{Balance, Ceiling, TriageRun};
-use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
+use crate::triage::{self, Annotation, DuplicateGroups, Evidence, RULES_VERSION};
 use crate::{ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, Unit};
 
 const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -234,7 +234,7 @@ impl<V: Read + Seek, S: ArtifactSink> ArtifactWriter<'_, V, S> {
             self.store_by_second_read(&artifact)?;
         }
         let pixels = pixels.filter(|_| finding.parent.is_none());
-        self.record_stored(finding, content, Evidence::measured(pixels, &capture));
+        self.record_stored(finding, content, Evidence::new(pixels, &capture));
         Ok(())
     }
 
@@ -472,7 +472,7 @@ fn annotate_artifacts(
     done: &Sender<AnnotationJob>,
     config: &ScanConfig,
 ) {
-    let mut groups = Groups::default();
+    let mut groups = DuplicateGroups::default();
     for mut job in queue {
         if let Some(image) = raster::decode_rgba(job.format, &job.bytes) {
             if config.previews {
@@ -488,13 +488,13 @@ fn annotate_artifacts(
     }
 }
 
-fn label(job: &mut AnnotationJob, image: &PixelImage, groups: &mut Groups) {
+fn label(job: &mut AnnotationJob, image: &PixelImage, groups: &mut DuplicateGroups) {
     let held_rows = raster::rows_held(job.format, image);
     if held_rows < image.height() {
         job.missing_rows.push([held_rows, image.height()]);
     }
     if job.missing_rows.is_empty() {
-        groups.describe(&mut job.annotation, image);
+        groups.annotate(&mut job.annotation, image);
     } else {
         let shown = image.without_rows(&job.missing_rows);
         job.annotation.score = Some(triage::decide(&shown));

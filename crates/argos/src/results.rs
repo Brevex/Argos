@@ -140,11 +140,11 @@ pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exporte
             continue;
         }
         let digest = folder
-            .write(name, |copy| copy_hashed(&source, copy))
+            .write_file(name, |copy| copy_hashed(&source, copy))
             .with_context(|| format!("cannot copy {}", source.display()))?;
         if digest != record.sha256 {
             // Left there, it would be a file the manifest does not describe.
-            folder.remove(name);
+            folder.remove_file(name);
             exported.tampered.push(name.clone());
             continue;
         }
@@ -152,9 +152,9 @@ pub fn export(from: &Path, to: &Path, filter: &Filter) -> anyhow::Result<Exporte
         // arrive.
         if let Some(path) = &record.preview
             && let Some(name) = preview_name(path)
-            && let Ok(mut previews) = folder.folder(PREVIEW_DIR)
+            && let Ok(mut previews) = folder.subfolder(PREVIEW_DIR)
             && previews
-                .write(name, |copy| copy_hashed(&from.join(path), copy))
+                .write_file(name, |copy| copy_hashed(&from.join(path), copy))
                 .is_ok()
         {
             exported.previews += 1;

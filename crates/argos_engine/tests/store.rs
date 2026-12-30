@@ -434,7 +434,7 @@ mod ownership {
         fs::write(used.join("letter"), b"theirs").expect("put a file in it");
         let mut folder = open("used");
         assert!(folder.refusal().is_none(), "nobody asked for the folder");
-        folder.file("scan.log").expect("create a file");
+        folder.create_file("scan.log").expect("create a file");
         assert_eq!(folder.refusal().is_none(), may_give_away);
         assert_eq!(fs::metadata(&used).expect("still there").uid(), uid);
     }
@@ -483,7 +483,7 @@ mod ownership {
         fs::rename(&out, &aside).expect("move it");
         symlink(&other, &out).expect("leave a link in its place");
         folder
-            .write("000000.jpg", |file| std::io::Write::write_all(file, b"abc"))
+            .write_file("000000.jpg", |file| std::io::Write::write_all(file, b"abc"))
             .expect("save a file");
         assert_eq!(fs::read(aside.join("000000.jpg")).expect("saved"), b"abc");
         assert_eq!(fs::read_dir(&other).expect("still there").count(), 0);
