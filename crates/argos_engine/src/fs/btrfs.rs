@@ -156,25 +156,6 @@ const ROOT_DIRECTORY: u64 = 256;
 /// Longest name the format allows.
 const MAX_NAME_BYTES: usize = 255;
 
-/// Bytes of the tree blocks of the volume that `blocks` are of: as many as the
-/// checksum of one of them is for.
-fn detect_node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Option<u64> {
-    blocks.iter().take(MAX_BLOCKS_TRIED).find_map(|block| {
-        let raw = read_zero_filled(src, block.at.get(), MAX_BLOCK_BYTES);
-        let checksum = u32_le(&raw, 0)?;
-        BLOCK_SIZES.into_iter().find(|bytes| {
-            let end = usize::try_from(*bytes).unwrap_or(usize::MAX);
-            let body = raw.get(32..end);
-            body.is_some_and(|body| crc32c(body) == checksum)
-        })
-    })
-}
-
-/// Whether `block` is a superblock, the first or a copy.
-pub(super) fn is_superblock(block: &[u8]) -> bool {
-    Superblock::parse(block).is_some()
-}
-
 /// A tree block as a sweep of the medium notes it, by its header alone.
 ///
 /// Its checksum is not verified: how much it covers is for the volume to say.
@@ -212,21 +193,259 @@ impl TreeBlock {
     }
 }
 
-/// Where a tree leads to: an address, and the generation that wrote there. A
-/// block found at the address is the one meant only when it states both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct BlockPointer {
-    address: u64,
-    generation: u64,
+/// Whether `block` is a superblock, the first or a copy.
+pub(super) fn is_superblock(block: &[u8]) -> bool {
+    Superblock::parse(block).is_some()
 }
 
-impl BlockPointer {
-    fn parse(raw: &[u8], address_at: usize, generation_at: usize) -> Option<Self> {
-        Some(Self {
-            address: u64_le(raw, address_at)?,
-            generation: u64_le(raw, generation_at)?,
+/// A btrfs volume, with the map from its addresses to this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Btrfs {
+    range: ByteRange,
+    /// The identity that its tree blocks state.
+    metadata_uuid: [u8; 16],
+    sector_bytes: u64,
+    node_bytes: u64,
+    /// The number of this device.
+    device_id: u64,
+    /// The trees of roots, of the last generation and of those before it that
+    /// are known, the newest first.
+    root_trees: Vec<BlockPointer>,
+    /// By address, each with the first generation known to have it. Those that
+    /// were given up are among them.
+    chunks: Vec<(Chunk, u64)>,
+    formatted: Option<SystemTime>,
+}
+
+impl Btrfs {
+    /// Reads the volume that the superblock at `anchor` belongs to, and maps its
+    /// chunks.
+    ///
+    /// A superblock says which of its copies it is, and so where the volume
+    /// begins. The newest copy that verifies is the one read, so a volume whose
+    /// primary was overwritten still opens.
+    ///
+    /// The superblock has the chunks that hold the chunk tree. The former leaves
+    /// of that tree are there too, with the chunks that were given up since, and
+    /// some of these held the chunk tree before. Then the leaves are read that
+    /// tell of chunks and lie elsewhere. They are among `blocks`, the tree blocks
+    /// that a sweep of the medium found.
+    pub fn locate<R: Read + Seek>(
+        src: &mut R,
+        anchor: ByteOffset,
+        blocks: &[TreeBlock],
+    ) -> Option<Self> {
+        let (start, superblock) = Superblock::read_newest(src, anchor)?;
+        let mut volume = Self {
+            range: ByteRange::new(start, superblock.device_bytes),
+            metadata_uuid: superblock.metadata_uuid,
+            sector_bytes: superblock.sector_bytes,
+            node_bytes: superblock.node_bytes,
+            device_id: superblock.device_id,
+            root_trees: iter::once(superblock.root_tree)
+                .chain(superblock.backup_root_trees)
+                .collect(),
+            chunks: Vec::new(),
+            formatted: None,
+        };
+        let mut map = volume.read_system_chunks(src, superblock.system_chunks);
+        volume.chunks = map.clone().into_chunks(superblock.device_count);
+        volume.read_chunk_leaves(src, blocks, &mut map);
+        volume.chunks = map.into_chunks(superblock.device_count);
+        volume.formatted = volume.read_format_time(src);
+        Some(volume)
+    }
+
+    /// The volumes that have lost their superblocks, by what their tree `blocks`
+    /// say, which a sweep of the medium found and which are in order.
+    ///
+    /// `known` are those that have one, and `starts` is where partitions begin.
+    pub fn from_blocks<R: Read + Seek>(
+        src: &mut R,
+        blocks: &[TreeBlock],
+        known: &[&Self],
+        partition_starts: &[ByteOffset],
+    ) -> Vec<Self> {
+        let is_known = |volume| known.iter().any(|known| known.metadata_uuid == volume);
+        let mut volumes: Vec<&[TreeBlock]> = blocks
+            .chunk_by(|one, other| one.volume == other.volume)
+            .filter(|blocks| !is_known(blocks[0].volume))
+            .collect();
+        volumes.sort_by_key(|blocks| Reverse(blocks.len()));
+        volumes
+            .into_iter()
+            .take(MAX_VOLUMES)
+            .filter_map(|blocks| Self::assemble(src, blocks, partition_starts))
+            .collect()
+    }
+
+    /// The bytes it covers, and the unit it allocates in.
+    #[must_use]
+    pub fn volume(&self) -> Volume {
+        let ByteRange { start, len } = self.range;
+        Volume {
+            formatted: self.formatted,
+            ..Volume::residual(FsKind::Btrfs, start, len, self.sector_bytes)
+        }
+    }
+
+    /// The files that former leaves describe and their tree has no more, and those
+    /// that it has.
+    ///
+    /// The leaves are those in the chunks for trees, and those among `blocks`,
+    /// which a sweep of the medium found, that lie anywhere else.
+    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, blocks: &[TreeBlock]) -> Files {
+        let Some(reachable) = self.read_generations(src) else {
+            return Files::default();
+        };
+        let Some(mut found) = self.classify_blocks(src, blocks, &reachable) else {
+            return Files::default();
+        };
+        let (deleted, last_references) = self.read_deleted_files(src, &reachable, &mut found);
+        let existing = self.read_existing_files(src, &mut found);
+        self.add_extents_in_use(src, &last_references, &mut found);
+        Files {
+            deleted,
+            existing,
+            in_use: found.in_use,
+        }
+    }
+}
+
+impl Btrfs {
+    /// The volume that all of `blocks` are of, if any of them says where its
+    /// addresses lie.
+    fn assemble<R: Read + Seek>(
+        src: &mut R,
+        blocks: &[TreeBlock],
+        partition_starts: &[ByteOffset],
+    ) -> Option<Self> {
+        let mut volume = Self {
+            range: ByteRange::new(ByteOffset::new(0), 0),
+            metadata_uuid: blocks.first()?.volume,
+            sector_bytes: USUAL_SECTOR_BYTES,
+            node_bytes: detect_node_bytes(src, blocks)?,
+            device_id: 0,
+            root_trees: Vec::new(),
+            chunks: Vec::new(),
+            formatted: None,
+        };
+        let mut map = ChunkMap::default();
+        volume.read_chunk_leaves(src, blocks, &mut map);
+        let device_bytes = map.device_bytes.clone();
+        volume.chunks = map.into_chunks(1);
+        let start = volume.locate_start(blocks, partition_starts)?;
+        volume.device_id = start.device;
+        let len = match device_bytes.get(&start.device) {
+            Some((_, bytes)) => *bytes,
+            None => volume.end_of_last_chunk(),
+        };
+        volume.range = ByteRange::new(ByteOffset::new(start.offset), len);
+        volume.root_trees = volume.find_root_trees(src, blocks);
+        volume.formatted = volume.read_format_time(src);
+        Some(volume)
+    }
+
+    /// The device that `blocks` lie on, and where the volume begins there: so that
+    /// the most of them are where a chunk has the address that they state.
+    ///
+    /// Of a chunk with a copy, each block shows a second beginning, as far from
+    /// the first as the copies are from each other. The two are equals when
+    /// all of one copy is gone, or on another device. Then it is the one among
+    /// `starts`, if any is, or else the first.
+    fn locate_start(
+        &self,
+        blocks: &[TreeBlock],
+        partition_starts: &[ByteOffset],
+    ) -> Option<DeviceOffset> {
+        let mut votes: BTreeMap<DeviceOffset, usize> = BTreeMap::new();
+        for block in blocks {
+            // A chunk and the extents of devices for it say the same.
+            let copies: BTreeSet<DeviceOffset> = self
+                .chunks_covering(block.address, self.node_bytes)
+                .flat_map(|(chunk, _)| chunk.copies_of(block.address))
+                .collect();
+            for DeviceOffset { device, offset } in copies {
+                let Some(offset) = block.at.get().checked_sub(offset) else {
+                    continue;
+                };
+                let start = DeviceOffset { device, offset };
+                if votes.len() < MAX_START_CANDIDATES || votes.contains_key(&start) {
+                    *votes.entry(start).or_default() += 1;
+                }
+            }
+        }
+        let best = votes.into_iter().max_by_key(|(start, votes)| {
+            let begins_partition = partition_starts.contains(&ByteOffset::new(start.offset));
+            let lowest_first = Reverse((start.offset, start.device));
+            (*votes, begins_partition, lowest_first)
+        });
+        best.map(|(start, _)| start)
+    }
+
+    fn end_of_last_chunk(&self) -> u64 {
+        let ends = self.chunks.iter().flat_map(|(chunk, _)| {
+            let copies = chunk.copies.iter();
+            let here = copies.filter(|copy| copy.device == self.device_id);
+            here.map(|copy| copy.offset.saturating_add(chunk.len))
+        });
+        ends.max().unwrap_or(0)
+    }
+
+    /// The trees of roots of the last generations that `blocks` have any of. The
+    /// root of one is written in every generation, and is its uppermost block.
+    fn find_root_trees<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        blocks: &[TreeBlock],
+    ) -> Vec<BlockPointer> {
+        let mut uppermost: BTreeMap<u64, (u8, u64)> = BTreeMap::new();
+        let root_tree_blocks = self.own_blocks(blocks, ROOT_TREE..=ROOT_TREE);
+        self.visit_blocks(src, root_tree_blocks, |block| {
+            let root = uppermost.entry(block.pointer.generation).or_default();
+            *root = (block.level, block.pointer.address).max(*root);
+            if uppermost.len() > KEPT_GENERATIONS {
+                uppermost.pop_first();
+            }
+        });
+        let newest_first = uppermost.into_iter().rev();
+        newest_first
+            .map(|(generation, (_, address))| BlockPointer {
+                address,
+                generation,
+            })
+            .collect()
+    }
+
+    /// When the volume was formatted, by the last tree of roots that says it.
+    fn read_format_time<R: Read + Seek>(&self, src: &mut R) -> Option<SystemTime> {
+        let mut seen = BTreeSet::new();
+        self.root_trees.iter().find_map(|root| {
+            let mut formatted = None;
+            self.walk_tree(src, *root, &mut seen, |block, waiting| {
+                waiting.extend(block.children());
+                let directory = block.items().find(|item| {
+                    (item.object_id, item.key_type) == (ROOT_TREE_DIRECTORY, KEY_INODE_ITEM)
+                });
+                formatted = formatted.or_else(|| u64_le(directory?.data, 136));
+            });
+            unix_time(Duration::from_secs(formatted?))
         })
     }
+}
+
+/// Bytes of the tree blocks of the volume that `blocks` are of: as many as the
+/// checksum of one of them is for.
+fn detect_node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Option<u64> {
+    blocks.iter().take(MAX_BLOCKS_TRIED).find_map(|block| {
+        let raw = read_zero_filled(src, block.at.get(), MAX_BLOCK_BYTES);
+        let checksum = u32_le(&raw, 0)?;
+        BLOCK_SIZES.into_iter().find(|bytes| {
+            let end = usize::try_from(*bytes).unwrap_or(usize::MAX);
+            let body = raw.get(32..end);
+            body.is_some_and(|body| crc32c(body) == checksum)
+        })
+    })
 }
 
 /// What a superblock says of its volume.
@@ -315,6 +534,23 @@ impl Superblock {
     }
 }
 
+/// Where a tree leads to: an address, and the generation that wrote there. A
+/// block found at the address is the one meant only when it states both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockPointer {
+    address: u64,
+    generation: u64,
+}
+
+impl BlockPointer {
+    fn parse(raw: &[u8], address_at: usize, generation_at: usize) -> Option<Self> {
+        Some(Self {
+            address: u64_le(raw, address_at)?,
+            generation: u64_le(raw, generation_at)?,
+        })
+    }
+}
+
 /// A range of addresses, and which devices hold it where.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Chunk {
@@ -325,21 +561,6 @@ struct Chunk {
     /// The device that each of its copies is on, and where that begins. There is
     /// none of a chunk of which each device has only stripes.
     copies: Vec<DeviceOffset>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DeviceOffset {
-    device: u64,
-    offset: u64,
-}
-
-impl DeviceOffset {
-    fn parse(stripe: &[u8]) -> Option<Self> {
-        Some(Self {
-            device: u64_le(stripe, 0)?,
-            offset: u64_le(stripe, 8)?,
-        })
-    }
 }
 
 impl Chunk {
@@ -390,6 +611,87 @@ impl Chunk {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DeviceOffset {
+    device: u64,
+    offset: u64,
+}
+
+impl DeviceOffset {
+    fn parse(stripe: &[u8]) -> Option<Self> {
+        Some(Self {
+            device: u64_le(stripe, 0)?,
+            offset: u64_le(stripe, 8)?,
+        })
+    }
+}
+
+impl Btrfs {
+    fn read_system_chunks<R: Read + Seek>(&self, src: &mut R, known: Vec<Chunk>) -> ChunkMap {
+        let mut map = ChunkMap::default();
+        map.chunks
+            .extend(known.iter().map(|chunk| (chunk.clone(), 0)));
+        let mut waiting = known;
+        let mut swept = Spans::default();
+        while let Some(chunk) = waiting.pop() {
+            self.sweep_chunk(src, &chunk, &mut swept, |block| {
+                waiting.extend(map.add_leaf(block));
+            });
+        }
+        map
+    }
+
+    fn read_chunk_leaves<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        blocks: &[TreeBlock],
+        map: &mut ChunkMap,
+    ) {
+        let leaves = self.own_blocks(blocks, CHUNK_TREE..=DEVICE_TREE);
+        self.visit_blocks(src, leaves, |leaf| {
+            map.add_leaf(leaf);
+        });
+    }
+
+    /// The chunks that had the `len` bytes at `address`, each with the first
+    /// generation known to have it.
+    fn chunks_covering(&self, address: u64, len: u64) -> impl Iterator<Item = &(Chunk, u64)> {
+        let end = self
+            .chunks
+            .partition_point(|(chunk, _)| chunk.address <= address);
+        self.chunks[..end]
+            .iter()
+            .rev()
+            .take(MAX_OVERLAPPING_CHUNKS)
+            .filter(move |(chunk, _)| chunk.len.saturating_sub(address - chunk.address) >= len)
+    }
+
+    /// The chunks that had the `len` bytes at an address, first the one that had
+    /// them in that generation.
+    fn chunks_by_generation(&self, address: u64, len: u64, generation: u64) -> Vec<&Chunk> {
+        let mut chunks: Vec<_> = self.chunks_covering(address, len).collect();
+        chunks.sort_by_key(|(_, first)| (*first > generation, first.abs_diff(generation)));
+        chunks.into_iter().map(|(chunk, _)| chunk).collect()
+    }
+
+    /// Where this device holds each copy of an address that `chunk` has.
+    fn medium_offsets(&self, chunk: &Chunk, address: u64) -> impl Iterator<Item = u64> {
+        chunk
+            .copies_of(address)
+            .filter(|copy| copy.device == self.device_id)
+            .map(|copy| self.range.start.get().saturating_add(copy.offset))
+    }
+
+    /// Every place that has the `len` bytes at an address today.
+    fn current_copies(&self, address: u64, len: u64) -> impl Iterator<Item = ByteRange> {
+        self.chunks_by_generation(address, len, u64::MAX)
+            .into_iter()
+            .take(1)
+            .flat_map(move |chunk| self.medium_offsets(chunk, address))
+            .map(move |at| ByteRange::new(ByteOffset::new(at), len))
+    }
+}
+
 /// What the leaves of two trees say of where the addresses of a volume lie: the
 /// tree of chunks, and the one of devices.
 #[derive(Clone, Default)]
@@ -400,26 +702,6 @@ struct ChunkMap {
     device_extents: BTreeMap<DeviceExtent, u64>,
     /// The bytes of each device, as the last generation that is known says.
     device_bytes: BTreeMap<u64, (u64, u64)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct DeviceExtent {
-    chunk_address: u64,
-    start: DeviceOffset,
-    len: u64,
-}
-
-impl DeviceExtent {
-    fn parse(item: &Item<'_>) -> Option<Self> {
-        Some(Self {
-            chunk_address: u64_le(item.data, 16)?,
-            start: DeviceOffset {
-                device: item.object_id,
-                offset: item.offset,
-            },
-            len: u64_le(item.data, 24)?,
-        })
-    }
 }
 
 impl ChunkMap {
@@ -491,6 +773,26 @@ impl ChunkMap {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DeviceExtent {
+    chunk_address: u64,
+    start: DeviceOffset,
+    len: u64,
+}
+
+impl DeviceExtent {
+    fn parse(item: &Item<'_>) -> Option<Self> {
+        Some(Self {
+            chunk_address: u64_le(item.data, 16)?,
+            start: DeviceOffset {
+                device: item.object_id,
+                offset: item.offset,
+            },
+            len: u64_le(item.data, 24)?,
+        })
+    }
+}
+
 /// Notes that `fact` was so in `generation`, unless an earlier one is known, and
 /// says whether it is new.
 fn note_first_generation<K: Ord>(known: &mut BTreeMap<K, u64>, fact: K, generation: u64) -> bool {
@@ -508,289 +810,7 @@ fn note_first_generation<K: Ord>(known: &mut BTreeMap<K, u64>, fact: K, generati
     }
 }
 
-/// A block of a tree, whose volume and checksum are right.
-struct VerifiedBlock<'a> {
-    raw: &'a [u8],
-    /// Where it lies on the medium.
-    range: ByteRange,
-    pointer: BlockPointer,
-    /// The tree it was written for. Its snapshots have it as well.
-    tree: u64,
-    level: u8,
-}
-
-impl<'a> VerifiedBlock<'a> {
-    /// Where its entries begin, each `size` bytes long: as many as it states,
-    /// and never more than it holds.
-    fn entry_offsets(&self, size: usize) -> impl Iterator<Item = usize> + use<> {
-        let stated = u32_le(self.raw, 96).map_or(0, |count| count as usize);
-        let held = self.raw.len().saturating_sub(HEADER_BYTES) / size;
-        (0..stated.min(held)).map(move |index| HEADER_BYTES + index * size)
-    }
-
-    /// The items of a leaf, up to the first that reaches past it. An interior
-    /// node has none.
-    fn items(&self) -> impl Iterator<Item = Item<'a>> + use<'a> {
-        let leaf = if self.level == 0 { self.raw } else { &[] };
-        self.entry_offsets(ITEM_BYTES).map_while(move |at| {
-            let data_at = HEADER_BYTES.checked_add(u32_le(leaf, at + KEY_BYTES)? as usize)?;
-            let len = u32_le(leaf, at + KEY_BYTES + 4)? as usize;
-            Some(Item {
-                object_id: u64_le(leaf, at)?,
-                key_type: *leaf.get(at + 8)?,
-                offset: u64_le(leaf, at + 9)?,
-                data_at,
-                data: leaf.get(data_at..data_at.checked_add(len)?)?,
-            })
-        })
-    }
-
-    /// The blocks an interior node leads to. A leaf leads to none.
-    fn children(&self) -> impl Iterator<Item = BlockPointer> + use<'a> {
-        let node = if self.level > 0 { self.raw } else { &[] };
-        self.entry_offsets(KEY_PTR_BYTES)
-            .map_while(move |at| BlockPointer::parse(node, at + KEY_BYTES, at + KEY_BYTES + 8))
-    }
-}
-
-/// One item of a leaf, with its key.
-struct Item<'a> {
-    /// The object it is about: an inode, a tree, or the address of an extent.
-    object_id: u64,
-    key_type: u8,
-    offset: u64,
-    /// Where `data` begins in the block.
-    data_at: usize,
-    data: &'a [u8],
-}
-
-/// A btrfs volume, with the map from its addresses to this device.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Btrfs {
-    range: ByteRange,
-    /// The identity that its tree blocks state.
-    metadata_uuid: [u8; 16],
-    sector_bytes: u64,
-    node_bytes: u64,
-    /// The number of this device.
-    device_id: u64,
-    /// The trees of roots, of the last generation and of those before it that
-    /// are known, the newest first.
-    root_trees: Vec<BlockPointer>,
-    /// By address, each with the first generation known to have it. Those that
-    /// were given up are among them.
-    chunks: Vec<(Chunk, u64)>,
-    formatted: Option<SystemTime>,
-}
-
 impl Btrfs {
-    /// Reads the volume that the superblock at `anchor` belongs to, and maps its
-    /// chunks.
-    ///
-    /// A superblock says which of its copies it is, and so where the volume
-    /// begins. The newest copy that verifies is the one read, so a volume whose
-    /// primary was overwritten still opens.
-    ///
-    /// The superblock has the chunks that hold the chunk tree. The former leaves
-    /// of that tree are there too, with the chunks that were given up since, and
-    /// some of these held the chunk tree before. Then the leaves are read that
-    /// tell of chunks and lie elsewhere. They are among `blocks`, the tree blocks
-    /// that a sweep of the medium found.
-    pub fn locate<R: Read + Seek>(
-        src: &mut R,
-        anchor: ByteOffset,
-        blocks: &[TreeBlock],
-    ) -> Option<Self> {
-        let (start, superblock) = Superblock::read_newest(src, anchor)?;
-        let mut volume = Self {
-            range: ByteRange::new(start, superblock.device_bytes),
-            metadata_uuid: superblock.metadata_uuid,
-            sector_bytes: superblock.sector_bytes,
-            node_bytes: superblock.node_bytes,
-            device_id: superblock.device_id,
-            root_trees: iter::once(superblock.root_tree)
-                .chain(superblock.backup_root_trees)
-                .collect(),
-            chunks: Vec::new(),
-            formatted: None,
-        };
-        let mut map = volume.read_system_chunks(src, superblock.system_chunks);
-        volume.chunks = map.clone().into_chunks(superblock.device_count);
-        volume.read_chunk_leaves(src, blocks, &mut map);
-        volume.chunks = map.into_chunks(superblock.device_count);
-        volume.formatted = volume.read_format_time(src);
-        Some(volume)
-    }
-
-    fn read_system_chunks<R: Read + Seek>(&self, src: &mut R, known: Vec<Chunk>) -> ChunkMap {
-        let mut map = ChunkMap::default();
-        map.chunks
-            .extend(known.iter().map(|chunk| (chunk.clone(), 0)));
-        let mut waiting = known;
-        let mut swept = Spans::default();
-        while let Some(chunk) = waiting.pop() {
-            self.sweep_chunk(src, &chunk, &mut swept, |block| {
-                waiting.extend(map.add_leaf(block));
-            });
-        }
-        map
-    }
-
-    fn read_chunk_leaves<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        blocks: &[TreeBlock],
-        map: &mut ChunkMap,
-    ) {
-        let leaves = self.own_blocks(blocks, CHUNK_TREE..=DEVICE_TREE);
-        self.visit_blocks(src, leaves, |leaf| {
-            map.add_leaf(leaf);
-        });
-    }
-
-    /// The volumes that have lost their superblocks, by what their tree `blocks`
-    /// say, which a sweep of the medium found and which are in order.
-    ///
-    /// `known` are those that have one, and `starts` is where partitions begin.
-    pub fn from_blocks<R: Read + Seek>(
-        src: &mut R,
-        blocks: &[TreeBlock],
-        known: &[&Self],
-        partition_starts: &[ByteOffset],
-    ) -> Vec<Self> {
-        let is_known = |volume| known.iter().any(|known| known.metadata_uuid == volume);
-        let mut volumes: Vec<&[TreeBlock]> = blocks
-            .chunk_by(|one, other| one.volume == other.volume)
-            .filter(|blocks| !is_known(blocks[0].volume))
-            .collect();
-        volumes.sort_by_key(|blocks| Reverse(blocks.len()));
-        volumes
-            .into_iter()
-            .take(MAX_VOLUMES)
-            .filter_map(|blocks| Self::assemble(src, blocks, partition_starts))
-            .collect()
-    }
-
-    /// The volume that all of `blocks` are of, if any of them says where its
-    /// addresses lie.
-    fn assemble<R: Read + Seek>(
-        src: &mut R,
-        blocks: &[TreeBlock],
-        partition_starts: &[ByteOffset],
-    ) -> Option<Self> {
-        let mut volume = Self {
-            range: ByteRange::new(ByteOffset::new(0), 0),
-            metadata_uuid: blocks.first()?.volume,
-            sector_bytes: USUAL_SECTOR_BYTES,
-            node_bytes: detect_node_bytes(src, blocks)?,
-            device_id: 0,
-            root_trees: Vec::new(),
-            chunks: Vec::new(),
-            formatted: None,
-        };
-        let mut map = ChunkMap::default();
-        volume.read_chunk_leaves(src, blocks, &mut map);
-        let device_bytes = map.device_bytes.clone();
-        volume.chunks = map.into_chunks(1);
-        let start = volume.locate_start(blocks, partition_starts)?;
-        volume.device_id = start.device;
-        let len = match device_bytes.get(&start.device) {
-            Some((_, bytes)) => *bytes,
-            None => volume.end_of_last_chunk(),
-        };
-        volume.range = ByteRange::new(ByteOffset::new(start.offset), len);
-        volume.root_trees = volume.find_root_trees(src, blocks);
-        volume.formatted = volume.read_format_time(src);
-        Some(volume)
-    }
-
-    fn end_of_last_chunk(&self) -> u64 {
-        let ends = self.chunks.iter().flat_map(|(chunk, _)| {
-            let copies = chunk.copies.iter();
-            let here = copies.filter(|copy| copy.device == self.device_id);
-            here.map(|copy| copy.offset.saturating_add(chunk.len))
-        });
-        ends.max().unwrap_or(0)
-    }
-
-    /// When the volume was formatted, by the last tree of roots that says it.
-    fn read_format_time<R: Read + Seek>(&self, src: &mut R) -> Option<SystemTime> {
-        let mut seen = BTreeSet::new();
-        self.root_trees.iter().find_map(|root| {
-            let mut formatted = None;
-            self.walk_tree(src, *root, &mut seen, |block, waiting| {
-                waiting.extend(block.children());
-                let directory = block.items().find(|item| {
-                    (item.object_id, item.key_type) == (ROOT_TREE_DIRECTORY, KEY_INODE_ITEM)
-                });
-                formatted = formatted.or_else(|| u64_le(directory?.data, 136));
-            });
-            unix_time(Duration::from_secs(formatted?))
-        })
-    }
-
-    /// The device that `blocks` lie on, and where the volume begins there: so that
-    /// the most of them are where a chunk has the address that they state.
-    ///
-    /// Of a chunk with a copy, each block shows a second beginning, as far from
-    /// the first as the copies are from each other. The two are equals when
-    /// all of one copy is gone, or on another device. Then it is the one among
-    /// `starts`, if any is, or else the first.
-    fn locate_start(
-        &self,
-        blocks: &[TreeBlock],
-        partition_starts: &[ByteOffset],
-    ) -> Option<DeviceOffset> {
-        let mut votes: BTreeMap<DeviceOffset, usize> = BTreeMap::new();
-        for block in blocks {
-            // A chunk and the extents of devices for it say the same.
-            let copies: BTreeSet<DeviceOffset> = self
-                .chunks_covering(block.address, self.node_bytes)
-                .flat_map(|(chunk, _)| chunk.copies_of(block.address))
-                .collect();
-            for DeviceOffset { device, offset } in copies {
-                let Some(offset) = block.at.get().checked_sub(offset) else {
-                    continue;
-                };
-                let start = DeviceOffset { device, offset };
-                if votes.len() < MAX_START_CANDIDATES || votes.contains_key(&start) {
-                    *votes.entry(start).or_default() += 1;
-                }
-            }
-        }
-        let best = votes.into_iter().max_by_key(|(start, votes)| {
-            let begins_partition = partition_starts.contains(&ByteOffset::new(start.offset));
-            let lowest_first = Reverse((start.offset, start.device));
-            (*votes, begins_partition, lowest_first)
-        });
-        best.map(|(start, _)| start)
-    }
-
-    /// The trees of roots of the last generations that `blocks` have any of. The
-    /// root of one is written in every generation, and is its uppermost block.
-    fn find_root_trees<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        blocks: &[TreeBlock],
-    ) -> Vec<BlockPointer> {
-        let mut uppermost: BTreeMap<u64, (u8, u64)> = BTreeMap::new();
-        let root_tree_blocks = self.own_blocks(blocks, ROOT_TREE..=ROOT_TREE);
-        self.visit_blocks(src, root_tree_blocks, |block| {
-            let root = uppermost.entry(block.pointer.generation).or_default();
-            *root = (block.level, block.pointer.address).max(*root);
-            if uppermost.len() > KEPT_GENERATIONS {
-                uppermost.pop_first();
-            }
-        });
-        let newest_first = uppermost.into_iter().rev();
-        newest_first
-            .map(|(generation, (_, address))| BlockPointer {
-                address,
-                generation,
-            })
-            .collect()
-    }
-
     /// Where those of `blocks` lie that are of this volume and of one of these
     /// trees.
     ///
@@ -829,64 +849,6 @@ impl Btrfs {
                 visit(&block);
             }
         });
-    }
-
-    /// The bytes it covers, and the unit it allocates in.
-    #[must_use]
-    pub fn volume(&self) -> Volume {
-        let ByteRange { start, len } = self.range;
-        Volume {
-            formatted: self.formatted,
-            ..Volume::residual(FsKind::Btrfs, start, len, self.sector_bytes)
-        }
-    }
-
-    /// The chunks that had the `len` bytes at `address`, each with the first
-    /// generation known to have it.
-    fn chunks_covering(&self, address: u64, len: u64) -> impl Iterator<Item = &(Chunk, u64)> {
-        let end = self
-            .chunks
-            .partition_point(|(chunk, _)| chunk.address <= address);
-        self.chunks[..end]
-            .iter()
-            .rev()
-            .take(MAX_OVERLAPPING_CHUNKS)
-            .filter(move |(chunk, _)| chunk.len.saturating_sub(address - chunk.address) >= len)
-    }
-
-    /// The chunks that had the `len` bytes at an address, first the one that had
-    /// them in that generation.
-    fn chunks_by_generation(&self, address: u64, len: u64, generation: u64) -> Vec<&Chunk> {
-        let mut chunks: Vec<_> = self.chunks_covering(address, len).collect();
-        chunks.sort_by_key(|(_, first)| (*first > generation, first.abs_diff(generation)));
-        chunks.into_iter().map(|(chunk, _)| chunk).collect()
-    }
-
-    /// Where this device holds each copy of an address that `chunk` has.
-    fn medium_offsets(&self, chunk: &Chunk, address: u64) -> impl Iterator<Item = u64> {
-        chunk
-            .copies_of(address)
-            .filter(|copy| copy.device == self.device_id)
-            .map(|copy| self.range.start.get().saturating_add(copy.offset))
-    }
-
-    /// The tree block that `raw` is, which lies at `at`, when its volume and its
-    /// checksum are right.
-    fn verify<'a>(&self, raw: &'a [u8], at: ByteOffset) -> Option<VerifiedBlock<'a>> {
-        if array(raw, 32)? != self.metadata_uuid || u32_le(raw, 0)? != crc32c(raw.get(32..)?) {
-            return None;
-        }
-        Some(VerifiedBlock {
-            raw,
-            range: ByteRange::new(at, self.node_bytes),
-            pointer: BlockPointer::parse(raw, 48, 80)?,
-            tree: u64_le(raw, 88)?,
-            level: *raw.get(100)?,
-        })
-    }
-
-    fn node_len(&self) -> usize {
-        usize::try_from(self.node_bytes).unwrap_or(usize::MAX)
     }
 
     /// Hands `visit` every tree block where `chunk` lies, those that no tree has
@@ -961,22 +923,83 @@ impl Btrfs {
         }
     }
 
-    /// The trees that the tree of roots at `root` leads to: those of files, and
-    /// the one of extents. One without references is being deleted.
-    fn read_tree_roots<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        root_tree: BlockPointer,
-        seen: &mut BTreeSet<u64>,
-    ) -> BTreeSet<(u64, BlockPointer)> {
-        let mut roots = BTreeSet::new();
-        self.walk_tree(src, root_tree, seen, |block, waiting| {
-            waiting.extend(block.children());
-            roots.extend(block.items().filter_map(|item| parse_root_item(&item)));
-        });
-        roots
+    /// The tree block that `raw` is, which lies at `at`, when its volume and its
+    /// checksum are right.
+    fn verify<'a>(&self, raw: &'a [u8], at: ByteOffset) -> Option<VerifiedBlock<'a>> {
+        if array(raw, 32)? != self.metadata_uuid || u32_le(raw, 0)? != crc32c(raw.get(32..)?) {
+            return None;
+        }
+        Some(VerifiedBlock {
+            raw,
+            range: ByteRange::new(at, self.node_bytes),
+            pointer: BlockPointer::parse(raw, 48, 80)?,
+            tree: u64_le(raw, 88)?,
+            level: *raw.get(100)?,
+        })
     }
 
+    fn node_len(&self) -> usize {
+        usize::try_from(self.node_bytes).unwrap_or(usize::MAX)
+    }
+}
+
+/// A block of a tree, whose volume and checksum are right.
+struct VerifiedBlock<'a> {
+    raw: &'a [u8],
+    /// Where it lies on the medium.
+    range: ByteRange,
+    pointer: BlockPointer,
+    /// The tree it was written for. Its snapshots have it as well.
+    tree: u64,
+    level: u8,
+}
+
+impl<'a> VerifiedBlock<'a> {
+    /// Where its entries begin, each `size` bytes long: as many as it states,
+    /// and never more than it holds.
+    fn entry_offsets(&self, size: usize) -> impl Iterator<Item = usize> + use<> {
+        let stated = u32_le(self.raw, 96).map_or(0, |count| count as usize);
+        let held = self.raw.len().saturating_sub(HEADER_BYTES) / size;
+        (0..stated.min(held)).map(move |index| HEADER_BYTES + index * size)
+    }
+
+    /// The items of a leaf, up to the first that reaches past it. An interior
+    /// node has none.
+    fn items(&self) -> impl Iterator<Item = Item<'a>> + use<'a> {
+        let leaf = if self.level == 0 { self.raw } else { &[] };
+        self.entry_offsets(ITEM_BYTES).map_while(move |at| {
+            let data_at = HEADER_BYTES.checked_add(u32_le(leaf, at + KEY_BYTES)? as usize)?;
+            let len = u32_le(leaf, at + KEY_BYTES + 4)? as usize;
+            Some(Item {
+                object_id: u64_le(leaf, at)?,
+                key_type: *leaf.get(at + 8)?,
+                offset: u64_le(leaf, at + 9)?,
+                data_at,
+                data: leaf.get(data_at..data_at.checked_add(len)?)?,
+            })
+        })
+    }
+
+    /// The blocks an interior node leads to. A leaf leads to none.
+    fn children(&self) -> impl Iterator<Item = BlockPointer> + use<'a> {
+        let node = if self.level > 0 { self.raw } else { &[] };
+        self.entry_offsets(KEY_PTR_BYTES)
+            .map_while(move |at| BlockPointer::parse(node, at + KEY_BYTES, at + KEY_BYTES + 8))
+    }
+}
+
+/// One item of a leaf, with its key.
+struct Item<'a> {
+    /// The object it is about: an inode, a tree, or the address of an extent.
+    object_id: u64,
+    key_type: u8,
+    offset: u64,
+    /// Where `data` begins in the block.
+    data_at: usize,
+    data: &'a [u8],
+}
+
+impl Btrfs {
     /// The blocks that the generations that are known lead to, and the trees of
     /// the last. `None` when these are more than are held.
     fn read_generations<R: Read + Seek>(&self, src: &mut R) -> Option<ReachableBlocks> {
@@ -1003,28 +1026,64 @@ impl Btrfs {
         is_complete.then_some(reachable)
     }
 
-    /// The files that former leaves describe and their tree has no more, and those
-    /// that it has.
-    ///
-    /// The leaves are those in the chunks for trees, and those among `blocks`,
-    /// which a sweep of the medium found, that lie anywhere else.
-    pub fn recover_deleted<R: Read + Seek>(&self, src: &mut R, blocks: &[TreeBlock]) -> Files {
-        let Some(reachable) = self.read_generations(src) else {
-            return Files::default();
-        };
-        let Some(mut found) = self.classify_blocks(src, blocks, &reachable) else {
-            return Files::default();
-        };
-        let (deleted, last_references) = self.read_deleted_files(src, &reachable, &mut found);
-        let existing = self.read_existing_files(src, &mut found);
-        self.add_extents_in_use(src, &last_references, &mut found);
-        Files {
-            deleted,
-            existing,
-            in_use: found.in_use,
+    /// The trees that the tree of roots at `root` leads to: those of files, and
+    /// the one of extents. One without references is being deleted.
+    fn read_tree_roots<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        root_tree: BlockPointer,
+        seen: &mut BTreeSet<u64>,
+    ) -> BTreeSet<(u64, BlockPointer)> {
+        let mut roots = BTreeSet::new();
+        self.walk_tree(src, root_tree, seen, |block, waiting| {
+            waiting.extend(block.children());
+            roots.extend(block.items().filter_map(|item| parse_root_item(&item)));
+        });
+        roots
+    }
+}
+
+fn parse_root_item(item: &Item<'_>) -> Option<(u64, BlockPointer)> {
+    let tree = item.object_id;
+    let is_relevant = item.key_type == KEY_ROOT_ITEM && (is_file_tree(tree) || tree == EXTENT_TREE);
+    let reference_count = u32_le(item.data, 216)?;
+    let root = BlockPointer::parse(item.data, 176, 160)?;
+    (is_relevant && reference_count > 0).then_some((tree, root))
+}
+
+/// Whether the tree with this number holds files, rather than what the
+/// filesystem keeps about itself.
+fn is_file_tree(tree: u64) -> bool {
+    tree == FS_TREE || SUBVOLUME_TREES.contains(&tree)
+}
+
+#[derive(Default)]
+struct ReachableBlocks {
+    /// The trees of today.
+    current_trees: BTreeSet<u64>,
+    /// Every block, with the first tree of today that has it. There is none when
+    /// only an earlier generation does.
+    owners: BTreeMap<BlockPointer, Option<u64>>,
+}
+
+impl ReachableBlocks {
+    fn add(&mut self, block: BlockPointer, current_tree: Option<u64>) -> bool {
+        if self.owners.len() < MAX_ITEMS_IN_MEMORY
+            && let Entry::Vacant(owner) = self.owners.entry(block)
+        {
+            owner.insert(current_tree);
+            return true;
         }
+        false
     }
 
+    fn is_current(&self, block: &VerifiedBlock<'_>) -> bool {
+        let owner = self.owners.get(&block.pointer).copied().flatten();
+        owner.is_some_and(|tree| tree == block.tree || !self.current_trees.contains(&block.tree))
+    }
+}
+
+impl Btrfs {
     fn classify_blocks<R: Read + Seek>(
         &self,
         src: &mut R,
@@ -1111,72 +1170,6 @@ impl Btrfs {
                 }
             }
         });
-    }
-
-    /// Every place that has the `len` bytes at an address today.
-    fn current_copies(&self, address: u64, len: u64) -> impl Iterator<Item = ByteRange> {
-        self.chunks_by_generation(address, len, u64::MAX)
-            .into_iter()
-            .take(1)
-            .flat_map(move |chunk| self.medium_offsets(chunk, address))
-            .map(move |at| ByteRange::new(ByteOffset::new(at), len))
-    }
-
-    /// Where the content of a file extent lies.
-    ///
-    /// `None` when what lies there are not the file's own bytes, because the
-    /// extent is compressed, encrypted, a hole or not written yet, and when no
-    /// chunk on this device has it.
-    fn locate_extent(&self, leaf: &VerifiedBlock<'_>, item: &Item<'_>) -> Option<ExtentLocation> {
-        let (compression, encryption) = (*item.data.get(16)?, *item.data.get(17)?);
-        if (compression, encryption) != (0, 0) {
-            return None;
-        }
-        match *item.data.get(20)? {
-            EXTENT_INLINE => locate_inline_extent(leaf, item),
-            EXTENT_REGULAR => self.locate_regular_extent(item.data, leaf.pointer.generation),
-            _ => None,
-        }
-    }
-
-    fn locate_regular_extent(&self, extent: &[u8], generation: u64) -> Option<ExtentLocation> {
-        let address = u64_le(extent, 21).filter(|address| *address != 0)?;
-        let content = address.checked_add(u64_le(extent, 37)?)?;
-        let len = u64_le(extent, 45)?;
-        let chunk = *self
-            .chunks_by_generation(content, len, generation)
-            .first()?;
-        let start = self.medium_offsets(chunk, content).next()?;
-        Some(ExtentLocation {
-            range: ByteRange::new(ByteOffset::new(start), len),
-            address: Some(address),
-        })
-    }
-}
-
-#[derive(Default)]
-struct ReachableBlocks {
-    /// The trees of today.
-    current_trees: BTreeSet<u64>,
-    /// Every block, with the first tree of today that has it. There is none when
-    /// only an earlier generation does.
-    owners: BTreeMap<BlockPointer, Option<u64>>,
-}
-
-impl ReachableBlocks {
-    fn add(&mut self, block: BlockPointer, current_tree: Option<u64>) -> bool {
-        if self.owners.len() < MAX_ITEMS_IN_MEMORY
-            && let Entry::Vacant(owner) = self.owners.entry(block)
-        {
-            owner.insert(current_tree);
-            return true;
-        }
-        false
-    }
-
-    fn is_current(&self, block: &VerifiedBlock<'_>) -> bool {
-        let owner = self.owners.get(&block.pointer).copied().flatten();
-        owner.is_some_and(|tree| tree == block.tree || !self.current_trees.contains(&block.tree))
     }
 }
 
@@ -1267,68 +1260,6 @@ impl CurrentFiles {
     }
 }
 
-/// What the inode of a regular file says.
-struct Inode {
-    /// The generation that made it.
-    created_in: u64,
-    size: u64,
-    /// How many names it has.
-    link_count: u32,
-    timestamps: Timestamps,
-}
-
-impl Inode {
-    /// Reads a `btrfs_inode_item`, unless it is that of anything else.
-    fn parse(raw: &[u8]) -> Option<Self> {
-        if inode_type(raw)? != MODE_REGULAR_FILE {
-            return None;
-        }
-        Some(Self {
-            created_in: u64_le(raw, 0)?,
-            size: u64_le(raw, 16)?,
-            link_count: u32_le(raw, 40)?,
-            timestamps: Timestamps {
-                created: unix_time(Duration::from_secs(u64_le(raw, 148)?)),
-                modified: unix_time(Duration::from_secs(u64_le(raw, 136)?)),
-                deleted: None,
-            },
-        })
-    }
-
-    const fn into_known_file(self, number: u64, confidence: Confidence) -> KnownFile {
-        KnownFile {
-            name: None,
-            folder: None,
-            timestamps: self.timestamps,
-            size: self.size,
-            extents: Vec::new(),
-            confidence,
-            source_object: Some(number),
-        }
-    }
-}
-
-fn inode_type(inode: &[u8]) -> Option<u32> {
-    u32_le(inode, 52).map(|mode| mode & MODE_TYPE_MASK)
-}
-
-struct InodeRef {
-    name: String,
-    directory: u64,
-}
-
-impl InodeRef {
-    fn parse(item: &Item<'_>) -> Option<Self> {
-        let len = usize::from(u16_le(item.data, 8)?).min(MAX_NAME_BYTES);
-        let name = str::from_utf8(item.data.get(10..10 + len)?).ok()?;
-        let is_valid = !name.is_empty() && !name.contains('\0');
-        is_valid.then(|| Self {
-            name: name.to_owned(),
-            directory: item.offset,
-        })
-    }
-}
-
 /// What leaves say of the folders of a volume, by tree and number: what each is
 /// called and which one it is in. A tree gives no number twice, so what a former
 /// leaf says of one is of the same folder.
@@ -1370,26 +1301,6 @@ impl FolderCatalog {
             Some((name, *directory))
         })
     }
-}
-
-/// Where one extent of a file lies.
-struct ExtentLocation {
-    range: ByteRange,
-    /// The address of the whole extent. There is none when the leaf that
-    /// describes the file holds it.
-    address: Option<u64>,
-}
-
-fn locate_inline_extent(leaf: &VerifiedBlock<'_>, item: &Item<'_>) -> Option<ExtentLocation> {
-    const CONTENT_AT: usize = 21;
-
-    let stored = item.data.get(CONTENT_AT..)?.len() as u64;
-    let len = u64_le(item.data, 8)?.min(stored);
-    let start = (item.data_at + CONTENT_AT) as u64;
-    Some(ExtentLocation {
-        range: ByteRange::new(leaf.range.start.checked_add(start)?, len),
-        address: None,
-    })
 }
 
 #[derive(Default)]
@@ -1482,18 +1393,119 @@ impl FileVersions {
     }
 }
 
-/// Whether the tree with this number holds files, rather than what the
-/// filesystem keeps about itself.
-fn is_file_tree(tree: u64) -> bool {
-    tree == FS_TREE || SUBVOLUME_TREES.contains(&tree)
+/// What the inode of a regular file says.
+struct Inode {
+    /// The generation that made it.
+    created_in: u64,
+    size: u64,
+    /// How many names it has.
+    link_count: u32,
+    timestamps: Timestamps,
 }
 
-fn parse_root_item(item: &Item<'_>) -> Option<(u64, BlockPointer)> {
-    let tree = item.object_id;
-    let is_relevant = item.key_type == KEY_ROOT_ITEM && (is_file_tree(tree) || tree == EXTENT_TREE);
-    let reference_count = u32_le(item.data, 216)?;
-    let root = BlockPointer::parse(item.data, 176, 160)?;
-    (is_relevant && reference_count > 0).then_some((tree, root))
+impl Inode {
+    /// Reads a `btrfs_inode_item`, unless it is that of anything else.
+    fn parse(raw: &[u8]) -> Option<Self> {
+        if inode_type(raw)? != MODE_REGULAR_FILE {
+            return None;
+        }
+        Some(Self {
+            created_in: u64_le(raw, 0)?,
+            size: u64_le(raw, 16)?,
+            link_count: u32_le(raw, 40)?,
+            timestamps: Timestamps {
+                created: unix_time(Duration::from_secs(u64_le(raw, 148)?)),
+                modified: unix_time(Duration::from_secs(u64_le(raw, 136)?)),
+                deleted: None,
+            },
+        })
+    }
+
+    const fn into_known_file(self, number: u64, confidence: Confidence) -> KnownFile {
+        KnownFile {
+            name: None,
+            folder: None,
+            timestamps: self.timestamps,
+            size: self.size,
+            extents: Vec::new(),
+            confidence,
+            source_object: Some(number),
+        }
+    }
+}
+
+fn inode_type(inode: &[u8]) -> Option<u32> {
+    u32_le(inode, 52).map(|mode| mode & MODE_TYPE_MASK)
+}
+
+struct InodeRef {
+    name: String,
+    directory: u64,
+}
+
+impl InodeRef {
+    fn parse(item: &Item<'_>) -> Option<Self> {
+        let len = usize::from(u16_le(item.data, 8)?).min(MAX_NAME_BYTES);
+        let name = str::from_utf8(item.data.get(10..10 + len)?).ok()?;
+        let is_valid = !name.is_empty() && !name.contains('\0');
+        is_valid.then(|| Self {
+            name: name.to_owned(),
+            directory: item.offset,
+        })
+    }
+}
+
+impl Btrfs {
+    /// Where the content of a file extent lies.
+    ///
+    /// `None` when what lies there are not the file's own bytes, because the
+    /// extent is compressed, encrypted, a hole or not written yet, and when no
+    /// chunk on this device has it.
+    fn locate_extent(&self, leaf: &VerifiedBlock<'_>, item: &Item<'_>) -> Option<ExtentLocation> {
+        let (compression, encryption) = (*item.data.get(16)?, *item.data.get(17)?);
+        if (compression, encryption) != (0, 0) {
+            return None;
+        }
+        match *item.data.get(20)? {
+            EXTENT_INLINE => locate_inline_extent(leaf, item),
+            EXTENT_REGULAR => self.locate_regular_extent(item.data, leaf.pointer.generation),
+            _ => None,
+        }
+    }
+
+    fn locate_regular_extent(&self, extent: &[u8], generation: u64) -> Option<ExtentLocation> {
+        let address = u64_le(extent, 21).filter(|address| *address != 0)?;
+        let content = address.checked_add(u64_le(extent, 37)?)?;
+        let len = u64_le(extent, 45)?;
+        let chunk = *self
+            .chunks_by_generation(content, len, generation)
+            .first()?;
+        let start = self.medium_offsets(chunk, content).next()?;
+        Some(ExtentLocation {
+            range: ByteRange::new(ByteOffset::new(start), len),
+            address: Some(address),
+        })
+    }
+}
+
+/// Where one extent of a file lies.
+struct ExtentLocation {
+    range: ByteRange,
+    /// The address of the whole extent. There is none when the leaf that
+    /// describes the file holds it.
+    address: Option<u64>,
+}
+
+fn locate_inline_extent(leaf: &VerifiedBlock<'_>, item: &Item<'_>) -> Option<ExtentLocation> {
+    const CONTENT_AT: usize = 21;
+
+    let stored = item.data.get(CONTENT_AT..)?.len() as u64;
+    let len = u64_le(item.data, 8)?.min(stored);
+    let start = (item.data_at + CONTENT_AT) as u64;
+    Some(ExtentLocation {
+        range: ByteRange::new(leaf.range.start.checked_add(start)?, len),
+        address: None,
+    })
 }
 
 #[cfg(test)]
