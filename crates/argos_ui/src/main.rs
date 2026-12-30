@@ -18,7 +18,7 @@ mod engine;
 
 use std::sync::{Arc, Mutex};
 
-use argos_ipc::{Call, Reply, dto};
+use argos_ipc::{AcquireStarted, Call, Inventory, Reply, ScanRequest, ScanStarted};
 use tauri::{AppHandle, Emitter, State};
 
 use engine::{Engine, lock};
@@ -86,7 +86,7 @@ async fn connect(app: AppHandle, shell: State<'_, Shell>) -> Result<(), String> 
 
 /// The media this machine exposes.
 #[tauri::command]
-async fn devices(shell: State<'_, Shell>) -> Result<dto::Inventory, String> {
+async fn devices(shell: State<'_, Shell>) -> Result<Inventory, String> {
     let read = |reply| match reply {
         Reply::Inventory(inventory) => Some(*inventory),
         _ => None,
@@ -97,10 +97,7 @@ async fn devices(shell: State<'_, Shell>) -> Result<dto::Inventory, String> {
 /// Starts a scan. What it recovers goes to the destination folder, and the page
 /// never reads it back.
 #[tauri::command]
-async fn scan_start(
-    shell: State<'_, Shell>,
-    request: dto::ScanRequest,
-) -> Result<dto::ScanStarted, String> {
+async fn scan_start(shell: State<'_, Shell>, request: ScanRequest) -> Result<ScanStarted, String> {
     let read = |reply| match reply {
         Reply::Started(started) => Some(started),
         _ => None,
@@ -114,7 +111,7 @@ async fn acquire_start(
     shell: State<'_, Shell>,
     source: String,
     to: String,
-) -> Result<dto::AcquireStarted, String> {
+) -> Result<AcquireStarted, String> {
     let read = |reply| match reply {
         Reply::Acquiring(started) => Some(started),
         _ => None,

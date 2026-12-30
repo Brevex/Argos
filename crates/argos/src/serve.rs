@@ -13,7 +13,9 @@ use argos_device::disks;
 use argos_engine::store::Manifest;
 use argos_engine::{ProgressSink, ScanConfig, ScanEvent, ScanSession, Stages};
 use argos_ipc::{
-    Call, Done, ErrorCode, Notification, Reply, Request, Response, SCHEMA_VERSION, dto,
+    AcquireProgress, AcquireStarted, Acquired, Call, Device, Done, ErrorCode, Hello, Inventory,
+    Notification, Progress, Reply, Request, Response, SCHEMA_VERSION, ScanRequest, ScanStarted,
+    ShadowCopy, StageBegan, StageDone, State, Stored, Summary, Unreadable, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -133,20 +135,20 @@ impl Engine {
             ));
         }
         self.is_ready = true;
-        Ok(Reply::Hello(dto::Hello {
+        Ok(Reply::Hello(Hello {
             schema: SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
     }
 
-    fn start_scan(&mut self, request: &dto::ScanRequest) -> Result<Reply, Refusal> {
+    fn start_scan(&mut self, request: &ScanRequest) -> Result<Reply, Refusal> {
         self.refuse_if_busy()?;
         let scan = to_job_request(request)
             .and_then(Scan::open)
             .map_err(|error| to_refusal(&error))?;
         send_warnings(&scan.warnings);
 
-        let started = dto::ScanStarted {
+        let started = ScanStarted {
             source: scan.description.clone(),
             out: request.out.clone(),
         };
@@ -175,7 +177,7 @@ impl Engine {
             .map_err(|error| to_refusal(&error))?;
         send_warnings(&copy.warnings);
 
-        let started = dto::AcquireStarted {
+        let started = AcquireStarted {
             source,
             to: to.clone(),
             sectors: copy.sectors,
@@ -185,7 +187,7 @@ impl Engine {
             let copied = copy.run(|progress| send(&to_copy_notification(progress)), &|| {
                 stop.load(Ordering::Acquire)
             })?;
-            Ok(vec![Notification::Acquired(dto::Acquired {
+            Ok(vec![Notification::Acquired(Acquired {
                 image: to,
                 sectors: copied.sectors(),
                 recovered: copied.recovered(),
@@ -235,7 +237,7 @@ fn to_refusal(error: &anyhow::Error) -> Refusal {
     (ErrorCode::ScanFailed, format!("{error:#}"))
 }
 
-fn to_job_request(request: &dto::ScanRequest) -> anyhow::Result<jobs::ScanRequest> {
+fn to_job_request(request: &ScanRequest) -> anyhow::Result<jobs::ScanRequest> {
     let mut config = ScanConfig::builder()
         .stages(Stages {
             filesystem: request.filesystem,
@@ -266,11 +268,11 @@ fn to_job_request(request: &dto::ScanRequest) -> anyhow::Result<jobs::ScanReques
     })
 }
 
-fn list_devices() -> dto::Inventory {
-    dto::Inventory {
+fn list_devices() -> Inventory {
+    Inventory {
         devices: disks::list()
             .iter()
-            .map(|device| dto::Device {
+            .map(|device| Device {
                 path: device.path.display().to_string(),
                 kind: device.kind.to_string(),
                 capacity_bytes: device.capacity_bytes,
@@ -283,7 +285,7 @@ fn list_devices() -> dto::Inventory {
             .collect(),
         shadow_copies: disks::shadow_copies()
             .iter()
-            .map(|shadow| dto::ShadowCopy {
+            .map(|shadow| ShadowCopy {
                 path: shadow.path.display().to_string(),
                 index: shadow.index,
             })
@@ -291,14 +293,14 @@ fn list_devices() -> dto::Inventory {
     }
 }
 
-fn summarize(manifest: &Manifest, session: &Path) -> dto::Summary {
+fn summarize(manifest: &Manifest, session: &Path) -> Summary {
     let written_lengths: Vec<u64> = manifest
         .artifacts
         .iter()
         .filter(|record| record.written)
         .map(|record| record.length)
         .collect();
-    dto::Summary {
+    Summary {
         state: manifest.scan_state.clone(),
         source: manifest.source.clone(),
         artifacts: written_lengths.len() as u64,
@@ -316,19 +318,19 @@ fn summarize(manifest: &Manifest, session: &Path) -> dto::Summary {
 }
 
 fn warning(text: String) -> Notification {
-    Notification::Warning(dto::Warning { text })
+    Notification::Warning(Warning { text })
 }
 
 fn failure_notifications(error: &anyhow::Error) -> Vec<Notification> {
     let state = "failed".to_owned();
     vec![
         warning(format!("{error:#}")),
-        Notification::State(dto::State { state }),
+        Notification::State(State { state }),
     ]
 }
 
 fn to_copy_notification(progress: AcquisitionProgress) -> Notification {
-    Notification::AcquireProgress(dto::AcquireProgress {
+    Notification::AcquireProgress(AcquireProgress {
         pass: progress.phase.to_owned(),
         done: progress.done,
         total: progress.total,
@@ -337,32 +339,30 @@ fn to_copy_notification(progress: AcquisitionProgress) -> Notification {
 
 fn to_notification(event: ScanEvent) -> Option<Notification> {
     Some(match event {
-        ScanEvent::StageStarted { stage, unit, total } => {
-            Notification::StageBegan(dto::StageBegan {
-                stage: stage.to_string(),
-                unit: unit.to_string(),
-                total,
-            })
-        }
+        ScanEvent::StageStarted { stage, unit, total } => Notification::StageBegan(StageBegan {
+            stage: stage.to_string(),
+            unit: unit.to_string(),
+            total,
+        }),
         ScanEvent::StageProgress {
             stage,
             unit,
             done,
             total,
-        } => Notification::Progress(dto::Progress {
+        } => Notification::Progress(Progress {
             stage: stage.to_string(),
             unit: unit.to_string(),
             done,
             total,
         }),
-        ScanEvent::StageFinished { stage, findings } => Notification::StageDone(dto::StageDone {
+        ScanEvent::StageFinished { stage, findings } => Notification::StageDone(StageDone {
             stage: stage.to_string(),
             findings,
         }),
         ScanEvent::ArtifactStored { artifacts, bytes } => {
-            Notification::Stored(dto::Stored { artifacts, bytes })
+            Notification::Stored(Stored { artifacts, bytes })
         }
-        ScanEvent::StateChanged { state } => Notification::State(dto::State {
+        ScanEvent::StateChanged { state } => Notification::State(State {
             state: state.to_string(),
         }),
         ScanEvent::RegionUnreadable { .. } => return None,
@@ -463,7 +463,7 @@ impl PendingEvents {
         if self.unreadable != self.unreadable_sent {
             self.unreadable_sent = self.unreadable;
             let (regions, bytes) = self.unreadable;
-            messages.push(Notification::Unreadable(dto::Unreadable { regions, bytes }));
+            messages.push(Notification::Unreadable(Unreadable { regions, bytes }));
         }
         if messages.is_empty() && is_quiet {
             messages.extend(self.last_progress.and_then(to_notification));
@@ -489,7 +489,7 @@ fn send(message: &impl Serialize) {
 mod tests {
     use argos_engine::finding::{ByteOffset, ByteRange, Stage};
     use argos_engine::{ScanEvent, Unit};
-    use argos_ipc::{Notification, dto};
+    use argos_ipc::{Notification, Unreadable};
 
     use super::{PendingEvents, to_notification};
 
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn unreadable_regions_arrive_as_a_running_total() {
         let mut pending = PendingEvents::default();
-        let total = |regions, bytes| Notification::Unreadable(dto::Unreadable { regions, bytes });
+        let total = |regions, bytes| Notification::Unreadable(Unreadable { regions, bytes });
         for start in 0..500_u64 {
             let range = ByteRange::new(ByteOffset::new(start * 512), 512);
             assert!(pending.try_hold(ScanEvent::RegionUnreadable { range }));

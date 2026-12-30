@@ -283,7 +283,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/store.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/lib.rs`, then the flag in `argos/src/main.rs` |
-| offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
+| offer it in the window too | `argos_ipc/src/lib.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
 | copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads and for what is known of each byte, `argos/src/jobs.rs` for the image and its map |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
@@ -378,7 +378,7 @@ session: they are places on the medium, and files that are not there.
 | A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
 | The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
 | What an export copies is what the scan recorded | `export` in `argos/src/jobs.rs` hashes every picture again while it copies it and leaves out one that changed. A manifest that names a file outside its session is refused, because anybody can edit one |
-| Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/dto.rs`, and CI compares them |
+| Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
 
 ## What it cannot do
 

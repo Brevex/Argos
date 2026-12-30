@@ -27,8 +27,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
-pub mod dto;
-
 use serde::{Deserialize, Serialize};
 
 /// Version of this wire format, agreed in the handshake before anything else.
@@ -94,7 +92,7 @@ pub enum Call {
     DevicesList,
     /// Start a scan. An engine process reads one medium at a time.
     #[serde(rename = "scan.start")]
-    ScanStart(Box<dto::ScanRequest>),
+    ScanStart(Box<ScanRequest>),
     /// Suspend the running scan. It says when it has.
     #[serde(rename = "scan.pause")]
     ScanPause,
@@ -173,13 +171,13 @@ pub enum Outcome {
 #[serde(untagged)]
 pub enum Reply {
     /// Answer to a handshake.
-    Hello(dto::Hello),
+    Hello(Hello),
     /// Answer to `devices.list`.
-    Inventory(Box<dto::Inventory>),
+    Inventory(Box<Inventory>),
     /// Answer to `scan.start`.
-    Started(dto::ScanStarted),
+    Started(ScanStarted),
     /// Answer to `acquire.start`.
-    Acquiring(dto::AcquireStarted),
+    Acquiring(AcquireStarted),
     /// Answer to a call that produces nothing but success.
     Done(Done),
 }
@@ -250,31 +248,367 @@ pub enum ErrorCode {
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum Notification {
     /// A stage began.
-    StageBegan(dto::StageBegan),
+    StageBegan(StageBegan),
     /// How far a stage is.
-    Progress(dto::Progress),
+    Progress(Progress),
     /// A stage ended.
-    StageDone(dto::StageDone),
+    StageDone(StageDone),
     /// How much reached the output directory so far.
-    Stored(dto::Stored),
+    Stored(Stored),
     /// The run changed state.
-    State(dto::State),
+    State(State),
     /// How much of the medium could not be read so far.
-    Unreadable(dto::Unreadable),
+    Unreadable(Unreadable),
     /// Something to know before trusting the result.
-    Warning(dto::Warning),
+    Warning(Warning),
     /// How far a copy is.
-    AcquireProgress(dto::AcquireProgress),
+    AcquireProgress(AcquireProgress),
     /// A copy ended; this says what reached the image.
-    Acquired(dto::Acquired),
+    Acquired(Acquired),
     /// A scan ended, and its session directory holds what it found.
-    Finished(Box<dto::Summary>),
+    Finished(Box<Summary>),
+}
+
+/// Derives the TypeScript definition of a DTO when the `bindings` feature is
+/// on.
+macro_rules! dto {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident { $($body:tt)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+        #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+        #[cfg_attr(
+            feature = "bindings",
+            ts(export, export_to = "../../argos_ui/ui/src/lib/dto.ts", rename_all = "camelCase")
+        )]
+        #[serde(rename_all = "camelCase")]
+        $vis struct $name { $($body)* }
+    };
+    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+        #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+        #[cfg_attr(
+            feature = "bindings",
+            ts(export, export_to = "../../argos_ui/ui/src/lib/dto.ts", rename_all = "camelCase")
+        )]
+        #[serde(rename_all = "camelCase")]
+        $vis enum $name { $($body)* }
+    };
+}
+
+dto! {
+    /// What the engine answers a handshake with.
+    ///
+    /// A client that does not know [`Hello::schema`] must stop: the two
+    /// programs are installed separately, and it would miss a field without
+    /// noticing.
+    pub struct Hello {
+        /// Wire-format version, [`crate::SCHEMA_VERSION`].
+        pub schema: u32,
+        /// Version of the `argos` binary answering.
+        pub tool_version: String,
+    }
+}
+
+dto! {
+    /// One medium a scan can be pointed at.
+    pub struct Device {
+        /// Path to open it by.
+        pub path: String,
+        /// `disk` or `partition`.
+        pub kind: String,
+        /// Capacity in bytes, when the platform gives it without opening the
+        /// device.
+        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
+        pub capacity_bytes: Option<u64>,
+        /// What kind of medium the platform says it is.
+        pub class: String,
+        /// Whether the medium reports TRIM: `enabled`, `disabled` or `unknown`.
+        pub trim: String,
+        /// Model or product string, when the platform offers one.
+        pub model: Option<String>,
+        /// Where it is mounted now, ready to show.
+        pub mounts: Vec<String>,
+        /// Whether any of those mounts is writable, so that the bytes can
+        /// change under a scan.
+        pub writable_mount: bool,
+    }
+}
+
+dto! {
+    /// A shadow copy this machine holds.
+    pub struct ShadowCopy {
+        /// Device path to open it by.
+        pub path: String,
+        /// The snapshot's index in the object namespace.
+        pub index: u32,
+    }
+}
+
+dto! {
+    /// What `devices.list` answers.
+    pub struct Inventory {
+        /// Media, whole disks first.
+        pub devices: Vec<Device>,
+        /// Shadow copies, empty on platforms without them.
+        pub shadow_copies: Vec<ShadowCopy>,
+    }
+}
+
+dto! {
+    /// Which recovery stages a scan runs, and what it annotates.
+    pub struct ScanRequest {
+        /// Raw image file or block device to scan.
+        pub source: String,
+        /// Directory receiving recovered files and the manifest.
+        pub out: String,
+        /// Worker threads; the machine's available parallelism when absent.
+        pub jobs: Option<u32>,
+        /// Recover from filesystem metadata.
+        pub filesystem: bool,
+        /// Carve the full surface.
+        pub carving: bool,
+        /// Reassemble images the medium stored in pieces.
+        pub reassembly: bool,
+        /// Label artifacts photograph vs synthetic asset.
+        pub triage: bool,
+        /// Smallest long side, in pixels, an image is written for. Absent takes
+        /// the engine's default, and zero writes everything. What is not
+        /// written is recorded with its extents, hash and dimensions.
+        #[serde(default)]
+        pub min_long_side: Option<u32>,
+        /// Render a preview of every artifact that decodes.
+        pub previews: bool,
+        /// Path of a photograph from the camera whose photographs are missing.
+        /// Its header reads the pieces of those that lost their own, besides
+        /// the headers of the photographs that come back. Absent for these alone.
+        #[serde(default)]
+        pub reference: Option<String>,
+        /// How long reassembly may search, in seconds. Absent takes the
+        /// engine's default, and zero searches every candidate however long it
+        /// takes. The report says when the time ran out.
+        #[serde(default)]
+        #[cfg_attr(feature = "bindings", ts(type = "number | null"))]
+        pub reassembly_budget_seconds: Option<u64>,
+    }
+}
+
+impl Default for ScanRequest {
+    /// The defaults of `argos scan`: every stage, triage on, previews off.
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            out: String::new(),
+            jobs: None,
+            filesystem: true,
+            carving: true,
+            reassembly: true,
+            triage: true,
+            min_long_side: None,
+            previews: false,
+            reassembly_budget_seconds: None,
+            reference: None,
+        }
+    }
+}
+
+dto! {
+    /// What a started scan tells its client before it produces anything.
+    pub struct ScanStarted {
+        /// One line naming the source, as recorded in the manifest.
+        pub source: String,
+        /// Directory the session is being written into.
+        pub out: String,
+    }
+}
+
+dto! {
+    /// What a started acquisition tells its client before it copies anything.
+    pub struct AcquireStarted {
+        /// One line naming the medium being copied.
+        pub source: String,
+        /// Path of the raw image being written.
+        pub to: String,
+        /// Sectors the medium holds.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub sectors: u64,
+    }
+}
+
+dto! {
+    /// How far a part of a copy has got, in sectors, the unit a medium fails in.
+    pub struct AcquireProgress {
+        /// `sweep` for the pass over the whole medium, `refine` for the return
+        /// to what it left behind, `retry` for each further attempt at the
+        /// sectors that failed, and `checksum` for reading the image again.
+        pub pass: String,
+        /// Sectors this pass has covered.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub done: u64,
+        /// Sectors this pass has to cover. The later ones have fewer than the first.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub total: u64,
+    }
+}
+
+dto! {
+    /// What a copy produced.
+    ///
+    /// What stayed unreadable is zeros in the image and is counted here, so
+    /// that nobody takes those zeros for data (`A-CONFIDENCE-HONEST`).
+    pub struct Acquired {
+        /// Path of the image that was written.
+        pub image: String,
+        /// Sectors the medium holds.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub sectors: u64,
+        /// Sectors that the image has, those of an earlier copy it went on with included.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub recovered: u64,
+        /// Runs of sectors that stayed unreadable after every pass.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub unreadable_regions: u64,
+        /// Sectors never tried, because the copy was stopped before them. Not
+        /// among the unreadable regions, which are what the medium refused:
+        /// stopping a copy does not damage a disk (`A-CONFIDENCE-HONEST`).
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub not_attempted: u64,
+        /// Whether the run was stopped before it covered the medium.
+        pub stopped_early: bool,
+        /// Whether every sector was read.
+        pub complete: bool,
+    }
+}
+
+dto! {
+    /// The figures of a finished run. The records themselves are in the
+    /// manifest, in the directory this names, and a run over a system disk
+    /// writes tens of thousands.
+    pub struct Summary {
+        /// How the run ended: `finished`, `cancelled` or `failed`.
+        pub state: String,
+        /// Description of the scanned source.
+        pub source: String,
+        /// Artifacts written to the output directory. Those recorded without
+        /// being written are in [`Summary::omitted`] (`A-CONFIDENCE-HONEST`).
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub artifacts: u64,
+        /// Their total length in bytes.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub bytes: u64,
+        /// Artifacts recorded in the manifest but deliberately not written.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub omitted: u64,
+        /// Signature hits that failed validation and were not recovered.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub rejected_candidates: u64,
+        /// Regions the medium could not read, and their total length.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub unreadable_regions: u64,
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub unreadable_bytes: u64,
+        /// The session directory, which is where the records are.
+        pub session: String,
+    }
+}
+
+dto! {
+    /// How far a stage has got. Sent as the work advances, never once per
+    /// candidate (`A-EVENTS-NOT-POLLING`).
+    pub struct Progress {
+        /// Stage reporting progress.
+        pub stage: String,
+        /// What `done` and `total` count: `bytes`, `items`, `steps` or
+        /// `seconds`.
+        ///
+        /// A client may show a percentage for each but `steps`. Those cost
+        /// different amounts, the largest first, so their share says nothing
+        /// about the time left.
+        pub unit: String,
+        /// Work processed so far.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub done: u64,
+        /// Work the stage expects to cover, zero when not known ahead.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub total: u64,
+    }
+}
+
+dto! {
+    /// A stage began. Sent for every stage, also for one that will report no
+    /// progress.
+    pub struct StageBegan {
+        /// Stage that began.
+        pub stage: String,
+        /// See [`Progress::unit`].
+        pub unit: String,
+        /// Work the stage expects to cover, zero when not known ahead.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub total: u64,
+    }
+}
+
+dto! {
+    /// What a scan has stored so far. It counts artifacts, never candidates: a
+    /// signature that has not been validated is no recovery
+    /// (`A-CONFIDENCE-HONEST`).
+    pub struct Stored {
+        /// Artifacts handed to the sink so far.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub artifacts: u64,
+        /// Sum of their lengths in bytes.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub bytes: u64,
+    }
+}
+
+dto! {
+    /// How much of the medium could not be read so far. Which regions those are
+    /// is in the manifest: a failing disk has more than a client can draw.
+    pub struct Unreadable {
+        /// Regions the medium refused so far.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub regions: u64,
+        /// Their total length in bytes.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub bytes: u64,
+    }
+}
+
+dto! {
+    /// A stage ended, having produced this many results.
+    pub struct StageDone {
+        /// Stage that ended.
+        pub stage: String,
+        /// Findings the stage contributed.
+        #[cfg_attr(feature = "bindings", ts(type = "number"))]
+        pub findings: u64,
+    }
+}
+
+dto! {
+    /// A run changed lifecycle state.
+    pub struct State {
+        /// `running`, `paused`, `cancelled` or `finished`, and `failed` for a
+        /// job that ended without a result. The warning before it says why.
+        pub state: String,
+    }
+}
+
+dto! {
+    /// Something a person should know that is not progress, as that the medium
+    /// is mounted.
+    pub struct Warning {
+        /// The message, already written for a person to read.
+        pub text: String,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Call, Done, ErrorCode, Outcome, Reply, Request, Response, SCHEMA_VERSION, dto, line,
+        Call, Done, ErrorCode, Hello, Outcome, Reply, Request, Response, SCHEMA_VERSION,
+        ScanRequest, line,
     };
 
     #[test]
@@ -282,7 +616,7 @@ mod tests {
         // The UI and `argos scan` must recover the same thing from the same
         // medium. That starts with the two agreeing on what "no options
         // given" means (`A-CLI-FIRST`).
-        let request = dto::ScanRequest::default();
+        let request = ScanRequest::default();
         assert!(request.filesystem, "every stage runs by default");
         assert!(request.carving);
         assert!(request.reassembly);
@@ -352,7 +686,7 @@ mod tests {
     fn a_success_is_shaped_the_way_json_rpc_specifies() {
         let text = line(&Response::ok(
             Some(2),
-            Reply::Hello(dto::Hello {
+            Reply::Hello(Hello {
                 schema: SCHEMA_VERSION,
                 tool_version: "0.1.0".to_owned(),
             }),

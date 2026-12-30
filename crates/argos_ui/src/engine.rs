@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use argos_ipc::{Call, Notification, Outcome, Reply, Request, Response, SCHEMA_VERSION, dto};
+use argos_ipc::{
+    Call, Notification, Outcome, Reply, Request, Response, SCHEMA_VERSION, State, Warning,
+};
 
 /// Environment variable naming the engine's program file, for a window started
 /// from a checkout. In an installed application the two are side by side.
@@ -165,10 +167,10 @@ fn listen(output: impl BufRead, waiting: &Waiting, tell: impl Fn(Notification)) 
         }
     }
     if lock(waiting).take().is_some() {
-        tell(Notification::Warning(dto::Warning {
+        tell(Notification::Warning(Warning {
             text: "the recovery engine stopped unexpectedly".to_owned(),
         }));
-        tell(Notification::State(dto::State {
+        tell(Notification::State(State {
             state: "failed".to_owned(),
         }));
     }
