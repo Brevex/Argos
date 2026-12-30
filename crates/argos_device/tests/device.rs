@@ -8,9 +8,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use argos_device::acquire::{Passes, Progress, Step};
+use argos_device::acquire::{Map, Passes, Progress, State, Step};
 use argos_device::disks::{self, Overlap};
-use argos_device::map::{Map, State};
 use argos_device::{DeviceClass, Geometry, Lba, SectorRange, SectorSize, Source};
 
 const SECTOR: SectorSize = SectorSize::new(512).expect("a disk can have sectors this size");

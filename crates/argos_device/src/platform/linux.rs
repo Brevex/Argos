@@ -13,8 +13,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::disks::{DeviceInfo, MountPoint, Mounted, Overlap, is_own_share, node_kind};
-use crate::source::Buffer;
-use crate::{DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{Buffer, DeviceClass, Geometry, SectorSize, TrimState};
 
 /// Asks for the size of a device in bytes, a `u64`: `_IOR(0x12, 114, size_t)`.
 /// The code holds the width of `size_t`, hence one for each.

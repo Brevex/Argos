@@ -17,7 +17,7 @@ other: the `argos` program joins them.
 
 1. **Open.** A job in [jobs.rs](../crates/argos/src/jobs.rs) opens the disk, or
    a file holding the image of one, as a read-only
-   [`Source`](../crates/argos_device/src/source.rs). It opens one per worker
+   [`Source`](../crates/argos_device/src/lib.rs). It opens one per worker
    and hands them to a
    [`ScanSession`](../crates/argos_engine/src/lib.rs), which can be paused
    and cancelled. A failing disk is copied first, with `argos acquire`: it reads
@@ -155,7 +155,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | record something new | `src/store.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/lib.rs`, then the flag in `argos/src/main.rs` |
 | offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
-| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads, `argos_device/src/map.rs` for what is known of each byte, `argos/src/image.rs` for the two files |
+| copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads and for what is known of each byte, `argos/src/image.rs` for the two files |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |
 | add a theme | a file in `argos_ui/ui/src/themes/` and its line in `index.svelte.ts` |
 

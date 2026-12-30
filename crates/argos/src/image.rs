@@ -14,7 +14,7 @@ use std::io::{self, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use argos_device::map::Map;
+use argos_device::acquire::Map;
 use argos_device::{Source, disks};
 use argos_engine::finding::Digest;
 use argos_engine::store::Owner;

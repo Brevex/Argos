@@ -26,9 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use argos_device::acquire::{Passes, Progress, Step};
+use argos_device::acquire::{Map, Passes, Progress, State, Step};
 use argos_device::disks::{self, MountPoint, NodeKind, Overlap};
-use argos_device::map::{Map, State};
 use argos_device::{DeviceClass, Lba, SectorRange, Source};
 use argos_engine::carve::graft::HeaderDonor;
 use argos_engine::finding::{Digest, Stage};
@@ -900,8 +899,8 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use argos_device::acquire::State;
     use argos_device::disks::MountPoint;
-    use argos_device::map::State;
     use argos_device::{Lba, SectorRange};
     use argos_engine::finding::Digest;
     use sha2::{Digest as _, Sha256};

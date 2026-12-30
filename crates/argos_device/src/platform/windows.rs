@@ -39,8 +39,7 @@ use crate::disks::{
     self, DeviceInfo, MountPoint, Mounted, NodeKind, Overlap, canonical, is_own_share, node_kind,
     windows_drive, windows_drive_index, windows_mount_point,
 };
-use crate::source::Buffer;
-use crate::{DeviceClass, Geometry, SectorSize, TrimState};
+use crate::{Buffer, DeviceClass, Geometry, SectorSize, TrimState};
 
 /// A physical drive opened `GENERIC_READ`, past the system's cache
 /// (`FILE_FLAG_NO_BUFFERING`, as `O_DIRECT` on Linux). A sweep of a whole disk
