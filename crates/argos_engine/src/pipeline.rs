@@ -27,7 +27,6 @@ use crate::session::{
 mod filesystem;
 mod inventory;
 mod output;
-mod photographs;
 mod reassembly;
 
 use inventory::Inventory;
@@ -453,7 +452,7 @@ impl<'a, V: Read + Seek> Validator<'a, V> {
             Verdict::Whole(len) => {
                 let image = ByteRange::new(ByteOffset::new(range.start), len);
                 if format == Format::Jpeg
-                    && let Some(broken) = photographs::find_break(
+                    && let Some(broken) = reassembly::find_break(
                         view,
                         image,
                         self.context.volumes,

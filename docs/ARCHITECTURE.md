@@ -113,8 +113,8 @@ other: the `argos` program joins them.
 [pipeline.rs](../crates/argos_engine/src/pipeline.rs) runs steps 2 to 6 in this
 order. The sweep and the validation are in it. The others are beside it in
 [pipeline/](../crates/argos_engine/src/pipeline): the file systems in
-`filesystem.rs`, the reassembly in `reassembly.rs` and `photographs.rs`, and the
-report in `output.rs` and `inventory.rs`.
+`filesystem.rs`, the reassembly in `reassembly.rs`, and the report in `output.rs`
+and `inventory.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
 sends it the commands a terminal has, and draws what it answers.
