@@ -30,16 +30,29 @@ pub(super) const SOS: u8 = 0xDA;
 pub(super) const DQT: u8 = 0xDB;
 pub(super) const DNL: u8 = 0xDC;
 pub(super) const DRI: u8 = 0xDD;
+const DHP: u8 = 0xDE;
+const EXP: u8 = 0xDF;
 const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
 pub(super) const COM: u8 = 0xFE;
 
-/// How an `APP1` payload with EXIF in it begins. Source: EXIF 2.32 §4.7.2.
-const EXIF_HEADER: &[u8] = b"Exif\0\0";
+/// A segment that holds a TIFF structure behind a header.
+struct TiffSegment {
+    marker: u8,
+    header: &'static [u8],
+}
 
-/// How an `APP2` payload begins that lists the images of the file. Source: CIPA
-/// DC-007 §5.1.
-const INDEX_HEADER: &[u8] = b"MPF\0";
+/// What the camera wrote. Source: EXIF 2.32 §4.7.2.
+const EXIF: TiffSegment = TiffSegment {
+    marker: APP1,
+    header: b"Exif\0\0",
+};
+
+/// A list of the images of the file. Source: CIPA DC-007 §5.1.
+const IMAGE_INDEX: TiffSegment = TiffSegment {
+    marker: APP2,
+    header: b"MPF\0",
+};
 
 /// Whether `code` opens a frame: `SOF0` to `SOF15`, except `DHT`, `JPG` and
 /// `DAC`.
@@ -123,28 +136,20 @@ pub(super) fn read_segment<R: Read + Seek>(
 /// and how many pixel columns the picture has by them. `None` when no data comes, or no
 /// frame before it.
 pub(super) fn measure_header(bytes: &[u8], scratch: &mut Scratch) -> Option<(usize, u32)> {
-    let Scratch {
-        read_buffer: stream,
-        payload: seg,
-        ..
-    } = scratch;
-    let (src, end) = (&mut Cursor::new(bytes), bytes.len() as u64);
-    let mut src = ByteReader::new(src, 0, end, stream);
+    let src = &mut Cursor::new(bytes);
+    let mut src = ByteReader::new(src, 0, bytes.len() as u64, &mut scratch.read_buffer);
+    let payload = &mut scratch.payload;
     let mut width = None;
     while let Some(code) = read_marker(&mut src).ok()?
         && has_segment(code)
-        && read_segment(&mut src, seg).ok()?
+        && read_segment(&mut src, payload).ok()?
     {
         if code == SOS {
             return Some((usize::try_from(src.position()).ok()?, width?));
         }
         if is_frame(code) {
-            let field = seg.get(3..5)?;
-            width = Some(
-                field
-                    .iter()
-                    .fold(0, |all, byte| all << 8 | u32::from(*byte)),
-            );
+            let width_field = *payload.get(3..)?.first_chunk()?;
+            width = Some(u16::from_be_bytes(width_field).into());
         }
     }
     None
@@ -227,21 +232,21 @@ fn find_end_by_markers<R: Read + Seek>(
     let bytes = &mut ByteReader::new(src, from.get(), limit, &mut scratch.read_buffer);
     let mut next = skip_scan(bytes, restart_interval)?;
     while let Some(code) = next {
-        let whole = match code {
+        let is_whole = match code {
             EOI => return Ok(Some(ByteOffset::new(bytes.position()))),
             DRI => {
                 let interval = read_restart_interval(bytes)?;
                 restart_interval = interval.unwrap_or(0);
                 interval.is_some()
             }
-            // Tables, comments, application data and the JPEG extensions.
-            SOS | DHT | JPG | DAC | DQT | DNL | 0xE0..=0xFD | COM => skip_segment(bytes)?,
-            _ => is_frame(code) && skip_segment(bytes)?,
+            // Only in a hierarchical image.
+            DHP | EXP => false,
+            _ => has_segment(code) && skip_segment(bytes)?,
         };
-        next = match (whole, code) {
-            (false, _) => None,
-            (true, SOS) => skip_scan(bytes, restart_interval)?,
-            (true, _) => read_marker(bytes)?,
+        next = match code {
+            _ if !is_whole => None,
+            SOS => skip_scan(bytes, restart_interval)?,
+            _ => read_marker(bytes)?,
         };
     }
     Ok(None)
@@ -255,13 +260,9 @@ fn skip_scan<R: Read + Seek>(
 ) -> Result<Option<u8>, MediumError> {
     // The first says which the next has to be.
     let mut expected = None;
-    loop {
-        match bytes.next()? {
-            // It introduces stuffing, a restart marker, a fill byte, or the
-            // marker that ends the scan.
-            Some(0xFF) => {}
-            Some(_) => continue,
-            None => return Ok(None),
+    while let Some(byte) = bytes.next()? {
+        if byte != 0xFF {
+            continue;
         }
         match read_marker_code(bytes)? {
             Some(0x00) => {}
@@ -275,6 +276,7 @@ fn skip_scan<R: Read + Seek>(
             code => return Ok(code),
         }
     }
+    Ok(None)
 }
 
 /// Finds the thumbnail in the EXIF of the JPEG at `start`, reading at most
@@ -292,15 +294,10 @@ pub fn thumbnail<R: Read + Seek>(
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Option<ByteRange>, MediumError> {
-    let Scratch {
-        read_buffer: stream,
-        payload: seg,
-        ..
-    } = scratch;
-    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
-    let stated = find_in_tiff(&mut bytes, seg, (APP1, EXIF_HEADER), |tiff, at| {
+    let mut bytes = ByteReader::new(src, start.get(), limit, &mut scratch.read_buffer);
+    let stated = find_in_tiff(&mut bytes, &mut scratch.payload, &EXIF, |tiff, tiff_at| {
         let found = exif::thumbnail(tiff)?;
-        let at = at.checked_add(found.start as u64)?;
+        let at = tiff_at.checked_add(found.start as u64)?;
         let end = at.checked_add(found.len() as u64)?;
         (end <= limit).then_some((ByteOffset::new(at), end))
     })?;
@@ -328,16 +325,12 @@ pub fn appended_images<R: Read + Seek>(
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Vec<u64>, MediumError> {
-    let Scratch {
-        read_buffer: stream,
-        payload: seg,
-        ..
-    } = scratch;
-    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
-    let listed = find_in_tiff(&mut bytes, seg, (APP2, INDEX_HEADER), |tiff, at| {
+    let mut bytes = ByteReader::new(src, start.get(), limit, &mut scratch.read_buffer);
+    let payload = &mut scratch.payload;
+    let listed = find_in_tiff(&mut bytes, payload, &IMAGE_INDEX, |tiff, tiff_at| {
+        let index_at = tiff_at - start.get();
         let places = exif::appended_images(tiff)?.into_iter();
-        let from = at - start.get();
-        Some(places.map(|place| from + u64::from(place)).collect())
+        Some(places.map(|place| index_at + u64::from(place)).collect())
     })?;
     Ok(listed.unwrap_or_default())
 }
@@ -349,44 +342,45 @@ pub fn appended_images<R: Read + Seek>(
 /// carved whole and one put together are described the same way.
 #[must_use]
 pub fn metadata(image: &[u8]) -> Capture {
-    let (mut stream, mut seg) = (Vec::new(), Vec::new());
-    let mut src = Cursor::new(image);
-    let mut bytes = ByteReader::new(&mut src, 0, image.len() as u64, &mut stream);
-    let found = find_in_tiff(&mut bytes, &mut seg, (APP1, EXIF_HEADER), |tiff, _| {
+    let scratch = &mut Scratch::new();
+    let src = &mut Cursor::new(image);
+    let mut bytes = ByteReader::new(src, 0, image.len() as u64, &mut scratch.read_buffer);
+    let found = find_in_tiff(&mut bytes, &mut scratch.payload, &EXIF, |tiff, _| {
         let found = exif::metadata(tiff);
         (!found.is_empty()).then_some(found)
     });
     found.ok().flatten().unwrap_or_default()
 }
 
-/// What `read` finds in the first segment of an image that holds it. It is given
-/// the TIFF structure in those of this marker code and header, and where that
-/// begins.
+/// What `read` finds in the first `segment` of an image that holds it. It is
+/// given the TIFF structure in there, and where that begins.
 fn find_in_tiff<R: Read + Seek, T>(
     bytes: &mut ByteReader<'_, R>,
-    seg: &mut Vec<u8>,
-    (kind, header): (u8, &[u8]),
+    payload: &mut Vec<u8>,
+    segment: &TiffSegment,
     read: impl Fn(&[u8], u64) -> Option<T>,
 ) -> Result<Option<T>, MediumError> {
     if !read_soi(bytes)? {
         return Ok(None);
     }
-    while let Some(code) = read_marker(bytes)?.filter(|code| *code != SOS && has_segment(*code)) {
+    while let Some(code) = read_marker(bytes)?
+        && code != SOS
+        && has_segment(code)
+    {
         // Of the other kinds nothing is read, and the payload stays empty.
-        seg.clear();
-        let is_whole = if code == kind {
-            read_segment(bytes, seg)?
+        payload.clear();
+        let is_whole = if code == segment.marker {
+            read_segment(bytes, payload)?
         } else {
             skip_segment(bytes)?
         };
         if !is_whole {
             break;
         }
-        if let Some(tiff) = seg.strip_prefix(header) {
-            let found = read(tiff, bytes.position() - tiff.len() as u64);
-            if found.is_some() {
-                return Ok(found);
-            }
+        if let Some(tiff) = payload.strip_prefix(segment.header)
+            && let Some(found) = read(tiff, bytes.position() - tiff.len() as u64)
+        {
+            return Ok(Some(found));
         }
     }
     Ok(None)
