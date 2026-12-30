@@ -7,15 +7,13 @@ use std::io::Cursor;
 use std::ops::Range;
 use std::slice;
 
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::Header;
 use argos_engine::carve::join::Photograph;
-use argos_engine::carve::reassemble::Grid;
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, Scratch, Verdict};
+use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Grid, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, ResumePoint, Spans};
 use argos_engine::fixture::images::{Camera, Disk, Noise};
 

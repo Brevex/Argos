@@ -9,9 +9,8 @@
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::Scratch;
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::compose::compose;
+use argos_engine::carve::{BLOCK_BYTES as BLOCK, Scratch};
 use argos_engine::finding::{ByteOffset, ByteRange, Finding, Spans};
 use argos_engine::fixture::images::{Camera, SparseDisk, photo_jpeg};
 use argos_engine::fixture::{Collected, Collector};
@@ -379,8 +378,8 @@ fn recovery_rates_per_fragmentation_pattern() {
 
 /// PNGs, which are followed from chunk to chunk within a stretch of the medium.
 mod chunks {
-    use argos_engine::carve::reassemble::{Attempt, Broken, Limits, follow_chunks};
-    use argos_engine::carve::{Scratch, Verdict, png};
+    use argos_engine::carve::png::{self, Attempt, Limits, follow_chunks};
+    use argos_engine::carve::{Broken, Scratch, Verdict};
     use argos_engine::fixture::images::{Planted, photo_png, planted};
 
     use super::{BLOCK, ByteOffset, ByteRange, Duration, Instant, MEMORY, Spans, SparseDisk};

@@ -36,14 +36,12 @@ use std::sync::Mutex;
 
 use super::reassembly::{grids, grids_around};
 use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
-use crate::carve::blocks::{self, Surface};
 use crate::carve::entropy::Header;
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
-use crate::carve::reassemble::{Broken, Cost};
 use crate::carve::rebuild::{self, Rebuilt};
 use crate::carve::strands::{Endings, Strands, Stray};
-use crate::carve::{MAX_IMAGE_BYTES, Scratch};
+use crate::carve::{BLOCK_BYTES, Broken, Cost, MAX_IMAGE_BYTES, Scratch, Surface};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     meets_min_long_side,
@@ -843,7 +841,7 @@ fn stretches(runs: impl Iterator<Item = Range<u64>>) -> Vec<Stretch> {
 /// block of a piece and the last one can be half another file's. A flat part of a
 /// picture does not look like the data of one, and neither does its end.
 pub(super) fn leftovers(surface: &Surface, taken: &Spans) -> Vec<ByteRange> {
-    const BLOCK: u64 = blocks::BLOCK_BYTES as u64;
+    const BLOCK: u64 = BLOCK_BYTES as u64;
     /// Bytes between two pieces that pass for a flat part of one.
     const FLAT: u64 = 16 * BLOCK;
 
@@ -892,8 +890,8 @@ mod tests {
         Beginning, NEAR_BYTES, Path, Rebuilt, ResumePoint, STRETCH_BYTES, Wanted, free_of,
         leftovers, most_first, parts_of, range_of, stretches,
     };
-    use crate::carve::blocks::{BLOCK_BYTES, Surface};
     use crate::carve::rebuild::Part;
+    use crate::carve::{BLOCK_BYTES, Surface};
     use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 
     const BLOCK: u64 = BLOCK_BYTES as u64;

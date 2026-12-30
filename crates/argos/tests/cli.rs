@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
+use argos_engine::carve::BLOCK_BYTES as BLOCK;
 use argos_engine::fixture::images::{
     Camera, Disk, Jpeg, fragmented, icon_png, photo_jpeg, png, truncated,
 };

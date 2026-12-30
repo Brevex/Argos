@@ -30,13 +30,14 @@
 
 use std::io::{Read, Seek};
 
-use super::blocks::BLOCK_BYTES;
 use super::entropy::{self, Header, Place, ScanStop};
 use super::evidence::{FALL, Guide, Look, Rows, Sketch, Thumbnail, WINDOW_UNITS, count, real};
 use super::raster::Raster;
-use super::reassemble::{Assembled, Broken, Cost, Grid, Grids, MAX_FRAGMENTS};
 use super::strands::{Proposal, Strands};
-use super::{SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
+use super::{
+    Assembled, BLOCK_BYTES, Broken, Cost, Grid, Grids, MAX_FRAGMENTS, SECTOR_BYTES, Scratch,
+    Verdict, decode, jpeg,
+};
 use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans};
 
 /// Most units a photograph has that is put together: 67 million pixels of the

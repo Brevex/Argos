@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::carve::reassemble::{Broken, Cost};
+use crate::carve::{Broken, Cost};
 use crate::finding::{
     Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, ResumePoint, Stage,
     display_as_serialized, unix_seconds,

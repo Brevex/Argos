@@ -32,9 +32,8 @@ use super::piece::{
     APART, Border, MOST_ASKED, WINDOW, across_of, from_the_end, shown_in, values_of,
 };
 use super::raster::Raster;
-use super::reassemble::{Assembled, Cost, Grids};
 use super::strands::Stray;
-use super::{Bytes, Scratch, Verdict, jpeg};
+use super::{Assembled, Bytes, Cost, Grids, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
 /// Most bytes that the segments of a header have together which say how its data is

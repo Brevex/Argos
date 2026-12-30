@@ -9,11 +9,9 @@
 
 use std::io::Cursor;
 
-use argos_engine::carve::blocks::{BLOCK_BYTES, Surface};
 use argos_engine::carve::join::{self, Ground, Photograph};
-use argos_engine::carve::reassemble::Grid;
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, Detector, Scratch};
+use argos_engine::carve::{self, BLOCK_BYTES, Detector, Grid, Scratch, Surface};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{Camera, Disk, Slice, noisy_png, photo_jpeg, sample};

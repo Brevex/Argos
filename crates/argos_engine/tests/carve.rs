@@ -6,11 +6,11 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use argos_engine::carve::blocks::{BLOCK_BYTES as BLOCK, Surface};
 use argos_engine::carve::decode::{self, MAX_RGBA_PIXELS};
 use argos_engine::carve::entropy::{self, ScanOutcome, ScanStop};
-use argos_engine::carve::reassemble::Broken;
-use argos_engine::carve::{self, Detector, Scratch, Verdict, jpeg};
+use argos_engine::carve::{
+    self, BLOCK_BYTES as BLOCK, Broken, Detector, Scratch, Surface, Verdict, jpeg,
+};
 use argos_engine::finding::{ByteOffset, Format};
 use argos_engine::fixture::images::{
     Disk, Jpeg, exif_capture, exif_payload, flat_jpeg, idat_payload_offset, photo_jpeg,

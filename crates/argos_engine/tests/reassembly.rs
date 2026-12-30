@@ -7,13 +7,12 @@
 use std::io::{Cursor, Read, Seek};
 use std::num::NonZero;
 
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{self, Header};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
-use argos_engine::carve::reassemble::{self, Attempt, Broken, Cost, Grid, Limits};
+use argos_engine::carve::png::{Attempt, Limits};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, Scratch, Verdict};
+use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Broken, Cost, Grid, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, Spans};
 use argos_engine::fixture::Reads;
 use argos_engine::fixture::images::{
@@ -145,7 +144,7 @@ fn walk_until(
     let claimed = claimed.iter().copied().collect();
     let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
     let scratch = &mut Scratch::new();
-    reassemble::follow_chunks(src, broken, &claimed, end, limits, scratch, stop).expect(MEMORY)
+    carve::png::follow_chunks(src, broken, &claimed, end, limits, scratch, stop).expect(MEMORY)
 }
 
 /// Puts the photograph together that begins at `header`, from all of a medium of

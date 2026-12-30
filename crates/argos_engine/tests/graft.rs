@@ -7,13 +7,11 @@ use std::cell::Cell;
 use std::io::Cursor;
 use std::ops::Range;
 
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::graft::{self, Graft, Lender};
-use argos_engine::carve::reassemble::{Grid, Grids};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, Scratch, Verdict};
+use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, Grid, Grids, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, Format, PixelImage, Spans};
 use argos_engine::fixture::images::{self, Camera, Disk};
 

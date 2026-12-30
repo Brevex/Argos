@@ -23,9 +23,8 @@ use crossbeam_channel::RecvTimeoutError;
 use super::inventory::Inventory;
 use super::photographs::{self, MIN_PART, Outcome, Setting, range_of};
 use super::{Counter, Run, SECTOR, answers, read_exact_at};
-use crate::carve::Scratch;
-use crate::carve::blocks::Surface;
-use crate::carve::reassemble::{self, Broken, Grid, Grids, Limits, follow_chunks};
+use crate::carve::png::{Limits, MAX_GAP_BYTES, follow_chunks};
+use crate::carve::{Broken, Grid, Grids, Scratch, Surface};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Ceiling, Manifest};
@@ -33,11 +32,11 @@ use crate::session::{ScanEvent, Unit};
 
 /// Bytes of the medium held in memory while its headers are searched.
 ///
-/// Four times [`reassemble::MAX_GAP_BYTES`]: a region holds the whole reach of
+/// Four times [`MAX_GAP_BYTES`]: a region holds the whole reach of
 /// every header in it, on both sides, and the next one begins half a region
 /// later, so nothing is read more than twice. It is among the largest
 /// allocations of the engine (`A-BOUNDED-ALLOC`).
-const REGION_BYTES: u64 = 4 * reassemble::MAX_GAP_BYTES;
+const REGION_BYTES: u64 = 4 * MAX_GAP_BYTES;
 
 /// Bytes read per request while filling a region: large enough to stay
 /// sequential, small enough that an unreadable sector costs a piece and not the
@@ -505,7 +504,7 @@ struct Plan {
 /// a region ends never shortens a search. A header whose reach is wider than a
 /// region is taken alone and searched as far as the region goes.
 fn plan_regions(broken: &[Broken], medium_len: u64) -> Vec<Plan> {
-    let reach = reassemble::MAX_GAP_BYTES;
+    let reach = MAX_GAP_BYTES;
     // From the header to where the search ends. The hypotheses begin at the
     // header, so a region that ended before the break point would hold none
     // that decodes.
@@ -656,7 +655,8 @@ mod tests {
     use std::num::NonZero;
 
     use super::{REGION_BYTES, allocation_grid, plan_regions};
-    use crate::carve::reassemble::{Broken, Grid, MAX_GAP_BYTES};
+    use crate::carve::png::MAX_GAP_BYTES;
+    use crate::carve::{Broken, Grid};
     use crate::finding::{ByteOffset, ByteRange, Format};
     use crate::fs::{FsKind, Origin, Volume};
 

@@ -17,8 +17,7 @@ use super::inventory::Inventory;
 use super::orphans::Orphans;
 use super::sweep::Swept;
 use super::{Counter, Run, judge, read_exact_at};
-use crate::carve::reassemble::Assembled;
-use crate::carve::{self, Scratch, Verdict, jpeg};
+use crate::carve::{self, Assembled, Scratch, Verdict, jpeg};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage, Timestamps,
 };

@@ -29,14 +29,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::blocks::Surface;
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
-use argos_engine::carve::reassemble::{self, Assembled, Broken, Grid, Grids, Limits};
+use argos_engine::carve::png::{self, Limits};
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
-use argos_engine::carve::{self, Detector, Scratch, Verdict, blocks, decode, entropy, jpeg, png};
+use argos_engine::carve::{
+    self, Assembled, Broken, Detector, Grid, Grids, Scratch, Surface, Verdict, decode, entropy,
+    jpeg,
+};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, ResumePoint, Spans};
 use argos_engine::fixture::volumes::{
     self, ApfsContainer, BtrfsVolume, Ext4Volume, FatVolume, FilePlan, NtfsLayout, NtfsRecord,
@@ -816,7 +818,7 @@ fn a_sixteen_bit_png_decodes() {
 /// what a look at that block alone says, or could be a smooth part of the
 /// picture beside it.
 fn read_surface(medium: &[u8]) {
-    const BLOCK: usize = blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     // The medium goes on in front of what is given, and not by whole blocks.
     let start = 5 * BLOCK - 700;
     let mut whole = Surface::default();
@@ -904,8 +906,7 @@ fn read_fragments(medium: &[u8]) {
     for header in &broken {
         let src = &mut Metered::new(medium);
         let nobody = Spans::default();
-        let found =
-            reassemble::follow_chunks(src, *header, &nobody, len, limits, scratch, &|| false);
+        let found = png::follow_chunks(src, *header, &nobody, len, limits, scratch, &|| false);
         let Ok(found) = found else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
@@ -983,7 +984,7 @@ fn check_whole(extents: &[ByteRange], format: Format, medium: &[u8]) {
 #[test]
 fn fragmented_images() {
     use argos_engine::fixture::images::{Disk, fragmented, photo_jpeg, photo_png};
-    const BLOCK: usize = blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let split = [
         photo_jpeg(320, 240, 0x2468_ACE0),
         photo_png(120, 90, 0x2468_ACE1, 8 << 10),
@@ -1101,7 +1102,7 @@ fn photographs_with_gaps() {
 
 /// A small photograph with something else in place of the blocks that are `gone`.
 fn with_gaps(camera: images::Camera, size: (u16, u16), seed: u64, gone: &[usize]) -> Vec<u8> {
-    const BLOCK: usize = blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let image = camera.picture(size.0, size.1, "2008:07:12 15:30:00", seed);
     let noise = images::Disk::noisy(image.len(), 0x9A11_0000_0000_0001).into_bytes();
     let mut disk = images::Disk::filled(image.len()).with(0, &image);
@@ -1154,7 +1155,7 @@ fn read_pieces(medium: &[u8]) {
 #[test]
 fn pieces_of_photographs() {
     use argos_engine::fixture::images::{Camera, Disk};
-    const BLOCK: usize = blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     // Of its data some is gone, or the front of its header.
     let inputs = [
         (Camera::COMPACT, 3 * BLOCK..4 * BLOCK),

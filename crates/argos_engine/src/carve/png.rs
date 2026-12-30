@@ -7,14 +7,17 @@
 //! off in the first chunk that is not whole.
 
 use std::io::{Read, Seek};
+use std::iter::successors;
 use std::ops::Range;
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::reassemble::Broken;
-use super::{Bytes, PNG_SIGNATURE, Scratch, Verdict};
-use crate::finding::{ByteOffset, Format, MediumError};
+use super::{
+    Assembled, Broken, Bytes, Cost, Grid, MAX_FRAGMENTS, MAX_IMAGE_BYTES, PNG_SIGNATURE, Scratch,
+    Verdict,
+};
+use crate::finding::{ByteOffset, ByteRange, Format, MediumError, Spans, total_len};
 
 /// Largest chunk the format allows. Source: ISO 15948 §5.3.
 const MAX_CHUNK_BYTES: u32 = 0x7FFF_FFFF;
@@ -85,12 +88,246 @@ pub fn validate<R: Read + Seek>(
     )
 }
 
+/// Furthest that the next piece of a PNG is looked for from the one before.
+///
+/// Every step is a chunk to be summed up, and nothing narrows them down.
+pub const MAX_GAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest number of places that the search for one PNG looks at.
+///
+/// Both ways in steps of [`BLOCK_BYTES`](super::BLOCK_BYTES), [`MAX_GAP_BYTES`] make 32,768 of them
+/// for each join. So it finds every image of up to nine pieces, wherever they
+/// lie.
+pub const MAX_HYPOTHESES: u64 = 262_144;
+
+/// Places looked at between two questions whether the search is to stop.
+///
+/// Each takes microseconds, and up to a millisecond when there is a chunk to sum
+/// up. So a search ends soon after it is told to, and asking costs next to
+/// nothing.
+const ATTEMPTS_PER_CHECK: u64 = 16;
+
+/// How hard the search for the pieces of a PNG is allowed to try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest number of fragments in one assembly.
+    pub max_fragments: usize,
+    /// Largest number of places looked at.
+    pub max_hypotheses: u64,
+    /// Where a fragment can begin.
+    pub grid: Grid,
+    /// Lowest offset a fragment may begin at, as `medium_len` is the highest. A
+    /// caller that holds a region in memory sets both to the region, so that
+    /// nothing is asked of bytes it does not have.
+    pub search_floor: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_fragments: MAX_FRAGMENTS,
+            max_hypotheses: MAX_HYPOTHESES,
+            grid: Grid::default(),
+            search_floor: 0,
+        }
+    }
+}
+
+/// A reassembled image: which bytes, in which order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reassembly {
+    /// Source extents in file order. Concatenating them yields the image.
+    pub extents: Vec<ByteRange>,
+    /// Image length in bytes, as the decoder confirmed it.
+    pub length: u64,
+}
+
+/// What one search found and what it cost.
+///
+/// The cost is there whether or not anything was found, because the budget all
+/// the broken images of a medium share is charged for both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attempt {
+    /// The image, when the decoder and the picture confirmed one.
+    pub reassembly: Option<Reassembly>,
+    /// What the search spent.
+    pub cost: Cost,
+}
+
+/// Puts `broken`, a PNG, together, in however many pieces it is.
+///
+/// The checksum of the chunk that goes across a join covers both sides of it.
+/// So the first distance at which that chunk is whole is the right one, and no
+/// step is reconsidered. A piece inside one chunk joins nothing, and an image
+/// with such a piece is not found.
+///
+/// The bytes in `spoken_for` are those of other recoveries. Offered again, one
+/// file could be reported twice, under two hashes that nothing can merge
+/// (`A-PROVENANCE`).
+///
+/// `cancelled` is asked every so often, and a search it ends finds nothing.
+///
+/// # Errors
+///
+/// Fails when `src` cannot be read.
+pub fn follow_chunks<R: Read + Seek>(
+    src: &mut R,
+    broken: Broken,
+    spoken_for: &Spans,
+    medium_len: u64,
+    limits: Limits,
+    scratch: &mut Scratch,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Attempt, MediumError> {
+    let mut search = Search {
+        src,
+        scratch,
+        spoken_for,
+        medium_len,
+        limits,
+        cancelled,
+        cost: Cost::default(),
+    };
+    let reassembly = search.pieces_from(broken.header.get())?;
+    Ok(Attempt {
+        reassembly,
+        cost: search.cost,
+    })
+}
+
+/// The search for the pieces of one PNG, as it stands.
+struct Search<'a, R> {
+    src: &'a mut R,
+    scratch: &'a mut Scratch,
+    spoken_for: &'a Spans,
+    medium_len: u64,
+    limits: Limits,
+    cancelled: &'a dyn Fn() -> bool,
+    cost: Cost,
+}
+
+impl<R: Read + Seek> Search<'_, R> {
+    /// Whether the search has to end: it looked at every place it may, or was
+    /// told to stop.
+    fn is_over(&self) -> bool {
+        let is_asked = self.cost.hypotheses.is_multiple_of(ATTEMPTS_PER_CHECK);
+        self.cost.hypotheses >= self.limits.max_hypotheses || is_asked && (self.cancelled)()
+    }
+
+    /// The image whose first piece is at `start`.
+    fn pieces_from(&mut self, mut start: u64) -> Result<Option<Reassembly>, MediumError> {
+        let mut path: Vec<ByteRange> = Vec::new();
+        while path.len() < self.limits.max_fragments {
+            // Everything that the last piece may run to.
+            let rest = self.medium_len.saturating_sub(start);
+            let rest = rest.min(MAX_IMAGE_BYTES);
+            path.push(ByteRange::new(ByteOffset::new(start), rest));
+            let mut stream = Assembled::new(self.src, &path);
+            let (from, to) = (ByteOffset::new(0), stream.len());
+            let broken = match validate(&mut stream, from, to, self.scratch)? {
+                Verdict::Whole(length) => {
+                    let extents = trim_to(&path, length);
+                    let is_file = extents.len() == path.len() && disjoint(&extents);
+                    return Ok(is_file.then_some(Reassembly { extents, length }));
+                }
+                Verdict::Broken(broken) => broken,
+                Verdict::Nothing => break,
+            };
+            self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
+            let read = broken.break_at.get();
+            self.cost.path_bytes = self.cost.path_bytes.saturating_add(read);
+
+            // From places in the file to places on the medium. A chunk whose
+            // checksum holds can still break off before the join it proved.
+            path.pop();
+            let before = total_len(&path);
+            let on_medium =
+                |at: ByteOffset| Some(start.saturating_add(at.get().checked_sub(before)?));
+            let open = on_medium(broken.decoded_end).zip(on_medium(broken.break_at));
+            let Some((open, stopped)) = open else { break };
+            let Some((end, next)) = self.next_piece(start, open..stopped)? else {
+                break;
+            };
+            path.push(ByteRange::new(ByteOffset::new(start), end - start));
+            start = next;
+        }
+        Ok(None)
+    }
+
+    /// Where the piece at `start` ends and where the file goes on, when the
+    /// piece ends inside the chunk that is `open`.
+    fn next_piece(
+        &mut self,
+        start: u64,
+        open: Range<u64>,
+    ) -> Result<Option<(u64, u64)>, MediumError> {
+        let grid = self.limits.grid;
+        let first = grid.ceil(open.start.max(start.saturating_add(1)));
+        let ends = successors(Some(first), |end| end.checked_add(grid.unit()));
+        let ends = ends.take_while(|end| *end <= open.end);
+        let Some(chunk) = SplitChunk::read(self.src, open.start, ends, self.scratch)? else {
+            return Ok(None);
+        };
+        // The nearest first, and those ahead before those behind.
+        let furthest = i64::try_from(MAX_GAP_BYTES).unwrap_or(i64::MAX);
+        let step = i64::try_from(grid.unit()).unwrap_or(i64::MAX);
+        let ahead = successors(Some(step), |distance| distance.checked_add(step))
+            .take_while(|distance| *distance <= furthest);
+        let reach = self.limits.search_floor..self.medium_len;
+        for distance in ahead.clone().chain(ahead.map(|distance| -distance)) {
+            if self.is_over() {
+                break;
+            }
+            self.cost.hypotheses += 1;
+            if !chunk.can_go_on(self.src, distance, &reach, self.scratch)? {
+                continue;
+            }
+            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(chunk.rest_bytes());
+            let end = chunk.end_for(self.src, distance, &reach, self.scratch)?;
+            let next = end.and_then(|end| end.checked_add_signed(distance));
+            if let Some((end, next)) = end.zip(next)
+                && !self.spoken_for.contains(next)
+            {
+                return Ok(Some((end, next)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether an extent list describes each byte at most once. A fragment proposed
+/// behind the header can run on across it, and no allocator gives a file the
+/// same bytes twice (`A-PROVENANCE`).
+fn disjoint(extents: &[ByteRange]) -> bool {
+    extents.iter().enumerate().all(|(index, first)| {
+        extents[index + 1..]
+            .iter()
+            .all(|second| !first.overlaps(*second))
+    })
+}
+
+/// Cuts an extent list down to `length` bytes, where the decoder found the end
+/// of the image. The manifest must not claim bytes the file does not contain.
+fn trim_to(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
+    let mut kept = Vec::with_capacity(extents.len());
+    let mut remaining = length;
+    for extent in extents {
+        if remaining == 0 {
+            break;
+        }
+        let take = extent.len.min(remaining);
+        kept.push(ByteRange::new(extent.start, take));
+        remaining -= take;
+    }
+    kept
+}
+
 /// The chunk in which a piece of the file ends.
 ///
 /// What lies between that piece and the next moves the rest of the chunk by as
 /// much, wherever in it the piece ends. So one look at its end rules a distance
 /// out, and one pass over the rest tells which of its places is the right one.
-pub(super) struct SplitChunk {
+struct SplitChunk {
     /// Where its data ends when nothing lies between the pieces.
     data_end: u64,
     /// Whether it has no data, as the last chunk of a file.
@@ -102,7 +339,7 @@ pub(super) struct SplitChunk {
 impl SplitChunk {
     /// Reads the chunk at `start`, for a piece that ends at one of `ends`, which
     /// are in ascending order. Its length is taken from that piece.
-    pub(super) fn read<R: Read + Seek>(
+    fn read<R: Read + Seek>(
         src: &mut R,
         start: u64,
         ends: impl Iterator<Item = u64>,
@@ -130,7 +367,7 @@ impl SplitChunk {
     }
 
     /// Bytes the rest of it has at most.
-    pub(super) fn rest_bytes(&self) -> u64 {
+    fn rest_bytes(&self) -> u64 {
         let first = self.ends.first().map_or(self.data_end, |(end, _)| *end);
         self.data_end - first
     }
@@ -140,7 +377,7 @@ impl SplitChunk {
     ///
     /// It takes eight bytes to tell, and is so by chance at one distance in a
     /// thousand.
-    pub(super) fn can_go_on<R: Read + Seek>(
+    fn can_go_on<R: Read + Seek>(
         &self,
         src: &mut R,
         distance: i64,
@@ -160,7 +397,7 @@ impl SplitChunk {
 
     /// Where the piece ends when the rest of it lies `distance` bytes further
     /// on. `None` when the checksum holds for no place.
-    pub(super) fn end_for<R: Read + Seek>(
+    fn end_for<R: Read + Seek>(
         &self,
         src: &mut R,
         distance: i64,

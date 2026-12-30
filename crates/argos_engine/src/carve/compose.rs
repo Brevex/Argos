@@ -15,8 +15,7 @@ use super::entropy::{self, DcValues, Header, Place, ScanStop, Spread};
 use super::evidence::{Look, count, real};
 use super::join::MAX_UNITS;
 use super::raster::Raster;
-use super::reassemble::Cost;
-use super::{SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
+use super::{Cost, SECTOR_BYTES, Scratch, Verdict, decode, jpeg};
 use crate::finding::{ByteOffset, ByteRange, Format, ResumePoint};
 
 /// A photograph with grey where some of it is gone.

@@ -14,13 +14,11 @@ use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use super::Scratch;
-use super::blocks::BLOCK_BYTES;
 use super::entropy::{self, Edge, HALVES, Header, LEVELS, Level, Line, MIDDLE_LEVEL, Met, Sums};
 use super::evidence::{
     Evidence, Guide, Look, Told, WINDOW_UNITS, Window, count, lower_at, real, whole,
 };
-use super::reassemble::Grid;
+use super::{BLOCK_BYTES, Grid, Scratch};
 use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
 
 /// Bytes behind which a decoder that was let in anywhere is in step. Half of

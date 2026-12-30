@@ -2,13 +2,12 @@
 //! received.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
+use std::{iter, slice};
 
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::decode::{MAX_DECODE_BYTES, decode_rgba};
@@ -171,7 +170,7 @@ fn the_search_finds_the_same_images_however_many_threads_ran_it() {
     // The headers of a region are searched by several threads, and one recovery
     // changes which bytes the next header may take. Broken images, because the
     // whole ones above say nothing about that.
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let mut disk = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0001);
     for nth in 0..4_usize {
         let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00 ^ nth as u64);
@@ -270,7 +269,7 @@ fn of_several_copies_of_a_picture_the_one_with_a_name_is_kept() {
 
 #[test]
 fn of_several_copies_without_a_name_the_one_with_the_most_evidence_is_kept() {
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE01);
     let image = images::Disk::noisy(96 * block, 0x51ED_2A11_0000_0002)
         .with(8 * block, &photo[..block])
@@ -2247,7 +2246,7 @@ fn a_file_of_today_in_pieces_comes_back_from_what_its_volume_says() {
 /// have to read all of the medium for them.
 #[test]
 fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photo = |seed| images::Camera::COMPACT.picture(640, 480, "2008:07:12 15:30:00", seed);
     let (torn, other) = (photo(1), photo(2));
     let half = torn.len() / 2 / BLOCK * BLOCK;
@@ -2284,7 +2283,7 @@ fn what_is_left_of_photographs_is_recorded_whether_or_not_it_was_searched() {
 /// both. When one of them turns out to be somebody's, it is the other.
 #[test]
 fn a_photograph_that_may_go_on_at_two_places_says_so() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let torn = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_1015);
     let half = torn.len() / 2 / BLOCK * BLOCK;
     let other = images::a_little_off(&torn, half + 100..torn.len());
@@ -2761,7 +2760,7 @@ fn a_fragmented_photograph_far_into_a_large_medium_is_reassembled() {
     // far away. The medium is generated as it is read, so the distances are a
     // disk's.
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
+    let block = argos_engine::carve::BLOCK_BYTES as u64;
     let header = 200 * MIB;
     let layout = images::planted(260 * MIB, &photo, &[header, header + 6 * MIB], block);
 
@@ -2906,8 +2905,8 @@ fn scan_damaged(image: &[u8], bad: Range<usize>) -> (Vec<Collected>, ScanReport)
         .collect();
     let (artifacts, report) = scan_through(views, image.len(), config);
 
-    let first = bad.start - bad.start % carve::blocks::BLOCK_BYTES;
-    let len = bad.end.next_multiple_of(carve::blocks::BLOCK_BYTES) - first;
+    let first = bad.start - bad.start % carve::BLOCK_BYTES;
+    let len = bad.end.next_multiple_of(carve::BLOCK_BYTES) - first;
     let damaged = ByteRange::new(ByteOffset::new(first as u64), len as u64);
     assert_eq!(report.unreadable, [damaged]);
     assert!(
@@ -2946,7 +2945,7 @@ fn an_unreadable_region_is_reported_and_never_recovered_from() {
 /// can take a disk seconds.
 #[test]
 fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
-    const BLOCK: u64 = carve::blocks::BLOCK_BYTES as u64;
+    const BLOCK: u64 = carve::BLOCK_BYTES as u64;
     const SPAN: u64 = 64 * 1024;
     let mut noise = images::Noise::new(0x5EED_0BAD_5EC7_000B);
     let len = 24 * CHUNK;
@@ -3008,7 +3007,7 @@ fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
             assert!(holds(&(range.end - BLOCK..range.end)), "{case}: {range:?}");
             // What reads in it is shorter than what lies in front of that.
             let mut readable = 0;
-            for block in (range.start..range.end).step_by(carve::blocks::BLOCK_BYTES) {
+            for block in (range.start..range.end).step_by(carve::BLOCK_BYTES) {
                 readable += BLOCK;
                 if holds(&(block..block + BLOCK)) {
                     readable = 0;
@@ -3037,7 +3036,7 @@ fn damage_is_told_of_once_and_with_nothing_around_it_that_reads() {
 /// those of the layout, and no picture ends or begins a block of another kind.
 #[test]
 fn the_balance_says_what_every_byte_of_the_medium_is() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photo = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0070);
     let other = images::photo_jpeg(1024, 768, 0x51ED_2A11_0000_0071);
     // What follows the picture in its last block, which no JPEG has.
@@ -3108,7 +3107,7 @@ fn the_balance_says_what_every_byte_of_the_medium_is() {
 /// that share one with it. Its contents are unknown, and the report says so.
 #[test]
 fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let jpeg = images::Jpeg::new().build();
     // The header is in the block that reads, and the rest in the one that does
     // not.
@@ -3148,7 +3147,7 @@ fn a_recovery_lost_to_neighbouring_damage_is_counted_rather_than_vanishing() {
 /// behind that is found as the end of one whose middle was written over is.
 #[test]
 fn a_photograph_comes_back_around_the_bad_sector_in_it() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photo = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0021);
     let mut card = volumes::FatVolume::fat32(4 << 20, BLOCK);
     let file = card.write(volumes::FatVolume::ROOT, "holiday.jpg", &photo);
@@ -3186,7 +3185,7 @@ fn a_picture_comes_back_up_to_the_bad_sector_in_it() {
     let photo = images::photo_jpeg(1280, 960, 0x5EED_0BAD_5EC7_0001);
     let (at, bad) = (4096, CHUNK + 1000);
     // Behind the block of the bad sector lies something else by now.
-    let left = CHUNK + carve::blocks::BLOCK_BYTES - at;
+    let left = CHUNK + carve::BLOCK_BYTES - at;
     assert!(left < photo.len() / 2, "the photograph is too short");
     let image = images::Disk::noisy(CHUNK * 4, 0x5EED_0BAD_5EC7_0002)
         .with(at, &photo[..left])
@@ -3230,7 +3229,7 @@ fn a_picture_right_in_front_of_a_bad_sector_comes_back_whole() {
 
 #[test]
 fn a_picture_is_put_together_from_pieces_on_either_side_of_a_bad_sector() {
-    let block = carve::blocks::BLOCK_BYTES;
+    let block = carve::BLOCK_BYTES;
     let photo = images::photo_jpeg(640, 480, 0x5EED_0BAD_5EC7_0005);
     let (first, second) = photo.split_at(5 * block);
     let at = CHUNK - 2 * block - first.len();
@@ -3716,7 +3715,7 @@ fn a_pause_is_kept_and_announced_in_whatever_stage_it_lands() {
     // A display lets a person resume a run only once the run says that it
     // stopped. A deleted file and a photograph in two pieces give every stage
     // something to do.
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let deleted = images::Jpeg::new().build();
     let file = volumes::FilePlan::new("holiday.jpg", 128 * 1024, deleted.len())
         .with_content(deleted.clone());
@@ -3882,7 +3881,7 @@ fn reassembly_under(
     budget: Option<std::time::Duration>,
 ) -> ((Unit, u64), Vec<ScanEvent>, ScanReport) {
     let photo = images::photo_jpeg(320, 240, 0xC0FF_EE00_0000_0001);
-    let block = argos_engine::carve::blocks::BLOCK_BYTES as u64;
+    let block = argos_engine::carve::BLOCK_BYTES as u64;
     let header = 2 * MIB;
     let layout = images::planted(8 * MIB, &photo, &[header, header + MIB], block);
 
@@ -4292,7 +4291,7 @@ fn a_photograph_in_two_pieces_comes_back_without_what_lies_between_them() {
 }
 
 fn comes_back_from_two_pieces(image: &[u8]) {
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let half = image.len() / 2 / block * block;
     let (first, second) = (4 * block, 24 * block);
     let gap = second - first - half;
@@ -4330,7 +4329,7 @@ fn comes_back_from_two_pieces(image: &[u8]) {
 /// header tells where the others lie when no volume was found around it.
 #[test]
 fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0063);
     let starts = [4 * block, 20 * block, 44 * block];
     let layout = images::fragmented(96 * block, &image, &starts, block);
@@ -4351,7 +4350,7 @@ fn a_photograph_in_three_pieces_comes_back_from_a_partition_at_sector_63() {
 /// what completes one of the two completes the other.
 #[test]
 fn the_pieces_of_one_picture_are_not_given_to_another_header() {
-    let block = argos_engine::carve::blocks::BLOCK_BYTES;
+    let block = argos_engine::carve::BLOCK_BYTES;
     let image = images::photo_jpeg(640, 480, 0x51ED_2A11_0000_0065);
     let starts = [4 * block, 20 * block, 44 * block];
     let mut layout = images::fragmented(96 * block, &image, &starts, block);
@@ -4371,7 +4370,7 @@ fn the_pieces_of_one_picture_are_not_given_to_another_header() {
 /// thumbnail says whose it is.
 #[test]
 fn a_photograph_begins_with_the_header_that_shows_it() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photo = |seed| images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", seed);
     let (lost, torn) = (photo(0x0432_3001), photo(0x0432_3002));
     // Its EXIF comes first in either, and says how long it is behind its marker.
@@ -4404,7 +4403,7 @@ fn a_photograph_begins_with_the_header_that_shows_it() {
 /// and the other takes the next copy of it.
 #[test]
 fn of_two_photographs_with_one_rest_the_surer_has_it() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let sound = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x0432_3003);
     let half = sound.len() / 2 / BLOCK * BLOCK;
     let bad = images::a_little_off(&sound, half / 2..half);
@@ -4449,7 +4448,7 @@ struct InTurns {
 }
 
 impl InTurns {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
 
     /// The camera `moved` in between, and both were cut behind `held` blocks.
     fn of(camera: images::Camera, moved: (usize, usize), held: usize) -> Self {
@@ -4624,7 +4623,7 @@ fn a_search_that_is_stopped_loses_nothing_that_was_whole() {
 /// its name. The file is the one that anybody can make of what the record says.
 #[test]
 fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0001);
     let gone = 10 * BLOCK..30 * BLOCK;
     let mut card = volumes::FatVolume::fat32(4 << 20, BLOCK);
@@ -4682,7 +4681,7 @@ fn a_photograph_whose_middle_is_gone_comes_back_with_its_end_and_its_name() {
 /// the one file that comes back, and none of it is a picture besides.
 #[test]
 fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photograph = images::Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0002);
     let at = 4 * BLOCK;
     let mut disk = images::Disk::noisy(100 * BLOCK, 0x51ED_0AB5).with(at, &photograph);
@@ -4743,7 +4742,7 @@ fn a_photograph_with_several_holes_is_one_file_of_all_its_parts() {
 /// between it could be of either. It is that of the nearer one.
 #[test]
 fn an_end_is_that_of_the_photograph_nearest_to_it() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::COMPACT;
     let shot = |moved| camera.picture_moved(1024, 768, "2008:07:12 15:30:00", 0x000A_0001, moved);
     let (first, second) = (shot((0, 0)), shot((3, 2)));
@@ -4774,7 +4773,7 @@ fn an_end_is_that_of_the_photograph_nearest_to_it() {
 /// is the one that anybody can make of the bytes that it names.
 #[test]
 fn a_photograph_whose_beginning_is_gone_is_shown_with_the_header_of_another() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     const GONE: usize = 20 * BLOCK;
     let of = |camera: images::Camera, seed| camera.picture(1280, 960, "2008:07:12 15:30:00", seed);
     let whole = of(images::Camera::COMPACT, 0x000A_0011);
@@ -4825,7 +4824,7 @@ fn start_of(found: &Collected) -> usize {
 /// A photograph that was kept elsewhere does.
 #[test]
 fn a_photograph_that_is_given_lends_its_header() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::UNCOMMON;
     let photograph = |seed| camera.picture(1024, 768, "2008:07:12 15:30:00", seed);
     let (lost, given) = (photograph(0x000A_0014), photograph(0x000A_0015));
@@ -4857,7 +4856,7 @@ fn a_photograph_that_is_given_lends_its_header() {
 /// large the picture is and where all of it belongs.
 #[test]
 fn a_photograph_without_the_front_of_its_header_comes_back_with_all_of_its_picture() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let camera = images::Camera::COMPACT;
     let photograph = camera.picture(1024, 768, "2008:07:12 15:30:00", 0x000A_0016);
     let at = 20 * BLOCK;
@@ -4881,7 +4880,7 @@ fn a_photograph_without_the_front_of_its_header_comes_back_with_all_of_its_pictu
 /// A row or two at the top of a grey picture is not worth a file, and more is.
 #[test]
 fn a_part_of_a_photograph_is_reported_when_it_shows_something() {
-    const BLOCK: usize = carve::blocks::BLOCK_BYTES;
+    const BLOCK: usize = carve::BLOCK_BYTES;
     let photo = images::Camera::COMPACT.picture(1600, 1200, "2008:07:12 15:30:00", 0x0432_3004);
     let blocks = photo.len() / BLOCK;
     let part_of = |held: usize| {

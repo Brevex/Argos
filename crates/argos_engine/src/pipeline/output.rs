@@ -27,11 +27,9 @@ use sha2::{Digest as _, Sha256};
 use super::inventory::Inventory;
 use super::{Run, consolidate};
 use crate::ScanError;
-use crate::carve::blocks::BLOCK_BYTES;
+use crate::carve::compose::compose;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
-use crate::carve::jpeg;
-use crate::carve::reassemble::Assembled;
-use crate::carve::{Scratch, compose::compose};
+use crate::carve::{Assembled, BLOCK_BYTES, Scratch, jpeg};
 use crate::finding::{
     Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
     PixelImage, Spans, Stage, composite_over_white, meets_min_long_side,

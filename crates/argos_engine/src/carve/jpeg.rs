@@ -12,8 +12,7 @@
 use std::io::{Cursor, Read, Seek};
 
 use super::entropy::{self, ScanStop};
-use super::reassemble::Broken;
-use super::{Bytes, Scratch, Verdict};
+use super::{Broken, Bytes, Scratch, Verdict};
 use crate::finding::{ByteOffset, ByteRange, Capture, Format, MediumError};
 
 /// Marker codes: the byte that follows an `0xFF`. Source: ITU-T T.81, Table

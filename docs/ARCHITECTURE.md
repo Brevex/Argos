@@ -33,7 +33,7 @@ other: the `argos` program joins them.
    of themselves and never by where they lie, because a quick format writes over
    the beginning of a volume and leaves the rest. The workers also note
    where it is blank and where it holds the data of a JPEG
-   ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
+   ([carve.rs](../crates/argos_engine/src/carve.rs)).
 3. **File systems.** Each volume is asked for the files that are gone
    ([fs/](../crates/argos_engine/src/fs)). Of one of today these are the files
    it has deleted. Of one that a format took the place of, they are all it had.
@@ -75,7 +75,7 @@ other: the `argos` program joins them.
    photographs that lie one behind the other can pass for a whole one, so those
    that validated are asked for their pixels too, and searched for like the
    others when these are torn. The chunks of a PNG prove their joins by checksum
-   ([reassemble.rs](../crates/argos_engine/src/carve/reassemble.rs)).
+   ([png.rs](../crates/argos_engine/src/carve/png.rs)).
 6. **Report.** Findings of the same bytes become one: the one with a name, or
    else the one with the best evidence. Each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
@@ -117,7 +117,7 @@ Paths are inside `crates/`, and in the first five rows inside
 | --- | --- |
 | read another file system | a file in `src/fs/`, its kind and how it is found in `src/fs.rs`, its branch in `src/pipeline/filesystem.rs` |
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/decode.rs` |
-| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/reassemble.rs` for PNG |
+| join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/piece.rs` for where a piece of either begins and ends, `src/carve/png.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
 | record something new | `src/manifest.rs` |
 | add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |

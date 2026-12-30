@@ -8,8 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
+use crate::carve::Broken;
 use crate::carve::graft::Lender;
-use crate::carve::reassemble::Broken;
 use crate::finding::{ArtifactSink, ByteOffset, ByteRange, LostFile, Stage};
 use crate::fs::Volume;
 use crate::manifest::{Coverage, Manifest, TriageRun};
@@ -792,11 +792,10 @@ impl ScanReport {
 
 #[cfg(test)]
 mod tests {
-    use std::hint;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::thread;
     use std::time::Duration;
+    use std::{hint, thread};
 
     use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock};
 

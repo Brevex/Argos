@@ -26,8 +26,7 @@ use std::time::{Duration, Instant};
 use std::{iter, thread};
 
 use crate::ScanError;
-use crate::carve::blocks::Surface;
-use crate::carve::{self, Scratch, Verdict};
+use crate::carve::{self, Scratch, Surface, Verdict};
 use crate::finding::{
     ArtifactSink, ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     read_up_to,

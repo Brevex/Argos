@@ -17,8 +17,7 @@ use super::entropy::{DcValues, Edge, Header, Level, MIDDLE_LEVEL};
 use super::evidence::{Look, mean, median};
 use super::join::{self, Photograph, SURE_BY_ROWS};
 use super::raster::Raster;
-use super::reassemble::Grids;
-use super::{SECTOR_BYTES, Scratch};
+use super::{Grids, SECTOR_BYTES, Scratch};
 
 /// Bytes of some data that are read at a time, its last ones. No piece of a photograph
 /// is longer.

@@ -12,15 +12,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Seek};
 use std::ops::Range;
-use std::panic;
-use std::thread;
+use std::{panic, thread};
 
 use crossbeam_channel::{Receiver, Sender};
 
 use super::{Cached, Counter, Run, judge, photographs, read_exact_at, share_out};
-use crate::carve::blocks::{BLOCK_BYTES, Surface};
-use crate::carve::reassemble::Broken;
-use crate::carve::{self, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Verdict, jpeg};
+use crate::carve::{
+    self, BLOCK_BYTES, Broken, Candidate, Detector, SIGNATURE_OVERLAP_BYTES, Scratch, Surface,
+    Verdict, jpeg,
+};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::{self, FsStructures, Volume, WINDOW_OVERLAP_BYTES};
 use crate::manifest::Ceiling;

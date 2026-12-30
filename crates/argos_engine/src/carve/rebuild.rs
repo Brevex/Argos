@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use super::blocks::is_blank;
 use super::compose::{Composed, Entered, Units, compose};
 use super::entropy::{DcValues, Level};
 use super::evidence::{
@@ -35,9 +34,8 @@ use super::evidence::{
 use super::join::{Photograph, TORN};
 use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
-use super::reassemble::{Assembled, Cost};
 use super::strands::{Ending, Endings, Stray};
-use super::{SECTOR_BYTES, Scratch, decode};
+use super::{Assembled, Cost, SECTOR_BYTES, Scratch, decode, is_blank};
 use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
 /// What the thumbnail has to tell for an end to be the photograph's, and how much more
