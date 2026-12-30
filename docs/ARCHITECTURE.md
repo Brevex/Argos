@@ -142,12 +142,13 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 
 The offsets in the readers are those of these documents.
 
-| Format | Document |
-| --- | --- |
-| MBR and GPT | UEFI specification, chapter 5. No standard describes logical partitions: they are read as Linux does, in `block/partitions/msdos.c` |
-| FAT12, FAT16, FAT32 | Microsoft, FAT32 File System Specification 1.03 |
-| exFAT | Microsoft, exFAT file system specification |
-| NTFS | libntfs of ntfs-3g, `include/ntfs-3g/layout.h`. Microsoft, `USN_RECORD_V2`, for the change journal |
+| Format | Document | What still describes a deleted file |
+| --- | --- | --- |
+| MBR and GPT | UEFI specification, chapter 5. No standard describes logical partitions: they are read as Linux does, in `block/partitions/msdos.c` | |
+| FAT12, FAT16, FAT32 | Microsoft, FAT32 File System Specification 1.03 | its entry in the directory, without the first letter of its short name and without the list of its clusters |
+| exFAT | Microsoft, exFAT file system specification | its entries in the directory, marked as not in use |
+| NTFS | libntfs of ntfs-3g, `include/ntfs-3g/layout.h`. Microsoft, `USN_RECORD_V2`, for the change journal | its record in the MFT, marked as not in use, the index of its folder and the change journal |
+| ext4 | ext4 disk layout documentation of the Linux kernel, which describes the journal (jbd2) as well | only the journal, in older copies of the inode and of the directory. The inode itself is emptied |
 
 ## What keeps the rules true
 
@@ -223,7 +224,8 @@ folders are left. Of btrfs only a block of the two trees that map it does.
 
 A compressed file of NTFS comes back up to where the compression begins. One in
 some thousands of pieces comes back with the first of them, because the list of
-the others lies outside of its record.
+the others lies outside of its record. ext2 and ext3 list the blocks of a file in a
+way that is not read, so their pictures come back without a name.
 
 A picture comes back with the path of its folder, as far up as the file system
 says it. A file that was deleted from ext4 has none, because the journal keeps
