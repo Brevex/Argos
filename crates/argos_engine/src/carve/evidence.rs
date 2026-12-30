@@ -740,11 +740,11 @@ pub(super) struct Thumbnail {
 impl Thumbnail {
     /// Decodes a JPEG. `None` when it does not decode, or has no colours.
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
-        let (width, height, samples) = raster::decode_ycbcr(bytes)?;
+        let ((width, height), samples) = raster::decode_ycbcr(bytes)?;
         let pixels = samples.as_chunks::<LEVEL_COMPONENTS>().0;
         Some(Self {
-            width,
-            height,
+            width: to_usize(width),
+            height: to_usize(height),
             levels: pixels.iter().map(|pixel| pixel.map(f32::from)).collect(),
         })
     }
