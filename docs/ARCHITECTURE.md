@@ -178,6 +178,81 @@ No message carries recovered bytes: pictures and previews are files in the
 folder of the scan. Numbers are exact up to 2^53, which takes a disk of nine
 petabytes, and the manifest has them exactly in any case.
 
+## What the window does by itself
+
+[argos_ui/](../crates/argos_ui) recovers nothing and judges nothing. Every figure
+in the window came out of a message of the engine, except the time left, which is
+a guess and says so with its `≈`.
+
+**Privileges.** To read a raw disk takes an administrator, and a process cannot
+become one once it runs. So the whole application asks before it draws, and the
+engine inherits the answer. There is no mode without privileges: it would show a
+disk that it may not read as an empty one. Windows asks because of the manifest
+in [build.rs](../crates/argos_ui/build.rs), and macOS through `osascript`. On
+Linux `pkexec` starts a second copy with an empty environment, so what a window
+needs of the desktop session travels as arguments. The copy puts it back and
+starts once more, because GTK takes the session from the environment that a
+program starts with. The list of these variables is closed: here an ordinary
+account hands something to a process of root, and a variable such as `LD_PRELOAD`
+would make that load any code.
+
+**Preferences** are in `.config/argos/ui.json` in the home of whoever opened
+Argos. The storage of the web view would be the administrator's, and everybody at
+the computer would share it. A shell reads and writes the file as that account,
+because any of its programs can leave a link there, and an administrator would
+write over what the link leads to.
+
+**The engine** is one at a time, because two scans would compete for the disk.
+One that is told to end has 15 seconds to write its manifest, without which no
+picture can be traced to its place on the disk. One that ends unasked is shown as
+a run that failed.
+
+**A run** has a percentage in every stage but those that count steps: to join the
+pieces of one picture takes from seconds to over an hour, the long ones come
+first, and 2% may be most of the work. A figure that stands still for 20 seconds
+gives way to "still working", because the engine repeats it every second, and the
+same number for minutes looks like an engine that is stuck. The time left is
+there only while the disk is read. The pace of the later stages depends on what
+was found.
+
+**Cancel** ends the search and saves what was found. That can take minutes, so it
+can be given up as well, but only after a question: the button is where Cancel
+was, and a double press would throw away what Cancel promised to keep. The window
+does not close during a run without a question either.
+
+**The drives** are whole disks. A partition leaves out the partition table, the
+space between partitions and what an earlier file system left there.
+
+Nothing in the window moves. The table has four rows whatever is in it, the line
+for a message is kept free, and what is too long scrolls in its own place. Every
+length is a `rem`, which grows with the window from 14 to 17 pixels. In a small
+window the gaps and the rings give way before the letters do.
+
+### What a theme gives
+
+A value for each variable that the layout reads, the shape of two controls and
+five glyphs. It has no markup, so it can be changed during a scan.
+[default.ts](../crates/argos_ui/ui/src/themes/default.ts) says which variables
+there are, and another theme that leaves one out does not compile. No component
+has a colour of its own, or a theme could not reach it. What the names do not say:
+
+| Variable | What it is |
+| --- | --- |
+| `--backdrop`, `--window-inset` | the frame, and how wide it is. Around the window the page is transparent, so a translucent frame shows the desktop |
+| `--window-edge`, `--window-border` | the dark line around the window, and the bright one inside it |
+| `--winbtn-…-off` | the buttons of a window that is not in front |
+| `--winbtn-hover-filter` | the light under a button. A filter, because the strip of buttons would cut a shadow off |
+| `--form-pane` | the sheet behind the table and the field. Without a colour they are two separate things |
+| `--field-border…` | whole `border-color` values, so that each side can have its own |
+| `--ring-highlight`, `--ring-edge`, `--ring-glow` | how much is left of the colour that `--progress-…` gives. `100%`, `100%` and `0%` make a flat arc |
+| `--sheen-duration`, `--action-pulse-duration` | `0s` for a theme in which nothing moves |
+| `--switch-…`, `--check-…` | the two shapes of a checkbox. A theme draws one of them and gives values for both |
+| `--badge-…`, `--badge-quiet-…` | a fact that bears on the recovery, and one that only describes the drive |
+
+Aero asks for Segoe UI, which only Windows has, so Selawik is bundled: its letters
+are as wide. Retro has the Medium of IBM Plex Mono, because green strokes of one
+pixel cannot be read on black.
+
 ## How a failing disk is copied
 
 A scan reads the whole surface, and on a disk that is failing any pass may be the
@@ -378,6 +453,7 @@ session: they are places on the medium, and files that are not there.
 | A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
 | The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
 | What an export copies is what the scan recorded | `export` in `argos/src/jobs.rs` hashes every picture again while it copies it and leaves out one that changed. A manifest that names a file outside its session is refused, because anybody can edit one |
+| Nothing of an ordinary account reaches a process of root unless it is on a list | `FORWARDED_VARIABLES` in `argos_ui/src/elevate.rs`, and the tests beside it |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
 
 ## What it cannot do
