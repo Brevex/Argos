@@ -458,6 +458,17 @@ session: they are places on the medium, and files that are not there.
 | Nothing of an ordinary account reaches a process of root unless it is on a list | `FORWARDED_VARIABLES` in `argos_ui/src/elevate.rs`, and the tests beside it |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
 
+Every reader of bytes that nobody vouches for has a test in
+`argos_engine/tests/hostile.rs`. It gets the valid inputs that take it furthest and,
+where a format has loops or blocks that are shared, inputs made to abuse them. Each
+input is cut short at every place that holds structure. Every such place gets the
+values that break arithmetic, one stretch is copied over another, and several of these
+happen at once. Checksums are computed again, so that the reader meets the damaged
+field and not the checksum. A reader may refuse and may find less. It may not panic,
+go over its input more than eight times, take 20 seconds, hold 128 MiB, or report
+what its input cannot hold. The damage is the same on every run. `ARGOS_HOSTILE_ROUNDS`
+multiplies it, and CI does a hundred rounds.
+
 How much comes back is printed by
 `cargo test -p argos_engine --test recovery_rate -- --nocapture`, for photographs in
 pieces and for disks that were formatted and used again. Each rate has a floor, which
