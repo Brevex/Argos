@@ -16,43 +16,43 @@
   let { label, fraction }: { label: string; fraction: number | null } = $props();
 
   /** The length of a circle. */
-  const around = (radius: number) => 2 * Math.PI * radius;
+  const circumference = (radius: number) => 2 * Math.PI * radius;
 
   /** Measures in the drawing's own units. The size on screen is the window's. */
   const SIZE = 176;
-  const CENTRE = SIZE / 2;
-  const BAND = 10.5;
-  const RADIUS = (SIZE - BAND - 0.5) / 2;
+  const CENTER = SIZE / 2;
+  const BAND_WIDTH = 10.5;
+  const RADIUS = (SIZE - BAND_WIDTH - 0.5) / 2;
 
   /** The two bands inside the fill, a fifth of its width each. */
-  const LIT = BAND * 0.22;
-  const EDGE = BAND * 0.2;
-  const LIT_RADIUS = RADIUS - BAND / 2 + LIT / 2;
-  const EDGE_RADIUS = RADIUS + BAND / 2 - EDGE / 2;
+  const HIGHLIGHT_WIDTH = BAND_WIDTH * 0.22;
+  const EDGE_WIDTH = BAND_WIDTH * 0.2;
+  const HIGHLIGHT_RADIUS = RADIUS - BAND_WIDTH / 2 + HIGHLIGHT_WIDTH / 2;
+  const EDGE_RADIUS = RADIUS + BAND_WIDTH / 2 - EDGE_WIDTH / 2;
 
   /** The two lines that close the groove. */
-  const INNER_LINE = RADIUS - BAND / 2 + 0.5;
-  const OUTER_LINE = RADIUS + BAND / 2 - 0.5;
+  const INNER_LINE_RADIUS = RADIUS - BAND_WIDTH / 2 + 0.5;
+  const OUTER_LINE_RADIUS = RADIUS + BAND_WIDTH / 2 - 0.5;
 
   /** How long the sweep is. Half the arc would look like a change of colour. */
-  const SHEEN = around(RADIUS) * 0.33;
+  const SHEEN_LENGTH = circumference(RADIUS) * 0.33;
 
   const uid = $props.id();
 
-  const shown = $derived(fraction ?? 0);
+  const filledFraction = $derived(fraction ?? 0);
   const percent = $derived(fraction === null ? null : percentage(fraction));
-  const filled = $derived(around(RADIUS) * shown);
+  const filledLength = $derived(circumference(RADIUS) * filledFraction);
 </script>
 
 {#snippet arc(part: string, radius: number, width: number)}
   <circle
     class={part}
-    cx={CENTRE}
-    cy={CENTRE}
+    cx={CENTER}
+    cy={CENTER}
     r={radius}
     stroke-width={width}
-    stroke-dasharray={around(radius)}
-    stroke-dashoffset={around(radius) * (1 - shown)}
+    stroke-dasharray={circumference(radius)}
+    stroke-dashoffset={circumference(radius) * (1 - filledFraction)}
   />
 {/snippet}
 
@@ -68,32 +68,32 @@
       </filter>
     </defs>
 
-    <circle class="track" cx={CENTRE} cy={CENTRE} r={RADIUS} stroke-width={BAND} />
-    <circle class="track-lit" cx={CENTRE} cy={CENTRE} r={LIT_RADIUS} stroke-width={LIT} />
-    <circle class="track-far" cx={CENTRE} cy={CENTRE} r={EDGE_RADIUS} stroke-width={EDGE} />
+    <circle class="track" cx={CENTER} cy={CENTER} r={RADIUS} stroke-width={BAND_WIDTH} />
+    <circle class="track-lit" cx={CENTER} cy={CENTER} r={HIGHLIGHT_RADIUS} stroke-width={HIGHLIGHT_WIDTH} />
+    <circle class="track-far" cx={CENTER} cy={CENTER} r={EDGE_RADIUS} stroke-width={EDGE_WIDTH} />
 
-    {#if shown > 0}
-      {@render arc('fill', RADIUS, BAND)}
-      {@render arc('lit', LIT_RADIUS, LIT)}
-      {@render arc('edge', EDGE_RADIUS, EDGE)}
+    {#if filledFraction > 0}
+      {@render arc('fill', RADIUS, BAND_WIDTH)}
+      {@render arc('lit', HIGHLIGHT_RADIUS, HIGHLIGHT_WIDTH)}
+      {@render arc('edge', EDGE_RADIUS, EDGE_WIDTH)}
     {/if}
 
     <!-- With no room to travel it would stand still and look like a flaw. -->
-    {#if filled > SHEEN * 1.2}
+    {#if filledLength > SHEEN_LENGTH * 1.2}
       <circle
         class="sweep"
-        cx={CENTRE}
-        cy={CENTRE}
+        cx={CENTER}
+        cy={CENTER}
         r={RADIUS}
-        stroke-width={BAND - 2}
-        stroke-dasharray="{SHEEN} {around(RADIUS)}"
+        stroke-width={BAND_WIDTH - 2}
+        stroke-dasharray="{SHEEN_LENGTH} {circumference(RADIUS)}"
         filter="url(#{uid})"
-        style:--sweep-to={SHEEN - filled}
+        style:--sweep-to={SHEEN_LENGTH - filledLength}
       />
     {/if}
 
-    <circle class="groove-inner" cx={CENTRE} cy={CENTRE} r={INNER_LINE} />
-    <circle class="groove-outer" cx={CENTRE} cy={CENTRE} r={OUTER_LINE} />
+    <circle class="groove-inner" cx={CENTER} cy={CENTER} r={INNER_LINE_RADIUS} />
+    <circle class="groove-outer" cx={CENTER} cy={CENTER} r={OUTER_LINE_RADIUS} />
   </svg>
   <div class="face">
     <span class="label">{label}</span>

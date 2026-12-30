@@ -3,7 +3,7 @@
    * The strip across the top of a window: its name and the buttons that act on
    * it. The main window and every dialog wear the same one.
    */
-  import { active, type ThemeIcon } from '../themes/index.svelte';
+  import { activeTheme, type ThemeIcon } from '../themes/index.svelte';
 
   interface CaptionButton {
     icon: Extract<ThemeIcon, 'minimise' | 'maximise' | 'close'>;
@@ -50,7 +50,7 @@
         aria-label={button.label}
         onclick={button.press}
       >
-        <svg viewBox="0 0 12 12" aria-hidden="true">{@html active.icon(button.icon)}</svg>
+        <svg viewBox="0 0 12 12" aria-hidden="true">{@html activeTheme.icon(button.icon)}</svg>
       </button>
     {/each}
   </div>

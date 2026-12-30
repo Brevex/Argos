@@ -3,33 +3,33 @@
  * in what is recovered or how it is ranked (`A-SHELL-NO-DOMAIN`).
  */
 
-const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 
 /** A byte count, in the largest unit that leaves it under 1024. */
-export function bytes(count: number): string {
+export function formatBytes(count: number): string {
   let value = count;
   let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
+  while (value >= 1024 && unit < BYTE_UNITS.length - 1) {
     value /= 1024;
     unit += 1;
   }
   const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toFixed(digits)} ${UNITS[unit]}`;
+  return `${value.toFixed(digits)} ${BYTE_UNITS[unit]}`;
 }
 
 /** The class of a drive, the way people write it. */
-export function kind(name: string): string {
-  return name === 'ssd' || name === 'hdd' ? name.toUpperCase() : name;
+export function formatDriveClass(driveClass: string): string {
+  return driveClass === 'ssd' || driveClass === 'hdd' ? driveClass.toUpperCase() : driveClass;
 }
 
 /** A duration as `MM:SS`, or `H:MM:SS` once it passes an hour. */
-export function duration(seconds: number): string {
+export function formatDuration(seconds: number): string {
   const whole = Math.floor(seconds);
   const hours = Math.floor(whole / 3600);
-  const rest = [Math.floor((whole % 3600) / 60), whole % 60].map((part) =>
+  const minutesAndSeconds = [Math.floor((whole % 3600) / 60), whole % 60].map((part) =>
     part.toString().padStart(2, '0'),
   );
-  return (hours > 0 ? [hours, ...rest] : rest).join(':');
+  return (hours > 0 ? [hours, ...minutesAndSeconds] : minutesAndSeconds).join(':');
 }
 
 /**
@@ -38,8 +38,8 @@ export function duration(seconds: number): string {
  * In the language of the interface and not of the machine: `1.284` beside
  * `3.40 GiB` would make one dot mean two things.
  */
-export function count(value: number): string {
-  return value.toLocaleString('en-US');
+export function formatCount(count: number): string {
+  return count.toLocaleString('en-US');
 }
 
 /**

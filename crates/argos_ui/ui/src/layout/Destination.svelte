@@ -8,7 +8,7 @@
    */
   import { open, save } from '@tauri-apps/plugin-dialog';
 
-  import { home } from '../lib/ipc';
+  import { invokerHome } from '../lib/ipc';
   import Button from './Button.svelte';
 
   let {
@@ -35,7 +35,7 @@
   async function browse(): Promise<void> {
     try {
       const { title } = words;
-      const defaultPath = value || (await home());
+      const defaultPath = value || (await invokerHome());
       const picked =
         kind === 'file'
           ? await save({ title, defaultPath })

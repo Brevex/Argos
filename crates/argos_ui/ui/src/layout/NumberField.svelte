@@ -6,7 +6,7 @@
    * An empty box is not zero. It leaves the number to the engine, whose own
    * the box shows meanwhile.
    */
-  import { active } from '../themes/index.svelte';
+  import { activeTheme } from '../themes/index.svelte';
 
   let {
     value,
@@ -26,25 +26,25 @@
     onChange: (value: number | null) => void;
   } = $props();
 
-  let field: HTMLInputElement;
+  let input: HTMLInputElement;
 
   /** Takes a number that can be used, and shows what was taken. */
-  function take(entered: number): void {
+  function commit(entered: number): void {
     const next = Number.isFinite(entered) && entered >= min ? Math.floor(entered) : null;
-    field.value = String(next ?? '');
+    input.value = String(next ?? '');
     onChange(next);
   }
 
   /** One step up or down, from the number the box shows. */
-  function nudge(by: number): void {
-    const from = value ?? Number(placeholder);
-    take(Math.max(min, (Number.isFinite(from) ? from : min) + by));
+  function step(by: number): void {
+    const current = value ?? Number(placeholder);
+    commit(Math.max(min, (Number.isFinite(current) ? current : min) + by));
   }
 </script>
 
 <span class={['spin', { disabled }]}>
   <input
-    bind:this={field}
+    bind:this={input}
     class="number"
     type="number"
     {min}
@@ -53,15 +53,15 @@
     {disabled}
     aria-label={label}
     value={value ?? ''}
-    onchange={() => take(field.valueAsNumber)}
+    onchange={() => commit(input.valueAsNumber)}
   />
   <!-- Out of the tab order: the box itself takes the arrow keys. -->
   <span class="steps">
-    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one more" onclick={() => nudge(1)}>
-      <svg viewBox="0 0 8 6" aria-hidden="true">{@html active.icon('up')}</svg>
+    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one more" onclick={() => step(1)}>
+      <svg viewBox="0 0 8 6" aria-hidden="true">{@html activeTheme.icon('up')}</svg>
     </button>
-    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one less" onclick={() => nudge(-1)}>
-      <svg viewBox="0 0 8 6" aria-hidden="true">{@html active.icon('down')}</svg>
+    <button type="button" tabindex="-1" {disabled} aria-label="{label}, one less" onclick={() => step(-1)}>
+      <svg viewBox="0 0 8 6" aria-hidden="true">{@html activeTheme.icon('down')}</svg>
     </button>
   </span>
 </span>

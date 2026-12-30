@@ -25,12 +25,12 @@
 
   const uid = $props.id();
 
-  let element: HTMLDialogElement;
+  let dialog: HTMLDialogElement;
 
   $effect(() => {
     // A dialog that is removed instead of closed does not give the focus back.
     const opener = document.activeElement;
-    element.showModal();
+    dialog.showModal();
     return () => {
       if (opener instanceof HTMLElement) opener.focus();
     };
@@ -41,9 +41,9 @@
      is a press outside. Escape is the keyboard's version. -->
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog
-  bind:this={element}
+  bind:this={dialog}
   aria-labelledby={uid}
-  onclick={(event) => event.target === element && onClose()}
+  onclick={(event) => event.target === dialog && onClose()}
   oncancel={(event) => {
     event.preventDefault();
     onClose();

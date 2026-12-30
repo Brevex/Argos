@@ -11,7 +11,7 @@
  */
 
 import type { ScanRequest } from './dto';
-import { preferencesRead, preferencesWrite } from './ipc';
+import { readPreferences, writePreferences } from './ipc';
 
 /**
  * What a scan does unless told otherwise. `null` leaves a value to the engine.
@@ -41,38 +41,38 @@ const DEFAULTS = {
   reference: null as string | null,
 };
 
-type Choices = typeof DEFAULTS;
+type ScanSettings = typeof DEFAULTS;
 
-const FIELDS = Object.keys(DEFAULTS) as (keyof Choices)[];
+const SETTING_NAMES = Object.keys(DEFAULTS) as (keyof ScanSettings)[];
 
-/** What the next scan is asked for. [`change`](change) is what changes it. */
-export const settings = $state<Choices>({ ...DEFAULTS });
+/** What the next scan is asked for. [`changeSettings`](changeSettings) is what changes it. */
+export const settings = $state<ScanSettings>({ ...DEFAULTS });
 
 /** Changes some of the choices, and keeps them for the next time. */
-export function change(choices: Partial<Choices>): void {
-  Object.assign(settings, choices);
+export function changeSettings(changes: Partial<ScanSettings>): void {
+  Object.assign(settings, changes);
   // Pieces are what carving leaves unfinished, so one switch follows the other.
   // The engine refuses the combination either way.
-  if (choices.reassembly) settings.carving = true;
+  if (changes.reassembly) settings.carving = true;
   if (!settings.carving) settings.reassembly = false;
-  void remember({ recovery: settings });
+  void savePreferences({ recovery: settings });
 }
 
 /** Whether any choice is not the default. */
-export function customized(): boolean {
-  return FIELDS.some((field) => settings[field] !== DEFAULTS[field]);
+export function areCustomized(): boolean {
+  return SETTING_NAMES.some((field) => settings[field] !== DEFAULTS[field]);
 }
 
 /** Goes back to the defaults. */
-export function reset(): void {
-  change(DEFAULTS);
+export function resetSettings(): void {
+  changeSettings(DEFAULTS);
 }
 
 /** Takes up what was chosen last time, as far as it can be used. */
-export async function restore(): Promise<void> {
-  const chosen = record((await stored())['recovery']);
-  for (const field of FIELDS) {
-    const value = chosen[field];
+export async function restoreSettings(): Promise<void> {
+  const saved = asRecord((await loadPreferences())['recovery']);
+  for (const field of SETTING_NAMES) {
+    const value = saved[field];
     const usable =
       typeof DEFAULTS[field] === 'boolean'
         ? typeof value === 'boolean'
@@ -85,19 +85,19 @@ export async function restore(): Promise<void> {
 }
 
 /** The scan these choices ask for. */
-export function request(source: string, out: string): ScanRequest {
-  const { reassemblyBudget, ...choices } = settings;
+export function toScanRequest(source: string, out: string): ScanRequest {
+  const { reassemblyBudget, ...others } = settings;
   return {
     source,
     out,
-    ...choices,
+    ...others,
     // Chosen in minutes, sent in seconds.
     reassemblyBudgetSeconds: reassemblyBudget === null ? null : reassemblyBudget * 60,
   };
 }
 
-/** The file's contents, by section, once something has asked for them. */
-let contents: Promise<Record<string, unknown>> | undefined;
+/** The file's preferences, by section, once something has asked for them. */
+let preferences: Promise<Record<string, unknown>> | undefined;
 
 /**
  * The stored preferences, read once.
@@ -105,11 +105,11 @@ let contents: Promise<Record<string, unknown>> | undefined;
  * Empty when there are none, and when what is there makes no sense: a window
  * without a preference still has to draw.
  */
-export function stored(): Promise<Record<string, unknown>> {
-  contents ??= preferencesRead()
-    .then((text) => record(JSON.parse(text)))
+export function loadPreferences(): Promise<Record<string, unknown>> {
+  preferences ??= readPreferences()
+    .then((text) => asRecord(JSON.parse(text)))
     .catch(() => ({}));
-  return contents;
+  return preferences;
 }
 
 /**
@@ -118,13 +118,13 @@ export function stored(): Promise<Record<string, unknown>> {
  * A preference that could not be stored still holds in the window it was
  * chosen in, so nobody is told.
  */
-export async function remember(sections: Record<string, unknown>): Promise<void> {
-  const all = Object.assign(await stored(), sections);
-  await preferencesWrite(JSON.stringify(all)).catch(() => undefined);
+export async function savePreferences(sections: Record<string, unknown>): Promise<void> {
+  const merged = Object.assign(await loadPreferences(), sections);
+  await writePreferences(JSON.stringify(merged)).catch(() => undefined);
 }
 
 /** `value` when it is an object with named fields, and otherwise an empty one. */
-function record(value: unknown): Record<string, unknown> {
+function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};

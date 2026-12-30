@@ -7,55 +7,55 @@
    * destination folder. While the drive is being read that is none, and zero is
    * then the truth about the run (`A-CONFIDENCE-HONEST`).
    */
-  import { bytes, count, duration } from '../lib/format';
+  import { formatBytes, formatCount, formatDuration } from '../lib/format';
   import { session } from '../lib/session.svelte';
   import Ring from './Ring.svelte';
 
   let {
-    missing,
+    missingInput,
   }: {
     /** What has to be chosen next before a run can start. */
-    missing: 'drive' | 'folder' | 'copy' | null;
+    missingInput: 'drive' | 'folder' | 'copy' | null;
   } = $props();
 
-  const NEXT = {
+  const NEXT_STEP = {
     drive: 'Choose a drive.',
     folder: 'Choose where to save the pictures.',
     copy: 'Choose where to save the copy.',
   };
 
   const run = $derived(session.run);
-  const copying = $derived(session.job === 'acquire');
-  const remaining = $derived(session.remaining);
+  const isCopy = $derived(session.job === 'acquire');
+  const remainingSeconds = $derived(session.remainingSeconds);
 
-  const status = $derived.by(() => {
+  const statusText = $derived.by(() => {
     switch (session.phase) {
       case 'connecting':
         return 'Starting the recovery engine…';
       case 'scanning': {
         // Said from the press on, or the wait would look like a button that
         // did nothing.
-        if (run.stopping) {
-          return copying
+        if (run.isStopping) {
+          return isCopy
             ? 'Stopping. What has been copied stays in the file.'
             : 'Stopping. Saving the pictures found so far.';
         }
-        const doing = session.doing || 'Starting…';
-        const progress = session.percent === null ? doing : `${doing}: ${session.percent}%`;
-        if (run.paused) return `Paused. ${progress}`;
-        return session.still ? `${doing}: still working` : progress;
+        const stage = session.stageLabel || 'Starting…';
+        const progress = session.stagePercentage === null ? stage : `${stage}: ${session.stagePercentage}%`;
+        if (run.isPaused) return `Paused. ${progress}`;
+        return session.isStalled ? `${stage}: still working` : progress;
       }
       case 'done':
-        if (!copying) return 'Finished. Every candidate on the drive was examined.';
-        if (run.copy?.stoppedEarly) return 'Stopped. The file ends where the copy did.';
-        if (run.copy?.complete) return 'Finished. Every sector was read into the file.';
+        if (!isCopy) return 'Finished. Every candidate on the drive was examined.';
+        if (run.copyResult?.stoppedEarly) return 'Stopped. The file ends where the copy did.';
+        if (run.copyResult?.complete) return 'Finished. Every sector was read into the file.';
         return 'Finished. The drive was copied.';
       case 'cancelled':
         return 'Recovery cancelled. What it had saved is in the destination folder.';
       case 'failed':
-        return copying ? 'The copy failed.' : 'The scan failed.';
+        return isCopy ? 'The copy failed.' : 'The scan failed.';
       default:
-        return missing === null ? 'Ready to start.' : NEXT[missing];
+        return missingInput === null ? 'Ready to start.' : NEXT_STEP[missingInput];
     }
   });
 
@@ -64,32 +64,32 @@
    * was never tried and the part that would not be read are two facts, and are
    * never added up (`A-CONFIDENCE-HONEST`).
    */
-  const account = $derived.by(() => {
+  const outcome = $derived.by(() => {
     if (session.phase !== 'done') return '';
-    const said = [];
-    if (run.omitted > 0) {
-      said.push(`${count(run.omitted)} system assets were recorded in the manifest and not saved.`);
+    const sentences = [];
+    if (run.omittedCount > 0) {
+      sentences.push(`${formatCount(run.omittedCount)} system assets were recorded in the manifest and not saved.`);
     }
-    if (run.copy?.stoppedEarly) said.push(`${count(run.copy.notAttempted)} sectors were never read.`);
-    if (run.copy && run.copy.unreadableRegions > 0) {
-      said.push(
-        `${count(run.copy.unreadableRegions)} runs of sectors could not be read and are filled with zeroes in the file.`,
+    if (run.copyResult?.stoppedEarly) sentences.push(`${formatCount(run.copyResult.notAttempted)} sectors were never read.`);
+    if (run.copyResult && run.copyResult.unreadableRegions > 0) {
+      sentences.push(
+        `${formatCount(run.copyResult.unreadableRegions)} runs of sectors could not be read and are filled with zeroes in the file.`,
       );
     }
-    return said.join(' ');
+    return sentences.join(' ');
   });
 
   /** What the arcs take their colour from. */
-  const state = $derived(
+  const progressState = $derived(
     session.phase === 'failed' || session.phase === 'cancelled' || session.phase === 'done'
       ? session.phase
-      : run.paused
+      : run.isPaused
         ? 'paused'
         : 'running',
   );
 </script>
 
-{#snippet figure(name: string, value: string)}
+{#snippet statistic(name: string, value: string)}
   <div>
     <dt>{name}</dt>
     <dd>{value}</dd>
@@ -97,37 +97,37 @@
 {/snippet}
 
 <section>
-  <p class="status" role="status">{status}</p>
+  <p class="status" role="status">{statusText}</p>
 
-  <div class="rings" data-state={state}>
-    {#if copying}
-      <Ring label="Copy" fraction={session.scanned} />
+  <div class="rings" data-state={progressState}>
+    {#if isCopy}
+      <Ring label="Copy" fraction={session.readFraction} />
     {:else}
-      <Ring label="Scan" fraction={session.scanned} />
-      <Ring label="Recovery" fraction={session.saved} />
+      <Ring label="Scan" fraction={session.readFraction} />
+      <Ring label="Recovery" fraction={session.savedFraction} />
     {/if}
   </div>
 
   <dl class="stats">
-    {#if copying}
-      {@render figure('Sectors copied', count(run.copy?.recovered ?? run.work.done))}
-      {@render figure('Total sectors', count(run.copy?.sectors ?? run.work.total))}
-      {@render figure('Unreadable runs', count(run.copy?.unreadableRegions ?? 0))}
-      {@render figure('Never read', count(run.copy?.notAttempted ?? 0))}
+    {#if isCopy}
+      {@render statistic('Sectors copied', formatCount(run.copyResult?.recovered ?? run.stageProgress.done))}
+      {@render statistic('Total sectors', formatCount(run.copyResult?.sectors ?? run.stageProgress.total))}
+      {@render statistic('Unreadable runs', formatCount(run.copyResult?.unreadableRegions ?? 0))}
+      {@render statistic('Never read', formatCount(run.copyResult?.notAttempted ?? 0))}
     {:else}
-      {@render figure('Pictures recovered', count(run.pictures))}
-      {@render figure('Data read', bytes(run.read.done))}
-      {@render figure('Data recovered', bytes(run.stored))}
+      {@render statistic('Pictures recovered', formatCount(run.pictureCount))}
+      {@render statistic('Data read', formatBytes(run.readProgress.done))}
+      {@render statistic('Data recovered', formatBytes(run.storedBytes))}
     {/if}
-    {@render figure('Elapsed', duration(session.elapsed))}
-    {@render figure('Remaining', remaining === null ? '—' : `≈ ${duration(remaining)}`)}
+    {@render statistic('Elapsed', formatDuration(session.elapsedSeconds))}
+    {@render statistic('Remaining', remainingSeconds === null ? '—' : `≈ ${formatDuration(remainingSeconds)}`)}
   </dl>
 
   <div class="notes">
     {#if run.problem}
       <p class="problem" role="alert">{run.problem}</p>
-    {:else if account}
-      <p>{account}</p>
+    {:else if outcome}
+      <p>{outcome}</p>
     {/if}
   </div>
 </section>

@@ -8,7 +8,7 @@
    * has read it yet.
    */
   import type { Device } from '../lib/dto';
-  import { bytes, kind } from '../lib/format';
+  import { formatBytes, formatDriveClass } from '../lib/format';
   import Button from './Button.svelte';
   import Radio from './Radio.svelte';
 
@@ -42,8 +42,8 @@
     read: 'No drives found. Connect one and refresh, or open an image file.',
   };
 
-  function size(device: Device): string {
-    return device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes);
+  function formatCapacity(device: Device): string {
+    return device.capacityBytes === null ? 'size unknown' : formatBytes(device.capacityBytes);
   }
 </script>
 
@@ -56,10 +56,10 @@
       {#if device?.model}<span class="model">{device.model}</span>{/if}
     </span>
     <span class="kind">
-      {device ? kind(device.class) : 'image file'}
+      {device ? formatDriveClass(device.class) : 'image file'}
       {#if device?.trim === 'enabled'}<span class="seal">TRIM</span>{/if}
     </span>
-    <span class="size">{device ? size(device) : ''}</span>
+    <span class="size">{device ? formatCapacity(device) : ''}</span>
     <span class="mounted">
       {#if device && device.mounts.length > 0}
         <span class={['seal', { quiet: !device.writableMount }]} title={device.mounts.join('\n')}>
