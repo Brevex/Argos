@@ -168,6 +168,9 @@ Images are described in ITU-T T.81 (JPEG), CIPA DC-008 with TIFF 6.0 (EXIF 2.32)
 CIPA DC-007 (several images in one file) and ISO/IEC 15948, which is RFC 2083 (PNG).
 A decoder that is let into JPEG data anywhere is soon in step with it: Klein and
 Wiseman, "Parallel Huffman Decoding with Applications to JPEG Files" (2003).
+Data without a header can be read with the tables of other cameras: Uzun and Sencar,
+"Carving Orphaned JPEG File Fragments" (IEEE TIFS 10(8), 2015). Where no other
+photograph is left, the tables are those of T.81, annexes K.1 and K.3.
 
 ## What keeps the rules true
 
