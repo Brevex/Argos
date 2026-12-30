@@ -22,7 +22,7 @@ use crossbeam_channel::RecvTimeoutError;
 
 use super::inventory::Inventory;
 use super::photographs::{self, MIN_PART, Outcome, Setting, range_of};
-use super::{Counter, Run, SECTOR, answers, read_exact_at};
+use super::{SECTOR, Scan, StageProgress, map_parallel, read_exact_at};
 use crate::carve::png::{MAX_GAP_BYTES, PieceSearch, SearchLimits};
 use crate::carve::{BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Scratch};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
@@ -59,15 +59,15 @@ const MAX_LEFTOVERS: usize = 1 << 18;
 const MAX_LENDERS: usize = 1 << 12;
 const LENDER_BYTES: u64 = 64 * 1024;
 
-impl<V: Read + Seek + Send> Run<'_, V> {
+impl<V: Read + Seek + Send> Scan<'_, V> {
     /// Takes up what the run found out that wrote the manifest `earlier`. What came
     /// back then has its bytes.
-    pub(super) fn go_on_from(&mut self, earlier: Manifest) {
+    pub(super) fn resume_from_manifest(&mut self, earlier: Manifest) {
         let images = earlier.artifacts.iter();
         let images = images.map(|image| (image.confidence, &*image.extents));
         self.in_use = bytes_of(images, &earlier.fragmentation);
         let images = earlier.artifacts.iter();
-        self.lenders =
+        self.donors =
             lenders(images.map(|image| (image.format, image.confidence, &*image.extents)));
         let begun: HashSet<ByteOffset> = (earlier.fragmentation.iter())
             .map(|broken| broken.start)
@@ -76,7 +76,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         let whole = whole.filter(|image| image.confidence == Confidence::ContiguousCarve);
         let whole = whole.filter_map(|image| image.extents.first().copied());
         let torn = whole.filter(|image| begun.contains(&image.start));
-        self.torn = torn.map(|image| (image.start, image)).collect();
+        self.discontinuous = torn.map(|image| (image.start, image)).collect();
         let report = &mut self.report;
         let mut broken = earlier.fragmentation;
         let all = broken.len();
@@ -107,13 +107,13 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             .collect();
         self.report.coverage.reassembly_skipped_known += (broken.len() - open.len()) as u64;
         self.report.fragmentation.clone_from(&open);
-        if let Some(surface) = &self.surface {
+        if let Some(surface) = &self.block_map {
             self.report.leftovers = Some(photographs::leftovers(surface, &taken));
         }
         let images = self.findings.iter();
         let images = images.map(|image| (image.format, image.confidence, &*image.extents));
-        self.lenders.extend(lenders(images));
-        self.lenders.sort_unstable();
+        self.donors.extend(lenders(images));
+        self.donors.sort_unstable();
         let has_strays = (self.report.leftovers.as_ref()).is_some_and(|left| !left.is_empty());
         if self.config.stages.reassembly && (!open.is_empty() || has_strays) {
             let found = self.search(open, taken);
@@ -142,7 +142,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             }
             // What there is of the others can still be a piece of something.
             let as_they_lie = found.as_they_lie.iter();
-            let as_they_lie = as_they_lie.filter_map(|start| self.torn.get(start));
+            let as_they_lie = as_they_lie.filter_map(|start| self.discontinuous.get(start));
             let whole = found.whole.iter().flat_map(|image| &image.extents);
             let whole: Spans = whole.chain(as_they_lie).copied().collect();
             if let Some(left) = &mut self.report.leftovers {
@@ -154,21 +154,21 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             self.findings.extend(found.grafts);
         }
         // One that is whole as it lies is reported as that.
-        broken.retain(|broken| !self.torn.contains_key(&broken.start));
-        self.keep_beginnings(&broken);
+        broken.retain(|broken| !self.discontinuous.contains_key(&broken.start));
+        self.report_decoded_prefixes(&broken);
         if let Some(left) = &mut self.report.leftovers {
             keep_longest(left);
         }
     }
 
     /// Reports what decodes of images whose rest is not to be had.
-    pub(super) fn keep_beginnings(&mut self, broken: &[BrokenImage]) {
+    pub(super) fn report_decoded_prefixes(&mut self, broken: &[BrokenImage]) {
         let floor = self.config.min_long_side;
         let shown = broken
             .iter()
             .filter(|broken| broken.meets_min_long_side(floor));
         let before = self.findings.len();
-        self.findings.extend(shown.filter_map(partial_prefix));
+        self.findings.extend(shown.filter_map(decoded_prefix));
         self.report.coverage.partial_prefixes += (self.findings.len() - before) as u64;
     }
 
@@ -202,14 +202,14 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         // the time. With a budget, the time itself is what is counted.
         let (control, progress) = (self.control, self.progress);
         let counter = if let Some(budget) = self.config.reassembly_budget {
-            Counter::until(control, progress, Stage::Reassembly, budget)
+            StageProgress::until(control, progress, Stage::Reassembly, budget)
         } else {
             // One more is what is shown of what nobody has.
             let steps = photographs.len() * 3 + 1 + around.len() + regions.len() + others.len();
             let steps = steps as u64;
-            Counter::start(control, progress, Stage::Reassembly, steps, Unit::Steps)
+            StageProgress::start(control, progress, Stage::Reassembly, steps, Unit::Steps)
         };
-        let damage = self.damage();
+        let damage = self.unreadable();
 
         // A thread that only watches the clock, because one item may take
         // minutes. It ends when the channel closes, on every way out of the
@@ -226,9 +226,9 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                 counter: &counter,
                 volumes: &self.report.volumes,
                 leftovers: known.unwrap_or_default(),
-                damage: &damage,
-                whole: &self.torn,
-                lenders: &self.lenders,
+                unreadable: &damage,
+                whole: &self.discontinuous,
+                lenders: &self.donors,
                 given: self.config.reference.as_ref(),
                 end,
             };
@@ -330,7 +330,7 @@ fn look_around<V: Read + Seek>(
         if setting.counter.must_stop() {
             break;
         }
-        let region = Region::load(view, plan.range, setting.damage, buffer);
+        let region = Region::load(view, plan.range, setting.unreadable, buffer);
         surface.add_window(&region.bytes, plan.range.start);
         setting.counter.step();
         buffer = region.bytes;
@@ -360,7 +360,7 @@ fn follow<V: Read + Seek + Send>(
         if counter.must_stop() {
             break;
         }
-        let region = Region::load(&mut views[0], plan.range, setting.damage, buffer);
+        let region = Region::load(&mut views[0], plan.range, setting.unreadable, buffer);
         counter.step();
         let end = region.range().end_saturating().get();
         let search = |broken: BrokenImage, taken: &Spans, scratch: &mut Scratch| {
@@ -382,7 +382,7 @@ fn follow<V: Read + Seek + Send>(
             search.run(broken).unwrap_or_default()
         };
         let broken = &broken[plan.headers.clone()];
-        let found = answers(broken, &mut workers, counter, |scratch, broken| {
+        let found = map_parallel(broken, &mut workers, counter, |scratch, broken| {
             let attempt = search(*broken, taken, scratch);
             counter.step();
             attempt
@@ -429,7 +429,7 @@ fn follow<V: Read + Seek + Send>(
 /// unit, so it is known how much of the picture is there. The chunks of a PNG
 /// are proven as well, but nothing says how many rows they hold
 /// (`A-CONFIDENCE-HONEST`).
-fn partial_prefix(broken: &BrokenImage) -> Option<Finding> {
+fn decoded_prefix(broken: &BrokenImage) -> Option<Finding> {
     if broken.format != Format::Jpeg || broken.decoded_fraction() < MIN_PART {
         return None;
     }

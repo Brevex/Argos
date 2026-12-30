@@ -25,7 +25,7 @@ use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
 use super::inventory::Inventory;
-use super::{Run, consolidate};
+use super::{Scan, consolidate};
 use crate::ScanError;
 use crate::carve::compose::compose;
 use crate::carve::raster::{self, MAX_DECODE_BYTES};
@@ -50,7 +50,7 @@ const HEADER_BYTES: u64 = 2 * 64 * 1024;
 /// Bytes read per step when hashing an artifact too large to hold.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-impl<V: Read + Seek + Send> Run<'_, V> {
+impl<V: Read + Seek + Send> Scan<'_, V> {
     /// Merges the findings, hashes them and hands them to `sink`.
     ///
     /// One after the other, because this is the order of the manifest, and it
@@ -166,7 +166,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     /// What the bytes that were swept are, of which some were `recovered`.
     fn balance(&self, recovered: &Spans) -> Option<Balance> {
-        let surface = self.surface.as_ref()?;
+        let surface = self.block_map.as_ref()?;
         let len = |run: Range<u64>| run.end - run.start;
         let swept = self.report.coverage.bytes_swept;
         let start = self.range.start.get();

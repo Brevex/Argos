@@ -20,7 +20,7 @@
 //!    of that.
 //!
 //! An image that is whole as it lies can be the halves of two photographs all the
-//! same. One whose pixels say so ([`torn`]) is looked at as the others are. It
+//! same. One whose pixels say so ([`find_break`]) is looked at as the others are. It
 //! stays what it is when nothing else goes on there and nobody has a surer claim
 //! to its bytes.
 //!
@@ -35,7 +35,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use super::reassembly::{grids, grids_around};
-use super::{CACHED_BLOCKS, CACHED_BYTES, Cached, Counter, answers};
+use super::{CACHE_BLOCK_BYTES, CachedView, MAX_CACHED_BLOCKS, StageProgress, map_parallel};
 use crate::carve::entropy::{JpegHeader, ScanSource};
 use crate::carve::graft::{self, HeaderDonor, OrphanData};
 use crate::carve::join::{self, Assembly, FirstPiece, Photograph, SearchArea};
@@ -66,7 +66,7 @@ const STRETCH_BYTES: u64 = 8 * 1024 * 1024;
 /// disk takes as long to go past them.
 const NEAR_BYTES: u64 = 1024 * 1024;
 
-const _: () = assert!((CACHED_BLOCKS * CACHED_BYTES) as u64 > STRETCH_BYTES);
+const _: () = assert!((MAX_CACHED_BLOCKS * CACHE_BLOCK_BYTES) as u64 > STRETCH_BYTES);
 
 /// How far a strand is followed out of the stretch that it begins in: further
 /// than any piece of a photograph goes.
@@ -84,13 +84,13 @@ pub(super) const MIN_PART: f64 = 0.05;
 /// What the search goes by.
 #[derive(Clone, Copy)]
 pub(super) struct Setting<'a> {
-    pub(super) counter: &'a Counter<'a>,
+    pub(super) counter: &'a StageProgress<'a>,
     /// The volumes there are and were, on whose clusters the pieces begin.
     pub(super) volumes: &'a [Volume],
     /// Where the data of JPEGs lies that nobody has ([`leftovers`]).
     pub(super) leftovers: &'a [ByteRange],
     /// What does not read.
-    pub(super) damage: &'a Spans,
+    pub(super) unreadable: &'a Spans,
     /// Those of the photographs that are whole as they lie, by where they begin.
     pub(super) whole: &'a HashMap<ByteOffset, ByteRange>,
     /// Where photographs begin that came back, in the order of the medium. Their headers
@@ -148,7 +148,7 @@ struct Coding {
 
 /// One thread of the search.
 struct Worker<'a, V> {
-    view: Cached<'a, V>,
+    view: CachedView<'a, V>,
     scratch: Scratch,
 }
 
@@ -166,7 +166,7 @@ pub(super) fn put_together<V: Read + Seek + Send>(
     let views = views.iter_mut();
     let mut workers: Vec<_> = views
         .map(|view| Worker {
-            view: Cached::new(view, setting.damage),
+            view: CachedView::new(view, setting.unreadable),
             scratch: Scratch::new(),
         })
         .collect();
@@ -207,7 +207,7 @@ pub(super) fn put_together<V: Read + Seek + Send>(
 
 /// Where the JPEG that is whole as `image` breaks all the same ([`join::find_break`]).
 /// One smaller than `floor` on its long side is not looked at.
-pub(super) fn torn<V: Read + Seek>(
+pub(super) fn find_break<V: Read + Seek>(
     view: &mut V,
     image: ByteRange,
     volumes: &[Volume],
@@ -233,7 +233,7 @@ fn begin<V: Read + Seek + Send>(
     setting: Setting<'_>,
     outcome: &mut Outcome,
 ) -> (Vec<Wanted>, Vec<Coding>) {
-    let begun = answers(broken, workers, setting.counter, |worker, broken| {
+    let begun = map_parallel(broken, workers, setting.counter, |worker, broken| {
         let header = broken.start;
         setting.counter.step();
         let Some(photograph) = worker.photograph(header, setting) else {
@@ -294,7 +294,7 @@ fn begin<V: Read + Seek + Send>(
         coding.photographs.push(wanted.len());
         wanted.push(photograph);
     }
-    let lent = answers(
+    let lent = map_parallel(
         setting.lenders,
         workers,
         setting.counter,
@@ -372,7 +372,7 @@ fn search<V: Read + Seek + Send>(
         .collect();
     most_first(&mut open, wanted, |(which, _)| *which);
     for round in 0..MAX_ROUNDS {
-        let found = answers(&open, workers, counter, |worker, &(which, strands)| {
+        let found = map_parallel(&open, workers, counter, |worker, &(which, strands)| {
             if round == 0 {
                 counter.step();
             }
@@ -445,11 +445,11 @@ fn show<V: Read + Seek + Send>(
 ) {
     let counter = setting.counter;
     let turn = Mutex::new(());
-    let shown = answers(strays, workers, counter, |worker, &(stray, lenders)| {
+    let shown = map_parallel(strays, workers, counter, |worker, &(stray, lenders)| {
         let Worker { view, scratch } = worker;
         // The last of its pieces is looked at first.
         let Range { start, end } = stray.range.into();
-        view.fetch_in(&turn, start.max(end.saturating_sub(STRETCH_BYTES))..end);
+        view.fetch_exclusively(&turn, start.max(end.saturating_sub(STRETCH_BYTES))..end);
         let grids = grids_around(setting.volumes, stray.range.start);
         let orphan = OrphanData {
             run: stray,
@@ -511,7 +511,7 @@ fn go_around<V: Read + Seek + Send>(
         claimed.unite(known.clone());
         let strays = index.iter().map(|strands| strands.orphans(&claimed));
         let strays: Vec<Vec<OrphanRun>> = strays.collect();
-        let found = answers(&broken, workers, counter, |worker, &(which, of)| {
+        let found = map_parallel(&broken, workers, counter, |worker, &(which, of)| {
             if round == 0 {
                 counter.step();
             }
@@ -780,9 +780,9 @@ fn read_index<V: Read + Seek + Send>(
     let mut held = 0;
     let turn = Mutex::new(());
     for stretches in stretches.chunks(AT_ONCE * workers.len().max(1)) {
-        let read = answers(stretches, workers, counter, |worker, stretch| {
+        let read = map_parallel(stretches, workers, counter, |worker, stretch| {
             let Worker { view, scratch } = worker;
-            view.fetch_in(&turn, stretch.range.clone());
+            view.fetch_exclusively(&turn, stretch.range.clone());
             let mut said: Vec<DecodableRuns> = Vec::with_capacity(codings.len());
             for (header, coding) in codings {
                 let room = STRETCH_BYTES.saturating_sub(memory(&said) as u64);
