@@ -1,34 +1,3 @@
-//! Partition tables, filesystem metadata and what earlier filesystems left.
-//!
-//! This file finds where the filesystems are, the current ones and those a
-//! later format only partly overwrote. The modules named after a filesystem
-//! ([`ntfs`], [`ext4`], [`fat`], [`apfs`], [`btrfs`]) recover its deleted
-//! files: names, times and where the content lay.
-//!
-//! What none of this can do: content overwritten by later writes is gone,
-//! `TRIM`med SSD blocks read as zeros, and a file whose metadata is gone too is
-//! only reachable by carving.
-//!
-//! Every byte parsed here is untrusted. The checked reads in this file return
-//! `Option`, so a field that runs off the end of a buffer fails the parse of
-//! its own structure and nothing else (`A-UNTRUSTED-ONDISK`, `A-PARSER-SAFE`).
-//! A sector that does not read is no different from a damaged one: what it held
-//! is missing, and nothing more. The sweep of the surface lists it in the
-//! manifest.
-//!
-//! Where the volumes are: partition tables, and what earlier formats left.
-//!
-//! [`partitions`] lists where the medium says that it holds something now. A
-//! quick format overwrites a small region and nothing else, so the anchors of
-//! the filesystem before it survive elsewhere. [`scan_window`] looks for them at
-//! every sector and judges each by **internal consistency**, never by position.
-//! The reader of its filesystem then says which volume an anchor belongs to, if
-//! any.
-//!
-//! Partition tables from the UEFI specification, chapter 5, which describes the
-//! older MBR as well. Logical partitions as Linux reads them
-//! (`block/partitions/msdos.c`), since no standard describes those.
-
 use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{Read, Seek, SeekFrom};
@@ -53,10 +22,6 @@ pub mod ext4;
 pub mod fat;
 pub mod ntfs;
 
-/// Filesystem family a volume belongs to.
-///
-/// [`FsKind::Ext4`] covers ext2 and ext3 as well; [`FsKind::Apfs`] is the
-/// container, not a volume inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FsKind {
@@ -71,8 +36,6 @@ pub enum FsKind {
 }
 
 impl FsKind {
-    /// Bytes from the beginning of a volume to its first anchor, the one that
-    /// formatting always writes.
     pub(crate) const fn header_offset(self) -> u64 {
         match self {
             Self::Ext4 => ext4::SUPERBLOCK_OFFSET,
@@ -82,40 +45,24 @@ impl FsKind {
     }
 }
 
-/// Whether a volume is one of today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
-    /// The last that was written where a partition begins.
     Current,
-    /// Left behind by an earlier format, and found by reading the surface. It
-    /// has lost every file it had.
     Residual,
 }
 
 display_as_serialized!(FsKind, Origin);
 
-/// A located filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Volume {
-    /// Filesystem family.
     pub kind: FsKind,
-    /// Whether the volume is current or residue of an earlier format.
     pub origin: Origin,
-    /// Bytes of the medium the volume covers.
     #[serde(flatten)]
     pub range: ByteRange,
-    /// Bytes in the unit this filesystem allocates in: cluster or block. Zero
-    /// when the volume does not state a usable one.
-    ///
-    /// The fragments of a file begin and end where such a unit does, so a
-    /// search for them need not look elsewhere.
     pub allocation_bytes: u64,
-    /// Bytes from the volume's start to its first unit. Only FAT and exFAT have
-    /// any: they count clusters from behind their tables.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub allocation_offset: u64,
-    /// When it was formatted, when it says so. NTFS, ext4 and btrfs do.
     #[serde(
         rename = "formatted_unix",
         with = "unix",
@@ -125,8 +72,6 @@ pub struct Volume {
     pub formatted: Option<SystemTime>,
 }
 
-/// Whether the units of a volume are counted from its start, which a manifest
-/// does not mention.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the signature serde calls"
@@ -136,7 +81,6 @@ const fn is_zero(allocation_offset: &u64) -> bool {
 }
 
 impl Volume {
-    /// Where its clusters lie.
     #[must_use]
     pub fn layout(&self) -> Layout {
         let start = self.range.start.get();
@@ -146,7 +90,6 @@ impl Volume {
         }
     }
 
-    /// A volume that is not known to be the one of today where it lies.
     pub(crate) fn residual(
         kind: FsKind,
         start: ByteOffset,
@@ -164,19 +107,13 @@ impl Volume {
     }
 }
 
-/// Where the first cluster of a volume lies and how large they are. A file says
-/// which clusters it has, and this says where on the medium they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Layout {
-    /// Where the first cluster begins on the medium.
     pub start: ByteOffset,
-    /// Bytes of a cluster.
     pub cluster_bytes: u64,
 }
 
 impl Layout {
-    /// That of the volume with clusters of `cluster_bytes` in which the one that
-    /// has `index` others in front of it lies at `at`.
     fn with_cluster_at(index: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
         let before = index.checked_mul(cluster_bytes)?;
         Some(Self {
@@ -185,49 +122,27 @@ impl Layout {
         })
     }
 
-    /// Where the cluster begins that has `index` others in front of it.
     fn offset_of(self, index: u64) -> Option<ByteOffset> {
         self.start
             .checked_add(index.checked_mul(self.cluster_bytes)?)
     }
 }
 
-/// What the metadata of a volume says about its files.
-///
-/// A residual volume is read as it was when a later format took its place.
 #[derive(Debug, Default)]
 pub struct Files {
-    /// Those that were deleted.
     pub deleted: Vec<KnownFile>,
-    /// Those that the volume has. A residual one lost them with that format.
     pub existing: Vec<KnownFile>,
-    /// Bytes of the medium that the files have which are not deleted. Where a
-    /// deleted one lay, one of these can have written since.
     pub in_use: Spans,
 }
 
-/// A file as filesystem metadata describes it, whether or not it is still there.
-///
-/// `Debug` redacts the name and the folder: names read off a medium are
-/// identifying content (`A-NO-CONTENT-IN-LOGS`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct KnownFile {
-    /// File name, when one survived.
     pub name: Option<String>,
-    /// The folder it was in, when that is known: a path from the root of its
-    /// volume, or without a slash in front from the first folder that is known.
     pub folder: Option<Arc<str>>,
-    /// Timestamps the metadata carries.
     pub timestamps: Timestamps,
-    /// File size in bytes the metadata claims.
     pub size: u64,
-    /// Content extents, absolute in the medium, in file order. Empty when nothing
-    /// says where it lies.
     pub extents: Vec<ByteRange>,
-    /// Evidence tier of this recovery.
     pub confidence: Confidence,
-    /// The filesystem object the metadata came from: where its MFT record lay,
-    /// its inode number or its first cluster (A-PROVENANCE).
     pub source_object: Option<u64>,
 }
 
@@ -235,19 +150,11 @@ debug_redacting!(KnownFile {
     timestamps, size, extents, confidence, source_object
 } hides { name, folder });
 
-/// Most entries a GPT may state, and the largest each may be. The specification
-/// has 128 entries of 128 bytes and lets both grow (`A-BOUNDED-ALLOC`).
 const MAX_GPT_ENTRIES: usize = 1024;
 const MAX_GPT_ENTRY_BYTES: usize = 512;
 
-/// Most logical partitions followed, which is where Linux stops as well. Each
-/// leads to the next, and a crafted one could lead back.
 const MAX_LOGICAL_PARTITIONS: usize = 100;
 
-/// The places of a medium of `medium_len` bytes that can hold a volume of today.
-///
-/// A medium that lists none is one place itself, as a card and the image of a
-/// partition are.
 pub fn partitions<R: Read + Seek>(src: &mut R, medium_len: u64) -> Vec<ByteRange> {
     let mut partitions = listed_partitions(src, medium_len);
     if partitions.is_empty() {
@@ -256,12 +163,6 @@ pub fn partitions<R: Read + Seek>(src: &mut R, medium_len: u64) -> Vec<ByteRange
     partitions
 }
 
-/// The partitions of the GPT when the MBR says there is one, else those that
-/// the MBR lists and the logical ones in an extended partition. The boot sector
-/// of a volume ends like an MBR, and has code where that has its table.
-///
-/// When the GPT header after the MBR fails its checks, the copy in the last
-/// sector is read instead.
 fn listed_partitions<R: Read + Seek>(src: &mut R, medium_len: u64) -> Vec<ByteRange> {
     const GPT_PROTECTIVE: u8 = 0xEE;
 
@@ -290,9 +191,6 @@ fn listed_partitions<R: Read + Seek>(src: &mut R, medium_len: u64) -> Vec<ByteRa
     partitions
 }
 
-/// The headers that lie where a volume that begins at `start` has its first one.
-///
-/// They say what is there today, also to a sweep of another part of the medium.
 pub fn primary_headers<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<VolumeHeader> {
     let kinds = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].into_iter();
     let headers = kinds.filter_map(|kind| {
@@ -303,7 +201,6 @@ pub fn primary_headers<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<Vo
     headers.collect()
 }
 
-/// An entry of an MBR, or of a table like it. It counts in sectors.
 struct MbrEntry {
     partition_type: u8,
     first_sector: u64,
@@ -311,21 +208,16 @@ struct MbrEntry {
 }
 
 impl MbrEntry {
-    /// Whether it is no partition, but the space of the logical ones: as DOS
-    /// wrote it, as Windows does, and as Linux did.
     const fn is_extended(&self) -> bool {
         matches!(self.partition_type, 0x05 | 0x0F | 0x85)
     }
 
-    /// The partition, unless this is the extended one. `table_sector` is what
-    /// the entry counts from.
     fn partition(&self, table_sector: u64) -> Option<ByteRange> {
         let sectors = sector_range(table_sector + self.first_sector, self.sector_count);
         sectors.filter(|_| !self.is_extended())
     }
 }
 
-/// The entries in use of the table that `sector` ends with, if it has one.
 fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
     if !sector.ends_with(&[0x55, 0xAA]) {
         return Vec::new();
@@ -341,10 +233,6 @@ fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
     entries.filter(|entry| entry.partition_type != 0).collect()
 }
 
-/// The logical partitions in the extended one that begins at `extended_start`.
-///
-/// Each has a table before it, which says how far behind that it begins, and
-/// where in the extended partition the next table is.
 fn logical_partitions<R: Read + Seek>(src: &mut R, extended_start: u64) -> Vec<ByteRange> {
     let mut partitions = Vec::new();
     let mut table_sector = extended_start;
@@ -366,8 +254,6 @@ fn logical_partitions<R: Read + Seek>(src: &mut R, extended_start: u64) -> Vec<B
     partitions
 }
 
-/// The partitions of the GPT whose header lies at `at`. `None` when a checksum
-/// or a bound of the header, or the checksum of its entries, does not hold.
 fn gpt_partitions<R: Read + Seek>(src: &mut R, at: u64, medium_len: u64) -> Option<Vec<ByteRange>> {
     let array = GptEntryArray::from_header(&read_exact_at(src, at, SECTOR)?)?;
     if array.start.saturating_add(array.len as u64) > medium_len {
@@ -381,7 +267,6 @@ fn gpt_partitions<R: Read + Seek>(src: &mut R, at: u64, medium_len: u64) -> Opti
     Some(entries.filter_map(gpt_partition).collect())
 }
 
-/// Where a GPT header says its entries lie.
 struct GptEntryArray {
     start: u64,
     len: usize,
@@ -395,7 +280,6 @@ impl GptEntryArray {
         if !header.starts_with(b"EFI PART") || !(92..=SECTOR).contains(&header_bytes) {
             return None;
         }
-        // The header is summed with its own checksum as zero.
         let mut crc = crc32fast::Hasher::new();
         crc.update(header.get(..16)?);
         crc.update(&[0; 4]);
@@ -420,7 +304,6 @@ impl GptEntryArray {
     }
 }
 
-/// The partition in one GPT entry. A type of all zeros marks an unused one.
 fn gpt_partition(entry: &[u8]) -> Option<ByteRange> {
     if entry.get(..16)? == [0; 16] {
         return None;
@@ -429,28 +312,14 @@ fn gpt_partition(entry: &[u8]) -> Option<ByteRange> {
     sector_range(first, last.checked_sub(first)?.checked_add(1)?)
 }
 
-/// The bytes of `count` sectors from `first` on, unless there are none or no
-/// offset reaches them.
 fn sector_range(first: u64, count: u64) -> Option<ByteRange> {
     let start = first.checked_mul(SECTOR as u64)?;
     let len = count.checked_mul(SECTOR as u64)?;
     (len > 0).then(|| ByteRange::new(ByteOffset::new(start), len))
 }
 
-/// How much consecutive windows given to [`scan_window`] must share.
-///
-/// Nothing that is looked for is larger: a superblock, an index buffer and a
-/// block of an APFS tree have 4 KiB. So what straddles the end of a window is
-/// whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
-/// Most that each list of a [`FsStructures`] keeps, in the order it has them.
-///
-/// A disk has a handful of anchors and tables, and a crafted one has one in
-/// every sector (`A-BOUNDED-ALLOC`). The others are for a disk of terabytes:
-/// the indexes of each Windows on it name a hundred thousand pictures and
-/// folders, and each table that another format wrote over is in tens of
-/// thousands of pieces. Full lists take some 130 MiB in every worker.
 const MAX_HEADERS: usize = 4096;
 const MAX_NTFS_RECORDS: usize = 1 << 18;
 const MAX_NTFS_TABLES: usize = 4096;
@@ -459,42 +328,24 @@ const MAX_FAT_FOLDERS: usize = 1 << 18;
 const MAX_APFS_OBJECTS: usize = 1 << 20;
 const MAX_BTRFS_BLOCKS: usize = 1 << 19;
 
-/// What reads as the boot sector or a superblock of a volume, or as a copy of
-/// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VolumeHeader {
-    /// Where it lies on the medium.
     pub at: ByteOffset,
-    /// Which filesystem writes it.
     pub kind: FsKind,
 }
 
-/// What a sweep of the surface found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FsStructures {
-    /// Anchors of volumes, current and residual.
     pub headers: Vec<VolumeHeader>,
-    /// Regions of NTFS file records, for [`ntfs::orphans`].
     pub ntfs_records: Vec<ByteRange>,
-    /// Those of them that are the first of an `$MFT` or a copy of it, for
-    /// [`Ntfs::from_tables`].
     pub ntfs_tables: Vec<ByteOffset>,
-    /// What the directory indexes of NTFS name that is a picture or a folder,
-    /// also where a directory no longer lists it.
     pub ntfs_index_entries: Vec<IndexEntry>,
-    /// Sectors of FAT and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
-    /// Blocks of APFS trees and of what else a container keeps about itself but
-    /// for its superblocks, of today and former ones, for
-    /// [`apfs::Apfs::recover_deleted`].
     pub apfs_objects: Vec<ByteRange>,
-    /// Blocks of btrfs trees, of today and former ones, for the readers in
-    /// [`btrfs::Btrfs`].
     pub btrfs_blocks: Vec<TreeBlock>,
 }
 
 impl FsStructures {
-    /// Adds what other windows held. [`FsStructures::normalize`] follows the last one.
     pub fn merge(&mut self, other: Self) {
         self.headers.extend(other.headers);
         self.ntfs_records.extend(other.ntfs_records);
@@ -505,8 +356,6 @@ impl FsStructures {
         self.btrfs_blocks.extend(other.btrfs_blocks);
     }
 
-    /// Orders every list, so that windows scanned in any order give one result,
-    /// drops what two windows both saw, and joins the regions that touch.
     pub fn normalize(&mut self) {
         self.headers.sort_unstable();
         self.headers.dedup();
@@ -527,14 +376,6 @@ impl FsStructures {
     }
 }
 
-/// Looks at every sector of `window` for what file systems write, and adds it to
-/// what was `found`.
-///
-/// `start` is where the window begins on the medium. Consecutive windows must
-/// share [`WINDOW_OVERLAP_BYTES`].
-///
-/// Returns whether that had room for all of it. A list that has none goes
-/// without the rest of its kind, and the others go on.
 pub fn scan_window(window: &[u8], start: ByteOffset, found: &mut FsStructures) -> bool {
     for end in (SECTOR..=window.len()).step_by(SECTOR) {
         let sector = end - SECTOR;
@@ -574,17 +415,12 @@ pub fn scan_window(window: &[u8], start: ByteOffset, found: &mut FsStructures) -
     !had_room.contains(&false)
 }
 
-/// Leaves no more than `limit` in `list`, and returns whether it had no more.
 fn truncate_to<T>(list: &mut Vec<T>, limit: usize) -> bool {
     let had_room = list.len() <= limit;
     list.truncate(limit);
     had_room
 }
 
-/// The volume header that `raw`, which lies at `at`, begins with.
-///
-/// Every reader tests its signature first, because this runs at each sector of
-/// the medium.
 fn identify_header(raw: &[u8], at: ByteOffset) -> Option<VolumeHeader> {
     let kind = if Ntfs::from_boot_sector(raw, at).is_some() {
         FsKind::Ntfs
@@ -602,17 +438,12 @@ fn identify_header(raw: &[u8], at: ByteOffset) -> Option<VolumeHeader> {
     Some(VolumeHeader { at, kind })
 }
 
-/// How the names of pictures end, and in the last row those of films. It is more
-/// than this tool brings back: that a picture was there is worth knowing even when
-/// its bytes are not found.
 const MEDIA_EXTENSIONS: [&str; 35] = [
-    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", //
-    "heic", "heif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", //
-    "orf", "raf", "rw2", "pef", "srw", //
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif",
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "orf", "raf", "rw2", "pef", "srw",
     "avi", "mov", "mp4", "m4v", "mpg", "mpeg", "wmv", "3gp", "3g2", "m2ts",
 ];
 
-/// Whether `name` is that of a picture or a film.
 pub(crate) fn is_media_name(name: &str) -> bool {
     let is_known = |extension: &str| {
         let mut known = MEDIA_EXTENSIONS.iter();
@@ -622,47 +453,25 @@ pub(crate) fn is_media_name(name: &str) -> bool {
         .is_some_and(|(_, extension)| is_known(extension))
 }
 
-/// The finest step a structure can begin at, and the least that a medium reads.
 const SECTOR: usize = 512;
 
-/// Largest single structure any parser here reads in one call.
-///
-/// Every structure Argos interprets is far smaller, the biggest being an ext4
-/// block of 64 KiB. This is what stops a corrupt size field from turning one
-/// read into a multi-terabyte allocation (`A-BOUNDED-ALLOC`).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
-/// What crafted trees can cost a reader that holds what they lead to
-/// (`A-BOUNDED-ALLOC`). Of the trees of today: the blocks known, and as many
-/// files; the blocks read to learn them, and those waiting to be. Of what is
-/// deleted: each kind of fact, and the extents of one file.
-///
-/// Eight million blocks are 128 GiB of btrfs trees and 32 GiB of APFS ones.
 const MAX_ITEMS_IN_MEMORY: usize = 1 << 23;
 const MAX_NODES_VISITED: usize = 1 << 17;
 const MAX_NODES_QUEUED: usize = 1 << 20;
 const MAX_DELETED_ITEMS: usize = 1 << 20;
 const MAX_EXTENTS_PER_FILE: usize = 4096;
 
-/// Most files that are held of one volume (`A-BOUNDED-ALLOC`). A system that was
-/// used for years has less than half of that.
 const MAX_FILES_PER_VOLUME: usize = 1 << 22;
 
-/// Most folders that one can be in, and longest path of one in bytes
-/// (`A-BOUNDED-ALLOC`). Nearly every program for Windows ends at 260 characters.
 const MAX_FOLDER_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 1024;
 
-/// The paths of folders, each held once however many files are in it.
 #[derive(Default)]
 struct PathInterner(HashSet<Arc<str>>);
 
 impl PathInterner {
-    /// The path of `folder`. A root is called nothing.
-    ///
-    /// A path that begins at a root has a slash in front, and any other begins at
-    /// the first folder that is known. There is none when nothing is known of
-    /// `folder` itself, and none that goes on for ever (`A-UNTRUSTED-ONDISK`).
     fn resolve<'a, K>(
         &mut self,
         folder: &K,
@@ -694,10 +503,6 @@ impl PathInterner {
     }
 }
 
-/// The `len` bytes at `at`, when the medium has all of them and reads them.
-///
-/// There are none when `len` exceeds [`MAX_READ_BYTES`]: a request that large
-/// comes from a corrupt size field.
 fn read_exact_at<R: Read + Seek>(src: &mut R, at: u64, len: usize) -> Option<Vec<u8>> {
     if len > MAX_READ_BYTES {
         return None;
@@ -707,17 +512,12 @@ fn read_exact_at<R: Read + Seek>(src: &mut R, at: u64, len: usize) -> Option<Vec
     (filled == len).then_some(bytes)
 }
 
-/// The parts that read of `len` bytes, each with how far in it begins.
-///
-/// `copies` are the offsets where the medium holds them, once or several times.
-/// What reads in none of them is left out, `unit` bytes at a time.
 fn readable_chunks<R: Read + Seek>(
     src: &mut R,
     copies: Vec<u64>,
     len: u64,
     unit: usize,
 ) -> impl Iterator<Item = (u64, Vec<u8>)> {
-    /// Large enough for a long table to be read as one.
     const CHUNK_BYTES: u64 = 64 * 1024;
 
     let (mut at, mut failed_until) = (0, 0);
@@ -745,8 +545,6 @@ fn readable_chunks<R: Read + Seek>(
     })
 }
 
-/// The blocks of `N` bytes that read among the `len` bytes at `start`, each with
-/// where it lies.
 fn readable_blocks<const N: usize>(
     src: &mut (impl Read + Seek),
     start: u64,
@@ -758,7 +556,6 @@ fn readable_blocks<const N: usize>(
     })
 }
 
-/// The `len` bytes at `at`, with zeros for what does not read.
 fn read_zero_filled<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (skip, chunk) in readable_chunks(src, vec![at], len, SECTOR) {
@@ -769,11 +566,6 @@ fn read_zero_filled<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Vec<u8> {
     bytes
 }
 
-/// Hands `visit` the blocks of `len` bytes at `places`, which ascend, each with
-/// where it lies. What does not read is zero.
-///
-/// Those that lie near one another are read at once: a hard disk takes as long
-/// to go to a block as to read on for a megabyte.
 fn for_each_block<R: Read + Seek>(
     src: &mut R,
     places: &[ByteOffset],
@@ -798,7 +590,6 @@ fn for_each_block<R: Read + Seek>(
     }
 }
 
-/// The `N` bytes of `buf` at `at`, when it holds that many.
 fn array<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
     buf.get(at..)?.first_chunk().copied()
 }
@@ -819,10 +610,6 @@ fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
     array(buf, at).map(u32::from_be_bytes)
 }
 
-/// A UTF-16LE name of at most `max_chars` units, up to the first zero.
-///
-/// Units that are not valid decode lossily, and the cap bounds the allocation
-/// whatever length the medium states (`A-BOUNDED-ALLOC`).
 fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
     let (units, _) = raw.as_chunks::<2>();
     let units: Vec<u16> = units
@@ -834,7 +621,6 @@ fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
     (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
 }
 
-/// A time counted from the Unix epoch, where zero means none was recorded.
 fn unix_time(since_epoch: Duration) -> Option<SystemTime> {
     if since_epoch.is_zero() {
         return None;
@@ -842,19 +628,10 @@ fn unix_time(since_epoch: Duration) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
-/// The content of a file, put together from its pieces.
-///
-/// It ends where the file does: a filesystem allots whole blocks, and the rest
-/// of the last one was never part of the file. It also ends before the first
-/// gap, because what follows one would move to where it never was in the file
-/// (`A-CONFIDENCE-HONEST`).
 #[derive(Debug)]
 struct ExtentBuilder {
-    /// Where the medium holds them, in the order of the file.
     extents: Vec<ByteRange>,
-    /// Bytes of the file so far, which is where the next piece begins.
     len: u64,
-    /// Bytes the file has.
     size: u64,
 }
 
@@ -867,17 +644,12 @@ impl ExtentBuilder {
         }
     }
 
-    /// Adds `piece`, whose content begins `at` bytes into the file, when it is
-    /// the next one.
     fn append_at(&mut self, at: u64, piece: ByteRange) {
         if at == self.len {
             self.append(piece);
         }
     }
 
-    /// Adds `piece` as the next one. What follows the last piece on the medium as
-    /// well becomes one with it, because the same bytes are always the same
-    /// extents.
     fn append(&mut self, piece: ByteRange) {
         let len = piece.len.min(self.size - self.len);
         if len > 0 {
@@ -891,10 +663,6 @@ impl ExtentBuilder {
     }
 }
 
-/// Keeps `value` for `key`, unless what is there is as new.
-///
-/// A tree that is changed is written again, so former blocks say the same of a
-/// file several times.
 fn keep_newest<K: Ord, G: PartialOrd, V>(
     kept: &mut BTreeMap<K, (G, V)>,
     key: K,
@@ -913,13 +681,6 @@ fn keep_newest<K: Ord, G: PartialOrd, V>(
     }
 }
 
-/// `extents` up to the first that overlaps an earlier one or runs past the end of
-/// the medium.
-///
-/// A filesystem allots each block of its own tables to one place in them. One
-/// whose table claims the same blocks twice is damaged or crafted, and what they
-/// hold is read once however often it is claimed. What would come after a gap is
-/// left out with it, because a table counts what it holds from its start.
 fn valid_prefix<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
     let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
     let mut claimed = Spans::default();
@@ -946,8 +707,6 @@ mod tests {
     use super::{ExtentBuilder, MAX_FOLDER_DEPTH, MAX_PATH_BYTES, PathInterner, valid_prefix};
     use crate::finding::{ByteOffset, ByteRange};
 
-    /// The path of `folder` among `known` ones, each a number, a name and the
-    /// number of the folder it is in.
     fn path(
         paths: &mut PathInterner,
         known: &[(usize, &str, usize)],
@@ -981,7 +740,6 @@ mod tests {
             assert_eq!(path(paths, &known, folder).as_deref(), expected);
         }
 
-        // However many files are in one, its path is held once.
         let [one, other] = [3, 3].map(|folder| path(paths, &known, folder).expect("a path"));
         assert!(Arc::ptr_eq(&one, &other));
     }
@@ -991,7 +749,6 @@ mod tests {
         let paths = &mut PathInterner::default();
         assert_eq!(path(paths, &[(1, "itself", 1)], 1), None);
         assert_eq!(path(paths, &[(1, "one", 2), (2, "other", 1)], 1), None);
-        // Nor have more of them, or longer names, than there can be.
         let deep = |folders| {
             let known: Vec<_> = (0..folders)
                 .map(|folder| (folder, "a", folder + 1))
@@ -1023,8 +780,6 @@ mod tests {
 
     #[test]
     fn a_table_is_read_up_to_the_first_piece_that_cannot_be_its_own() {
-        // Without a piece in the middle, all that follows would be counted from
-        // a wrong place.
         let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
         let (first, last) = (held(0, 100), held(200, 100));
         for (second, expected) in [
