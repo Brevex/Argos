@@ -11,7 +11,6 @@ use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
 use super::{Monitor, Scan, StageBound, consolidate};
-use crate::ScanError;
 use crate::carve::compose::compose;
 use crate::carve::raster::{self, MAX_DECODE_BYTES};
 use crate::carve::{BLOCK_BYTES, ExtentReader, Scratch, jpeg};
@@ -21,9 +20,9 @@ use crate::finding::{
     meets_min_long_side, unix_seconds,
 };
 use crate::fs::{KnownFile, is_media_name};
-use crate::manifest::{Balance, Ceiling, TriageRun};
-use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
+use crate::store::{Balance, Ceiling, TriageRun};
 use crate::triage::{self, Annotation, Evidence, Groups, RULES_VERSION};
+use crate::{ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, Unit};
 
 const MAX_IDLE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 2 * 64 * 1024;
@@ -741,14 +740,13 @@ fn informativeness(file: &LostFile) -> (bool, usize, &str, Timestamps, Option<u6
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PREVIEW_EDGE, encode_preview, preview_size};
-    use crate::finding::PixelImage;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{Inventory, MAX_NOTED_FILES};
+    use super::{Inventory, MAX_NOTED_FILES, MAX_PREVIEW_EDGE, encode_preview, preview_size};
     use crate::finding::{
-        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, ResumePoint, Stage, Timestamps,
+        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, PixelImage, ResumePoint,
+        Stage, Timestamps,
     };
     use crate::fs::KnownFile;
 

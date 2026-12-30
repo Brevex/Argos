@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile, debug_redacting};
-use crate::session::{ProgressSink, ScanEvent};
+use crate::{ProgressSink, ScanEvent};
 
 /// One artifact as a [`Collector`] received it: provenance plus the bytes.
 #[derive(Clone, PartialEq, Eq)]

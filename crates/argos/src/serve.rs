@@ -22,7 +22,7 @@ use std::{panic, process};
 
 use anyhow::Context;
 use argos_device::disks::{self, NodeKind};
-use argos_engine::manifest::Manifest;
+use argos_engine::store::Manifest;
 use argos_engine::{ProgressSink, ScanConfig, ScanEvent, ScanSession, Stages};
 use argos_ipc::{
     Call, Done, ErrorCode, Notification, Reply, Request, Response, SCHEMA_VERSION, dto,

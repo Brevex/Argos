@@ -21,8 +21,9 @@ use argos_device::TrimState;
 use argos_device::disks::{self, NodeKind};
 use argos_engine::finding::{ByteRange, LostFile, unix_seconds};
 use argos_engine::fs::{FsKind, Origin, Volume};
-use argos_engine::manifest::{ArtifactRecord, Balance, Ceiling, Coverage, Manifest, TriageStatus};
-use argos_engine::store::PREVIEW_DIR;
+use argos_engine::store::{
+    ArtifactRecord, Balance, Ceiling, Coverage, Manifest, PREVIEW_DIR, TriageStatus,
+};
 use argos_engine::triage::TriageLabel;
 use argos_engine::{ProgressSink, RunState, ScanEvent, ScanReport, Unit};
 

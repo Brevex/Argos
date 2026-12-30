@@ -9,8 +9,7 @@ use argos_engine::finding::{
     LostFile, ResumePoint, Stage, Timestamps,
 };
 use argos_engine::fs::{FsKind, Origin, Volume};
-use argos_engine::manifest::{Ceiling, Coverage, Manifest};
-use argos_engine::store::{Folder, Store};
+use argos_engine::store::{Ceiling, Coverage, Folder, Manifest, Store};
 use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
 use argos_engine::{RunState, ScanReport};
 use sha2::Digest as _;

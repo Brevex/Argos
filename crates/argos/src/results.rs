@@ -17,8 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use argos_engine::finding::{Digest, LostFile};
-use argos_engine::manifest::{ArtifactRecord, Manifest};
-use argos_engine::store::{Folder, PREVIEW_DIR};
+use argos_engine::store::{ArtifactRecord, Folder, Manifest, PREVIEW_DIR};
 use argos_engine::triage::{self, Evidence, Standing};
 use sha2::{Digest as _, Sha256};
 

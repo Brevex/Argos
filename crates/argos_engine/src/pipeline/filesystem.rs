@@ -20,7 +20,7 @@ use crate::fs::ntfs::{self, FileRecord, FolderCatalog, Ntfs};
 use crate::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
 };
-use crate::manifest::{Ceiling, Coverage};
+use crate::store::{Ceiling, Coverage};
 
 const MAX_ORPHANS: usize = 1 << 20;
 const MAX_CANDIDATES: usize = 1 << 22;

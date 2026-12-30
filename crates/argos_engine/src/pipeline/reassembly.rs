@@ -26,7 +26,7 @@ use crate::finding::{
     meets_min_long_side, total_len, truncate_extents,
 };
 use crate::fs::Volume;
-use crate::manifest::{Ceiling, Manifest};
+use crate::store::{Ceiling, Manifest};
 
 const REGION_BYTES: u64 = 4 * MAX_GAP_BYTES;
 const REGION_READ_BYTES: usize = 4 * 1024 * 1024;

@@ -48,8 +48,7 @@ use argos_engine::fixture::volumes::{
 use argos_engine::fixture::{Collector, images};
 use argos_engine::fs::ntfs::FolderCatalog;
 use argos_engine::fs::{self, Files, KnownFile, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
-use argos_engine::manifest::Manifest;
-use argos_engine::store::Folder;
+use argos_engine::store::{Folder, Manifest};
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
 const START: ByteOffset = ByteOffset::new(0);

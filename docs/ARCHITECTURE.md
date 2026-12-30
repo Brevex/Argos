@@ -19,7 +19,7 @@ other: the `argos` program joins them.
    a file holding the image of one, as a read-only
    [`Source`](../crates/argos_device/src/source.rs). It opens one per worker
    and hands them to a
-   [`ScanSession`](../crates/argos_engine/src/session.rs), which can be paused
+   [`ScanSession`](../crates/argos_engine/src/lib.rs), which can be paused
    and cancelled. A failing disk is copied first, with `argos acquire`: it reads
    what is easy before what is not, and notes in a map beside the image what it
    has ([acquire.rs](../crates/argos_device/src/acquire.rs)). The copy goes on
@@ -107,10 +107,10 @@ other: the `argos` program joins them.
    not read, and one that lies inside another at least as strong is left out.
    Then each is read again, hashed, labelled
    ([triage.rs](../crates/argos_engine/src/triage.rs)) and written by the
-   [`Store`](../crates/argos_engine/src/store.rs), and all of them are recorded
-   in `manifest.json` ([manifest.rs](../crates/argos_engine/src/manifest.rs)).
-   What fits in memory is written from the bytes that were hashed. The rest is
-   read twice, and the scan ends when the disk gives other bytes the second time.
+   [`Store`](../crates/argos_engine/src/store.rs), which records all of them in
+   `manifest.json`. What fits in memory is written from the bytes that were
+   hashed. The rest is read twice, and the scan ends when the disk gives other
+   bytes the second time.
    A scan that was cancelled still writes what it found, until it is cancelled
    again. Small ones are not written, but for the thumbnail of a photograph that
    did not come back whole, which can be all that shows it. A balance there says
@@ -136,8 +136,8 @@ sends it the commands a terminal has, and draws what it answers.
 
 **To learn the code,** read
 [finding.rs](../crates/argos_engine/src/finding.rs) first, because it holds the
-words everything else uses. Then `session.rs`, `pipeline.rs`, and the stage you
-care about.
+words everything else uses. Then `lib.rs`, `pipeline.rs`, and the stage you care
+about.
 
 ## Where to change what
 
@@ -150,8 +150,8 @@ Paths are inside `crates/`, and in the first five rows inside
 | read another image format | `Format` in `src/finding.rs`, its signature in `src/carve.rs`, a file in `src/carve/`, its pixels in `src/carve/raster.rs` |
 | join pieces better | `src/carve/evidence.rs` and `src/carve/raster.rs` for what a picture tells, `src/carve/join.rs` for what is made of it, `src/carve/rebuild.rs` for what lies behind a gap, `src/carve/graft.rs` for what has no header, `src/carve/compose.rs` for where a piece of either begins and ends and for the file that they make, `src/carve/png.rs` for PNG |
 | label or order pictures differently | `src/triage.rs`, and `RULES_VERSION` in it |
-| record something new | `src/manifest.rs` |
-| add an option | `ScanConfig` in `argos_engine/src/session.rs`, then the flag in `argos/src/main.rs` |
+| record something new | `src/store.rs` |
+| add an option | `ScanConfig` in `argos_engine/src/lib.rs`, then the flag in `argos/src/main.rs` |
 | offer it in the window too | `argos_ipc/src/dto.rs`, `argos/src/serve.rs`, then `argos_ui/ui/src/` |
 | copy a failing disk better | `argos_device/src/acquire.rs` for the order of the reads, `argos_device/src/map.rs` for what is known of each byte, `argos/src/image.rs` for the two files |
 | support another operating system | a file in `argos_device/src/platform/`, and how `argos_ui/src/elevate.rs` asks for privileges there |

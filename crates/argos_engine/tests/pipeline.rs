@@ -18,7 +18,7 @@ use argos_engine::finding::{
 };
 use argos_engine::fixture::{Collected, Collector, Events, images, volumes};
 use argos_engine::fs::{FsKind, Origin};
-use argos_engine::manifest::{Balance, Ceiling, Coverage};
+use argos_engine::store::{Balance, Ceiling, Coverage};
 use argos_engine::triage::Standing;
 use argos_engine::{
     Discard, Medium, ProgressSink, RunState, ScanConfig, ScanError, ScanEvent, ScanReport,

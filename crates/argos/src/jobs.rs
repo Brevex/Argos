@@ -33,8 +33,7 @@ use argos_device::{DeviceClass, Lba, SectorRange, Source};
 use argos_engine::carve::graft::HeaderDonor;
 use argos_engine::finding::{Digest, Stage};
 use argos_engine::fs::Origin;
-use argos_engine::manifest::Manifest;
-use argos_engine::store::{self, Folder, Owner, ReportError, Store};
+use argos_engine::store::{self, Folder, Manifest, Owner, ReportError, Store};
 use argos_engine::{
     Medium, ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, ScanSession, Unit,
 };

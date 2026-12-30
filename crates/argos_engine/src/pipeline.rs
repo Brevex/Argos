@@ -9,7 +9,6 @@ use std::{iter, panic, thread};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use crate::ScanError;
 use crate::carve::{
     self, BLOCK_BYTES, BlockMap, BrokenImage, Candidate, Detector, MAX_SIGNATURE_BYTES, Scratch,
     Verdict, jpeg,
@@ -19,9 +18,9 @@ use crate::finding::{
     read_up_to,
 };
 use crate::fs::{self, FsStructures, Volume, WINDOW_OVERLAP_BYTES};
-use crate::manifest::{Ceiling, Manifest};
-use crate::session::{
-    Control, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, Stages, Unit,
+use crate::store::{Ceiling, Manifest};
+use crate::{
+    Control, Medium, ProgressSink, ScanConfig, ScanError, ScanEvent, ScanReport, Stages, Unit,
 };
 
 mod filesystem;
@@ -954,7 +953,7 @@ mod tests {
         ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
     };
     use crate::fixture::Reads;
-    use crate::session::{Control, ProgressSink, ScanEvent, Unit};
+    use crate::{Control, ProgressSink, ScanEvent, Unit};
 
     #[derive(Default)]
     struct Spoken {
