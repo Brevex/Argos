@@ -29,7 +29,9 @@ other: the `argos` program joins them.
    in what it read for the signatures of images
    ([carve.rs](../crates/argos_engine/src/carve.rs)) and for the structures of
    file systems, earlier ones included
-   ([fs.rs](../crates/argos_engine/src/fs.rs)). They also note
+   ([fs.rs](../crates/argos_engine/src/fs.rs)). These are known by what they say
+   of themselves and never by where they lie, because a quick format writes over
+   the beginning of a volume and leaves the rest. The workers also note
    where it is blank and where it holds the data of a JPEG
    ([blocks.rs](../crates/argos_engine/src/carve/blocks.rs)).
 3. **File systems.** Each volume is asked for the files that are gone
@@ -136,6 +138,16 @@ cargo test -p argos_ipc --features bindings              # argos_ui/ui/src/lib/d
 ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.snapshot.json
 ```
 
+## Where the formats are described
+
+The offsets in the readers are those of these documents.
+
+| Format | Document |
+| --- | --- |
+| MBR and GPT | UEFI specification, chapter 5. No standard describes logical partitions: they are read as Linux does, in `block/partitions/msdos.c` |
+| FAT12, FAT16, FAT32 | Microsoft, FAT32 File System Specification 1.03 |
+| exFAT | Microsoft, exFAT file system specification |
+
 ## What keeps the rules true
 
 | Rule | Held by |
@@ -143,6 +155,8 @@ ARGOS_UPDATE_SNAPSHOT=1 cargo test -p argos --test cli recorded   # manifest.sna
 | Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
+| A damaged field, or a sector that does not read, costs only the structure it is in | the reads in `argos_engine/src/fs.rs` return `Option`, and the same tests |
+| What a medium says does not decide how much memory a scan takes | the `MAX_` constants beside the code that allocates, and the limit of 128 MiB in the same tests |
 | Nothing is reported with more confidence than its evidence | a finding gets its `Confidence` where it is made, and `consolidate` in `argos_engine/src/pipeline.rs` can only lower it |
 | A name, a folder and a date stay with the object they were read from | `inherit_metadata` in the same file, and its tests |
 | What identifies a person is in no log and no panic message | `debug_redacting!` in `argos_engine/src/finding.rs` hides it, and a new field does not compile until somebody says whether it shows |
