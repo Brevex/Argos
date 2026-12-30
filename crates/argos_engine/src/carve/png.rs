@@ -201,14 +201,11 @@ impl<R: Read + Seek, F: Fn() -> bool> PieceSearch<'_, R, F> {
 
             // From places in the file to places on the medium. A chunk whose
             // checksum holds can still break off before the join it proved.
-            let on_medium =
-                |at: ByteOffset| Some(start.saturating_add(at.get().checked_sub(before)?));
-            let (Some(chunk_start), Some(stopped_at)) =
-                (on_medium(broken.decoded_end), on_medium(broken.break_at))
-            else {
+            let Some(piece_len) = broken.decoded_end.get().checked_sub(before) else {
                 break;
             };
-            let Some((end, next)) = self.next_piece(start, chunk_start..stopped_at, cost)? else {
+            let chunk = start + piece_len..start + (broken.break_at.get() - before);
+            let Some((end, next)) = self.next_piece(start, chunk, cost)? else {
                 break;
             };
             path.pop();
@@ -299,8 +296,13 @@ struct SplitChunk {
     data_end: u64,
     /// Whether it has no data, as the last chunk of a file.
     is_empty: bool,
-    /// Where the piece can end, and the checksum of the chunk up to there.
-    possible_ends: Vec<(u64, crc32fast::Hasher)>,
+    possible_ends: Vec<PossibleEnd>,
+}
+
+/// A place in a chunk where the piece can end, and the checksum up to there.
+struct PossibleEnd {
+    at: u64,
+    crc: crc32fast::Hasher,
 }
 
 impl SplitChunk {
@@ -312,42 +314,35 @@ impl SplitChunk {
         ends: impl Iterator<Item = u64>,
         scratch: &mut Scratch,
     ) -> Result<Option<Self>, MediumError> {
-        let Scratch {
-            read_buffer: stream,
-            payload: seg,
-            ..
-        } = scratch;
-        let mut bytes = ByteReader::new(src, start, u64::MAX, stream);
+        let mut bytes = ByteReader::new(src, start, u64::MAX, &mut scratch.read_buffer);
         let Some(length) = bytes.read_array()?.map(u32::from_be_bytes) else {
             return Ok(None);
         };
         let data_end = bytes.position().saturating_add(4 + u64::from(length));
         let mut crc = crc32fast::Hasher::new();
-        let mut held = Vec::new();
-        for end in ends.take_while(|end| *end <= data_end) {
-            if !checksum_up_to(&mut bytes, end, &mut crc, seg)? {
+        let mut possible_ends = Vec::new();
+        for at in ends.take_while(|end| *end <= data_end) {
+            if !checksum_up_to(&mut bytes, at, &mut crc, &mut scratch.payload)? {
                 return Ok(None);
             }
-            held.push((end, crc.clone()));
+            let crc = crc.clone();
+            possible_ends.push(PossibleEnd { at, crc });
         }
         Ok(Some(Self {
             data_end,
             is_empty: length == 0,
-            possible_ends: held,
+            possible_ends,
         }))
     }
 
     /// Bytes the rest of it has at most.
     fn max_rest_bytes(&self) -> u64 {
-        let first = self
-            .possible_ends
-            .first()
-            .map_or(self.data_end, |(end, _)| *end);
-        self.data_end - first
+        let first_end = self.possible_ends.first();
+        self.data_end - first_end.map_or(self.data_end, |end| end.at)
     }
 
     /// Whether the rest of it can lie `distance` bytes further on: another
-    /// chunk follows it there, and all of that one is in `reach`.
+    /// chunk follows it there, and all of that one is in `area`.
     ///
     /// It takes eight bytes to tell, and is so by chance at one distance in a
     /// thousand.
@@ -355,13 +350,13 @@ impl SplitChunk {
         &self,
         src: &mut R,
         distance: i64,
-        reach: &Range<u64>,
+        area: &Range<u64>,
         scratch: &mut Scratch,
     ) -> Result<bool, MediumError> {
-        let Some(data_end) = shift_within(self.data_end, distance, reach) else {
+        let Some(data_end) = shift_within(self.data_end, distance, area) else {
             return Ok(false);
         };
-        let mut bytes = ByteReader::new(src, data_end, reach.end, &mut scratch.read_buffer);
+        let mut bytes = ByteReader::new(src, data_end, area.end, &mut scratch.read_buffer);
         if bytes.read_array::<4>()?.is_none() {
             return Ok(false);
         }
@@ -375,33 +370,25 @@ impl SplitChunk {
         &self,
         src: &mut R,
         distance: i64,
-        reach: &Range<u64>,
+        area: &Range<u64>,
         scratch: &mut Scratch,
     ) -> Result<Option<u64>, MediumError> {
-        let Scratch {
-            read_buffer: stream,
-            payload: seg,
-            ..
-        } = scratch;
-        // From behind, the rest can begin before the reach for the first ends.
-        let out = |(end, _): &(u64, _)| shift_within(*end, distance, reach).is_none();
-        let ends = self
-            .possible_ends
-            .get(self.possible_ends.partition_point(out)..);
-        let ends = ends.unwrap_or_default();
-        let Some(first) = (ends.first()).and_then(|(end, _)| shift_within(*end, distance, reach))
-        else {
+        // From behind, the rest can begin before the area does for the first ends.
+        let rest_start = |end: &PossibleEnd| shift_within(end.at, distance, area);
+        let before = |end: &PossibleEnd| rest_start(end).is_none();
+        let ends = &self.possible_ends[self.possible_ends.partition_point(before)..];
+        let Some(start) = ends.first().and_then(rest_start) else {
             return Ok(None);
         };
 
         // What the chunk has between each end and the next, and behind the last.
-        let mut bytes = ByteReader::new(src, first, reach.end, stream);
+        let mut bytes = ByteReader::new(src, start, area.end, &mut scratch.read_buffer);
         let mut parts = Vec::with_capacity(ends.len());
-        let nexts = ends.iter().skip(1).map(|(end, _)| *end);
+        let nexts = ends.iter().skip(1).map(|end| end.at);
         for next in nexts.chain([self.data_end]) {
             let next = next.saturating_add_signed(distance);
             let mut part = crc32fast::Hasher::new();
-            if !checksum_up_to(&mut bytes, next, &mut part, seg)? {
+            if !checksum_up_to(&mut bytes, next, &mut part, &mut scratch.payload)? {
                 return Ok(None);
             }
             parts.push(part);
@@ -410,23 +397,23 @@ impl SplitChunk {
             return Ok(None);
         };
         let mut rest = crc32fast::Hasher::new();
-        for ((end, held), mut part) in ends.iter().zip(parts).rev() {
+        for (end, mut part) in ends.iter().zip(parts).rev() {
             part.combine(&rest);
             rest = part;
-            let mut whole = held.clone();
+            let mut whole = end.crc.clone();
             whole.combine(&rest);
             if whole.finalize() == stored {
-                return Ok(Some(*end));
+                return Ok(Some(end.at));
             }
         }
         Ok(None)
     }
 }
 
-/// `at` moved by `distance`, unless that is before the `reach`.
-fn shift_within(at: u64, distance: i64, reach: &Range<u64>) -> Option<u64> {
+/// `at` moved by `distance`, unless that is before the `area`.
+fn shift_within(at: u64, distance: i64, area: &Range<u64>) -> Option<u64> {
     at.checked_add_signed(distance)
-        .filter(|at| *at >= reach.start)
+        .filter(|at| *at >= area.start)
 }
 
 /// Adds the bytes up to `end` to `crc`. `false` when they are not there.
@@ -434,18 +421,18 @@ fn checksum_up_to<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
     end: u64,
     crc: &mut crc32fast::Hasher,
-    seg: &mut Vec<u8>,
+    payload: &mut Vec<u8>,
 ) -> Result<bool, MediumError> {
     loop {
         let left = usize::try_from(end.saturating_sub(bytes.position())).unwrap_or(STEP_BYTES);
         if left == 0 {
             return Ok(true);
         }
-        seg.clear();
-        if !bytes.read_into(seg, left.min(STEP_BYTES))? {
+        payload.clear();
+        if !bytes.read_into(payload, left.min(STEP_BYTES))? {
             return Ok(false);
         }
-        crc.update(seg);
+        crc.update(payload);
     }
 }
 
@@ -613,12 +600,18 @@ fn check_crc<R: Read + Seek>(
 /// Length of the `IHDR` payload. Source: ISO 15948 §11.2.2.
 const IHDR_BYTES: u32 = 13;
 
-/// The `IHDR` fields the validator checks. Source: ISO 15948 §11.2.2.
+/// Colour types. Source: ISO 15948 §11.2.2.
+const GRAYSCALE: u8 = 0;
+const RGB: u8 = 2;
+const PALETTE: u8 = 3;
+const GRAYSCALE_ALPHA: u8 = 4;
+const RGBA: u8 = 6;
+
+/// What the validator needs of an `IHDR`. Source: ISO 15948 §11.2.2.
 struct Ihdr {
     width: u32,
     height: u32,
-    bit_depth: u8,
-    color_type: u8,
+    bits_per_pixel: u64,
 }
 
 impl Ihdr {
@@ -627,44 +620,31 @@ impl Ihdr {
         let [bit_depth, color_type, compression, filter, interlace] = rest;
         let width = u32::from_be_bytes([w0, w1, w2, w3]);
         let height = u32::from_be_bytes([h0, h1, h2, h3]);
-
-        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
-            return None;
-        }
-        // Legal bit-depth/colour-type combinations. Source: ISO 15948 §11.2.2.
-        let depth_ok = match color_type {
-            0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
-            2 | 4 | 6 => matches!(bit_depth, 8 | 16),
-            3 => matches!(bit_depth, 1 | 2 | 4 | 8),
-            _ => false,
+        let (samples_per_pixel, bit_depths): (u64, &[u8]) = match color_type {
+            GRAYSCALE => (1, &[1, 2, 4, 8, 16]),
+            PALETTE => (1, &[1, 2, 4, 8]),
+            GRAYSCALE_ALPHA => (2, &[8, 16]),
+            RGB => (3, &[8, 16]),
+            RGBA => (4, &[8, 16]),
+            _ => return None,
         };
-        if !depth_ok || compression != 0 || filter != 0 || interlace > 1 {
-            return None;
-        }
-        Some(Self {
+        let is_legal = (1..=MAX_DIMENSION).contains(&width)
+            && (1..=MAX_DIMENSION).contains(&height)
+            && bit_depths.contains(&bit_depth)
+            && (compression, filter) == (0, 0)
+            && interlace <= 1;
+        is_legal.then_some(Self {
             width,
             height,
-            bit_depth,
-            color_type,
+            bits_per_pixel: samples_per_pixel * u64::from(bit_depth),
         })
-    }
-
-    /// Samples per pixel for the colour type. Source: ISO 15948 §6.1.
-    fn channels(&self) -> u64 {
-        match self.color_type {
-            2 => 3,
-            4 => 2,
-            6 => 4,
-            _ => 1,
-        }
     }
 
     /// Most bytes that its data is inflated to. Per row there is one filter byte,
     /// and the bits of the pixels rounded up to bytes. Twice that covers the filter
     /// bytes that Adam7 adds.
     fn max_inflated_bytes(&self) -> u64 {
-        let row_bits = u64::from(self.width) * self.channels() * u64::from(self.bit_depth);
-        let image_bytes = u64::from(self.height) * (row_bits.div_ceil(8) + 1);
-        (2 * image_bytes).min(MAX_INFLATED_BYTES)
+        let row_bytes = 1 + (u64::from(self.width) * self.bits_per_pixel).div_ceil(8);
+        (2 * u64::from(self.height) * row_bytes).min(MAX_INFLATED_BYTES)
     }
 }
