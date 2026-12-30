@@ -146,13 +146,11 @@ fn part_in<'a>(
     extents: &[ByteRange],
     range: Range<usize>,
 ) -> Option<MediumBytes<'a>> {
-    let before = usize::try_from(total_len(extents.get(..range.start)?)).ok()?;
-    let own = extents.get(range)?;
-    let len = usize::try_from(total_len(own)).ok()?;
-    Some(MediumBytes {
-        start: own.first()?.start.get(),
-        bytes: data.get(before..before.checked_add(len)?)?,
-    })
+    let start = extents.get(range.start)?.start.get();
+    let before = usize::try_from(total_len(&extents[..range.start])).ok()?;
+    let len = usize::try_from(total_len(extents.get(range)?)).ok()?;
+    let bytes = data.get(before..before.checked_add(len)?)?;
+    Some(MediumBytes { start, bytes })
 }
 
 /// A file with the parts of a photograph that are in it so far.
