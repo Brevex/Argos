@@ -29,8 +29,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    Files, FsKind, KnownFile, Layout, MAX_FILES, MAX_HELD, Paths, Pieces, SECTOR, Volume, append,
-    array, each_once, is_picture, keep, read_at, u16_le, u32_le, u64_le, utf16le_name,
+    ExtentBuilder, Files, FsKind, KnownFile, Layout, MAX_FILES_PER_VOLUME, MAX_ITEMS_IN_MEMORY,
+    PathInterner, SECTOR, Volume, append_zero_filled, array, is_media_name, keep_newest,
+    read_exact_at, u16_le, u32_le, u64_le, utf16le_name, valid_prefix,
 };
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, debug_redacting, unix_seconds,
@@ -204,7 +205,7 @@ impl Ntfs {
     /// (`A-CONFIDENCE-HONEST`).
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut sector = Vec::new();
-        if !read_at(src, anchor.get(), SECTOR, &mut sector) {
+        if !read_exact_at(src, anchor.get(), SECTOR, &mut sector) {
             return None;
         }
         let first = Self::from_boot_sector(&sector, anchor)?;
@@ -248,7 +249,7 @@ impl Ntfs {
                 continue;
             }
             for table in first.tables {
-                let layout = Layout::of_cluster(table, first.layout.cluster_bytes, at);
+                let layout = Layout::with_cluster_at(table, first.layout.cluster_bytes, at);
                 let Some(layout) = layout.filter(|_| left > 0) else {
                     continue;
                 };
@@ -281,7 +282,7 @@ impl Ntfs {
     /// volume when they lie at `at`. Where it begins is not among that.
     fn from_first_records<R: Read + Seek>(src: &mut R, at: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
-        append(src, at.get(), 2 * MAX_RECORD_BYTES, &mut raw);
+        append_zero_filled(src, at.get(), 2 * MAX_RECORD_BYTES, &mut raw);
         let record_bytes = record_len(&raw)?;
         let mut records = raw
             .chunks_mut(record_bytes)
@@ -325,10 +326,10 @@ impl Ntfs {
     /// The place stays empty when neither says it. What the volume is laid out
     /// like is known all the same, and orphaned records can be resolved.
     fn with_table<R: Read + Seek>(mut self, src: &mut R) -> Option<Self> {
-        let first = self.layout.cluster_at(self.tables[0])?;
+        let first = self.layout.offset_of(self.tables[0])?;
         let mut is_there = false;
         for table in self.tables {
-            let Some(at) = self.layout.cluster_at(table) else {
+            let Some(at) = self.layout.offset_of(table) else {
                 continue;
             };
             let Some(mut mft) = self.read_record(src, at.get(), CONTENT) else {
@@ -347,7 +348,7 @@ impl Ntfs {
                 self.mft = mft.extents(self.layout);
             }
             if self.mft.first().is_some_and(|extent| extent.start == first) {
-                self.mft = each_once(src, mem::take(&mut self.mft));
+                self.mft = valid_prefix(src, mem::take(&mut self.mft));
                 return Some(self);
             }
             self.mft.clear();
@@ -427,7 +428,7 @@ impl Ntfs {
         // The mirror has the first four, in whole clusters.
         let cluster_bytes = self.layout.cluster_bytes;
         let mirrored = (4 * self.record_bytes as u64).next_multiple_of(cluster_bytes);
-        let mirror = self.layout.cluster_at(self.tables[1]);
+        let mirror = self.layout.offset_of(self.tables[1]);
         let mirror = mirror.map(|at| ByteRange::new(at, mirrored));
         self.mft.iter().copied().chain(mirror)
     }
@@ -446,7 +447,7 @@ impl Ntfs {
     /// The record at `at`, with the stream called `stream` as its content.
     fn read_record<R: Read + Seek>(&self, src: &mut R, at: u64, stream: &str) -> Option<Record> {
         let mut raw = Vec::new();
-        if !read_at(src, at, self.record_bytes, &mut raw) {
+        if !read_exact_at(src, at, self.record_bytes, &mut raw) {
             return None;
         }
         Record::parse(&mut raw, at, stream)
@@ -491,7 +492,7 @@ impl Ntfs {
         let mut made = Vec::new();
         self.each_file(src, CONTENT, |number, mut record| {
             if let Ok(number) = usize::try_from(number)
-                && number < MAX_HELD
+                && number < MAX_ITEMS_IN_MEMORY
             {
                 made.resize(number, None);
                 made.push(record.timestamps.created);
@@ -514,7 +515,7 @@ impl Ntfs {
             } else if record.is_folder {
                 let reference = Reference::new(number, record.sequence);
                 own.extend(record.into_folder().map(|folder| (reference, folder)));
-                return own.len() < MAX_HELD;
+                return own.len() < MAX_ITEMS_IN_MEMORY;
             } else if !record.is_of_a_file() {
                 return true;
             }
@@ -537,10 +538,10 @@ impl Ntfs {
                     }
                 }
                 deleted.push((file, within));
-            } else if number >= FIRST_FILE && existing.len() < MAX_FILES {
+            } else if number >= FIRST_FILE && existing.len() < MAX_FILES_PER_VOLUME {
                 existing.push((record.into_file(extents), within));
             }
-            deleted.len() < MAX_FILES
+            deleted.len() < MAX_FILES_PER_VOLUME
         });
         self.made = made;
 
@@ -613,7 +614,7 @@ impl Ntfs {
             }
             !is_journal
         });
-        let journal = each_once(src, journal);
+        let journal = valid_prefix(src, journal);
         usn_deletions(&read_tail(src, &journal))
     }
 }
@@ -647,7 +648,7 @@ fn read_tail<R: Read + Seek>(src: &mut R, extents: &[ByteRange]) -> Vec<u8> {
     for extent in extents {
         let from = skip.min(extent.len);
         skip -= from;
-        append(src, extent.start.get() + from, extent.len - from, &mut tail);
+        append_zero_filled(src, extent.start.get() + from, extent.len - from, &mut tail);
     }
     tail
 }
@@ -671,7 +672,7 @@ fn each_record<R: Read + Seek>(
             let len = (extent.len - from).min(PIECE_BYTES as u64);
             let mut at = extent.start.get() + from;
             buf.clear();
-            append(src, at, len, &mut buf);
+            append_zero_filled(src, at, len, &mut buf);
             let mut rest = buf.as_mut_slice();
             while !rest.is_empty() {
                 let len = record_bytes.or_else(|| record_len(rest)).unwrap_or(SECTOR);
@@ -752,7 +753,7 @@ impl Orphan {
     #[must_use]
     pub fn layout_from(&self, at: ByteOffset) -> Option<Layout> {
         let cluster = self.record.first_cluster()?;
-        let layout = Layout::of_cluster(cluster, self.record.cluster_bytes()?, at);
+        let layout = Layout::with_cluster_at(cluster, self.record.cluster_bytes()?, at);
         layout.filter(|layout| layout.start.get() <= self.record.position)
     }
 
@@ -836,7 +837,7 @@ pub fn orphans<R: Read + Seek>(
             let at = piece.wrapping_add(before(part));
             let mut raw = Vec::new();
             let goes_on = parts_left > 0
-                && read_at(src, at, record_bytes, &mut raw)
+                && read_exact_at(src, at, record_bytes, &mut raw)
                 && Record::parse(&mut raw, at, CONTENT)
                     .is_some_and(|other| other.number == part && record.absorb(other, own));
             if !goes_on {
@@ -1019,7 +1020,7 @@ impl Stream {
             let len = run.clusters.saturating_mul(layout.cluster_bytes);
             let len = len.min(end.saturating_sub(at));
             if len > 0
-                && let Some(start) = run.lcn.and_then(|lcn| layout.cluster_at(lcn))
+                && let Some(start) = run.lcn.and_then(|lcn| layout.offset_of(lcn))
             {
                 pieces.push((at, ByteRange::new(start, len)));
             }
@@ -1186,7 +1187,7 @@ impl Record {
     /// Whether the name is that of a picture or a film.
     fn is_picture(&self) -> bool {
         let name = self.name.as_ref();
-        name.is_some_and(|name| is_picture(&name.name))
+        name.is_some_and(|name| is_media_name(&name.name))
     }
 
     /// Whether `deletion` is that of the file it describes: nothing changed the
@@ -1210,7 +1211,7 @@ impl Record {
             Content::None => Vec::new(),
             Content::Resident(pieces) => pieces.clone(),
             Content::Clusters(stream) => {
-                let mut content = Pieces::of(stream.size);
+                let mut content = ExtentBuilder::new(stream.size);
                 for (at, piece) in stream.pieces(layout, stream.readable(layout)) {
                     content.push(at, piece);
                 }
@@ -1252,7 +1253,7 @@ impl Record {
 /// Where the bytes `held` of the record at `position` lie on the medium: the
 /// last two of each of its sectors are in its update sequence, at `sequence_at`.
 fn held_in_record(position: u64, sequence_at: usize, held: Range<usize>) -> Vec<ByteRange> {
-    let mut content = Pieces::of(held.len() as u64);
+    let mut content = ExtentBuilder::new(held.len() as u64);
     let mut at = held.start;
     while at < held.end {
         let (sector, within) = (at / SECTOR, at % SECTOR);
@@ -1346,7 +1347,7 @@ pub struct Folders<'a> {
     /// Those whose entry has lost the number, by when they were made and last
     /// written, and their size.
     unnumbered: BTreeMap<(SystemTime, Option<SystemTime>, u64), Listed<'a>>,
-    paths: Paths,
+    paths: PathInterner,
 }
 
 /// A file that an index lists.
@@ -1488,7 +1489,7 @@ impl<'a> Folders<'a> {
     fn extend(&mut self, folders: impl IntoIterator<Item = (Reference, Folder)>) {
         for (reference, folder) in folders {
             let Within { since, until, .. } = folder.within;
-            keep(&mut self.known, (reference, since), until, folder);
+            keep_newest(&mut self.known, (reference, since), until, folder);
         }
     }
 
@@ -1516,7 +1517,7 @@ impl<'a> Folders<'a> {
             let first = there.next()?;
             there.all(|other| is_same(first, other)).then_some(first)
         };
-        self.paths.of(&within, |within| {
+        self.paths.resolve(&within, |within| {
             if within.folder.number() == ROOT_RECORD {
                 return Some(("", *within));
             }

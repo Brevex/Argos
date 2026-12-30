@@ -27,7 +27,7 @@ use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
 use crate::fs::ntfs::{Folders, Ntfs};
-use crate::fs::{self, Anchor, Files, FsKind, KnownFile, Origin, Sweep, Volume};
+use crate::fs::{self, Files, FsKind, FsStructures, KnownFile, Origin, Volume, VolumeHeader};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
 
@@ -58,7 +58,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         };
         let images = Images::new(&starts, &goes_on);
         let mut claims = Claims::new(images, &mut self.inventory);
-        let mut folders = Folders::from_entries(&sweep.ntfs_entries);
+        let mut folders = Folders::from_entries(&sweep.ntfs_index_entries);
         let coverage = &mut self.report.coverage;
         for located in &mut volumes {
             if !goes_on() {
@@ -161,7 +161,11 @@ pub(super) enum Reader {
 impl Reader {
     /// The volume an anchor belongs to, if there is one. `sweep` is what else the
     /// medium has.
-    fn locate<V: Read + Seek>(view: &mut V, anchor: Anchor, sweep: &Sweep) -> Option<Self> {
+    fn locate<V: Read + Seek>(
+        view: &mut V,
+        anchor: VolumeHeader,
+        sweep: &FsStructures,
+    ) -> Option<Self> {
         match anchor.kind {
             FsKind::Ntfs => Ntfs::locate(view, anchor.at).map(Self::Ntfs),
             FsKind::Ext4 => Ext4::locate(view, anchor.at).map(Self::Ext4),
@@ -215,7 +219,7 @@ impl Located {
     /// writes over.
     fn has_first_anchor(&self) -> bool {
         let Volume { kind, range, .. } = self.volume;
-        self.anchor.is_some() && self.anchor == range.start.checked_add(kind.anchor_offset())
+        self.anchor.is_some() && self.anchor == range.start.checked_add(kind.header_offset())
     }
 
     /// What the metadata of the volume still says about its files.
@@ -229,7 +233,7 @@ impl Located {
     fn recover_deleted<V: Read + Seek>(
         &mut self,
         view: &mut V,
-        sweep: &Sweep,
+        sweep: &FsStructures,
         starts: &[ByteOffset],
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
         folders: &mut Folders<'_>,
@@ -290,7 +294,7 @@ fn all_btrfs(volumes: &[Located]) -> impl Iterator<Item = &Btrfs> {
 /// A size is the volume's own claim, and none reaches past `medium_len`.
 fn confirm_volumes<V: Read + Seek>(
     view: &mut V,
-    sweep: &Sweep,
+    sweep: &FsStructures,
     medium_len: u64,
     range: ByteRange,
 ) -> Vec<Located> {
@@ -298,9 +302,9 @@ fn confirm_volumes<V: Read + Seek>(
     let mut places = fs::partitions(view, medium_len);
     places.retain(|place| swept.overlaps(*place));
     let first = places.iter();
-    let first = first.flat_map(|place| fs::first_anchors(view, place.start));
-    let mut anchors: Vec<Anchor> = first.collect();
-    anchors.extend(&sweep.anchors);
+    let first = first.flat_map(|place| fs::primary_headers(view, place.start));
+    let mut anchors: Vec<VolumeHeader> = first.collect();
+    anchors.extend(&sweep.headers);
     anchors.sort_unstable();
     anchors.dedup();
     let mut volumes: Vec<Located> = anchors
@@ -400,7 +404,7 @@ impl<'a> Claims<'a> {
         &mut self,
         view: &mut V,
         located: &mut Located,
-        sweep: &Sweep,
+        sweep: &FsStructures,
         folders: &mut Folders<'_>,
         journaled: &mut u64,
     ) {

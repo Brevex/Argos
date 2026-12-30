@@ -30,9 +30,11 @@ use argos_engine::fixture::volumes::{
 use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
-use argos_engine::fs::fat::{self, Clue, Fat};
+use argos_engine::fs::fat::{self, Fat, LayoutClue};
 use argos_engine::fs::ntfs::{self, Folders, Ntfs, Orphan, Reference};
-use argos_engine::fs::{self, Anchor, Files, FsKind, KnownFile, Layout, Origin, Sweep, Volume};
+use argos_engine::fs::{
+    self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
+};
 
 /// The extents a recovered file must claim, given its plan.
 fn expect_extents(file: &FilePlan) -> Vec<ByteRange> {
@@ -80,7 +82,7 @@ fn ext4_files(image: &[u8], origin: Origin) -> Files {
 
 fn apfs_files(image: &[u8]) -> Files {
     let found = residue(image);
-    let mut anchors = found.anchors.iter();
+    let mut anchors = found.headers.iter();
     let anchor = anchors.find(|anchor| anchor.kind == FsKind::Apfs);
     let mut src = Cursor::new(image);
     let fs = anchor.and_then(|anchor| Apfs::locate(&mut src, anchor.at));
@@ -189,8 +191,8 @@ fn undivided(image: &[u8]) -> [ByteRange; 1] {
 }
 
 /// What a sweep of `image` finds, read as one window.
-fn residue(image: &[u8]) -> Sweep {
-    let mut found = Sweep::default();
+fn residue(image: &[u8]) -> FsStructures {
+    let mut found = FsStructures::default();
     let whole = fs::scan_window(image, ByteOffset::new(0), &mut found);
     assert!(whole, "the sweep must reach the end of the image");
     found.normalize();
@@ -1344,7 +1346,7 @@ fn a_sweep_keeps_the_folders_and_the_pictures_that_an_index_names() {
         (33, file("jpg")),
         (34, file("party.avi")),
     ];
-    let found = residue(&ntfs_indx(&entries, &[])).ntfs_entries;
+    let found = residue(&ntfs_indx(&entries, &[])).ntfs_index_entries;
     let names = found.iter().map(|entry| entry.name.name.as_str());
     let expected = ["beach.JPG", "Pictures.old", "party.avi"];
     assert_eq!(names.collect::<Vec<_>>(), expected);
@@ -3135,7 +3137,7 @@ fn a_fat_folder_says_which_clusters_its_files_are_in() {
         let sectors = ByteRange::new(folder, FAT_CLUSTER as u64);
 
         let mut listed = Vec::new();
-        let clues = fat::clues(&mut Cursor::new(&image), sectors, &mut listed);
+        let clues = fat::layout_clues(&mut Cursor::new(&image), sectors, &mut listed);
 
         let pictures = [&kept, &gone, &reserved].map(|file| {
             let size = file.plan.content.len() as u64;
@@ -3161,7 +3163,7 @@ fn a_fat_folder_says_which_clusters_its_files_are_in() {
                 vec![(None, folder.get()), of(&kept), of(&reserved)],
             ),
         };
-        let said = |clue: &Clue| (clue.kind, clue.folder, clue.size);
+        let said = |clue: &LayoutClue| (clue.kind, clue.folder, clue.size);
         let of_size = |size: Option<usize>| (kind, folder, size.map(|size| size as u64));
         assert_eq!(
             clues.iter().map(said).collect::<Vec<_>>(),
@@ -3172,7 +3174,7 @@ fn a_fat_folder_says_which_clusters_its_files_are_in() {
         );
         let layout = fat_volume(&image).volume().layout();
         for (clue, (_, at)) in clues.iter().zip(expected) {
-            let layouts: Vec<Layout> = clue.layouts(ByteOffset::new(at)).collect();
+            let layouts: Vec<Layout> = clue.candidate_layouts(ByteOffset::new(at)).collect();
             assert!(layouts.contains(&layout), "{kind:?} {clue:?}");
             assert!(layouts.iter().all(|layout| layout.start <= folder));
             // With clusters so small that the first lies behind the folder, the
@@ -3198,7 +3200,7 @@ fn a_fat_folder_lists_a_name_that_two_sectors_have() {
         let sectors = ByteRange::new(folder, FAT_CLUSTER as u64);
 
         let mut listed = Vec::new();
-        fat::clues(&mut Cursor::new(card.into_bytes()), sectors, &mut listed);
+        fat::layout_clues(&mut Cursor::new(card.into_bytes()), sectors, &mut listed);
 
         let names: Vec<_> = listed.iter().map(|file| file.name.as_deref()).collect();
         assert_eq!(names, [Some(name); 4], "{kind:?}");
@@ -4980,7 +4982,7 @@ fn an_apfs_superblock_that_does_not_add_up_locates_no_container() {
         assert_eq!(container, None, "{value:#x} at {at}");
         assert!(
             residue(&image)
-                .anchors
+                .headers
                 .iter()
                 .all(|anchor| anchor.at != start)
         );
@@ -5672,7 +5674,7 @@ fn a_btrfs_superblock_that_is_not_all_there_locates_no_volume() {
     flipped[BTRFS_SUPERBLOCK_AT + 100] ^= 0xFF;
     let volume = Btrfs::locate(&mut Cursor::new(&flipped), BTRFS_ANCHOR, &[]);
     assert_eq!(volume, None);
-    assert_eq!(residue(&flipped).anchors, []);
+    assert_eq!(residue(&flipped).headers, []);
 }
 
 #[test]
@@ -5834,7 +5836,7 @@ fn a_btrfs_volume_without_a_superblock_is_put_together_from_its_tree_blocks() {
     let devices = volume.blocks()[3];
     let mut image = [vec![0; AT], volume.into_bytes(), vec![0; SECTOR]].concat();
     image[AT + BTRFS_SUPERBLOCK_AT..][..BTRFS_SECTOR].fill(0);
-    assert_eq!(residue(&image).anchors, []);
+    assert_eq!(residue(&image).headers, []);
     let start = ByteOffset::new(AT as u64);
     let place = |index| {
         let place = btrfs_place(index);
@@ -6390,8 +6392,10 @@ fn a_volume_is_still_found_under_a_later_format() {
 
         let now = [(ByteOffset::new(0), FsKind::Ntfs)].into_iter();
         let expected = now.chain(anchors.iter().map(|at| (*at, kind)));
-        let expected: Vec<_> = expected.map(|(at, kind)| Anchor { at, kind }).collect();
-        assert_eq!(residue(&image).anchors, expected);
+        let expected: Vec<_> = expected
+            .map(|(at, kind)| VolumeHeader { at, kind })
+            .collect();
+        assert_eq!(residue(&image).headers, expected);
         let found = recover(&image);
         assert_eq!(found.len(), 1, "{kind:?}");
         assert_recovers_the_planted_bytes(&image, &file, &found[0].extents);
@@ -6433,18 +6437,18 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     let image = image.into_bytes();
 
     let step = WINDOW - fs::WINDOW_OVERLAP_BYTES;
-    let windows: Vec<Sweep> = (0..image.len())
+    let windows: Vec<FsStructures> = (0..image.len())
         .step_by(step)
         .map(|at| {
             let window = &image[at..image.len().min(at + WINDOW)];
-            let mut found = Sweep::default();
+            let mut found = FsStructures::default();
             let start = ByteOffset::new(at as u64);
             assert!(fs::scan_window(window, start, &mut found));
             found
         })
         .collect();
-    let joined = |windows: Vec<Sweep>| {
-        let mut sweep = Sweep::default();
+    let joined = |windows: Vec<FsStructures>| {
+        let mut sweep = FsStructures::default();
         for window in windows {
             sweep.merge(window);
         }
@@ -6454,7 +6458,7 @@ fn windows_scanned_in_any_order_give_one_sweep() {
 
     let whole = residue(&image);
     assert!(
-        whole.ntfs_entries.len() > 4,
+        whole.ntfs_index_entries.len() > 4,
         "the case needs several buffers"
     );
     assert_eq!(whole.fat_folders.len(), 1, "it lies in two windows");
@@ -6463,13 +6467,13 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     assert_eq!(joined(windows.into_iter().rev().collect()), whole);
 }
 
-/// How long the lists of a sweep are, in the order [`Sweep`] has them.
-fn lengths(sweep: &Sweep) -> [usize; 7] {
+/// How long the lists of a sweep are, in the order [`FsStructures`] has them.
+fn lengths(sweep: &FsStructures) -> [usize; 7] {
     [
-        sweep.anchors.len(),
+        sweep.headers.len(),
         sweep.ntfs_records.len(),
         sweep.ntfs_tables.len(),
-        sweep.ntfs_entries.len(),
+        sweep.ntfs_index_entries.len(),
         sweep.fat_folders.len(),
         sweep.apfs_objects.len(),
         sweep.btrfs_blocks.len(),
@@ -6518,9 +6522,9 @@ fn a_list_of_the_sweep_that_is_full_ends_no_other() {
 
     for (full, bytes) in kinds.iter().enumerate() {
         let window = bytes.repeat(WINDOW / bytes.len());
-        let mut found = Sweep::default();
+        let mut found = FsStructures::default();
         let mut at = 0;
-        let mut scan = |window: &[u8], found: &mut Sweep| {
+        let mut scan = |window: &[u8], found: &mut FsStructures| {
             at += 2 * WINDOW as u64;
             assert!(at < 1 << 36, "there is no end to list {full}");
             fs::scan_window(window, ByteOffset::new(at), found)
@@ -6575,7 +6579,7 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
     let anchors = |medium: &[u8]| {
         // A window goes on behind that.
         let window = [medium, &[0; fs::WINDOW_OVERLAP_BYTES]].concat();
-        residue(&window).anchors.len()
+        residue(&window).headers.len()
     };
 
     for (what, other) in &others {
@@ -6592,7 +6596,7 @@ fn a_copy_of_a_superblock_in_a_journal_is_no_anchor() {
     assert_eq!(anchors(&own), 1);
     assert_eq!(anchors(&large(&descriptors)), 1);
     let cut = residue(&own[..2 * EXT4_BLOCK]);
-    assert_eq!(cut.anchors, [], "the next window has all of it");
+    assert_eq!(cut.headers, [], "the next window has all of it");
     // No window has the descriptors of one in larger blocks.
     let larger = [&[0; 1024], superblock_of(1).as_slice()].concat();
     assert_eq!(anchors(&larger), 1);
@@ -6613,7 +6617,7 @@ fn what_no_file_system_wrote_leaves_no_residue() {
         .map(|i| u8::try_from((i * 37 + 11) % 251).unwrap_or(0))
         .collect();
     for region in [zeros, ones, patterned] {
-        assert_eq!(residue(&region), Sweep::default(), "{}", region[0]);
+        assert_eq!(residue(&region), FsStructures::default(), "{}", region[0]);
     }
 }
 

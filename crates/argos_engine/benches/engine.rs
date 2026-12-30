@@ -17,7 +17,7 @@ use argos_engine::carve::{self, Detector, Scratch};
 use argos_engine::finding::{ByteOffset, Format, Spans};
 use argos_engine::fixture::Collector;
 use argos_engine::fixture::images::{Camera, Disk, Slice, noisy_png, photo_jpeg, sample};
-use argos_engine::fs::{self, Sweep};
+use argos_engine::fs::{self, FsStructures};
 use argos_engine::{Discard, Medium, ScanConfig, ScanSession, triage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
@@ -80,7 +80,7 @@ fn surface_passes(c: &mut Criterion) {
 
     group.bench_function("file system detection", |b| {
         b.iter(|| {
-            let mut found = Sweep::default();
+            let mut found = FsStructures::default();
             fs::scan_window(&surface, ByteOffset::new(0), &mut found);
             found
         });

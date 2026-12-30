@@ -23,9 +23,9 @@ use super::filesystem::{Claims, Fate, Images, Located, Reader, all_ntfs, settle}
 use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
-use crate::fs::fat::{self, Clue, Fat};
+use crate::fs::fat::{self, Fat, LayoutClue};
 use crate::fs::ntfs::{self, Census, Folders, Orphan};
-use crate::fs::{FsKind, KnownFile, Layout, Sweep, Volume};
+use crate::fs::{FsKind, FsStructures, KnownFile, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
 
 /// Most orphaned records that are held, or things that FAT folders say, and most
@@ -100,7 +100,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 
     /// What the FAT folders that the `sweep` found say of the clusters of their
     /// volumes, and the pictures that they list.
-    fn fat_folders(&mut self, sweep: &Sweep) -> (Vec<Clue>, Vec<KnownFile>) {
+    fn fat_folders(&mut self, sweep: &FsStructures) -> (Vec<LayoutClue>, Vec<KnownFile>) {
         let view = &mut self.views[0];
         let (mut clues, mut listed) = (Vec::new(), Vec::new());
         for &region in &sweep.fat_folders {
@@ -112,7 +112,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             for free in self.in_use.gaps_in(region) {
                 let len = free.end - free.start;
                 let free = ByteRange::new(ByteOffset::new(free.start), len);
-                clues.extend(fat::clues(view, free, &mut listed));
+                clues.extend(fat::layout_clues(view, free, &mut listed));
             }
         }
         (clues, listed)
@@ -123,7 +123,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
     /// file begins. `images` says where those of each length are.
     fn fat_volumes(
         &mut self,
-        clues: &[Clue],
+        clues: &[LayoutClue],
         images: &HashMap<u64, Vec<ByteOffset>>,
     ) -> Vec<Located> {
         let view = &mut self.views[0];
@@ -139,7 +139,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
                     Some(size) => places_of(images, size),
                 };
                 votes.extend(places.iter().flat_map(|&at| {
-                    clue.layouts(at).map(move |layout| Vote {
+                    clue.candidate_layouts(at).map(move |layout| Vote {
                         layout,
                         at,
                         witness,
@@ -312,7 +312,7 @@ impl<'a> Orphans<'a> {
     /// that were in one of `volumes`. What they say of folders joins `folders`.
     pub(super) fn read<V: Read + Seek>(
         view: &mut V,
-        sweep: &Sweep,
+        sweep: &FsStructures,
         volumes: &[Located],
         mut folders: Folders<'a>,
         claims: &mut Claims<'_>,

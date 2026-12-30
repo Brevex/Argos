@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use crate::finding::{
     Capture, Finding, Format, LostFile, Timestamps, days_since_epoch, unix_seconds,
 };
-use crate::fs::{KnownFile, is_picture};
+use crate::fs::{KnownFile, is_media_name};
 
 /// Most files that are noted, and most of those that are there today
 /// (`A-BOUNDED-ALLOC`). A disk that was in use for years has had fewer pictures.
@@ -194,7 +194,7 @@ fn calendar_seconds(text: &str) -> Option<i64> {
 /// The name and the key of `file`, when it is a picture or a film with any
 /// content.
 fn picture(file: &KnownFile) -> Option<(&str, Key)> {
-    let name = file.name.as_deref().filter(|name| is_picture(name))?;
+    let name = file.name.as_deref().filter(|name| is_media_name(name))?;
     (file.size > 0).then(|| (name, key(name, file.size)))
 }
 

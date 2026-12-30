@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
-    Pieces, Volume, array, keep, read_at, read_pieces, u16_le, u32_le, u64_le, unix_time,
+    ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
+    MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume, array,
+    for_each_chunk, keep_newest, read_exact_at, u16_le, u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, push_coalescing};
 
@@ -265,7 +266,7 @@ impl SuperBlock {
         let is_same = |other: &Self| other.identity == self.identity;
         let ring = start.saturating_add(self.ring.saturating_mul(BLOCK_BYTES));
         let ring_bytes = u64::from(self.ring_blocks) * BLOCK_BYTES;
-        read_pieces(src, &[ring], ring_bytes, BLOCK, |skip, piece| {
+        for_each_chunk(src, &[ring], ring_bytes, BLOCK, |skip, piece| {
             let first = self.ring.saturating_add(skip / BLOCK_BYTES);
             for (block, raw) in (first..).zip(piece.as_chunks::<BLOCK>().0) {
                 let other = Self::parse(raw).filter(|other| other.place == block);
@@ -274,7 +275,7 @@ impl SuperBlock {
             true
         });
         let mut raw = Vec::new();
-        if read_at(src, start, BLOCK, &mut raw) {
+        if read_exact_at(src, start, BLOCK, &mut raw) {
             found.extend(Self::parse(&raw).filter(is_same));
         }
         found
@@ -329,7 +330,7 @@ impl Apfs {
     /// the container begins where more of the others are in their place.
     pub fn locate<R: Read + Seek>(src: &mut R, anchor: ByteOffset) -> Option<Self> {
         let mut raw = Vec::new();
-        if !read_at(src, anchor.get(), BLOCK, &mut raw) {
+        if !read_exact_at(src, anchor.get(), BLOCK, &mut raw) {
             return None;
         }
         let head = SuperBlock::parse(&raw)?;
@@ -368,7 +369,7 @@ impl Apfs {
         let mut stated = 0_u64;
         for place in objects.iter().filter(|place| !others.overlaps(**place)) {
             let from = place.start.get();
-            read_pieces(src, &[from], place.len, BLOCK, |skip, piece| {
+            for_each_chunk(src, &[from], place.len, BLOCK, |skip, piece| {
                 for (at, raw) in (from + skip..)
                     .step_by(BLOCK)
                     .zip(piece.as_chunks::<BLOCK>().0)
@@ -421,8 +422,8 @@ impl Apfs {
         raw: &'a mut Vec<u8>,
     ) -> Option<Object<'a>> {
         let place = self.place(block, BLOCK_BYTES)?;
-        let is_new = seen.len() < MAX_FOLLOWED && seen.insert(block);
-        if !is_new || !read_at(src, place.start.get(), BLOCK, raw) {
+        let is_new = seen.len() < MAX_NODES_VISITED && seen.insert(block);
+        if !is_new || !read_exact_at(src, place.start.get(), BLOCK, raw) {
             return None;
         }
         Object::parse(raw)
@@ -461,7 +462,7 @@ impl Apfs {
             for (key, value) in node.records() {
                 if !is_leaf {
                     waiting.extend(u64_le(value, 0));
-                } else if nodes.len() < MAX_HELD
+                } else if nodes.len() < MAX_ITEMS_IN_MEMORY
                     && let (Some(number), Some(transaction)) = (u64_le(key, 0), u64_le(key, 8))
                     && let Some(block) = u64_le(value, 8)
                 {
@@ -472,7 +473,7 @@ impl Apfs {
                     });
                 }
             }
-            waiting.truncate(MAX_WAITING);
+            waiting.truncate(MAX_NODES_QUEUED);
         }
         nodes.sort_unstable_by_key(|node| (node.number, node.transaction));
         is_there.then_some(nodes)
@@ -513,7 +514,7 @@ impl Apfs {
                 let is_todays = todays.remove(&volume.number);
                 nodes.roots.extend(is_todays.then_some(root));
                 for node in held {
-                    if nodes.known.len() < MAX_HELD {
+                    if nodes.known.len() < MAX_ITEMS_IN_MEMORY {
                         nodes.known.insert(node, false);
                         if is_todays {
                             nodes.todays.insert(node.number, node);
@@ -522,7 +523,7 @@ impl Apfs {
                 }
             }
         }
-        let is_all = seen.len() < MAX_FOLLOWED && nodes.known.len() < MAX_HELD;
+        let is_all = seen.len() < MAX_NODES_VISITED && nodes.known.len() < MAX_ITEMS_IN_MEMORY;
         is_all.then_some(nodes)
     }
 
@@ -544,7 +545,7 @@ impl Apfs {
             if !skip.is_multiple_of(BLOCK_BYTES) {
                 continue;
             }
-            read_pieces(src, &[from], len, BLOCK, |at, piece| {
+            for_each_chunk(src, &[from], len, BLOCK, |at, piece| {
                 let first = (from - start + at) / BLOCK_BYTES;
                 for (block, raw) in (first..).zip(piece.as_chunks::<BLOCK>().0) {
                     if let Some(object) = Object::parse(raw) {
@@ -592,7 +593,7 @@ impl Apfs {
                 // it open.
                 let (named, unnamed): (Vec<_>, Vec<_>) =
                     object.inodes().partition(|inode| inode.links > 0);
-                if existing.files.len() < MAX_HELD {
+                if existing.files.len() < MAX_ITEMS_IN_MEMORY {
                     let files = named.iter().map(|inode| (inode.number, inode.made));
                     existing.files.extend(files);
                 }
@@ -628,7 +629,7 @@ impl Apfs {
             mut in_use,
             leaves,
         } = self.existing(src, &mut nodes, &mut folders);
-        if files.len() >= MAX_HELD {
+        if files.len() >= MAX_ITEMS_IN_MEMORY {
             return Files::default();
         }
         let mut former = Vec::new();
@@ -641,7 +642,7 @@ impl Apfs {
                 }
             } else if object.is_leaf_of(MAP)
                 && node.number != node.block
-                && elsewhere.len() < MAX_HELD
+                && elsewhere.len() < MAX_ITEMS_IN_MEMORY
             {
                 // A map of a container that begins elsewhere: a former one, or
                 // one in a file that is the image of a disk.
@@ -795,7 +796,7 @@ impl Extent {
 #[derive(Default)]
 struct Folders {
     known: BTreeMap<(u64, u64), (u64, (String, u64))>,
-    paths: Paths,
+    paths: PathInterner,
 }
 
 impl Folders {
@@ -805,7 +806,7 @@ impl Folders {
             if let Some(name) = inode.name {
                 let folder = (inode.number, inode.made);
                 let named = (name.to_owned(), inode.within);
-                keep(&mut self.known, folder, leaf.transaction, named);
+                keep_newest(&mut self.known, folder, leaf.transaction, named);
             }
         }
     }
@@ -813,7 +814,7 @@ impl Folders {
     /// The path of the folder that has this number.
     fn path(&mut self, number: u64) -> Option<Arc<str>> {
         let known = &self.known;
-        self.paths.of(&number, |&number| {
+        self.paths.resolve(&number, |&number| {
             if number == ROOT_FOLDER {
                 return Some(("", number));
             }
@@ -886,7 +887,7 @@ impl Described {
                 extents.push(extent);
                 is_theirs = true;
             }
-            if !is_theirs && self.extents.len() < MAX_LOST {
+            if !is_theirs && self.extents.len() < MAX_DELETED_ITEMS {
                 let key = (extent.stream, extent.at, transaction);
                 self.extents.insert(key, extent);
             }
@@ -897,7 +898,7 @@ impl Described {
                 continue;
             }
             let content = content(fs, inode.size, &extents);
-            let is_whole = content.is_whole();
+            let is_whole = content.is_complete();
             let file = KnownFile {
                 name: inode.name.map(str::to_owned),
                 folder: None,
@@ -914,8 +915,8 @@ impl Described {
             let within = inode.within;
             let placed = Placed { file, within };
             if is_whole {
-                keep(&mut self.files, key, (Held::Wholly, transaction), placed);
-            } else if self.open.len() < MAX_LOST {
+                keep_newest(&mut self.files, key, (Held::Wholly, transaction), placed);
+            } else if self.open.len() < MAX_DELETED_ITEMS {
                 self.open.push(Open {
                     made: inode.made,
                     transaction,
@@ -937,7 +938,7 @@ impl Described {
         let from = last.map_or(0, |last| last.at.saturating_add(last.len));
         let rest = (file.stream, from, 0)..=(file.stream, u64::MAX, u64::MAX);
         let mut extents = file.extents.clone();
-        for (&(_, at, transaction), extent) in self.extents.range(rest).take(MAX_PIECES) {
+        for (&(_, at, transaction), extent) in self.extents.range(rest).take(MAX_EXTENTS_PER_FILE) {
             if transaction > file.transaction {
                 continue;
             }
@@ -961,7 +962,7 @@ impl Described {
             let file = &mut open.placed.file;
             if let Some(extents) = rest {
                 let content = content(fs, file.size, &extents);
-                is_whole = content.is_whole();
+                is_whole = content.is_complete();
                 file.extents = content.extents;
             }
             let held = match file.extents.as_slice() {
@@ -970,7 +971,7 @@ impl Described {
                 _ => Held::Partly,
             };
             let key = (file.source_object.unwrap_or(0), open.made);
-            keep(&mut self.files, key, (held, open.transaction), open.placed);
+            keep_newest(&mut self.files, key, (held, open.transaction), open.placed);
         }
         let files = self.files.into_values().map(|(_, placed)| KnownFile {
             folder: folders.path(placed.within),
@@ -981,8 +982,8 @@ impl Described {
 }
 
 /// The content of a file of `size` bytes with these extents.
-fn content(fs: &Apfs, size: u64, extents: &[Extent]) -> Pieces {
-    let mut content = Pieces::of(size);
+fn content(fs: &Apfs, size: u64, extents: &[Extent]) -> ExtentBuilder {
+    let mut content = ExtentBuilder::new(size);
     for extent in extents.iter().filter(|extent| extent.is_plain) {
         if let Some(place) = extent.place(fs) {
             content.push(extent.at, place);

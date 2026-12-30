@@ -72,7 +72,7 @@ pub enum FsKind {
 impl FsKind {
     /// Bytes from the beginning of a volume to its first anchor, the one that
     /// formatting always writes.
-    pub(crate) const fn anchor_offset(self) -> u64 {
+    pub(crate) const fn header_offset(self) -> u64 {
         match self {
             Self::Ext4 => ext4::SUPERBLOCK_OFFSET,
             Self::Btrfs => btrfs::MIRROR_OFFSETS[0],
@@ -112,7 +112,7 @@ pub struct Volume {
     pub allocation_bytes: u64,
     /// Bytes from the volume's start to its first unit. Only FAT and exFAT have
     /// any: they count clusters from behind their tables.
-    #[serde(default, skip_serializing_if = "starts_at_once")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub allocation_offset: u64,
     /// When it was formatted, when it says so. NTFS, ext4 and btrfs do.
     #[serde(
@@ -130,7 +130,7 @@ pub struct Volume {
     clippy::trivially_copy_pass_by_ref,
     reason = "the signature serde calls"
 )]
-const fn starts_at_once(allocation_offset: &u64) -> bool {
+const fn is_zero(allocation_offset: &u64) -> bool {
     *allocation_offset == 0
 }
 
@@ -176,7 +176,7 @@ pub struct Layout {
 impl Layout {
     /// That of the volume with clusters of `cluster_bytes` in which the one that
     /// has `before` others in front of it lies at `at`.
-    fn of_cluster(before: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
+    fn with_cluster_at(before: u64, cluster_bytes: u64, at: ByteOffset) -> Option<Self> {
         let before = before.checked_mul(cluster_bytes)?;
         Some(Self {
             start: ByteOffset::new(at.get().checked_sub(before)?),
@@ -185,7 +185,7 @@ impl Layout {
     }
 
     /// Where the cluster begins that has `before` others in front of it.
-    fn cluster_at(self, before: u64) -> Option<ByteOffset> {
+    fn offset_of(self, before: u64) -> Option<ByteOffset> {
         let before = before.checked_mul(self.cluster_bytes)?;
         self.start.checked_add(before)
     }
@@ -259,19 +259,25 @@ pub fn partitions<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
 
     let start = ByteOffset::new(0);
     let mut mbr = Vec::new();
-    let has_table = read_at(src, 0, SECTOR, &mut mbr) && anchor_at(&mbr, start).is_none();
+    let has_table =
+        read_exact_at(src, 0, SECTOR, &mut mbr) && identify_header(&mbr, start).is_none();
     let entries = if has_table {
         mbr_entries(&mbr)
     } else {
         Vec::new()
     };
-    let mut partitions: Vec<ByteRange> = if entries.iter().any(|entry| entry.kind == PROTECTIVE) {
+    let mut partitions: Vec<ByteRange> = if entries
+        .iter()
+        .any(|entry| entry.partition_type == PROTECTIVE)
+    {
         let headers = [SECTOR as u64, len.saturating_sub(SECTOR as u64)];
-        let table = headers.into_iter().find_map(|at| read_gpt(src, at, len));
+        let table = headers
+            .into_iter()
+            .find_map(|at| gpt_partitions(src, at, len));
         table.unwrap_or_default()
     } else {
         let extended = entries.iter().find(|entry| entry.is_extended());
-        let logical = extended.map(|entry| logical_partitions(src, entry.first));
+        let logical = extended.map(|entry| logical_partitions(src, entry.first_sector));
         let primary = entries.iter().filter_map(|entry| entry.partition(0));
         primary.chain(logical.unwrap_or_default()).collect()
     };
@@ -284,36 +290,36 @@ pub fn partitions<R: Read + Seek>(src: &mut R, len: u64) -> Vec<ByteRange> {
 /// The anchors that lie where a volume that begins at `start` has its first one.
 ///
 /// They say what is there today, also to a sweep of another part of the medium.
-pub fn first_anchors<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<Anchor> {
-    let offsets = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].map(FsKind::anchor_offset);
+pub fn primary_headers<R: Read + Seek>(src: &mut R, start: ByteOffset) -> Vec<VolumeHeader> {
+    let offsets = [FsKind::Ntfs, FsKind::Ext4, FsKind::Btrfs].map(FsKind::header_offset);
     let mut raw = Vec::new();
     let anchors = offsets.into_iter().filter_map(|offset| {
         let at = start.checked_add(offset)?;
         raw.clear();
-        append(src, at.get(), WINDOW_OVERLAP_BYTES as u64, &mut raw);
-        anchor_at(&raw, at)
+        append_zero_filled(src, at.get(), WINDOW_OVERLAP_BYTES as u64, &mut raw);
+        identify_header(&raw, at)
     });
     anchors.collect()
 }
 
 /// An entry of an MBR, or of a table like it. It counts in sectors.
 struct MbrEntry {
-    kind: u8,
-    first: u64,
-    count: u64,
+    partition_type: u8,
+    first_sector: u64,
+    sector_count: u64,
 }
 
 impl MbrEntry {
     /// Whether it is no partition, but the space of the logical ones: as DOS
     /// wrote it, as Windows does, and as Linux did.
     const fn is_extended(&self) -> bool {
-        matches!(self.kind, 0x05 | 0x0F | 0x85)
+        matches!(self.partition_type, 0x05 | 0x0F | 0x85)
     }
 
     /// The partition, unless this is the extended one. `table` is the sector
     /// that the entry counts from.
     fn partition(&self, table: u64) -> Option<ByteRange> {
-        sectors(table + self.first, self.count).filter(|_| !self.is_extended())
+        sector_range(table + self.first_sector, self.sector_count).filter(|_| !self.is_extended())
     }
 }
 
@@ -325,12 +331,12 @@ fn mbr_entries(sector: &[u8]) -> Vec<MbrEntry> {
     let (entries, _) = sector.get(446..510).unwrap_or_default().as_chunks::<16>();
     let entries = entries.iter().filter_map(|entry| {
         Some(MbrEntry {
-            kind: entry[4],
-            first: u32_le(entry, 8)?.into(),
-            count: u32_le(entry, 12)?.into(),
+            partition_type: entry[4],
+            first_sector: u32_le(entry, 8)?.into(),
+            sector_count: u32_le(entry, 12)?.into(),
         })
     });
-    entries.filter(|entry| entry.kind != 0).collect()
+    entries.filter(|entry| entry.partition_type != 0).collect()
 }
 
 /// The logical partitions in the extended one that begins at sector `first`.
@@ -343,28 +349,28 @@ fn logical_partitions<R: Read + Seek>(src: &mut R, first: u64) -> Vec<ByteRange>
     let mut next = Some(first);
     for _ in 0..MAX_LOGICAL {
         let Some(at) = next else { break };
-        if !read_at(src, at * SECTOR as u64, SECTOR, &mut table) {
+        if !read_exact_at(src, at * SECTOR as u64, SECTOR, &mut table) {
             break;
         }
         let entries = mbr_entries(&table);
         partitions.extend(entries.iter().filter_map(|entry| entry.partition(at)));
         let link = entries.iter().find(|entry| entry.is_extended());
-        next = link.map(|link| first + link.first);
+        next = link.map(|link| first + link.first_sector);
     }
     partitions
 }
 
 /// The partitions of the GPT whose header lies at `at`. `None` when a checksum
 /// or a bound of the header, or the checksum of its entries, does not hold.
-fn read_gpt<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Option<Vec<ByteRange>> {
+fn gpt_partitions<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Option<Vec<ByteRange>> {
     let mut raw = Vec::new();
-    if !read_at(src, at, SECTOR, &mut raw) {
+    if !read_exact_at(src, at, SECTOR, &mut raw) {
         return None;
     }
-    let array = EntryArray::parse(&raw)?;
+    let array = GptEntryArray::parse(&raw)?;
     let fits = array.start.saturating_add(array.len as u64) <= len;
     if !fits
-        || !read_at(src, array.start, array.len, &mut raw)
+        || !read_exact_at(src, array.start, array.len, &mut raw)
         || crc32fast::hash(&raw) != array.crc
     {
         return None;
@@ -374,14 +380,14 @@ fn read_gpt<R: Read + Seek>(src: &mut R, at: u64, len: u64) -> Option<Vec<ByteRa
 }
 
 /// Where a GPT header says its entries lie.
-struct EntryArray {
+struct GptEntryArray {
     start: u64,
     len: usize,
     entry_bytes: usize,
     crc: u32,
 }
 
-impl EntryArray {
+impl GptEntryArray {
     fn parse(header: &[u8]) -> Option<Self> {
         let size = u32_le(header, 12)? as usize;
         if !header.starts_with(b"EFI PART") || !(92..=SECTOR).contains(&size) {
@@ -418,12 +424,12 @@ fn gpt_partition(entry: &[u8]) -> Option<ByteRange> {
         return None;
     }
     let (first, last) = (u64_le(entry, 32)?, u64_le(entry, 40)?);
-    sectors(first, last.checked_sub(first)?.checked_add(1)?)
+    sector_range(first, last.checked_sub(first)?.checked_add(1)?)
 }
 
 /// The bytes of `count` sectors from `first` on, unless there are none or no
 /// offset reaches them.
-fn sectors(first: u64, count: u64) -> Option<ByteRange> {
+fn sector_range(first: u64, count: u64) -> Option<ByteRange> {
     let start = first.checked_mul(SECTOR as u64)?;
     let len = count.checked_mul(SECTOR as u64)?;
     (len > 0).then(|| ByteRange::new(ByteOffset::new(start), len))
@@ -436,25 +442,25 @@ fn sectors(first: u64, count: u64) -> Option<ByteRange> {
 /// whole in the next.
 pub const WINDOW_OVERLAP_BYTES: usize = 4096;
 
-/// Most that each list of a [`Sweep`] keeps, in the order it has them.
+/// Most that each list of a [`FsStructures`] keeps, in the order it has them.
 ///
 /// A disk has a handful of anchors and tables, and a crafted one has one in
 /// every sector (`A-BOUNDED-ALLOC`). The others are for a disk of terabytes:
 /// the indexes of each Windows on it name a hundred thousand pictures and
 /// folders, and each table that another format wrote over is in tens of
 /// thousands of pieces. Full lists take some 130 MiB in every worker.
-const MAX_ANCHORS: usize = 4096;
-const MAX_RECORDS: usize = 1 << 18;
-const MAX_TABLES: usize = 4096;
-const MAX_ENTRIES: usize = 1 << 19;
-const MAX_FOLDERS: usize = 1 << 18;
-const MAX_OBJECTS: usize = 1 << 20;
-const MAX_BLOCKS: usize = 1 << 19;
+const MAX_HEADERS: usize = 4096;
+const MAX_NTFS_RECORDS: usize = 1 << 18;
+const MAX_NTFS_TABLES: usize = 4096;
+const MAX_NTFS_INDEX_ENTRIES: usize = 1 << 19;
+const MAX_FAT_FOLDERS: usize = 1 << 18;
+const MAX_APFS_OBJECTS: usize = 1 << 20;
+const MAX_BTRFS_BLOCKS: usize = 1 << 19;
 
 /// What reads as the boot sector or a superblock of a volume, or as a copy of
 /// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Anchor {
+pub struct VolumeHeader {
     /// Where it lies on the medium.
     pub at: ByteOffset,
     /// Which filesystem writes it.
@@ -463,9 +469,9 @@ pub struct Anchor {
 
 /// What a sweep of the surface found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Sweep {
+pub struct FsStructures {
     /// Anchors of volumes, current and residual.
-    pub anchors: Vec<Anchor>,
+    pub headers: Vec<VolumeHeader>,
     /// Regions of NTFS file records, for [`ntfs::orphans`].
     pub ntfs_records: Vec<ByteRange>,
     /// Those of them that are the first of an `$MFT` or a copy of it, for
@@ -473,7 +479,7 @@ pub struct Sweep {
     pub ntfs_tables: Vec<ByteOffset>,
     /// What the directory indexes of NTFS name that is a picture or a folder,
     /// also where a directory no longer lists it.
-    pub ntfs_entries: Vec<IndexEntry>,
+    pub ntfs_index_entries: Vec<IndexEntry>,
     /// Sectors of FAT and exFAT folders, for [`Fat::recover_deleted`].
     pub fat_folders: Vec<ByteRange>,
     /// Blocks of APFS trees and of what else a container keeps about itself but
@@ -485,13 +491,13 @@ pub struct Sweep {
     pub btrfs_blocks: Vec<TreeBlock>,
 }
 
-impl Sweep {
-    /// Adds what other windows held. [`Sweep::normalize`] follows the last one.
+impl FsStructures {
+    /// Adds what other windows held. [`FsStructures::normalize`] follows the last one.
     pub fn merge(&mut self, other: Self) {
-        self.anchors.extend(other.anchors);
+        self.headers.extend(other.headers);
         self.ntfs_records.extend(other.ntfs_records);
         self.ntfs_tables.extend(other.ntfs_tables);
-        self.ntfs_entries.extend(other.ntfs_entries);
+        self.ntfs_index_entries.extend(other.ntfs_index_entries);
         self.fat_folders.extend(other.fat_folders);
         self.apfs_objects.extend(other.apfs_objects);
         self.btrfs_blocks.extend(other.btrfs_blocks);
@@ -500,12 +506,13 @@ impl Sweep {
     /// Orders every list, so that windows scanned in any order give one result,
     /// drops what two windows both saw, and joins the regions that touch.
     pub fn normalize(&mut self) {
-        self.anchors.sort_unstable();
-        self.anchors.dedup();
+        self.headers.sort_unstable();
+        self.headers.dedup();
         self.ntfs_tables.sort_unstable();
         self.ntfs_tables.dedup();
-        self.ntfs_entries.sort_unstable_by_key(|entry| entry.at);
-        self.ntfs_entries.dedup_by_key(|entry| entry.at);
+        self.ntfs_index_entries
+            .sort_unstable_by_key(|entry| entry.at);
+        self.ntfs_index_entries.dedup_by_key(|entry| entry.at);
         self.btrfs_blocks.sort_unstable();
         self.btrfs_blocks.dedup();
         for regions in [
@@ -526,15 +533,15 @@ impl Sweep {
 ///
 /// Returns whether `out` had room for all of it. A list that has none goes
 /// without the rest of its kind, and the others go on.
-pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
+pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut FsStructures) -> bool {
     for end in (SECTOR..=window.len()).step_by(SECTOR) {
         let sector = end - SECTOR;
         let raw = &window[sector..];
         let at = start.get().saturating_add(sector as u64);
         let place = ByteOffset::new(at);
-        if let Some(anchor) = anchor_at(raw, place) {
+        if let Some(anchor) = identify_header(raw, place) {
             if anchor.kind != FsKind::Ext4 || !Ext4::is_journal_copy(raw, place) {
-                out.anchors.push(anchor);
+                out.headers.push(anchor);
             }
         } else if let Some(len) = ntfs::record_len(raw) {
             push_coalescing(&mut out.ntfs_records, at, len as u64);
@@ -543,32 +550,32 @@ pub fn scan_window(window: &[u8], start: ByteOffset, out: &mut Sweep) -> bool {
             }
         } else if ntfs::is_index(raw) {
             let entries = ntfs::index_entries(raw, place).into_iter();
-            let entries =
-                entries.filter(|IndexEntry { name, .. }| name.is_folder || is_picture(&name.name));
-            out.ntfs_entries.extend(entries);
+            let entries = entries
+                .filter(|IndexEntry { name, .. }| name.is_folder || is_media_name(&name.name));
+            out.ntfs_index_entries.extend(entries);
         } else if let Some(block) = TreeBlock::parse(raw, place) {
             out.btrfs_blocks.push(block);
         } else if apfs::is_object(raw) {
             push_coalescing(&mut out.apfs_objects, at, apfs::BLOCK_BYTES);
-        } else if fat::is_folder(raw) {
+        } else if fat::is_folder_sector(raw) {
             push_coalescing(&mut out.fat_folders, at, SECTOR as u64);
         }
     }
     [
-        cut(&mut out.anchors, MAX_ANCHORS),
-        cut(&mut out.ntfs_records, MAX_RECORDS),
-        cut(&mut out.ntfs_tables, MAX_TABLES),
-        cut(&mut out.ntfs_entries, MAX_ENTRIES),
-        cut(&mut out.fat_folders, MAX_FOLDERS),
-        cut(&mut out.apfs_objects, MAX_OBJECTS),
-        cut(&mut out.btrfs_blocks, MAX_BLOCKS),
+        truncate_to(&mut out.headers, MAX_HEADERS),
+        truncate_to(&mut out.ntfs_records, MAX_NTFS_RECORDS),
+        truncate_to(&mut out.ntfs_tables, MAX_NTFS_TABLES),
+        truncate_to(&mut out.ntfs_index_entries, MAX_NTFS_INDEX_ENTRIES),
+        truncate_to(&mut out.fat_folders, MAX_FAT_FOLDERS),
+        truncate_to(&mut out.apfs_objects, MAX_APFS_OBJECTS),
+        truncate_to(&mut out.btrfs_blocks, MAX_BTRFS_BLOCKS),
     ]
     .iter()
     .all(|fits| *fits)
 }
 
 /// Leaves no more than `most` in `list`, and returns whether it had no more.
-fn cut<T>(list: &mut Vec<T>, most: usize) -> bool {
+fn truncate_to<T>(list: &mut Vec<T>, most: usize) -> bool {
     let fits = list.len() <= most;
     list.truncate(most);
     fits
@@ -578,7 +585,7 @@ fn cut<T>(list: &mut Vec<T>, most: usize) -> bool {
 ///
 /// Every reader tests its signature first, because this runs at each sector of
 /// the medium.
-fn anchor_at(raw: &[u8], at: ByteOffset) -> Option<Anchor> {
+fn identify_header(raw: &[u8], at: ByteOffset) -> Option<VolumeHeader> {
     let kind = if Ntfs::from_boot_sector(raw, at).is_some() {
         FsKind::Ntfs
     } else if let Some(fs) = Fat::from_boot_sector(raw, at) {
@@ -592,13 +599,13 @@ fn anchor_at(raw: &[u8], at: ByteOffset) -> Option<Anchor> {
     } else {
         return None;
     };
-    Some(Anchor { at, kind })
+    Some(VolumeHeader { at, kind })
 }
 
 /// How the names of pictures end, and in the last row those of films. It is more
 /// than this tool brings back: that a picture was there is worth knowing even when
 /// its bytes are not found.
-const PICTURES: [&str; 35] = [
+const MEDIA_EXTENSIONS: [&str; 35] = [
     "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", //
     "heic", "heif", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", //
     "orf", "raf", "rw2", "pef", "srw", //
@@ -606,10 +613,10 @@ const PICTURES: [&str; 35] = [
 ];
 
 /// Whether `name` is that of a picture or a film.
-pub(crate) fn is_picture(name: &str) -> bool {
+pub(crate) fn is_media_name(name: &str) -> bool {
     let extension = name.rsplit_once('.').map(|(_, extension)| extension);
     extension.is_some_and(|extension| {
-        let mut known = PICTURES.iter();
+        let mut known = MEDIA_EXTENSIONS.iter();
         known.any(|known| extension.eq_ignore_ascii_case(known))
     })
 }
@@ -630,33 +637,33 @@ const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 /// deleted: each kind of fact, and the extents of one file.
 ///
 /// Eight million blocks are 128 GiB of btrfs trees and 32 GiB of APFS ones.
-const MAX_HELD: usize = 1 << 23;
-const MAX_FOLLOWED: usize = 1 << 17;
-const MAX_WAITING: usize = 1 << 20;
-const MAX_LOST: usize = 1 << 20;
-const MAX_PIECES: usize = 4096;
+const MAX_ITEMS_IN_MEMORY: usize = 1 << 23;
+const MAX_NODES_VISITED: usize = 1 << 17;
+const MAX_NODES_QUEUED: usize = 1 << 20;
+const MAX_DELETED_ITEMS: usize = 1 << 20;
+const MAX_EXTENTS_PER_FILE: usize = 4096;
 
 /// Most files that are held of one volume (`A-BOUNDED-ALLOC`). A system that was
 /// used for years has less than half of that.
-const MAX_FILES: usize = 1 << 22;
+const MAX_FILES_PER_VOLUME: usize = 1 << 22;
 
 /// Most folders that one can be in, and longest path of one in bytes
 /// (`A-BOUNDED-ALLOC`). Nearly every program for Windows ends at 260 characters.
-const MAX_DEPTH: usize = 64;
+const MAX_FOLDER_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 1024;
 
 /// The paths of folders, each held once however many files are in it.
 #[derive(Default)]
-struct Paths(HashSet<Arc<str>>);
+struct PathInterner(HashSet<Arc<str>>);
 
-impl Paths {
+impl PathInterner {
     /// The path of `folder`. `up` says what a folder is called and which one it is
     /// in, if that is known. A root is called nothing.
     ///
     /// A path that begins at a root has a slash in front, and any other begins at
     /// the first folder that is known. There is none when nothing is known of
     /// `folder` itself, and none that goes on for ever (`A-UNTRUSTED-ONDISK`).
-    fn of<'a, K>(
+    fn resolve<'a, K>(
         &mut self,
         folder: &K,
         up: impl Fn(&K) -> Option<(&'a str, K)>,
@@ -667,7 +674,7 @@ impl Paths {
         while let Some((name, within)) = next {
             names.push(name);
             bytes += name.len() + 1;
-            if names.len() > MAX_DEPTH || bytes > MAX_PATH_BYTES {
+            if names.len() > MAX_FOLDER_DEPTH || bytes > MAX_PATH_BYTES {
                 return None;
             }
             next = up(&within).filter(|_| !name.is_empty());
@@ -693,7 +700,7 @@ impl Paths {
 /// It has none when the medium ends first or refuses to read, and none when
 /// `len` exceeds [`MAX_READ_BYTES`]: a request that large comes from a corrupt
 /// size field.
-fn read_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u8>) -> bool {
+fn read_exact_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u8>) -> bool {
     buf.clear();
     if len > MAX_READ_BYTES {
         return false;
@@ -707,7 +714,7 @@ fn read_at<R: Read + Seek>(src: &mut R, offset: u64, len: usize, buf: &mut Vec<u
 ///
 /// `copies` are the offsets where the medium holds them, once or several times.
 /// What reads in none of them is left out, `unit` bytes at a time.
-fn read_pieces<R: Read + Seek>(
+fn for_each_chunk<R: Read + Seek>(
     src: &mut R,
     copies: &[u64],
     len: u64,
@@ -719,7 +726,7 @@ fn read_pieces<R: Read + Seek>(
 
     let mut read = |at: u64, len: usize, buf: &mut Vec<u8>| {
         let mut places = copies.iter().filter_map(|start| start.checked_add(at));
-        places.any(|from| read_at(src, from, len, buf))
+        places.any(|from| read_exact_at(src, from, len, buf))
     };
     let mut buf = Vec::new();
     for at in (0..len).step_by(PIECE_BYTES) {
@@ -741,11 +748,11 @@ fn read_pieces<R: Read + Seek>(
 }
 
 /// Appends the `len` bytes at `at` to `buf`, with zeros for what does not read.
-fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
+fn append_zero_filled<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
     let start = buf.len();
     buf.resize(start + usize::try_from(len).unwrap_or(0), 0);
     let new = &mut buf[start..];
-    read_pieces(src, &[at], len, SECTOR, |from, piece| {
+    for_each_chunk(src, &[at], len, SECTOR, |from, piece| {
         let from = usize::try_from(from).unwrap_or(usize::MAX);
         if let Some(rest) = new.get_mut(from..)
             && let Some(place) = rest.get_mut(..piece.len())
@@ -761,7 +768,7 @@ fn append<R: Read + Seek>(src: &mut R, at: u64, len: u64, buf: &mut Vec<u8>) {
 ///
 /// Those that lie near one another are read at once: a hard disk takes as long
 /// to go to a block as to read on for a megabyte.
-fn read_blocks<R: Read + Seek>(
+fn for_each_block<R: Read + Seek>(
     src: &mut R,
     places: &[ByteOffset],
     len: usize,
@@ -776,7 +783,7 @@ fn read_blocks<R: Read + Seek>(
         let (near, after) = left.split_at(left.partition_point(is_near));
         let last = near.last().unwrap_or(first).get();
         buf.clear();
-        append(src, first.get(), last - first.get() + len as u64, &mut buf);
+        append_zero_filled(src, first.get(), last - first.get() + len as u64, &mut buf);
         for &at in near {
             let skip = usize::try_from(at.get() - first.get()).unwrap_or(usize::MAX);
             if let Some(block) = buf.get(skip..).and_then(|rest| rest.get(..len)) {
@@ -838,7 +845,7 @@ fn unix_time(since_epoch: Duration) -> Option<SystemTime> {
 /// gap, because what follows one would move to where it never was in the file
 /// (`A-CONFIDENCE-HONEST`).
 #[derive(Debug)]
-struct Pieces {
+struct ExtentBuilder {
     /// Where the medium holds them, in the order of the file.
     extents: Vec<ByteRange>,
     /// Bytes of the file so far, which is where the next piece begins.
@@ -847,8 +854,8 @@ struct Pieces {
     size: u64,
 }
 
-impl Pieces {
-    const fn of(size: u64) -> Self {
+impl ExtentBuilder {
+    const fn new(size: u64) -> Self {
         Self {
             extents: Vec::new(),
             len: 0,
@@ -871,7 +878,7 @@ impl Pieces {
         }
     }
 
-    const fn is_whole(&self) -> bool {
+    const fn is_complete(&self) -> bool {
         self.len == self.size
     }
 }
@@ -880,8 +887,8 @@ impl Pieces {
 ///
 /// A tree that is changed is written again, so former blocks say the same of a
 /// file several times.
-fn keep<K: Ord, A: PartialOrd, V>(kept: &mut BTreeMap<K, (A, V)>, key: K, age: A, value: V) {
-    let is_full = kept.len() >= MAX_LOST;
+fn keep_newest<K: Ord, A: PartialOrd, V>(kept: &mut BTreeMap<K, (A, V)>, key: K, age: A, value: V) {
+    let is_full = kept.len() >= MAX_DELETED_ITEMS;
     match kept.entry(key) {
         Entry::Vacant(place) if !is_full => {
             place.insert((age, value));
@@ -900,7 +907,7 @@ fn keep<K: Ord, A: PartialOrd, V>(kept: &mut BTreeMap<K, (A, V)>, key: K, age: A
 /// whose table claims the same blocks twice is damaged or crafted, and what they
 /// hold is read once however often it is claimed. What would come after a gap is
 /// left out with it, because a table counts what it holds from its start.
-fn each_once<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
+fn valid_prefix<S: Seek>(src: &mut S, extents: Vec<ByteRange>) -> Vec<ByteRange> {
     let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
     let mut claimed = Spans::default();
     let mut kept = Vec::with_capacity(extents.len());
@@ -923,13 +930,17 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    use super::{MAX_DEPTH, MAX_PATH_BYTES, Paths, Pieces, each_once};
+    use super::{ExtentBuilder, MAX_FOLDER_DEPTH, MAX_PATH_BYTES, PathInterner, valid_prefix};
     use crate::finding::{ByteOffset, ByteRange};
 
     /// The path of `folder` among `known` ones, each a number, a name and the
     /// number of the folder it is in.
-    fn path(paths: &mut Paths, known: &[(usize, &str, usize)], folder: usize) -> Option<Arc<str>> {
-        paths.of(&folder, |number| {
+    fn path(
+        paths: &mut PathInterner,
+        known: &[(usize, &str, usize)],
+        folder: usize,
+    ) -> Option<Arc<str>> {
+        paths.resolve(&folder, |number| {
             let mut known = known.iter();
             let (_, name, within) = known.find(|(known, ..)| known == number)?;
             Some((*name, *within))
@@ -945,7 +956,7 @@ mod tests {
             (5, "Beach", 4),
             (6, "Morning", 5),
         ];
-        let paths = &mut Paths::default();
+        let paths = &mut PathInterner::default();
         for (folder, expected) in [
             (1, Some("/")),
             (2, Some("/Photos")),
@@ -964,7 +975,7 @@ mod tests {
 
     #[test]
     fn folders_that_are_in_each_other_have_no_path() {
-        let paths = &mut Paths::default();
+        let paths = &mut PathInterner::default();
         assert_eq!(path(paths, &[(1, "itself", 1)], 1), None);
         assert_eq!(path(paths, &[(1, "one", 2), (2, "other", 1)], 1), None);
         // Nor have more of them, or longer names, than there can be.
@@ -972,10 +983,10 @@ mod tests {
             let known: Vec<_> = (0..folders)
                 .map(|folder| (folder, "a", folder + 1))
                 .collect();
-            path(&mut Paths::default(), &known, 0)
+            path(&mut PathInterner::default(), &known, 0)
         };
-        assert!(deep(MAX_DEPTH).is_some());
-        assert_eq!(deep(MAX_DEPTH + 1), None);
+        assert!(deep(MAX_FOLDER_DEPTH).is_some());
+        assert_eq!(deep(MAX_FOLDER_DEPTH + 1), None);
         let long = "a".repeat(MAX_PATH_BYTES);
         assert!(path(paths, &[(1, &long[1..], 2)], 1).is_some());
         assert_eq!(path(paths, &[(1, &long, 2)], 1), None);
@@ -985,7 +996,7 @@ mod tests {
     fn a_file_ends_before_its_first_gap_and_at_its_size() {
         let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
 
-        let mut content = Pieces::of(100);
+        let mut content = ExtentBuilder::new(100);
         content.push(0, held(5000, 30));
         content.push(30, held(5030, 10));
         content.push(60, held(6000, 40));
@@ -994,7 +1005,7 @@ mod tests {
         content.push(40, held(7000, 4096));
         content.push(100, held(8000, 4096));
         assert_eq!(content.extents, [held(5000, 40), held(7000, 60)]);
-        assert!(content.is_whole());
+        assert!(content.is_complete());
     }
 
     #[test]
@@ -1010,7 +1021,7 @@ mod tests {
             (held(950, 100), vec![first, held(950, 50)]),
         ] {
             let medium = &mut Cursor::new([0; 1000]);
-            let read = each_once(medium, vec![first, second, last]);
+            let read = valid_prefix(medium, vec![first, second, last]);
             assert_eq!(read, expected, "{second:?}");
         }
     }

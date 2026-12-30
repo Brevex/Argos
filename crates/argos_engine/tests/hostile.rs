@@ -411,7 +411,7 @@ fn read_fat(medium: &[u8]) {
 fn read_card(medium: &[u8]) {
     let whole = ByteRange::new(START, medium.len() as u64);
     let mut listed = Vec::new();
-    let clues = fat::clues(&mut Metered::new(medium), whole, &mut listed);
+    let clues = fat::layout_clues(&mut Metered::new(medium), whole, &mut listed);
     // An entry says one thing, and can be one of either family.
     let room = medium.len() / 32 * 2;
     assert!(clues.len() <= room, "{} clues", clues.len());
@@ -420,7 +420,10 @@ fn read_card(medium: &[u8]) {
     for clue in &clues {
         for at in [START, clue.folder, whole.end_saturating()] {
             let is_there = |layout: Layout| layout.start <= clue.folder;
-            assert!(clue.layouts(at).all(is_there), "the folder was in it");
+            assert!(
+                clue.candidate_layouts(at).all(is_there),
+                "the folder was in it"
+            );
         }
     }
 
@@ -569,7 +572,7 @@ fn apfs_containers() {
 }
 
 fn read_btrfs(medium: &[u8]) {
-    let mut found = fs::Sweep::default();
+    let mut found = fs::FsStructures::default();
     fs::scan_window(medium, START, &mut found);
     found.normalize();
     let blocks = &found.btrfs_blocks;
@@ -619,12 +622,12 @@ fn btrfs_volumes() {
 }
 
 fn read_residue(medium: &[u8]) {
-    let mut found = fs::Sweep::default();
+    let mut found = fs::FsStructures::default();
     fs::scan_window(medium, START, &mut found);
     found.normalize();
     let sectors = medium.len() / 512;
-    assert!(found.anchors.len() <= sectors && found.ntfs_tables.len() <= sectors);
-    assert!(found.ntfs_entries.len() <= medium.len() / 8);
+    assert!(found.headers.len() <= sectors && found.ntfs_tables.len() <= sectors);
+    assert!(found.ntfs_index_entries.len() <= medium.len() / 8);
 }
 
 #[test]

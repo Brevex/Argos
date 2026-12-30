@@ -35,9 +35,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Files, FsKind, KnownFile, MAX_FOLLOWED, MAX_HELD, MAX_LOST, MAX_PIECES, MAX_WAITING, Paths,
-    Pieces, Volume, append, array, keep, read_at, read_blocks, read_pieces, u16_le, u32_le, u64_le,
-    unix_time,
+    ExtentBuilder, Files, FsKind, KnownFile, MAX_DELETED_ITEMS, MAX_EXTENTS_PER_FILE,
+    MAX_ITEMS_IN_MEMORY, MAX_NODES_QUEUED, MAX_NODES_VISITED, PathInterner, Volume,
+    append_zero_filled, array, for_each_block, for_each_chunk, keep_newest, read_exact_at, u16_le,
+    u32_le, u64_le, unix_time,
 };
 use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps};
 
@@ -194,7 +195,7 @@ fn node_bytes<R: Read + Seek>(src: &mut R, blocks: &[TreeBlock]) -> Option<u64> 
     let mut raw = Vec::new();
     blocks.iter().take(MAX_TRIED).find_map(|block| {
         raw.clear();
-        append(src, block.at.get(), *BLOCK_BYTES.end(), &mut raw);
+        append_zero_filled(src, block.at.get(), *BLOCK_BYTES.end(), &mut raw);
         let sum = u32_le(&raw, 0)?;
         let sizes = iter::successors(Some(*BLOCK_BYTES.start()), |bytes| Some(bytes * 2));
         let mut sizes = sizes.take_while(|bytes| BLOCK_BYTES.contains(bytes));
@@ -415,7 +416,7 @@ impl Map {
             } else if kind == KEY_DEVICE
                 && let Some(bytes) = u64_le(data, 8)
             {
-                keep(&mut self.devices, offset, generation, bytes);
+                keep_newest(&mut self.devices, offset, generation, bytes);
             } else if kind == KEY_DEVICE_EXTENT
                 && let (Some(address), Some(len)) = (u64_le(data, 16), u64_le(data, 24))
             {
@@ -468,7 +469,7 @@ impl Map {
 /// Notes that `fact` was so in `generation`, unless an earlier one is known, and
 /// says whether it is new.
 fn note<K: Ord>(known: &mut BTreeMap<K, u64>, fact: K, generation: u64) -> bool {
-    let is_full = known.len() >= MAX_LOST;
+    let is_full = known.len() >= MAX_DELETED_ITEMS;
     match known.entry(fact) {
         Entry::Occupied(mut since) => {
             *since.get_mut() = generation.min(*since.get());
@@ -580,14 +581,14 @@ impl Btrfs {
         blocks: &[TreeBlock],
     ) -> Option<Self> {
         let mut raw = Vec::new();
-        if !read_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
+        if !read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES, &mut raw) {
             return None;
         }
         let mut head = SuperBlock::parse(&raw)?;
         let start = ByteOffset::new(anchor.get().checked_sub(head.bytenr)?);
         for mirror in MIRROR_OFFSETS {
             if let Some(at) = start.checked_add(mirror)
-                && read_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
+                && read_exact_at(src, at.get(), SUPERBLOCK_BYTES, &mut raw)
                 && let Some(copy) = SuperBlock::parse(&raw)
                 && copy.bytenr == mirror
                 && copy.fsid == head.fsid
@@ -794,7 +795,7 @@ impl Btrfs {
     ) {
         let mut places: Vec<ByteOffset> = places.collect();
         places.sort_unstable();
-        read_blocks(src, &places, self.node_len(), |at, raw| {
+        for_each_block(src, &places, self.node_len(), |at, raw| {
             if let Some(block) = self.block(raw, at.get()) {
                 visit(&block);
             }
@@ -862,7 +863,7 @@ impl Btrfs {
         at: u64,
         raw: &'a mut Vec<u8>,
     ) -> Option<Block<'a>> {
-        let is_read = read_at(src, at, self.node_len(), raw);
+        let is_read = read_exact_at(src, at, self.node_len(), raw);
         self.block(raw, at).filter(|_| is_read)
     }
 
@@ -888,7 +889,7 @@ impl Btrfs {
             let mut from = swept.next_uncovered(place);
             while from < until {
                 let end = swept.next_covered(from).min(until);
-                read_pieces(src, &[from], end - from, self.node_len(), |skip, piece| {
+                for_each_chunk(src, &[from], end - from, self.node_len(), |skip, piece| {
                     let nodes = piece.chunks_exact(self.node_len());
                     for (index, raw) in (0_u64..).zip(nodes) {
                         let at = from + skip + index * self.node_bytes;
@@ -924,13 +925,13 @@ impl Btrfs {
                 .into_iter()
                 .flat_map(|chunk| self.places(chunk, next.address));
             for at in places {
-                if seen.len() < MAX_FOLLOWED
+                if seen.len() < MAX_NODES_VISITED
                     && seen.insert(at)
                     && let Some(block) = self.load(src, at, &mut raw)
                     && block.pointer == next
                 {
                     visit(&block, &mut waiting);
-                    waiting.truncate(MAX_WAITING);
+                    waiting.truncate(MAX_NODES_QUEUED);
                     break;
                 }
             }
@@ -979,7 +980,7 @@ impl Btrfs {
                 known.entry(root).or_insert(tree);
                 self.follow(src, root, &mut seen, |node, waiting| {
                     for child in node.children() {
-                        if known.len() < MAX_HELD
+                        if known.len() < MAX_ITEMS_IN_MEMORY
                             && let Entry::Vacant(block) = known.entry(child)
                         {
                             block.insert(tree);
@@ -992,7 +993,7 @@ impl Btrfs {
                 });
             }
         }
-        let is_all = seen.len() < MAX_FOLLOWED && known.len() < MAX_HELD;
+        let is_all = seen.len() < MAX_NODES_VISITED && known.len() < MAX_ITEMS_IN_MEMORY;
         is_all.then_some(Generations { trees, known })
     }
 
@@ -1013,7 +1014,7 @@ impl Btrfs {
         let mut extents = Vec::new();
         let mut read = BTreeSet::new();
         let mut visit = |block: &Block<'_>| {
-            let is_first = read.len() < MAX_HELD && read.insert(block.pointer);
+            let is_first = read.len() < MAX_ITEMS_IN_MEMORY && read.insert(block.pointer);
             let is_todays = match known.get(&block.pointer) {
                 Some(&Some(tree)) => tree == block.tree || !todays.trees.contains(&block.tree),
                 _ => false,
@@ -1041,7 +1042,7 @@ impl Btrfs {
         let elsewhere = self.own(blocks, 0..=u64::MAX);
         let elsewhere = elsewhere.filter(|at| !swept.contains(at.get()));
         self.read(src, elsewhere, &mut visit);
-        if read.len() >= MAX_HELD || todays.files.len() >= MAX_HELD {
+        if read.len() >= MAX_ITEMS_IN_MEMORY || todays.files.len() >= MAX_ITEMS_IN_MEMORY {
             return Files::default();
         }
         todays.files.sort_unstable();
@@ -1183,7 +1184,7 @@ impl Existing {
                 continue;
             };
             are_named &= inode.links > 0;
-            if inode.links > 0 && self.files.len() < MAX_HELD {
+            if inode.links > 0 && self.files.len() < MAX_ITEMS_IN_MEMORY {
                 self.files.push((leaf.tree, item.number));
                 self.made.push((item.number, inode.made));
             }
@@ -1238,7 +1239,7 @@ impl Inode {
 #[derive(Default)]
 struct Folders {
     known: BTreeMap<(u64, u64), (u64, (String, u64))>,
-    paths: Paths,
+    paths: PathInterner,
 }
 
 impl Folders {
@@ -1259,7 +1260,7 @@ impl Folders {
             {
                 let folder = (leaf.tree, item.number);
                 let named = (name, item.offset);
-                keep(&mut self.known, folder, leaf.pointer.generation, named);
+                keep_newest(&mut self.known, folder, leaf.pointer.generation, named);
             }
         }
     }
@@ -1267,7 +1268,7 @@ impl Folders {
     /// The path of the folder that has this number in `tree`.
     fn path(&mut self, tree: u64, number: u64) -> Option<Arc<str>> {
         let known = &self.known;
-        self.paths.of(&number, |&number| {
+        self.paths.resolve(&number, |&number| {
             if number == ROOT_FOLDER {
                 return Some(("", number));
             }
@@ -1332,7 +1333,7 @@ impl Described {
                         source_object: Some(item.number),
                     };
                     let age = (inode.size > 0, generation);
-                    keep(&mut self.files, file, age, described);
+                    keep_newest(&mut self.files, file, age, described);
                 }
                 continue;
             }
@@ -1349,12 +1350,12 @@ impl Described {
             if item.kind == KEY_INODE_REF
                 && let Some(name) = inode_ref_name(item.data)
             {
-                keep(&mut self.names, file, generation, (name, item.offset));
+                keep_newest(&mut self.names, file, generation, (name, item.offset));
             } else if item.kind == KEY_EXTENT_DATA {
                 let part = fs.part(leaf, &item);
                 holds_content |= part.as_ref().is_some_and(|part| part.extent.is_none());
                 let at = (leaf.tree, item.number, item.offset);
-                keep(&mut self.parts, at, generation, part);
+                keep_newest(&mut self.parts, at, generation, part);
             }
         }
         holds_content
@@ -1369,9 +1370,11 @@ impl Described {
             if !has_content {
                 continue;
             }
-            let mut content = Pieces::of(file.size);
+            let mut content = ExtentBuilder::new(file.size);
             let parts = (tree, number, 0)..=(tree, number, u64::MAX);
-            for (&(.., at), (generation, part)) in self.parts.range(parts).take(MAX_PIECES) {
+            for (&(.., at), (generation, part)) in
+                self.parts.range(parts).take(MAX_EXTENTS_PER_FILE)
+            {
                 let Some(part) = part else { continue };
                 content.push(at, part.place);
                 if let Some(extent) = part.extent {
