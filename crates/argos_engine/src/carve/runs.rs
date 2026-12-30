@@ -19,7 +19,8 @@ use super::entropy::{
     UnscaledTopRow, WalkEvent,
 };
 use super::evidence::{
-    Evidence, Expectation, McuSample, Predictor, WINDOW_MCUS, Window, bottom_row_at,
+    Evidence, Expectation, McuSample, OwnRowAbove, Prediction, Predictor, WINDOW_MCUS, Window,
+    bottom_row_at,
 };
 use super::{BLOCK_BYTES, ClusterGrid, Scratch, floor_to_usize, to_f32, to_usize};
 use crate::finding::{ByteOffset, ByteRange, MediumError, Spans};
@@ -752,8 +753,10 @@ impl PlaceEstimate<'_> {
                     };
                     let shown = at.checked_sub(expected.mcus_per_row);
                     let shown = shown.and_then(|at| expected.thumbnail[at]);
-                    let shown = shown.map_or([0.0; LEVEL_COMPONENTS], |(level, _)| level);
-                    (std::array::from_fn(between), shown)
+                    OwnRowAbove {
+                        level: std::array::from_fn(between),
+                        thumbnail: shown.map_or([0.0; LEVEL_COMPONENTS], |shown| shown.level),
+                    }
                 });
                 sum += evidence.add(
                     window(index),
@@ -882,7 +885,7 @@ fn wrap(number: i64) -> i16 {
 struct ExpectedMcus {
     /// What the thumbnail shows for the window that begins at each, and how far
     /// off that is taken to be.
-    thumbnail: Vec<Option<(Level, Level)>>,
+    thumbnail: Vec<Option<Prediction>>,
     /// The last line of the window above, where that is known.
     row_above: Vec<Option<RowLevel>>,
     /// Units of these that a place is judged by.
@@ -948,7 +951,7 @@ impl GainEstimator {
                 has_begun |= by_sketch.is_some() || by_above.is_some();
                 // Where nothing is known, nothing is far from it.
                 let (mut shown, mut finer) = ([0.0; LANES], [0.0; LANES]);
-                if let Some((level, tolerance)) = by_sketch {
+                if let Some(Prediction { level, tolerance }) = by_sketch {
                     shown[..LEVEL_COMPONENTS].copy_from_slice(&level);
                     finer[..LEVEL_COMPONENTS].copy_from_slice(&tolerance.map(f32::recip));
                 }

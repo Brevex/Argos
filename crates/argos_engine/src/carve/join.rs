@@ -752,13 +752,16 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
     fn judged(&self, mut known: Known, from: usize) -> Known {
         let (mut highest, mut kept, mut fell) = (0.0, from, false);
         let guide = self.photograph.guide(&known, from);
-        guide.walk_evidence(&known.looks, from, RowsAbove::All, |sum, unit| {
-            fell = highest - sum > MAX_EVIDENCE_DROP && !self.is_within(&known, kept, unit);
-            if sum >= highest || highest - sum > MAX_EVIDENCE_DROP && !fell {
+        for (sum, unit) in guide.walk_evidence(&known.looks, from, RowsAbove::All) {
+            let has_dropped = highest - sum > MAX_EVIDENCE_DROP;
+            fell = has_dropped && !self.is_within(&known, kept, unit);
+            if fell {
+                break;
+            }
+            if sum >= highest || has_dropped {
                 (highest, kept) = (sum, unit);
             }
-            !fell
-        });
+        }
         (known.kept, known.fell) = (kept, fell);
         known
     }
@@ -1457,7 +1460,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let (mut top, mut at, mut depth) = (0.0_f32, from, 0.0_f32);
         let mut falls: Vec<(f32, usize)> = Vec::new();
         let guide = self.decoder.photograph.guide(known, from);
-        guide.walk_evidence(&known.looks, from, RowsAbove::All, |sum, unit| {
+        for (sum, unit) in guide.walk_evidence(&known.looks, from, RowsAbove::All) {
             depth = depth.max(top - sum);
             if sum >= top || unit - at > ROWS * across {
                 if depth > SHALLOWEST {
@@ -1465,8 +1468,7 @@ impl<R: Read + Seek> Search<'_, R> {
                 }
                 (top, at, depth) = (sum, unit, 0.0);
             }
-            true
-        });
+        }
         falls.sort_by(|a, b| b.0.total_cmp(&a.0));
         falls.truncate(DEEPEST);
         falls.into_iter().rev().map(|(_, unit)| unit).collect()
