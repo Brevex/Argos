@@ -301,6 +301,34 @@ impl Cost {
         self.exact_decodes = self.exact_decodes.saturating_add(other.exact_decodes);
         self.exact_bytes = self.exact_bytes.saturating_add(other.exact_bytes);
     }
+
+    fn add_hypothesis(&mut self, probe_bytes: u64) {
+        self.merge(Self {
+            hypotheses: 1,
+            probe_bytes,
+            ..Self::default()
+        });
+    }
+
+    fn add_probe_bytes(&mut self, bytes: u64) {
+        self.probe_bytes = self.probe_bytes.saturating_add(bytes);
+    }
+
+    fn add_path_decode(&mut self, path_bytes: u64) {
+        self.merge(Self {
+            path_decodes: 1,
+            path_bytes,
+            ..Self::default()
+        });
+    }
+
+    fn add_exact_decode(&mut self, exact_bytes: u64) {
+        self.merge(Self {
+            exact_decodes: 1,
+            exact_bytes,
+            ..Self::default()
+        });
+    }
 }
 
 /// Memory the validators use again for each candidate.

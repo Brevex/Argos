@@ -715,8 +715,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let from = mark.unit();
         let mut track = self.track(mark, at, usize::MAX, &mut looks);
         track.marks.retain(|mark| mark.unit() > from);
-        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-        self.cost.path_bytes = self.cost.path_bytes.saturating_add(track.bytes);
+        self.cost.add_path_decode(track.bytes);
         let by_rows = Known {
             looks,
             sketch: None,
@@ -794,7 +793,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
             looks.truncate(from);
             let header = self.photograph.header.of_any_image();
             let track = self.track_by(&header, mark, mark.at, TRIAL_UNITS, &mut looks);
-            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(track.bytes);
+            self.cost.add_probe_bytes(track.bytes);
             if looks.len() <= known.looks.len() {
                 return None;
             }
@@ -849,8 +848,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         let (from, total) = (mark.unit(), self.photograph.total());
         looks.truncate(from);
         let track = self.track(mark, at, most, looks);
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(track.bytes);
+        self.cost.add_hypothesis(track.bytes);
         let has_all = looks.len() >= total;
         looks.truncate(from + WEIGHED_UNITS);
         let first = match (self.first_own(&track), track.end) {
@@ -903,7 +901,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
                 last - unit + COMPARED_UNITS,
                 &mut looks,
             );
-            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(track.bytes);
+            self.cost.add_probe_bytes(track.bytes);
             looks
         });
         let mut pairs = one
@@ -922,8 +920,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         if length > decode::MAX_DECODE_BYTES {
             return None;
         }
-        self.cost.exact_decodes = self.cost.exact_decodes.saturating_add(1);
-        self.cost.exact_bytes = self.cost.exact_bytes.saturating_add(stream.len());
+        self.cost.add_exact_decode(stream.len());
         // Of an image without its end the decoder leaves out the row where it stops.
         let end = [0xFF, jpeg::EOI];
         let mut bytes = Vec::with_capacity(length + end.len());
@@ -985,8 +982,7 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         if path.is_whole {
             let mut stream = ExtentReader::new(self.src, &path.extents);
             let length = stream.len();
-            self.cost.exact_decodes = self.cost.exact_decodes.saturating_add(1);
-            self.cost.exact_bytes = self.cost.exact_bytes.saturating_add(length);
+            self.cost.add_exact_decode(length);
             let verdict = jpeg::validate(&mut stream, ByteOffset::new(0), length, self.scratch);
             path.is_whole = matches!(verdict, Ok(Verdict::Whole(whole)) if whole == length);
         }
@@ -1501,8 +1497,7 @@ impl<R: Read + Seek> Search<'_, R> {
             let units = units + usize::from(next.is_some());
             let track = self.decoder.track(&mark, rival, units, &mut Vec::new());
             let cost = &mut self.decoder.cost;
-            cost.path_decodes = cost.path_decodes.saturating_add(1);
-            cost.path_bytes = cost.path_bytes.saturating_add(track.bytes);
+            cost.add_path_decode(track.bytes);
             self.joins[index].has_twin = match next {
                 None => matches!(track.end, End::Whole(_)),
                 Some(next) => track.marks.iter().any(|mark| {

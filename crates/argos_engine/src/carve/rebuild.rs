@@ -365,8 +365,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let start = extents.first()?.start;
         let mut extents = extents.to_vec();
         let mut bytes = self.read(&extents)?;
-        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-        self.cost.path_bytes = self.cost.path_bytes.saturating_add(bytes.len() as u64);
+        self.cost.add_path_decode(bytes.len() as u64);
         let mut units = Units::read(&bytes, header, first, start.get(), self.scratch)?;
         let across = self.photograph.across();
         if units.len() < LEAST_ROWS * across {
@@ -472,8 +471,7 @@ impl<R: Read + Seek> Search<'_, R> {
             return None;
         }
         let bytes = self.read(&[range])?;
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(range.len);
+        self.cost.add_hypothesis(range.len);
         Some((start, bytes))
     }
 
@@ -1082,8 +1080,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// The bytes of the medium in `range`, to look for pieces in them.
     fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
         let length = range.end.checked_sub(range.start)?;
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(length);
+        self.cost.add_hypothesis(length);
         self.read(&[ByteRange::new(ByteOffset::new(range.start), length)])
     }
 

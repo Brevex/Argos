@@ -639,8 +639,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         ExtentReader::new(self.src, &[range])
             .read_to_end(&mut bytes)
             .ok()?;
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(length);
+        self.cost.add_hypothesis(length);
         (bytes.len() as u64 == length).then_some(bytes)
     }
 

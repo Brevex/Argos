@@ -37,8 +37,7 @@ impl Composed {
     /// can be looked at. A decoder of pictures asks more of a header than its data does.
     pub(super) fn is_image(&self, scratch: &mut Scratch, cost: &mut Cost) -> bool {
         let length = self.bytes.len() as u64;
-        cost.exact_decodes = cost.exact_decodes.saturating_add(1);
-        cost.exact_bytes = cost.exact_bytes.saturating_add(length);
+        cost.add_exact_decode(length);
         let (src, start) = (&mut Cursor::new(&self.bytes), ByteOffset::new(0));
         let verdict = jpeg::validate(src, start, length, scratch);
         matches!(verdict, Ok(Verdict::Whole(whole)) if whole == length)
