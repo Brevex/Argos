@@ -22,7 +22,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::entropy::JpegHeader;
-use super::evidence::{count, real};
+use super::evidence::{to_f32, to_usize};
 use crate::finding::{Format, PixelImage};
 
 /// Largest image this module decodes. Its bytes and its pixels are in memory at
@@ -92,7 +92,7 @@ pub fn dimensions(format: Format, bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// A frame as a decoder states it, or `None` when it is empty or exceeds
 /// [`MAX_RGBA_PIXELS`].
-fn affordable((width, height): (usize, usize)) -> Option<(u32, u32)> {
+fn checked_frame((width, height): (usize, usize)) -> Option<(u32, u32)> {
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     let pixels = u64::from(width).checked_mul(u64::from(height))?;
     (1..=MAX_RGBA_PIXELS)
@@ -122,7 +122,7 @@ fn jpeg_decoder(bytes: &[u8]) -> JpegDecoder<std::io::Cursor<&[u8]>> {
 /// Leaves the decoder ready to decode.
 fn jpeg_frame(decoder: &mut JpegDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
-    affordable(decoder.dimensions()?)
+    checked_frame(decoder.dimensions()?)
 }
 
 /// A PNG decoder over `bytes`, bounded the way this module bounds every decode.
@@ -139,7 +139,7 @@ fn png_decoder(bytes: &[u8]) -> zune_png::PngDecoder<std::io::Cursor<&[u8]>> {
 /// Leaves the decoder ready to decode.
 fn png_frame(decoder: &mut zune_png::PngDecoder<std::io::Cursor<&[u8]>>) -> Option<(u32, u32)> {
     decoder.decode_headers().ok()?;
-    affordable(decoder.dimensions()?)
+    checked_frame(decoder.dimensions()?)
 }
 
 /// Decodes a PNG and expands whatever colorspace it stored to RGBA.
@@ -244,30 +244,30 @@ pub(super) fn decode_ycbcr(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 
 /// Pixels of a line that are compared at a time. Fewer say little, and along
 /// more of them the picture changes.
-const WINDOW: usize = 64;
+const WINDOW_PIXELS: usize = 64;
 
 /// Lines above a join and below it that say how alike they are there. A video
 /// camera draws its lines in pairs, and only the third is of another.
-const NEAR: usize = 3;
+const NEIGHBOR_ROWS: usize = 3;
 
 /// How much of what varies along a line is grain and rounding, as a variance. A
 /// line that varies by no more than that foretells nothing.
-const GRAIN: f64 = 2.0;
+const NOISE_VARIANCE: f64 = 2.0;
 
 /// The share of a line that no other foretells, however alike they are.
-const LEAST_LEFT: f64 = 0.03;
+const MIN_UNEXPLAINED: f64 = 0.03;
 
 /// How bright each pixel of a photograph is, as far as its data goes.
 #[derive(Debug)]
 pub(super) struct Raster {
     width: usize,
-    levels: Vec<u8>,
+    brightness: Vec<u8>,
     /// Units in a row of the picture, and the pixels of one.
-    across: usize,
-    unit_columns: usize,
-    unit_rows: usize,
+    mcus_per_row: usize,
+    mcu_width: usize,
+    mcu_height: usize,
     /// Units that show nothing of the photograph.
-    missing: Vec<Range<usize>>,
+    missing_mcus: Vec<Range<usize>>,
 }
 
 impl Raster {
@@ -278,19 +278,19 @@ impl Raster {
         let (unit_columns, unit_rows) = header.mcu_size();
         Some(Self {
             width,
-            levels,
-            across: count(header.mcus_per_row()),
-            unit_columns: count(unit_columns),
-            unit_rows: count(unit_rows),
-            missing: Vec::new(),
+            brightness: levels,
+            mcus_per_row: to_usize(header.mcus_per_row()),
+            mcu_width: to_usize(unit_columns),
+            mcu_height: to_usize(unit_rows),
+            missing_mcus: Vec::new(),
         })
     }
 
     /// The same for a photograph of which some units are `missing`. No line in them
     /// says anything.
-    pub(super) fn without(self, missing: &[Range<usize>]) -> Self {
+    pub(super) fn without_mcus(self, missing: &[Range<usize>]) -> Self {
         Self {
-            missing: missing.to_vec(),
+            missing_mcus: missing.to_vec(),
             ..self
         }
     }
@@ -303,36 +303,36 @@ impl Raster {
     /// where that is less it says nothing: a leaf ends somewhere, and a sky is
     /// all grain. This is by how much more that leaves open, as a logarithm, and
     /// it is less than nothing where the picture goes on.
-    pub(super) fn torn(&self, units: Range<usize>) -> f32 {
+    pub(super) fn discontinuity(&self, units: Range<usize>) -> f32 {
         /// Units that are garbled in any join but the right one: the one that
         /// goes across it, and the next.
         const GARBLED: usize = 2;
 
         let mut unit = units.start + GARBLED;
-        let end = units.end.min(units.start + self.across);
+        let end = units.end.min(units.start + self.mcus_per_row);
         let mut speaks = 0.0;
         while unit < end {
-            let row = unit / self.across;
-            let row_end = end.min((row + 1) * self.across);
-            let (y, first) = (row * self.unit_rows, row * self.across);
-            let columns = (unit - first) * self.unit_columns..(row_end - first) * self.unit_columns;
+            let row = unit / self.mcus_per_row;
+            let row_end = end.min((row + 1) * self.mcus_per_row);
+            let (y, first) = (row * self.mcu_height, row * self.mcus_per_row);
+            let columns = (unit - first) * self.mcu_width..(row_end - first) * self.mcu_width;
             let columns = columns.start..columns.end.min(self.width);
-            for x in columns.clone().step_by(WINDOW) {
-                if x + WINDOW > columns.end {
+            for x in columns.clone().step_by(WINDOW_PIXELS) {
+                if x + WINDOW_PIXELS > columns.end {
                     break;
                 }
-                let next = first + self.across + (x + WINDOW).div_ceil(self.unit_columns);
-                let near = (1..=NEAR).flat_map(|off| [y.checked_sub(off), Some(y + off)]);
+                let next = first + self.mcus_per_row + (x + WINDOW_PIXELS).div_ceil(self.mcu_width);
+                let near = (1..=NEIGHBOR_ROWS).flat_map(|off| [y.checked_sub(off), Some(y + off)]);
                 // Where the rows of units above and below meet the next ones.
                 let rows = [
-                    y.checked_sub(self.unit_rows),
-                    (next <= units.end).then_some(y + self.unit_rows),
+                    y.checked_sub(self.mcu_height),
+                    (next <= units.end).then_some(y + self.mcu_height),
                 ];
                 let around = near.chain(rows).flatten();
-                let around = around.filter_map(|y| self.foretold(x, y));
+                let around = around.filter_map(|y| self.explained_by_row_above(x, y));
                 let least = around.fold(1.0, f64::min);
-                if let Some(here) = self.foretold(x, y) {
-                    speaks += foretells_less(here, least, WINDOW);
+                if let Some(here) = self.explained_by_row_above(x, y) {
+                    speaks += explanation_loss(here, least, WINDOW_PIXELS);
                 }
             }
             unit = row_end;
@@ -350,31 +350,33 @@ impl Raster {
     ///
     /// A picture that is drawn with its rows cut at the wrong unit goes on across the edges
     /// of the drawing, and not at its own.
-    pub(super) fn columns(&self, units: usize, end: usize) -> Vec<f32> {
-        let seams = self.seams(end.saturating_sub(units)..end);
+    pub(super) fn column_scores(&self, units: usize, end: usize) -> Vec<f32> {
+        let seams = self.column_discontinuities(end.saturating_sub(units)..end);
         // The column that it was drawn in, but for whole rows.
-        let drawn = end + units * (self.across - 1);
-        let last = |first: usize| (drawn + self.across - first - 1) % self.across;
-        (0..self.across).map(|first| seams[last(first)]).collect()
+        let drawn = end + units * (self.mcus_per_row - 1);
+        let last = |first: usize| (drawn + self.mcus_per_row - first - 1) % self.mcus_per_row;
+        (0..self.mcus_per_row)
+            .map(|first| seams[last(first)])
+            .collect()
     }
 
     /// How much the pixels speak against going on from a unit to the one behind it, for
     /// each column of units in the rows that lie in `units` as a whole. The last unit
     /// of a row goes on with the first of the next.
     ///
-    /// It is the same as [`Raster::torn`] asks, of columns of pixels.
-    fn seams(&self, units: Range<usize>) -> Vec<f32> {
+    /// It is the same as [`Raster::discontinuity`] asks, of columns of pixels.
+    fn column_discontinuities(&self, units: Range<usize>) -> Vec<f32> {
         /// Lines that are compared at a time.
         const LINES: usize = 32;
 
-        let rows = units.start.div_ceil(self.across)..units.end / self.across;
-        let at_once = (LINES / self.unit_rows).max(1);
-        let last = self.unit_columns - 1;
-        let mut seams = vec![0.0; self.across];
+        let rows = units.start.div_ceil(self.mcus_per_row)..units.end / self.mcus_per_row;
+        let at_once = (LINES / self.mcu_height).max(1);
+        let last = self.mcu_width - 1;
+        let mut seams = vec![0.0; self.mcus_per_row];
         for (column, seam) in seams.iter_mut().enumerate() {
             let mut speaks = 0.0;
             for first in rows.clone().step_by(at_once) {
-                let of_rows = |row: usize| row * self.across + column;
+                let of_rows = |row: usize| row * self.mcus_per_row + column;
                 let shown = (first..first + at_once).map(of_rows);
                 if shown.clone().any(|unit| unit + 1 >= units.end) {
                     break;
@@ -383,14 +385,14 @@ impl Raster {
                 // one before it foretells.
                 let foretold = |x: usize| {
                     let pairs = shown.clone().flat_map(|unit| {
-                        let lines = 0..self.unit_rows;
-                        lines.map(move |y| (self.level(unit, x - 1, y), self.level(unit, x, y)))
+                        let lines = 0..self.mcu_height;
+                        lines.map(move |y| (self.pixel(unit, x - 1, y), self.pixel(unit, x, y)))
                     });
-                    share(pairs)
+                    squared_correlation(pairs)
                 };
                 let here = foretold(last + 1);
                 let near = [last - 1, last, last + 2, last + 3].map(foretold);
-                speaks += foretells_less(here, near.into_iter().fold(1.0, f64::min), LINES);
+                speaks += explanation_loss(here, near.into_iter().fold(1.0, f64::min), LINES);
             }
             #[expect(
                 clippy::cast_possible_truncation,
@@ -404,43 +406,46 @@ impl Raster {
 
     /// The pixel that lies `x` columns and `y` lines behind the first one of `unit`. Those
     /// behind its last column are in the unit behind it.
-    fn level(&self, unit: usize, x: usize, y: usize) -> u8 {
-        let (unit, x) = (unit + x / self.unit_columns, x % self.unit_columns);
-        let (row, column) = (unit / self.across, unit % self.across);
-        let line = row * self.unit_rows + y;
-        let at = line * self.width + column * self.unit_columns + x;
-        self.levels.get(at).copied().unwrap_or(0)
+    fn pixel(&self, unit: usize, x: usize, y: usize) -> u8 {
+        let (unit, x) = (unit + x / self.mcu_width, x % self.mcu_width);
+        let (row, column) = (unit / self.mcus_per_row, unit % self.mcus_per_row);
+        let line = row * self.mcu_height + y;
+        let at = line * self.width + column * self.mcu_width + x;
+        self.brightness.get(at).copied().unwrap_or(0)
     }
 
     /// The share of the line `y` that the one above it foretells, over a window
     /// from column `x` on.
-    fn foretold(&self, x: usize, y: usize) -> Option<f64> {
+    fn explained_by_row_above(&self, x: usize, y: usize) -> Option<f64> {
         let line = |y: usize| {
-            let row = y / self.unit_rows * self.across;
-            let units = row + x / self.unit_columns..row + (x + WINDOW).div_ceil(self.unit_columns);
-            let mut missing = self.missing.iter();
+            let row = y / self.mcu_height * self.mcus_per_row;
+            let units =
+                row + x / self.mcu_width..row + (x + WINDOW_PIXELS).div_ceil(self.mcu_width);
+            let mut missing = self.missing_mcus.iter();
             if missing.any(|gone| gone.start < units.end && units.start < gone.end) {
                 return None;
             }
-            self.levels
+            self.brightness
                 .get(y * self.width + x..)?
-                .first_chunk::<WINDOW>()
+                .first_chunk::<WINDOW_PIXELS>()
         };
         let (above, below) = (line(y.checked_sub(1)?)?, line(y)?);
-        Some(share(above.iter().copied().zip(below.iter().copied())))
+        Some(squared_correlation(
+            above.iter().copied().zip(below.iter().copied()),
+        ))
     }
 }
 
 /// How much more a line leaves open that `here` tells its share of, than the one
 /// of which the least is told around there does. Both have so many `pixels`.
-fn foretells_less(here: f64, least: f64, pixels: usize) -> f64 {
-    let left = |share: f64| 1.0 - share + LEAST_LEFT;
-    f64::from(real(pixels)) / 2.0 * (left(here) / left(least)).ln()
+fn explanation_loss(here: f64, least: f64, pixels: usize) -> f64 {
+    let left = |share: f64| 1.0 - share + MIN_UNEXPLAINED;
+    f64::from(to_f32(pixels)) / 2.0 * (left(here) / left(least)).ln()
 }
 
 /// The share that one of two lines foretells of the other, whose pixels these are: the
 /// square of their correlation, and nothing when they run against each other.
-fn share(pixels: impl Iterator<Item = (u8, u8)>) -> f64 {
+fn squared_correlation(pixels: impl Iterator<Item = (u8, u8)>) -> f64 {
     // Each of these fits, for a window of bytes.
     let [
         mut one,
@@ -459,7 +464,7 @@ fn share(pixels: impl Iterator<Item = (u8, u8)>) -> f64 {
         both += first * second;
         pairs += 1;
     }
-    let grain = GRAIN * f64::from(pairs) * f64::from(pairs);
+    let grain = NOISE_VARIANCE * f64::from(pairs) * f64::from(pairs);
     let varies = f64::from(pairs * ones - one * one) + grain;
     let vary = f64::from(pairs * others - other * other) + grain;
     let common = f64::from((pairs * both - one * other).max(0));
@@ -471,7 +476,7 @@ mod tests {
     use std::io::Cursor;
     use std::ops::Range;
 
-    use super::{JpegHeader, Raster, count};
+    use super::{JpegHeader, Raster, to_usize};
     use crate::carve::Scratch;
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
@@ -482,7 +487,7 @@ mod tests {
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
         let header = JpegHeader::read(src, ByteOffset::new(0), end, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
-        assert_eq!(count(header.mcu_count()), 64 * 96);
+        assert_eq!(to_usize(header.mcu_count()), 64 * 96);
         Raster::decode(&bytes, &header).expect("a picture")
     }
 
@@ -490,14 +495,14 @@ mod tests {
     fn joined(first: &Raster, second: &Raster, unit: usize) -> Raster {
         let at = |pixel: usize| {
             let (x, y) = (pixel % first.width, pixel / first.width);
-            y / first.unit_rows * first.across + x / first.unit_columns
+            y / first.mcu_height * first.mcus_per_row + x / first.mcu_width
         };
-        let levels = first.levels.iter().zip(&second.levels).enumerate();
+        let levels = first.brightness.iter().zip(&second.brightness).enumerate();
         let levels =
             levels.map(|(pixel, (one, other))| if at(pixel) < unit { *one } else { *other });
         Raster {
-            levels: levels.collect(),
-            missing: Vec::new(),
+            brightness: levels.collect(),
+            missing_mcus: Vec::new(),
             ..*first
         }
     }
@@ -516,13 +521,13 @@ mod tests {
         let own = shot(0x5C0E_0000, (0, 0));
         // Below its horizon.
         for units in places(42..88) {
-            let itself = own.torn(units.clone());
+            let itself = own.discontinuity(units.clone());
             assert!(itself < -60.0, "{units:?}: {itself}");
         }
         for moved in [(2, 0), (0, 2), (6, 4), (20, 9)] {
             let other = shot(0x5C0E_0000, moved);
             for units in places(42..88) {
-                let speaks = joined(&own, &other, units.start).torn(units.clone());
+                let speaks = joined(&own, &other, units.start).discontinuity(units.clone());
                 assert!(speaks > 60.0, "{moved:?}, {units:?}: {speaks}");
             }
         }
@@ -534,7 +539,7 @@ mod tests {
         let [own, other] = [(0, 0), (6, 4)].map(|moved| shot(0x5C0E_0000, moved));
         for units in places(2..37) {
             for picture in [&own, &joined(&own, &other, units.start)] {
-                let speaks = picture.torn(units.clone());
+                let speaks = picture.discontinuity(units.clone());
                 assert!(speaks.abs() < 30.0, "{units:?}: {speaks}");
             }
         }
@@ -545,11 +550,11 @@ mod tests {
     #[test]
     fn lines_that_come_in_threes_do_not_speak_against_a_picture() {
         let mut drawn = shot(0x5C0E_0000, (0, 0));
-        let lines = drawn.levels.chunks(drawn.width);
+        let lines = drawn.brightness.chunks(drawn.width);
         let larger = lines.flat_map(|line| [line; 3]).take(768);
-        drawn.levels = larger.flatten().copied().collect();
+        drawn.brightness = larger.flatten().copied().collect();
         for units in places(2..88) {
-            let speaks = drawn.torn(units.clone());
+            let speaks = drawn.discontinuity(units.clone());
             assert!(speaks < 10.0, "{units:?}: {speaks}");
         }
     }

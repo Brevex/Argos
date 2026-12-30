@@ -12,7 +12,7 @@ use argos_engine::carve::entropy::JpegHeader;
 use argos_engine::carve::join::Photograph;
 use argos_engine::carve::raster::decode_rgba;
 use argos_engine::carve::rebuild::{self, Rebuilt};
-use argos_engine::carve::strands::Strands;
+use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{self, BLOCK_BYTES as BLOCK, ClusterGrid, Scratch, Verdict};
 use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, ResumePoint, Spans};
 use argos_engine::fixture::images::{Camera, Disk, Noise};
@@ -86,12 +86,12 @@ impl Holed {
         let grid = ClusterGrid::of_blocks(start.get());
         let photograph = Photograph::read(src, start, end, grid, scratch);
         let photograph = photograph.expect(MEMORY).expect("a header that says all");
-        let mut strands = Strands::default();
+        let mut strands = DecodableRuns::default();
         let read = strands.read(src, photograph.header(), 0..end, end, scratch);
         read.expect(MEMORY);
         let known = [range(self.at, held)];
         let taken: Spans = taken.iter().chain(&known).copied().collect();
-        let (endings, strays) = (strands.endings(), strands.strays(&taken));
+        let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
         rebuild::around(src, &photograph, &known, &endings, &strays, &taken, scratch).0
     }
 

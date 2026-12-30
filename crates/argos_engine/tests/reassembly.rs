@@ -12,7 +12,7 @@ use argos_engine::carve::entropy::{JpegHeader, ScanSource};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
 use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
 use argos_engine::carve::raster::decode_rgba;
-use argos_engine::carve::strands::Strands;
+use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, BrokenImage, ClusterGrid, Cost, Scratch, Verdict,
 };
@@ -174,7 +174,7 @@ fn join_until(
     let scratch = &mut Scratch::new();
     let photograph = Photograph::read(src, header, end, grid, scratch);
     let photograph = photograph.expect(MEMORY).expect("a header that says all");
-    let mut strands = Strands::default();
+    let mut strands = DecodableRuns::default();
     let read = strands.read(src, photograph.header(), 0..end, end, scratch);
     read.expect(MEMORY);
     let ground = Ground {
@@ -947,7 +947,7 @@ fn one_reading_serves_photographs_of_every_quality() {
         reader.header().coding_key(),
         photograph.header().coding_key()
     );
-    let mut strands = Strands::default();
+    let mut strands = DecodableRuns::default();
     strands
         .read(src, reader.header(), 0..end, end, scratch)
         .expect(MEMORY);

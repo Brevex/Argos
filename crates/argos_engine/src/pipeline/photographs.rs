@@ -6,7 +6,7 @@
 //! 1. The first piece of each photograph is followed to its end. That says which
 //!    bytes are the photograph's own, and how surely.
 //! 2. The data of JPEGs that nobody has is read once for each coding, in the
-//!    order of the medium, and what it says is kept in memory ([`Strands`]).
+//!    order of the medium, and what it says is kept in memory ([`DecodableRuns`]).
 //! 3. Each photograph is put together as if there were no other. Where two of them
 //!    come to the same bytes, the one with the surer joins has them, and the other
 //!    is put together again without.
@@ -40,7 +40,7 @@ use crate::carve::entropy::JpegHeader;
 use crate::carve::graft::{self, Lender};
 use crate::carve::join::{self, Beginning, Ground, Path, Photograph};
 use crate::carve::rebuild::{self, Rebuilt};
-use crate::carve::strands::{Endings, Strands, Stray};
+use crate::carve::runs::{DecodableRuns, ImageEnds, OrphanRun};
 use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, Cost, MAX_IMAGE_BYTES, Scratch};
 use crate::finding::{
     ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
@@ -356,7 +356,7 @@ fn search<V: Read + Seek + Send>(
     outcome.is_index_full |= is_full;
 
     let of_coding = codings.iter().zip(&index);
-    let mut open: Vec<(usize, &Strands)> = of_coding
+    let mut open: Vec<(usize, &DecodableRuns)> = of_coding
         .flat_map(|((_, coding), strands)| {
             coding
                 .photographs
@@ -413,17 +413,17 @@ fn search<V: Read + Seek + Send>(
     let known = go_around(broken, &index, wanted, workers, taken, setting, outcome);
 
     // Data that reads as that of two codings is there for each of them.
-    let mut alike: BTreeMap<Box<[u8]>, (&Strands, Vec<Lender>)> = BTreeMap::new();
+    let mut alike: BTreeMap<Box<[u8]>, (&DecodableRuns, Vec<Lender>)> = BTreeMap::new();
     for ((header, coding), strands) in codings.iter().zip(&index) {
         let (_, lenders) = alike
             .entry(header.coding_key_without_layout())
             .or_insert_with(|| (strands, Vec::new()));
         lenders.extend(coding.lenders.iter().cloned());
     }
-    let strays: Vec<(Stray, &[Lender])> = alike
+    let strays: Vec<(OrphanRun, &[Lender])> = alike
         .values()
         .flat_map(|(strands, lenders)| {
-            let strays = strands.strays(&known).into_iter();
+            let strays = strands.orphans(&known).into_iter();
             strays.map(|stray| (stray, &**lenders))
         })
         .collect();
@@ -432,7 +432,7 @@ fn search<V: Read + Seek + Send>(
 
 /// Shows the pieces of photographs in `strays`, each with one of the headers beside it.
 fn show<V: Read + Seek + Send>(
-    strays: &[(Stray, &[Lender])],
+    strays: &[(OrphanRun, &[Lender])],
     workers: &mut [Worker<'_, V>],
     setting: Setting<'_>,
     outcome: &mut Outcome,
@@ -473,7 +473,7 @@ fn show<V: Read + Seek + Send>(
 /// all.
 fn go_around<V: Read + Seek + Send>(
     mut broken: Vec<(usize, usize)>,
-    index: &[Strands],
+    index: &[DecodableRuns],
     wanted: &mut [Wanted],
     workers: &mut [Worker<'_, V>],
     taken: &mut Spans,
@@ -496,12 +496,12 @@ fn go_around<V: Read + Seek + Send>(
         photograph.keep_free(&known);
         known.extend(photograph.path.extents.iter().copied());
     }
-    let endings: Vec<Endings<'_>> = index.iter().map(Strands::endings).collect();
+    let endings: Vec<ImageEnds<'_>> = index.iter().map(DecodableRuns::image_ends).collect();
     for round in 0..MAX_ROUNDS {
         let mut claimed = taken.clone();
         claimed.unite(known.clone());
-        let strays = index.iter().map(|strands| strands.strays(&claimed));
-        let strays: Vec<Vec<Stray>> = strays.collect();
+        let strays = index.iter().map(|strands| strands.orphans(&claimed));
+        let strays: Vec<Vec<OrphanRun>> = strays.collect();
         let found = answers(&broken, workers, counter, |worker, &(which, of)| {
             if round == 0 {
                 counter.step();
@@ -747,27 +747,32 @@ fn read_index<V: Read + Seek + Send>(
     workers: &mut [Worker<'_, V>],
     taken: &Spans,
     setting: Setting<'_>,
-) -> (Vec<Strands>, bool) {
+) -> (Vec<DecodableRuns>, bool) {
     /// Stretches that each thread reads before what they said is counted.
     const AT_ONCE: usize = 8;
 
-    let memory = |strands: &[Strands]| strands.iter().map(Strands::memory).sum::<usize>();
+    let memory = |strands: &[DecodableRuns]| {
+        strands
+            .iter()
+            .map(DecodableRuns::memory_bytes)
+            .sum::<usize>()
+    };
     let counter = setting.counter;
     let left = setting.leftovers.iter();
     let stretches = stretches(left.flat_map(|&run| taken.gaps_in(run)));
-    let mut index: Vec<Strands> = codings.iter().map(|_| Strands::default()).collect();
+    let mut index: Vec<DecodableRuns> = codings.iter().map(|_| DecodableRuns::default()).collect();
     let mut held = 0;
     let turn = Mutex::new(());
     for stretches in stretches.chunks(AT_ONCE * workers.len().max(1)) {
         let read = answers(stretches, workers, counter, |worker, stretch| {
             let Worker { view, scratch } = worker;
             view.fetch_in(&turn, stretch.range.clone());
-            let mut said: Vec<Strands> = Vec::with_capacity(codings.len());
+            let mut said: Vec<DecodableRuns> = Vec::with_capacity(codings.len());
             for (header, coding) in codings {
                 let room = STRETCH_BYTES.saturating_sub(memory(&said) as u64);
-                let mut strands = Strands::default();
+                let mut strands = DecodableRuns::default();
                 for run in &stretch.runs {
-                    if counter.must_stop() || strands.memory() as u64 >= room {
+                    if counter.must_stop() || strands.memory_bytes() as u64 >= room {
                         break;
                     }
                     let limit = taken.next_covered(run.start).min(setting.end);
@@ -776,7 +781,7 @@ fn read_index<V: Read + Seek + Send>(
                     let _ = strands.read(view, header, run.clone(), limit, scratch);
                 }
                 if coding.photographs.is_empty() {
-                    strands.leave_ranges();
+                    strands.keep_only_ranges();
                 }
                 strands.shrink_to_fit();
                 said.push(strands);

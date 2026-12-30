@@ -34,7 +34,7 @@ use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
 use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
 use argos_engine::carve::rebuild::{self, Rebuilt};
-use argos_engine::carve::strands::Strands;
+use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
     self, BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Detector, ExtentReader, Scratch,
     Verdict, entropy, jpeg, raster,
@@ -940,7 +940,7 @@ fn read_photographs(medium: &[u8], headers: &BTreeSet<ByteOffset>) {
         if let Some(broken) = join::torn(src, &photograph, len, scratch) {
             check_verdict(&Verdict::Broken(broken), header, len);
         }
-        let mut strands = Strands::default();
+        let mut strands = DecodableRuns::default();
         let src = &mut Metered::new(medium);
         let read = strands.read(src, photograph.header(), 0..len, len, scratch);
         read.expect("read");
@@ -1012,12 +1012,12 @@ fn put_around_gaps(medium: &[u8]) -> usize {
         return 0;
     };
     let (beginning, _) = join::begin(src, &photograph, &Spans::default(), len, scratch);
-    let mut strands = Strands::default();
+    let mut strands = DecodableRuns::default();
     let read = strands.read(src, photograph.header(), 0..len, len, scratch);
     read.expect("read");
     let (src, head) = (&mut Metered::new(medium), [beginning.range]);
     let taken: Spans = head.into_iter().collect();
-    let (endings, strays) = (strands.endings(), strands.strays(&taken));
+    let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
     let (rebuilt, _) = rebuild::around(src, &photograph, &head, &endings, &strays, &taken, scratch);
     let Some(Rebuilt {
         beginning, parts, ..
@@ -1129,10 +1129,10 @@ fn show_pieces(medium: &[u8]) -> usize {
     for lender in own.expect("read").into_iter().chain([typical]) {
         let src = &mut Metered::new(medium);
         let header = lender.header(scratch).expect("it reads nothing");
-        let mut strands = Strands::default();
+        let mut strands = DecodableRuns::default();
         let read = strands.read(src, &header, 0..len, len, scratch);
         read.expect("read");
-        for stray in strands.strays(&Spans::default()) {
+        for stray in strands.orphans(&Spans::default()) {
             let src = &mut Metered::new(medium);
             let lenders = std::slice::from_ref(&lender);
             let (grafts, _) = graft::pieces(src, stray, lenders, &grids, scratch, &|| false);

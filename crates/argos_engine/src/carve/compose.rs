@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::ops::{ControlFlow, Range};
 
 use super::entropy::{self, DcRanges, DcValues, DecoderPosition, JpegHeader, ScanSource, ScanStop};
-use super::evidence::{Look, count, real};
+use super::evidence::{McuSample, to_f32, to_usize};
 use super::join::MAX_UNITS;
 use super::raster::Raster;
 use super::{Cost, SECTOR_BYTES, Scratch, Verdict, jpeg, raster};
@@ -67,7 +67,7 @@ pub fn compose(
     let (src, end) = (&mut Cursor::new(own), own.len() as u64);
     let (header, first) = JpegHeader::read(src, ByteOffset::new(0), end, scratch).ok()??;
     let interval = u32::from(header.restart_interval());
-    if count(header.mcu_count()) > MAX_UNITS {
+    if to_usize(header.mcu_count()) > MAX_UNITS {
         return None;
     }
     let mut file = BitWriter::behind(own.get(..usize::try_from(first.byte_offset()).ok()?)?);
@@ -135,7 +135,7 @@ pub fn compose(
         beginning,
         missing: missing
             .into_iter()
-            .map(|units| count(units.start)..count(units.end))
+            .map(|units| to_usize(units.start)..to_usize(units.end))
             .collect(),
     })
 }
@@ -146,7 +146,7 @@ const RATED_ROWS: usize = 4;
 /// Units that were decoded one after the other from bytes in memory.
 #[derive(Clone)]
 pub(super) struct Units {
-    pub(super) looks: Vec<Look>,
+    pub(super) looks: Vec<McuSample>,
     pub(super) spreads: Vec<DcRanges>,
     /// The place in front of the first, and the one behind each.
     places: Vec<DecoderPosition>,
@@ -199,9 +199,9 @@ impl Units {
                 behind
             });
             units.spreads.push(unit.dc_ranges);
-            units.looks.push(Look {
+            units.looks.push(McuSample {
                 level: level(&unit.dc_sums),
-                edges: unit.edge_rows,
+                edge_rows: unit.edge_rows,
             });
             if units.looks.len() < MAX_UNITS || unit.next.mcu_index() == header.mcu_count() {
                 ControlFlow::Continue(())
@@ -256,8 +256,8 @@ impl Units {
         let units = units.start..units.end.min(self.len());
         let bits =
             self.places.get(units.end)?.bit_offset() - self.places.get(units.start)?.bit_offset();
-        let bytes = real(usize::try_from(bits / 8).ok()?);
-        (!units.is_empty()).then(|| bytes / real(units.len()))
+        let bytes = to_f32(usize::try_from(bits / 8).ok()?);
+        (!units.is_empty()).then(|| bytes / to_f32(units.len()))
     }
 }
 
@@ -402,7 +402,7 @@ impl<'a> Entered<'a> {
         let last_at = (self.from as u64 + last.byte_offset()).checked_sub(at as u64)?;
         file.copy(bytes, &place, &last.rebased(last_at));
         let raster = Raster::decode(&file.finish(), header)?;
-        Some(raster.without(std::slice::from_ref(&(0..first))))
+        Some(raster.without_mcus(std::slice::from_ref(&(0..first))))
     }
 }
 

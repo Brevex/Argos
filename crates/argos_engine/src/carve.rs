@@ -20,7 +20,7 @@ mod piece;
 pub mod png;
 pub mod raster;
 pub mod rebuild;
-pub mod strands;
+pub mod runs;
 
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 

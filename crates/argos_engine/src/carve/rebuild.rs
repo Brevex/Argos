@@ -29,12 +29,13 @@ use std::ops::Range;
 use super::compose::{Composed, Entered, Units, compose};
 use super::entropy::{DcValues, Level};
 use super::evidence::{
-    Guide, Look, Overview, Shown, Sketch, Thumbnail, WINDOW_UNITS, count, levels_of, real, whole,
+    McuSample, PredictionMap, Predictor, Thumbnail, ThumbnailMatch, ThumbnailOverlay, WINDOW_MCUS,
+    floor_to_usize, to_f32, to_usize, window_levels,
 };
 use super::join::{Photograph, TORN};
 use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
 use super::raster::Raster;
-use super::strands::{Ending, Endings, Stray};
+use super::runs::{ImageEnd, ImageEnds, OrphanRun};
 use super::{Cost, ExtentReader, SECTOR_BYTES, Scratch, is_blank, raster};
 use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans};
 
@@ -115,8 +116,8 @@ pub fn around<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
     head: &[ByteRange],
-    endings: &Endings<'_>,
-    strays: &[Stray],
+    endings: &ImageEnds<'_>,
+    strays: &[OrphanRun],
     taken: &Spans,
     scratch: &mut Scratch,
 ) -> (Option<Rebuilt>, Cost) {
@@ -275,8 +276,8 @@ impl<R: Read + Seek> Search<'_, R> {
     fn run(
         &mut self,
         extents: &[ByteRange],
-        endings: &Endings<'_>,
-        strays: &[Stray],
+        endings: &ImageEnds<'_>,
+        strays: &[OrphanRun],
     ) -> Option<Rebuilt> {
         let mut head = self.head(extents)?;
         self.go_on(&mut head, strays);
@@ -304,19 +305,19 @@ impl<R: Read + Seek> Search<'_, R> {
         &mut self,
         thumbnail: &Thumbnail,
         head: &Head,
-        endings: &Endings<'_>,
-        strays: &[Stray],
+        endings: &ImageEnds<'_>,
+        strays: &[OrphanRun],
     ) -> (Vec<Candidate>, usize) {
         let header = self.photograph.header();
         let looks = &head.units.looks;
         // When the beginning does not say how the thumbnail lies, the end has to.
-        let sketches = match Sketch::choose(thumbnail, header, looks, looks.len()) {
+        let sketches = match ThumbnailOverlay::best_match(thumbnail, header, looks, looks.len()) {
             Some(sketch) => vec![sketch],
-            None => Sketch::of(thumbnail, header).collect(),
+            None => ThumbnailOverlay::layouts(thumbnail, header).collect(),
         };
         let views = sketches.iter();
-        let views = views.map(|sketch| Guide::new(header, Some(sketch), looks, looks.len()));
-        let views: Vec<Guide<'_>> = views.collect();
+        let views = views.map(|sketch| Predictor::new(header, Some(sketch), looks, looks.len()));
+        let views: Vec<Predictor<'_>> = views.collect();
 
         let near = self.near(&head.front, endings);
         let end = near.iter().find_map(|ending| {
@@ -405,7 +406,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The endings behind the `front` that can be the photograph's by what the index says
     /// of them, the likeliest first.
-    fn near(&self, front: &Front, endings: &Endings<'_>) -> Vec<Ending> {
+    fn near(&self, front: &Front, endings: &ImageEnds<'_>) -> Vec<ImageEnd> {
         /// Most that are read. Many of them are the ends of small images, which are
         /// read in no time.
         const MOST: usize = 8;
@@ -418,15 +419,17 @@ impl<R: Read + Seek> Search<'_, R> {
         let missing = self.photograph.total() - front.units;
         let most = u32::try_from(missing.saturating_sub(1)).unwrap_or(u32::MAX);
         let near = endings.within(front.end..self.furthest(front));
-        let mut near: Vec<(f32, Ending)> = near
+        let mut near: Vec<(f32, ImageEnd)> = near
             .filter_map(|ending| {
-                let place = |share: u32| endings.last_units(ending, most / PLACES * share);
+                let place = |share: u32| endings.last_mcus(ending, most / PLACES * share);
                 let places = (1..=PLACES).map(|share| (place(share), place(share - 1)));
                 let excess = places.filter_map(|((at, units), (next, fewer))| {
-                    let rate = real(usize::try_from(next.checked_sub(at)?).ok()?)
-                        / real(count(units.checked_sub(fewer).filter(|units| *units > 0)?));
+                    let rate = to_f32(usize::try_from(next.checked_sub(at)?).ok()?)
+                        / to_f32(to_usize(
+                            units.checked_sub(fewer).filter(|units| *units > 0)?,
+                        ));
                     let gap = at.checked_sub(front.end)?;
-                    let gone = missing.checked_sub(count(units))?;
+                    let gone = missing.checked_sub(to_usize(units))?;
                     Some(excess(gap, gone, front.rate_up_to(rate)).abs())
                 });
                 let least = excess.fold(f32::MAX, f32::min);
@@ -446,9 +449,9 @@ impl<R: Read + Seek> Search<'_, R> {
         /// Bytes to a unit that any photograph may have.
         const LEAST_RATE: f32 = 16.0;
 
-        let missing = real(self.photograph.total() - front.units);
+        let missing = to_f32(self.photograph.total() - front.units);
         let reach = missing * front.rate_up_to(0.0).max(LEAST_RATE) * BUSIER;
-        front.end.saturating_add(whole(reach) as u64)
+        front.end.saturating_add(floor_to_usize(reach) as u64)
     }
 
     /// The data in front of `ending`, as far back as it can be the photograph's, and
@@ -456,11 +459,11 @@ impl<R: Read + Seek> Search<'_, R> {
     fn back(
         &mut self,
         front: &Front,
-        endings: &Endings<'_>,
-        ending: &Ending,
+        endings: &ImageEnds<'_>,
+        ending: &ImageEnd,
     ) -> Option<(u64, Vec<u8>)> {
         let most = self.most(front);
-        let (at, _) = endings.last_units(ending, u32::try_from(most).ok()?);
+        let (at, _) = endings.last_mcus(ending, u32::try_from(most).ok()?);
         let sector = |at: u64| at - at % SECTOR_BYTES as u64;
         let start = sector(at).max(front.behind.next_multiple_of(SECTOR_BYTES as u64));
         let range = ByteRange::new(
@@ -485,10 +488,10 @@ impl<R: Read + Seek> Search<'_, R> {
     fn candidate<'g>(
         &mut self,
         head: &Head,
-        views: &[Guide<'g>],
-        endings: &Endings<'_>,
-        ending: &Ending,
-    ) -> Option<(Candidate, Guide<'g>)> {
+        views: &[Predictor<'g>],
+        endings: &ImageEnds<'_>,
+        ending: &ImageEnd,
+    ) -> Option<(Candidate, Predictor<'g>)> {
         let (start, bytes) = self.back(&head.front, endings, ending)?;
         // What was erased or never written has no data, and none in front of it is
         // that of this ending.
@@ -499,16 +502,17 @@ impl<R: Read + Seek> Search<'_, R> {
         let shown = views
             .iter()
             .filter_map(|guide| Some((self.shown(guide, &back.units.looks)?, guide)));
-        let (shown, guide) = shown.max_by(|one, other| one.0.tells.total_cmp(&other.0.tells))?;
-        if shown.tells < LEAST_TOLD {
+        let (shown, guide) =
+            shown.max_by(|one, other| one.0.evidence.total_cmp(&other.0.evidence))?;
+        if shown.evidence < LEAST_TOLD {
             return None;
         }
-        let values = self.fitted(&mut back.units, shown.off)?;
+        let values = self.fitted(&mut back.units, shown.level_shift)?;
         let at = self.border(head, &back, values, &shown)?;
         let mut back = self.entered(&head.front, start, &bytes, at, true)?;
-        let off = self.shown(guide, &back.units.looks)?.off;
+        let off = self.shown(guide, &back.units.looks)?.level_shift;
         let values = self.fitted(&mut back.units, off)?;
-        let end = self.weighed(&head.front, back, values, shown.tells)?;
+        let end = self.weighed(&head.front, back, values, shown.evidence)?;
         Some((end, *guide))
     }
 
@@ -527,7 +531,7 @@ impl<R: Read + Seek> Search<'_, R> {
         head: &Head,
         back: &Entered<'_>,
         values: DcValues,
-        shown: &Shown,
+        shown: &ThumbnailMatch,
     ) -> Option<usize> {
         /// What a window may tell against the photograph besides what a plain one does.
         /// Another shot of the scene tells less than that, and so goes on to where the
@@ -539,7 +543,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let borders = Border::all(self.photograph, back, &raster, self.photograph.total())?;
         let says = |index: usize| {
             let Border { own, torn, .. } = borders[index];
-            shown.last(own) + SLACK * real(own / WINDOW_UNITS) + torn / ALIKE
+            shown.evidence_of_last(own) + SLACK * to_f32(own / WINDOW_MCUS) + torn / ALIKE
         };
         let best = (0..borders.len()).max_by(|one, other| says(*one).total_cmp(&says(*other)))?;
         // In front of the first nothing decodes, or the picture is torn there. Nothing
@@ -567,9 +571,9 @@ impl<R: Read + Seek> Search<'_, R> {
     }
 
     /// What `looks` show when they are the last units of the photograph.
-    fn shown(&self, guide: &Guide<'_>, looks: &[Look]) -> Option<Shown> {
+    fn shown(&self, guide: &Predictor<'_>, looks: &[McuSample]) -> Option<ThumbnailMatch> {
         let first = self.photograph.total().checked_sub(looks.len())?;
-        guide.shown_from_the_end(looks, first)
+        guide.match_from_end(looks, first)
     }
 
     /// The last units of `bytes`, which lie at `start` of the medium and end with an
@@ -611,7 +615,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let gap = begins.checked_sub(front.end)?;
         let rate = front.rate_up_to(back.units.first_rate(across)?);
         let excess = excess(gap, missing, rate);
-        let most = MOST_EXCESS - LESS_EXCESS * real(missing) / real(total);
+        let most = MOST_EXCESS - LESS_EXCESS * to_f32(missing) / to_f32(total);
         let is_enough = tells >= LEAST_TOLD + TOLD_BY_EXCESS * excess * excess;
         if !is_enough || !(front.least_excess()..=most).contains(&excess) {
             return None;
@@ -720,10 +724,10 @@ impl<R: Read + Seek> Search<'_, R> {
             return None;
         }
         let raster = Raster::decode(&composed.bytes, self.photograph.header());
-        let raster = raster.map(|raster| raster.without(missing));
+        let raster = raster.map(|raster| raster.without_mcus(missing));
         let is_torn = |part: Range<usize>| {
             let raster = raster.as_ref();
-            raster.is_none_or(|raster| raster.torn(part) > TORN)
+            raster.is_none_or(|raster| raster.discontinuity(part) > TORN)
         };
         let ends = missing.iter().skip(1).map(|gone| gone.start);
         let mut holes = missing.iter().zip(ends.chain([total]));
@@ -752,7 +756,7 @@ impl<R: Read + Seek> Search<'_, R> {
 impl<R: Read + Seek> Search<'_, R> {
     /// Adds to those of `head` the parts of the photograph that go on from the last of them,
     /// one after the other.
-    fn go_on(&mut self, head: &mut Head, strays: &[Stray]) {
+    fn go_on(&mut self, head: &mut Head, strays: &[OrphanRun]) {
         let across = self.photograph.across();
         let before = head.parts.len();
         while let Some(next) = self.next(head, strays) {
@@ -776,7 +780,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The part of the photograph behind those of `head`: the first piece in the `strays` that
     /// goes on from the last of these.
-    fn next(&mut self, head: &Head, strays: &[Stray]) -> Option<Candidate> {
+    fn next(&mut self, head: &Head, strays: &[OrphanRun]) -> Option<Candidate> {
         let front = head.front;
         if front.units >= self.photograph.total() {
             return None;
@@ -840,7 +844,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let last = run.pieces.last()?;
         let units = &last.piece.units;
         // Only what a restart marker says of the two counts, and that is their distance.
-        let unit = |gone: usize| count(units.first().mcu_index()) + units.len() + gone;
+        let unit = |gone: usize| to_usize(units.first().mcu_index()) + units.len() + gone;
         let gap = piece.range.start.get().saturating_sub(run.end);
         let (gone, off) = self.gone(units, &piece.units, gap, |gone| {
             let behind = run.units + gone + piece.units.len();
@@ -927,7 +931,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The most bytes that less than a row takes where one unit takes so many.
     fn reach(&self, rate: f32) -> u64 {
-        whole(real(self.photograph.across()) * rate * MOST_EXCESS.exp()) as u64
+        floor_to_usize(to_f32(self.photograph.across()) * rate * MOST_EXCESS.exp()) as u64
     }
 
     /// By how much the levels of `part` are raised to be those of the photograph.
@@ -957,19 +961,19 @@ impl<R: Read + Seek> Search<'_, R> {
     fn between(
         &self,
         head: &Head,
-        views: &[Guide<'_>],
+        views: &[Predictor<'_>],
         behind: &[Candidate],
         runs: Vec<Run>,
     ) -> Vec<Candidate> {
         let end = behind.first();
         let last = end.map_or(self.photograph.total(), |end| end.first);
-        let mut known = vec![(0, levels_of(&head.units.looks))];
+        let mut known = vec![(0, window_levels(&head.units.looks))];
         let parts = head.parts.iter().chain(behind);
-        known.extend(parts.map(|part| (part.first, levels_of(&part.units.looks))));
+        known.extend(parts.map(|part| (part.first, window_levels(&part.units.looks))));
         let views = views.iter().filter(|_| !runs.is_empty());
         let views = views.filter_map(|guide| {
-            let mut view = guide.overview()?;
-            let places_in = |view: &Overview| -> Vec<Places> {
+            let mut view = guide.prediction_map()?;
+            let places_in = |view: &PredictionMap| -> Vec<Places> {
                 let places = runs.iter();
                 let places = places.map(|run| self.places(&head.front, guide, view, last, run));
                 places.map(Option::unwrap_or_default).collect()
@@ -978,7 +982,7 @@ impl<R: Read + Seek> Search<'_, R> {
             let found: Vec<(&Run, &Places)> = runs.iter().zip(&places).collect();
             let aside = self.beside(&view, &known, &found);
             if aside != 0 {
-                view = view.moved(aside);
+                view = view.shifted_left(aside);
                 places = places_in(&view);
             }
             let tells: f32 = places.iter().map(|places| places.tells).sum();
@@ -1010,7 +1014,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// were `found`, whose pixels say in which column they begin.
     fn beside(
         &self,
-        view: &Overview,
+        view: &PredictionMap,
         known: &[(usize, Vec<Level>)],
         found: &[(&Run, &Places)],
     ) -> isize {
@@ -1024,7 +1028,7 @@ impl<R: Read + Seek> Search<'_, R> {
         });
         let best: Vec<(&Run, usize)> = best.collect();
         let ways = (-ASIDE..=ASIDE).map(|aside| {
-            let moved = view.moved(aside);
+            let moved = view.shifted_left(aside);
             let shown = |levels: &[Level], first: usize| -> f32 {
                 let bands = self.bands(&moved, levels, first, 1).into_iter().flatten();
                 bands
@@ -1053,10 +1057,10 @@ impl<R: Read + Seek> Search<'_, R> {
     /// The pieces in those of the `strays` that lie between the parts of `head` and the `end`
     /// of the photograph, or the furthest place that this can have. They are in the order of
     /// the medium.
-    fn pieces(&mut self, head: &Head, end: Option<&Candidate>, strays: &[Stray]) -> Vec<Piece> {
+    fn pieces(&mut self, head: &Head, end: Option<&Candidate>, strays: &[OrphanRun]) -> Vec<Piece> {
         let front = &head.front;
         let until = end.map_or_else(|| self.furthest(front), |end| end.range.start.get());
-        let is_behind = |stray: &Stray| stray.range.end_saturating().get() <= front.behind;
+        let is_behind = |stray: &OrphanRun| stray.range.end_saturating().get() <= front.behind;
         let near = strays[strays.partition_point(is_behind)..].iter();
         let near = near.take_while(|stray| stray.range.start.get() < until);
         let mut pieces = Vec::new();
@@ -1068,15 +1072,15 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// The pieces in what `stray` has behind the parts of `head` and in front of the byte
     /// `until` of the medium.
-    fn pieces_of(&mut self, head: &Head, stray: &Stray, until: u64) -> Vec<Piece> {
-        if count(stray.units) < LEAST_ROWS * self.photograph.across() {
+    fn pieces_of(&mut self, head: &Head, stray: &OrphanRun, until: u64) -> Vec<Piece> {
+        if to_usize(stray.mcus) < LEAST_ROWS * self.photograph.across() {
             return Vec::new();
         }
         let Range { start, end } = stray.range.into();
         let mut pieces = from_the_end(
             self,
             start.max(head.front.behind)..end.min(until),
-            stray.is_end && end <= until,
+            stray.ends_image && end <= until,
             self.photograph.grids(),
             Self::read_range,
             |search, start, bytes, is_end| search.piece(head, start, bytes, is_end),
@@ -1138,7 +1142,7 @@ impl<R: Read + Seek> Search<'_, R> {
         let values = values_of(header, &mut fit.units)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
-            count(fit.units.first().mcu_index())
+            to_usize(fit.units.first().mcu_index())
         } else {
             across.min(photograph.total() - fit.units.len())
         };
@@ -1168,8 +1172,8 @@ impl<R: Read + Seek> Search<'_, R> {
             end: piece.ends_at(),
             skipped_bits,
             is_end,
-            levels: levels_of(&piece.units.looks),
-            columns: drawn.columns(piece.units.len(), end),
+            levels: window_levels(&piece.units.looks),
+            columns: drawn.column_scores(piece.units.len(), end),
             rate: piece.units.first_rate(across)?,
             units: piece.units,
         };
@@ -1181,8 +1185,8 @@ impl<R: Read + Seek> Search<'_, R> {
     fn places(
         &self,
         front: &Front,
-        guide: &Guide<'_>,
-        view: &Overview,
+        guide: &Predictor<'_>,
+        view: &PredictionMap,
         last: usize,
         run: &Run,
     ) -> Option<Places> {
@@ -1197,9 +1201,9 @@ impl<R: Read + Seek> Search<'_, R> {
 
         let (known, across) = (front.units, self.photograph.across());
         let gap = run.start.checked_sub(front.end)?;
-        let gap = real(usize::try_from(gap).ok()?) / front.rate_up_to(run.rates.0).max(1.0);
-        let from = known + 1 + whole(gap * (-MOST_EXCESS).exp());
-        let until = known + whole(gap * (-front.least_excess()).exp()) + 2 * across;
+        let gap = to_f32(usize::try_from(gap).ok()?) / front.rate_up_to(run.rates.0).max(1.0);
+        let from = known + 1 + floor_to_usize(gap * (-MOST_EXCESS).exp());
+        let until = known + floor_to_usize(gap * (-front.least_excess()).exp()) + 2 * across;
         // Something is gone behind it, or it is the end of the photograph.
         let behind_all = last.checked_sub(run.units)?;
         let (from, until) = if run.is_end {
@@ -1214,8 +1218,8 @@ impl<R: Read + Seek> Search<'_, R> {
         let mut shown = vec![NOWHERE; across];
         for first in from..until {
             let best = &mut shown[first % across];
-            let fit = view.fit(&few, every * WINDOW_UNITS, first + behind);
-            *best = best.max(fit.map_or(NOWHERE, |(fits, _)| fits * real(every)));
+            let fit = view.fit(&few, every * WINDOW_MCUS, first + behind);
+            *best = best.max(fit.map_or(NOWHERE, |(fits, _)| fits * to_f32(every)));
         }
         // The first place in each, and what speaks for it.
         let columns = (from..until).take(across);
@@ -1250,14 +1254,14 @@ impl<R: Read + Seek> Search<'_, R> {
         let mut tells = all.iter().take(ASKED).filter_map(|place| {
             let shown = run.pieces.iter().map(|of| {
                 let looks = &of.piece.units.looks;
-                let shown = guide.shown_from_the_end(looks, place.first + of.behind)?;
-                Some(shown.tells)
+                let shown = guide.match_from_end(looks, place.first + of.behind)?;
+                Some(shown.evidence)
             });
             shown.sum::<Option<f32>>()
         });
         // The end of a photograph has one place in it. This has the best of many, and so has to
         // tell more by as much as says which.
-        let needed = LEAST_TOLD + real(all.len()).ln();
+        let needed = LEAST_TOLD + to_f32(all.len()).ln();
         let tells = tells.find(|tells| *tells >= needed)?;
 
         // A thumbnail can show a picture badly and yet show nothing else as well.
@@ -1273,7 +1277,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// does but a restart marker, whose eight numbers go round.
     fn is_place_of(&self, piece: &Piece, first: usize) -> bool {
         let round = 8 * usize::from(self.photograph.header().restart_interval());
-        round == 0 || first % round == count(piece.units.first().mcu_index()) % round
+        round == 0 || first % round == to_usize(piece.units.first().mcu_index()) % round
     }
 
     /// How well `view` shows some data whose windows have these `levels`, a few rows at a time,
@@ -1281,7 +1285,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// those below.
     fn bands(
         &self,
-        view: &Overview,
+        view: &PredictionMap,
         levels: &[Level],
         first: usize,
         rows: usize,
@@ -1291,7 +1295,7 @@ impl<R: Read + Seek> Search<'_, R> {
         const HEIGHT: usize = 8;
 
         let across = self.photograph.across();
-        let in_a_band = (HEIGHT * across / WINDOW_UNITS).max(1);
+        let in_a_band = (HEIGHT * across / WINDOW_MCUS).max(1);
         let many = (levels.len() / in_a_band).max(1);
         let mut places: Vec<Vec<Band>> = Vec::new();
         places.resize_with(rows, Vec::new);
@@ -1299,11 +1303,11 @@ impl<R: Read + Seek> Search<'_, R> {
             let (from, until) = (band * in_a_band, (band + 1) * in_a_band);
             let is_last = band + 1 == many;
             let levels = &levels[from..if is_last { levels.len() } else { until }];
-            let first = first + from * WINDOW_UNITS;
+            let first = first + from * WINDOW_MCUS;
             let told: Vec<Option<f32>> = (0..rows + 2 * ROWS_OFF)
                 .map(|row| {
                     let first = (first + row * across).checked_sub(ROWS_OFF * across)?;
-                    Some(view.fit(levels, WINDOW_UNITS, first)?.0)
+                    Some(view.fit(levels, WINDOW_MCUS, first)?.0)
                 })
                 .collect();
             let inside = told.iter().position(Option::is_some);
@@ -1311,7 +1315,7 @@ impl<R: Read + Seek> Search<'_, R> {
             let Some((from, until)) = inside else {
                 return Vec::new();
             };
-            let middle = first + levels.len() * WINDOW_UNITS / 2;
+            let middle = first + levels.len() * WINDOW_MCUS / 2;
             for (row, place) in places.iter_mut().enumerate() {
                 // Where that leads out of the picture it is as well as in the last row that
                 // does not.
@@ -1327,7 +1331,7 @@ impl<R: Read + Seek> Search<'_, R> {
 
     /// Where in the picture `unit` lies: nought at the top, and one at the bottom.
     fn down(&self, unit: usize) -> f32 {
-        real(unit) / real(self.photograph.total())
+        to_f32(unit) / to_f32(self.photograph.total())
     }
 
     /// The first unit of each of the runs that were `found`, and how the thumbnail lies over
@@ -1405,15 +1409,16 @@ impl<R: Read + Seek> Search<'_, R> {
     /// By how much the levels of the first piece of `run` are raised when that begins with unit
     /// `first`, for the longest to be as bright as the `view` of the thumbnail shows it that
     /// lies so.
-    fn brightness(&self, view: &Overview, lie: Lie, run: &Run, first: usize) -> Option<Level> {
+    fn brightness(&self, view: &PredictionMap, lie: Lie, run: &Run, first: usize) -> Option<Level> {
         let across = self.photograph.across();
         let longest = run.longest()?;
         let (piece, first) = (&longest.piece, first + longest.behind);
-        let row = lie.row(self.down(first + piece.units.len() / 2)) + real(ROWS_OFF);
-        let shown_at = (first + whole(row.round()) * across).checked_sub(ROWS_OFF * across);
+        let row = lie.row(self.down(first + piece.units.len() / 2)) + to_f32(ROWS_OFF);
+        let shown_at =
+            (first + floor_to_usize(row.round()) * across).checked_sub(ROWS_OFF * across);
         let (_, off) = shown_at
-            .and_then(|at| view.fit(&piece.levels, WINDOW_UNITS, at))
-            .or_else(|| view.fit(&piece.levels, WINDOW_UNITS, first))?;
+            .and_then(|at| view.fit(&piece.levels, WINDOW_MCUS, at))
+            .or_else(|| view.fit(&piece.levels, WINDOW_MCUS, first))?;
         Some(sum(off, longest.raised.map(|raised| -raised)))
     }
 
@@ -1546,7 +1551,7 @@ impl Lie {
 
         let most = ROWS_OFF - 1;
         let steps =
-            move || (0..=2 * most * STEPS).map(move |at| real(at) / real(STEPS) - real(most));
+            move || (0..=2 * most * STEPS).map(move |at| to_f32(at) / to_f32(STEPS) - to_f32(most));
         steps().flat_map(move |top| steps().map(move |bottom| Self { top, bottom }))
     }
 
@@ -1561,7 +1566,7 @@ impl Lie {
         const MIDDLE: f32 = 0.3;
         const BENT: f32 = 0.3;
 
-        let pixel = real(rows) / PIXELS;
+        let pixel = to_f32(rows) / PIXELS;
         let middle = self.row(0.5) / (MIDDLE * pixel);
         let bent = (self.bottom - self.top) / (BENT * pixel);
         -0.5 * middle * middle - (1.0 + bent * bent).ln()
@@ -1576,9 +1581,9 @@ impl Lie {
     /// is on the parabola through the three that are nearest.
     fn told(self, bands: &[Band]) -> f32 {
         let of = |band: &Band| {
-            let row = self.row(band.down) + real(ROWS_OFF);
-            let middle = whole(row.round()).clamp(1, ROWS - 2);
-            let (off, here) = (row - real(middle), band.told[middle]);
+            let row = self.row(band.down) + to_f32(ROWS_OFF);
+            let middle = floor_to_usize(row.round()).clamp(1, ROWS - 2);
+            let (off, here) = (row - to_f32(middle), band.told[middle]);
             let (above, below) = (band.told[middle - 1] - here, band.told[middle + 1] - here);
             here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)
         };
@@ -1624,7 +1629,7 @@ fn by_bytes_around(bytes: u64, units: usize, rates: Rates, skipped: (u64, usize)
     let others = units.checked_sub(held).filter(|others| *others > 0);
     let around = others.map_or(0.0, |others| {
         // Fewer units are as many times surer.
-        let surer = real(units) / real(others);
+        let surer = to_f32(units) / to_f32(others);
         by_bytes(bytes.saturating_sub(taken), others, rates).exp() * surer
     });
     (all.exp().midpoint(around)).ln()
@@ -1654,6 +1659,6 @@ fn expected(rates: Rates) -> (f32, f32) {
 /// The logarithm of how many times more bytes are gone than so many `units` have at
 /// `rate` bytes to a unit.
 fn excess(bytes: u64, units: usize, rate: f32) -> f32 {
-    let bytes = real(usize::try_from(bytes).unwrap_or(usize::MAX));
-    (bytes.max(1.0) / (real(units.max(1)) * rate).max(1.0)).ln()
+    let bytes = to_f32(usize::try_from(bytes).unwrap_or(usize::MAX));
+    (bytes.max(1.0) / (to_f32(units.max(1)) * rate).max(1.0)).ln()
 }

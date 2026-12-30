@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use super::compose::{Entered, Units};
 use super::entropy::{DcValues, JpegHeader, Level, MID_LEVEL, RowLevel};
-use super::evidence::{Look, mean, median};
+use super::evidence::{McuSample, mean_level, median};
 use super::join::{self, Photograph, SURE_BY_ROWS};
 use super::raster::Raster;
 use super::{ClusterGrids, SECTOR_BYTES, Scratch};
@@ -123,7 +123,7 @@ impl Border {
         let borders = Self::ends(grids, back)?.map(|(at, own)| Self {
             at,
             own,
-            torn: raster.torn(total - own..total),
+            torn: raster.discontinuity(total - own..total),
         });
         let mut borders: Vec<Self> = borders.collect();
         // What was entered anywhere but at the beginning of a cluster begins with other
@@ -237,7 +237,7 @@ impl Border {
 
 /// How much the row above tells for the picture that `looks` show to go on behind the first
 /// `front` of them. `None` when these are less than a row, or too few come behind them.
-fn told_by_row(photograph: &Photograph, looks: &[Look], front: usize) -> Option<f32> {
+fn told_by_row(photograph: &Photograph, looks: &[McuSample], front: usize) -> Option<f32> {
     /// Rows in front that say how much one tells of the next. All of them say the same.
     const ROWS: usize = 4;
 
@@ -282,7 +282,7 @@ pub(super) fn values_of(header: &JpegHeader, units: &mut Units) -> Option<DcValu
     let (unfit, room) = header.dc_shift_range(&units.spreads)?;
     units.cut(unfit);
     let levels: Vec<_> = units.looks.iter().map(|look| look.level).collect();
-    let (level, steps) = (mean(&levels)?, header.level_per_dc_step());
+    let (level, steps) = (mean_level(&levels)?, header.level_per_dc_step());
     let mut values = units.first().dc_values();
     for (component, (least, most)) in room.into_iter().enumerate() {
         let raised = if component == 0 {
@@ -311,7 +311,7 @@ pub(super) fn values_of(header: &JpegHeader, units: &mut Units) -> Option<DcValu
 ///
 /// The last twentieth of a photograph said it right for all of 94 cameras, and with the
 /// quantizers of another one in all of 264 cases.
-pub(super) fn across_of(looks: &[Look], most: usize) -> Option<usize> {
+pub(super) fn across_of(looks: &[McuSample], most: usize) -> Option<usize> {
     /// Units that are asked, at first and at the most. They double in between.
     const FIRST: usize = 512;
     const MOST: usize = MOST_ASKED;
@@ -350,7 +350,7 @@ pub(super) fn across_of(looks: &[Look], most: usize) -> Option<usize> {
 ///
 /// Data of another width, or that was written with other tables, tells against it wherever
 /// it has any detail.
-pub(super) fn shown_in(looks: &[Look], across: usize) -> (Range<usize>, f32) {
+pub(super) fn shown_in(looks: &[McuSample], across: usize) -> (Range<usize>, f32) {
     /// How much a window of a picture tells against its width at the most, on the whole.
     const ORDINARY: f32 = 16.0;
     /// How much has to tell against it for the picture to end: what a row of others does.
@@ -394,8 +394,8 @@ struct Lines {
 }
 
 impl Lines {
-    fn of(looks: &[Look]) -> Self {
-        let upper = looks.iter().map(|look| look.edges.top.brightness);
+    fn of(looks: &[McuSample]) -> Self {
+        let upper = looks.iter().map(|look| look.edge_rows.top.brightness);
         let upper: Vec<[f32; 2]> = upper.collect();
         let levels: Vec<[f32; 2]> = looks.iter().map(|look| [look.level[0]; 2]).collect();
         let windows = upper.rchunks_exact(WINDOW);
@@ -406,7 +406,7 @@ impl Lines {
                 .collect(),
             lower: looks
                 .iter()
-                .map(|look| look.edges.bottom.brightness)
+                .map(|look| look.edge_rows.bottom.brightness)
                 .collect(),
             upper,
         }
@@ -427,13 +427,13 @@ impl Lines {
 /// between the two, and by how much the levels of the first have to be raised for that. `None`
 /// when none of them lies under one of the others, which are as many `across`.
 pub(super) fn goes_on(
-    above: &[Look],
-    below: &[Look],
+    above: &[McuSample],
+    below: &[McuSample],
     across: usize,
     gone: usize,
 ) -> Option<(f32, Level)> {
     let touching = above.get((above.len() + gone).checked_sub(across)?..)?;
-    let pairs: Vec<(RowLevel, &Look)> = (touching.iter().map(|look| look.edges.bottom))
+    let pairs: Vec<(RowLevel, &McuSample)> = (touching.iter().map(|look| look.edge_rows.bottom))
         .zip(below)
         .collect();
     if pairs.is_empty() {
@@ -441,7 +441,7 @@ pub(super) fn goes_on(
     }
     let off = |of: fn(&RowLevel) -> [f32; 2]| {
         let offs = pairs.iter().map(|(lower, look)| {
-            let (lower, upper) = (of(lower), of(&look.edges.top));
+            let (lower, upper) = (of(lower), of(&look.edge_rows.top));
             [lower[0] - upper[0], lower[1] - upper[1]]
         });
         offs.collect::<Vec<[f32; 2]>>()
@@ -450,7 +450,7 @@ pub(super) fn goes_on(
     let colours = off(|edge| edge.color);
     let colour = |of: usize| median(&mut colours.iter().map(|off| off[of]).collect::<Vec<f32>>());
 
-    let lines = pairs.iter().map(|(_, look)| look.edges.top.brightness);
+    let lines = pairs.iter().map(|(_, look)| look.edge_rows.top.brightness);
     let own = pairs.iter().map(|(_, look)| [look.level[0]; 2]);
     let others = pairs.iter();
     let others = others.map(|(lower, _)| lower.brightness.map(|half| half - brighter));

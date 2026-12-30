@@ -10,7 +10,7 @@ use std::ops::Range;
 use argos_engine::carve::compose::{Composed, compose};
 use argos_engine::carve::graft::{self, Graft, Lender};
 use argos_engine::carve::raster::decode_rgba;
-use argos_engine::carve::strands::Strands;
+use argos_engine::carve::runs::DecodableRuns;
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, ClusterGrid, ClusterGrids, Scratch, Verdict,
 };
@@ -61,12 +61,12 @@ fn shown_until(disk: &[u8], lenders: &[Lender], is_stopped: &dyn Fn() -> bool) -
     let (src, end) = (&mut Cursor::new(disk), disk.len() as u64);
     let scratch = &mut Scratch::new();
     let header = lenders[0].header(scratch).expect("a header");
-    let mut strands = Strands::default();
+    let mut strands = DecodableRuns::default();
     let read = strands.read(src, &header, 0..end, end, scratch);
     read.expect(MEMORY);
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
     let mut grafts: Vec<Graft> = Vec::new();
-    for stray in strands.strays(&Spans::default()) {
+    for stray in strands.orphans(&Spans::default()) {
         let (pieces, _) = graft::pieces(src, stray, lenders, &grids, scratch, is_stopped);
         grafts.extend(pieces);
     }
@@ -484,10 +484,10 @@ fn a_piece_goes_on_to_the_byte_at_which_its_data_breaks() {
             let mut image = image.clone();
             image[cut..cut + written.len()].copy_from_slice(written);
             let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
-            let mut strands = Strands::default();
+            let mut strands = DecodableRuns::default();
             let read = strands.read(src, &header, 0..end, end, &mut Scratch::new());
             read.expect(MEMORY);
-            let strays = strands.strays(&Spans::default()).into_iter();
+            let strays = strands.orphans(&Spans::default()).into_iter();
             let ends = strays.map(|stray| stray.range.end_saturating().get());
             let end = ends.min_by_key(|end| end.abs_diff(cut as u64));
             let end = end.expect("a piece of the photograph");

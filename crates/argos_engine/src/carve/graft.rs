@@ -26,13 +26,13 @@ use std::ops::{Range, RangeInclusive};
 
 use super::compose::{Entered, Units, compose};
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
-use super::evidence::{Look, count, real};
+use super::evidence::{McuSample, to_f32, to_usize};
 use super::join::{self, Photograph};
 use super::piece::{
     APART, Border, MOST_ASKED, WINDOW, across_of, from_the_end, shown_in, values_of,
 };
 use super::raster::Raster;
-use super::strands::Stray;
+use super::runs::OrphanRun;
 use super::{ByteReader, ClusterGrids, Cost, ExtentReader, Scratch, Verdict, jpeg};
 use crate::finding::{ByteOffset, ByteRange, DonatedHeader, MediumError, ResumePoint, Spans};
 
@@ -373,7 +373,7 @@ pub struct Graft {
 /// Between two of them it is asked whether it `is_stopped`.
 pub fn pieces<R: Read + Seek>(
     src: &mut R,
-    stray: Stray,
+    stray: OrphanRun,
     lenders: &[Lender],
     grids: &ClusterGrids,
     scratch: &mut Scratch,
@@ -391,7 +391,7 @@ pub fn pieces<R: Read + Seek>(
         cost: Cost::default(),
     };
     let grafts = match least.min() {
-        Some(least) if stray.units >= least => search.run(stray, is_stopped),
+        Some(least) if stray.mcus >= least => search.run(stray, is_stopped),
         _ => Vec::new(),
     };
     (grafts, search.cost)
@@ -440,7 +440,7 @@ struct Drawn {
 }
 
 impl<'a, R: Read + Seek> Search<'a, R> {
-    fn run(&mut self, stray: Stray, is_stopped: &dyn Fn() -> bool) -> Vec<Graft> {
+    fn run(&mut self, stray: OrphanRun, is_stopped: &dyn Fn() -> bool) -> Vec<Graft> {
         /// Pixel columns of the widest unit that a camera writes. The picture of a piece has
         /// whole ones.
         const WIDEST_UNIT: u32 = 32;
@@ -457,7 +457,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let is_wanted = !is_stopped();
             is_wanted.then(|| search.read(range)).flatten()
         };
-        let (range, is_end, grids) = (start..end, stray.is_end, self.grids);
+        let (range, is_end, grids) = (start..end, stray.ends_image, self.grids);
         grafts.extend(from_the_end(
             self,
             range,
@@ -547,7 +547,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let nobody = Spans::default();
             let (own, cost) = join::begin(src, &photograph, &nobody, end, self.scratch);
             self.cost.merge(cost);
-            (own.range.end_saturating().get(), count(own.units))
+            (own.range.end_saturating().get(), to_usize(own.units))
         };
         let rows = u32::try_from(units / across).ok()?;
         if !is_worth_a_file(
@@ -660,16 +660,16 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             layouts.push((lender.unit, units));
         }
         let seen = layouts.iter().filter_map(|(unit, units)| {
-            let across = across_of(&units.looks, count(MOST_COLUMNS / unit.0))?;
+            let across = across_of(&units.looks, to_usize(MOST_COLUMNS / unit.0))?;
             let (shown, tells) = shown_in(&units.looks, across);
             Some((tells, across, shown))
         });
         let (_, across, units) = seen.max_by(|one, other| one.0.total_cmp(&other.0))?;
-        let apart = |looks: &[Look]| -> f32 {
+        let apart = |looks: &[McuSample]| -> f32 {
             let shown = &looks[units.clone()];
             let pairs = shown.iter().zip(shown.get(across..).unwrap_or_default());
             let off = pairs.map(|(above, below)| {
-                let off = above.edges.bottom.brightness[0] - below.edges.top.brightness[0];
+                let off = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
                 (1.0 + off * off / APART).ln()
             });
             off.sum()
@@ -704,7 +704,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let values = values_of(&header, &mut entered.units)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
-            count(entered.units.first().mcu_index())
+            to_usize(entered.units.first().mcu_index())
         } else {
             across
         };
@@ -746,7 +746,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         /// How much worse than the best one that is as good may fit.
         const AS_GOOD: f32 = 1.15;
 
-        let is_wide = |lender: &Lender| count(lender.across()) == seen.across;
+        let is_wide = |lender: &Lender| to_usize(lender.across()) == seen.across;
         let near = self.lenders.iter();
         let mut near: Vec<&Lender> = near.filter(|lender| lender.unit == seen.unit).collect();
         near.sort_by_key(|lender| (!is_wide(lender), lender.away(entered.start)));
@@ -788,7 +788,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         } else {
             // The piece can begin in front of what was drawn, so its first unit is counted
             // from the end, but for whole rows.
-            let columns = drawn.raster.columns(units, drawn.end);
+            let columns = drawn.raster.column_scores(units, drawn.end);
             let tells = |first: usize| columns[first % across];
             // Of those that say the same it takes the last, and the first is what is asked for.
             let firsts = firsts.rev();
@@ -889,7 +889,7 @@ fn first_units(
     let interval = usize::from(header.restart_interval());
     let (first, round) = match interval {
         0 => (0, 1),
-        _ => (count(unit), 8 * interval),
+        _ => (to_usize(unit), 8 * interval),
     };
     // As many as there are columns come to each that any comes to.
     (0..across).map(move |turn| first + turn * round)
@@ -897,21 +897,21 @@ fn first_units(
 
 /// How far the lines are apart where the units of `looks` touch those above them, as a part of
 /// how far these units are.
-fn misfit(looks: &[Look], across: usize) -> f32 {
+fn misfit(looks: &[McuSample], across: usize) -> f32 {
     let (mut touch, mut apart) = (0.0_f32, 0.0_f32);
     for (above, below) in looks.iter().zip(looks.get(across..).unwrap_or_default()) {
         let lines = above
-            .edges
+            .edge_rows
             .bottom
             .brightness
             .iter()
-            .zip(below.edges.top.brightness);
+            .zip(below.edge_rows.top.brightness);
         touch += lines
             .map(|(above, below)| (above - below).abs())
             .sum::<f32>();
         apart += 2.0 * (above.level[0] - below.level[0]).abs();
     }
-    touch / apart.max(real(1))
+    touch / apart.max(to_f32(1))
 }
 
 /// What the standard gives as an example of how finely pictures are kept, for their

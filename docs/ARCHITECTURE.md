@@ -54,7 +54,7 @@ other: the `argos` program joins them.
    ([orphans.rs](../crates/argos_engine/src/pipeline/orphans.rs)).
 5. **Reassembly.** The JPEG data that nothing has is read once, and what every
    place of it shows is kept in memory
-   ([strands.rs](../crates/argos_engine/src/carve/strands.rs)). Each photograph
+   ([runs.rs](../crates/argos_engine/src/carve/runs.rs)). Each photograph
    that breaks off is held against all of these places, at any distance and in
    any order ([join.rs](../crates/argos_engine/src/carve/join.rs)). The decoder
    cannot tell two photographs of one camera apart, so the picture has to: the
