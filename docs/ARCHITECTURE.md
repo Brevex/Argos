@@ -134,7 +134,10 @@ order. The sweep and the validation are in it. The others are beside it in
 `filesystem.rs`, the reassembly in `reassembly.rs`, and the report in `output.rs`.
 
 The window takes the same path. It starts `argos serve` as a child process,
-sends it the commands a terminal has, and draws what it answers.
+sends it the commands a terminal has, and draws what it answers. Every scan
+writes `scan.log` beside what it recovers, line by line as it goes: its stages,
+its counts and the limits it reached, and nothing that was recovered. So a run
+of hours can be followed, and one that was killed still tells how far it came.
 
 **To learn the code,** read
 [finding.rs](../crates/argos_engine/src/finding.rs) first, because it holds the
@@ -180,6 +183,14 @@ structure", from version 1.6 on), so either program can go on with a copy of the
 other. It is read strictly, because a map that was read wrong would have the
 zeros of a copy pass for data. For the same reason one that says that its gaps
 were filled in is refused.
+
+The map is saved every 30 seconds while the disk is read on
+([jobs.rs](../crates/argos/src/jobs.rs)). First the image goes to the disk it is
+written to, and then a new file takes the place of the earlier map. So a map that
+is found after a power cut says nothing that its image does not have. A copy runs
+as the administrator, in a folder that any program of the person who asked can
+write to. So it goes on only with an image that belongs to the same account as its
+map: a link left there could lead to any file.
 
 ## Which disk a path is on
 
@@ -298,8 +309,12 @@ These fields need a word more than their names:
 | `parent_offset` | the photograph that a thumbnail lies in. When that did not come back whole, the camera and the date are those of the photograph |
 | `written` | whether there is a file. There is none for a picture under the least size, and a scan with a lower one finds it at the same `extents` |
 | `same_size_neighbours` | how many pictures of one size lie one behind the other there. Caches of thumbnails do that, and keep the camera and the date of what they show |
-| `standing` | the strongest fact about the picture, by which a list is ordered |
+| `standing` | the strongest fact about the picture, by which a list is ordered. Where an older manifest has none, the other fields say it |
 | `near_duplicate_of` | the first picture that looks the same: at most 3 bits of a blockhash of 64 differ, where two unrelated pictures differ in about 32 |
+
+The manifest of an export keeps what describes the run, because it is still true
+of a part of it. `fragmentation`, `leftovers` and `lost_files` stay with the
+session: they are places on the medium, and files that are not there.
 
 ## What keeps the rules true
 
@@ -324,9 +339,10 @@ These fields need a word more than their names:
 | It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |
 | Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs` |
 | `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
-| What is written goes to the account that asked, and never through a link that somebody left | `Folder` in `argos_engine/src/store.rs`, and the tests of links in `argos_engine/tests/store.rs` |
+| What is written goes to the account that asked, and never through a link that somebody left | `Folder` in `argos_engine/src/store.rs`, and the tests of links in `argos_engine/tests/store.rs`. The window, `sudo` and `pkexec` say who asked, each in its own variables (`invoking_user` in `argos/src/jobs.rs`) |
 | A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
 | The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
+| What an export copies is what the scan recorded | `export` in `argos/src/jobs.rs` hashes every picture again while it copies it and leaves out one that changed. A manifest that names a file outside its session is refused, because anybody can edit one |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/dto.rs`, and CI compares them |
 
 ## What it cannot do
