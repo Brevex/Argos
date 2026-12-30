@@ -25,8 +25,9 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
 use super::compose::{
-    APART, Border, Entered, MOST_ASKED, Units, WINDOW, across_of, compose, from_the_end, shown_in,
-    values_of,
+    DecodedMcus, DecodedTail, EDGE_SCALE_SQUARED, EDGE_WINDOW_MCUS, MAX_WIDTH_SAMPLES,
+    PieceBoundary, compose, detect_mcus_per_row, find_picture, pieces_backwards,
+    starting_dc_values,
 };
 use super::entropy::{DcValues, JpegHeader, LEVEL_COMPONENTS};
 use super::evidence::McuSample;
@@ -460,7 +461,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             is_wanted.then(|| search.read(range)).flatten()
         };
         let (range, is_end, grids) = (start..end, stray.ends_image, self.grids);
-        grafts.extend(from_the_end(
+        grafts.extend(pieces_backwards(
             self,
             range,
             is_end,
@@ -569,7 +570,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             },
             rest: ResumePoint {
                 extent: 0,
-                unit: 0,
+                mcu_index: 0,
                 skipped_bits: 0,
                 dc_values: DcValues::default(),
             },
@@ -583,17 +584,17 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// that begins. `None` when they are no data of an image.
     fn last_of(&mut self, start: u64, bytes: &[u8], is_end: bool) -> Option<(u64, Option<Graft>)> {
         let any = self.lenders.first()?.header(self.scratch)?;
-        let mut enter = |at| Entered::up_to_the_end(&any, start, bytes, at, is_end, self.scratch);
+        let mut enter = |at| DecodedTail::decode(&any, start, bytes, at, is_end, self.scratch);
         let mut entered = enter(0)?;
-        if let Some(more @ 1..) = entered.units.len().checked_sub(MAX_UNITS) {
-            entered = enter(entered.begin_of(more))?;
+        if let Some(more @ 1..) = entered.mcus.len().checked_sub(MAX_UNITS) {
+            entered = enter(entered.offset_of_mcu(more))?;
         }
-        let begin = |index: usize| start + entered.begin_of(index) as u64;
+        let begin = |index: usize| start + entered.offset_of_mcu(index) as u64;
         let Some(seen) = self.seen(&entered) else {
-            let asked = entered.units.len().min(MOST_ASKED);
-            return Some((begin(entered.units.len() - asked), None));
+            let asked = entered.mcus.len().min(MAX_WIDTH_SAMPLES);
+            return Some((begin(entered.mcus.len() - asked), None));
         };
-        if seen.units.end < entered.units.len() {
+        if seen.units.end < entered.mcus.len() {
             return Some((begin(seen.units.end), None));
         }
         let begins = begin(seen.units.start);
@@ -605,16 +606,16 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// them, and it when it shows enough.
     fn piece(
         &mut self,
-        mut entered: Entered<'_>,
+        mut entered: DecodedTail<'_>,
         seen: &Seen,
         is_end: bool,
     ) -> Option<(u64, Option<Graft>)> {
         /// Units by which the place that the rows say is off from where the piece begins.
-        const NEAR: usize = 2 * WINDOW;
+        const NEAR: usize = 2 * EDGE_WINDOW_MCUS;
 
         let Range { start, end } = seen.units;
         let (first, sure) = (start.saturating_sub(NEAR), (start + NEAR).min(end));
-        entered.units.cut(first);
+        entered.mcus.drop_first(first);
         let drawn = self.drawn(&mut entered, seen, sure - first)?;
         let Drawn {
             photograph,
@@ -622,12 +623,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             end,
             ..
         } = &drawn;
-        let borders = Border::all(photograph, &entered, raster, *end)?;
+        let borders = PieceBoundary::find_all(photograph, &entered, raster, *end)?;
         let header = photograph.header();
-        let (begins, mut piece) = Border::cut(&borders, header, &entered, is_end, self.scratch)?;
+        let (begins, mut piece) =
+            PieceBoundary::decode_piece(&borders, header, &entered, is_end, self.scratch)?;
         // A plain bar goes on in rows of any width, and shows nothing.
         let across = seen.across;
-        let is_one = across_of(&piece.units.looks, across + 1) == Some(across);
+        let is_one = detect_mcus_per_row(&piece.mcus.samples, across + 1) == Some(across);
         let graft = is_one
             .then(|| self.graft(&drawn, &mut piece, is_end))
             .flatten();
@@ -651,20 +653,20 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// Their data does not say whether the blocks of a unit lie beside each other or below.
     /// So they are read as each of the lenders has it, with the same steps. The first line of
     /// the first block is the same in all of these, but another line touches it from above.
-    fn seen(&mut self, entered: &Entered<'_>) -> Option<Seen> {
-        let mut layouts: Vec<((u32, u32), Units)> = Vec::new();
+    fn seen(&mut self, entered: &DecodedTail<'_>) -> Option<Seen> {
+        let mut layouts: Vec<((u32, u32), DecodedMcus)> = Vec::new();
         for lender in self.lenders {
             if layouts.iter().any(|(unit, _)| *unit == lender.unit) {
                 continue;
             }
             let laid_out = self.lenders.first()?.laid_out_as(lender);
             let header = laid_out.header(self.scratch)?.without_limits();
-            let units = entered.last_units(usize::MAX, &header, self.scratch)?;
+            let units = entered.decode_last(usize::MAX, &header, self.scratch)?;
             layouts.push((lender.unit, units));
         }
         let seen = layouts.iter().filter_map(|(unit, units)| {
-            let across = across_of(&units.looks, to_usize(MOST_COLUMNS / unit.0))?;
-            let (shown, tells) = shown_in(&units.looks, across);
+            let across = detect_mcus_per_row(&units.samples, to_usize(MOST_COLUMNS / unit.0))?;
+            let (shown, tells) = find_picture(&units.samples, across);
             Some((tells, across, shown))
         });
         let (_, across, units) = seen.max_by(|one, other| one.0.total_cmp(&other.0))?;
@@ -673,12 +675,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             let pairs = shown.iter().zip(shown.get(across..).unwrap_or_default());
             let off = pairs.map(|(above, below)| {
                 let off = above.edge_rows.bottom.brightness[0] - below.edge_rows.top.brightness[0];
-                (1.0 + off * off / APART).ln()
+                (1.0 + off * off / EDGE_SCALE_SQUARED).ln()
             });
             off.sum()
         };
         let layouts = layouts.iter();
-        let layouts = layouts.map(|(unit, units)| (*unit, apart(&units.looks)));
+        let layouts = layouts.map(|(unit, units)| (*unit, apart(&units.samples)));
         let (unit, _) = layouts.min_by(|one, other| one.1.total_cmp(&other.1))?;
         Some(Seen {
             unit,
@@ -693,25 +695,25 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// When nothing speaks for the steps of that header, they are multiplied so that the
     /// picture reaches from black to white. Of the first units those are left out that cannot
     /// be of one picture with the others.
-    fn drawn(&mut self, entered: &mut Entered<'_>, seen: &Seen, sure: usize) -> Option<Drawn> {
+    fn drawn(&mut self, entered: &mut DecodedTail<'_>, seen: &Seen, sure: usize) -> Option<Drawn> {
         let across = seen.across;
-        let (lender, mut header) = self.lender(entered, seen, entered.units.len() - sure)?;
+        let (lender, mut header) = self.lender(entered, seen, entered.mcus.len() - sure)?;
         let mut lender = lender.clone();
-        entered.read_again(&header, self.scratch)?;
-        let taken_up = header.dynamic_range_used(&entered.units.spreads[sure..]);
+        entered.decode_again(&header, self.scratch)?;
+        let taken_up = header.dynamic_range_used(&entered.mcus.dc_ranges[sure..]);
         if !LIKELY.contains(&taken_up) {
             lender = lender.scaled(taken_up.recip());
             header = lender.header(self.scratch)?;
-            entered.read_again(&header, self.scratch)?;
+            entered.decode_again(&header, self.scratch)?;
         }
-        let values = values_of(&header, &mut entered.units)?;
+        let values = starting_dc_values(&header, &mut entered.mcus)?;
         // Whatever it is that they begin with, the rows of a picture lie as far apart.
         let first = if header.restart_interval() > 0 {
-            to_usize(entered.units.first().mcu_index())
+            to_usize(entered.mcus.start_position().mcu_index())
         } else {
             across
         };
-        let end = first + entered.units.len();
+        let end = first + entered.mcus.len();
         let (columns, rows) = header.mcu_size();
         let size = |units: usize, pixels: u32| u32::try_from(units).ok()?.checked_mul(pixels);
         let (width, height) = (size(across, columns)?, size(end.div_ceil(across), rows)?);
@@ -720,7 +722,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         let start = ByteOffset::new(0);
         let photograph = Photograph::read(src, start, limit, self.grids.clone(), self.scratch);
         let photograph = photograph.ok()??;
-        let raster = entered.alone(&head, photograph.header(), first, values)?;
+        let raster = entered.render_alone(&head, photograph.header(), first, values)?;
         Some(Drawn {
             lender,
             photograph,
@@ -739,7 +741,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
     /// comes before all others, because the same camera took that the soonest.
     fn lender(
         &mut self,
-        entered: &Entered<'_>,
+        entered: &DecodedTail<'_>,
         seen: &Seen,
         sure: usize,
     ) -> Option<(&'a Lender, JpegHeader)> {
@@ -760,12 +762,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
                 different.push(lender);
             }
         }
-        let asked = sure.clamp(WINDOW, UNITS);
+        let asked = sure.clamp(EDGE_WINDOW_MCUS, UNITS);
         let fits = different.into_iter().filter_map(|lender| {
             let header = lender.header(self.scratch)?;
-            let units = entered.last_units(asked, &header.without_limits(), self.scratch)?;
-            let is_likely = LIKELY.contains(&header.dynamic_range_used(&units.spreads));
-            let off = misfit(&units.looks, seen.across);
+            let units = entered.decode_last(asked, &header.without_limits(), self.scratch)?;
+            let is_likely = LIKELY.contains(&header.dynamic_range_used(&units.dc_ranges));
+            let off = misfit(&units.samples, seen.across);
             Some((off, is_likely, lender, header))
         });
         let mut fits: Vec<(f32, bool, &Lender, JpegHeader)> = fits.collect();
@@ -779,12 +781,12 @@ impl<'a, R: Read + Seek> Search<'a, R> {
 
     /// The picture of `piece`, which `drawn` shows behind something else. `None` when it
     /// shows too little.
-    fn graft(&mut self, drawn: &Drawn, piece: &mut Entered<'_>, is_end: bool) -> Option<Graft> {
+    fn graft(&mut self, drawn: &Drawn, piece: &mut DecodedTail<'_>, is_end: bool) -> Option<Graft> {
         let header = drawn.photograph.header();
         let across = drawn.photograph.mcus_per_row();
-        let mut values = values_of(header, &mut piece.units)?;
-        let units = piece.units.len();
-        let mut firsts = first_units(header, piece.units.first().mcu_index(), across);
+        let mut values = starting_dc_values(header, &mut piece.mcus)?;
+        let units = piece.mcus.len();
+        let mut firsts = first_units(header, piece.mcus.start_position().mcu_index(), across);
         let first = if is_end {
             // An image ends where a row of it does.
             firsts.find(|first| (first + units).is_multiple_of(across))?
@@ -800,13 +802,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         // Something has to lead up to where the levels go on from.
         let mut first = first;
         if first == 0 {
-            piece.units.cut(1);
+            piece.mcus.drop_first(1);
             first = 1;
-            values = values_of(header, &mut piece.units)?;
+            values = starting_dc_values(header, &mut piece.mcus)?;
         }
 
         let (_, rows) = header.mcu_size();
-        let end = u32::try_from(first + piece.units.len()).ok()?;
+        let end = u32::try_from(first + piece.mcus.len()).ok()?;
         let across = u32::try_from(across).ok()?;
         let width = drawn.lender.columns(across);
         let height = end.div_ceil(across).checked_mul(rows)?;
@@ -814,10 +816,13 @@ impl<'a, R: Read + Seek> Search<'a, R> {
         if !is_worth_a_file(width, own) {
             return None;
         }
-        let (at, skipped_bits) = piece.begins()?;
+        let (at, skipped_bits) = piece.first_byte()?;
         let bytes = piece.bytes.get(at..)?;
         let graft = Graft {
-            range: ByteRange::new(ByteOffset::new(piece.begins_at()?), bytes.len() as u64),
+            range: ByteRange::new(
+                ByteOffset::new(piece.start_on_medium()?),
+                bytes.len() as u64,
+            ),
             lent: DonatedHeader {
                 bytes: drawn.lender.sized(width, height)?,
                 donor: match drawn.lender.origin {
@@ -827,7 +832,7 @@ impl<'a, R: Read + Seek> Search<'a, R> {
             },
             rest: ResumePoint {
                 extent: 0,
-                unit: u32::try_from(first).ok()?,
+                mcu_index: u32::try_from(first).ok()?,
                 skipped_bits,
                 dc_values: values,
             },

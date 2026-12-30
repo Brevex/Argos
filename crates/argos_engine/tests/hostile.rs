@@ -1030,9 +1030,12 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     let (src, head) = (&mut Metered::new(medium), [beginning.range]);
     let taken: Spans = head.into_iter().collect();
     let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
-    let (rebuilt, _) = rebuild::around(src, &photograph, &head, &endings, &strays, &taken, scratch);
+    let (rebuilt, _) =
+        rebuild::find_remaining_parts(src, &photograph, &head, &endings, &strays, &taken, scratch);
     let Some(Rebuilt {
-        beginning, parts, ..
+        first_piece_len: beginning,
+        parts,
+        ..
     }) = &rebuilt
     else {
         return 0;
@@ -1042,14 +1045,14 @@ fn put_around_gaps(medium: &[u8]) -> usize {
     let extents: Vec<ByteRange> = own.chain(parts.iter().map(|part| part.range)).collect();
     check_once(&extents, medium);
     let data = bytes_in(&extents, medium);
-    let rests: Vec<ResumePoint> = parts.iter().map(|part| part.rest).collect();
+    let rests: Vec<ResumePoint> = parts.iter().map(|part| part.resume_point).collect();
     let is_one = is_image_of(None, &data, &extents, &rests);
     assert!(is_one, "{rebuilt:?} is no photograph");
 
     // The same as somebody could have written it into a manifest.
     let (&rest, before) = rests.split_last().expect("a part");
-    let units = [0, 1, rest.unit - 1, rest.unit + 1, u32::MAX];
-    let units = units.map(|unit| ResumePoint { unit, ..rest });
+    let units = [0, 1, rest.mcu_index - 1, rest.mcu_index + 1, u32::MAX];
+    let units = units.map(|mcu_index| ResumePoint { mcu_index, ..rest });
     let skipped = (0..=9).chain([u8::MAX]);
     let skipped = skipped.map(|skipped_bits| ResumePoint {
         skipped_bits,

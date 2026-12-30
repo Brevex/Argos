@@ -881,7 +881,7 @@ mod tests {
     fn rebuilt() -> Finding {
         let rest = ResumePoint {
             extent: 1,
-            unit: 700,
+            mcu_index: 700,
             skipped_bits: 3,
             dc_values: [1, -2, 3, 0],
         };

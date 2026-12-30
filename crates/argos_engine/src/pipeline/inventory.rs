@@ -408,7 +408,7 @@ mod tests {
             let extents = parts.map(|(at, len)| ByteRange::new(ByteOffset::new(at), len));
             let rest = ResumePoint {
                 extent: 1,
-                unit: 70,
+                mcu_index: 70,
                 skipped_bits: 0,
                 dc_values: [0; 4],
             };

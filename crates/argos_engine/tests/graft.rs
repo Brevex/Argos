@@ -140,7 +140,7 @@ fn part_of(photograph: &[u8], disk: &[u8], graft: &Graft) -> Shown {
     assert_eq!(made.width(), own.width());
     let header = lender(photograph).header(&mut Scratch::new());
     let (wide, high) = header.expect("a header").mcu_size();
-    let grey = graft.rest.unit / made.width().div_ceil(wide);
+    let grey = graft.rest.mcu_index / made.width().div_ceil(wide);
     assert!(grey < 2, "{grey} rows of units with nothing in them");
     // The rows of units that the piece has as a whole.
     let first = (grey + 1) * high;
@@ -259,7 +259,7 @@ fn a_piece_is_shown_as_it_was_with_the_header_of_another_photograph() {
 /// How much redder and bluer than grey the units are together that `graft` has in the
 /// `picture` of it.
 fn tint(picture: &PixelImage, graft: &Graft) -> [f64; 2] {
-    let first = graft.rest.unit / 64 * 16 + 16;
+    let first = graft.rest.mcu_index / 64 * 16 + 16;
     let rows = (first..picture.height()).step_by(4);
     let places = rows.flat_map(|row| (0..picture.width()).step_by(4).map(move |x| (row, x)));
     let off = |channel: usize| {
@@ -464,7 +464,7 @@ fn a_piece_that_begins_with_a_row_is_shown() {
         let [graft] = &*grafts else {
             panic!("not one piece: {grafts:?}");
         };
-        assert_eq!(graft.rest.unit, 1);
+        assert_eq!(graft.rest.mcu_index, 1);
         assert_shows(graft, &image, &disk, lying(40, left));
     }
 }
@@ -615,7 +615,7 @@ fn a_photograph_that_lost_the_front_of_its_header_comes_back_as_it_was() {
             let first = usize::try_from(by).expect("inside the disk");
             assert!((40 * BLOCK..42 * BLOCK).contains(&first), "{by}");
             assert_eq!(graft.lent.bytes[2..6], disk[first..first + 4]);
-            assert_eq!(graft.rest.unit, 0);
+            assert_eq!(graft.rest.mcu_index, 0);
 
             let made = file_of(&disk, graft);
             let gone = made.missing_rows.first().map_or(768, |[first, _]| *first);

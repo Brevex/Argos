@@ -220,7 +220,7 @@ fn a_photograph_with_a_gap_is_recorded_with_all_it_takes_to_make_it_again() {
     let mut store = store_in(dir.path());
     let rest = ResumePoint {
         extent: 1,
-        unit: 700,
+        mcu_index: 700,
         skipped_bits: 3,
         dc_values: [12, -5, 0, 0],
     };

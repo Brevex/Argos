@@ -97,13 +97,14 @@ impl Holed {
         let known = [range(self.at, held)];
         let taken: Spans = taken.iter().chain(&known).copied().collect();
         let (endings, strays) = (strands.image_ends(), strands.orphans(&taken));
-        rebuild::around(src, &photograph, &known, &endings, &strays, &taken, scratch).0
+        rebuild::find_remaining_parts(src, &photograph, &known, &endings, &strays, &taken, scratch)
+            .0
     }
 
     /// The file made of the beginning and of what the photograph goes on with.
     fn composed(&self, rebuilt: &Rebuilt) -> Composed {
         let (data, extents) = self.parts(rebuilt);
-        let rests: Vec<ResumePoint> = rebuilt.parts.iter().map(|part| part.rest).collect();
+        let rests: Vec<ResumePoint> = rebuilt.parts.iter().map(|part| part.resume_point).collect();
         let composed = compose(None, &data, &extents, &rests, &mut Scratch::new());
         composed.expect("parts of a photograph")
     }
@@ -112,7 +113,7 @@ impl Holed {
     /// lie.
     fn parts(&self, rebuilt: &Rebuilt) -> (Vec<u8>, Vec<ByteRange>) {
         let inside = |at: u64| usize::try_from(at).expect("inside the disk");
-        let beginning = range(self.at, inside(rebuilt.beginning));
+        let beginning = range(self.at, inside(rebuilt.first_piece_len));
         let extents = [beginning].into_iter();
         let extents: Vec<ByteRange> = extents
             .chain(rebuilt.parts.iter().map(|part| part.range))
@@ -152,7 +153,7 @@ impl Holed {
         const LEVELS: u8 = 8;
 
         assert!(
-            rebuilt.beginning <= self.gone[0].start as u64,
+            rebuilt.first_piece_len <= self.gone[0].start as u64,
             "{rebuilt:?}"
         );
         assert_eq!(rebuilt.parts.len(), left.len(), "{rebuilt:?}");
@@ -181,7 +182,10 @@ impl Holed {
         // The first and the last units of a part lie in rows of which some are missing.
         let (across, (wide, high)) = unit_size(&self.image);
         for part in &rebuilt.parts {
-            let (first, behind) = (part.rest.unit, part.rest.unit + part.units);
+            let (first, behind) = (
+                part.resume_point.mcu_index,
+                part.resume_point.mcu_index + part.mcus,
+            );
             let rows = |rows: Range<u32>| rows.start * high + BLURRED..rows.end * high - BLURRED;
             let row = |unit: u32| rows(unit / across..unit / across + 1);
             let column = |unit: u32| unit % across * wide;
@@ -326,7 +330,7 @@ fn a_beginning_of_less_than_two_rows_is_not_believed() {
     let holed = Holed::new(image, block..30, &other[block * BLOCK..]);
     let rebuilt = holed.rebuilt_with(block * BLOCK + 2048, &[]);
     let rebuilt = rebuilt.expect("the end of the photograph");
-    assert_eq!(rebuilt.beginning, first as u64);
+    assert_eq!(rebuilt.first_piece_len, first as u64);
     holed.assert_rebuilt(&rebuilt);
 }
 
@@ -816,8 +820,7 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         let (data, extents) = holed.parts(&rebuilt);
         let compose =
             |rests: &[ResumePoint]| compose(None, &data, &extents, rests, &mut Scratch::new());
-        let found = rebuilt.parts[0].rest;
-        let ResumePoint { unit, .. } = found;
+        let found = rebuilt.parts[0].resume_point;
         assert!(compose(&[found]).is_some(), "as it was found");
         assert!(compose(&[]).is_some(), "as one piece that breaks off");
         for (what, rest) in [
@@ -829,18 +832,24 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
                     ..found
                 },
             ),
-            ("a unit of the beginning", ResumePoint { unit: 0, ..found }),
+            (
+                "a unit of the beginning",
+                ResumePoint {
+                    mcu_index: 0,
+                    ..found
+                },
+            ),
             (
                 "a unit behind the last one",
                 ResumePoint {
-                    unit: 6144,
+                    mcu_index: 6144,
                     ..found
                 },
             ),
             (
                 "a unit far behind that",
                 ResumePoint {
-                    unit: u32::MAX,
+                    mcu_index: u32::MAX,
                     ..found
                 },
             ),
@@ -856,9 +865,9 @@ fn a_part_that_cannot_be_the_photographs_makes_no_file() {
         }
         assert_eq!(compose(&[found; 2]), None, "the same twice");
         if has_markers {
-            let unit = unit + 1;
+            let mcu_index = found.mcu_index + 1;
             assert_eq!(
-                compose(&[ResumePoint { unit, ..found }]),
+                compose(&[ResumePoint { mcu_index, ..found }]),
                 None,
                 "no marker there"
             );

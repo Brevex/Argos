@@ -607,7 +607,8 @@ impl PixelImage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumePoint {
     pub extent: u32,
-    pub unit: u32,
+    #[serde(rename = "unit")]
+    pub mcu_index: u32,
     pub skipped_bits: u8,
     pub dc_values: [i32; 4],
 }

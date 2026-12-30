@@ -514,7 +514,7 @@ fn go_around<V: Read + Seek + Send>(
             let photograph = worker.photograph(wanted.header, setting)?;
             let Worker { view, scratch } = worker;
             let (head, endings, strays) = (&wanted.path.extents, &endings[of], &strays[of]);
-            Some(rebuild::around(
+            Some(rebuild::find_remaining_parts(
                 view,
                 &photograph,
                 head,
@@ -532,7 +532,7 @@ fn go_around<V: Read + Seek + Send>(
             outcome.cost.merge(cost);
             all.extend(rebuilt.map(|rebuilt| (which, rebuilt)));
         }
-        all.sort_by_key(|(which, rebuilt)| (rebuilt.gap, *which));
+        all.sort_by_key(|(which, rebuilt)| (rebuilt.gap_len, *which));
         let (mut new, mut refused) = (Spans::default(), HashSet::new());
         for (which, rebuilt) in all {
             if rebuilt.parts.iter().any(|part| new.overlaps(part.range)) {
@@ -659,7 +659,7 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
         } = photograph;
         let mut extents = path.extents;
         let behind = rebuilt.iter().flat_map(|rebuilt| &rebuilt.parts);
-        let behind: f64 = behind.map(|part| f64::from(part.units)).sum();
+        let behind: f64 = behind.map(|part| f64::from(part.mcus)).sum();
         let there = f64::from(path.mcus) + behind;
         if there < MIN_PART * f64::from(total) || extents.is_empty() {
             continue;
@@ -672,7 +672,9 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
         };
         let mut rests = Vec::new();
         if let Some(Rebuilt {
-            beginning, parts, ..
+            first_piece_len: beginning,
+            parts,
+            ..
         }) = &rebuilt
         {
             extents = first_bytes(&extents, *beginning);
@@ -681,7 +683,7 @@ fn parts_of(mut wanted: Vec<Wanted>, taken: &mut Spans) -> Vec<Finding> {
                 extents.push(part.range);
                 rests.push(ResumePoint {
                     extent,
-                    ..part.rest
+                    ..part.resume_point
                 });
             }
         }
@@ -1090,17 +1092,17 @@ mod tests {
         let parts = |units, taken: &[Range<u64>]| {
             let part = |run: Range<u64>, unit, units| Part {
                 range: blocks(&[run])[0],
-                rest: ResumePoint {
+                resume_point: ResumePoint {
                     extent: 0,
-                    unit,
+                    mcu_index: unit,
                     skipped_bits: 3,
                     dc_values: [7, 0, 0, 0],
                 },
-                units,
+                mcus: units,
             };
             let rebuilt = Rebuilt {
-                beginning: 6 * BLOCK,
-                gap: 18 * BLOCK,
+                first_piece_len: 6 * BLOCK,
+                gap_len: 18 * BLOCK,
                 parts: [part(40..44, 600, 10), part(60..70, 980, 20)].into(),
             };
             let photograph = Wanted {
@@ -1118,7 +1120,7 @@ mod tests {
         assert_eq!(*part.extents, blocks(&[10..14, 20..22, 40..44, 60..70]));
         assert_eq!(part.confidence, Confidence::Rebuilt);
         let rests = part.resume_points.iter();
-        let rests = rests.map(|rest| (rest.extent, rest.unit, rest.skipped_bits));
+        let rests = rests.map(|rest| (rest.extent, rest.mcu_index, rest.skipped_bits));
         assert_eq!(rests.collect::<Vec<_>>(), [(2, 600, 3), (3, 980, 3)]);
         assert_eq!(parts(19, &[]), []);
 
