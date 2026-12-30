@@ -875,8 +875,7 @@ mod disk_history {
             volume.add(record.attribute(0x80, b"a few words"));
         }
         for file in files {
-            let record = volume.store_content(NtfsRecord::live(&file.name), file);
-            volume.add(record);
+            volume.add_file(NtfsRecord::live(&file.name), file);
         }
         volume.into_bytes()
     }

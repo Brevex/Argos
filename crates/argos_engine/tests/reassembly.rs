@@ -14,9 +14,9 @@ use argos_engine::finding::{ByteOffset, ByteRange, Format, PixelImage, Spans};
 use argos_engine::fixture::images::{
     Camera, Disk, Fragmented, TAKEN, exif_end, fragmented, icon_png, idat_payload_offset,
     mcu_boundaries, photo_jpeg, photo_jpeg_with_quality, photo_jpeg_with_restarts, photo_png, png,
-    update_png_checksums, with_brightness_shift, without_exif,
+    update_png_checksums, with_brightness_shift, with_comment_aligning, without_exif,
 };
-use argos_engine::fixture::{NO_BAD_SECTORS, ReadCounter};
+use argos_engine::fixture::{NO_BAD_SECTORS, ReadCounter, range};
 
 const REST: usize = usize::MAX / BLOCK;
 
@@ -106,15 +106,8 @@ fn with_thumbnail_of(own: &[u8], other: &[u8]) -> Vec<u8> {
     [&other[..exif_end(other)], &own[exif_end(own)..]].concat()
 }
 
-fn with_block_starting_at(image: &[u8], at: usize) -> Vec<u8> {
-    let spare = BLOCK - (at + 4) % BLOCK;
-    let stated = u16::try_from(spare + 2).expect("less than a segment holds");
-    let comment = [&[0xFF, 0xFE], &stated.to_be_bytes()[..], &vec![b' '; spare]].concat();
-    [&image[..2], &comment, &image[2..]].concat()
-}
-
 fn with_bytes_in_last_block(image: &[u8], tail: usize) -> Vec<u8> {
-    with_block_starting_at(image, image.len() - tail)
+    with_comment_aligning(image, image.len() - tail, BLOCK)
 }
 
 fn pixels(jpeg: &[u8]) -> PixelImage {
@@ -135,10 +128,6 @@ fn shot_and_rest_of_another(
         .expect("one of the image");
     let inside_that_mcu = mcu_boundaries(&other)[first_mcu] + 5;
     (own, other[inside_that_mcu..].to_vec())
-}
-
-fn range(start: usize, len: usize) -> ByteRange {
-    ByteRange::new(ByteOffset::new(start as u64), len as u64)
 }
 
 fn noisy_disk(blocks: usize, seed: u64) -> Disk {
@@ -853,7 +842,7 @@ fn a_join_that_decodes_but_shows_is_no_file() {
                 .filter(|&at| image[at] == 0xFF && (0xD0..=0xD7).contains(&image[at + 1]));
             markers.nth(marker - 1).expect("a marker there") + 2
         };
-        let own = with_block_starting_at(&own, end_of_marker(&own));
+        let own = with_comment_aligning(&own, end_of_marker(&own), BLOCK);
         let held = end_of_marker(&own);
         let rest_of_other = &other[end_of_marker(&other)..];
         let two_in_one = [&own[..held], rest_of_other].concat();

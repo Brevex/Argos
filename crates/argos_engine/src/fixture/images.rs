@@ -337,7 +337,7 @@ impl Camera {
         let size = (picture.width as u32, picture.height as u32);
         let thumbnail = self.encode(&shown.letterboxed_into(THUMBNAIL_SIZE));
         let exif = exif_capture(self.make, self.model, taken, size);
-        let exif = app_segment(1, &with_thumbnail(exif, &thumbnail));
+        let exif = segment(0xE1, &with_thumbnail(exif, &thumbnail));
         let encoded = self.encode(picture);
         assert_eq!(encoded[2..6], [0xFF, 0xE0, 0, 16], "a JFIF header");
         [&encoded[..2], &exif, &encoded[JFIF_END..]].concat()
@@ -617,9 +617,9 @@ fn with_thumbnail(mut exif: Vec<u8>, thumbnail: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn app_segment(number: u8, payload: &[u8]) -> Vec<u8> {
+fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     let len = u16::try_from(payload.len() + 2).expect("a segment has at most 65,535 bytes");
-    [&[0xFF, 0xE0 | number], &len.to_be_bytes()[..], payload].concat()
+    [&[0xFF, marker], &len.to_be_bytes()[..], payload].concat()
 }
 
 #[must_use]
@@ -661,6 +661,13 @@ pub fn mcu_boundaries(image: &[u8]) -> Vec<usize> {
 }
 
 #[must_use]
+pub fn with_comment_aligning(image: &[u8], at: usize, align: usize) -> Vec<u8> {
+    let spare = align - (at + 4) % align;
+    let comment = segment(0xFE, &vec![b' '; spare]);
+    [&image[..2], &comment, &image[2..]].concat()
+}
+
+#[must_use]
 pub fn with_appended_images(picture: &[u8], others: &[impl AsRef<[u8]>], align: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"MPF\0";
     const INDEX_AT: usize = 2 + 4 + PREFIX.len();
@@ -687,7 +694,7 @@ pub fn with_appended_images(picture: &[u8], others: &[impl AsRef<[u8]>], align: 
         add_row(LARGE_THUMBNAIL, len, at - INDEX_AT);
         end = at + len;
     }
-    let mut file = [&picture[..2], &app_segment(2, &index), &picture[2..]].concat();
+    let mut file = [&picture[..2], &segment(0xE2, &index), &picture[2..]].concat();
     assert_eq!(file.len(), first_len, "the index states another size");
     for other in others {
         file.resize(file.len().next_multiple_of(align), 0);

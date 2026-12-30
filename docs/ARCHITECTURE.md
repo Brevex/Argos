@@ -391,6 +391,23 @@ The offsets in the readers are those of these documents.
 | btrfs | btrfs on-disk format documentation, and `include/uapi/linux/btrfs_tree.h` of Linux | the former blocks of its trees. None is written over in place, so each stays until something takes its space |
 | APFS | Apple, Apple File System Reference | the former blocks of its trees, likewise |
 
+What the systems do is not all in these documents. The readers also count on
+this:
+
+- Windows clears the upper half of the first cluster when it deletes a file from
+  FAT32. The pictures that the sweep found say which number it was.
+- Windows counts up the sequence number of an NTFS record when it deletes the
+  file, and one driver of Linux only when the next file gets the record. Linux
+  also takes the name out of the record. The index of the folder still has it.
+- `mke2fs` reserves the inode tables of all groups and writes as much of them as
+  it needs. The rest has what was there before.
+- The number that marks an ext superblock has sixteen bits, so a large disk holds
+  it everywhere. The other fields have to agree with each other as `mke2fs`
+  writes them. Without that, a sweep reported 15,157 ext4 volumes on one disk.
+- Older versions of Linux write the superblock of ext4 again with every file they
+  delete, so a journal has thousands of copies of it. None says where the volume
+  begins.
+
 Images are described in ITU-T T.81 (JPEG), CIPA DC-008 with TIFF 6.0 (EXIF 2.32),
 CIPA DC-007 (several images in one file) and ISO/IEC 15948, which is RFC 2083 (PNG).
 A decoder that is let into JPEG data anywhere is soon in step with it: Klein and
@@ -435,7 +452,7 @@ session: they are places on the medium, and files that are not there.
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | A damaged field, or a sector that does not read, costs only the structure it is in | the reads in `argos_engine/src/fs.rs` return `Option`, and the same tests |
-| What a medium says does not decide how much memory a scan takes | the `MAX_` constants beside the code that allocates, `FrameLimits` in `argos_engine/src/carve/raster.rs` for the pictures that are decoded, and the limit of 128 MiB in the same tests |
+| What a medium says does not decide how much memory a scan takes | the `MAX_` constants beside the code that allocates. Every kind of structure has a list of its own, and a full one ends no other. Also `FrameLimits` in `argos_engine/src/carve/raster.rs` for the pictures that are decoded, and the limit of 128 MiB in the same tests |
 | Nothing is reported with more confidence than its evidence | a finding gets its `Confidence` where it is made, and `consolidate` in `argos_engine/src/pipeline.rs` can only lower it |
 | A name, a folder and a date stay with the object they were read from | `inherit_metadata` in the same file, and its tests |
 | What identifies a person is in no log and no panic message | `debug_redacting!` in `argos_engine/src/finding.rs` hides it, and a new field does not compile until somebody says whether it shows |

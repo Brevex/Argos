@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::carve::Scratch;
 use crate::carve::compose::compose;
-use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile, debug_redacting};
+use crate::finding::{
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Digest, Finding, LostFile,
+    debug_redacting,
+};
 use crate::{
     Discard, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession,
     lock_ignoring_poison,
@@ -16,9 +19,28 @@ use crate::{
 pub const NO_BAD_SECTORS: &str = "memory has no bad sectors";
 
 #[must_use]
+pub const fn range(start: usize, len: usize) -> ByteRange {
+    ByteRange::new(ByteOffset::new(start as u64), len as u64)
+}
+
+#[must_use]
+pub fn bytes_in(medium: &[u8], extents: &[ByteRange]) -> Vec<u8> {
+    let read = |extent: &ByteRange| {
+        let start = usize::try_from(extent.start.get()).expect("an offset in memory");
+        let len = usize::try_from(extent.len).expect("a length in memory");
+        &medium[start..][..len]
+    };
+    extents.iter().flat_map(read).copied().collect()
+}
+
+pub fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+#[must_use]
 pub fn with_bytes(bytes: &[u8], at: usize, value: &[u8]) -> Vec<u8> {
     let mut changed = bytes.to_vec();
-    changed[at..at + value.len()].copy_from_slice(value);
+    put(&mut changed, at, value);
     changed
 }
 

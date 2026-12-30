@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 
+use super::{put, range};
+use crate::finding::ByteRange;
 use crate::fs::FsKind;
 
 pub const SECTOR: usize = 512;
@@ -36,6 +38,15 @@ impl FilePlan {
     }
 
     #[must_use]
+    pub fn holding(name: &str, offset: usize, content: &[u8]) -> Self {
+        Self {
+            name: name.to_owned(),
+            content: content.to_vec(),
+            parts: vec![(offset, content.len())],
+        }
+    }
+
+    #[must_use]
     pub fn with_content(self, content: Vec<u8>) -> Self {
         let planned: usize = self.parts.iter().map(|&(_, len)| len).sum();
         assert_eq!(content.len(), planned, "the content does not fill the plan");
@@ -47,6 +58,11 @@ impl FilePlan {
         self.parts[0].0
     }
 
+    #[must_use]
+    pub fn extents(&self) -> Vec<ByteRange> {
+        self.parts.iter().map(|&(at, len)| range(at, len)).collect()
+    }
+
     fn pieces(&self) -> impl Iterator<Item = (usize, &[u8])> {
         let mut content = self.content.as_slice();
         self.parts.iter().map(move |&(at, len)| {
@@ -55,10 +71,6 @@ impl FilePlan {
             (at, piece)
         })
     }
-}
-
-fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
-    bytes[at..at + value.len()].copy_from_slice(value);
 }
 
 fn put_fields(bytes: &mut [u8], fields: &[(usize, &[u8])]) {
@@ -186,7 +198,7 @@ pub const NTFS_DELETED: u64 = 132_200_000_000_000_000;
 
 pub const NTFS_HOLE: u64 = u64::MAX;
 
-const NTFS_ROOT: u64 = 5;
+pub const NTFS_ROOT: u64 = 5;
 const NTFS_FOLDER_FLAG: [u8; 4] = 0x1000_0000_u32.to_le_bytes();
 const NTFS_DATA: u32 = 0x80;
 
@@ -326,6 +338,11 @@ impl NtfsVolume {
         record.stream("", &runs, file.content.len() as u64)
     }
 
+    pub fn add_file(&mut self, record: NtfsRecord, file: &FilePlan) -> u64 {
+        let record = self.store_content(record, file);
+        self.add(record)
+    }
+
     #[must_use]
     pub fn into_bytes(mut self) -> Vec<u8> {
         let used = self.used_clusters.iter().map(|&cluster| cluster as usize);
@@ -384,8 +401,7 @@ impl NtfsVolume {
 #[must_use]
 pub fn ntfs_volume(len: usize, file: &FilePlan) -> Vec<u8> {
     let mut volume = NtfsVolume::new(len);
-    let record = volume.store_content(NtfsRecord::deleted(&file.name), file);
-    volume.add(record);
+    volume.add_file(NtfsRecord::deleted(&file.name), file);
     volume.into_bytes()
 }
 
