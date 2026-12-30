@@ -50,6 +50,15 @@ pub enum NodeKind {
     Partition,
 }
 
+impl fmt::Display for NodeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::WholeDisk => "disk",
+            Self::Partition => "partition",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowCopy {
     pub path: PathBuf,

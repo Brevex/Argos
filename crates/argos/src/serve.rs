@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use std::{panic, process};
 
 use anyhow::Context;
-use argos_device::disks::{self, NodeKind};
+use argos_device::disks;
 use argos_engine::store::Manifest;
 use argos_engine::{ProgressSink, ScanConfig, ScanEvent, ScanSession, Stages};
 use argos_ipc::{
@@ -361,10 +361,7 @@ fn list_devices() -> dto::Inventory {
             .iter()
             .map(|device| dto::Device {
                 path: device.path.display().to_string(),
-                kind: match device.kind {
-                    NodeKind::WholeDisk => "disk".to_owned(),
-                    NodeKind::Partition => "partition".to_owned(),
-                },
+                kind: device.kind.to_string(),
                 capacity_bytes: device.capacity_bytes,
                 class: device.class.to_string(),
                 trim: device.trim.to_string(),
