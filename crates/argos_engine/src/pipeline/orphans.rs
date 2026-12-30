@@ -24,7 +24,7 @@ use super::sweep::Swept;
 use super::{Counter, Run, SECTOR};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Spans, Stage};
 use crate::fs::fat::{self, Fat, LayoutClue};
-use crate::fs::ntfs::{self, Census, Folders, Orphan};
+use crate::fs::ntfs::{self, Census, FolderCatalog, Orphan};
 use crate::fs::{FsKind, FsStructures, KnownFile, Layout, Volume};
 use crate::session::{ScanEvent, Unit};
 
@@ -258,7 +258,7 @@ pub(super) struct Orphans<'a> {
     records: Vec<(usize, Orphan)>,
     regions: Vec<Region>,
     /// The folders that these and all others may have been in.
-    pub(super) folders: Folders<'a>,
+    pub(super) folders: FolderCatalog<'a>,
 }
 
 /// A region of records that the sweep found.
@@ -314,11 +314,13 @@ impl<'a> Orphans<'a> {
         view: &mut V,
         sweep: &FsStructures,
         volumes: &[Located],
-        mut folders: Folders<'a>,
+        mut folders: FolderCatalog<'a>,
         claims: &mut Claims<'_>,
         census: &mut Census,
     ) -> Self {
-        let tables: Spans = all_ntfs(volumes).flat_map(|(_, fs)| fs.records()).collect();
+        let tables: Spans = all_ntfs(volumes)
+            .flat_map(|(_, fs)| fs.table_ranges())
+            .collect();
         let tried = Tried::known(volumes);
         let images = &claims.images;
         let mut records = Vec::new();
@@ -335,7 +337,7 @@ impl<'a> Orphans<'a> {
                 }
                 let len = outside.end - outside.start;
                 let outside = ByteRange::new(ByteOffset::new(outside.start), len);
-                ntfs::orphans(view, outside, census, &mut folders, |orphan| {
+                ntfs::for_each_orphan(view, outside, census, &mut folders, |orphan| {
                     region.has_orphans = true;
                     if all_ntfs(volumes).any(|(_, fs)| orphan.is_copy_in(fs)) {
                         region.is_known = true;
@@ -346,7 +348,7 @@ impl<'a> Orphans<'a> {
                         let first = extents.first();
                         first.is_some_and(|first| images.are_known_at(first.start))
                     };
-                    let is_picture = orphan.is_picture() || tried.iter().any(begins_in);
+                    let is_picture = orphan.has_media_name() || tried.iter().any(begins_in);
                     if is_picture && records.len() < MAX_ORPHANS {
                         records.push((regions.len(), orphan));
                     }
@@ -378,12 +380,12 @@ impl<'a> Orphans<'a> {
         let records = mem::take(&mut self.records);
         for ((region, orphan), there) in records.into_iter().zip(there) {
             let exact = there.iter().find(|(_, is_exact)| *is_exact);
-            let of_piece = || of_piece.get(&orphan.piece()).copied();
+            let of_piece = || of_piece.get(&orphan.table_start()).copied();
             if let Some(index) = exact.map(|(index, _)| *index).or_else(of_piece) {
                 self.regions[region].is_known = true;
                 let layout = tried[index].layout;
                 files[index].push(orphan.into_file(Some(layout), &mut self.folders));
-            } else if orphan.is_picture() {
+            } else if orphan.has_media_name() {
                 self.records.push((region, orphan));
             }
         }
@@ -451,7 +453,7 @@ impl<'a> Orphans<'a> {
             if !orphan.is_in_clusters() {
                 continue;
             }
-            let piece = pieces.entry(orphan.piece()).or_insert_with(|| Piece {
+            let piece = pieces.entry(orphan.table_start()).or_insert_with(|| Piece {
                 region: self.regions[*region].range,
                 images: 0,
                 there: vec![0; tried.len()],
@@ -492,7 +494,7 @@ impl<'a> Orphans<'a> {
         let mut votes = Vec::new();
         for (record, (_, orphan)) in self.records.iter().enumerate() {
             for &image in places_of(images, orphan.size()) {
-                if let Some(layout) = orphan.layout_from(image)
+                if let Some(layout) = orphan.layout_with_content_at(image)
                     && orphan.extents(layout) == [ByteRange::new(image, orphan.size())]
                 {
                     votes.push(Vote {

@@ -31,7 +31,7 @@ use argos_engine::fs::apfs::Apfs;
 use argos_engine::fs::btrfs::{Btrfs, TreeBlock, crc32c};
 use argos_engine::fs::ext4::Ext4;
 use argos_engine::fs::fat::{self, Fat, LayoutClue};
-use argos_engine::fs::ntfs::{self, Folders, Ntfs, Orphan, Reference};
+use argos_engine::fs::ntfs::{self, FileReference, FolderCatalog, Ntfs, Orphan};
 use argos_engine::fs::{
     self, Files, FsKind, FsStructures, KnownFile, Layout, Origin, Volume, VolumeHeader,
 };
@@ -71,7 +71,7 @@ fn ntfs_files(image: &[u8]) -> Files {
     let mut src = Cursor::new(image);
     let mut fs = Ntfs::locate(&mut src, ByteOffset::new(0)).expect("an NTFS volume");
     let deletions = fs.change_journal(&mut src);
-    fs.recover_deleted(&mut src, &deletions, &mut Folders::default())
+    fs.recover_deleted(&mut src, &deletions, &mut FolderCatalog::default())
 }
 
 fn ext4_files(image: &[u8], origin: Origin) -> Files {
@@ -245,7 +245,7 @@ fn a_sector_that_does_not_read_costs_only_what_it_held() {
     let image = ntfs_volume(BTRFS_VOLUME, &file);
     let mut src = Damaged::at(&image, NTFS_FILE_AT - NTFS_RECORD);
     let mut ntfs = Ntfs::locate(&mut src, start).expect("NTFS");
-    let folders = &mut Folders::default();
+    let folders = &mut FolderCatalog::default();
     let from_ntfs = ntfs.recover_deleted(&mut src, &[], folders).deleted;
 
     let image = ext4_volume(BTRFS_VOLUME, &file);
@@ -551,7 +551,7 @@ fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
             assert_eq!(fs.volume().allocation_bytes, layout.cluster as u64);
             let expected = on_medium(&file, record_at);
             assert_eq!(held(&image, &expected.extents), file.content);
-            let folders = &mut Folders::default();
+            let folders = &mut FolderCatalog::default();
             let found = fs.recover_deleted(&mut src, &[], folders);
             assert_eq!(found.deleted, [expected]);
         }
@@ -586,7 +586,7 @@ fn a_volume_that_lost_both_boot_sectors_is_found_by_its_table() {
             let start = ByteOffset::new(place.start as u64);
             assert_eq!(volume.range, ByteRange::new(start, place.len() as u64));
             assert_eq!(volume.allocation_bytes, layout.cluster as u64);
-            let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
+            let (src, folders) = (&mut Cursor::new(&image), &mut FolderCatalog::default());
             let files = found[0].recover_deleted(src, &[], folders);
             assert_eq!(files.deleted, [on_medium(&file, record_at)]);
         }
@@ -620,7 +620,7 @@ fn the_size_of_a_cluster_is_known_where_the_table_does_not_say_it() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].volume().allocation_bytes, NTFS_CLUSTER as u64);
-    let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
+    let (src, folders) = (&mut Cursor::new(&image), &mut FolderCatalog::default());
     let files = found[0].recover_deleted(src, &[], folders);
     let extents = vec![from_cluster(40, NTFS_CLUSTER as u64)];
     let record_at = usize::try_from(number).expect("a small number") * NTFS_RECORD;
@@ -700,7 +700,7 @@ fn a_table_that_was_moved_is_of_one_volume_with_the_former() {
     let mut found = by_tables(&image, &[]);
 
     assert_eq!(starts(&found), [0]);
-    let folders = &mut Folders::default();
+    let folders = &mut FolderCatalog::default();
     let files = found[0].recover_deleted(src, &[], folders);
     let names = files.existing.iter().map(|file| file.name.as_deref());
     let names: Vec<_> = names.collect();
@@ -756,7 +756,7 @@ fn a_volume_whose_first_record_is_gone_is_read_through_the_mirror() {
     let (found, _) = orphans(&image, NTFS_FILE_AT..image.len());
     let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_file(Some(layout), &mut Folders::default()))
+        .map(|orphan| orphan.into_file(Some(layout), &mut FolderCatalog::default()))
         .collect();
     assert_eq!(found, [expected]);
 }
@@ -953,7 +953,7 @@ fn a_record_of_no_deleted_file_is_not_reported() {
     let (found, census) = orphans(&image, NTFS_FILE_AT..mirror);
     let (found, layout) = (found.into_iter(), fs.volume().layout());
     let found: Vec<_> = found
-        .map(|orphan| orphan.into_file(Some(layout), &mut Folders::default()))
+        .map(|orphan| orphan.into_file(Some(layout), &mut FolderCatalog::default()))
         .collect();
     let existed = ntfs_file("live.jpg", NTFS_FILE_AT, 4096, expected.extents.clone());
     assert_eq!(found, [existed, expected]);
@@ -1031,7 +1031,7 @@ fn a_change_journal_is_read_wherever_it_lies() {
     let found = ntfs::usn_deletions(&journal[96 * journal.len() / 100 + 8..]);
     let expected = [97, 98, 99].map(|record| ntfs::UsnDeletion {
         name: name(record),
-        folder: Reference::new(5, 1),
+        folder: FileReference::new(5, 1),
         record,
         timestamp: Some(windows_time(NTFS_DELETED)),
     });
@@ -1124,7 +1124,7 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
             .map(|entry| {
                 (
                     entry.name.name.as_str(),
-                    entry.record.map(Reference::number),
+                    entry.record.map(FileReference::number),
                 )
             })
             .collect();
@@ -1152,7 +1152,7 @@ fn an_index_still_has_the_names_that_were_taken_out_of_it() {
     let index = with_u16_le(&index, first + 10, 300);
     let found = ntfs::index_entries(&index, at).into_iter();
     let records: Vec<_> = found
-        .map(|entry| entry.record.map(Reference::number))
+        .map(|entry| entry.record.map(FileReference::number))
         .collect();
     assert_eq!(records, [None, Some(27), Some(28)]);
 }
@@ -1224,11 +1224,11 @@ fn a_volume_that_was_made_smaller_has_its_files_still() {
     });
     let layout = before.volume();
     assert_eq!(layout.range.len, counted as u64);
-    let folders = &mut Folders::default();
+    let folders = &mut FolderCatalog::default();
     let files = before.recover_deleted(src, &[], folders);
     assert_eq!(files.existing.len(), 1);
 
-    before.yield_to(&now);
+    before.release_shared_table(&now);
 
     let files = before.recover_deleted(src, &[], folders);
     assert_eq!((files.existing, files.deleted), (Vec::new(), Vec::new()));
@@ -1243,7 +1243,7 @@ fn a_former_copy_of_a_record_is_told_from_an_orphan() {
     let image = volume.into_bytes();
     let src = &mut Cursor::new(&image);
     let mut fs = Ntfs::locate(src, ByteOffset::new(0)).expect("an NTFS volume");
-    fs.recover_deleted(src, &[], &mut Folders::default());
+    fs.recover_deleted(src, &[], &mut FolderCatalog::default());
     let is_copy = |record: NtfsRecord, number| {
         let record = record.into_bytes(number, NTFS_RECORD);
         let (found, _) = orphans(&record, 0..NTFS_RECORD);
@@ -1293,7 +1293,7 @@ fn the_table_that_has_an_ntfs_file_knows_its_folder_best() {
     let times = NTFS_CREATED + 1..NTFS_DELETED;
     let other = ntfs_folder(ntfs_reference(5, 1), "elsewhere", times);
     let entries = index_of(&[(30, other)], &[]);
-    let mut folders = Folders::from_entries(&entries);
+    let mut folders = FolderCatalog::from_index_entries(&entries);
 
     let files = fs.recover_deleted(src, &[], &mut folders);
 
@@ -1301,7 +1301,7 @@ fn the_table_that_has_an_ntfs_file_knows_its_folder_best() {
     // A file outside of the table can have been in it as well. Now there are two
     // that it can have been in.
     assert_eq!(orphan_folder(&mut folders, 1..2), None);
-    let folders = &mut Folders::default();
+    let folders = &mut FolderCatalog::default();
     fs.recover_deleted(src, &[], folders);
     assert_eq!(orphan_folder(folders, 1..2).as_deref(), Some("/there"));
 }
@@ -1318,7 +1318,7 @@ const fn ntfs_hour(hours: u64) -> u64 {
 
 /// Which of `folders` had a file that was in the first with the record 30, and was
 /// there at these hours.
-fn orphan_folder(folders: &mut Folders<'_>, hours: Range<u64>) -> Option<String> {
+fn orphan_folder(folders: &mut FolderCatalog<'_>, hours: Range<u64>) -> Option<String> {
     let times = ntfs_hour(hours.start)..ntfs_hour(hours.end);
     let record = NtfsRecord::live("photo.jpg").within(ntfs_reference(30, 1));
     let record = with_content(record.lasting(times)).into_bytes(40, NTFS_RECORD);
@@ -1377,14 +1377,17 @@ fn a_folder_known_from_elsewhere_was_there_when_the_file_was() {
         (31..40, None),
     ] {
         let entries = entries(folder(5, "Cache", 20..30));
-        let found = orphan_folder(&mut Folders::from_entries(&entries), hours.clone());
+        let found = orphan_folder(
+            &mut FolderCatalog::from_index_entries(&entries),
+            hours.clone(),
+        );
         assert_eq!(found.as_deref(), expected, "{hours:?}");
     }
     // The same folder, which a backup brought back, and one that only has the
     // same name.
     for (within, expected) in [(5, Some("/Album")), (28, None)] {
         let entries = entries(folder(within, "Album", 20..30));
-        let found = orphan_folder(&mut Folders::from_entries(&entries), 5..25);
+        let found = orphan_folder(&mut FolderCatalog::from_index_entries(&entries), 5..25);
         assert_eq!(found.as_deref(), expected, "in {within}");
     }
 }
@@ -1411,10 +1414,10 @@ fn what_an_index_lists_was_there_when_anything_in_it_changed() {
     ] {
         let entries = index_of(&entries, removed);
         let numbered = entries.iter().filter(|entry| {
-            entry.record == Some(Reference::new(30, 1)) && entry.name.name == "2008"
+            entry.record == Some(FileReference::new(30, 1)) && entry.name.name == "2008"
         });
         assert_eq!(numbered.count(), 1 + usize::from(removed.len() == 1));
-        let mut folders = Folders::from_entries(&entries);
+        let mut folders = FolderCatalog::from_index_entries(&entries);
         let found = orphan_folder(&mut folders, 5..6);
         assert_eq!(found.as_deref(), expected, "{removed:?} removed");
         // By its own times alone.
@@ -1437,7 +1440,7 @@ fn a_folder_is_called_by_its_long_name_and_as_it_was_last() {
     for _ in 0..names.len() {
         names.rotate_left(1);
         let entries = names.concat();
-        let found = orphan_folder(&mut Folders::from_entries(&entries), 0..1);
+        let found = orphan_folder(&mut FolderCatalog::from_index_entries(&entries), 0..1);
         assert_eq!(found.as_deref(), Some("/Photos of 2008"));
     }
 }
@@ -1459,10 +1462,10 @@ fn the_folders_above_a_file_are_known_from_wherever_they_are_named() {
         // The next folder with that record.
         (photos(5, 2), "2008"),
     ] {
-        let mut folders = Folders::from_entries(&year);
+        let mut folders = FolderCatalog::from_index_entries(&year);
         let all = ByteRange::new(ByteOffset::new(0), record.len() as u64);
         let census = &mut ntfs::Census::default();
-        ntfs::orphans(&mut Cursor::new(record), all, census, &mut folders, |_| {
+        ntfs::for_each_orphan(&mut Cursor::new(record), all, census, &mut folders, |_| {
             panic!("a folder is no file")
         });
         let found = orphan_folder(&mut folders, 1..2);
@@ -1476,8 +1479,8 @@ fn orphans(image: &[u8], range: Range<usize>) -> (Vec<Orphan>, ntfs::Census) {
     let start = ByteOffset::new(range.start as u64);
     let range = ByteRange::new(start, range.len() as u64);
     let (mut found, mut census) = (Vec::new(), ntfs::Census::default());
-    let (src, folders) = (&mut Cursor::new(image), &mut Folders::default());
-    ntfs::orphans(src, range, &mut census, folders, |orphan| {
+    let (src, folders) = (&mut Cursor::new(image), &mut FolderCatalog::default());
+    ntfs::for_each_orphan(src, range, &mut census, folders, |orphan| {
         found.push(orphan);
     });
     (found, census)
@@ -1487,7 +1490,7 @@ fn orphans(image: &[u8], range: Range<usize>) -> (Vec<Orphan>, ntfs::Census) {
 /// them against.
 fn without_a_volume(image: &[u8]) -> Vec<KnownFile> {
     let (found, _) = orphans(image, 0..image.len());
-    let folders = &mut Folders::default();
+    let folders = &mut FolderCatalog::default();
     let found = found.into_iter();
     found
         .map(|orphan| orphan.into_file(None, folders))
@@ -1515,12 +1518,12 @@ fn an_orphaned_record_is_resolved_against_a_volume() {
     assert_eq!(held(&image, &extents), file.content);
     let found = found.pop().expect("the record");
     assert_eq!(
-        found.into_file(Some(fs.volume().layout()), &mut Folders::default()),
+        found.into_file(Some(fs.volume().layout()), &mut FolderCatalog::default()),
         ntfs_file(&file.name, record_at, 9000, extents)
     );
     assert_eq!(census.seen, 1);
     // Those that its table and the mirror of that have are no orphans.
-    let tables: Spans = fs.records().collect();
+    let tables: Spans = fs.table_ranges().collect();
     let mirror = image.len() - 2 * NTFS_CLUSTER;
     for record in [VOLUME_AT + NTFS_FILE_AT, mirror] {
         assert_eq!(&image[record..record + 4], b"FILE");
@@ -1611,12 +1614,12 @@ fn a_file_that_was_not_deleted_is_lost_with_its_volume() {
     // The counts of a second region add to those of the first.
     for pass in 1..=2 {
         let mut found = Vec::new();
-        let (src, folders) = (&mut Cursor::new(&image), &mut Folders::default());
-        ntfs::orphans(src, whole, &mut census, folders, |orphan| {
+        let (src, folders) = (&mut Cursor::new(&image), &mut FolderCatalog::default());
+        ntfs::for_each_orphan(src, whole, &mut census, folders, |orphan| {
             found.push(orphan);
         });
 
-        let named = found.iter().map(ntfs::Orphan::is_picture);
+        let named = found.iter().map(ntfs::Orphan::has_media_name);
         assert_eq!(named.collect::<Vec<_>>(), [true, true, false, false]);
         let expected = ntfs::Census {
             seen: 5 * pass,

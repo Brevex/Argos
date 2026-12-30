@@ -43,7 +43,7 @@ use argos_engine::fixture::volumes::{
     NtfsVolume,
 };
 use argos_engine::fixture::{Collector, images};
-use argos_engine::fs::ntfs::Folders;
+use argos_engine::fs::ntfs::FolderCatalog;
 use argos_engine::fs::{self, Files, KnownFile, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::manifest::Manifest;
 use argos_engine::store::Folder;
@@ -127,17 +127,17 @@ fn read_ntfs(medium: &[u8]) {
     assert!(ntfs::record_len(medium).is_none_or(|len| len <= medium.len()));
     let entries = ntfs::index_entries(medium, START);
     assert!(entries.len() <= medium.len() / 8);
-    let mut folders = Folders::from_entries(&entries);
+    let mut folders = FolderCatalog::from_index_entries(&entries);
     for entry in &entries {
-        check_folder(folders.of(entry).as_deref());
+        check_folder(folders.path_of(entry).as_deref());
     }
-    let listed = folders.without_record();
+    let listed = folders.files_without_record();
     assert!(listed.len() <= entries.len(), "two files of one entry");
     check_mentioned(&listed);
     assert!(ntfs::usn_deletions(medium).len() <= medium.len() / 60);
 
     let (mut census, mut described) = (ntfs::Census::default(), 0);
-    ntfs::orphans(src, whole, &mut census, &mut folders, |orphan| {
+    ntfs::for_each_orphan(src, whole, &mut census, &mut folders, |orphan| {
         described += 1;
         // A run takes three bytes of a record at least.
         let layout = Layout {
@@ -148,10 +148,12 @@ fn read_ntfs(medium: &[u8]) {
         let count = pieces.len();
         assert!(3 * count <= medium.len(), "a file of {count} pieces");
         // Where it begins by a layout says that it is that layout.
-        let first = pieces.first().map(|first| orphan.layout_from(first.start));
+        let first = pieces
+            .first()
+            .map(|first| orphan.layout_with_content_at(first.start));
         let same = first.flatten();
         assert!(same.is_none_or(|same| same == layout), "{same:?}");
-        let last = orphan.layout_from(ByteOffset::new(u64::MAX));
+        let last = orphan.layout_with_content_at(ByteOffset::new(u64::MAX));
         assert_eq!(last, None, "a volume has its records in it");
     });
     assert!(census.valid >= census.in_use.max(described));
@@ -180,11 +182,11 @@ fn read_ntfs(medium: &[u8]) {
     let files = || files.deleted.iter().chain(&files.existing);
     let records: BTreeSet<_> = files().map(|file| file.source_object).collect();
     assert_eq!(records.len(), files().count(), "one record reported twice");
-    let _ = volume.created(volumes::NTFS_FILE);
-    volume.yield_to(&volume.clone());
+    let _ = volume.creation_time(volumes::NTFS_FILE);
+    volume.release_shared_table(&volume.clone());
     let files = volume.recover_deleted(src, &deletions, &mut folders);
     assert!(files.deleted.is_empty() && files.existing.is_empty());
-    assert!(volume.records().count() <= 1, "more than the mirror");
+    assert!(volume.table_ranges().count() <= 1, "more than the mirror");
 }
 
 /// Two names in a directory index, the second of which was taken out, and those of

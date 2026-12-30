@@ -387,10 +387,10 @@ pub fn scan_window(window: &[u8], start: ByteOffset, found: &mut FsStructures) -
             }
         } else if let Some(len) = ntfs::record_len(raw) {
             push_coalescing(&mut found.ntfs_records, place.get(), len as u64);
-            if ntfs::is_table(&raw[..len]) {
+            if ntfs::is_table_record(&raw[..len]) {
                 found.ntfs_tables.push(place);
             }
-        } else if ntfs::is_index(raw) {
+        } else if ntfs::is_index_buffer(raw) {
             let entries = ntfs::index_entries(raw, place).into_iter();
             let entries = entries
                 .filter(|IndexEntry { name, .. }| name.is_folder || is_media_name(&name.name));

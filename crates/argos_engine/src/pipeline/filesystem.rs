@@ -26,7 +26,7 @@ use crate::fs::apfs::Apfs;
 use crate::fs::btrfs::Btrfs;
 use crate::fs::ext4::Ext4;
 use crate::fs::fat::Fat;
-use crate::fs::ntfs::{Folders, Ntfs};
+use crate::fs::ntfs::{FolderCatalog, Ntfs};
 use crate::fs::{self, Files, FsKind, FsStructures, KnownFile, Origin, Volume, VolumeHeader};
 use crate::manifest::Ceiling;
 use crate::session::{ScanEvent, Unit};
@@ -58,7 +58,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         };
         let images = Images::new(&starts, &goes_on);
         let mut claims = Claims::new(images, &mut self.inventory);
-        let mut folders = Folders::from_entries(&sweep.ntfs_index_entries);
+        let mut folders = FolderCatalog::from_index_entries(&sweep.ntfs_index_entries);
         let coverage = &mut self.report.coverage;
         for located in &mut volumes {
             if !goes_on() {
@@ -77,7 +77,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
         name_by_facts(&mut orphans.folders, &mut found);
         // Any record can be that of a listed file until all have been read.
         if goes_on() {
-            self.note_mentioned(orphans.folders.without_record());
+            self.note_mentioned(orphans.folders.files_without_record());
         }
         self.progress.emit(ScanEvent::StageFinished {
             stage: Stage::Filesystem,
@@ -119,7 +119,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
 /// first of those lost its number to the mark of the end. So the times and the
 /// size have to agree, and with one finding only. Nothing here creates an extent
 /// (`A-CONFIDENCE-HONEST`).
-fn name_by_facts(folders: &mut Folders<'_>, found: &mut [Finding]) {
+fn name_by_facts(folders: &mut FolderCatalog<'_>, found: &mut [Finding]) {
     let mut alike: HashMap<_, Vec<&mut Finding>> = HashMap::new();
     for finding in found.iter_mut().filter(|finding| finding.name.is_none()) {
         let times = finding.timestamps;
@@ -129,10 +129,10 @@ fn name_by_facts(folders: &mut Folders<'_>, found: &mut [Finding]) {
     for alike in alike.into_values() {
         if let Ok([only]) = <[_; 1]>::try_from(alike)
             && let Some(size) = only.declared_size
-            && let Some(entry) = folders.unnumbered(only.timestamps, size)
+            && let Some(entry) = folders.entry_by_times_and_size(only.timestamps, size)
         {
             only.name = Some(entry.name.name.as_str().into());
-            only.folder = folders.of(entry);
+            only.folder = folders.path_of(entry);
         }
     }
 }
@@ -193,7 +193,7 @@ impl Reader {
     fn yields_to(&mut self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ntfs(fs), Self::Ntfs(other)) => {
-                fs.yield_to(other);
+                fs.release_shared_table(other);
                 false
             }
             (Self::Ext4(fs), Self::Ext4(other)) => fs.is_same(other),
@@ -236,7 +236,7 @@ impl Located {
         sweep: &FsStructures,
         starts: &[ByteOffset],
         whole: &mut dyn FnMut(&mut V, &[ByteRange]) -> Option<u64>,
-        folders: &mut Folders<'_>,
+        folders: &mut FolderCatalog<'_>,
         journaled: &mut u64,
     ) -> Files {
         let origin = self.volume.origin;
@@ -405,7 +405,7 @@ impl<'a> Claims<'a> {
         view: &mut V,
         located: &mut Located,
         sweep: &FsStructures,
-        folders: &mut Folders<'_>,
+        folders: &mut FolderCatalog<'_>,
         journaled: &mut u64,
     ) {
         let images = &mut self.images;
