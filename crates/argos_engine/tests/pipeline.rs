@@ -129,6 +129,21 @@ fn every_planted_image_comes_back_byte_identical() {
 }
 
 #[test]
+fn the_default_configuration_brings_back_a_photograph() {
+    let photograph = images::photo_jpeg(320, 240, 0xC0FF_EE00);
+    let disk = images::Disk::filled(CHUNK * 2).with(4096, &photograph);
+    let disk = disk.into_bytes();
+    let medium = Medium::new(views(&disk, 1), disk.len() as u64).expect("medium");
+    let mut sink = Collector::new();
+
+    let session = ScanSession::new(ScanConfig::default());
+    let report = session.start(medium, &mut sink, &Discard).expect("scan");
+
+    assert_eq!((report.state, report.artifacts), (RunState::Finished, 1));
+    assert_eq!(sink.artifacts()[0].bytes, photograph);
+}
+
+#[test]
 fn a_carved_artifact_is_reported_at_the_carving_tier_with_its_extents() {
     let mut disk = images::Disk::filled(CHUNK * 2);
     let jpeg = images::Jpeg::new().build();

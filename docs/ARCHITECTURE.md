@@ -33,7 +33,9 @@ other: the `argos` program joins them.
    of themselves and never by where they lie, because a quick format writes over
    the beginning of a volume and leaves the rest. The workers also note
    where it is blank and where it holds the data of a JPEG
-   ([carve.rs](../crates/argos_engine/src/carve.rs)). What does not read is
+   ([carve.rs](../crates/argos_engine/src/carve.rs)). What waits between the
+   reader and the workers stays under 16 MiB, so that it fits in the cache of the
+   processor: with 64 MiB the sweep ran at half the speed. What does not read is
    narrowed down to the blocks of 4 KiB that fail, in growing steps: a thousand
    of them in a row cost eleven failed reads.
 3. **File systems.** Each volume is asked for the files that are gone
@@ -191,6 +193,30 @@ Data without a header can be read with the tables of other cameras: Uzun and Sen
 "Carving Orphaned JPEG File Fragments" (IEEE TIFS 10(8), 2015). Where no other
 photograph is left, the tables are those of T.81, annexes K.1 and K.3.
 
+## What the manifest says
+
+`manifest.json` names every picture and where on the medium it was. Its types are
+in [store.rs](../crates/argos_engine/src/store.rs), and an older one still reads.
+These fields need a word more than their names:
+
+| Field | What it says |
+| --- | --- |
+| `scan_state` | `finished`, `cancelled` or `failed`. A run that failed leaves a manifest too, or nothing would say where its files came from |
+| `coverage` | what the run reached and what it left, which tells a medium that held nothing more from a run that did not look. Each of its `ceilings` is a limit that made it look at less |
+| `coverage.balance` | what the bytes that were swept are. Each counts once, as the first of these that it is |
+| `fragmentation`, `leftovers` | the images that break off, and where JPEG data lies that nothing has. Finding these takes a scan its hours, and `argos reassemble` goes on from them in minutes |
+| `lost_files` | pictures and films that a file system names and that did not come back. No bytes are claimed for them |
+| `length` | what was written. It is that of the `extents` together, unless there are `rests` |
+| `rests`, `header_of` | how a photograph goes on behind what is gone of it, and the photograph whose header reads it. With the `extents` they make the file again, bit by bit |
+| `missing_rows` | the rows of pixels that are grey, because what they showed is gone |
+| `may_go_on_at` | two places at one of which the photograph goes on. Both tell as much, so neither was taken |
+| `probable_file` | a deduction. No metadata leads from that file to these bytes, so it is in no other field |
+| `parent_offset` | the photograph that a thumbnail lies in. When that did not come back whole, the camera and the date are those of the photograph |
+| `written` | whether there is a file. There is none for a picture under the least size, and a scan with a lower one finds it at the same `extents` |
+| `same_size_neighbours` | how many pictures of one size lie one behind the other there. Caches of thumbnails do that, and keep the camera and the date of what they show |
+| `standing` | the strongest fact about the picture, by which a list is ordered |
+| `near_duplicate_of` | the first picture that looks the same: at most 3 bits of a blockhash of 64 differ, where two unrelated pictures differ in about 32 |
+
 ## What keeps the rules true
 
 | Rule | Held by |
@@ -214,6 +240,8 @@ photograph is left, the tables are those of T.81, annexes K.1 and K.3.
 | It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |
 | Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs` |
 | `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
+| What is written goes to the account that asked, and never through a link that somebody left | `Folder` in `argos_engine/src/store.rs`, and the tests of links in `argos_engine/tests/store.rs` |
+| A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
 | The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/dto.rs`, and CI compares them |
 
@@ -284,6 +312,14 @@ container number their folders alike, and a number that two gave names neither.
 A logical volume of LVM looks like one that an earlier format left, because
 nothing reads what describes it. The pictures that it still has are reported as
 well, with their names.
+
+A label says what a picture looks like and not what it is. The thresholds come
+from pictures that `argos_engine/tests/triage.rs` draws, and for those of a real
+disk the one for texture is too high: a camera frame of 1920x2560 had 0.442 where
+0.60 is asked, and 611 of 3,000 images of 300 pixels or less were labelled as
+photographs. So a label orders a list and settles nothing. What is written is
+settled by the size: of 154,023 images that a disk of 1 TB gave after ten years
+of use, a sample of 1,499 had 87% at 300 pixels or less and 1.2% above 1,024.
 
 `argos report --lost` lists the pictures that file systems name and that did not
 come back, but for those that a volume of today has. It does not know whether one
