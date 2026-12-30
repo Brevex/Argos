@@ -170,9 +170,10 @@ impl Ext4 {
         let raw = read_exact_at(src, anchor.get(), SUPERBLOCK_BYTES)?;
         let volume = Self::from_superblock(&raw, anchor)?;
         let mut entries_left = MAX_EXTENT_ENTRIES_READ;
+        let may_be_journaled_copy = volume.is_from_primary_superblock();
         let is_there = volume.has_root_directory(src)
             || volume.locate_journal(src, &mut entries_left).is_some()
-            || !volume.is_from_primary_superblock() && volume.has_inode_in_sample(src);
+            || !may_be_journaled_copy && volume.has_inode_in_sample(src);
         is_there.then_some(volume)
     }
 
@@ -251,7 +252,8 @@ impl Ext4 {
         let to = from.saturating_add(volume.descriptor_bytes.into());
         let descriptor = raw.get(from..to).and_then(GroupDescriptor::parse);
         let table = descriptor.and_then(|descriptor| volume.inode_table(0, &descriptor));
-        to <= WINDOW_OVERLAP_BYTES && table.is_none()
+        let is_always_in_window = to <= WINDOW_OVERLAP_BYTES;
+        is_always_in_window && table.is_none()
     }
 
     /// Whether `other` is this volume when it had another size. One that was
@@ -290,7 +292,7 @@ impl Ext4 {
             .unwrap_or_default();
         let tables = self.read_inode_tables(src);
         let deleted = self.read_deleted_files(src, &journal, &tables, &mut entries_left);
-        let places = match origin {
+        let relevant = match origin {
             Origin::Current => Spans::from_iter([self.volume().range]),
             Origin::Residual => {
                 let extents = deleted.iter().flat_map(|file| file.extents.iter().copied());
@@ -298,7 +300,7 @@ impl Ext4 {
             }
         };
         Files {
-            in_use: self.read_space_in_use(src, &journal, &tables, &places),
+            in_use: self.read_space_in_use(src, &journal, &tables, &relevant),
             existing: self.read_existing_files(src, &tables),
             deleted,
         }
@@ -309,14 +311,13 @@ impl Ext4 {
     fn is_consistent(&self, inode_count: u32) -> bool {
         // One block holds the bitmap of a group's blocks, and one that of its
         // inodes.
-        let one_bitmap = 1..=self.block_bytes * 8;
-        let group_bytes = u64::from(self.blocks_per_group) * self.block_bytes;
+        let bitmap_capacity = 1..=self.block_bytes * 8;
         self.first_data_block == u64::from(self.block_bytes == SUPERBLOCK_OFFSET)
-            && one_bitmap.contains(&self.blocks_per_group.into())
-            && one_bitmap.contains(&self.inodes_per_group.into())
+            && bitmap_capacity.contains(&self.blocks_per_group.into())
+            && bitmap_capacity.contains(&self.inodes_per_group.into())
             && self.inode_bytes <= MAX_INODE_BYTES
             && self.inode_bytes.is_power_of_two()
-            && self.inode_table_bytes() <= group_bytes
+            && self.inode_table_bytes() <= self.group_bytes()
             && self.block_count.checked_mul(self.block_bytes).is_some()
             && inode_count > 0
             && self.group_count().checked_mul(self.inodes_per_group.into())
@@ -364,6 +365,10 @@ impl Ext4 {
     /// Numbers begin at one.
     fn first_inode_of(&self, group: u64) -> u64 {
         group * u64::from(self.inodes_per_group) + 1
+    }
+
+    fn group_bytes(&self) -> u64 {
+        u64::from(self.blocks_per_group) * self.block_bytes
     }
 
     fn inode_table_bytes(&self) -> u64 {
@@ -551,7 +556,8 @@ impl Ext4 {
             *last &= (1 << (blocks % 8)) - 1;
         }
         let used: u64 = bitmap.iter().map(|byte| u64::from(byte.count_ones())).sum();
-        (used + u64::from(descriptor.free_blocks) == blocks).then_some(bitmap)
+        let matches_descriptor = used + u64::from(descriptor.free_blocks) == blocks;
+        matches_descriptor.then_some(bitmap)
     }
 
     /// What is in use of the groups that `places` lie in, but for what the volume
@@ -561,14 +567,14 @@ impl Ext4 {
         src: &mut R,
         journal: &Journal,
         tables: &[InodeTable],
-        places: &Spans,
+        relevant: &Spans,
     ) -> Spans {
         let medium_len = src.seek(SeekFrom::End(0)).unwrap_or(0);
-        let group_bytes = u64::from(self.blocks_per_group) * self.block_bytes;
+        let group_bytes = self.group_bytes();
         let first_group = self.start.get() + self.first_data_block * self.block_bytes;
 
         let mut marked = Spans::default();
-        let mut at = places.next_covered(first_group);
+        let mut at = relevant.next_covered(first_group);
         while at < medium_len {
             let group = (at - first_group) / group_bytes;
             if group >= MAX_GROUPS {
@@ -579,7 +585,7 @@ impl Ext4 {
             if let Some(bitmap) = self.read_block_bitmap(src, group, locate) {
                 marked.insert_bitmap(start, self.block_bytes, &bitmap);
             }
-            at = places.next_covered(start + group_bytes);
+            at = relevant.next_covered(start + group_bytes);
         }
 
         let unwritten: Spans = tables
@@ -611,7 +617,8 @@ impl<'a> Inode<'a> {
     }
 
     fn id(&self) -> InodeId {
-        (self.number, u32_le(self.raw, 100).unwrap_or(0))
+        let generation = u32_le(self.raw, 100).unwrap_or(0);
+        (self.number, generation)
     }
 
     fn has_type(&self, mode_type: u16) -> bool {
@@ -913,8 +920,7 @@ impl Ext4 {
             }
             if inode.is_directory() {
                 for extent in self.read_extents(src, &inode, &mut entries_left, locate) {
-                    let blocks = self.block_offsets(extent);
-                    let blocks = blocks.map(|at| (at, inode.number));
+                    let blocks = self.block_offsets(extent).map(|at| (at, inode.number));
                     listing.directory_blocks.extend(blocks);
                 }
             } else if inode.number >= FIRST_USER_INODE
@@ -990,7 +996,7 @@ impl Listing {
     }
 
     fn add_directory_block(&mut self, directory: u64, block: &[u8]) {
-        let entries = directory_entries(block).unwrap_or_default();
+        let entries = parse_directory_block(block).unwrap_or_default();
         // Another directory was written there since, as it states itself.
         let itself = entries.first().filter(|entry| entry.name == b".");
         if itself.is_some_and(|itself| itself.inode != directory) {
@@ -1034,8 +1040,8 @@ impl Listing {
                 Some((name.as_str(), *parent))
             })
         };
-        let files = self.files.into_iter();
-        files
+        self.files
+            .into_iter()
             .map(|ListedFile { file, parent }| KnownFile {
                 folder: parent.and_then(&mut path_of),
                 ..file
@@ -1054,7 +1060,7 @@ struct DirectoryEntry<'a> {
 
 /// The entries of a directory block. They cover it, one right behind the other,
 /// which no other block in a journal does.
-fn directory_entries(block: &[u8]) -> Option<Vec<DirectoryEntry<'_>>> {
+fn parse_directory_block(block: &[u8]) -> Option<Vec<DirectoryEntry<'_>>> {
     let mut entries = Vec::new();
     let mut rest = block;
     while !rest.is_empty() {
@@ -1097,7 +1103,7 @@ impl Ext4 {
                 .flat_map(|extent| self.block_offsets(extent))
                 .take(MAX_JOURNAL_BLOCKS)
                 .collect();
-            let head = LogBlock::read(src, *blocks.first()?, JBD2_HEADER_BYTES)?;
+            let head = ControlBlock::read(src, *blocks.first()?, JBD2_HEADER_BYTES)?;
             let is_superblock = matches!(head.kind, JBD2_SUPERBLOCK_V1 | JBD2_SUPERBLOCK_V2);
             is_superblock.then_some(blocks)
         })
@@ -1133,14 +1139,15 @@ impl Ext4 {
             };
             // The blocks of an extent tree are in the journal too, and where they
             // lay another file may have its own by now.
-            let locate_then = |block| {
+            let locate_as_of_version = |block| {
                 let copy = journal.version_at(block, version.transaction);
                 copy.map(|copy| copy.at).or_else(|| self.offset_of(block))
             };
             for inode in self.inodes_in(&block, first_number) {
                 deleted.note_link_count(&inode, version.transaction == CURRENT);
                 if !deleted.settled.contains(&inode.id())
-                    && let Some(file) = self.read_file(src, &inode, entries_left, locate_then)
+                    && let Some(file) =
+                        self.read_file(src, &inode, entries_left, locate_as_of_version)
                     && !file.extents.is_empty()
                 {
                     deleted.add(&inode, file, journal.lifetime(version));
@@ -1192,7 +1199,7 @@ impl DeletedFiles {
     }
 
     fn name_from(&mut self, directory: &[u8], transaction: u32) {
-        for entry in directory_entries(directory).unwrap_or_default() {
+        for entry in parse_directory_block(directory).unwrap_or_default() {
             if let Some(file) = self.file_at(entry.inode, transaction)
                 && file.name.is_none()
             {
@@ -1246,7 +1253,7 @@ struct Journal {
 impl Journal {
     /// Reads the journal in `blocks`, the first of which is its superblock.
     fn read<R: Read + Seek>(src: &mut R, blocks: &[ByteOffset], block_len: usize) -> Option<Self> {
-        let superblock = LogBlock::read(src, *blocks.first()?, block_len)?;
+        let superblock = ControlBlock::read(src, *blocks.first()?, block_len)?;
         let superblock = JournalSuperblock::parse(&superblock)?;
         let log_end = blocks.len().checked_sub(superblock.fast_commit_blocks)?;
         let log = blocks.get(superblock.first_log_block..log_end)?;
@@ -1261,10 +1268,10 @@ impl Journal {
         while let Some((index, at)) = round.next()
             && (index < log.len() || !unconfirmed.is_empty())
         {
-            let Some(own) = LogBlock::read(src, *at, block_len) else {
+            let Some(block) = ControlBlock::read(src, *at, block_len) else {
                 continue;
             };
-            let transaction = own.transaction;
+            let transaction = block.transaction;
             positions.push((index, transaction));
             if let Some(copy) = unconfirmed.last()
                 && transaction.wrapping_sub(copy.transaction) <= 1
@@ -1272,8 +1279,8 @@ impl Journal {
                 copies.append(&mut unconfirmed);
             }
             unconfirmed.clear();
-            if own.kind == JBD2_DESCRIPTOR && index < log.len() {
-                let blocks = tagged_blocks(&own.raw, superblock.features);
+            if block.kind == JBD2_DESCRIPTOR && index < log.len() {
+                let blocks = tagged_blocks(&block.raw, superblock.features);
                 for (block, (_, &at)) in blocks.into_iter().zip(&mut round) {
                     unconfirmed.push(BlockVersion {
                         block,
@@ -1371,7 +1378,7 @@ struct JournalSuperblock {
 }
 
 impl JournalSuperblock {
-    fn parse(LogBlock { kind, raw, .. }: &LogBlock) -> Option<Self> {
+    fn parse(ControlBlock { kind, raw, .. }: &ControlBlock) -> Option<Self> {
         let (features, fast_commit_blocks) = match *kind {
             JBD2_SUPERBLOCK_V2 => (u32_be(raw, 40)?, u32_be(raw, 84)?),
             _ => (0, 0),
@@ -1387,13 +1394,13 @@ impl JournalSuperblock {
 }
 
 /// A block that the journal wrote for itself, and not a copy.
-struct LogBlock {
+struct ControlBlock {
     kind: u32,
     transaction: u32,
     raw: Vec<u8>,
 }
 
-impl LogBlock {
+impl ControlBlock {
     fn read<R: Read + Seek>(src: &mut R, at: ByteOffset, len: usize) -> Option<Self> {
         let raw = read_exact_at(src, at.get(), len)?;
         let is_own = u32_be(&raw, 0)? == JBD2_MAGIC;
