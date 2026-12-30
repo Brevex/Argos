@@ -66,8 +66,6 @@ pub fn dimensions(format: Format, bytes: &[u8]) -> Option<FrameSize> {
     }
 }
 
-/// The decoder fills the rows it has no data for in all four channels, and a JPEG has no
-/// transparency of its own.
 pub(crate) fn rows_held(format: Format, image: &PixelImage) -> u32 {
     let row_bytes = image.width() as usize * PixelImage::BYTES_PER_PIXEL;
     let rows = image.rgba().chunks_exact(row_bytes);
@@ -119,7 +117,6 @@ fn decode_png(bytes: &[u8]) -> Option<(FrameSize, Vec<u8>)> {
     let (mut decoder, frame) = open_png(bytes)?;
     let samples = decoder.decode_raw().ok()?;
     let samples = match decoder.depth()? {
-        // A sample arrives as two bytes, the higher one first.
         BitDepth::Sixteen => (samples.as_chunks::<2>().0.iter())
             .map(|pair| pair[0])
             .collect(),
@@ -153,15 +150,12 @@ const WINDOW_PIXELS: usize = 64;
 
 const WINDOW_ROWS: usize = 32;
 
-/// A video camera draws its rows in pairs, and only the third one is of another.
 const NEIGHBOR_ROWS: usize = 3;
 
-/// What rounding and the grain of a sensor add.
 const NOISE_VARIANCE: f64 = 2.0;
 
 const MIN_UNEXPLAINED: f64 = 0.03;
 
-/// The MCU that goes across a join and the next one are garbled in any join but the right one.
 const GARBLED_MCUS: usize = 2;
 
 #[derive(Debug)]
@@ -195,8 +189,6 @@ impl Raster {
         }
     }
 
-    /// How much less of its first row of pixels the row above explains than nearby rows
-    /// explain of each other, as a logarithm. Below zero where the picture goes on.
     pub(super) fn discontinuity(&self, mcus: Range<usize>) -> f32 {
         let first = mcus.start + GARBLED_MCUS;
         let end = mcus.end.min(mcus.start + self.mcus_per_row);
@@ -251,11 +243,8 @@ impl Raster {
         self.brightness.get(y * self.width + x..)?.first_chunk()
     }
 
-    /// For each column, how much the pixels speak for the first of the last `count` MCUs in
-    /// front of `end` to belong in it.
     pub(super) fn column_scores(&self, count: usize, end: usize) -> Vec<f32> {
         let discontinuities = self.column_discontinuities(end.saturating_sub(count)..end);
-        // The column that it was drawn in, but for whole rows.
         let drawn = end + count * (self.mcus_per_row - 1);
         let last = |first: usize| (drawn + self.mcus_per_row - first - 1) % self.mcus_per_row;
         (0..self.mcus_per_row)
@@ -263,8 +252,6 @@ impl Raster {
             .collect()
     }
 
-    /// The same as [`Raster::discontinuity`] between an MCU and the one behind it, for each
-    /// column of the rows that lie in `mcus` as a whole.
     fn column_discontinuities(&self, mcus: Range<usize>) -> Vec<f32> {
         let rows = mcus.start.div_ceil(self.mcus_per_row)..mcus.end / self.mcus_per_row;
         let rows_at_once = (WINDOW_ROWS / self.mcu_height).max(1);
@@ -296,7 +283,6 @@ impl Raster {
         }))
     }
 
-    /// An `x` behind the last column of `mcu` is in the next MCU, also behind the end of a row.
     fn pixel(&self, mcu: usize, x: usize, y: usize) -> u8 {
         let (mcu, x) = (mcu + x / self.mcu_width, x % self.mcu_width);
         let (row, column) = (mcu / self.mcus_per_row, mcu % self.mcus_per_row);
@@ -315,7 +301,6 @@ fn explanation_loss(here: f64, nearby: impl Iterator<Item = f64>, pixels: usize)
     f64::from(to_f32(pixels)) / 2.0 * (unexplained(here) / unexplained(least_nearby)).ln()
 }
 
-/// Zero when the two run against each other.
 fn squared_correlation(pairs: impl Iterator<Item = (u8, u8)>) -> f64 {
     let mut count = 0;
     let (mut sum, mut square_sum) = ([0, 0], [0, 0]);
@@ -353,7 +338,6 @@ mod tests {
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
 
-    /// The scene of `seed` when the camera has `moved` by so many pixels.
     fn shot(seed: u64, moved: (usize, usize)) -> Raster {
         let bytes = Camera::COMPACT.picture_moved(1024, 768, "2008:07:12 15:30:00", seed, moved);
         let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
@@ -363,7 +347,6 @@ mod tests {
         Raster::decode(&bytes, &header).expect("a picture")
     }
 
-    /// `first` up to `unit`, and `second` from there on.
     fn joined(first: &Raster, second: &Raster, unit: usize) -> Raster {
         let at = |pixel: usize| {
             let (x, y) = (pixel % first.width, pixel / first.width);
@@ -379,19 +362,14 @@ mod tests {
         }
     }
 
-    /// Places in every part of a row between two rows of units, each with as many
-    /// units behind it as a search looks at.
     fn places(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
         let units = (rows.start * 64..rows.end * 64).step_by(97);
         units.map(|unit| unit..unit + 512)
     }
 
-    /// The camera moved by two pixels at the least. That is a fifth of a percent
-    /// of the picture, and its thumbnail shows no difference.
     #[test]
     fn a_picture_with_texture_goes_on_as_itself_and_as_no_other_shot() {
         let own = shot(0x5C0E_0000, (0, 0));
-        // Below its horizon.
         for units in places(42..88) {
             let itself = own.discontinuity(units.clone());
             assert!(itself < -60.0, "{units:?}: {itself}");
@@ -405,7 +383,6 @@ mod tests {
         }
     }
 
-    /// What is all noise is as much so in any picture.
     #[test]
     fn a_plain_sky_says_nothing_of_either() {
         let [own, other] = [(0, 0), (6, 4)].map(|moved| shot(0x5C0E_0000, moved));
@@ -417,8 +394,6 @@ mod tests {
         }
     }
 
-    /// A picture that was drawn larger than it was taken repeats its lines, and
-    /// where a new one begins it is less like the one above than others are.
     #[test]
     fn lines_that_come_in_threes_do_not_speak_against_a_picture() {
         let mut drawn = shot(0x5C0E_0000, (0, 0));

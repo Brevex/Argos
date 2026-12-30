@@ -1,14 +1,3 @@
-//! What lies on a medium of photographs, read as data of one coding.
-//!
-//! A piece without its header still decodes with that of its photograph, or of
-//! another one of the same camera. It does not say where in the picture it
-//! belongs, nor how bright it is. But it says how the level changes from one
-//! MCU to the next, how many there are, and whether the image ends with it.
-//!
-//! [`DecodableRuns`] keeps this for every stretch that the decoder goes through
-//! without a fault, in about a thirteenth of its bytes. So a photograph can be
-//! held against every place of a medium without reading that again.
-
 use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -24,42 +13,29 @@ use super::evidence::{
 use super::{BLOCK_BYTES, ClusterGrid, floor_to_usize, to_f32, to_usize};
 use crate::finding::{ByteRange, MediumError, Spans};
 
-/// Bytes behind which a decoder that was let in anywhere is in step. Half of
-/// them needed less than 100, and one of a hundred more than 640.
 const SYNC_BYTES: u64 = 1024;
 
-/// A shorter run shows less than two rows of a photograph, and other data is full of those.
 const MIN_RUN_BYTES: u64 = 2 * SYNC_BYTES;
 
-/// How many MCUs are missing says more about the end of an image than what it shows.
 const MIN_FINAL_RUN_BYTES: u64 = SYNC_BYTES / 4;
 
 const EOI_BYTES: u64 = 2;
 
-/// A piece begins at a sector, wherever its volume does.
 const COUNT_INTERVAL_BYTES: u64 = 512;
 
-/// How finely a window keeps its level: in parts of a step of the DC coefficient. With as many as
-/// a window has MCUs nothing is divided by them.
 const PARTS_PER_DC_STEP: f32 = 8.0;
 const _: () = assert!(WINDOW_MCUS == 8);
 
-/// How finely it keeps by how much its top row is off from its blocks: in parts of a slope
-/// ([`JpegHeader::vertical_scale`]).
 const PARTS_PER_SLOPE: f32 = 64.0;
 const COLOR_PARTS_PER_SLOPE: f32 = 16.0;
 
-/// Ten rows of a small photograph, and two of the largest.
 const JUDGED_MCUS: usize = 640;
 
-/// The decoder miscounts a few before it is in step.
 const MISCOUNTED_MCUS: usize = 16;
 const MCU_SHIFTS: [isize; 4] = [8, -8, 16, -16];
 
-/// Every run of one coding, in the order of the medium.
 #[derive(Clone, Debug, Default)]
 pub struct DecodableRuns {
-    /// Each holds what was read in one go, so nothing is moved to put them together.
     batches: Vec<RunBatch>,
 }
 
@@ -70,31 +46,19 @@ struct RunBatch {
     windows: Vec<PackedWindow>,
 }
 
-/// A stretch that the decoder went through without a fault.
 #[derive(Clone, Debug)]
 struct DecodableRun {
-    /// Where the decoder was let in, and how many MCUs it met from there on up to the start. They
-    /// lie before the first restart marker, behind which levels do not go on.
     entry: u64,
     mcus_before_start: u32,
     start: u64,
     end: u64,
     mcus: u32,
     ends_image: bool,
-    /// Another run has the same data from there on.
     owned_until: u64,
-    /// The MCUs before each multiple of [`COUNT_INTERVAL_BYTES`], and all of them.
     counts: Range<usize>,
     windows: Range<usize>,
 }
 
-/// What is kept of a window, as many numbers as one register holds: its level, by how much its top
-/// row is off from that in either colour, how bright the blocks are that this row lies in, on the
-/// left and on the right, and by how much it is off from those.
-///
-/// None of it depends on the quantizers of an image, so one reading serves all photographs of a
-/// coding. The levels are right but for a constant, which is the same along a run. They wrap, and
-/// only differences are taken of them.
 type PackedWindow = [i16; LANES];
 type Lanes = [f32; LANES];
 
@@ -102,7 +66,6 @@ const LANES: usize = 8;
 const COLOR_LANE: usize = LEVEL_COMPONENTS;
 const TOP_ROW_LANE: usize = LANES / 2;
 
-/// Where images end that lie on a medium, in its order.
 #[derive(Clone, Debug)]
 pub struct ImageEnds<'a>(Vec<ImageEnd<'a>>);
 
@@ -112,34 +75,22 @@ pub(super) struct ImageEnd<'a> {
     run: &'a DecodableRun,
 }
 
-/// Data of images that goes on without a fault, and that nobody has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrphanRun {
     pub range: ByteRange,
-    /// MCUs that it has at the most.
     pub mcus: u32,
     pub ends_image: bool,
 }
 
-/// Where a photograph may go on.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Proposal {
     pub(super) offset: u64,
-    /// How much the data there tells for it, less the penalty.
     pub(super) evidence: f32,
-    /// The logarithm of how many places lie as near to the end of the piece before.
     pub(super) distance_penalty: f32,
-    /// Whether the image that ends there has as many MCUs left as the photograph misses.
     pub(super) ends_image: bool,
 }
 
 impl DecodableRuns {
-    /// Adds the runs that begin in `starts`. The last one is followed out of that, up to the limit
-    /// of the `source`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the source cannot be read. The runs before that are kept.
     pub fn read<R: Read + Seek>(
         &mut self,
         source: ScanSource<'_, R>,
@@ -159,12 +110,10 @@ impl DecodableRuns {
         outcome
     }
 
-    /// Adds the runs of what lies behind that of these.
     pub fn append(&mut self, behind: Self) {
         self.batches.extend(behind.batches);
     }
 
-    /// Forgets all that these say but where they lie, which [`Self::orphans`] is enough for.
     pub fn keep_only_ranges(&mut self) {
         for batch in &mut self.batches {
             batch.mcu_counts.clear();
@@ -194,7 +143,6 @@ impl DecodableRuns {
             .sum()
     }
 
-    /// Places of `grid` that lie in these, about.
     pub(super) fn cluster_count(&self, grid: ClusterGrid) -> usize {
         let bytes: u64 = self.runs().map(|(_, run)| run.end - run.start).sum();
         usize::try_from(bytes / grid.cluster_bytes()).unwrap_or(usize::MAX)
@@ -206,13 +154,11 @@ impl DecodableRuns {
             .filter(|(_, run)| run.ends_image)
             .map(|(batch, run)| ImageEnd { batch, run })
             .collect();
-        // One that was followed out of the range it begins in is there twice.
         ends.sort_unstable_by_key(|end| (end.end(), end.run.start));
         ends.dedup_by_key(|end| end.end());
         ImageEnds(ends)
     }
 
-    /// What there is in these besides the bytes that are `taken`, in the order of the medium.
     #[must_use]
     pub fn orphans(&self, taken: &Spans) -> Vec<OrphanRun> {
         struct Stretch {
@@ -227,9 +173,7 @@ impl DecodableRuns {
             let marker_bytes = if run.ends_image { EOI_BYTES } else { 0 };
             let end = run.end.saturating_add(marker_bytes);
             match stretches.last_mut() {
-                // One that was followed out of the range it begins in holds the next as well.
                 Some(last) if last.range.end >= end => {}
-                // Behind the first restart marker the same data goes on as another run.
                 Some(last) if last.entry == run.entry => {
                     (last.range.end, last.ends_image) = (end, run.ends_image);
                     last.mcus = last.mcus.saturating_add(run.mcus);
@@ -253,12 +197,6 @@ impl DecodableRuns {
             .collect()
     }
 
-    /// The places of `grid` where the photograph may go on, the best first. None of them is one
-    /// that `is_taken`.
-    ///
-    /// Every place is looked at, and the best of them more closely, with all at which as many MCUs
-    /// are left as the photograph misses. What each tells is less the more places lie between it
-    /// and the `end` of the piece before: an allocator that finds no room goes on nearby.
     pub(super) fn propose(
         &self,
         expected: &ExpectedMcus,
@@ -280,13 +218,11 @@ impl DecodableRuns {
             })
             .collect();
         proposals.sort_by(|a, b| (b.evidence.total_cmp(&a.evidence)).then(a.offset.cmp(&b.offset)));
-        // More than one run can say something about a place.
         let mut seen = HashSet::new();
         proposals.retain(|proposal| seen.insert(proposal.offset));
         proposals
     }
 
-    /// The places that are worth a closer look, and how many of all lie before `end`.
     fn promising_places(
         &self,
         expected: &ExpectedMcus,
@@ -354,12 +290,10 @@ impl<'a> ImageEnds<'a> {
 }
 
 impl ImageEnd<'_> {
-    /// The first byte behind the image.
     pub(super) fn end(&self) -> u64 {
         self.run.end.saturating_add(EOI_BYTES)
     }
 
-    /// The first sector behind which no more than `most` MCUs lie, and how many do.
     pub(super) fn last_mcus(&self, most: u32) -> (u64, u32) {
         let counts = self.batch.sector_counts(self.run);
         let before = self.run.mcus.saturating_sub(most);
@@ -374,7 +308,6 @@ impl ImageEnd<'_> {
     }
 }
 
-/// Takes down the runs that a decoder goes through.
 struct RunReader {
     batch: RunBatch,
     open: OpenRun,
@@ -391,7 +324,6 @@ struct OpenRun {
     first_window: usize,
     mcus: u32,
     next_count_at: u64,
-    /// Of the MCUs since the last window.
     dc_sums: [i64; LEVEL_COMPONENTS],
     top_row: UnscaledTopRow,
 }
@@ -437,7 +369,6 @@ impl RunReader {
             *sum += i64::from(*dc_sum);
         }
         let index = (to_usize(open.mcus) - 1) % WINDOW_MCUS;
-        // The two halves of an MCU lie in the same one of a window.
         let half = index * ROW_HALVES / WINDOW_MCUS;
         open.top_row.dc[half] += top_row.dc.iter().sum::<f32>();
         open.top_row.above_dc[half] += top_row.above_dc.iter().sum::<f32>();
@@ -454,7 +385,6 @@ impl RunReader {
         self.count_up_to(end);
     }
 
-    /// Keeps the open run when it is long enough to say something.
     fn close(&mut self, end: u64, ends_image: bool) {
         let Self { batch, open, .. } = self;
         let min_bytes = if ends_image {
@@ -498,7 +428,6 @@ fn pack_window(
     let mean_in_parts = |sum: f32, parts: f32| (sum * parts / to_f32(WINDOW_MCUS)).round();
     let color_off = (top_row.color_above_dc)
         .map(|sum| (mean_in_parts(sum, COLOR_PARTS_PER_SLOPE) as i8).cast_unsigned());
-    // Each half has half of the MCUs, each of which has two halves.
     let [left, right] = (top_row.dc).map(|sum| mean_in_parts(sum, PARTS_PER_DC_STEP) as i64 as i16);
     let [left_off, right_off] =
         (top_row.above_dc).map(|sum| mean_in_parts(sum, PARTS_PER_SLOPE) as i16);
@@ -514,13 +443,11 @@ fn pack_window(
     ]
 }
 
-/// What stands for the middle in all windows of a run: the level of the `first`.
 fn reference_of(first: &PackedWindow) -> PackedWindow {
     let [brightness, blue, red, ..] = *first;
     [brightness, blue, red, 0, brightness, brightness, 0, 0]
 }
 
-/// How many levels one part is of the numbers that are kept of a window.
 #[derive(Clone, Copy, Debug)]
 struct LaneScale {
     lanes: Lanes,
@@ -541,7 +468,6 @@ impl LaneScale {
         }
     }
 
-    /// The levels of `window` from `reference` on: of all of it, and of its top row.
     fn unpack(&self, window: &PackedWindow, reference: &PackedWindow) -> Lanes {
         let lanes: Lanes = std::array::from_fn(|lane| {
             f32::from(window[lane].wrapping_sub(reference[lane])) * self.lanes[lane]
@@ -562,9 +488,7 @@ impl LaneScale {
 }
 
 impl DecodableRun {
-    /// The places of `grid` that this says something about, some of them in front of it.
     fn places(&self, grid: ClusterGrid) -> impl Iterator<Item = u64> + use<> {
-        /// Unless an image ends with it, less than that is not worth a look.
         const MIN_BYTES_BEHIND: u64 = SYNC_BYTES / 2;
 
         let min_behind = if self.ends_image { 0 } else { MIN_BYTES_BEHIND };
@@ -582,8 +506,6 @@ impl DecodableRun {
         to_f32(to_usize(self.mcus)) / bytes_to_f32(self.end - self.start).max(1.0)
     }
 
-    /// See [`RunBatch::mcus_up_to`]. As many to a byte as behind the first of the `counts`, and in
-    /// front of the start as the decoder met there.
     fn mcus_before_counts(&self, at: u64, counts: &[u32]) -> f32 {
         const MAX_INTERVALS: usize = BLOCK_BYTES / 512;
 
@@ -616,14 +538,11 @@ fn bytes_to_f32(bytes: u64) -> f32 {
 }
 
 impl RunBatch {
-    /// The MCUs before each multiple of [`COUNT_INTERVAL_BYTES`] in `run`.
     fn sector_counts(&self, run: &DecodableRun) -> &[u32] {
         let counts = &self.mcu_counts[run.counts.clone()];
         &counts[..counts.len().saturating_sub(1)]
     }
 
-    /// MCUs between the start of `run` and the byte `at`: how many there are up to it, and as a
-    /// negative number how many there would be if it began earlier.
     fn mcus_up_to(&self, run: &DecodableRun, at: u64) -> f32 {
         let counts = self.sector_counts(run);
         let Some(into_counts) = at.checked_sub(run.first_count_at()) else {
@@ -641,8 +560,6 @@ impl RunBatch {
         to_f32(to_usize(before)) + bytes_to_f32(into_counts % COUNT_INTERVAL_BYTES) * rate
     }
 
-    /// The first look at the place `offset` of `run`: how much better the photograph foretells its
-    /// first windows than each one the next.
     fn estimate(
         &self,
         run: &DecodableRun,
@@ -652,21 +569,16 @@ impl RunBatch {
     ) -> PlaceEstimate<'_> {
         let expected = estimator.expected;
         let mcus_before = self.mcus_up_to(run, offset);
-        // In a smooth picture as many MCUs as a decoder needs to be in step can hold a row, and
-        // nothing would be left to hold against the one above.
         let synchronized_at = (offset + SYNC_BYTES).max(run.start + SYNC_BYTES / 2);
         let part_of_a_row = mcus_before.max(0.0) + 0.25 * to_f32(expected.mcus_per_row);
         let skipped = (self.mcus_up_to(run, synchronized_at)).min(part_of_a_row);
         let first = floor_to_usize((skipped / to_f32(WINDOW_MCUS)).ceil());
         let windows = (self.windows[run.windows.clone()].get(first..)).unwrap_or_default();
-        // It never lies before the place itself, so this is not negative even when it is moved
-        // back.
         let first_expected =
             floor_to_usize(to_f32(first * WINDOW_MCUS) - mcus_before + 0.5) + MISCOUNTED_MCUS;
 
         let gain_at = |shift| estimator.gain(first_expected.saturating_add_signed(shift), windows);
         let mut gain = gain_at(0);
-        // The MCUs before the decoder was in step may be miscounted.
         if run.start + BLOCK_BYTES as u64 > offset || gain > 0.0 {
             gain = MCU_SHIFTS.into_iter().map(gain_at).fold(gain, f32::max);
         }
@@ -680,9 +592,6 @@ impl RunBatch {
         }
     }
 
-    /// Give or take how many MCUs the image that ends with `run` has as many left behind `offset`
-    /// as the photograph misses. A decoder miscounts as many as fit in so many bytes before it is
-    /// in step.
     fn missing_mcus_tolerance(
         &self,
         run: &DecodableRun,
@@ -703,11 +612,8 @@ impl RunBatch {
     }
 }
 
-/// What a photograph expects of the MCUs behind what is known of it.
 pub(super) struct ExpectedMcus {
-    /// The one that begins at each of these MCUs, and at each of the [`MISCOUNTED_MCUS`] before.
     windows: Vec<ExpectedWindow>,
-    /// The MCUs of these that a place is judged by.
     judged_mcus: usize,
     mcus_per_row: usize,
     mcu_count: f32,
@@ -750,18 +656,13 @@ impl ExpectedMcus {
     }
 }
 
-/// What is expected, laid out for the first look: windows in a row lie in a row in memory,
-/// whichever MCU the first of them begins at.
 struct GainEstimator<'a> {
     expected: &'a ExpectedMcus,
     tracks: [Vec<LaneTarget>; WINDOW_MCUS],
     has_thumbnail: bool,
-    /// That is not the first MCU when less than a row is known.
     first_row_above: Option<usize>,
 }
 
-/// The level of a window by the thumbnail and its top row by the row above, and one over how far
-/// off they are taken to be. Where nothing is known, nothing is far from it.
 #[derive(Clone, Copy, Default)]
 struct LaneTarget {
     levels: Lanes,
@@ -796,7 +697,6 @@ impl<'a> GainEstimator<'a> {
         }
     }
 
-    /// The windows from the MCU `first` on, up to where nothing more is known.
     fn track(expected: &ExpectedMcus, first: usize) -> Vec<LaneTarget> {
         let windows = expected.windows[first..].iter().step_by(WINDOW_MCUS);
         let is_known =
@@ -811,12 +711,6 @@ impl<'a> GainEstimator<'a> {
             .collect()
     }
 
-    /// How much better `windows` are foretold than each by the ones before it, when the first
-    /// begins at the MCU `first_expected`: how far each lies from those, less how far from what was
-    /// expected, in tolerances.
-    ///
-    /// Every place on the medium is asked this, so it works on all numbers of a window at once and
-    /// gives up early.
     fn gain(&self, first_expected: usize, windows: &[PackedWindow]) -> f32 {
         const MAX_WINDOWS: usize = 32;
         const MIN_WINDOWS: usize = 4;
@@ -881,8 +775,6 @@ impl<'a> GainEstimator<'a> {
         self.combine(&gains)
     }
 
-    /// What the thumbnail and the row above tell together. The one that tells more is right as
-    /// often as both are.
     fn combine(&self, gains: &Lanes) -> f32 {
         const SHARE_OF_BOTH: f32 = 0.7;
 
@@ -900,25 +792,18 @@ impl<'a> GainEstimator<'a> {
     }
 }
 
-/// A place on the medium after the first look.
 #[derive(Clone, Copy, Debug)]
 struct PlaceEstimate<'a> {
-    /// Those of its run, from the first that counts.
     windows: &'a [PackedWindow],
     offset: u64,
-    /// Which one it is of all places on the medium.
     order: usize,
-    /// Where in [`ExpectedMcus::windows`] the first of its windows lies.
     first_expected: usize,
     gain: f32,
-    /// How many MCUs more or less its run may leave, when they are those that are missing.
     count_tolerance: Option<f32>,
 }
 
 impl PlaceEstimate<'_> {
-    /// All that the index tells of it.
     fn evidence(&self, expected: &ExpectedMcus) -> f32 {
-        /// By how many windows its MCUs were miscounted.
         const SHIFT_PENALTIES: [f32; 3] = [0.0, 3.0, 4.5];
 
         let best = ([0].into_iter().chain(MCU_SHIFTS))
@@ -928,13 +813,11 @@ impl PlaceEstimate<'_> {
                 self.highest_evidence(first_expected, expected) - penalty
             })
             .fold(0.0, f32::max);
-        // Few ends have the right number of MCUs by chance.
         let by_count =
             (self.count_tolerance).map(|tolerance| (expected.mcu_count / (2.0 * tolerance)).ln());
         best + by_count.unwrap_or(0.0)
     }
 
-    /// Up to where it falls too far.
     fn highest_evidence(&self, first_expected: usize, expected: &ExpectedMcus) -> f32 {
         const MAX_DROP: f32 = 8.0;
 
@@ -969,7 +852,6 @@ impl PlaceEstimate<'_> {
         highest
     }
 
-    /// Between the two windows a row above the window `index`, which is the one expected `at`.
     fn own_row_above(
         &self,
         index: usize,
@@ -1027,13 +909,9 @@ mod tests {
     use crate::finding::ByteOffset;
     use crate::fixture::images::photo_jpeg_with_restarts;
 
-    /// Levels do not go on behind a restart marker, but units do. A piece that
-    /// begins in front of the first one says all the same how many of them the
-    /// image has left.
     #[test]
     fn the_units_in_front_of_a_restart_marker_count() {
         for seed in 0x57A2_0001..0x57A2_0007 {
-            // Rows of 80 units, and a marker behind every eighth of them.
             let image = photo_jpeg_with_restarts(640, 480, seed, 640);
             let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
             let scratch = &mut Scratch::new();
@@ -1070,7 +948,6 @@ mod tests {
                 assert!(last.ends_image, "{seed:x}, {at}");
                 let left = to_f32(to_usize(last.mcus)) - batch.mcus_up_to(last, at);
                 let behind = ends.len() - ends.partition_point(|end| *end <= at);
-                // A decoder that is out of step for long miscounts some more.
                 let most = to_f32(2 * MISCOUNTED_MCUS);
                 let off = (left - to_f32(behind)).abs();
                 assert!(off < most, "{seed:x}, {at}: {left} of {behind}");

@@ -1,102 +1,45 @@
-//! How much better a photograph foretells some data than the data does itself.
-//!
-//! The photographs of a camera share their Huffman tables, so the data of one
-//! decodes as that of another. What tells them apart is the picture. Two things
-//! foretell it behind the part that is known: the thumbnail that the camera put
-//! in the header ([`ThumbnailOverlay`]), and the row above.
-//!
-//! Neither is exact, and a wall goes on like a wall wherever it comes from. So
-//! what counts is not how close the data comes to them. It is how much more
-//! likely they make it than the windows before it do, in the same data. The
-//! logarithm of that, summed up window by window, is the evidence. It rises in
-//! data of the photograph and falls in any other.
-//!
-//! Everything is measured in levels: how bright something is and of what colour
-//! ([`Level`]). A window is [`WINDOW_MCUS`] units in a row. The thumbnail
-//! foretells the level of a whole window. The row above foretells its first line
-//! of pixels, from its own last one, which it touches: the level of that along
-//! the window, and how that changes from unit to unit.
-//!
-//! The numbers below were chosen on 210 photographs, most of them of a camera of
-//! their own, cut at random into pieces that were then mixed with each other.
-
 use super::entropy::{EdgeRows, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, RowLevel};
 use super::{floor_to_usize, median, raster, to_f32, to_usize};
 
-/// Units whose levels are taken together. One alone shows its own texture more
-/// than the picture.
 pub const WINDOW_MCUS: usize = 8;
 
-/// The least that any prediction is taken to be off by. What an encoder rounds
-/// away is about as much.
 const MIN_DEVIATION: Level = [0.7, 0.4, 0.4];
 
-/// How far levels lie apart as a rule, as long as nothing is known: from one
-/// window to the next, from the mean of all windows, and from one row to the
-/// next.
 const INITIAL_STEP: Level = [6.0, 2.0, 2.0];
 const INITIAL_SPREAD: Level = [25.0, 6.0, 6.0];
 const INITIAL_ROW_STEP: Level = [6.0, 2.0, 2.0];
 
-/// How far a smooth picture moves away from the level it began with.
 const RESTING_DEVIATION: Level = [2.0, 0.8, 0.8];
 
-/// The brightness of what a camera can no longer tell from black, and of what it
-/// can no longer tell from white. Neither has a colour, and any photograph has
-/// some of them.
 const BLACK: f32 = 0.0;
 const WHITE: f32 = 255.0;
 
-/// How far the first level of anything lies from the middle one, as a rule.
 const FIRST_LEVEL_SPREAD: Level = [45.0, 9.0, 9.0];
 
-/// How likely a window of the photograph is to show what nothing foretold, such
-/// as a thing too small for the thumbnail.
 const UNPREDICTED_PROBABILITY: f32 = 0.03;
 
-/// How many times its tolerance a thumbnail may be off from a level at rest and
-/// still show it.
-///
-/// Sixty photographs with bars or frames were cut at 946 places, with data of
-/// another behind the cut. The evidence fell in front of it in 41 of 100 with three
-/// times, in 33 with four, 16 with five, 7 with six and 6 with eight. With each it did
-/// not fall at all in one of 100.
 const RESTING_TOLERANCE_FACTOR: f32 = 6.0;
 
-/// Share of what the thumbnail is off by in one window that is still there in
-/// the next, and how far the rest of it goes, in parts of the tolerance.
 const PERSISTING_ERROR_SHARE: f32 = 0.8;
 const NEW_ERROR_SHARE: f32 = 0.6;
 
-/// Share of the weight that the ways to foretell a window divide among them
-/// anew each time, so that none is ruled out for good.
 const FIXED_SHARE: f32 = 0.1;
 
-/// The smallest likelihood that is told from none.
 const MIN_LIKELIHOOD: f32 = 1e-30;
 
-/// How much more likely the level of a window is ever taken to be by one thing
-/// than by another, and as a logarithm the shape of its first line. Both together
-/// stay within what a number holds.
 const MAX_LEVEL_RATIO: f32 = 1e12;
 const MAX_SHAPE_LOG_RATIO: f32 = 40.0;
 
-/// How far the evidence may fall below the highest it was before the data is
-/// taken to be something else's from there on.
 pub(super) const MAX_EVIDENCE_DROP: f32 = 14.0;
 
-/// Units a sketch is fitted to at the least, and after how many it is fitted
-/// anew.
 const REFIT_INTERVAL_MCUS: usize = 64 * WINDOW_MCUS;
 
-/// What is kept of an MCU that was decoded.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct McuSample {
     pub(super) level: Level,
     pub(super) edge_rows: EdgeRows,
 }
 
-/// The level of a window on the whole, and of its first row of pixels.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Window {
     pub(super) level: Level,
@@ -116,7 +59,6 @@ pub(super) fn bottom_row_at(samples: &[McuSample], at: usize) -> RowLevel {
     mean_row(samples, at, |rows| rows.bottom)
 }
 
-/// The row across a window that is made of the one that `row_of` takes of each MCU.
 fn mean_row(samples: &[McuSample], at: usize, row_of: impl Fn(&EdgeRows) -> RowLevel) -> RowLevel {
     let (left, right) = samples[at..at + WINDOW_MCUS].split_at(WINDOW_MCUS / 2);
     let [left, right] = [left, right]
@@ -127,16 +69,12 @@ fn mean_row(samples: &[McuSample], at: usize, row_of: impl Fn(&EdgeRows) -> RowL
     }
 }
 
-/// Which rows above a window speak for the photograph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowsAbove {
-    /// All of them. It asks whether the data goes on as one picture.
     All,
-    /// Those that lie in front of the data. It asks whether that is the photograph's.
     BeforeData,
 }
 
-/// What foretells the MCUs of a photograph: its thumbnail and the rows above.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Predictor<'a> {
     overlay: Option<(&'a ThumbnailOverlay, ToneFit)>,
@@ -146,7 +84,6 @@ pub(super) struct Predictor<'a> {
 }
 
 impl<'a> Predictor<'a> {
-    /// For a photograph of which `samples` are known, up to the MCU `until`.
     pub(super) fn new(
         header: &JpegHeader,
         overlay: Option<&'a ThumbnailOverlay>,
@@ -172,7 +109,6 @@ impl<'a> Predictor<'a> {
         self.row_step
     }
 
-    /// For the window from the MCU `at` on, in the tones of the photograph.
     pub(super) fn thumbnail_at(&self, at: usize) -> Option<Prediction> {
         let (overlay, fit) = self.overlay.as_ref()?;
         let end = (at + WINDOW_MCUS).min(overlay.levels.len());
@@ -192,8 +128,6 @@ impl<'a> Predictor<'a> {
         (self.thumbnail_at(at)).map_or([0.0; LEVEL_COMPONENTS], |shown| shown.level)
     }
 
-    /// The evidence that the samples from `from` on stand where they belong, summed up window by
-    /// window.
     pub(super) fn evidence_curve(
         &self,
         samples: &[McuSample],
@@ -205,8 +139,6 @@ impl<'a> Predictor<'a> {
             .collect()
     }
 
-    /// The same with the tones fitted anew to what was passed so far, and the MCU up to which
-    /// each sum goes.
     pub(super) fn walk_evidence(
         self,
         samples: &[McuSample],
@@ -287,13 +219,6 @@ impl<'a> Predictor<'a> {
         predictions.collect::<Option<_>>().map(PredictionMap)
     }
 
-    /// How far back `samples` show the photograph when they are its last MCUs, the first of them
-    /// the MCU `first`.
-    ///
-    /// Data that was entered anywhere is off by the same level throughout: the median of what the
-    /// thumbnail shows less what is there, over the windows that are the photograph's. How many
-    /// these are is not known before, so it is asked with the last few, and with twice as many
-    /// each time.
     pub(super) fn match_from_end(
         &self,
         samples: &[McuSample],
@@ -326,22 +251,15 @@ impl<'a> Predictor<'a> {
         })
     }
 
-    /// The evidence from the last of `samples` back, whose levels are off by `shift`. What
-    /// foretells a window from this side is the row below.
     fn extend_backwards(
         &self,
         samples: &[McuSample],
         first: usize,
         shift: Level,
     ) -> ThumbnailMatch {
-        /// What a window may tell against the photograph and be part of it: where a picture is
-        /// plain it foretells itself better than a thumbnail does.
         const PLAIN_ALLOWANCE: f32 = 0.4;
-        /// The same when it is asked whether any window is the photograph's. There is none of it
-        /// where the thumbnail shows black or white, which any picture has.
         const DETECTION_ALLOWANCE: f32 = 0.15;
         const EXTREME_MARGIN: f32 = 8.0;
-        /// In data of anything a few of the last windows are right by chance.
         const CHANCE_ALLOWANCE: f32 = 3.0;
 
         let mut evidence = Evidence::new(true, self.row_step);
@@ -399,16 +317,11 @@ impl<'a> Predictor<'a> {
     }
 }
 
-/// How far back some data shows a photograph that ends with it.
 #[derive(Clone, Debug)]
 pub(super) struct ThumbnailMatch {
-    /// By how much its levels have to be raised to be those of the photograph.
     pub(super) level_shift: Level,
-    /// How much its last MCUs tell the photograph.
     pub(super) evidence: f32,
-    /// How many of its last MCUs are the photograph's.
     pub(super) mcus: usize,
-    /// What speaks for its last window, for the last two, and so on.
     curve: Vec<f32>,
 }
 
@@ -423,24 +336,15 @@ impl ThumbnailMatch {
     }
 }
 
-/// What a thumbnail shows for the window from each MCU of a photograph on.
 pub(super) struct PredictionMap(Vec<Prediction>);
 
 impl PredictionMap {
-    /// Of a thumbnail that shows everything so many `mcus` further to the left.
     pub(super) fn shifted_left(&self, mcus: isize) -> Self {
         let last = self.0.len().saturating_sub(1);
         let shifted = |at: usize| self.0[at.saturating_add_signed(mcus).min(last)];
         Self((0..self.0.len()).map(shifted).collect())
     }
 
-    /// How well it shows windows of these `levels`, and by how much they have to be raised for
-    /// that. The first of them begins with the MCU `first`, and each lies so many MCUs `apart`
-    /// from the next.
-    ///
-    /// Of the rows it says nothing, which go on from each other wherever the data belongs. So two
-    /// places of the same data can be held against each other by it, and data of two pictures
-    /// cannot.
     pub(super) fn fit(&self, levels: &[Level], apart: usize, first: usize) -> Option<(f32, Level)> {
         let differences: Vec<(Level, Level)> = (levels.iter().enumerate())
             .map(|(window, level)| {
@@ -460,34 +364,26 @@ impl PredictionMap {
     }
 }
 
-/// What the thumbnail shows for a window, and how far off that is taken to be.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Prediction {
     pub(super) level: Level,
     pub(super) tolerance: Level,
 }
 
-/// The last row of the window above in the same data, and what the thumbnail shows for that
-/// window. Rows go on from each other wherever the data comes from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OwnRowAbove {
     pub(super) level: Level,
     pub(super) thumbnail: Level,
 }
 
-/// What is known of a window apart from the windows before it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Expectation {
     pub(super) thumbnail: Option<Prediction>,
-    /// The last row of the window above, when that is known to be the photograph's.
     pub(super) row_above: Option<RowLevel>,
-    /// How much more likely that row makes the shape of the first row of this window.
     pub(super) shape_log_ratio: Option<f32>,
     pub(super) own_row_above: Option<OwnRowAbove>,
 }
 
-/// The logarithm of how much more likely some data is as part of a photograph than as more of
-/// itself, window by window.
 #[derive(Clone, Debug)]
 pub(super) struct Evidence {
     levels: LevelTrend,
@@ -495,15 +391,12 @@ pub(super) struct Evidence {
     thumbnail_shift: LevelShift,
     row_above_shift: LevelShift,
     seam: SeamModel,
-    /// The thumbnail and the row above.
     source_experts: ExpertMix<2>,
     last_thumbnail_error: Option<Level>,
-    /// The thumbnail by itself, and as far off as in the last window or in the window above.
     thumbnail_experts: ExpertMix<3>,
 }
 
 impl Evidence {
-    /// The levels are those of the photograph, or are off from them by the same throughout.
     pub(super) fn new(is_level_known: bool, row_step: Level) -> Self {
         Self {
             levels: LevelTrend::new(is_level_known, row_step),
@@ -541,7 +434,6 @@ impl Evidence {
         log_ratio
     }
 
-    /// How far off the thumbnail is on the whole is less sure after few windows.
     fn widen_tolerance(&self, shown: Prediction) -> Prediction {
         if self.levels.is_level_known {
             return shown;
@@ -553,7 +445,6 @@ impl Evidence {
         }
     }
 
-    /// `own` is how likely the data itself makes the level.
     fn ratio_by_thumbnail(
         &mut self,
         observed: &ObservedLevel,
@@ -579,14 +470,11 @@ impl Evidence {
             self.last_thumbnail_error.map(after),
             error_above.map(after),
         ]);
-        // Data at rest foretells itself without any error, and a thumbnail has those of its own
-        // coding. They are nothing against the photograph.
         let tolerance = (shown.tolerance).map(|tolerance| RESTING_TOLERANCE_FACTOR * tolerance);
         let is_shown_at_rest = is_within(error, tolerance) && self.levels.rests_at(observed.level);
         (likelihood / own).max(if is_shown_at_rest { 1.0 } else { 0.0 })
     }
 
-    /// `None` as long as nobody can tell how much brighter the data is than the photograph.
     fn ratio_by_row_above(
         &mut self,
         window: &Window,
@@ -628,19 +516,16 @@ impl Evidence {
     }
 }
 
-/// How far the error of a thumbnail goes from one window to the next.
 fn step_deviation(tolerance: Level) -> Level {
     std::array::from_fn(|component| {
         (tolerance[component] * NEW_ERROR_SHARE).max(MIN_DEVIATION[component])
     })
 }
 
-/// A level, and what foretells it besides the windows before it.
 #[derive(Clone, Copy)]
 struct ObservedLevel {
     level: Level,
     own_row_above: Option<OwnRowAbove>,
-    /// How far off the thumbnail is from one window to the next.
     thumbnail_step: Option<Level>,
 }
 
@@ -654,10 +539,8 @@ impl ObservedLevel {
     }
 }
 
-/// What the windows of some data tell of the next one.
 #[derive(Clone, Copy, Debug)]
 struct LevelTrend {
-    /// Whether the levels are known, and not only how they change.
     is_level_known: bool,
     windows: usize,
     last: Level,
@@ -665,7 +548,6 @@ struct LevelTrend {
     mean: Level,
     spread: Level,
     row_step: Level,
-    /// The level that a smooth picture comes back to.
     resting_level: Level,
     resting_deviation: Level,
     is_resting: bool,
@@ -699,7 +581,6 @@ impl LevelTrend {
         }
     }
 
-    /// `None` before the first window.
     fn likelihood(&mut self, observed: &ObservedLevel) -> Option<f32> {
         if self.windows == 0 {
             return None;
@@ -708,8 +589,6 @@ impl LevelTrend {
         Some(self.experts.mix_and_learn(likelihoods).max(MIN_LIKELIHOOD))
     }
 
-    /// By the last window, the row above, the mean, the resting level and black or white, and by
-    /// the first two again as finely as the thumbnail shows the change from them.
     fn likelihoods(
         &self,
         observed: &ObservedLevel,
@@ -731,8 +610,6 @@ impl LevelTrend {
         ]
     }
 
-    /// How much more likely than for a prediction no sharper than `tolerance`, and at least 1:
-    /// what the data foretells more finely than something else can is nothing against that.
     fn precision_gain(&self, observed: &ObservedLevel, likelihood: f32, tolerance: Level) -> f32 {
         if self.windows == 0 {
             return 1.0;
@@ -773,7 +650,6 @@ impl LevelTrend {
     }
 }
 
-/// Both are rounded, which comes to about √2 times the rounding of one.
 fn is_same_level(one: Level, other: Level) -> bool {
     let rounding = MIN_DEVIATION.map(|deviation| 1.5 * deviation);
     is_within(difference(one, other), rounding)
@@ -783,14 +659,11 @@ fn is_within(error: Level, limit: Level) -> bool {
     (error.iter().zip(limit)).all(|(error, limit)| error.abs() <= limit)
 }
 
-/// Black or white, neither of which has a colour.
 fn nearest_extreme(level: Level) -> Level {
     let brightness = if level[0] < MID_LEVEL { BLACK } else { WHITE };
     [brightness, MID_LEVEL, MID_LEVEL]
 }
 
-/// How much brighter than its MCU each half of a first row is, foretold by the half beside it and
-/// by the last row above. Both predictions are regressions through what was seen so far.
 #[derive(Clone, Copy, Debug)]
 struct SeamModel {
     above_variance: f32,
@@ -800,7 +673,6 @@ struct SeamModel {
     half_beside_covariance: f32,
     deviation_by_beside: f32,
     deviation_by_both: f32,
-    /// How much brighter the last half was.
     beside: f32,
 }
 
@@ -828,9 +700,7 @@ impl SeamModel {
         seam
     }
 
-    /// How much more likely the row above makes the window of `samples` that begins at `at`.
     fn window_log_ratio(&mut self, samples: &[McuSample], at: usize, mcus_per_row: usize) -> f32 {
-        /// Neighbouring halves tell much the same.
         const HALF_WEIGHT: f32 = 0.3;
 
         let window = &samples[at..at + WINDOW_MCUS];
@@ -845,8 +715,6 @@ impl SeamModel {
         (log_ratio * HALF_WEIGHT).clamp(-MAX_SHAPE_LOG_RATIO, MAX_SHAPE_LOG_RATIO)
     }
 
-    /// The same for a window of which only the halves of the whole first row are known, in data
-    /// that is brighter than the photograph by `shift`.
     fn halves_log_ratio(&mut self, window: &Window, above: &RowLevel, shift: f32) -> f32 {
         const HALF_WEIGHT: f32 = 0.5;
 
@@ -870,7 +738,6 @@ impl SeamModel {
 
     fn prediction_errors(&self, half: f32, above: f32) -> (f32, f32) {
         const ROUNDING_VARIANCE: f32 = 0.5;
-        /// Keeps the row above from saying much for as long as it says the same as the half beside.
         const RIDGE_SHARE: f32 = 0.1;
 
         let beside_variance = self.beside_variance + ROUNDING_VARIANCE;
@@ -911,7 +778,6 @@ impl SeamModel {
     }
 }
 
-/// How far a source lies from the data throughout, as far as that is known.
 #[derive(Clone, Copy, Debug, Default)]
 struct LevelShift {
     shift: Level,
@@ -930,7 +796,6 @@ impl LevelShift {
     }
 }
 
-/// Several predictions of one thing, each weighed by how well it did.
 #[derive(Clone, Copy, Debug)]
 struct ExpertMix<const N: usize>([f32; N]);
 
@@ -968,8 +833,6 @@ impl<const N: usize> ExpertMix<N> {
     }
 }
 
-/// The density at its middle of Student's t distribution with two degrees of freedom. Its tails
-/// are heavy, because pictures have edges.
 const STUDENT_T_PEAK: f32 = 0.353_553;
 
 fn level_likelihood(error: Level, deviation: Level) -> f32 {
@@ -1008,7 +871,6 @@ fn move_level_towards(level: &mut Level, sample: Level, rate: f32) {
     }
 }
 
-/// One edge does not make a rough picture, so an error counts as `max_error` at the most.
 fn update_deviation(deviation: &mut Level, error: Level, rate: f32, max_error: f32) {
     for ((deviation, error), least) in deviation.iter_mut().zip(error).zip(MIN_DEVIATION) {
         move_towards(deviation, error.abs().min(max_error), rate);
@@ -1016,7 +878,6 @@ fn update_deviation(deviation: &mut Level, error: Level, rate: f32, max_error: f
     }
 }
 
-/// The thumbnail of a photograph, as levels.
 #[derive(Clone, Debug)]
 pub(super) struct Thumbnail {
     width: usize,
@@ -1074,7 +935,6 @@ impl Thumbnail {
     }
 }
 
-/// The two pixels of `size` in a row around `at`, and how far it is from the first to the second.
 fn neighbors(at: f32, size: usize) -> (usize, usize, f32) {
     let last = size - 1;
     let at = at.clamp(0.0, to_f32(last));
@@ -1082,18 +942,13 @@ fn neighbors(at: f32, size: usize) -> (usize, usize, f32) {
     (first, (first + 1).min(last), at - to_f32(first))
 }
 
-/// What the thumbnail of a photograph shows for each of its MCUs.
 #[derive(Clone, Debug)]
 pub(super) struct ThumbnailOverlay {
     levels: Vec<Level>,
-    /// How far what is around lies from that. Next to an edge the thumbnail says little.
     roughness: Vec<Level>,
 }
 
 impl ThumbnailOverlay {
-    /// The overlay that foretells `samples`, the first ones of the photograph, best by itself:
-    /// where a picture is smooth the row above foretells so much that a wrong one does no harm.
-    /// The rows say that the first `one_picture` samples are of one picture.
     pub(super) fn best_match(
         thumbnail: &Thumbnail,
         header: &JpegHeader,
@@ -1145,7 +1000,6 @@ impl ThumbnailOverlay {
         }
     }
 
-    /// As all picture, and with bars when the photograph has another shape.
     pub(super) fn layouts(
         thumbnail: &Thumbnail,
         header: &JpegHeader,
@@ -1197,7 +1051,6 @@ impl ThumbnailOverlay {
         Some(Self { levels, roughness })
     }
 
-    /// Through the last windows before the MCU `until`, because light changes over a picture.
     fn fit_tones(&self, samples: &[McuSample], until: usize) -> ToneFit {
         const MAX_WINDOWS: usize = 256;
 
@@ -1220,13 +1073,10 @@ impl ThumbnailOverlay {
 
 struct OverlayScore {
     evidence: f32,
-    /// The MCU up to which the evidence rises.
     best_end: usize,
-    /// The highest evidence before it falls for the first time.
     evidence_before_drop: f32,
 }
 
-/// How one axis of a picture lies in its thumbnail, between two bars of `bar` pixels.
 #[derive(Clone, Copy)]
 struct AxisMapping {
     picture_size: f32,
@@ -1245,20 +1095,17 @@ impl AxisMapping {
         }
     }
 
-    /// Where the middle of an MCU lies, or the edge of the picture when that ends before it.
     fn position(self, mcu: usize, mcu_size: f32) -> f32 {
         let middle = (to_f32(mcu) + 0.5) * mcu_size;
         middle.min(self.picture_size) * self.scale + self.bar - 0.5
     }
 
-    /// Keeps away from the pixels next to a bar, which show some of it.
     fn inside(self, at: f32) -> f32 {
         const BAR_BLEED_PIXELS: f32 = 2.0;
 
         if self.bar > 1.0 {
             let first = self.bar + BAR_BLEED_PIXELS;
             let last = self.thumbnail_size - self.bar - BAR_BLEED_PIXELS - 1.0;
-            // Of a picture thinner than that there is nothing inside.
             at.min(last).max(first)
         } else {
             at
@@ -1266,8 +1113,6 @@ impl AxisMapping {
     }
 }
 
-/// How the tones of a thumbnail become those of the photograph, for each component. A camera may
-/// draw its thumbnail in other tones than the picture.
 type ToneFit = [ToneLine; LEVEL_COMPONENTS];
 
 #[derive(Clone, Copy, Debug)]
@@ -1278,7 +1123,6 @@ struct ToneLine {
 }
 
 impl ToneLine {
-    /// Through `pairs` of what a thumbnail shows and what is there.
     fn through(pairs: &[(f32, f32)], component: usize) -> Self {
         const PRIOR_DEVIATION: Level = [3.0, 1.2, 1.2];
         const PRIOR_WINDOWS: f32 = 16.0;
@@ -1305,11 +1149,8 @@ impl ToneLine {
         line
     }
 
-    /// Least squares through the pairs that lie within `max_error` of this line. What fits no line,
-    /// such as a lamp that the thumbnail blurs, is left out.
     fn refined(&self, pairs: &[(f32, f32)], max_error: f32) -> Option<Self> {
         const MIN_PAIRS: usize = 8;
-        /// Weight of a slope of one, in squared levels: much in a sky, and nothing in a street.
         const UNIT_SLOPE_WEIGHT: f32 = 2000.0;
 
         let near = (pairs.iter()).filter(|(shown, real)| self.error(*shown, *real) <= max_error);
@@ -1366,14 +1207,12 @@ fn window_level(samples: &[McuSample], at: usize) -> Level {
     mean_of_levels((samples[at..at + WINDOW_MCUS].iter()).map(|sample| sample.level))
 }
 
-/// The MCU from which on the last few rows of `samples` say what holds as a rule.
 fn recent_rows_start(samples: &[McuSample], mcus_per_row: usize) -> usize {
     const ROWS: usize = 6;
 
     (samples.len().saturating_sub(ROWS * mcus_per_row)).max(mcus_per_row)
 }
 
-/// How far the first row of a window lies from the last one above it, over the last few rows.
 fn usual_row_step(samples: &[McuSample], mcus_per_row: usize) -> Level {
     const MIN_WINDOWS: usize = 8;
     const MIN_ROW_STEP: Level = [1.0, 0.5, 0.5];
@@ -1445,17 +1284,12 @@ mod tests {
     use crate::finding::ByteOffset;
     use crate::fixture::images::Camera;
 
-    /// Windows of each of the stretches below: ten rows of a small photograph.
     const WINDOWS: usize = 800;
 
-    /// How far the thumbnail is off where these photographs have one.
     const TOLERANCE: Level = [4.0, 1.5, 1.5];
 
-    /// What a stretch has to stay under to say nothing: well below what a join
-    /// has to tell.
     const NOTHING: f32 = 10.0;
 
-    /// Numbers from -1 to 1 without an order, the same ones for each `seed`.
     fn noise(seed: u32) -> impl Iterator<Item = f32> {
         let mut state = seed;
         std::iter::repeat_with(move || {
@@ -1465,7 +1299,6 @@ mod tests {
         })
     }
 
-    /// The brightness along a picture with things in it, of `seed`.
     fn picture(seed: u32) -> Vec<f32> {
         let mut noise = noise(seed);
         let mut thing = 0.0;
@@ -1482,9 +1315,6 @@ mod tests {
         [brightness, MID_LEVEL, MID_LEVEL]
     }
 
-    /// How far down and how far up the evidence gets in data that is as bright as
-    /// `data`, where the thumbnail shows `shown` and the row above is as bright as
-    /// `above`.
     fn reach(data: &[f32], shown: &[f32], above: &[f32], is_level_known: bool) -> (f32, f32) {
         let mut evidence = Evidence::new(is_level_known, INITIAL_ROW_STEP);
         let (mut sum, mut least, mut most) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -1513,7 +1343,6 @@ mod tests {
         (least, most)
     }
 
-    /// The most that it gets to where the row above is what the thumbnail shows.
     fn told(data: &[f32], shown: &[f32], is_level_known: bool) -> f32 {
         reach(data, shown, shown, is_level_known).1
     }
@@ -1533,8 +1362,6 @@ mod tests {
         }
     }
 
-    /// A clear sky is finer than a thumbnail shows it. That it foretells itself
-    /// better than that does is nothing against it.
     #[test]
     fn what_is_finer_than_the_thumbnail_is_nothing_against_the_photograph() {
         let sky = [200.0; WINDOWS / 8];
@@ -1545,8 +1372,6 @@ mod tests {
         }
     }
 
-    /// A bar beside a picture foretells itself without any error, and a thumbnail that
-    /// shows it has those of its own coding.
     #[test]
     fn what_rests_on_one_level_is_nothing_against_a_thumbnail_that_shows_it() {
         let things = picture(7);
@@ -1563,7 +1388,6 @@ mod tests {
         }
     }
 
-    /// Any picture can end in black or in white, and goes on there like any other.
     #[test]
     fn an_end_at_black_or_white_tells_little_however_long_it_is() {
         let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
@@ -1590,8 +1414,6 @@ mod tests {
         }
     }
 
-    /// Data that foretells itself is as likely wherever it comes from, however
-    /// close it lies to what the thumbnail shows.
     #[test]
     fn what_goes_on_as_it_began_tells_nothing() {
         let dark: Vec<f32> = noise(5).take(WINDOWS).map(|off| 2.0 + off.abs()).collect();
@@ -1628,15 +1450,12 @@ mod tests {
         }
     }
 
-    /// Two pictures can have a sky and a ground in common, and the thumbnail of the
-    /// one is not that of the other. It shows in what stands between them.
     #[test]
     fn a_view_that_goes_wrong_at_once_is_none_whatever_it_tells_behind() {
         let image = Camera::COMPACT.picture(1024, 768, "2008:07:12 15:30:00", 0x5C0E_0000);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
         let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
         let (header, _) = header.expect("memory").expect("a header");
-        // A sky, and below it things of eight pixels.
         let (width, height) = (160, 120);
         let things = picture(12);
         let shown = |x: usize, y: usize| match y.checked_sub(height / 3) {
@@ -1663,7 +1482,6 @@ mod tests {
         assert!(!is_chosen(row..8 * row));
     }
 
-    /// A unit all of which has one `level`.
     fn look(level: Level) -> McuSample {
         let edge = RowLevel {
             brightness: [level[0]; 2],
