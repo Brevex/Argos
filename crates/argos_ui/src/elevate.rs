@@ -198,6 +198,9 @@ mod platform {
 
     const SESSION_FLAG: &str = "--session";
 
+    const PKEXEC_DISMISSED: i32 = 126;
+    const PKEXEC_NOT_AUTHORIZED: i32 = 127;
+
     pub fn acquire_privileges() -> Result<bool, String> {
         let root = user_and_group().is_some_and(|(user, _)| user == 0);
         match take_session(std::env::args().skip(1)) {
@@ -241,7 +244,7 @@ mod platform {
             })?;
         match status.code() {
             Some(0) => Ok(()),
-            Some(126 | 127) => Err(DISMISSED_MESSAGE.to_owned()),
+            Some(PKEXEC_DISMISSED | PKEXEC_NOT_AUTHORIZED) => Err(DISMISSED_MESSAGE.to_owned()),
             _ => Err(format!(
                 "Argos could not obtain administrator privileges ({status})."
             )),
@@ -339,8 +342,8 @@ mod platform {
     use super::{applescript_quote, shell_quote};
 
     const ELEVATED_VARIABLE: &str = "ARGOS_ELEVATED";
-
     const ROOT_ONLY_DIR: &str = "/var/root";
+    const USER_CANCELED_ERROR: &str = "-128";
 
     pub fn acquire_privileges() -> Result<bool, String> {
         if std::env::var_os(ELEVATED_VARIABLE).is_none() {
@@ -381,7 +384,7 @@ mod platform {
         let message = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             Ok(())
-        } else if message.contains("-128") {
+        } else if message.contains(USER_CANCELED_ERROR) {
             Err(DISMISSED_MESSAGE.to_owned())
         } else {
             Err(format!(
