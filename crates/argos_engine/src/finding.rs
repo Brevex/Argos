@@ -12,8 +12,7 @@
 //! another. What its types serialize to is what a manifest holds: a name or an
 //! order of fields changed here changes files people already have.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -900,30 +899,6 @@ impl Finding {
             .first()
             .map_or(ByteOffset::new(0), |extent| extent.start)
     }
-
-    /// Whether it is the picture that `other`, which is no weaker, is. No two
-    /// begin at one byte.
-    ///
-    /// Two files can share their first bytes and go on apart, where a file
-    /// system copies on write. Both are whole then, and it says so of each.
-    fn is_picture_of(&self, other: &Self) -> bool {
-        let is_whole_file =
-            self.stage == Stage::Filesystem && self.confidence > Confidence::PartialOrThumbnail;
-        let is_own = is_whole_file || self.parent.is_some();
-        self.extents == other.extents || self.start() == other.start() && !is_own
-    }
-
-    /// Whether every byte of it is one of `other`'s. Those that lie between two
-    /// extents of a file belong to another.
-    fn is_part_of(&self, other: &Self) -> bool {
-        let mut runs = other.extents.clone();
-        runs.sort_unstable();
-        self.extents.iter().all(|extent| {
-            let after = runs.partition_point(|run| run.start <= extent.start);
-            let around = runs[..after].last();
-            around.is_some_and(|run| run.contains(*extent))
-        })
-    }
 }
 
 /// A picture or a film that was on the medium and that nothing brought back under
@@ -1029,173 +1004,9 @@ pub trait ArtifactSink {
     }
 }
 
-/// Drops what cannot be reported and orders the rest.
-///
-/// Two stages often find the same image: the filesystem names it, and carving
-/// finds its signature. The strongest evidence for each set of bytes is kept.
-/// Duplicates by content come later, because telling them takes the bytes.
-///
-/// What goes, in this order: findings without bytes, findings the medium could
-/// not read, all but the strongest of those that begin at one byte, and
-/// findings inside another at least as strong. An embedded thumbnail stays,
-/// because it always lies inside its parent and is another picture.
-///
-/// Returns how many were lost to unreadable bytes, so that a damaged medium
-/// does not read like an empty one (`A-CONFIDENCE-HONEST`). The order is total
-/// over the findings' own fields, so two runs write the same manifest.
-pub(crate) fn consolidate(findings: &mut Vec<Finding>, unreadable: &[ByteRange]) -> u64 {
-    let unreadable: Spans = unreadable.iter().copied().collect();
-    let mut dropped_unreadable = 0_u64;
-    findings.retain_mut(|finding| {
-        let (held, whole) = (finding.length(), finding.file_length());
-        finding.extents = unreadable.before(&finding.extents).into();
-        if finding.length() < held {
-            // What lies before the damage reads and is the beginning of the
-            // picture. Nothing is padded, and the length the whole should have
-            // states what is missing.
-            dropped_unreadable += 1;
-            let left = finding.extents.len();
-            let is_there = |rest: &&Rest| usize::try_from(rest.extent).is_ok_and(|at| at < left);
-            finding.rests = finding.rests.iter().filter(is_there).copied().collect();
-            if finding.rests.is_empty() {
-                finding.confidence = Confidence::PartialOrThumbnail;
-            }
-            finding.declared_size.get_or_insert(whole.unwrap_or(held));
-        }
-        finding.length() > 0
-    });
-
-    // Of a picture that is not whole, the parts on both sides of what is gone show
-    // more than one of them does.
-    let strength = |finding: &Finding| {
-        let confidence = finding.confidence;
-        let is_whole = confidence > Confidence::PartialOrThumbnail;
-        (is_whole, confidence == Confidence::Rebuilt, confidence)
-    };
-    findings.sort_by(|a, b| {
-        a.start()
-            .cmp(&b.start())
-            // Strongest evidence first, so it is the one kept. Of two parts of a
-            // picture, the file system knows where its own ends.
-            .then(strength(b).cmp(&strength(a)))
-            .then(a.stage.cmp(&b.stage))
-            .then(b.length().cmp(&a.length()))
-            .then(a.format.cmp(&b.format))
-            .then(a.extents.cmp(&b.extents))
-    });
-
-    // The strongest stays, with what only the others knew.
-    findings.dedup_by(|dropped, kept| {
-        if !dropped.is_picture_of(kept) {
-            return false;
-        }
-        // No picture is longer than its file. This one took the place of the
-        // file the other is about.
-        if dropped
-            .declared_size
-            .is_some_and(|size| size < kept.length())
-        {
-            return true;
-        }
-        // A name goes with the object it was read from. On another it would
-        // claim what stands nowhere on the medium (`A-PROVENANCE`).
-        if kept.name.is_none() && kept.source_object.is_none() {
-            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
-            kept.source_object = dropped.source_object;
-        } else if kept.name.is_none() && kept.source_object == dropped.source_object {
-            (kept.name, kept.folder) = (dropped.name.take(), dropped.folder.take());
-        } else if kept.source_object.is_none() && dropped.name.is_none() {
-            kept.source_object = dropped.source_object;
-        }
-        if kept.timestamps.is_empty() && kept.source_object == dropped.source_object {
-            kept.timestamps = dropped.timestamps;
-        }
-        if kept.declared_size.is_none() && kept.source_object == dropped.source_object {
-            kept.declared_size = dropped.declared_size;
-        }
-        if kept.parent.is_none() && dropped.parent.is_some() {
-            kept.parent = dropped.parent;
-            // A thumbnail that carves on its own is still a thumbnail. That
-            // says what the bytes are, and only metadata knows better.
-            if kept.stage == Stage::Carve {
-                kept.confidence = kept.confidence.min(dropped.confidence);
-            }
-        }
-        true
-    });
-
-    drop_parts(findings);
-    dropped_unreadable
-}
-
-/// Drops the findings that are part of another at least as strong. `findings`
-/// are in the order of where they begin.
-///
-/// Each is compared only with those that have a run of bytes around its first
-/// one. Without that, one weak carve that spans thousands of files the file
-/// system named would have each compared with all the others: hours, on a real
-/// disk, in a stage that says nothing.
-fn drop_parts(findings: &mut Vec<Finding>) {
-    let mut runs: Vec<(ByteRange, usize)> = Vec::new();
-    for (index, finding) in findings.iter().enumerate() {
-        runs.extend(finding.extents.iter().map(|&extent| (extent, index)));
-    }
-    runs.sort_unstable();
-    let mut runs = runs.into_iter().peekable();
-    // Those that begin no later than the finding at hand, by where they end and
-    // whose they are, the furthest first.
-    let mut begun: BTreeSet<(Reverse<ByteOffset>, usize)> = BTreeSet::new();
-
-    let mut is_part = Vec::with_capacity(findings.len());
-    for (index, finding) in findings.iter().enumerate() {
-        while let Some((run, owner)) = runs.next_if(|(run, _)| run.start <= finding.start()) {
-            begun.insert((Reverse(run.end_saturating()), owner));
-        }
-        let first = finding.extents.first();
-        let end = first.map_or(finding.start(), |extent| extent.end_saturating());
-        let mut around = begun
-            .iter()
-            .take_while(|(Reverse(reach), _)| *reach >= end)
-            .map(|&(_, owner)| owner);
-        is_part.push(
-            finding.parent.is_none()
-                && around.any(|owner| {
-                    let other = &findings[owner];
-                    // Of two with the same bytes, the one that comes first stays.
-                    let rank = |of: &Finding, index| (Reverse(of.length()), index);
-                    rank(other, owner) < rank(finding, index)
-                        && other.confidence >= finding.confidence
-                        && finding.is_part_of(other)
-                }),
-        );
-    }
-    let mut is_part = is_part.into_iter();
-    findings.retain(|_| is_part.next() == Some(false));
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
-    use super::{
-        ByteOffset, ByteRange, Confidence, Finding, Format, Rest, Spans, Stage, consolidate,
-        days_to, join_runs, push_joined,
-    };
-
-    /// Merges findings the way a scan does.
-    fn merged(mut findings: Vec<Finding>) -> Vec<Finding> {
-        consolidate(&mut findings, &[]);
-        findings
-    }
-
-    /// A carved picture at this tier, in `extents` of a start and a length.
-    fn finding(confidence: Confidence, extents: &[(u64, u64)]) -> Finding {
-        let extents = extents.iter();
-        let extents: Vec<ByteRange> = extents
-            .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
-            .collect();
-        Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
-    }
+    use super::{ByteOffset, ByteRange, Spans, days_to, join_runs, push_joined};
 
     #[test]
     fn a_day_of_the_calendar_is_counted_from_1970() {
@@ -1299,7 +1110,11 @@ mod tests {
 
     #[test]
     fn a_file_ends_before_the_first_byte_that_is_in_a_set() {
-        let file = |extents: &[(u64, u64)]| finding(Confidence::FsMetadata, extents).extents;
+        let file = |extents: &[(u64, u64)]| -> Vec<ByteRange> {
+            let extents = extents.iter();
+            let extents = extents.map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len));
+            extents.collect()
+        };
         let set: Spans = [ByteRange::new(ByteOffset::new(100), 10)]
             .into_iter()
             .collect();
@@ -1313,219 +1128,7 @@ mod tests {
             (vec![(100, 1), (200, 10)], vec![]),
             (vec![(110, 10), (90, 10)], vec![(110, 10), (90, 10)]),
         ] {
-            assert_eq!(set.before(&file(&extents)), *file(&before), "{extents:?}");
+            assert_eq!(set.before(&file(&extents)), file(&before), "{extents:?}");
         }
-    }
-
-    #[test]
-    fn a_picture_ends_before_the_first_damage_it_meets() {
-        let damage = [ByteRange::new(ByteOffset::new(100), 10)];
-        // Its pieces are not in the order of the medium.
-        let mut findings = vec![
-            finding(Confidence::FsMetadata, &[(200, 10), (95, 10), (300, 10)]),
-            finding(Confidence::ContiguousCarve, &[(110, 10)]),
-            finding(Confidence::ContiguousCarve, &[(105, 60)]),
-        ];
-        let whole = findings[1].clone();
-
-        assert_eq!(consolidate(&mut findings, &damage), 2);
-
-        let head = Finding {
-            declared_size: Some(30),
-            ..finding(Confidence::PartialOrThumbnail, &[(200, 10), (95, 5)])
-        };
-        assert_eq!(findings, [whole, head]);
-    }
-
-    /// A photograph with a gap in it, behind which it goes on with its second extent.
-    fn rebuilt() -> Finding {
-        let rest = Rest {
-            extent: 1,
-            unit: 700,
-            skipped_bits: 3,
-            dc_values: [1, -2, 3, 0],
-        };
-        Finding {
-            stage: Stage::Reassembly,
-            rests: [rest].into(),
-            ..finding(Confidence::Rebuilt, &[(0, 100), (300, 50)])
-        }
-    }
-
-    #[test]
-    fn a_photograph_with_a_gap_keeps_the_part_behind_it_that_reads() {
-        for (bad, extents, confidence) in [
-            (320, &[(0, 100), (300, 20)][..], Confidence::Rebuilt),
-            (300, &[(0, 100)], Confidence::PartialOrThumbnail),
-            (40, &[(0, 40)], Confidence::PartialOrThumbnail),
-        ] {
-            let damage = [ByteRange::new(ByteOffset::new(bad), 10)];
-            let mut findings = vec![rebuilt()];
-            assert_eq!(consolidate(&mut findings, &damage), 1);
-            let left = extents.len();
-            let expected = Finding {
-                rests: rebuilt().rests[..left - 1].into(),
-                declared_size: Some(350),
-                stage: Stage::Reassembly,
-                ..finding(confidence, extents)
-            };
-            assert_eq!(findings, [expected], "{bad}");
-        }
-    }
-
-    /// The file system knows the file, and the search what is left of its picture.
-    #[test]
-    fn a_photograph_with_a_gap_has_the_name_of_the_file_that_begins_there() {
-        let named = Finding {
-            stage: Stage::Filesystem,
-            name: Some("IMG_4471.JPG".into()),
-            folder: Some("/DCIM/100CANON".into()),
-            source_object: Some(100),
-            declared_size: Some(350),
-            ..finding(Confidence::PartialOrThumbnail, &[(0, 200)])
-        };
-        let [only] = &*merged(vec![named.clone(), rebuilt()]) else {
-            panic!("one photograph");
-        };
-        assert_eq!(
-            (only.confidence, only.name.as_ref()),
-            (Confidence::Rebuilt, named.name.as_ref())
-        );
-        assert_eq!(
-            (&only.folder, only.source_object),
-            (&named.folder, Some(100))
-        );
-        assert_eq!(only.missing_bytes(), 200, "what lies between the two parts");
-
-        // All of it is more than what is left of it.
-        let whole = finding(Confidence::Reassembled, &[(0, 100), (900, 250)]);
-        assert_eq!(merged(vec![rebuilt(), whole.clone()]), [whole]);
-    }
-
-    #[test]
-    fn a_name_is_never_reported_against_a_different_filesystem_object() {
-        // One is named, the other is not, and they come from different objects.
-        let named = Finding {
-            name: Some("IMG_4471.JPG".into()),
-            source_object: Some(100),
-            ..finding(Confidence::FsMetadata, &[(4096, 16)])
-        };
-        let anonymous = Finding {
-            name: None,
-            source_object: Some(250),
-            ..named.clone()
-        };
-
-        let merged = merged(vec![anonymous, named]);
-
-        let [only] = merged.as_slice() else {
-            panic!("identical extents collapse to one finding");
-        };
-        assert!(
-            only.name.is_none() || only.source_object == Some(100),
-            "a recovered name must stay with the object it was read from, got \
-             name on object {:?}",
-            only.source_object
-        );
-    }
-
-    #[test]
-    fn a_name_comes_with_the_folder_that_had_it() {
-        let named = Finding {
-            name: Some("IMG_4471.JPG".into()),
-            folder: Some("/DCIM/100CANON".into()),
-            source_object: Some(100),
-            ..finding(Confidence::Reassembled, &[(4096, 16)])
-        };
-        // The one that stays was carved, or read from the same object.
-        for source_object in [None, Some(100)] {
-            let nameless = Finding {
-                source_object,
-                ..finding(Confidence::ContiguousCarve, &[(4096, 16)])
-            };
-            let merged = merged(vec![named.clone(), nameless]);
-            let [only] = merged.as_slice() else {
-                panic!("identical extents collapse to one finding");
-            };
-            assert_eq!(only.confidence, Confidence::ContiguousCarve);
-            assert_eq!(only.name, named.name);
-            assert_eq!(only.folder, named.folder);
-        }
-    }
-
-    #[test]
-    fn only_what_lies_in_the_pieces_of_a_file_is_part_of_it() {
-        let whole = finding(Confidence::FsMetadata, &[(8192, 4096), (0, 4096)]);
-        for (extents, is_part) in [
-            (vec![(8192, 4096)], true),
-            (vec![(100, 50)], true),
-            (vec![(100, 50), (8192, 10)], true),
-            // Another file had the clusters between, and one may run across.
-            (vec![(4096, 4096)], false),
-            (vec![(4000, 200)], false),
-            (vec![(100, 50), (5000, 10)], false),
-            // The same bytes, put together otherwise.
-            (vec![(0, 4096), (8192, 4096)], true),
-        ] {
-            let other = finding(Confidence::FsMetadata, &extents);
-            let kept = merged(vec![other, whole.clone()]);
-            assert_eq!(kept.len(), if is_part { 1 } else { 2 }, "{extents:?}");
-        }
-        // Weaker evidence covers nothing.
-        let carved = finding(Confidence::ContiguousCarve, &[(0, 12288)]);
-        assert_eq!(merged(vec![carved, whole]).len(), 2);
-    }
-
-    #[test]
-    fn two_whole_files_can_begin_at_one_byte() {
-        let file = |confidence, extents: &[(u64, u64)]| Finding {
-            stage: Stage::Filesystem,
-            ..finding(confidence, extents)
-        };
-        // A copy shares what was not changed in it.
-        let original = file(Confidence::FsMetadata, &[(0, 8192)]);
-        let copy = file(Confidence::FsMetadata, &[(0, 4096), (20480, 4096)]);
-        let part = file(Confidence::PartialOrThumbnail, &[(0, 4096), (12288, 4096)]);
-
-        let kept = merged(vec![part, original.clone(), copy.clone()]);
-
-        assert_eq!(kept, [copy, original]);
-    }
-
-    /// A carve that runs across `count` files the file system named. It is weaker
-    /// evidence than they are, so it covers none of them and all are kept.
-    fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
-        let carve = finding(Confidence::ContiguousCarve, &[(0, count * 4096 + 4096)]);
-        let files =
-            (0..count).map(|index| finding(Confidence::FsMetadata, &[(index * 4096 + 16, 512)]));
-        [carve].into_iter().chain(files).collect()
-    }
-
-    #[test]
-    fn merging_scales_with_the_findings_rather_than_their_square() {
-        // As many findings either way, on one medium or on several. Both take
-        // about as long, so a busy machine holds up one as much as the other.
-        const ALL: u64 = 32_000;
-        let time = |count: u64| {
-            let media = (0..ALL / count).map(|_| spanning_carve_over_named_files(count));
-            let media: Vec<_> = media.collect();
-            let at = Instant::now();
-            for findings in media {
-                assert_eq!(merged(findings).len() as u64, count + 1);
-            }
-            at.elapsed().as_secs_f64()
-        };
-        let fastest = |count| (0..5).map(|_| time(count)).fold(f64::INFINITY, f64::min);
-        let apart = fastest(1_000).max(f64::MIN_POSITIVE);
-        let together = fastest(ALL);
-
-        // Were each compared with all the others, there would be 32 times the
-        // work when they are together.
-        let growth = together / apart;
-        assert!(
-            growth < 12.0,
-            "as many findings cost {growth:.0} times the work on one medium, which is the \
-             shape of a quadratic search, not a linear one"
-        );
     }
 }

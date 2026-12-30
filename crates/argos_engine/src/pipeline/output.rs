@@ -24,8 +24,8 @@ use std::{mem, thread};
 use crossbeam_channel::{Receiver, Sender};
 use sha2::{Digest as _, Sha256};
 
-use super::Run;
 use super::inventory::Inventory;
+use super::{Run, consolidate};
 use crate::ScanError;
 use crate::carve::blocks::BLOCK_BYTES;
 use crate::carve::decode::{self, MAX_DECODE_BYTES};
@@ -33,8 +33,8 @@ use crate::carve::jpeg;
 use crate::carve::reassemble::Assembled;
 use crate::carve::{Scratch, compose::compose};
 use crate::finding::{
-    self, Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding,
-    Format, PixelImage, Spans, Stage, clears_floor, over_white,
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
+    PixelImage, Spans, Stage, clears_floor, over_white,
 };
 use crate::manifest::{Balance, Ceiling, TriageRun};
 use crate::session::{ProgressSink, ScanConfig, ScanEvent, ScanReport, Unit};
@@ -72,7 +72,7 @@ impl<V: Read + Seek + Send> Run<'_, V> {
             }
         }
         self.report.coverage.dropped_unreadable +=
-            finding::consolidate(&mut findings, &self.report.unreadable);
+            consolidate(&mut findings, &self.report.unreadable);
         for finding in &findings {
             inventory.strike(finding);
         }
