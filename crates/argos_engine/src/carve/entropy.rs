@@ -129,9 +129,7 @@ impl ScanOutcome {
     /// Whether the bytes decoded end to end as the frame they claim to be.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.stop == ScanStop::Complete
-            && self.mcus_required > 0
-            && self.mcus_decoded == self.mcus_required
+        self.stop == ScanStop::Complete && self.mcus_decoded == self.mcus_required
     }
 
     /// An outcome describing a candidate nothing could be established about.
@@ -663,12 +661,8 @@ impl JpegHeader {
     fn coding_key_with(&self, layout: impl Fn(u16, u16) -> [u16; 2]) -> Box<[u8]> {
         let mut coding = self.restart_interval.to_be_bytes().to_vec();
         for component in &self.components {
-            let blocks = layout(component.blocks_across, component.blocks_down);
-            coding.extend(
-                blocks
-                    .map(|blocks| u32::from(blocks).to_be_bytes())
-                    .as_flattened(),
-            );
+            let blocks = layout(component.blocks_across, component.blocks_down).map(u32::from);
+            coding.extend(blocks.map(u32::to_be_bytes).as_flattened());
             component.dc_table.append_key(&mut coding);
             component.ac_table.append_key(&mut coding);
         }
@@ -728,33 +722,32 @@ pub(super) fn synchronize(
     scratch: &mut Scratch,
 ) -> Option<DecoderPosition> {
     let data = &data[..data.len().min(SYNC_WINDOW_BYTES)];
-    // The places that the first of them comes to, and how many of these some other
-    // did not.
-    let mut known: Vec<DecoderPosition> = Vec::new();
-    let mut unshared = 0;
+    // The places that the first of them comes to, and the first of these that all do.
+    let mut positions: Vec<DecoderPosition> = Vec::new();
+    let mut first_shared = 0;
     for start in 0..data.len().min(SYNC_START_BYTES) {
         for skipped in 0..8 {
             let rest = &data[start..];
             let from = DecoderPosition::at_bit(rest, skipped, 0, DcValues::default(), header)?;
             let from = from.rebased(from.byte_offset + start as u64);
-            let is_first = known.is_empty();
+            let is_first = positions.is_empty();
             let shared = for_each_position(data, from, header, scratch, |position| {
                 if is_first {
-                    known.push(position);
+                    positions.push(position);
                     return ControlFlow::Continue(());
                 }
                 let bit = position.bit_offset();
-                match known.binary_search_by_key(&bit, DecoderPosition::bit_offset) {
+                match positions.binary_search_by_key(&bit, DecoderPosition::bit_offset) {
                     Ok(index) => ControlFlow::Break(index),
                     Err(_) => ControlFlow::Continue(()),
                 }
             });
             if !is_first {
-                unshared = unshared.max(shared.break_value()?);
+                first_shared = first_shared.max(shared.break_value()?);
             }
         }
     }
-    known.get(unshared).copied()
+    positions.get(first_shared).copied()
 }
 
 /// Calls `each` with every place between two MCUs of `data` to which a decoder
@@ -1482,23 +1475,14 @@ impl HeaderSegments {
         if selected.len() < frame.components.len() {
             return Err(ScanStop::Unsupported);
         }
-        let components = selected.iter();
-        let components = components.map(|selected| self.scan_component(selected, frame));
-        let across = frame
-            .components
+        let components: Option<_> = selected
             .iter()
-            .map(|component| component.blocks_across);
-        let down = frame
-            .components
-            .iter()
-            .map(|component| component.blocks_down);
-        let mcu_width = BLOCK_SAMPLES * u32::from(across.max().unwrap_or(1));
-        let mcu_height = BLOCK_SAMPLES * u32::from(down.max().unwrap_or(1));
+            .map(|selected| self.scan_component(selected, frame))
+            .collect();
+        let [mcu_width, mcu_height] = frame.mcu_size();
         let mcus_per_row = frame.width.div_ceil(mcu_width);
         Ok(JpegHeader {
-            components: components
-                .collect::<Option<_>>()
-                .ok_or(ScanStop::Unsupported)?,
+            components: components.ok_or(ScanStop::Unsupported)?,
             restart_interval: self.restart_interval,
             width: frame.width,
             height: frame.height,
@@ -1591,6 +1575,14 @@ impl Frame {
             height,
             components: components.collect::<Option<_>>()?,
         })
+    }
+
+    /// Pixels in one MCU, across and down. Source: T.81 §A.2.
+    fn mcu_size(&self) -> [u32; 2] {
+        let factors = self.components.iter().fold([1, 1], |[across, down], own| {
+            [across.max(own.blocks_across), down.max(own.blocks_down)]
+        });
+        factors.map(|blocks| BLOCK_SAMPLES * u32::from(blocks))
     }
 
     /// The components that an `SOS` payload names. Source: T.81 §B.2.3.
