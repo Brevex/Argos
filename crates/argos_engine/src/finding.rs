@@ -130,9 +130,10 @@ pub(crate) fn total_len(extents: &[ByteRange]) -> u64 {
 }
 
 pub(crate) fn push_coalescing(runs: &mut Vec<ByteRange>, at: u64, len: u64) {
+    let start = ByteOffset::new(at);
     match runs.last_mut() {
-        Some(last) if last.end_saturating().get() == at => last.len += len,
-        _ => runs.push(ByteRange::new(ByteOffset::new(at), len)),
+        Some(last) if last.end() == Some(start) => last.len += len,
+        _ => runs.push(ByteRange::new(start, len)),
     }
 }
 
@@ -864,6 +865,14 @@ mod tests {
         push_coalescing(&mut runs, 50, 5);
         push_coalescing(&mut runs, 60, 5);
         assert_eq!(runs, [run(0, 20), run(40, 15), run(60, 5)]);
+    }
+
+    #[test]
+    fn a_run_past_the_last_address_has_no_end_to_go_on_from() {
+        let mut runs = Vec::new();
+        push_coalescing(&mut runs, u64::MAX, 5);
+        push_coalescing(&mut runs, u64::MAX, 5);
+        assert_eq!(runs.len(), 2);
     }
 
     #[test]
