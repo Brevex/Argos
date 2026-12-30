@@ -111,10 +111,11 @@ pub(crate) struct BackedMount {
 /// Which of `mounted` are stored on the device at `node`.
 pub(crate) fn mounts_backed_by(node: &Path, mounted: &[BackedMount]) -> Vec<MountPoint> {
     let node = canonical_node(node);
-    let here = mounted
+    mounted
         .iter()
-        .filter(|mount| mount.backing_devices.contains(&node));
-    here.map(|mount| mount.point.clone()).collect()
+        .filter(|mount| mount.backing_devices.contains(&node))
+        .map(|mount| mount.point.clone())
+        .collect()
 }
 
 /// What a device path addresses.
@@ -149,39 +150,21 @@ pub fn node_kind(path: &Path) -> Option<NodeKind> {
 /// On macOS `disk0` is a disk and `disk0s2` a slice of it. An `r` in front is
 /// the same medium without the system's cache.
 pub(crate) fn parse_unix_node(path: &str) -> Option<(&str, NodeKind)> {
-    let is_digit = |character: char| character.is_ascii_digit();
-    let is_number = |text: &str| !text.is_empty() && text.chars().all(is_digit);
     let name = path.strip_prefix("/dev/")?;
-    let of = |families: &[&str]| {
+    let after_family = |families: &[&str]| {
         families
             .iter()
             .find_map(|family| name.strip_prefix(family))
             .filter(|rest| !rest.is_empty())
     };
-
-    // What follows the name of the disk: the partition, or nothing.
-    let partition = if of(&["mapper/"]).is_some() {
+    let partition = if after_family(&["mapper/"]).is_some() {
         ""
-    } else if let Some(rest) = of(&["disk", "rdisk"]) {
-        let slices = rest.trim_start_matches(is_digit);
-        let mut parts = slices.split('s');
-        let is_disk = slices.len() < rest.len() && parts.next() == Some("");
-        (is_disk && parts.all(is_number)).then_some(slices)?
-    } else if let Some(rest) = of(&["nvme", "mmcblk", "loop"]) {
-        if !rest.starts_with(is_digit) {
-            return None;
-        }
-        match rest.rsplit_once('p') {
-            Some((disk, number)) if disk.ends_with(is_digit) && is_number(number) => {
-                &rest[disk.len()..]
-            }
-            _ => "",
-        }
+    } else if let Some(rest) = after_family(&["disk", "rdisk"]) {
+        slices_of_numbered_disk(rest)?
+    } else if let Some(rest) = after_family(&["nvme", "mmcblk", "loop"]) {
+        partition_after_p(rest)?
     } else {
-        let rest = of(&["sd", "vd", "hd"])?;
-        let number = rest.trim_start_matches(|character: char| character.is_ascii_lowercase());
-        let is_disk = number.len() < rest.len();
-        (is_disk && (number.is_empty() || is_number(number))).then_some(number)?
+        partition_after_letters(after_family(&["sd", "vd", "hd"])?)?
     };
     let kind = if partition.is_empty() {
         NodeKind::WholeDisk
@@ -189,6 +172,39 @@ pub(crate) fn parse_unix_node(path: &str) -> Option<(&str, NodeKind)> {
         NodeKind::Partition
     };
     Some((&path[..path.len() - partition.len()], kind))
+}
+
+/// `s2s1` of `disk0s2s1`.
+fn slices_of_numbered_disk(rest: &str) -> Option<&str> {
+    let slices = rest.trim_start_matches(|character: char| character.is_ascii_digit());
+    let mut parts = slices.split('s');
+    let is_disk = slices.len() < rest.len() && parts.next() == Some("");
+    (is_disk && parts.all(is_number)).then_some(slices)
+}
+
+/// `p3` of `nvme0n1p3`.
+fn partition_after_p(rest: &str) -> Option<&str> {
+    if !rest.starts_with(|character: char| character.is_ascii_digit()) {
+        return None;
+    }
+    let partition = rest
+        .rsplit_once('p')
+        .filter(|(disk, number)| {
+            disk.ends_with(|character: char| character.is_ascii_digit()) && is_number(number)
+        })
+        .map_or("", |(disk, _)| &rest[disk.len()..]);
+    Some(partition)
+}
+
+/// `1` of `sda1`.
+fn partition_after_letters(rest: &str) -> Option<&str> {
+    let number = rest.trim_start_matches(|character: char| character.is_ascii_lowercase());
+    let is_disk = number.len() < rest.len();
+    (is_disk && (number.is_empty() || is_number(number))).then_some(number)
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// A Windows device path written one way, and what it addresses.
@@ -350,11 +366,11 @@ impl Overlap {
     pub(crate) fn compare(
         medium: &BTreeSet<PathBuf>,
         destination: &BTreeSet<PathBuf>,
-        complete: bool,
+        is_complete: bool,
     ) -> Self {
         match medium.intersection(destination).next() {
             Some(disk) => Self::SharedDisk(disk.clone()),
-            None if complete && !medium.is_empty() => Self::Separate,
+            None if is_complete && !medium.is_empty() => Self::Separate,
             None => Self::Unknown,
         }
     }
@@ -499,14 +515,17 @@ impl DiskutilInfo {
 /// are on the real ones.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn macos_backing_devices(node: &Path, info: Option<&DiskutilInfo>) -> BTreeSet<PathBuf> {
-    let slices = info.and_then(|info| info.physical_stores.as_deref());
-    let slices = slices.unwrap_or_default().iter();
-    let mut devices: BTreeSet<PathBuf> = slices
+    let mut devices: BTreeSet<PathBuf> = info
+        .and_then(|info| info.physical_stores.as_deref())
+        .unwrap_or_default()
+        .iter()
         .map(|slice| PathBuf::from(format!("/dev/{slice}")))
         .chain([node.to_path_buf()])
         .collect();
-    let disk_of = |node: &PathBuf| Some(PathBuf::from(parse_unix_node(node.to_str()?)?.0));
-    let disks: Vec<PathBuf> = devices.iter().filter_map(disk_of).collect();
+    let disks: Vec<PathBuf> = devices
+        .iter()
+        .filter_map(|node| Some(PathBuf::from(parse_unix_node(node.to_str()?)?.0)))
+        .collect();
     devices.extend(disks);
     devices
 }
