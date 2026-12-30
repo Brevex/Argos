@@ -611,6 +611,10 @@ fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
     array(buf, at).map(u32::from_be_bytes)
 }
 
+fn join_halves(low: u32, high: impl Into<u64>) -> u64 {
+    u64::from(low) | high.into() << 32
+}
+
 fn utf16le_name(raw: &[u8], max_chars: usize) -> Option<String> {
     let (units, _) = raw.as_chunks::<2>();
     let units: Vec<u16> = units
