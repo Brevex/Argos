@@ -391,6 +391,7 @@ struct PhotographSearch<'a, V> {
 }
 
 struct Worker<'a, V> {
+    context: ReassemblyContext<'a>,
     view: CachedView<'a, V>,
     scratch: Scratch,
 }
@@ -433,6 +434,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         outcome: &'a mut ReassemblyOutcome,
     ) -> Self {
         let workers = views.iter_mut().map(|view| Worker {
+            context,
             view: CachedView::new(view, context.unreadable),
             scratch: Scratch::new(),
         });
@@ -490,11 +492,10 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     }
 
     fn follow_first_pieces(&mut self, broken: &[BrokenImage]) -> Vec<FollowedPhotograph> {
-        let (context, taken) = (self.context, &self.outcome.taken);
-        let stage = context.stage;
+        let (stage, taken) = (self.context.stage, &self.outcome.taken);
         let followed = map_parallel(broken, &mut self.workers, stage, |worker, broken| {
             stage.step();
-            let followed = worker.follow_first_piece(broken.start, taken, context);
+            let followed = worker.follow_first_piece(broken.start, taken);
             if followed.is_none() {
                 stage.step();
                 stage.step();
@@ -508,7 +509,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         let context = self.context;
         let starts = &context.input.donors;
         let read = map_parallel(starts, &mut self.workers, context.stage, |worker, start| {
-            worker.read_donor(*start, context)
+            worker.read_donor(*start)
         });
         let not_on_medium = (context.reference.cloned().into_iter()).chain(HeaderDonor::typical());
         let scratch = &mut Scratch::new();
@@ -557,7 +558,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                 context.stage,
                 |worker, window| {
                     worker.view.fetch_exclusively(&turn, window.range.clone());
-                    worker.read_window(window, codings, taken, context)
+                    worker.read_window(window, codings, taken)
                 },
             );
             for runs_by_coding in read.into_iter().flatten() {
@@ -588,7 +589,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                         taken,
                         medium_len: context.scan_end,
                     };
-                    worker.assemble(candidates[open.candidate].start, area, context)
+                    worker.assemble(candidates[open.candidate].start, area)
                 });
 
             let mut whole = Vec::new();
@@ -669,7 +670,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
                     orphans: &orphans[open.coding],
                     taken: &taken,
                 };
-                worker.find_remaining_parts(&candidates[open.candidate], leftovers, context)
+                worker.find_remaining_parts(&candidates[open.candidate], leftovers)
             });
             let mut rebuilt = Vec::new();
             for (open, found) in open.iter().zip(found) {
@@ -746,7 +747,7 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
             &orphans,
             &mut self.workers,
             context.stage,
-            |worker, &(orphan, donors)| worker.graft(orphan, donors, &turn, context),
+            |worker, &(orphan, donors)| worker.graft(orphan, donors, &turn),
         );
         for (grafts, cost) in grafted.into_iter().flatten() {
             self.outcome.cost.merge(cost);
@@ -779,35 +780,30 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
 }
 
 impl<V: Read + Seek> Worker<'_, V> {
-    fn read_photograph(
-        &mut self,
-        start: ByteOffset,
-        context: ReassemblyContext<'_>,
-    ) -> Option<Photograph> {
-        let Self { view, scratch } = self;
-        let end = max_photograph_end(start, context.scan_end);
-        let grids = grids_of_image(context.volumes, start);
-        Photograph::read(view, start, end, grids, scratch).ok()?
+    fn max_end_of(&self, start: ByteOffset) -> u64 {
+        let longest = start.get().saturating_add(MAX_IMAGE_BYTES);
+        self.context.scan_end.min(longest)
     }
 
-    fn read_donor(
-        &mut self,
-        start: ByteOffset,
-        context: ReassemblyContext<'_>,
-    ) -> Option<HeaderDonor> {
-        let Self { view, scratch } = self;
-        let end = max_photograph_end(start, context.scan_end);
-        HeaderDonor::read(view, start, end, scratch).ok()?
+    fn read_photograph(&mut self, start: ByteOffset) -> Option<Photograph> {
+        let end = self.max_end_of(start);
+        let grids = grids_of_image(self.context.volumes, start);
+        Photograph::read(&mut self.view, start, end, grids, &mut self.scratch).ok()?
+    }
+
+    fn read_donor(&mut self, start: ByteOffset) -> Option<HeaderDonor> {
+        let end = self.max_end_of(start);
+        HeaderDonor::read(&mut self.view, start, end, &mut self.scratch).ok()?
     }
 
     fn follow_first_piece(
         &mut self,
         start: ByteOffset,
         taken: &Spans,
-        context: ReassemblyContext<'_>,
     ) -> Option<FollowedPhotograph> {
-        let photograph = self.read_photograph(start, context)?;
-        let Self { view, scratch } = self;
+        let context = self.context;
+        let photograph = self.read_photograph(start)?;
+        let (view, scratch) = (&mut self.view, &mut self.scratch);
         let (first_piece, cost) =
             join::follow_first_piece(view, &photograph, taken, context.scan_end, scratch);
         let mut candidate = PhotographCandidate {
@@ -829,7 +825,7 @@ impl<V: Read + Seek> Worker<'_, V> {
         Some(FollowedPhotograph {
             candidate,
             coding_key: photograph.header().coding_key(),
-            donor: self.read_donor(start, context),
+            donor: self.read_donor(start),
             cost,
         })
     }
@@ -839,23 +835,23 @@ impl<V: Read + Seek> Worker<'_, V> {
         window: &ReadWindow,
         codings: &[(JpegHeader, &CodingGroup)],
         taken: &Spans,
-        context: ReassemblyContext<'_>,
     ) -> Vec<DecodableRuns> {
+        let ReassemblyContext {
+            stage, scan_end, ..
+        } = self.context;
         let mut runs_by_coding: Vec<DecodableRuns> = Vec::with_capacity(codings.len());
         for (header, coding) in codings {
             let room = MAX_WINDOW_BYTES.saturating_sub(memory_bytes(&runs_by_coding) as u64);
             let mut runs = DecodableRuns::default();
             for starts in &window.runs {
-                if context.stage.must_stop() || runs.memory_bytes() as u64 >= room {
+                if stage.must_stop() || runs.memory_bytes() as u64 >= room {
                     break;
                 }
                 let reach = starts.end.saturating_add(MAX_RUN_OVERREACH_BYTES);
                 let source = ScanSource {
                     src: &mut self.view,
                     header,
-                    limit: (taken.next_covered(starts.start))
-                        .min(context.scan_end)
-                        .min(reach),
+                    limit: taken.next_covered(starts.start).min(scan_end).min(reach),
                     scratch: &mut self.scratch,
                 };
                 let _ = runs.read(source, starts.clone());
@@ -873,11 +869,10 @@ impl<V: Read + Seek> Worker<'_, V> {
         &mut self,
         start: ByteOffset,
         area: SearchArea<'_>,
-        context: ReassemblyContext<'_>,
     ) -> Option<(Option<Assembly>, Cost)> {
-        let photograph = self.read_photograph(start, context)?;
-        let Self { view, scratch } = self;
-        let must_stop = || context.stage.must_stop();
+        let photograph = self.read_photograph(start)?;
+        let must_stop = || self.context.stage.must_stop();
+        let (view, scratch) = (&mut self.view, &mut self.scratch);
         Some(join::assemble(view, &photograph, area, scratch, &must_stop))
     }
 
@@ -885,20 +880,17 @@ impl<V: Read + Seek> Worker<'_, V> {
         &mut self,
         candidate: &PhotographCandidate,
         leftovers: Leftovers<'_>,
-        context: ReassemblyContext<'_>,
     ) -> Option<(Option<Rebuilt>, Cost)> {
         if candidate.assembly.is_whole {
             return None;
         }
-        let photograph = self.read_photograph(candidate.start, context)?;
-        let Self { view, scratch } = self;
-        let first_piece = &candidate.assembly.extents;
+        let photograph = self.read_photograph(candidate.start)?;
         Some(rebuild::find_remaining_parts(
-            view,
+            &mut self.view,
             &photograph,
-            first_piece,
+            &candidate.assembly.extents,
             leftovers,
-            scratch,
+            &mut self.scratch,
         ))
     }
 
@@ -907,13 +899,13 @@ impl<V: Read + Seek> Worker<'_, V> {
         run: OrphanRun,
         donors: &[HeaderDonor],
         turn: &Mutex<()>,
-        context: ReassemblyContext<'_>,
     ) -> (Vec<Graft>, Cost) {
-        let Self { view, scratch } = self;
         let Range { start, end } = run.range.into();
-        view.fetch_exclusively(turn, start.max(end.saturating_sub(MAX_WINDOW_BYTES))..end);
-        let grids = &grids_of_orphan(context.volumes, run.range.start);
-        let must_stop = || context.stage.must_stop();
+        let first = start.max(end.saturating_sub(MAX_WINDOW_BYTES));
+        self.view.fetch_exclusively(turn, first..end);
+        let grids = &grids_of_orphan(self.context.volumes, run.range.start);
+        let must_stop = || self.context.stage.must_stop();
+        let (view, scratch) = (&mut self.view, &mut self.scratch);
         graft::find_pieces(view, OrphanData { run, grids }, donors, scratch, &must_stop)
     }
 }
@@ -1072,10 +1064,6 @@ fn finding_of_graft(graft: Graft) -> Finding {
         donated_header: Some(graft.donated_header),
         ..Finding::new(Format::Jpeg, Stage::Reassembly, confidence, [graft.range])
     }
-}
-
-fn max_photograph_end(start: ByteOffset, scan_end: u64) -> u64 {
-    scan_end.min(start.get().saturating_add(MAX_IMAGE_BYTES))
 }
 
 fn memory_bytes(runs_by_coding: &[DecodableRuns]) -> usize {
