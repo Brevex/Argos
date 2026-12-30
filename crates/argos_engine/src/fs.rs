@@ -18,14 +18,16 @@
 
 use std::collections::HashSet;
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{ByteOffset, ByteRange, Confidence, Spans, Timestamps, read_up_to, unix};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Spans, Timestamps, debug_redacting, display_as_serialized,
+    read_up_to, unix,
+};
 
 pub mod apfs;
 pub mod btrfs;
@@ -63,12 +65,6 @@ impl FsKind {
     }
 }
 
-impl fmt::Display for FsKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
-
 /// Whether a volume is one of today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,11 +76,7 @@ pub enum Origin {
     Residual,
 }
 
-impl fmt::Display for Origin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
+display_as_serialized!(FsKind, Origin);
 
 /// A located filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,19 +214,9 @@ pub struct KnownFile {
     pub source_object: Option<u64>,
 }
 
-impl fmt::Debug for KnownFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KnownFile")
-            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
-            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
-            .field("timestamps", &self.timestamps)
-            .field("size", &self.size)
-            .field("extents", &self.extents)
-            .field("confidence", &self.confidence)
-            .field("source_object", &self.source_object)
-            .finish()
-    }
-}
+debug_redacting!(KnownFile {
+    timestamps, size, extents, confidence, source_object
+} hides { name, folder });
 
 /// How the names of pictures end, and in the last row those of films. It is more
 /// than this tool brings back: that a picture was there is worth knowing even when

@@ -9,7 +9,6 @@
 //! (`A-NO-CONTENT-IN-LOGS`).
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::carve::reassemble::{Broken, Cost};
 use crate::finding::{
     Artifact, ByteOffset, ByteRange, Confidence, Digest, Format, LostFile, Rest, Stage,
-    unix_seconds,
+    display_as_serialized, unix_seconds,
 };
 use crate::fs::Volume;
 use crate::fs::ntfs::Census;
@@ -241,12 +240,6 @@ pub enum Ceiling {
     Metadata,
 }
 
-impl fmt::Display for Ceiling {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
-
 /// How triage ran over a scan. When it did not, the reason is here, so that
 /// missing labels are accounted for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,11 +302,7 @@ pub enum TriageStatus {
     Disabled,
 }
 
-impl fmt::Display for TriageStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
+display_as_serialized!(Ceiling, TriageStatus);
 
 /// Provenance record of one recovered artifact.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

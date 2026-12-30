@@ -23,13 +23,12 @@
 //! artifact.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::str::FromStr;
 
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
-use crate::finding::{Capture, Digest, PixelImage, over_white};
+use crate::finding::{Capture, Digest, PixelImage, display_as_serialized, over_white};
 
 /// What triage concluded an image most likely is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -41,12 +40,6 @@ pub enum TriageLabel {
     SyntheticAsset,
     /// Neither signal was strong enough to say. Presented, never hidden.
     Ambiguous,
-}
-
-impl fmt::Display for TriageLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
 }
 
 /// What settled a label.
@@ -66,12 +59,6 @@ pub enum Decision {
     SensorTexture,
     /// No rule fired either way.
     Inconclusive,
-}
-
-impl fmt::Display for Decision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
 }
 
 /// What the rules conclude about one image.
@@ -583,11 +570,7 @@ pub enum Standing {
     CameraNamed,
 }
 
-impl fmt::Display for Standing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
+display_as_serialized!(TriageLabel, Decision, Standing);
 
 /// Reads the name a manifest records, which is how a person asks for one.
 impl FromStr for Standing {

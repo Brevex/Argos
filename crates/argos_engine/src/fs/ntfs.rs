@@ -32,7 +32,9 @@ use super::{
     Files, FsKind, KnownFile, Layout, MAX_FILES, MAX_HELD, Paths, Pieces, SECTOR, Volume, append,
     array, each_once, is_picture, keep, read_at, u16_le, u32_le, u64_le, utf16le_name,
 };
-use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, unix_seconds};
+use crate::finding::{
+    ByteOffset, ByteRange, Confidence, Format, Spans, Timestamps, debug_redacting, unix_seconds,
+};
 
 /// OEM id at byte 3 of a boot sector.
 const OEM_NTFS: &[u8; 8] = b"NTFS    ";
@@ -1604,19 +1606,9 @@ pub struct FileName {
     pub size: u64,
 }
 
-impl fmt::Debug for FileName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileName")
-            .field("name", &"<redacted>")
-            .field("is_alias", &self.is_alias)
-            .field("is_folder", &self.is_folder)
-            .field("folder", &self.folder)
-            .field("timestamps", &self.timestamps)
-            .field("changed", &self.changed)
-            .field("size", &self.size)
-            .finish()
-    }
-}
+debug_redacting!(FileName {
+    is_alias, is_folder, folder, timestamps, changed, size
+} hides { name });
 
 impl FileName {
     /// Reads the value of a `$FILE_NAME` attribute, which indexes copy.
@@ -1836,16 +1828,7 @@ pub struct UsnDeletion {
     pub timestamp: Option<SystemTime>,
 }
 
-impl fmt::Debug for UsnDeletion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UsnDeletion")
-            .field("name", &"<redacted>")
-            .field("folder", &self.folder)
-            .field("record", &self.record)
-            .field("timestamp", &self.timestamp)
-            .finish()
-    }
-}
+debug_redacting!(UsnDeletion { folder, record, timestamp } hides { name });
 
 impl UsnDeletion {
     /// Reads a `USN_RECORD_V2`; `None` when it records something else.

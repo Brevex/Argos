@@ -25,6 +25,36 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Prints each type under the name that a manifest records.
+macro_rules! display_as_serialized {
+    ($($type:ty),+) => {
+        $(impl std::fmt::Display for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                serde::Serialize::serialize(self, f)
+            }
+        })+
+    };
+}
+pub(crate) use display_as_serialized;
+
+/// Implements `Debug` without showing the fields that hold content or identify a person. A new
+/// field does not compile until it is among those shown or those hidden.
+macro_rules! debug_redacting {
+    ($type:ident { $($shown:ident),+ } hides { $($hidden:ident),+ }) => {
+        impl std::fmt::Debug for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                #[expect(clippy::unneeded_field_pattern, reason = "a new field has to be listed")]
+                let Self { $($shown,)+ $($hidden: _),+ } = self;
+                f.debug_struct(stringify!($type))
+                    $(.field(stringify!($shown), $shown))+
+                    $(.field(stringify!($hidden), &"<redacted>"))+
+                    .finish()
+            }
+        }
+    };
+}
+pub(crate) use debug_redacting;
+
 /// A position on a medium, counted in bytes from the start.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -365,13 +395,6 @@ impl Format {
     }
 }
 
-/// The name a manifest records it under, as every `Display` of this vocabulary.
-impl fmt::Display for Format {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
-
 /// Stage of a scan, the cheapest and most trusted first. That of a finding
 /// tells how much work stood behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -394,12 +417,6 @@ pub enum Stage {
     /// manifest. It recovers nothing, but on a whole disk it takes minutes, and
     /// a run that is silent for minutes looks like one that has stopped.
     Manifest,
-}
-
-impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
 }
 
 /// Evidence tier of an artifact, the weakest first.
@@ -435,11 +452,7 @@ pub enum Confidence {
     FsMetadata,
 }
 
-impl fmt::Display for Confidence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
+display_as_serialized!(Format, Stage, Confidence);
 
 /// Times recovered from a filesystem's metadata.
 ///
@@ -595,18 +608,18 @@ impl<'de> Deserialize<'de> for Digest {
     }
 }
 
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Digest({self})")
+    }
+}
+
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for byte in self.0 {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
-    }
-}
-
-impl fmt::Debug for Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Digest({self})")
     }
 }
 
@@ -632,33 +645,13 @@ pub struct Capture {
     pub pixels: Option<(u32, u32)>,
 }
 
+debug_redacting!(Capture { pixels } hides { make, model, taken, modified });
+
 impl Capture {
     /// Whether anything at all was recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
-    }
-}
-
-/// Tells which fields were recorded, never what they say: a camera and a date
-/// describe a person, and belong in no log and no panic message
-/// (`A-NO-CONTENT-IN-LOGS`).
-impl fmt::Debug for Capture {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = |value: &Option<String>| {
-            if value.is_some() {
-                "<recorded>"
-            } else {
-                "<absent>"
-            }
-        };
-        f.debug_struct("Capture")
-            .field("make", &held(&self.make))
-            .field("model", &held(&self.model))
-            .field("taken", &held(&self.taken))
-            .field("modified", &held(&self.modified))
-            .field("pixels", &self.pixels)
-            .finish()
     }
 }
 
@@ -679,6 +672,8 @@ pub struct PixelImage {
     height: u32,
     pixels: Box<[u8]>,
 }
+
+debug_redacting!(PixelImage { width, height } hides { pixels });
 
 impl PixelImage {
     /// Bytes per pixel: red, green, blue, alpha.
@@ -751,16 +746,6 @@ impl PixelImage {
     }
 }
 
-impl fmt::Debug for PixelImage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PixelImage")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("pixels", &"<redacted>")
-            .finish()
-    }
-}
-
 /// How a photograph goes on behind some of it that is gone.
 ///
 /// The data there says of each block how much brighter it is than the one before,
@@ -783,7 +768,7 @@ pub struct Rest {
 /// It has nothing but what says how the data is read, and is made for this data: the size
 /// is that of the picture, and the steps between two levels can be others than where it
 /// comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Lent {
     /// All that stands in front of the data.
     pub header: Box<[u8]>,
@@ -791,6 +776,8 @@ pub struct Lent {
     /// header of its own. `None` for one that comes from no image there.
     pub by: Option<ByteOffset>,
 }
+
+debug_redacting!(Lent { by } hides { header });
 
 /// One image located by some stage: these extents, in this order, are an image
 /// of this format, with this much evidence behind it.
@@ -834,6 +821,11 @@ pub struct Finding {
     /// extents are of [`Finding::rests`].
     pub lent: Option<Lent>,
 }
+
+debug_redacting!(Finding {
+    format, stage, confidence, extents, declared_size, timestamps, source_object, parent,
+    may_go_on_at, rests, lent
+} hides { name, folder });
 
 impl Finding {
     /// A finding of which nothing is known but its bytes.
@@ -934,26 +926,6 @@ impl Finding {
     }
 }
 
-impl fmt::Debug for Finding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Finding")
-            .field("format", &self.format)
-            .field("stage", &self.stage)
-            .field("confidence", &self.confidence)
-            .field("extents", &self.extents)
-            .field("declared_size", &self.declared_size)
-            .field("timestamps", &self.timestamps)
-            .field("name", &self.name.as_ref().map(|_| "<redacted>"))
-            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
-            .field("source_object", &self.source_object)
-            .field("parent", &self.parent)
-            .field("may_go_on_at", &self.may_go_on_at)
-            .field("rests", &self.rests)
-            .field("lent", &self.lent.as_ref().map(|lent| lent.by))
-            .finish()
-    }
-}
-
 /// A picture or a film that was on the medium and that nothing brought back under
 /// its name.
 ///
@@ -980,17 +952,7 @@ pub struct LostFile {
     pub source_object: Option<u64>,
 }
 
-impl fmt::Debug for LostFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LostFile")
-            .field("name", &"<redacted>")
-            .field("folder", &self.folder.as_ref().map(|_| "<redacted>"))
-            .field("size", &self.size)
-            .field("timestamps", &self.timestamps)
-            .field("source_object", &self.source_object)
-            .finish()
-    }
-}
+debug_redacting!(LostFile { size, timestamps, source_object } hides { name, folder });
 
 /// Whether a picture of `pixels` is at least `floor` on its long side. One of
 /// unknown size is not known to be small and clears every floor.
