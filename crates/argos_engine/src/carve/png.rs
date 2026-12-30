@@ -28,10 +28,14 @@ const MAX_DIMENSION: u32 = 1_000_000;
 
 /// Most `IDAT` output inflated, more than any photograph decompresses to. It
 /// bounds the time a crafted stream can take.
-const MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Bytes of a chunk taken per step: one refill of the reader.
 const STEP_BYTES: usize = 64 * 1024;
+
+const IHDR: [u8; 4] = *b"IHDR";
+const IDAT: [u8; 4] = *b"IDAT";
+const IEND: [u8; 4] = *b"IEND";
 
 /// Validates the PNG at `start`, reading at most `limit - start` bytes.
 ///
@@ -47,45 +51,30 @@ pub fn validate<R: Read + Seek>(
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<Verdict, MediumError> {
-    let Scratch {
-        read_buffer: stream,
-        payload: seg,
-        inflated: inflate_out,
-    } = scratch;
-    let mut bytes = ByteReader::new(src, start.get(), limit, stream);
-
+    let mut bytes = ByteReader::new(src, start.get(), limit, &mut scratch.read_buffer);
     if bytes.read_array()? != Some(PNG_SIGNATURE) {
         return Ok(Verdict::NotAnImage);
     }
     let Some(ihdr) = read_ihdr(&mut bytes)? else {
         return Ok(Verdict::NotAnImage);
     };
-    // Twice the size without interlacing covers the filter bytes that Adam7
-    // adds.
-    let Some(inflate_cap) = ihdr
-        .decompressed_bytes()
-        .and_then(|raw| raw.checked_mul(2))
-        .map(|cap| cap.min(MAX_DECOMPRESSED_BYTES))
-    else {
-        return Ok(Verdict::NotAnImage);
-    };
-
-    Ok(
-        match walk_chunks(&mut bytes, seg, inflate_out, inflate_cap)? {
-            Ok(end) => Verdict::Whole(end - start.get()),
-            // It counts bytes and not units of the picture, so nothing is said
-            // about how much of that there is.
-            Err(open) => Verdict::Broken(BrokenImage {
-                start,
-                break_at: ByteOffset::new(open.end),
-                decoded_end: ByteOffset::new(open.start),
-                format: Format::Png,
-                declared_size: Some((ihdr.width, ihdr.height)),
-                decoded_units: 0,
-                required_units: 0,
-            }),
-        },
-    )
+    let mut inflater = Inflater::new(&mut scratch.inflated, ihdr.max_inflated_bytes());
+    let broken_chunk = find_broken_chunk(&mut bytes, &mut scratch.payload, &mut inflater)?;
+    let end = bytes.position();
+    Ok(match broken_chunk {
+        None => Verdict::Whole(end - start.get()),
+        // It counts bytes and not units of the picture, so nothing is said
+        // about how much of that there is.
+        Some(chunk_start) => Verdict::Broken(BrokenImage {
+            start,
+            break_at: ByteOffset::new(end),
+            decoded_end: ByteOffset::new(chunk_start),
+            format: Format::Png,
+            declared_size: Some((ihdr.width, ihdr.height)),
+            decoded_units: 0,
+            required_units: 0,
+        }),
+    })
 }
 
 /// Furthest that the next piece of a PNG is looked for from the one before.
@@ -154,80 +143,52 @@ pub struct Attempt {
     pub cost: Cost,
 }
 
-/// Puts `broken`, a PNG, together, in however many pieces it is.
+/// The search for the pieces of a PNG.
 ///
 /// The checksum of the chunk that goes across a join covers both sides of it.
 /// So the first distance at which that chunk is whole is the right one, and no
 /// step is reconsidered. A piece inside one chunk joins nothing, and an image
 /// with such a piece is not found.
-///
-/// The bytes in `spoken_for` are those of other recoveries. Offered again, one
-/// file could be reported twice, under two hashes that nothing can merge
-/// (`A-PROVENANCE`).
-///
-/// `cancelled` is asked every so often, and a search it ends finds nothing.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub fn follow_chunks<R: Read + Seek>(
-    src: &mut R,
-    broken: BrokenImage,
-    spoken_for: &Spans,
-    medium_len: u64,
-    limits: SearchLimits,
-    scratch: &mut Scratch,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Attempt, MediumError> {
-    let mut search = PieceSearch {
-        src,
-        scratch,
-        taken: spoken_for,
-        medium_len,
-        limits,
-        must_stop: cancelled,
-        cost: Cost::default(),
-    };
-    let reassembly = search.find_pieces(broken.start.get())?;
-    Ok(Attempt {
-        reassembly,
-        cost: search.cost,
-    })
+#[derive(Debug)]
+pub struct PieceSearch<'a, R, F> {
+    pub src: &'a mut R,
+    pub medium_len: u64,
+    /// The bytes of other recoveries. Offered again, one file could be reported
+    /// twice, under two hashes that nothing can merge.
+    pub taken: &'a Spans,
+    pub limits: SearchLimits,
+    /// Asked every so often, and a search it ends finds nothing.
+    pub must_stop: F,
+    pub scratch: &'a mut Scratch,
 }
 
-/// The search for the pieces of one PNG, as it stands.
-struct PieceSearch<'a, R> {
-    src: &'a mut R,
-    scratch: &'a mut Scratch,
-    taken: &'a Spans,
-    medium_len: u64,
-    limits: SearchLimits,
-    must_stop: &'a dyn Fn() -> bool,
-    cost: Cost,
-}
-
-impl<R: Read + Seek> PieceSearch<'_, R> {
-    /// Whether the search has to end: it looked at every place it may, or was
-    /// told to stop.
-    fn is_over(&self) -> bool {
-        let is_asked = self
-            .cost
-            .hypotheses
-            .is_multiple_of(HYPOTHESES_PER_STOP_CHECK);
-        self.cost.hypotheses >= self.limits.max_hypotheses || is_asked && (self.must_stop)()
+impl<R: Read + Seek, F: Fn() -> bool> PieceSearch<'_, R, F> {
+    /// Puts `broken`, a PNG, together, in however many pieces it is.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `src` cannot be read.
+    pub fn run(mut self, broken: BrokenImage) -> Result<Attempt, MediumError> {
+        let mut cost = Cost::default();
+        let reassembly = self.find_pieces(broken.start.get(), &mut cost)?;
+        Ok(Attempt { reassembly, cost })
     }
 
     /// The image whose first piece is at `start`.
-    fn find_pieces(&mut self, mut start: u64) -> Result<Option<Reassembly>, MediumError> {
+    fn find_pieces(
+        &mut self,
+        mut start: u64,
+        cost: &mut Cost,
+    ) -> Result<Option<Reassembly>, MediumError> {
         let mut path: Vec<ByteRange> = Vec::new();
         while path.len() < self.limits.max_fragments {
             // Everything that the last piece may run to.
-            let rest = self.medium_len.saturating_sub(start);
-            let rest = rest.min(MAX_IMAGE_BYTES);
+            let rest = self.medium_len.saturating_sub(start).min(MAX_IMAGE_BYTES);
+            let before = total_len(&path);
             path.push(ByteRange::new(ByteOffset::new(start), rest));
             let mut stream = ExtentReader::new(self.src, &path);
-            let (from, to) = (ByteOffset::new(0), stream.len());
-            let broken = match validate(&mut stream, from, to, self.scratch)? {
+            let end = stream.len();
+            let broken = match validate(&mut stream, ByteOffset::new(0), end, self.scratch)? {
                 Verdict::Whole(length) => {
                     let extents = truncate_extents(&path, length);
                     let is_file = extents.len() == path.len() && are_disjoint(&extents);
@@ -236,65 +197,72 @@ impl<R: Read + Seek> PieceSearch<'_, R> {
                 Verdict::Broken(broken) => broken,
                 Verdict::NotAnImage => break,
             };
-            self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-            let read = broken.break_at.get();
-            self.cost.path_bytes = self.cost.path_bytes.saturating_add(read);
+            cost.add_path_decode(broken.break_at.get());
 
             // From places in the file to places on the medium. A chunk whose
             // checksum holds can still break off before the join it proved.
-            path.pop();
-            let before = total_len(&path);
             let on_medium =
                 |at: ByteOffset| Some(start.saturating_add(at.get().checked_sub(before)?));
-            let open = on_medium(broken.decoded_end).zip(on_medium(broken.break_at));
-            let Some((open, stopped)) = open else { break };
-            let Some((end, next)) = self.next_piece(start, open..stopped)? else {
+            let (Some(chunk_start), Some(stopped_at)) =
+                (on_medium(broken.decoded_end), on_medium(broken.break_at))
+            else {
                 break;
             };
-            path.push(ByteRange::new(ByteOffset::new(start), end - start));
+            let Some((end, next)) = self.next_piece(start, chunk_start..stopped_at, cost)? else {
+                break;
+            };
+            path.pop();
+            path.push(ByteRange::from(start..end));
             start = next;
         }
         Ok(None)
     }
 
     /// Where the piece at `start` ends and where the file goes on, when the
-    /// piece ends inside the chunk that is `open`.
+    /// piece ends inside `chunk`, which is read up to its end.
     fn next_piece(
         &mut self,
         start: u64,
-        open: Range<u64>,
+        chunk: Range<u64>,
+        cost: &mut Cost,
     ) -> Result<Option<(u64, u64)>, MediumError> {
-        let grid = self.limits.grid;
-        let first = grid.ceil(open.start.max(start.saturating_add(1)));
-        let ends = successors(Some(first), |end| end.checked_add(grid.cluster_bytes()));
-        let ends = ends.take_while(|end| *end <= open.end);
-        let Some(chunk) = SplitChunk::read(self.src, open.start, ends, self.scratch)? else {
+        let cluster = self.limits.grid.cluster_bytes();
+        let first_end = chunk.start.max(start.saturating_add(1));
+        let ends = successors(Some(self.limits.grid.ceil(first_end)), |end| {
+            end.checked_add(cluster)
+        })
+        .take_while(|end| *end <= chunk.end);
+        let Some(chunk) = SplitChunk::read(self.src, chunk.start, ends, self.scratch)? else {
             return Ok(None);
         };
         // The nearest first, and those ahead before those behind.
-        let furthest = i64::try_from(MAX_GAP_BYTES).unwrap_or(i64::MAX);
-        let step = i64::try_from(grid.cluster_bytes()).unwrap_or(i64::MAX);
-        let ahead = successors(Some(step), |distance| distance.checked_add(step))
-            .take_while(|distance| *distance <= furthest);
-        let reach = self.limits.search_start..self.medium_len;
-        for distance in ahead.clone().chain(ahead.map(|distance| -distance)) {
-            if self.is_over() {
+        let gaps = (1..=MAX_GAP_BYTES / cluster).map(|count| (count * cluster).cast_signed());
+        let area = self.limits.search_start..self.medium_len;
+        for distance in gaps.clone().chain(gaps.map(|gap| -gap)) {
+            if self.is_over(cost) {
                 break;
             }
-            self.cost.hypotheses += 1;
-            if !chunk.may_continue_at(self.src, distance, &reach, self.scratch)? {
+            cost.hypotheses += 1;
+            if !chunk.may_continue_at(self.src, distance, &area, self.scratch)? {
                 continue;
             }
-            self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(chunk.max_rest_bytes());
-            let end = chunk.find_split(self.src, distance, &reach, self.scratch)?;
-            let next = end.and_then(|end| end.checked_add_signed(distance));
-            if let Some((end, next)) = end.zip(next)
+            cost.add_probe_bytes(chunk.max_rest_bytes());
+            let end = chunk.find_split(self.src, distance, &area, self.scratch)?;
+            if let Some(end) = end
+                && let Some(next) = end.checked_add_signed(distance)
                 && !self.taken.contains(next)
             {
                 return Ok(Some((end, next)));
             }
         }
         Ok(None)
+    }
+
+    /// Whether the search has to end: it looked at every place it may, or was
+    /// told to stop.
+    fn is_over(&self, cost: &Cost) -> bool {
+        cost.hypotheses >= self.limits.max_hypotheses
+            || cost.hypotheses.is_multiple_of(HYPOTHESES_PER_STOP_CHECK) && (self.must_stop)()
     }
 }
 
@@ -312,17 +280,13 @@ fn are_disjoint(extents: &[ByteRange]) -> bool {
 /// Cuts an extent list down to `length` bytes, where the decoder found the end
 /// of the image. The manifest must not claim bytes the file does not contain.
 fn truncate_extents(extents: &[ByteRange], length: u64) -> Vec<ByteRange> {
-    let mut kept = Vec::with_capacity(extents.len());
     let mut remaining = length;
-    for extent in extents {
-        if remaining == 0 {
-            break;
-        }
-        let take = extent.len.min(remaining);
-        kept.push(ByteRange::new(extent.start, take));
-        remaining -= take;
-    }
-    kept
+    let kept = extents.iter().map_while(|extent| {
+        let len = extent.len.min(remaining);
+        remaining -= len;
+        (len > 0).then_some(ByteRange::new(extent.start, len))
+    });
+    kept.collect()
 }
 
 /// The chunk in which a piece of the file ends.
@@ -485,73 +449,62 @@ fn checksum_up_to<R: Read + Seek>(
     }
 }
 
-/// Walks the chunk sequence after `IHDR` up to a validated `IEND`, and returns
-/// where that ends. The error is where in the first chunk that is not whole the
-/// image can break off: from its beginning to where the walk stopped.
-fn walk_chunks<R: Read + Seek>(
+/// Goes through the chunks after `IHDR` up to a whole `IEND`, and returns where
+/// the first begins that is not whole. `bytes` then stands where that shows.
+fn find_broken_chunk<R: Read + Seek>(
     bytes: &mut ByteReader<'_, R>,
-    seg: &mut Vec<u8>,
-    inflate_out: &mut Vec<u8>,
-    inflate_cap: u64,
-) -> Result<Result<u64, Range<u64>>, MediumError> {
-    let mut inflater = InflateState::new_boxed(DataFormat::Zlib);
-    inflate_out.resize(STEP_BYTES, 0);
-    let mut total_out = 0_u64;
-    let mut stream_ended = false;
-    let mut idat_seen = false;
-    let mut idat_closed = false;
-
+    payload: &mut Vec<u8>,
+    inflater: &mut Inflater<'_>,
+) -> Result<Option<u64>, MediumError> {
+    let mut last_idat_end = None;
     loop {
         let start = bytes.position();
         let Some(chunk) = read_chunk_header(bytes)? else {
-            return Ok(Err(start..bytes.position()));
+            return Ok(Some(start));
         };
-        let is_idat = &chunk.kind == b"IDAT";
         // IDAT chunks must be consecutive. Source: ISO 15948 §5.6.
-        if is_idat && idat_closed {
-            return Ok(Err(start..bytes.position()));
+        if chunk.kind == IDAT && last_idat_end.is_some_and(|end| end != start) {
+            return Ok(Some(start));
         }
-        if !is_idat && idat_seen {
-            idat_closed = true;
+        if !read_chunk_data(bytes, &chunk, payload, inflater)? {
+            return Ok(Some(start));
         }
-        idat_seen |= is_idat;
-
-        let mut crc = crc32fast::Hasher::new();
-        crc.update(&chunk.kind);
-        let mut remaining = chunk.length as usize;
-        while remaining > 0 {
-            let take = remaining.min(STEP_BYTES);
-            seg.clear();
-            let at = bytes.position();
-            if !bytes.read_into(seg, take)? {
-                return Ok(Err(start..bytes.position()));
-            }
-            crc.update(seg);
-            if is_idat
-                && let Err(consumed) = feed_inflater(
-                    &mut inflater,
-                    seg,
-                    inflate_out,
-                    &mut total_out,
-                    &mut stream_ended,
-                    inflate_cap,
-                )
-            {
-                return Ok(Err(start..at + consumed as u64));
-            }
-            remaining -= take;
-        }
-        if !check_crc(bytes, crc)? {
-            return Ok(Err(start..bytes.position()));
-        }
-
-        if &chunk.kind == b"IEND" {
-            if !idat_seen || !stream_ended {
-                return Ok(Err(start..bytes.position()));
-            }
-            return Ok(Ok(bytes.position()));
+        match chunk.kind {
+            IDAT => last_idat_end = Some(bytes.position()),
+            IEND => return Ok((!inflater.is_finished).then_some(start)),
+            _ => {}
         }
     }
+}
+
+/// Reads the data of `chunk` and its checksum, and inflates that of an `IDAT`.
+/// `false` when it is not whole, and `bytes` then stands where that shows.
+fn read_chunk_data<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+    chunk: &ChunkHeader,
+    payload: &mut Vec<u8>,
+    inflater: &mut Inflater<'_>,
+) -> Result<bool, MediumError> {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&chunk.kind);
+    let mut remaining = chunk.length as usize;
+    while remaining > 0 {
+        let start = bytes.position();
+        let take = remaining.min(STEP_BYTES);
+        payload.clear();
+        if !bytes.read_into(payload, take)? {
+            return Ok(false);
+        }
+        crc.update(payload);
+        if chunk.kind == IDAT
+            && let Err(consumed) = inflater.feed(payload)
+        {
+            bytes.move_to(start + consumed as u64);
+            return Ok(false);
+        }
+        remaining -= take;
+    }
+    check_crc(bytes, crc)
 }
 
 /// A chunk's length and type, as read from the stream.
@@ -570,43 +523,58 @@ fn read_chunk_header<R: Read + Seek>(
     let length = u32::from_be_bytes(length);
     let is_legal = length <= MAX_CHUNK_BYTES
         && kind.iter().all(u8::is_ascii_alphabetic)
-        && (&kind != b"IEND" || length == 0);
+        && (kind != IEND || length == 0);
     Ok(is_legal.then_some(ChunkHeader { length, kind }))
 }
 
-/// Inflates one piece of `IDAT` data and drops the output. On failure returns
-/// the offset within the piece where it stopped.
-fn feed_inflater(
-    inflater: &mut InflateState,
-    mut input: &[u8],
-    out: &mut [u8],
-    total_out: &mut u64,
-    stream_ended: &mut bool,
-    cap: u64,
-) -> Result<(), usize> {
-    let mut consumed_total = 0_usize;
-    while !*stream_ended {
-        let result = inflate(inflater, input, out, MZFlush::None);
-        // One that fails has consumed up to where it noticed.
-        consumed_total += result.bytes_consumed;
-        input = &input[result.bytes_consumed..];
-        *total_out += result.bytes_written as u64;
-        if *total_out > cap {
-            return Err(consumed_total);
-        }
-        match result.status {
-            Ok(MZStatus::StreamEnd) => *stream_ended = true,
-            // With the whole piece taken in there can be more to come out.
-            Ok(_) if result.bytes_consumed + result.bytes_written > 0 => {}
-            Ok(_) | Err(MZError::Buf) if input.is_empty() => return Ok(()),
-            Ok(_) | Err(_) => return Err(consumed_total),
+/// Inflates the data of the `IDAT` chunks, one after the other, and drops the
+/// output.
+struct Inflater<'a> {
+    state: Box<InflateState>,
+    output: &'a mut Vec<u8>,
+    max_output_bytes: u64,
+    output_bytes: u64,
+    is_finished: bool,
+}
+
+impl<'a> Inflater<'a> {
+    fn new(output: &'a mut Vec<u8>, max_output_bytes: u64) -> Self {
+        output.resize(STEP_BYTES, 0);
+        Self {
+            state: InflateState::new_boxed(DataFormat::Zlib),
+            output,
+            max_output_bytes,
+            output_bytes: 0,
+            is_finished: false,
         }
     }
-    // Nothing follows the stream inside its chunks.
-    if input.is_empty() {
-        Ok(())
-    } else {
-        Err(consumed_total)
+
+    /// Takes the next `data`. The error is how much of it was good.
+    fn feed(&mut self, data: &[u8]) -> Result<(), usize> {
+        let mut consumed = 0;
+        while !self.is_finished {
+            let input = &data[consumed..];
+            let step = inflate(&mut self.state, input, self.output, MZFlush::None);
+            // One that fails has consumed up to where it noticed.
+            consumed += step.bytes_consumed;
+            self.output_bytes += step.bytes_written as u64;
+            if self.output_bytes > self.max_output_bytes {
+                return Err(consumed);
+            }
+            match step.status {
+                Ok(MZStatus::StreamEnd) => self.is_finished = true,
+                // With all of it taken in there can be more to come out.
+                Ok(_) if step.bytes_consumed + step.bytes_written > 0 => {}
+                Ok(_) | Err(MZError::Buf) if consumed == data.len() => return Ok(()),
+                Ok(_) | Err(_) => return Err(consumed),
+            }
+        }
+        // Nothing follows the stream inside its chunks.
+        if consumed == data.len() {
+            Ok(())
+        } else {
+            Err(consumed)
+        }
     }
 }
 
@@ -614,10 +582,13 @@ fn feed_inflater(
 /// anything else, declares an image the format does not allow, or does not
 /// match its CRC.
 fn read_ihdr<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<Option<Ihdr>, MediumError> {
-    match read_chunk_header(bytes)? {
-        Some(ChunkHeader { length, kind }) if &kind == b"IHDR" && length == IHDR_BYTES => {}
-        _ => return Ok(None),
-    }
+    let Some(ChunkHeader {
+        kind: IHDR,
+        length: IHDR_BYTES,
+    }) = read_chunk_header(bytes)?
+    else {
+        return Ok(None);
+    };
     let Some(payload) = bytes.read_array()? else {
         return Ok(None);
     };
@@ -625,7 +596,7 @@ fn read_ihdr<R: Read + Seek>(bytes: &mut ByteReader<'_, R>) -> Result<Option<Ihd
         return Ok(None);
     };
     let mut crc = crc32fast::Hasher::new();
-    crc.update(b"IHDR");
+    crc.update(&IHDR);
     crc.update(&payload);
     Ok(check_crc(bytes, crc)?.then_some(ihdr))
 }
@@ -652,21 +623,8 @@ struct Ihdr {
 
 impl Ihdr {
     fn parse(payload: [u8; IHDR_BYTES as usize]) -> Option<Self> {
-        let [
-            w0,
-            w1,
-            w2,
-            w3,
-            h0,
-            h1,
-            h2,
-            h3,
-            bit_depth,
-            color_type,
-            compression,
-            filter,
-            interlace,
-        ] = payload;
+        let [w0, w1, w2, w3, h0, h1, h2, h3, rest @ ..] = payload;
+        let [bit_depth, color_type, compression, filter, interlace] = rest;
         let width = u32::from_be_bytes([w0, w1, w2, w3]);
         let height = u32::from_be_bytes([h0, h1, h2, h3]);
 
@@ -701,13 +659,12 @@ impl Ihdr {
         }
     }
 
-    /// Size of the image decompressed: per row, one filter byte and the bits of
-    /// the pixels rounded up to bytes.
-    fn decompressed_bytes(&self) -> Option<u64> {
-        let row_bits = u64::from(self.width)
-            .checked_mul(self.channels())?
-            .checked_mul(u64::from(self.bit_depth))?;
-        let row_bytes = row_bits.div_ceil(8).checked_add(1)?;
-        u64::from(self.height).checked_mul(row_bytes)
+    /// Most bytes that its data is inflated to. Per row there is one filter byte,
+    /// and the bits of the pixels rounded up to bytes. Twice that covers the filter
+    /// bytes that Adam7 adds.
+    fn max_inflated_bytes(&self) -> u64 {
+        let row_bits = u64::from(self.width) * self.channels() * u64::from(self.bit_depth);
+        let image_bytes = u64::from(self.height) * (row_bits.div_ceil(8) + 1);
+        (2 * image_bytes).min(MAX_INFLATED_BYTES)
     }
 }

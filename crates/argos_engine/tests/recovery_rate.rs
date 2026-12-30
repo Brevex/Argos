@@ -378,7 +378,7 @@ fn recovery_rates_per_fragmentation_pattern() {
 
 /// PNGs, which are followed from chunk to chunk within a stretch of the medium.
 mod chunks {
-    use argos_engine::carve::png::{self, Attempt, SearchLimits, follow_chunks};
+    use argos_engine::carve::png::{self, Attempt, PieceSearch, SearchLimits};
     use argos_engine::carve::{BrokenImage, Scratch, Verdict};
     use argos_engine::fixture::images::{Planted, photo_png, planted};
 
@@ -398,7 +398,15 @@ mod chunks {
             Ok(Verdict::Broken(broken)) => broken,
             verdict => panic!("no image in pieces: {verdict:?}"),
         };
-        follow_chunks(src, broken, claimed, end, limits, scratch, &|| false).expect(MEMORY)
+        let search = PieceSearch {
+            src,
+            medium_len: end,
+            taken: claimed,
+            limits,
+            must_stop: || false,
+            scratch,
+        };
+        search.run(broken).expect(MEMORY)
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! This decides which images are searched for, spends the time of the stage, and
 //! says what is left of those that stay incomplete. The search is two. A
 //! photograph is put together by what its picture shows ([`photographs`]), and a
-//! PNG by the checksums of its chunks ([`follow_chunks`]).
+//! PNG by the checksums of its chunks ([`PieceSearch`]).
 //!
 //! The latter tries thousands of places for each image, and reads a few dozen
 //! bytes at each. On a spinning disk the seeks would cost a thousand times more
@@ -23,7 +23,7 @@ use crossbeam_channel::RecvTimeoutError;
 use super::inventory::Inventory;
 use super::photographs::{self, MIN_PART, Outcome, Setting, range_of};
 use super::{Counter, Run, SECTOR, answers, read_exact_at};
-use crate::carve::png::{MAX_GAP_BYTES, SearchLimits, follow_chunks};
+use crate::carve::png::{MAX_GAP_BYTES, PieceSearch, SearchLimits};
 use crate::carve::{BlockMap, BrokenImage, ClusterGrid, ClusterGrids, Scratch};
 use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
 use crate::fs::Volume;
@@ -369,10 +369,17 @@ fn follow<V: Read + Seek + Send>(
                 grid: allocation_grid(setting.volumes, broken.start),
                 ..SearchLimits::default()
             };
-            let (view, stop) = (&mut region.view(), || counter.must_stop());
+            let search = PieceSearch {
+                src: &mut region.view(),
+                medium_len: end,
+                taken,
+                limits,
+                must_stop: || counter.must_stop(),
+                scratch,
+            };
             // A first piece that runs out of the region is not all there to
             // decode.
-            follow_chunks(view, broken, taken, end, limits, scratch, &stop).unwrap_or_default()
+            search.run(broken).unwrap_or_default()
         };
         let broken = &broken[plan.headers.clone()];
         let found = answers(broken, &mut workers, counter, |scratch, broken| {

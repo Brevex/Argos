@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use argos_engine::carve::compose::compose;
 use argos_engine::carve::graft::{self, Lender};
 use argos_engine::carve::join::{self, Ground, Photograph};
-use argos_engine::carve::png::{self, SearchLimits};
+use argos_engine::carve::png::{self, PieceSearch, SearchLimits};
 use argos_engine::carve::rebuild::{self, Rebuilt};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
@@ -906,10 +906,15 @@ fn read_fragments(medium: &[u8]) {
         });
     }
     for header in &broken {
-        let src = &mut Metered::new(medium);
-        let nobody = Spans::default();
-        let found = png::follow_chunks(src, *header, &nobody, len, limits, scratch, &|| false);
-        let Ok(found) = found else {
+        let search = PieceSearch {
+            src: &mut Metered::new(medium),
+            medium_len: len,
+            taken: &Spans::default(),
+            limits,
+            must_stop: || false,
+            scratch,
+        };
+        let Ok(found) = search.run(*header) else {
             assert!(header.break_at.get() > len, "{header:?} is on the medium");
             continue;
         };

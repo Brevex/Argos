@@ -10,7 +10,7 @@ use std::num::NonZero;
 use argos_engine::carve::decode::decode_rgba;
 use argos_engine::carve::entropy::{self, Header};
 use argos_engine::carve::join::{self, Ground, Path, Photograph};
-use argos_engine::carve::png::{Attempt, SearchLimits};
+use argos_engine::carve::png::{Attempt, PieceSearch, SearchLimits};
 use argos_engine::carve::strands::Strands;
 use argos_engine::carve::{
     self, BLOCK_BYTES as BLOCK, BrokenImage, ClusterGrid, Cost, Scratch, Verdict,
@@ -143,10 +143,15 @@ fn walk_until(
     stop: &dyn Fn() -> bool,
 ) -> Attempt {
     let broken = break_of(&layout.disk, layout.extents[0].start);
-    let claimed = claimed.iter().copied().collect();
-    let (src, end) = (&mut layout.source(), layout.disk.len() as u64);
-    let scratch = &mut Scratch::new();
-    carve::png::follow_chunks(src, broken, &claimed, end, limits, scratch, stop).expect(MEMORY)
+    let search = PieceSearch {
+        src: &mut layout.source(),
+        medium_len: layout.disk.len() as u64,
+        taken: &claimed.iter().copied().collect(),
+        limits,
+        must_stop: stop,
+        scratch: &mut Scratch::new(),
+    };
+    search.run(broken).expect(MEMORY)
 }
 
 /// Puts the photograph together that begins at `header`, from all of a medium of
