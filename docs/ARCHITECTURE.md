@@ -147,6 +147,7 @@ The offsets in the readers are those of these documents.
 | MBR and GPT | UEFI specification, chapter 5. No standard describes logical partitions: they are read as Linux does, in `block/partitions/msdos.c` |
 | FAT12, FAT16, FAT32 | Microsoft, FAT32 File System Specification 1.03 |
 | exFAT | Microsoft, exFAT file system specification |
+| NTFS | libntfs of ntfs-3g, `include/ntfs-3g/layout.h`. Microsoft, `USN_RECORD_V2`, for the change journal |
 
 ## What keeps the rules true
 
@@ -219,6 +220,10 @@ ext4 volume that was there before, so its pictures come back without one. So do
 those of an earlier volume when nothing is left that says where it began. Of NTFS,
 FAT and exFAT a few pictures that are whole say it, when their records or their
 folders are left. Of btrfs only a block of the two trees that map it does.
+
+A compressed file of NTFS comes back up to where the compression begins. One in
+some thousands of pieces comes back with the first of them, because the list of
+the others lies outside of its record.
 
 A picture comes back with the path of its folder, as far up as the file system
 says it. A file that was deleted from ext4 has none, because the journal keeps
