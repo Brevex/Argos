@@ -1,11 +1,4 @@
 <script lang="ts">
-  /**
-   * What the next scan is asked for, and how the window looks.
-   *
-   * A switch chooses what to ask the engine. What a stage does is the engine's,
-   * and so is refusing what it cannot run (`A-SHELL-NO-DOMAIN`). Anything that
-   * runs at once belongs beside what it acts on, and not here.
-   */
   import type { Snippet } from 'svelte';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
@@ -37,10 +30,8 @@
 
   let openSection = $state<Section>('recovery');
 
-  /** A run under way was asked for already. These are for the next one. */
   const isLocked = $derived(session.isRunning);
 
-  /** Why the photograph could not be chosen. */
   let problem = $state('');
 
   const themes = loadAllThemes();
@@ -84,7 +75,6 @@
   </li>
 {/snippet}
 
-<!-- A number inside the sentence that it completes. -->
 {#snippet limit(
   field: 'minLongSide' | 'jobs' | 'reassemblyBudget',
   before: string,
@@ -148,7 +138,6 @@
 
       <ul>
         {#if openSection === 'recovery'}
-          <!-- In the order a scan runs them. -->
           {@render option(
             'filesystem',
             'Filesystem records',
@@ -239,8 +228,6 @@
 </Dialog>
 
 <style>
-  /* One height for every section, so that choosing another does not resize the
-     window under the pointer. */
   .columns {
     display: flex;
     gap: var(--space-6);
@@ -279,7 +266,6 @@
     border-color: var(--row-hover-border);
   }
 
-  /* A chosen row of a list, the way the drive table draws one. */
   nav button[aria-current],
   .theme.selected {
     color: var(--row-selected-text);
@@ -305,8 +291,6 @@
   .panel {
     flex: 1;
     min-width: 0;
-    /* Room for the focus ring at the edge, and for a scrollbar beside the
-       words and not on them. */
     padding: 2px var(--space-3) 2px 2px;
     overflow-y: auto;
   }
@@ -367,7 +351,6 @@
     color: var(--text-dim);
   }
 
-  /* Under the words of the option it bounds: past the checkbox and its gap. */
   .nested {
     margin: var(--space-3) 0 0 calc(2.2rem + var(--space-4));
   }
@@ -395,8 +378,6 @@
     margin-top: var(--space-3);
   }
 
-  /* Cut at the front: the end of a path is what tells two photographs apart.
-     The `bdi` keeps its slashes where they were. */
   .chosen {
     min-width: 0;
     overflow: hidden;

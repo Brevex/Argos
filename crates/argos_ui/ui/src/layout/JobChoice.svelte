@@ -1,11 +1,4 @@
 <script lang="ts">
-  /**
-   * Which of the two jobs the button runs.
-   *
-   * A choice and not two screens: either job asks for a drive and for a
-   * destination, and only the words change. Both weigh the same, because
-   * neither is the advanced one.
-   */
   import type { Job } from '../lib/session.svelte';
   import Radio from './Radio.svelte';
 
@@ -64,9 +57,6 @@
     border-color: var(--inset-border-hover);
   }
 
-  /* An edge and a mark, and not the fill of a chosen row: the drive is the
-     choice that matters most here, and two fills would be two answers to
-     where to look. The edge is the one a field has while it is in use. */
   label.selected {
     border-color: var(--field-border-focus);
   }
@@ -83,7 +73,6 @@
     min-width: 0;
   }
 
-  /* On the first line of the words rather than between the two. */
   label > :global(input) {
     margin-top: 0.18rem;
   }

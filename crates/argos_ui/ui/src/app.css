@@ -1,24 +1,3 @@
-/*
- * The only stylesheet not scoped to a component, and the only place a theme's
- * tokens are consumed outside one.
- *
- * Every colour here is `var(--token)`. There is no literal colour in this file
- * and there must not be one: a hardcoded colour is a part of the interface a
- * theme cannot reach, which is the failure mode the theme contract exists to
- * prevent.
- */
-
-/*
- * Selawik, bundled.
- *
- * The Aero theme asks for Segoe UI, which exists on exactly one of the three
- * platforms this runs on. Selawik is metric-compatible with it and licensed
- * under the SIL Open Font License (the licence travels with the files, in
- * `fonts/LICENSE-Selawik.txt`), so a Linux or macOS window renders that theme
- * at the same widths a Windows one does instead of falling back to whatever
- * the system calls a sans-serif. Two weights: text, and the semibold the
- * title bar uses.
- */
 @font-face {
   font-family: Selawik;
   src: url('./fonts/selawk.woff2') format('woff2');
@@ -35,16 +14,6 @@
   font-display: block;
 }
 
-/*
- * IBM Plex Mono, bundled for the Retro theme.
- *
- * A terminal's letters from the company that made the terminal, drawn for
- * screens. The Medium cut, because a stroke one pixel wide does not survive
- * green on black at the size of this interface's body. No platform ships it,
- * and the monospace each one falls back to is a different one on every system.
- * This is the published file, unmodified; its licence is beside it, in
- * `fonts/LICENSE-IBMPlexMono.txt`.
- */
 @font-face {
   font-family: 'IBM Plex Mono';
   src: url('./fonts/IBMPlexMono-Medium.woff2') format('woff2');
@@ -66,22 +35,9 @@ body {
   overflow: hidden;
 }
 
-/*
- * The scale of the whole interface.
- *
- * Every length here is a `rem`, so a larger window shows the same picture
- * larger, up to the ceiling. It never goes the other way: 14px is the floor,
- * and on a small window the gaps and the rings give up room before a letter
- * does.
- */
 html {
   font-size: clamp(14px, min(1.9vw, 1.98vh), 17px);
 
-  /*
-   * The type scale, and the only sizes this interface uses. At the floor they
-   * are 11, 12, 14, 16, 22 and 27 pixels: far enough apart that two of them
-   * side by side always read as two levels. `sm` is the body.
-   */
   --type-xs: 0.786rem;
   --type-sm: 0.857rem;
   --type-md: 1rem;
@@ -89,7 +45,6 @@ html {
   --type-xl: 1.571rem;
   --type-2xl: 1.929rem;
 
-  /* The spacing scale: 2, 4, 8, 12, 16 and 20 pixels at the floor. */
   --space-1: 0.143rem;
   --space-2: 0.286rem;
   --space-3: 0.571rem;
@@ -97,25 +52,12 @@ html {
   --space-5: 1.143rem;
   --space-6: 1.429rem;
 
-  /*
-   * The two measures that give way first on a short window: the caption's
-   * height and the padding of the large controls. Steep, so they are at their
-   * full size a little above the smallest window and out of the way at it.
-   */
   --caption-height: clamp(2.3rem, 10vh - 31px, 2.9rem);
   --control-pad: clamp(0.5rem, 4vh - 17px, 0.857rem);
 
-  /* Prose stops here. Longer lines are read by returning to the wrong one. */
   --measure: 65ch;
 }
 
-/*
- * The page behind the window is nothing at all.
- *
- * The application draws its own frame, corner included, and the system draws
- * no decorations; a page with a background of its own would fill the corner
- * back in and square it off.
- */
 body {
   background: transparent;
   color: var(--text);
@@ -124,8 +66,6 @@ body {
   line-height: 1.5;
 }
 
-/* The browser gives a control its own face. Here a control is set in the same
-   type as the words around it. */
 button,
 input {
   font: inherit;
@@ -135,11 +75,6 @@ input {
   height: 100%;
 }
 
-/*
- * The keyboard's own mark, in whatever form the theme draws one: an outline, a
- * ring of shadow, or both. Never only a colour — the ring has to be visible on
- * a control whose colours have already changed for another reason.
- */
 :focus-visible {
   outline: var(--focus-outline);
   outline-offset: var(--focus-offset);
@@ -150,10 +85,6 @@ input {
   color: var(--accent-text);
 }
 
-/*
- * The scrollbar is a control like any other. Left to the browser it is the one
- * thing on screen still wearing the platform's clothes.
- */
 ::-webkit-scrollbar {
   width: 0.7rem;
   height: 0.7rem;
@@ -179,14 +110,6 @@ input {
   background: var(--scrollbar-track);
 }
 
-/*
- * Nothing here animates for a viewer who asked for that.
- *
- * The sweep along a progress arc is the only motion this application has that
- * carries meaning, and it says the run is alive — which the figures beside it
- * say as well. Everything else is a transition between two states that are
- * both legible standing still.
- */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

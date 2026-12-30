@@ -1,11 +1,4 @@
 <script lang="ts">
-  /**
-   * A whole number, with a stepper that the theme draws. The platform's own
-   * cannot be reached by any theme.
-   *
-   * An empty box is not zero. It leaves the number to the engine, whose own
-   * the box shows meanwhile.
-   */
   import { activeTheme } from '../themes/index.svelte';
 
   let {
@@ -17,25 +10,21 @@
     onChange,
   }: {
     value: number | null;
-    /** What the engine uses when the box is empty. */
     placeholder: string;
     min: number;
     disabled: boolean;
-    /** What a screen reader says: the words around the box are no label. */
     label: string;
     onChange: (value: number | null) => void;
   } = $props();
 
   let input: HTMLInputElement;
 
-  /** Takes a number that can be used, and shows what was taken. */
   function commit(entered: number): void {
     const next = Number.isFinite(entered) && entered >= min ? Math.floor(entered) : null;
     input.value = String(next ?? '');
     onChange(next);
   }
 
-  /** One step up or down, from the number the box shows. */
   function step(by: number): void {
     const current = value ?? Number(placeholder);
     commit(Math.max(min, (Number.isFinite(current) ? current : min) + by));
@@ -55,7 +44,6 @@
     value={value ?? ''}
     onchange={() => commit(input.valueAsNumber)}
   />
-  <!-- Out of the tab order: the box itself takes the arrow keys. -->
   <span class="steps">
     <button type="button" tabindex="-1" {disabled} aria-label="{label}, one more" onclick={() => step(1)}>
       <svg viewBox="0 0 8 6" aria-hidden="true">{@html activeTheme.icon('up')}</svg>
@@ -100,7 +88,6 @@
     border: 0;
     color: var(--text);
     font-variant-numeric: tabular-nums;
-    /* The platform's own arrows go, here and below. */
     appearance: textfield;
     -moz-appearance: textfield;
   }

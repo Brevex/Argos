@@ -1,34 +1,11 @@
 import type { ThemeModule } from './index.svelte';
 
-/**
- * Retro: a green phosphor terminal of the mainframe era.
- *
- * One colour, one typeface, square corners and hairline rules. There is no
- * gradient anywhere, nothing is translucent and nothing casts a shadow,
- * because a character display had no depth to represent.
- *
- * **Brightness** does the work that hue and elevation do elsewhere, in three
- * steps: what is read is bright, what can be operated has an edge of middle
- * green, and a line that only divides is barely lit. An edge as bright as the
- * words inside it would compete with them.
- *
- * **Inversion** is the one emphasis. A terminal could not shade a line to say
- * it was the current one, so it swapped the ink and the ground, and that is
- * what the chosen drive, the pointer and a press do here. A control that is on
- * is a lit cell inside brackets.
- *
- * Only the large figures and the progress arcs glow. Yellow and red appear
- * when a run is paused or has failed, and at no other time.
- */
 export default {
   id: 'retro',
   name: 'Retro',
   scheme: 'dark',
-  // Brackets, square and round: the marks a character display had for the two
-  // questions.
   controls: { checkbox: 'bracket', choice: 'bracket' },
   tokens: {
-    // frame
     '--backdrop': '#030b05',
     '--backdrop-glow': 'none',
 
@@ -48,9 +25,6 @@ export default {
     '--titlebar-text-weight': '400',
     '--titlebar-text-shadow': 'none',
 
-    // caption group
-    // Three bare glyphs on the character grid, each one cell wide, with no
-    // strip and no dividers — all a terminal would have drawn.
     '--winbtn-align': 'center',
     '--winbtn-offset-right': '0.75rem',
     '--winbtn-height': '1.7rem',
@@ -64,9 +38,7 @@ export default {
     '--winbtn-divider-light': 'transparent',
     '--winbtn-face': 'transparent',
     '--winbtn-text': '#6dff6d',
-    // Inversion, not a wash: ink and ground swap.
     '--winbtn-hover': '#6dff6d',
-    // No glow under the pointer: this caption is a change of fill, not of light.
     '--winbtn-hover-filter': 'none',
     '--winbtn-close-hover-filter': 'none',
     '--winbtn-hover-text': '#02150a',
@@ -77,14 +49,10 @@ export default {
     '--winbtn-close-hover-text': '#02150a',
     '--winbtn-close-active': '#ff8f8f',
     '--winbtn-stroke': '1.2',
-    // This theme's caption is the same whether the window has the focus or
-    // not: there is no face to give up and no red to withdraw.
     '--winbtn-face-off': 'transparent',
     '--winbtn-close-off': 'transparent',
     '--winbtn-divider-off': 'transparent',
 
-    // panes
-    // A pane is the same ground as the window with a rule drawn around it.
     '--pane': '#030b05',
     '--pane-border': '#1f5a2a',
     '--pane-shadow': 'none',
@@ -95,7 +63,6 @@ export default {
     '--dialog-blur': 'none',
     '--scrim': 'rgba(3, 11, 5, 0.8)',
 
-    // rows
     '--row-hover': '#0b2211',
     '--row-hover-border': 'transparent',
     '--row-selected': '#43cc43',
@@ -110,7 +77,6 @@ export default {
     '--choice-mark': '#6dff6d',
     '--choice-shadow': 'none',
 
-    // fields
     '--inset': '#020803',
     '--inset-border': '#1f5a2a',
     '--inset-border-hover': '#6dff6d',
@@ -125,9 +91,6 @@ export default {
     '--track-edge': '#1f5a2a',
     '--track-lit': '#1f5a2a',
 
-    // buttons
-    // Outlined, not filled: the border and the label carry it, the way a
-    // terminal drew a control it could not shade. Hover inverts.
     '--action': 'transparent',
     '--action-hover': '#6dff6d',
     '--action-active': '#a6ffa6',
@@ -156,27 +119,21 @@ export default {
     '--disabled-text': '#2f8a35',
     '--disabled-opacity': '1',
 
-    // A block cursor's worth of edge, in the one colour there is.
     '--focus-outline': '1px solid #a6ffa6',
     '--focus-offset': '1px',
 
-    // progress
     '--ring-highlight': '100%',
     '--ring-edge': '100%',
     '--ring-glow': '55%',
-    // Flat ends. A rounded cap is a shape a cell grid cannot produce.
     '--progress-running': '#68f068',
     '--progress-paused': '#c8d94a',
     '--progress-done': '#a6ffa6',
     '--progress-cancelled': '#309e30',
     '--progress-failed': '#ff5a5a',
-    // A phosphor display had no travelling gloss, and inventing one would be
-    // the one anachronism this theme cannot absorb.
     '--sheen': 'transparent',
     '--sheen-duration': '0s',
     '--sheen-easing': 'linear',
 
-    // controls
     '--switch-track': '#020803',
     '--switch-track-on': '#0b3a12',
     '--switch-border': '#2f8a3a',
@@ -184,7 +141,6 @@ export default {
     '--switch-thumb': '#6dff6d',
     '--switch-radius': '0',
     '--switch-thumb-radius': '0',
-    // The idiom this theme uses: a bracketed cell, lit or unlit.
     '--check-box': 'transparent',
     '--check-box-checked': 'transparent',
     '--check-border': '#2f8a3a',
@@ -207,7 +163,6 @@ export default {
     '--scrollbar-border': '#1f5a2a',
     '--scrollbar-radius': '0',
 
-    // The bloom around a lit phosphor dot.
     '--text-glow': '0 0 0.42em rgba(104, 240, 104, 0.5)',
 
     '--text': '#5cf85c',

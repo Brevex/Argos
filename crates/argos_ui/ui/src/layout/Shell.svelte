@@ -1,14 +1,4 @@
 <script lang="ts">
-  /**
-   * The window: one screen and one button.
-   *
-   * Choose a drive, what to do with it and where the result goes, then watch.
-   * There is no other view, because the tool does nothing else: what a scan
-   * recovers is in the destination folder, with the manifest beside it.
-   *
-   * A theme gives values to the tokens this markup reads and swaps no
-   * component, so changing it in the middle of a scan loses nothing.
-   */
   import { onMount, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -27,32 +17,22 @@
   import JobChoice from './JobChoice.svelte';
   import SettingsDialog from './SettingsDialog.svelte';
 
-  /** How often the clock moves while a run is under way. */
   const CLOCK_INTERVAL_MS = 500;
-
-  /** What an image of a drive is usually called. The dialog offers any file. */
   const IMAGE_EXTENSIONS = ['img', 'dd', 'raw', 'bin', 'iso'];
 
   const appWindow = getCurrentWindow();
 
-  /** Whether there is an engine to ask. */
   let isConnected = $state(false);
   let listingState = $state<'reading' | 'failed' | 'read'>('reading');
   let devices = $state<Device[]>([]);
-  /** Images opened in this window, in the order they were. */
   let images = $state<string[]>([]);
   let source = $state('');
 
-  // A finished copy is what to scan next, so it joins the list by itself.
   $effect(() => {
     const image = session.run.copyResult?.image;
     if (image !== undefined) untrack(() => addImage(image));
   });
 
-  /**
-   * Lists the drives, starting the engine when there is none: the same button
-   * recovers from one that would not start and from one that stopped.
-   */
   async function refreshDevices(): Promise<void> {
     listingState = 'reading';
     session.run.problem = '';
@@ -60,8 +40,6 @@
       const { devices: listed } = isConnected
         ? await ipc.listDevices().catch(reconnect)
         : await reconnect();
-      // Whole disks only. A partition leaves out the partition table, the space
-      // between partitions and what an earlier filesystem left there.
       devices = listed.filter((device) => device.kind === 'disk');
       listingState = 'read';
     } catch (err) {
@@ -79,7 +57,6 @@
     return ipc.listDevices();
   }
 
-  /** Adds an image of a drive to the list and chooses it. */
   async function openImage(): Promise<void> {
     try {
       const picked = await openDialog({
@@ -103,24 +80,14 @@
   }
 
   let job = $state<Job>('scan');
-  /** Where each job writes, apart, so that changing jobs loses neither. */
   let destinations = $state<Record<Job, string>>({ scan: '', acquire: '' });
 
-  /** What has to be chosen next, one thing at a time. */
   const missingInput = $derived.by(() => {
     if (source === '') return 'drive';
     if (destinations[job] === '') return job === 'acquire' ? 'copy' : 'folder';
     return null;
   });
 
-  /**
-   * The one button: what it says, whether it can be pressed, and what it does.
-   *
-   * Cancel ends the search, and the run then saves what the search found. That
-   * can take minutes, so it can be given up as well, but only after a question:
-   * the button sits where Cancel was, and a double press would throw away what
-   * Cancel promised to keep. A copy has nothing left to do after its stop.
-   */
   const mainAction = $derived.by(() => {
     const canRequest = !session.isRequestPending;
     if (session.run.isStopping && session.job === 'acquire') {
@@ -137,16 +104,13 @@
     };
   });
 
-  /** Changes the job, and the figures shown while there are none to lose. */
   function chooseJob(chosen: Job): void {
     job = chosen;
     if (session.phase === 'idle') session.job = chosen;
   }
 
-  /** Whether the system says that this is the window being worked in. */
   let isFocused = $state(true);
   let isSettingsOpen = $state(false);
-  /** What is being asked before a run loses something for good. */
   let pendingQuestion = $state<'quit' | 'skip' | null>(null);
 
   const question = $derived.by(() => {
@@ -159,7 +123,6 @@
             : 'A recovery is still running. Closing now can lose pictures it has found and not saved. To keep them, cancel the recovery first.',
         confirmLabel: 'Close anyway',
         dismissLabel: 'Keep running',
-        // Asking the window to close would bring this question back.
         confirm: () => appWindow.destroy(),
       };
     }
@@ -175,7 +138,6 @@
     return null;
   });
 
-  // A run that ended while the question was up answered it.
   $effect(() => {
     if (!session.isRunning) pendingQuestion = null;
   });
@@ -186,9 +148,6 @@
     const listeners = [
       ipc.onNotification((notification) => session.handle(notification)),
       appWindow.onFocusChanged(({ payload }) => (isFocused = payload)),
-      // Every way out comes through here: the caption, the window's menu, the
-      // keyboard. A run is hours of reading a drive that may not survive being
-      // read again, and one stray press must not end it.
       appWindow.onCloseRequested((event) => {
         if (!session.isRunning) return;
         event.preventDefault();
@@ -243,14 +202,11 @@
     <Activity {missingInput} />
 
     <div class="controls">
-      <!-- Not while the engine is winding down, and not for a copy, which has no
-           stages to stop between. -->
       {#if session.isRunning && !session.run.isStopping && session.job === 'scan'}
         <Button large width="9.4rem" disabled={session.isRequestPending} onclick={() => session.togglePause()}>
           {session.run.isPaused ? 'Resume' : 'Pause'}
         </Button>
       {/if}
-      <!-- The accent is for starting. Stopping is offered and never urged. -->
       <Button
         kind={session.isRunning ? 'ordinary' : 'action'}
         large
@@ -268,8 +224,6 @@
   <Dialog title={question.title} width="32rem" onClose={() => (pendingQuestion = null)}>
     <p>{question.text}</p>
     <div class="answers">
-      <!-- Neither wears the accent, which would recommend it. The safe one has
-           the focus, for whoever dismisses a dialog by reflex. -->
       <Button
         onclick={() => {
           void question.confirm();
@@ -289,13 +243,6 @@
 {/if}
 
 <style>
-  /*
-   * The frame and the measures of the layout. The system draws no decoration:
-   * edge, corner and shadow are these rules.
-   *
-   * What takes up the window's height is derived from it, with a floor and a
-   * ceiling, so that the blocks shrink together and nothing has to scroll.
-   */
   .window {
     --block-gap: clamp(0.5rem, 1.45vh, 1.1rem);
     --pane-pad: clamp(0.65rem, 1.6vh, 1.2rem);
@@ -312,12 +259,9 @@
     border: 1px solid var(--window-edge);
     border-radius: var(--window-radius);
     box-shadow: var(--window-shadow);
-    /* The frame's corner cuts whatever is inside it. */
     overflow: hidden;
   }
 
-  /* The bright line inside the dark one. An element of its own, because no
-     shadow can be added to a theme's `none`. */
   .window::before {
     content: '';
     position: absolute;
@@ -328,13 +272,9 @@
     box-shadow: inset 0 0 0 1px var(--window-border);
   }
 
-  /* What the frame goes around. Under a theme whose frame is a line this is
-     the whole window. */
   main {
     flex: 1;
     min-height: 0;
-    /* Nothing scrolls. The form's height is fixed and the activity takes what
-       is left, so that a message cannot move anything. */
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -346,11 +286,9 @@
     border: 1px solid var(--main-border);
   }
 
-  /* One sheet or separate controls: a theme decides by filling this or not. */
   .form {
     width: 100%;
     max-width: 70rem;
-    /* A form that gave ground would cut a row of the table in half. */
     flex: none;
     display: flex;
     flex-direction: column;

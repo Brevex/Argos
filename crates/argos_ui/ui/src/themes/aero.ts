@@ -1,41 +1,24 @@
 import type { ThemeModule } from './index.svelte';
 
-/**
- * Aero: the glass desktop.
- */
 export default {
   id: 'aero',
   name: 'Aero',
   scheme: 'light',
-  // A tick box and a bevelled radio: the source draws both, and a sliding
-  // switch is a decade too late for this window.
   controls: { checkbox: 'checkbox', choice: 'radio' },
   tokens: {
-    // frame
-    // `.window`: a translucent blue wash, a white band low on the glass, a
-    // black outline and a white line just inside it.
     '--backdrop': 'rgba(70, 162, 255, 0.37)',
     '--backdrop-glow':
       'linear-gradient(180deg, transparent 20%, rgba(255, 255, 255, 0.7) 40%, transparent 41%)',
 
-    // `outline: solid 1px #000000` and `inset 0 0 0 1px #fcfcfc`.
     '--window-edge': '#000000',
     '--window-border': '#fcfcfc',
     '--window-radius': '0.33rem',
     '--window-shadow': '0 3px 10px #000000',
-    // `padding: 5px` with `padding-top: 0` — the title bar meets the top edge
-    // and the body sits inside a five-pixel band on the other three sides.
     '--window-inset': '0.33rem',
 
-    // `.window-body`: flat, opaque, cut into the frame.
     '--main-surface': '#f0eff2',
-    // The source writes `outline: inset 1px`, which is a border style rather
-    // than a colour; this is the grey that style resolves to on that surface.
     '--main-border': '#6b7f92',
 
-    // Light on the glass: a pool in each corner, and the slanted streaks that
-    // ran the width of every window. The streaks are fixed to the viewport, so
-    // a dialog's strip shows the part of them it is lying on.
     '--titlebar':
       'linear-gradient(135deg, rgba(255, 255, 255, 0.33) 70px, transparent 100px), ' +
       'linear-gradient(225deg, rgba(255, 255, 255, 0.33) 70px, transparent 100px), ' +
@@ -47,17 +30,12 @@ export default {
       'rgba(255, 255, 255, 0.14) 74% 79%, transparent 81%) 0 0 / 100vw 100vh no-repeat fixed',
     '--titlebar-border': 'transparent',
     '--titlebar-text': '#000000',
-    // `.title-bar-text`: eight stacked white glows. That stack is what makes
-    // black text legible on glass, and one glow does not do it.
     '--titlebar-text-size': 'var(--type-sm)',
     '--titlebar-text-weight': '400',
     '--titlebar-text-shadow':
       '0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff, ' +
       '0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff, 0 0 10px #fff',
 
-    // caption group
-    // `.title-bar-controls`: pulled up so the buttons meet the window's top
-    // edge, 20px tall, 27px wide, and 45px for the close.
     '--winbtn-align': 'flex-start',
     '--winbtn-offset-right': '0.33rem',
     '--winbtn-height': '1.38rem',
@@ -66,16 +44,10 @@ export default {
     '--winbtn-glyph': '0.97rem',
     '--winbtn-radius': '0',
     '--winbtn-gap': '0rem',
-    // Square where the group meets the top edge, 4px where it leaves it.
     '--winbtn-group-radius': '0 0 0.27rem 0.27rem',
-    // `.title-bar-controls > button:hover { outline: solid 1px #000 }` is the
-    // only edge the source draws between them.
     '--winbtn-divider': 'rgba(0, 0, 0, 0.35)',
     '--winbtn-divider-light': 'rgba(255, 255, 255, 0.35)',
 
-    // Minimise and maximise, and what they do under the pointer and under the
-    // press. The cyan at the foot of the hover fill is the source's, and it is
-    // the whole reason an Aero caption button reads as lit rather than tinted.
     '--winbtn-face':
       'linear-gradient(180deg, #b8c5d3 0%, rgba(174, 174, 174, 0.494) 50%, ' +
       'rgba(132, 132, 132, 0.475) 50%, #728aa9 100%)',
@@ -87,8 +59,6 @@ export default {
     '--winbtn-active':
       'linear-gradient(180deg, #a0bacb 0%, #57a4b3 50%, #0b3f5b 50%, #13d5c4 100%)',
 
-    // Close. Red at rest, and the hover carries a band of yellow at its foot —
-    // which is the source's, and is what that button actually did.
     '--winbtn-close':
       'linear-gradient(180deg, #efb1a1 0%, #d5836f 51%, #ab4732 51%, #c17f6e 100%)',
     '--winbtn-close-text': '#ffffff',
@@ -101,33 +71,22 @@ export default {
       'linear-gradient(180deg, #d1a993 0%, #b7745b 51%, #8a1f09 52%, #f0c928 100%)',
     '--winbtn-stroke': '1',
 
-    // The source has no unfocused window. Withdrawing the faces and the red is
-    // what that desktop did, and it is the one place here that is inference
-    // rather than port.
     '--winbtn-face-off': 'rgba(255, 255, 255, 0.25)',
     '--winbtn-close-off': 'rgba(255, 255, 255, 0.25)',
     '--winbtn-divider-off': 'rgba(0, 0, 0, 0.18)',
 
-    // panes
-    // `fieldset`: a hairline in `#cdd7db` with a white line inside it.
     '--pane': '#f0eff2',
     '--pane-border': '#d5dfe5',
     '--pane-shadow': 'inset 0 0 0 1px #ffffff',
     '--pane-radius': '0.2rem',
     '--form-pane': 'transparent',
     '--form-pane-border': 'transparent',
-    // A dialog is a window: the same glass and the same band around the panel.
     '--dialog-frame':
       'linear-gradient(180deg, transparent 20%, rgba(255, 255, 255, 0.7) 40%, transparent 41%), ' +
       'rgba(70, 162, 255, 0.37)',
     '--dialog-blur': 'blur(3px)',
-    // Nothing. This desktop did not dim what a dialog was in front of: the
-    // window behind lost its caption's colours, and the dialog cast a shadow.
     '--scrim': 'transparent',
 
-    // rows
-    // The list the file manager drew: a pale wash with no break in it, unlike
-    // a button, inside a line of the same blue.
     '--row-hover': 'linear-gradient(180deg, #fafbfd 0%, #ebf3fd 100%)',
     '--row-hover-border': '#b8d6fb',
     '--row-selected': 'linear-gradient(180deg, #dcebfc 0%, #c1dcfc 100%)',
@@ -136,7 +95,6 @@ export default {
     '--row-selected-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.5)',
     '--row-radius': '0.2rem',
 
-    // `input[type="radio"]`: a sunken white well with a cyan bead in a dark rim.
     '--choice': '#f6f6f6',
     '--choice-border': '#8e8f8f',
     '--choice-border-selected': '#8e8f8f',
@@ -145,10 +103,6 @@ export default {
       'transparent 50%), #f6f6f6',
     '--choice-shadow': 'inset 0 0 0 1px #f4f4f4, inset 1px 1px 2px 1px #b4b4b4',
 
-    // fields
-    // A list box is white with one grey line round it. The text field takes the
-    // same line: its own, dark along the top and nearly white elsewhere, was
-    // drawn for a white dialog and disappears on this grey one.
     '--inset': '#ffffff',
     '--inset-border': '#828790',
     '--inset-border-hover': '#5794bf',
@@ -160,16 +114,10 @@ export default {
     '--field-radius': '2px',
     '--rule': '#d5dfe5',
 
-    // The progress arc's channel. Not in the source; the greys are the ones it
-    // builds its resting button out of.
     '--track': '#dbdbdb',
     '--track-edge': '#8e8f8f',
     '--track-lit': '#fcfcfc',
 
-    // buttons
-    // Two flat halves with the break just above the middle, a grey outline and
-    // a white line inside it. Hover turns it blue; the press darkens it and
-    // sinks its top edge.
     '--button': 'linear-gradient(180deg, #f2f2f2 45%, #ebebeb 45%, #cfcfcf 100%)',
     '--button-hover': 'linear-gradient(180deg, #eaf6fd 45%, #bee6fd 45%, #a7d9f5 100%)',
     '--button-active':
@@ -185,8 +133,6 @@ export default {
     '--button-border-disabled': '#adb2b5',
     '--button-radius': '3px',
 
-    // The default button, the one the Enter key would press: the same button
-    // with a cyan light inside its edge that breathes in and out.
     '--action': 'linear-gradient(180deg, #f2f2f2 45%, #ebebeb 45%, #cfcfcf 100%)',
     '--action-hover': 'linear-gradient(180deg, #eaf6fd 45%, #bee6fd 45%, #a7d9f5 100%)',
     '--action-active':
@@ -209,9 +155,6 @@ export default {
     '--focus-outline': '1px dotted #000000',
     '--focus-offset': '-3px',
 
-    // progress
-    // The three colours the system's own progress bar had: under way, held and
-    // stopped by an error. The bands either side are mixed from them.
     '--ring-highlight': '22%',
     '--ring-edge': '62%',
     '--ring-glow': '0%',
@@ -224,9 +167,6 @@ export default {
     '--sheen-duration': '2.1s',
     '--sheen-easing': 'cubic-bezier(0.45, 0, 0.55, 1)',
 
-    // controls
-    // The switch is not this theme's idiom, but the contract is total, so it
-    // is drawn in the same greys and blues as everything else.
     '--switch-track': 'linear-gradient(180deg, #cfcfcf 0%, #ebebeb 100%)',
     '--switch-track-on': 'linear-gradient(180deg, #68b2da 0%, #a7d9f5 100%)',
     '--switch-border': '#757575',
@@ -235,8 +175,6 @@ export default {
     '--switch-radius': '0.2rem',
     '--switch-thumb-radius': '0.14rem',
 
-    // `input[type="checkbox"] + label::before`, verbatim — the well, its four
-    // inset lines and the tick's own colour.
     '--check-box': '#f6f6f6',
     '--check-box-checked': '#f6f6f6',
     '--check-border': '#8e8f8f',
@@ -251,15 +189,12 @@ export default {
       'inset 0 0 0 1px #def9fa, inset 1px 1px 0 1px #79c6f9, ' +
       'inset -1px -1px 0 1px #c6e9fc, inset 3px 3px 6px #b1dffd',
 
-    // The seal on a drive row. Not in the source: a plain label with the
-    // fieldset's kind of edge, and amber ink where the fact is a warning.
     '--badge-border': '#b9bec6',
     '--badge-text': '#7a5210',
     '--badge-quiet-border': '#cdd7db',
     '--badge-quiet-text': '#5a5a5a',
     '--badge-radius': '0.14rem',
 
-    // Not in the source. The thumb is its button, the channel its sunken well.
     '--scrollbar-track': '#f0eff2',
     '--scrollbar-thumb':
       'linear-gradient(90deg, #fcfcfc 0%, #ebebeb 51%, #dbdbdb 51%, #cfcfcf 100%)',
@@ -268,29 +203,21 @@ export default {
     '--scrollbar-border': '#cdd7db',
     '--scrollbar-radius': '0.14rem',
 
-    // ground
     '--text-glow': 'none',
 
     '--text': '#000000',
     '--text-dim': '#3a3a3a',
     '--text-faint': '#6d6d6d',
     '--heading': '#000000',
-    // The blue this desktop wrote its main instruction in.
     '--instruction': '#003399',
 
     '--accent': '#3c7fb1',
     '--accent-text': '#ffffff',
     '--danger': '#a81e1e',
 
-    // The source loads Segoe UI from Microsoft's own CDN. This window ships
-    // Selawik instead — metric-compatible, bundled, and it renders offline.
     '--font': '"Segoe UI", Selawik, "Noto Sans", Carlito, sans-serif',
   },
   icons: {
-    // The three caption glyphs, from the source's own `assets/*.svg`: a shape
-    // filled with a white-to-grey gradient over a `#535666` outline. Placed
-    // into the twelve-unit box this layout draws them in, and their gradient
-    // ids made unique so three of them on one page do not share one.
     minimise:
       '<defs><linearGradient id="aero-min-f" x1="0" y1="1" x2="0" y2="0">' +
       '<stop offset="0" stop-color="#e4e4e4"/><stop offset="1" stop-color="#fff"/>' +
@@ -325,7 +252,6 @@ export default {
       '.50339.68164.22484.30444H9.68279L8.7795,6.22508,6.88781,3.71022,8.779,1.20146,9.68475,0Z" ' +
       'fill="#545767"/>' +
       '</g>',
-    // The two arrows a number field steps with.
     up: '<path d="M4 1.4l3 3.2H1z" fill="currentColor"/>',
     down: '<path d="M4 4.6l-3-3.2h6z" fill="currentColor"/>',
   },

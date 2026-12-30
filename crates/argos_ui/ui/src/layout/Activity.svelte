@@ -1,12 +1,4 @@
 <script lang="ts">
-  /**
-   * What the engine is doing, as it does it.
-   *
-   * Every figure is one the engine sent, except the time left, which is a guess
-   * and says so with its `≈`. Pictures are counted when they reach the
-   * destination folder. While the drive is being read that is none, and zero is
-   * then the truth about the run (`A-CONFIDENCE-HONEST`).
-   */
   import { formatBytes, formatCount, formatDuration } from '../lib/format';
   import { session } from '../lib/session.svelte';
   import Ring from './Ring.svelte';
@@ -14,7 +6,6 @@
   let {
     missingInput,
   }: {
-    /** What has to be chosen next before a run can start. */
     missingInput: 'drive' | 'folder' | 'copy' | null;
   } = $props();
 
@@ -46,8 +37,6 @@
   });
 
   function describeProgress(): string {
-    // Said from the press on, or the wait would look like a button that
-    // did nothing.
     if (run.isStopping) {
       return isCopy
         ? 'Stopping. What has been copied stays in the file.'
@@ -66,11 +55,6 @@
     return 'Finished. The drive was copied.';
   }
 
-  /**
-   * What the figures leave out of a run that ended. The part of a drive that
-   * was never tried and the part that would not be read are two facts, and are
-   * never added up (`A-CONFIDENCE-HONEST`).
-   */
   const outcome = $derived.by(() => {
     if (session.phase !== 'done') return '';
     const { omittedCount, copyResult } = run;
@@ -87,7 +71,6 @@
     return sentences.join(' ');
   });
 
-  /** What the arcs take their colour from. */
   const progressState = $derived.by(() => {
     const { phase } = session;
     if (phase === 'done' || phase === 'cancelled' || phase === 'failed') return phase;
@@ -144,7 +127,6 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    /* Takes every pixel the fixed blocks left. */
     flex: 1 1 auto;
     min-height: 0;
     width: 100%;
@@ -166,7 +148,6 @@
 
   .stats {
     display: grid;
-    /* As many equal columns as there are figures: a copy has one more. */
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
     width: 100%;
@@ -188,8 +169,6 @@
     min-width: 0;
   }
 
-  /* The rule between two figures stops short of the box, so that the strip is
-     one panel with divisions and not five boxes in a row. */
   .stats > div + div {
     position: relative;
   }
@@ -217,8 +196,6 @@
     white-space: nowrap;
   }
 
-  /* Its line is kept free when there is nothing to say, so that nothing above
-     moves when there is. A message too long for it scrolls. */
   .notes {
     flex: 0 1 auto;
     width: 100%;

@@ -1,40 +1,23 @@
 <script lang="ts">
-  /**
-   * How far something is, as a figure inside an arc.
-   *
-   * `null` is something that cannot say how far it is, which is not the same as
-   * nought. The groove then stays empty around a dash.
-   *
-   * The arc is a progress bar bent into a circle. What shades a bar across its
-   * height shades this one across its band, so each layer is a circle of its
-   * own: the groove, the fill, a light band along the fill's inner edge and a
-   * brighter one along the outer, a sweep of light that travels the filled part
-   * and never past it, and the two lines that close the groove over it all.
-   */
   import { percentage } from '../lib/format';
 
   let { label, fraction }: { label: string; fraction: number | null } = $props();
 
-  /** The length of a circle. */
   const circumference = (radius: number) => 2 * Math.PI * radius;
 
-  /** Measures in the drawing's own units. The size on screen is the window's. */
   const SIZE = 176;
   const CENTER = SIZE / 2;
   const BAND_WIDTH = 10.5;
   const RADIUS = (SIZE - BAND_WIDTH - 0.5) / 2;
 
-  /** The two bands inside the fill, a fifth of its width each. */
   const HIGHLIGHT_WIDTH = BAND_WIDTH * 0.22;
   const EDGE_WIDTH = BAND_WIDTH * 0.2;
   const HIGHLIGHT_RADIUS = RADIUS - BAND_WIDTH / 2 + HIGHLIGHT_WIDTH / 2;
   const EDGE_RADIUS = RADIUS + BAND_WIDTH / 2 - EDGE_WIDTH / 2;
 
-  /** The two lines that close the groove. */
   const INNER_LINE_RADIUS = RADIUS - BAND_WIDTH / 2 + 0.5;
   const OUTER_LINE_RADIUS = RADIUS + BAND_WIDTH / 2 - 0.5;
 
-  /** How long the sweep is. Half the arc would look like a change of colour. */
   const SHEEN_LENGTH = circumference(RADIUS) * 0.33;
 
   const uid = $props.id();
@@ -78,7 +61,6 @@
       {@render arc('edge', EDGE_RADIUS, EDGE_WIDTH)}
     {/if}
 
-    <!-- With no room to travel it would stand still and look like a flaw. -->
     {#if filledLength > SHEEN_LENGTH * 1.2}
       <circle
         class="sweep"
@@ -115,7 +97,6 @@
   svg {
     width: 100%;
     height: 100%;
-    /* Zero degrees at the top, filling clockwise. */
     transform: rotate(-90deg);
     overflow: visible;
   }
@@ -128,8 +109,6 @@
     stroke: var(--track);
   }
 
-  /* The far edge is between the groove's two colours. Mixed here, so that a
-     theme with one colour keeps one. */
   .track-lit {
     stroke: var(--track-lit);
   }
@@ -156,7 +135,6 @@
     transition: stroke-dashoffset 240ms ease-out;
   }
 
-  /* Unequal, because a groove is deeper on one side than on the other. */
   .groove-inner {
     stroke: color-mix(in srgb, var(--track-edge) 55%, var(--track));
     stroke-width: 1;
@@ -167,15 +145,12 @@
     stroke-width: 1;
   }
 
-  /* Screened, so that it brightens the arc and does not cover it. A theme that
-     wants none gives it no duration, and then it never runs. */
   .sweep {
     stroke: var(--sheen);
     mix-blend-mode: screen;
     animation: sweep var(--sheen-duration) var(--sheen-easing) infinite;
   }
 
-  /* Two thirds travel and one third rest. */
   @keyframes sweep {
     0% {
       stroke-dashoffset: 0;
@@ -197,7 +172,6 @@
     }
   }
 
-  /* What the sweep says, that the run is alive, the clock below says too. */
   @media (prefers-reduced-motion: reduce) {
     .sweep {
       display: none;

@@ -1,11 +1,4 @@
 <script lang="ts">
-  /**
-   * Where the job writes: a folder for pictures, a new file for a copy.
-   *
-   * A destination on the drive being read would overwrite what is being
-   * recovered. The engine refuses it before it creates anything; this field
-   * only says so. The picker returns a path and gives the page no access to it.
-   */
   import { open, save } from '@tauri-apps/plugin-dialog';
 
   import { invokerHome } from '../lib/ipc';
@@ -22,7 +15,6 @@
     disabled: boolean;
     kind: 'folder' | 'file';
     onChange: (path: string) => void;
-    /** The picker did not open, and this is why. */
     onProblem: (reason: string) => void;
   } = $props();
 
@@ -92,8 +84,6 @@
     border-color: var(--field-border-hover);
   }
 
-  /* The caret and the edge say where the keyboard is. The ring that buttons
-     get would be a second frame around the same box. */
   input:focus {
     outline: none;
     border-color: var(--field-border-focus);
