@@ -26,6 +26,16 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{DeviceClass, TrimState, platform};
 
+/// What the path of every shadow copy starts with. Its number follows.
+const SHADOW_COPY_PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
+
+/// Highest number tried when looking for shadow copies.
+///
+/// Windows counts up from 1 and never uses a number twice, so an old machine
+/// has few copies with high numbers. This covers years of them, and a number
+/// that is not there costs one failed open.
+const MAX_SHADOW_COPY_INDEX: u32 = 1024;
+
 /// One disk of this machine, or one partition of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -77,6 +87,60 @@ impl fmt::Display for MountPoint {
     }
 }
 
+/// What a device path addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NodeKind {
+    /// The whole disk, with its partition table and everything between and
+    /// after its partitions.
+    WholeDisk,
+    /// One partition of a disk. Nothing outside it can be seen through it.
+    Partition,
+}
+
+/// A read-only copy Windows keeps of a volume as it was at some moment.
+///
+/// A file deleted since then is in it whole, which is better evidence than
+/// anything a scan can put together from pieces. When it was taken, and of
+/// which volume, is for Windows to say: asking needs a privilege nothing else
+/// here does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowCopy {
+    /// Path to open it by.
+    pub path: PathBuf,
+    /// The number Windows gave it.
+    pub index: u32,
+}
+
+/// How a destination relates to the medium being read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Overlap {
+    /// Nothing written there reaches a disk the medium is on.
+    Separate,
+    /// This disk holds both.
+    SharedDisk(PathBuf),
+    /// The system does not say which disks are involved.
+    Unknown,
+}
+
+impl Overlap {
+    /// Compares the disks a medium is on with those a destination is on.
+    ///
+    /// `complete` is whether that is all of them. A disk in common settles the
+    /// question either way.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn compare(
+        medium: &BTreeSet<PathBuf>,
+        destination: &BTreeSet<PathBuf>,
+        is_complete: bool,
+    ) -> Self {
+        match medium.intersection(destination).next() {
+            Some(disk) => Self::SharedDisk(disk.clone()),
+            None if is_complete && !medium.is_empty() => Self::Separate,
+            None => Self::Unknown,
+        }
+    }
+}
+
 /// Every disk and partition of this machine, whole disks first.
 ///
 /// Empty when the system does not give a list. A path can still be named
@@ -118,16 +182,6 @@ pub(crate) fn mounts_backed_by(node: &Path, mounted: &[BackedMount]) -> Vec<Moun
         .collect()
 }
 
-/// What a device path addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NodeKind {
-    /// The whole disk, with its partition table and everything between and
-    /// after its partitions.
-    WholeDisk,
-    /// One partition of a disk. Nothing outside it can be seen through it.
-    Partition,
-}
-
 /// What `path` addresses, by the name the system gives its disks.
 ///
 /// `None` for any other path, and for a name no convention here covers: it is
@@ -138,6 +192,23 @@ pub fn node_kind(path: &Path) -> Option<NodeKind> {
     parse_unix_node(path)
         .map(|(_, kind)| kind)
         .or_else(|| parse_windows_node(path).map(|(_, kind)| kind))
+}
+
+/// Whether `path` is a disk, to be read as one, rather than a file.
+#[must_use]
+pub fn is_device(path: &Path) -> bool {
+    // Windows cannot describe a disk as it does a file, so it is known by name.
+    if is_shadow_copy(path) || path.to_str().and_then(parse_windows_node).is_some() {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Ok(found) = std::fs::metadata(path) {
+        use std::os::unix::fs::FileTypeExt as _;
+        // macOS reads its disks through character devices.
+        let kind = found.file_type();
+        return kind.is_block_device() || kind.is_char_device();
+    }
+    false
 }
 
 /// The disk a node under `/dev` is on, and whether the node is all of it.
@@ -231,31 +302,6 @@ fn parse_windows_node(path: &str) -> Option<(String, NodeKind)> {
     Some((format!(r"\\.\{name}"), kind))
 }
 
-/// The path that opens Windows drive `index` as a whole.
-#[cfg(any(windows, test))]
-pub(crate) fn windows_drive_path(index: u32) -> PathBuf {
-    PathBuf::from(format!(r"\\.\PhysicalDrive{index}"))
-}
-
-/// The number of the drive a Windows path opens as a whole.
-#[cfg(any(windows, test))]
-pub(crate) fn windows_drive_index(path: &Path) -> Option<u32> {
-    let (path, _) = parse_windows_node(path.to_str()?)?;
-    path.strip_prefix(r"\\.\physicaldrive")?.parse().ok()
-}
-
-/// The path that reads a macOS disk without the system's cache.
-///
-/// Reading through the cache is slower over a whole disk, and hands back what
-/// another program happened to read. Any other path comes back as it is.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn macos_raw_path(path: &Path) -> PathBuf {
-    match path.to_str().and_then(|path| path.strip_prefix("/dev/")) {
-        Some(name) if name.starts_with("disk") => PathBuf::from(format!("/dev/r{name}")),
-        _ => path.to_path_buf(),
-    }
-}
-
 /// One way of writing a device path, so that two names of a medium compare
 /// equal.
 ///
@@ -275,47 +321,6 @@ pub(crate) fn canonical_node(path: &Path) -> PathBuf {
     }
 }
 
-/// Whether `path` is a disk, to be read as one, rather than a file.
-#[must_use]
-pub fn is_device(path: &Path) -> bool {
-    // Windows cannot describe a disk as it does a file, so it is known by name.
-    if is_shadow_copy(path) || path.to_str().and_then(parse_windows_node).is_some() {
-        return true;
-    }
-    #[cfg(unix)]
-    if let Ok(found) = std::fs::metadata(path) {
-        use std::os::unix::fs::FileTypeExt as _;
-        // macOS reads its disks through character devices.
-        let kind = found.file_type();
-        return kind.is_block_device() || kind.is_char_device();
-    }
-    false
-}
-
-/// A read-only copy Windows keeps of a volume as it was at some moment.
-///
-/// A file deleted since then is in it whole, which is better evidence than
-/// anything a scan can put together from pieces. When it was taken, and of
-/// which volume, is for Windows to say: asking needs a privilege nothing else
-/// here does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShadowCopy {
-    /// Path to open it by.
-    pub path: PathBuf,
-    /// The number Windows gave it.
-    pub index: u32,
-}
-
-/// What the path of every shadow copy starts with. Its number follows.
-const SHADOW_COPY_PREFIX: &str = r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy";
-
-/// Highest number tried when looking for shadow copies.
-///
-/// Windows counts up from 1 and never uses a number twice, so an old machine
-/// has few copies with high numbers. This covers years of them, and a number
-/// that is not there costs one failed open.
-const MAX_SHADOW_COPY_INDEX: u32 = 1024;
-
 /// Every shadow copy that can be opened. Only Windows has them.
 #[must_use]
 pub fn shadow_copies() -> Vec<ShadowCopy> {
@@ -328,14 +333,6 @@ pub fn shadow_copies() -> Vec<ShadowCopy> {
         .collect()
 }
 
-/// The shadow copy numbered `index`.
-fn shadow_copy(index: u32) -> ShadowCopy {
-    ShadowCopy {
-        path: PathBuf::from(format!("{SHADOW_COPY_PREFIX}{index}")),
-        index,
-    }
-}
-
 /// Whether `path` names a shadow copy.
 #[must_use]
 pub fn is_shadow_copy(path: &Path) -> bool {
@@ -346,33 +343,11 @@ pub fn is_shadow_copy(path: &Path) -> bool {
         })
 }
 
-/// How a destination relates to the medium being read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Overlap {
-    /// Nothing written there reaches a disk the medium is on.
-    Separate,
-    /// This disk holds both.
-    SharedDisk(PathBuf),
-    /// The system does not say which disks are involved.
-    Unknown,
-}
-
-impl Overlap {
-    /// Compares the disks a medium is on with those a destination is on.
-    ///
-    /// `complete` is whether that is all of them. A disk in common settles the
-    /// question either way.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn compare(
-        medium: &BTreeSet<PathBuf>,
-        destination: &BTreeSet<PathBuf>,
-        is_complete: bool,
-    ) -> Self {
-        match medium.intersection(destination).next() {
-            Some(disk) => Self::SharedDisk(disk.clone()),
-            None if is_complete && !medium.is_empty() => Self::Separate,
-            None => Self::Unknown,
-        }
+/// The shadow copy numbered `index`.
+fn shadow_copy(index: u32) -> ShadowCopy {
+    ShadowCopy {
+        path: PathBuf::from(format!("{SHADOW_COPY_PREFIX}{index}")),
+        index,
     }
 }
 
@@ -450,6 +425,19 @@ pub(crate) fn is_loopback_share(share: &str) -> bool {
         || share.contains("[::1]")
 }
 
+/// The path that opens Windows drive `index` as a whole.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_drive_path(index: u32) -> PathBuf {
+    PathBuf::from(format!(r"\\.\PhysicalDrive{index}"))
+}
+
+/// The number of the drive a Windows path opens as a whole.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_drive_index(path: &Path) -> Option<u32> {
+    let (path, _) = parse_windows_node(path.to_str()?)?;
+    path.strip_prefix(r"\\.\physicaldrive")?.parse().ok()
+}
+
 /// The longest of `mount_points` that the resolved Windows path `out` is under.
 #[cfg(any(windows, test))]
 pub(crate) fn windows_mount_point<'a>(
@@ -461,6 +449,18 @@ pub(crate) fn windows_mount_point<'a>(
     mount_points
         .filter(|point| out.starts_with(&point.to_lowercase()))
         .max_by_key(|point| point.len())
+}
+
+/// The path that reads a macOS disk without the system's cache.
+///
+/// Reading through the cache is slower over a whole disk, and hands back what
+/// another program happened to read. Any other path comes back as it is.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_raw_path(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|path| path.strip_prefix("/dev/")) {
+        Some(name) if name.starts_with("disk") => PathBuf::from(format!("/dev/r{name}")),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Where macOS says a device node is stored.

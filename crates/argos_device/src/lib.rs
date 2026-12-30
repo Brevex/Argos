@@ -99,8 +99,7 @@ mod platform {
 ///
 /// An image does not record the size its disk had. This is the one virtually
 /// every image of a consumer disk uses.
-const IMAGE_SECTOR_SIZE: SectorSize =
-    SectorSize::new(512).expect("a disk can have 512-byte sectors");
+const IMAGE_SECTOR: SectorSize = SectorSize::new(512).expect("a disk can have 512-byte sectors");
 
 /// Logical block address: a position on a medium, counted in sectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -360,71 +359,6 @@ pub struct Source {
     sector_buffer: AlignedBuffer,
 }
 
-#[derive(Debug)]
-enum Medium {
-    Disk(Disk),
-    Image {
-        file: File,
-        /// What the copy that made it did not read, in order and with something read between
-        /// any two.
-        unread: Box<[Range<u64>]>,
-    },
-    #[cfg(feature = "test-util")]
-    Memory {
-        data: AlignedBuffer,
-        fails: FailurePredicate,
-    },
-}
-
-impl Medium {
-    /// Fills `buf` from byte `offset`. Both are whole sectors on the medium.
-    fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        match self {
-            Self::Disk(disk) => disk.read_exact_at(buf, offset),
-            Self::Image { file, unread } => {
-                if readable_until(unread, offset) < offset + buf.len() as u64 {
-                    return Err(not_copied_error());
-                }
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(buf)
-            }
-            #[cfg(feature = "test-util")]
-            Self::Memory { data, fails } => {
-                if fails.0(offset..offset + buf.len() as u64) {
-                    return Err(io::Error::other("bad sector"));
-                }
-                let start = usize::try_from(offset).expect("the data is in memory");
-                buf.copy_from_slice(&data.0[start..start + buf.len()]);
-                Ok(())
-            }
-        }
-    }
-}
-
-/// How far what was read of an image goes on from `offset`. No further than `offset` when it
-/// lies in `unread`.
-fn readable_until(unread: &[Range<u64>], offset: u64) -> u64 {
-    let next = unread.partition_point(|run| run.end <= offset);
-    unread
-        .get(next)
-        .map_or(u64::MAX, |run| run.start.max(offset))
-}
-
-fn not_copied_error() -> io::Error {
-    io::Error::other("the copy that made this image did not read it")
-}
-
-/// Says of the bytes of each read of a medium in memory whether it fails.
-#[cfg(feature = "test-util")]
-struct FailurePredicate(Box<dyn FnMut(Range<u64>) -> bool + Send>);
-
-#[cfg(feature = "test-util")]
-impl fmt::Debug for FailurePredicate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FailurePredicate(..)")
-    }
-}
-
 impl Source {
     /// Opens the disk or the image file at `path`, read-only.
     ///
@@ -476,7 +410,7 @@ impl Source {
             Some(map) => find_unread_ranges(map, held)?,
             None => (held, Box::default()),
         };
-        let geometry = Geometry::new(IMAGE_SECTOR_SIZE, bytes);
+        let geometry = Geometry::new(IMAGE_SECTOR, bytes);
         let info = MediumInfo::of_size(geometry, DeviceClass::ImageFile);
         Ok(Self {
             trailing_bytes: bytes - geometry.capacity_bytes(),
@@ -637,24 +571,6 @@ impl Read for Source {
     }
 }
 
-/// An image reads at any position and length, up to the next range that its copy did not read.
-fn read_image(
-    file: &mut File,
-    unread: &[Range<u64>],
-    position: u64,
-    buf: &mut [u8],
-) -> io::Result<usize> {
-    let readable = readable_until(unread, position) - position;
-    if readable == 0 {
-        return Err(not_copied_error());
-    }
-    let want = usize::try_from(readable)
-        .unwrap_or(usize::MAX)
-        .min(buf.len());
-    file.seek(SeekFrom::Start(position))?;
-    file.read(&mut buf[..want])
-}
-
 impl Seek for Source {
     /// Any position is accepted from the start on. Past the end there is
     /// nothing to read, however far that is.
@@ -676,6 +592,89 @@ impl Seek for Source {
         })?;
         Ok(self.position)
     }
+}
+
+#[derive(Debug)]
+enum Medium {
+    Disk(Disk),
+    Image {
+        file: File,
+        /// What the copy that made it did not read, in order and with something read between
+        /// any two.
+        unread: Box<[Range<u64>]>,
+    },
+    #[cfg(feature = "test-util")]
+    Memory {
+        data: AlignedBuffer,
+        fails: FailurePredicate,
+    },
+}
+
+impl Medium {
+    /// Fills `buf` from byte `offset`. Both are whole sectors on the medium.
+    fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        match self {
+            Self::Disk(disk) => disk.read_exact_at(buf, offset),
+            Self::Image { file, unread } => {
+                if readable_until(unread, offset) < offset + buf.len() as u64 {
+                    return Err(not_copied_error());
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(buf)
+            }
+            #[cfg(feature = "test-util")]
+            Self::Memory { data, fails } => {
+                if fails.0(offset..offset + buf.len() as u64) {
+                    return Err(io::Error::other("bad sector"));
+                }
+                let start = usize::try_from(offset).expect("the data is in memory");
+                buf.copy_from_slice(&data.0[start..start + buf.len()]);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Says of the bytes of each read of a medium in memory whether it fails.
+#[cfg(feature = "test-util")]
+struct FailurePredicate(Box<dyn FnMut(Range<u64>) -> bool + Send>);
+
+#[cfg(feature = "test-util")]
+impl fmt::Debug for FailurePredicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FailurePredicate(..)")
+    }
+}
+
+/// An image reads at any position and length, up to the next range that its copy did not read.
+fn read_image(
+    file: &mut File,
+    unread: &[Range<u64>],
+    position: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let readable = readable_until(unread, position) - position;
+    if readable == 0 {
+        return Err(not_copied_error());
+    }
+    let want = usize::try_from(readable)
+        .unwrap_or(usize::MAX)
+        .min(buf.len());
+    file.seek(SeekFrom::Start(position))?;
+    file.read(&mut buf[..want])
+}
+
+/// How far what was read of an image goes on from `offset`. No further than `offset` when it
+/// lies in `unread`.
+fn readable_until(unread: &[Range<u64>], offset: u64) -> u64 {
+    let next = unread.partition_point(|run| run.end <= offset);
+    unread
+        .get(next)
+        .map_or(u64::MAX, |run| run.start.max(offset))
+}
+
+fn not_copied_error() -> io::Error {
+    io::Error::other("the copy that made this image did not read it")
 }
 
 /// How large the medium was whose copy `map` is of, and what is missing from an image of it
