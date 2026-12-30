@@ -13,14 +13,14 @@
 //!   environment, so what a window needs of it travels as arguments, and the
 //!   privileged copy puts it back.
 //!
-//! Every platform has the same two functions. `start` says whether this process
+//! Every platform has the same two functions. `acquire_privileges` says whether this process
 //! may draw the window; `false` means that it started a privileged copy, which
 //! draws instead, because two windows over one disk would compete for it. An
-//! error is for the person who was asked. `report` tells them, with whatever
+//! error is for the person who was asked. `show_error` tells them, with whatever
 //! can be shown before there is a window: started from a menu, there is no
 //! terminal either.
 
-pub use platform::{report, start};
+pub use platform::{acquire_privileges, show_error};
 
 /// User the privileged copy works for. The engine reads this and the next as
 /// well, to give that account what it writes.
@@ -55,20 +55,20 @@ pub mod home {
 
     use super::{INVOKER_GID, INVOKER_UID, invoker_home};
 
-    const READ: &str = r#"cat -- "$1""#;
-    const WRITE: &str = r#"mkdir -p -- "$(dirname -- "$1")" && cat >"$1""#;
+    const READ_SCRIPT: &str = r#"cat -- "$1""#;
+    const WRITE_SCRIPT: &str = r#"mkdir -p -- "$(dirname -- "$1")" && cat >"$1""#;
 
     /// What the file at `path` holds.
     pub fn read(path: &str) -> Result<String> {
-        as_invoker(READ, path, "")
+        run_as_invoker(READ_SCRIPT, path, "")
     }
 
     /// Replaces the file at `path`, and creates the folders it is in.
     pub fn write(path: &str, text: &str) -> Result<()> {
-        as_invoker(WRITE, path, text).map(drop)
+        run_as_invoker(WRITE_SCRIPT, path, text).map(drop)
     }
 
-    fn as_invoker(line: &str, path: &str, input: &str) -> Result<String> {
+    fn run_as_invoker(script: &str, path: &str, input: &str) -> Result<String> {
         let id = |name| std::env::var(name).ok()?.parse().ok();
         let (Some(home), Some(user), Some(group)) =
             (invoker_home(), id(INVOKER_UID), id(INVOKER_GID))
@@ -78,14 +78,14 @@ pub mod home {
         let mut shell = Command::new("sh");
         // This also takes the administrator's other groups from it.
         shell.uid(user).gid(group).current_dir(home);
-        run(shell, line, path, input)
+        run_script(shell, script, path, input)
     }
 
-    /// Has `shell` run `line`, whose first argument is `path` and whose input
+    /// Has `shell` run `script`, whose first argument is `path` and whose input
     /// is `input`, and returns what it printed.
-    fn run(mut shell: Command, line: &str, path: &str, input: &str) -> Result<String> {
+    fn run_script(mut shell: Command, script: &str, path: &str, input: &str) -> Result<String> {
         let mut child = shell
-            .args(["-c", line, "sh", path])
+            .args(["-c", script, "sh", path])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -107,7 +107,7 @@ pub mod home {
 
     #[cfg(test)]
     mod tests {
-        use super::{Command, READ, WRITE, run};
+        use super::{Command, READ_SCRIPT, WRITE_SCRIPT, run_script};
 
         #[test]
         fn a_file_is_kept_in_folders_that_were_not_there_yet() {
@@ -119,10 +119,16 @@ pub mod home {
                 shell
             };
             let path = "a folder/it's/ui.json";
-            assert!(run(shell(), READ, path, "").is_err(), "there is none yet");
+            assert!(
+                run_script(shell(), READ_SCRIPT, path, "").is_err(),
+                "there is none yet"
+            );
             for text in ["{\"theme\":\"retro\"}\n", "$HOME `id`"] {
-                run(shell(), WRITE, path, text).expect("write it");
-                assert_eq!(run(shell(), READ, path, "").expect("read it"), text);
+                run_script(shell(), WRITE_SCRIPT, path, text).expect("write it");
+                assert_eq!(
+                    run_script(shell(), READ_SCRIPT, path, "").expect("read it"),
+                    text
+                );
             }
             std::fs::remove_dir_all(&home).expect("clean up");
         }
@@ -159,7 +165,7 @@ pub mod home {
 
 /// What the platforms that start a privileged copy of this process share.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod copy {
+mod privileged_copy {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
@@ -170,7 +176,7 @@ mod copy {
 
     /// Said to somebody who dismissed the request. It was their decision, not
     /// a failure.
-    pub const DISMISSED: &str = "Argos needs administrator privileges to read a disk. The request \
+    pub const DISMISSED_MESSAGE: &str = "Argos needs administrator privileges to read a disk. The request \
                                  was dismissed, so it did not open.";
 
     /// Every variable a privileged copy may be given: the displays and the
@@ -179,7 +185,7 @@ mod copy {
     /// The list is closed, and both sides keep to it. A variable such as
     /// `LD_PRELOAD` or `GTK_MODULES` makes a program load code of the caller's
     /// choosing, and a privileged process must not inherit one.
-    pub const CARRIED: [&str; 11] = [
+    pub const FORWARDED_VARIABLES: [&str; 11] = [
         "DISPLAY",
         "XAUTHORITY",
         "WAYLAND_DISPLAY",
@@ -193,16 +199,16 @@ mod copy {
         INVOKER_HOME,
     ];
 
-    /// What this process has to say of [`CARRIED`], as `NAME=VALUE`.
-    pub fn session() -> Vec<String> {
-        let identity = identity();
+    /// What this process has to say of [`FORWARDED_VARIABLES`], as `NAME=VALUE`.
+    pub fn session_variables() -> Vec<String> {
+        let user_and_group = user_and_group();
         let value = |name| match name {
-            INVOKER_UID => identity.map(|(user, _)| user.to_string()),
-            INVOKER_GID => identity.map(|(_, group)| group.to_string()),
+            INVOKER_UID => user_and_group.map(|(user, _)| user.to_string()),
+            INVOKER_GID => user_and_group.map(|(_, group)| group.to_string()),
             INVOKER_HOME => std::env::var("HOME").ok(),
             other => std::env::var(other).ok(),
         };
-        CARRIED
+        FORWARDED_VARIABLES
             .iter()
             .filter_map(|&name| Some((name, value(name).filter(|value| !value.is_empty())?)))
             .map(|(name, value)| format!("{name}={value}"))
@@ -214,18 +220,18 @@ mod copy {
     ///
     /// A system call would need `unsafe`. On Linux the kernel gives
     /// `/proc/self` to them, which says the same.
-    pub fn identity() -> Option<(u32, u32)> {
+    pub fn user_and_group() -> Option<(u32, u32)> {
         #[cfg(target_os = "linux")]
         return std::fs::metadata("/proc/self")
             .ok()
             .map(|own| (own.uid(), own.gid()));
         #[cfg(target_os = "macos")]
-        ask_id()
+        query_id_program()
     }
 
     /// Asks a program that every Unix has.
     #[cfg(any(target_os = "macos", test))]
-    pub fn ask_id() -> Option<(u32, u32)> {
+    pub fn query_id_program() -> Option<(u32, u32)> {
         let ask = |what| {
             let said = Command::new("/usr/bin/id").arg(what).output().ok()?;
             String::from_utf8(said.stdout).ok()?.trim().parse().ok()
@@ -234,7 +240,7 @@ mod copy {
     }
 
     /// The program file to start again.
-    pub fn own_path() -> Result<PathBuf, String> {
+    pub fn program_path() -> Result<PathBuf, String> {
         std::env::current_exe().map_err(|err| {
             format!(
                 "Argos could not locate its own program file, so it cannot restart itself with \
@@ -250,27 +256,29 @@ mod platform {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    use super::copy::{CARRIED, DISMISSED, identity, own_path, session};
+    use super::privileged_copy::{
+        DISMISSED_MESSAGE, FORWARDED_VARIABLES, program_path, session_variables, user_and_group,
+    };
 
     /// Comes before each variable the privileged copy is given.
-    const FLAG: &str = "--session";
+    const SESSION_FLAG: &str = "--session";
 
-    pub fn start() -> Result<bool, String> {
-        let root = identity().is_some_and(|(user, _)| user == 0);
-        match split(std::env::args().skip(1)) {
+    pub fn acquire_privileges() -> Result<bool, String> {
+        let root = user_and_group().is_some_and(|(user, _)| user == 0);
+        match take_session(std::env::args().skip(1)) {
             // The copy `pkexec` started. GTK reads the session from the
             // environment a program starts with, so it starts once more.
             (Some(session), others) if root => Err(format!(
                 "Argos could not restart itself with the desktop session it needs: {}",
-                restart(session, others)
+                restart_with_session(session, others)
             )),
             // That program, or `sudo` in a terminal.
             (None, _) if root => Ok(true),
-            _ => relaunch().map(|()| false),
+            _ => relaunch_as_root().map(|()| false),
         }
     }
 
-    pub fn report(reason: &str) {
+    pub fn show_error(reason: &str) {
         let dialogs: [(&str, &[&str]); 2] = [
             ("zenity", &["--error", "--title=Argos", "--text"]),
             ("kdialog", &["--title", "Argos", "--error"]),
@@ -285,13 +293,13 @@ mod platform {
     }
 
     /// Asks `pkexec` for a privileged copy, and returns when it has closed.
-    fn relaunch() -> Result<(), String> {
+    fn relaunch_as_root() -> Result<(), String> {
         let status = Command::new("pkexec")
-            .arg(own_path()?)
+            .arg(program_path()?)
             .args(
-                session()
+                session_variables()
                     .into_iter()
-                    .flat_map(|pair| [FLAG.to_owned(), pair]),
+                    .flat_map(|pair| [SESSION_FLAG.to_owned(), pair]),
             )
             .status()
             .map_err(|err| {
@@ -303,7 +311,7 @@ mod platform {
         match status.code() {
             Some(0) => Ok(()),
             // `pkexec`'s own: not authorised, and dismissed.
-            Some(126 | 127) => Err(DISMISSED.to_owned()),
+            Some(126 | 127) => Err(DISMISSED_MESSAGE.to_owned()),
             _ => Err(format!(
                 "Argos could not obtain administrator privileges ({status})."
             )),
@@ -312,7 +320,7 @@ mod platform {
 
     /// Replaces this program with one that has `session` in its environment.
     /// Returns only when that failed.
-    fn restart(session: Vec<(String, String)>, others: Vec<String>) -> io::Error {
+    fn restart_with_session(session: Vec<(String, String)>, others: Vec<String>) -> io::Error {
         match std::env::current_exe() {
             Ok(own) => Command::new(own).args(others).envs(session).exec(),
             Err(err) => err,
@@ -321,13 +329,13 @@ mod platform {
 
     /// Takes the session out of the arguments: what it holds, if there is one,
     /// and the arguments that are not part of it.
-    fn split(
+    fn take_session(
         mut args: impl Iterator<Item = String>,
     ) -> (Option<Vec<(String, String)>>, Vec<String>) {
         let (mut session, mut others) = (None, Vec::new());
         while let Some(arg) = args.next() {
-            if arg == FLAG {
-                let variable = args.next().as_deref().and_then(accept);
+            if arg == SESSION_FLAG {
+                let variable = args.next().as_deref().and_then(parse_forwarded_variable);
                 session.get_or_insert_with(Vec::new).extend(variable);
             } else {
                 others.push(arg);
@@ -336,20 +344,20 @@ mod platform {
         (session, others)
     }
 
-    /// Reads one `NAME=VALUE`, and refuses a name that is not in [`CARRIED`].
+    /// Reads one `NAME=VALUE`, and refuses a name that is not in [`FORWARDED_VARIABLES`].
     ///
     /// This is the security boundary: the value comes from an unprivileged
     /// caller and is about to enter the environment of a root process.
-    fn accept(pair: &str) -> Option<(String, String)> {
+    fn parse_forwarded_variable(pair: &str) -> Option<(String, String)> {
         let (name, value) = pair.split_once('=')?;
-        CARRIED
+        FORWARDED_VARIABLES
             .contains(&name)
             .then(|| (name.to_owned(), value.to_owned()))
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{accept, split};
+        use super::{parse_forwarded_variable, take_session};
 
         #[test]
         fn a_variable_on_the_list_is_taken_up_to_its_end() {
@@ -359,7 +367,7 @@ mod platform {
                 ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
             ] {
                 assert_eq!(
-                    accept(&format!("{name}={value}")),
+                    parse_forwarded_variable(&format!("{name}={value}")),
                     Some((name.to_owned(), value.to_owned()))
                 );
             }
@@ -377,7 +385,11 @@ mod platform {
                 "DISPLAY",
                 "",
             ] {
-                assert_eq!(accept(hostile), None, "{hostile:?} must not be carried");
+                assert_eq!(
+                    parse_forwarded_variable(hostile),
+                    None,
+                    "{hostile:?} must not be carried"
+                );
             }
         }
 
@@ -391,10 +403,10 @@ mod platform {
                 "--session",
                 "PATH=/tmp",
             ];
-            let (session, others) = split(args.into_iter().map(str::to_owned));
+            let (session, others) = take_session(args.into_iter().map(str::to_owned));
             assert_eq!(session, Some(vec![("DISPLAY".to_owned(), ":0".to_owned())]));
             assert_eq!(others, ["--other"]);
-            assert_eq!(split(others.into_iter()).0, None);
+            assert_eq!(take_session(others.into_iter()).0, None);
         }
     }
 }
@@ -403,21 +415,21 @@ mod platform {
 mod platform {
     use std::process::Command;
 
-    use super::copy::{DISMISSED, own_path, session};
+    use super::privileged_copy::{DISMISSED_MESSAGE, program_path, session_variables};
     use super::{applescript_quote, shell_quote};
 
     /// Tells the privileged copy that it is one.
-    const MARKER: &str = "ARGOS_ELEVATED";
+    const ELEVATED_VARIABLE: &str = "ARGOS_ELEVATED";
 
     /// Root's home directory, which nobody else may read. It says whether the
     /// privileges were really given.
-    const ROOT_ONLY: &str = "/var/root";
+    const ROOT_ONLY_DIR: &str = "/var/root";
 
-    pub fn start() -> Result<bool, String> {
-        if std::env::var_os(MARKER).is_none() {
-            return relaunch().map(|()| false);
+    pub fn acquire_privileges() -> Result<bool, String> {
+        if std::env::var_os(ELEVATED_VARIABLE).is_none() {
+            return relaunch_as_root().map(|()| false);
         }
-        if std::fs::read_dir(ROOT_ONLY).is_ok() {
+        if std::fs::read_dir(ROOT_ONLY_DIR).is_ok() {
             return Ok(true);
         }
         Err(
@@ -427,8 +439,8 @@ mod platform {
         )
     }
 
-    pub fn report(reason: &str) {
-        let _ = osascript(&format!(
+    pub fn show_error(reason: &str) {
+        let _ = run_osascript(&format!(
             "display alert \"Argos\" message {} as critical",
             applescript_quote(reason)
         ));
@@ -438,14 +450,17 @@ mod platform {
     ///
     /// It runs in the background, so that `osascript` returns at once instead
     /// of staying for the length of a scan. Nothing listens to its streams.
-    fn relaunch() -> Result<(), String> {
-        let session: Vec<_> = session().iter().map(|pair| shell_quote(pair)).collect();
+    fn relaunch_as_root() -> Result<(), String> {
+        let session: Vec<_> = session_variables()
+            .iter()
+            .map(|pair| shell_quote(pair))
+            .collect();
         let command = format!(
-            "{MARKER}=1 env {} {} >/dev/null 2>&1 &",
+            "{ELEVATED_VARIABLE}=1 env {} {} >/dev/null 2>&1 &",
             session.join(" "),
-            shell_quote(&own_path()?.to_string_lossy())
+            shell_quote(&program_path()?.to_string_lossy())
         );
-        let asked = osascript(&format!(
+        let asked = run_osascript(&format!(
             "do shell script {} with administrator privileges",
             applescript_quote(&command)
         ))
@@ -455,7 +470,7 @@ mod platform {
             Ok(())
         // What `osascript` says when the person dismisses the request.
         } else if said.contains("-128") {
-            Err(DISMISSED.to_owned())
+            Err(DISMISSED_MESSAGE.to_owned())
         } else {
             Err(format!(
                 "Argos could not obtain administrator privileges: {}",
@@ -464,7 +479,7 @@ mod platform {
         }
     }
 
-    fn osascript(statement: &str) -> std::io::Result<std::process::Output> {
+    fn run_osascript(statement: &str) -> std::io::Result<std::process::Output> {
         Command::new("osascript").arg("-e").arg(statement).output()
     }
 }
@@ -475,11 +490,11 @@ mod platform {
         clippy::unnecessary_wraps,
         reason = "the platforms that ask can be refused"
     )]
-    pub fn start() -> Result<bool, String> {
+    pub fn acquire_privileges() -> Result<bool, String> {
         Ok(true)
     }
 
-    pub fn report(reason: &str) {
+    pub fn show_error(reason: &str) {
         eprintln!("argos: {reason}");
     }
 }
@@ -509,9 +524,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn both_ways_of_asking_who_runs_this_agree() {
-        let known = super::copy::identity();
+        let known = super::privileged_copy::user_and_group();
         assert!(known.is_some());
-        assert_eq!(super::copy::ask_id(), known);
+        assert_eq!(super::privileged_copy::query_id_program(), known);
     }
 
     #[test]

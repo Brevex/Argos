@@ -32,34 +32,34 @@ use tauri::{AppHandle, Emitter, State};
 
 /// The event that carries what the engine says to the page. There is one for
 /// every kind of message, and each says which kind it is.
-const EVENT: &str = "argos://engine";
+const ENGINE_EVENT: &str = "argos://engine";
 
 /// Where the page's preferences are kept, in the home of whoever opened Argos.
 ///
 /// The web view's own storage belongs to the administrator: everybody at this
 /// computer would share a theme chosen there, and nobody would find it.
-const PREFERENCES: &str = ".config/argos/ui.json";
+const PREFERENCES_PATH: &str = ".config/argos/ui.json";
 
 /// The engine the window talks to. There is one at a time, because two scans
 /// would compete for the disk.
 #[derive(Default)]
-struct Shell {
+struct EngineConnection {
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
-impl Shell {
-    /// Makes one call, and has `read` take what was asked for out of the
+impl EngineConnection {
+    /// Makes one call, and has `extract` take what was asked for out of the
     /// answer.
     async fn call<T: Send + 'static>(
         &self,
         call: Call,
-        read: fn(Reply) -> Option<T>,
+        extract: fn(Reply) -> Option<T>,
     ) -> Result<T, String> {
-        let engine = lock(&self.engine)
+        let engine = lock_ignoring_poison(&self.engine)
             .clone()
             .ok_or("not connected to the recovery engine")?;
-        aside(move || {
-            read(engine.call(call)?)
+        run_blocking(move || {
+            extract(engine.call(call)?)
                 .ok_or_else(|| "the engine answered with an unexpected shape".to_owned())
         })
         .await
@@ -68,7 +68,7 @@ impl Shell {
 
 /// Runs `work` where it may block. The engine answers at the speed of a disk,
 /// and the window has to keep drawing.
-async fn aside<T: Send + 'static>(
+async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)
@@ -78,75 +78,82 @@ async fn aside<T: Send + 'static>(
 
 /// Starts an engine. One that was connected before is told to stop.
 #[tauri::command]
-async fn connect(app: AppHandle, shell: State<'_, Shell>) -> Result<(), String> {
-    let engine = aside(move || {
-        Engine::connect(move |said| {
+async fn connect(app: AppHandle, connection: State<'_, EngineConnection>) -> Result<(), String> {
+    let engine = run_blocking(move || {
+        Engine::connect(move |notification| {
             // Fails only when the window is gone, and nobody is left to tell.
-            let _ = app.emit(EVENT, said);
+            let _ = app.emit(ENGINE_EVENT, notification);
         })
     })
     .await?;
-    let before = lock(&shell.engine).replace(Arc::new(engine));
-    drop(before);
+    let previous = lock_ignoring_poison(&connection.engine).replace(Arc::new(engine));
+    drop(previous);
     Ok(())
 }
 
 /// The media this machine exposes.
 #[tauri::command]
-async fn devices(shell: State<'_, Shell>) -> Result<Inventory, String> {
-    let read = |reply| match reply {
+async fn devices(connection: State<'_, EngineConnection>) -> Result<Inventory, String> {
+    let extract = |reply| match reply {
         Reply::Inventory(inventory) => Some(*inventory),
         _ => None,
     };
-    shell.call(Call::DevicesList, read).await
+    connection.call(Call::DevicesList, extract).await
 }
 
 /// Starts a scan. What it recovers goes to the destination folder, and the page
 /// never reads it back.
 #[tauri::command]
-async fn scan_start(shell: State<'_, Shell>, request: ScanRequest) -> Result<ScanStarted, String> {
-    let read = |reply| match reply {
+async fn scan_start(
+    connection: State<'_, EngineConnection>,
+    request: ScanRequest,
+) -> Result<ScanStarted, String> {
+    let extract = |reply| match reply {
         Reply::Started(started) => Some(started),
         _ => None,
     };
-    shell.call(Call::ScanStart(Box::new(request)), read).await
+    connection
+        .call(Call::ScanStart(Box::new(request)), extract)
+        .await
 }
 
 /// Copies a disk into an image file, for scans to read instead of the disk.
 #[tauri::command]
 async fn acquire_start(
-    shell: State<'_, Shell>,
+    connection: State<'_, EngineConnection>,
     source: String,
     to: String,
 ) -> Result<AcquireStarted, String> {
-    let read = |reply| match reply {
+    let extract = |reply| match reply {
         Reply::Acquiring(started) => Some(started),
         _ => None,
     };
-    shell.call(Call::AcquireStart { source, to }, read).await
+    connection
+        .call(Call::AcquireStart { source, to }, extract)
+        .await
 }
 
 /// Suspends the running scan, which keeps what it has.
 #[tauri::command]
-async fn scan_pause(shell: State<'_, Shell>) -> Result<(), String> {
-    shell.call(Call::ScanPause, done).await
+async fn scan_pause(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.call(Call::ScanPause, done).await
 }
 
 /// Resumes a paused scan.
 #[tauri::command]
-async fn scan_resume(shell: State<'_, Shell>) -> Result<(), String> {
-    shell.call(Call::ScanResume, done).await
+async fn scan_resume(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.call(Call::ScanResume, done).await
 }
 
 /// Stops the running scan or copy, which keeps what it has.
 #[tauri::command]
-async fn scan_cancel(shell: State<'_, Shell>) -> Result<(), String> {
-    shell.call(Call::ScanCancel, done).await
+async fn scan_cancel(connection: State<'_, EngineConnection>) -> Result<(), String> {
+    connection.call(Call::ScanCancel, done).await
 }
 
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "`Shell::call` hands every reader the answer itself; this one has nothing to take"
+    reason = "`EngineConnection::call` hands every reader the answer itself; this one has nothing to take"
 )]
 fn done(reply: Reply) -> Option<()> {
     matches!(reply, Reply::Done(_)).then_some(())
@@ -163,26 +170,26 @@ fn invoker_home() -> String {
 /// none, or none that can be read: a window without a preference still draws.
 #[tauri::command]
 fn preferences_read() -> String {
-    elevate::home::read(PREFERENCES).unwrap_or_default()
+    elevate::home::read(PREFERENCES_PATH).unwrap_or_default()
 }
 
 /// Replaces the stored preferences. Those that cannot be stored last as long as
 /// the window.
 #[tauri::command]
 fn preferences_write(text: &str) -> Result<(), String> {
-    elevate::home::write(PREFERENCES, text)
-        .map_err(|err| format!("cannot write {PREFERENCES}: {err}"))
+    elevate::home::write(PREFERENCES_PATH, text)
+        .map_err(|err| format!("cannot write {PREFERENCES_PATH}: {err}"))
 }
 
 fn main() {
-    match elevate::start() {
+    match elevate::acquire_privileges() {
         Ok(true) => {}
         Ok(false) => return,
-        Err(reason) => return elevate::report(&reason),
+        Err(reason) => return elevate::show_error(&reason),
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Shell::default())
+        .manage(EngineConnection::default())
         .invoke_handler(tauri::generate_handler![
             connect,
             devices,
@@ -211,24 +218,24 @@ const ENGINE_PATH_VAR: &str = "ARGOS_ENGINE";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 /// How often a closing connection looks whether the engine has left.
-const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The calls without an answer yet, by request id.
 ///
 /// `None` once the connection is over, so that a call made too late fails
 /// instead of waiting for ever.
-type Waiting = Mutex<Option<HashMap<u64, SyncSender<Outcome>>>>;
+type PendingCalls = Mutex<Option<HashMap<u64, SyncSender<Outcome>>>>;
 
 /// A running engine.
 struct Engine {
     child: Mutex<Child>,
-    waiting: Arc<Waiting>,
+    pending_calls: Arc<PendingCalls>,
     next_id: AtomicU64,
 }
 
 impl Engine {
     /// Starts the engine and agrees with it on the wire format. What it says
-    /// without being asked goes to `tell`.
+    /// without being asked goes to `on_notification`.
     ///
     /// The engine inherits this process' privileges, which are the ones a raw
     /// disk needs (see [`elevate`]).
@@ -238,16 +245,16 @@ impl Engine {
     /// Fails when the engine cannot be found or started, and when it speaks
     /// another [`SCHEMA_VERSION`]: two builds that disagree about the format
     /// would misread each other.
-    fn connect(tell: impl Fn(Notification) + Send + 'static) -> Result<Self, String> {
-        let mut command = Command::new(locate()?);
+    fn connect(on_notification: impl Fn(Notification) + Send + 'static) -> Result<Self, String> {
+        let mut command = Command::new(locate_engine()?);
         command.arg("serve");
-        Self::start(command, tell)
+        Self::start(command, on_notification)
     }
 
     /// Runs `command` as the engine and shakes hands with it.
     fn start(
         mut command: Command,
-        tell: impl Fn(Notification) + Send + 'static,
+        on_notification: impl Fn(Notification) + Send + 'static,
     ) -> Result<Self, String> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -256,13 +263,15 @@ impl Engine {
             .spawn()
             .map_err(|err| format!("cannot start the recovery engine ({command:?}): {err}"))?;
         let output = child.stdout.take().ok_or("the engine has no output")?;
-        let waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let pending_calls = Arc::new(Mutex::new(Some(HashMap::new())));
         let engine = Self {
             child: Mutex::new(child),
-            waiting: Arc::clone(&waiting),
+            pending_calls: Arc::clone(&pending_calls),
             next_id: AtomicU64::new(0),
         };
-        std::thread::spawn(move || listen(BufReader::new(output), &waiting, tell));
+        std::thread::spawn(move || {
+            dispatch_messages(BufReader::new(output), &pending_calls, on_notification);
+        });
 
         let schema = SCHEMA_VERSION;
         match engine.call(Call::Handshake { schema })? {
@@ -286,20 +295,20 @@ impl Engine {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let line = argos_ipc::to_line(&Request::new(id, call))
             .map_err(|err| format!("cannot encode the request: {err}"))?;
-        let gone = || "the recovery engine stopped before answering".to_owned();
+        let stopped = || "the recovery engine stopped before answering".to_owned();
 
-        let (answer, answered) = mpsc::sync_channel(1);
-        lock(&self.waiting)
+        let (outcome_sender, outcome) = mpsc::sync_channel(1);
+        lock_ignoring_poison(&self.pending_calls)
             .as_mut()
-            .ok_or_else(gone)?
-            .insert(id, answer);
-        lock(&self.child)
+            .ok_or_else(stopped)?
+            .insert(id, outcome_sender);
+        lock_ignoring_poison(&self.child)
             .stdin
             .as_mut()
-            .ok_or_else(gone)?
+            .ok_or_else(stopped)?
             .write_all(line.as_bytes())
             .map_err(|err| format!("cannot reach the recovery engine: {err}"))?;
-        match answered.recv().map_err(|_closed| gone())? {
+        match outcome.recv().map_err(|_closed| stopped())? {
             Outcome::Result(reply) => Ok(*reply),
             Outcome::Error(failure) => Err(failure.message),
         }
@@ -308,7 +317,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        lock(&self.waiting).take();
+        lock_ignoring_poison(&self.pending_calls).take();
         let child = self.child.get_mut().unwrap_or_else(PoisonError::into_inner);
         // The end of its input is what tells the engine to stop.
         drop(child.stdin.take());
@@ -316,7 +325,7 @@ impl Drop for Engine {
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(SHUTDOWN_POLL),
+                Ok(None) => std::thread::sleep(SHUTDOWN_POLL_INTERVAL),
                 Err(_) => break,
             }
         }
@@ -335,38 +344,42 @@ impl Drop for Engine {
 /// An end that this side did not ask for is told too, in the engine's own words.
 /// An engine that was killed says nothing, and the window would show a run under
 /// way for ever.
-fn listen(output: impl BufRead, waiting: &Waiting, tell: impl Fn(Notification)) {
+fn dispatch_messages(
+    output: impl BufRead,
+    pending_calls: &PendingCalls,
+    on_notification: impl Fn(Notification),
+) {
     for line in output.lines().map_while(Result::ok) {
         if let Ok(response) = serde_json::from_str::<Response>(&line) {
             let caller = response
                 .id
-                .and_then(|id| lock(waiting).as_mut()?.remove(&id));
+                .and_then(|id| lock_ignoring_poison(pending_calls).as_mut()?.remove(&id));
             if let Some(caller) = caller {
                 let _ = caller.send(response.outcome);
             }
         } else if let Ok(notification) = serde_json::from_str(&line) {
-            tell(notification);
+            on_notification(notification);
         }
     }
-    if lock(waiting).take().is_some() {
-        tell(Notification::Warning(Warning {
+    if lock_ignoring_poison(pending_calls).take().is_some() {
+        on_notification(Notification::Warning(Warning {
             text: "the recovery engine stopped unexpectedly".to_owned(),
         }));
-        tell(Notification::State(argos_ipc::State {
+        on_notification(Notification::State(argos_ipc::State {
             state: "failed".to_owned(),
         }));
     }
 }
 
 /// Where the engine's program file is.
-fn locate() -> Result<PathBuf, String> {
+fn locate_engine() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os(ENGINE_PATH_VAR) {
         return Ok(path.into());
     }
     let name = format!("argos{}", std::env::consts::EXE_SUFFIX);
     std::env::current_exe()
         .ok()
-        .map(|own| own.with_file_name(&name))
+        .map(|program| program.with_file_name(&name))
         .filter(|path| path.is_file())
         .ok_or_else(|| {
             format!(
@@ -378,7 +391,7 @@ fn locate() -> Result<PathBuf, String> {
 
 /// Locks `mutex` even after a panic elsewhere: what these guard is whole
 /// between two statements, and one failed call must not end the connection.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -386,7 +399,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::cell::RefCell;
 
-    use super::{Command, Engine, HashMap, Mutex, Notification, Outcome, listen, lock, mpsc};
+    use super::{
+        Command, Engine, HashMap, Mutex, Notification, Outcome, dispatch_messages,
+        lock_ignoring_poison, mpsc,
+    };
 
     #[test]
     fn answers_reach_their_calls_and_the_rest_is_passed_on_until_the_end() {
@@ -399,9 +415,9 @@ mod tests {
             "\n",
         );
         let (first, second) = (mpsc::sync_channel(1), mpsc::sync_channel(1));
-        let waiting = Mutex::new(Some(HashMap::from([(7, first.0), (8, second.0)])));
+        let pending_calls = Mutex::new(Some(HashMap::from([(7, first.0), (8, second.0)])));
         let told = RefCell::new(Vec::new());
-        listen(said.as_bytes(), &waiting, |notification| {
+        dispatch_messages(said.as_bytes(), &pending_calls, |notification| {
             told.borrow_mut().push(notification);
         });
 
@@ -415,12 +431,12 @@ mod tests {
                 if stored.artifacts == 3 && state.state == "failed"
         ));
         assert!(
-            lock(&waiting).is_none(),
+            lock_ignoring_poison(&pending_calls).is_none(),
             "a call made after the end would wait for ever"
         );
 
         // An end that was asked for is not news.
-        listen(&b""[..], &waiting, |notification| {
+        dispatch_messages(&b""[..], &pending_calls, |notification| {
             told.borrow_mut().push(notification);
         });
         assert_eq!(told.borrow().len(), 3);
