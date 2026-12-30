@@ -197,6 +197,34 @@ there. A disk that is mounted changes while it is read, though not by Argos. Tha
 is worth a warning and no refusal: to read a system that is running is at times
 all there is.
 
+## What each system is asked
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| reads | with `O_DIRECT`, or through the cache where the kernel refuses that | the raw node, `/dev/rdiskN` | with `FILE_FLAG_NO_BUFFERING` |
+| size and sectors | `BLKGETSIZE64`, `BLKSSZGET`, sysfs | `DKIOCGETBLOCKCOUNT`, `DKIOCGETBLOCKSIZE`, `DKIOCGETPHYSICALBLOCKSIZE` | `IOCTL_DISK_GET_LENGTH_INFO`, `IOCTL_DISK_GET_DRIVE_GEOMETRY`, a storage property |
+| solid state, TRIM | sysfs, `queue/` | `DKIOCISSOLIDSTATE`, `DKIOCGETFEATURES` | storage properties |
+| what is mounted | `/proc/self/mountinfo` | `getfsstat`, `diskutil info -plist` | the volumes and their extents |
+
+A disk is read past the cache of the system, because the sweep of a whole one
+would push everything else out of it. Linux and Windows then read only into
+memory that begins at a multiple of the sector. To list the disks takes no
+privileges on any system, since people decide from the list what to read. So on
+macOS and Windows it has neither the size nor the kind, which only an open disk
+tells.
+
+The sectors that a disk really has count only for a whole disk, or on Linux for a
+partition that begins with one of them. `diskutil` runs with the privileges of
+this program, so it is called by its absolute path. The answers of a Windows
+driver are taken as bytes, each field at its offset: a `BOOLEAN` there may hold
+any value, and a `bool` of Rust only 0 or 1. An answer shorter than asked for is
+refused, or the zeros behind it would pass for what the disk said.
+
+File systems that keep nothing on a disk of this machine are a list in
+[linux.rs](../crates/argos_device/src/platform/linux.rs), because the source of a
+mount may call itself anything. One that is missing there counts as unknown,
+which refuses a destination and never trusts one by mistake.
+
 ## Where to change what
 
 Paths are inside `crates/`, and in the first five rows inside
