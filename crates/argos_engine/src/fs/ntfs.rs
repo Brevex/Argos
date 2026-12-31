@@ -429,7 +429,8 @@ impl Ntfs {
     ) {
         let mut extensions_left = self.record_count();
         let mut next_number = 0;
-        let (extents, record_bytes) = (&self.mft_extents, Some(self.record_bytes));
+        let extents = &self.mft_extents;
+        let record_bytes = Some(self.record_bytes);
         for_each_record(src, extents, record_bytes, |src, at, raw| {
             let number = next_number;
             next_number += 1;

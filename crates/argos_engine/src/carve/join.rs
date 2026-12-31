@@ -336,7 +336,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         if let Some(join) = self.best_join(evidence_end)? {
             self.follow(join);
         } else if !self.prefix.evidence_end.is_drop {
-            let (prefix, first) = (&self.prefix, self.first_mcu());
+            let prefix = &self.prefix;
+            let first = self.first_mcu();
             self.earlier_ends
                 .get_or_insert_with(|| prefix.deepest_drops(first));
         } else if self.unexplained_drops.len() < MAX_UNEXPLAINED_DROPS {
@@ -384,7 +385,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn find_joins_behind(&mut self, cut: CutPoint, is_drop: bool) -> Result<Vec<Join>, Cancelled> {
-        let (prefix, first) = (&self.prefix, cut.mcu_index());
+        let prefix = &self.prefix;
+        let first = cut.mcu_index();
         if !prefix.is_last_cut(cut)
             && prefix.photograph.row_evidence(&prefix.samples, first) >= MIN_SURE_ROW_EVIDENCE
         {
@@ -408,7 +410,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn propose(&self, cut: CutPoint, predictor: &Predictor<'_>) -> Vec<Proposal> {
-        let (photograph, joins) = (self.decoder.photograph, &self.decoder.joins);
+        let photograph = self.decoder.photograph;
+        let joins = &self.decoder.joins;
         let own: Spans = photograph
             .piece_ranges(joins, cut.offset.saturating_add(1))
             .collect();
@@ -417,7 +420,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
                 || own.contains(offset)
                 || self.rejected.contains(&(joins.len(), offset))
         };
-        let (runs, grid) = (self.area.runs, photograph.grids.own());
+        let runs = self.area.runs;
+        let grid = photograph.grids.own();
         let samples = &self.prefix.samples[..cut.mcu_index()];
         let expected = ExpectedMcus::new(&photograph.header, predictor, samples);
         let mut proposals = runs.propose(&expected, cut.offset, grid, is_excluded);
@@ -449,7 +453,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
             .photograph
             .mcus_per_row()
             .next_multiple_of(WINDOW_MCUS);
-        let (next, mcus) = (dropped_at + row, self.prefix.samples.len());
+        let next = dropped_at + row;
+        let mcus = self.prefix.samples.len();
         if next >= mcus || !self.prefix.makes_up_for_drop(dropped_at) {
             self.unexplained_drops.push(Position {
                 piece: self.decoder.joins.len(),
@@ -568,7 +573,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn assembly(&self, end: Option<u64>) -> Assembly {
-        let (photograph, joins) = (self.decoder.photograph, &self.decoder.joins);
+        let photograph = self.decoder.photograph;
+        let joins = &self.decoder.joins;
         let furthest = end.map_or_else(
             || Position::at(joins.len(), self.decoder.own_end(&self.prefix)),
             |offset| Position {
@@ -635,7 +641,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn missing_evidence_behind(&self, drop: &Position, is_complete: bool) -> f32 {
-        let (prefix, first) = (&self.prefix, drop.mcu_index);
+        let prefix = &self.prefix;
+        let first = drop.mcu_index;
         let next = self.decoder.joins.get(drop.piece);
         if is_complete && next.is_none() {
             return 0.0;
@@ -779,7 +786,8 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
     fn score(&mut self, offset: u64, max_mcus: usize) -> CandidateScore {
         const LAST_WINDOWS: usize = 16;
 
-        let (samples, first) = (&mut self.samples, self.cut.mcu_index());
+        let samples = &mut self.samples;
+        let first = self.cut.mcu_index();
         let photograph = self.decoder.photograph;
         let start = Continuation {
             cut: self.cut,
@@ -898,7 +906,8 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
         let mut prefix = self.decode_last_piece(samples);
         prefix.evidence_end = prefix.find_evidence_end(first);
         prefix.overlay = self.photograph.thumbnail.as_ref().and_then(|thumbnail| {
-            let (header, one_picture) = (&self.photograph.header, prefix.evidence_end.mcu_index);
+            let header = &self.photograph.header;
+            let one_picture = prefix.evidence_end.mcu_index;
             ThumbnailOverlay::best_match(thumbnail, header, &prefix.samples, one_picture)
         });
         if prefix.overlay.is_some() {
@@ -1005,10 +1014,12 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
     fn foreign_piece_evidence(&mut self, prefix: &DecodedPrefix<'_>) -> Option<f32> {
         let cut = *prefix.cuts.last()?;
         let first = cut.mcu_index();
-        let (mut samples, mut end) = (prefix.samples.clone(), prefix.end);
+        let mut samples = prefix.samples.clone();
+        let mut end = prefix.end;
         if end == PieceEnd::Broke {
             samples.truncate(first);
-            let (header, offset) = (self.photograph.header.without_limits(), cut.offset);
+            let header = self.photograph.header.without_limits();
+            let offset = cut.offset;
             let start = Continuation { cut, offset };
             let piece = self.decode_with(&header, start, TRIAL_MCUS, &mut samples);
             self.cost.add_probe_bytes(piece.bytes_read);
@@ -1101,7 +1112,8 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
     }
 
     fn find_other_picture(&mut self, prefix: &DecodedPrefix<'_>) -> Option<CutPoint> {
-        let (overlay, last) = (prefix.overlay.as_ref()?, prefix.cuts.last()?);
+        let overlay = prefix.overlay.as_ref()?;
+        let last = prefix.cuts.last()?;
         let photograph = self.photograph;
         let samples = &prefix.samples[..last.mcu_index()];
         let mut candidates = prefix.cuts.clone();
@@ -1247,7 +1259,8 @@ impl DecodedPrefix<'_> {
         let Some(before) = cluster.checked_sub(1) else {
             return true;
         };
-        let (first, samples) = (self.cuts[before].mcu_index(), &self.samples[..end]);
+        let first = self.cuts[before].mcu_index();
+        let samples = &self.samples[..end];
         is_flat_across(samples, first) || {
             let predictor = self.predictor(first);
             let curve = predictor.evidence_curve(samples, first, RowsAbove::BeforeData);
@@ -1256,7 +1269,8 @@ impl DecodedPrefix<'_> {
     }
 
     fn last_own_cut(&self) -> Option<CutPoint> {
-        let (cuts, evidence_end) = (&self.cuts, self.evidence_end.mcu_index);
+        let cuts = &self.cuts;
+        let evidence_end = self.evidence_end.mcu_index;
         let continues_picture =
             |cluster: usize| self.cluster_continues_picture(cluster, evidence_end);
         let within = cuts.partition_point(|cut| cut.mcu_index() <= evidence_end);
@@ -1311,7 +1325,8 @@ impl DecodedPrefix<'_> {
         const MAX_ROWS: usize = 2;
 
         let max_mcus = MAX_ROWS * self.photograph.mcus_per_row();
-        let (mut highest, mut highest_at, mut depth) = (0.0_f32, first, 0.0_f32);
+        let (mut highest, mut highest_at) = (0.0_f32, first);
+        let mut depth = 0.0_f32;
         let mut drops: Vec<(f32, usize)> = Vec::new();
         let evidence = self
             .predictor(first)
@@ -1332,7 +1347,8 @@ impl DecodedPrefix<'_> {
 
     fn makes_up_for_drop(&self, at: usize) -> bool {
         let end = self.samples.len().min(at + LONG_TRIAL_MCUS);
-        let (samples, predictor) = (&self.samples[..end], self.predictor(at));
+        let samples = &self.samples[..end];
+        let predictor = self.predictor(at);
         let behind = predictor.evidence_curve(samples, at, RowsAbove::BeforeData);
         let with_drop = predictor.evidence_curve(samples, at, RowsAbove::All);
         let lowest = with_drop.into_iter().fold(0.0, f32::min);
@@ -1504,8 +1520,11 @@ mod tests {
     #[test]
     fn what_is_no_image_to_its_reader_is_not_whole() {
         let image = photo_jpeg(320, 240, 0x101E_0001);
-        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let (start, grid, taken) = (ByteOffset::new(0), ClusterGrid::default(), Spans::default());
+        let src = &mut Cursor::new(&image);
+        let len = image.len() as u64;
+        let start = ByteOffset::new(0);
+        let grid = ClusterGrid::default();
+        let taken = Spans::default();
         let photograph = Photograph::read(src, start, len, grid, &mut Scratch::new())
             .expect("memory")
             .expect("a header");

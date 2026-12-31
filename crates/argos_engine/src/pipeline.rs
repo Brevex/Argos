@@ -109,7 +109,8 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         }
         let (chunk_sender, chunks) = crossbeam_channel::bounded(depth);
         let mut swept = thread::scope(|scope| {
-            let (stages, control) = (self.config.stages, self.monitor.control);
+            let stages = self.config.stages;
+            let control = self.monitor.control;
             let start_worker = |_| {
                 let (chunks, buffers) = (chunks.clone(), buffer_sender.clone());
                 scope.spawn(move || scan_chunks(&chunks, &buffers, stages, control))
@@ -140,7 +141,8 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         buffers: &Receiver<Vec<u8>>,
     ) {
         let Range { start, end } = self.range.into();
-        let (mut position, mut reported) = (start, 0);
+        let mut position = start;
+        let mut reported = 0;
         while position < end
             && !stage.must_stop()
             && let Ok(mut bytes) = buffers.recv()
@@ -273,7 +275,8 @@ impl SweepResult {
         detector: &Detector,
         stages: Stages,
     ) {
-        let (images, structures) = (&mut self.candidates, &mut self.fs_structures);
+        let images = &mut self.candidates;
+        let structures = &mut self.fs_structures;
         if stages.carving
             && !detector.find_signatures(window, start, MAX_CANDIDATES_PER_WORKER, images)
         {
@@ -357,7 +360,8 @@ fn locate_unreadable_blocks<V: Read + Seek>(
             block += 1;
             continue;
         }
-        let (mut last, mut step) = (block, 1);
+        let mut last = block;
+        let mut step = 1;
         while last + step < end && !reads(last + step) {
             last += step;
             step *= 2;
@@ -484,7 +488,8 @@ fn validate_within_readable<R: Read + Seek>(
     unreadable_from: u64,
     scratch: &mut Scratch,
 ) -> (Verdict, u64) {
-    let (start, mut limit) = (ByteOffset::new(range.start), range.end);
+    let start = ByteOffset::new(range.start);
+    let mut limit = range.end;
     loop {
         match carve::validate(format, src, start, limit, scratch) {
             Ok(verdict) => return (verdict, limit),
@@ -626,7 +631,8 @@ fn for_each_parallel<T: Sync, W: Send>(
     stage: &RunningStage<'_>,
     work: impl Fn(&mut W, usize, &T) + Sync,
 ) {
-    let (next, work) = (&AtomicUsize::new(0), &work);
+    let next = &AtomicUsize::new(0);
+    let work = &work;
     thread::scope(|scope| {
         for worker in workers {
             scope.spawn(move || {
@@ -979,7 +985,8 @@ mod tests {
 
     #[test]
     fn a_tick_reports_a_stage_that_has_not_finished_an_item() {
-        let (control, events) = (Control::default(), Events::new());
+        let control = Control::default();
+        let events = Events::new();
         let mut stage = stage_with_budget(&control, &events, Duration::from_mins(10));
 
         stage.tick();
@@ -1009,7 +1016,8 @@ mod tests {
 
     #[test]
     fn time_spent_paused_is_not_taken_from_a_budget() {
-        let (control, events) = (Control::default(), Events::new());
+        let control = Control::default();
+        let events = Events::new();
         let mut stage = stage_with_budget(&control, &events, Duration::from_mins(10));
         stage.started -= Duration::from_hours(8);
         assert!(stage.is_out_of_time(), "the premise: hours went by");
@@ -1028,7 +1036,8 @@ mod tests {
 
     #[test]
     fn a_stage_that_overran_its_budget_reports_it_full_and_not_past_full() {
-        let (control, events) = (Control::default(), Events::new());
+        let control = Control::default();
+        let events = Events::new();
         let mut stage = stage_with_budget(&control, &events, Duration::from_secs(10));
 
         stage.started -= Duration::from_secs(90);
@@ -1082,7 +1091,8 @@ mod tests {
     #[test]
     fn a_view_gives_up_the_block_that_was_asked_for_least_lately() {
         let medium = vec![7; (MAX_CACHED_BLOCKS + 1) * CACHE_BLOCK_BYTES];
-        let (reads, damage) = (ReadCounter::default(), Spans::default());
+        let reads = ReadCounter::default();
+        let damage = Spans::default();
         let mut inner = reads.counting(Cursor::new(&medium));
         let mut view = CachedView::new(&mut inner, &damage);
         let start = |index: usize| (index * CACHE_BLOCK_BYTES) as u64;

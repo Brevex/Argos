@@ -124,8 +124,12 @@ impl<R: Read + Seek> ScanSource<'_, R> {
     ) -> Result<(), MediumError> {
         let buffer = &mut self.scratch.read_buffer;
         let mut bytes = ByteReader::new(self.src, starts.start, self.limit, buffer);
-        let (first, tolerate) = (DecoderPosition::default(), AnomalyPolicy::Tolerate);
-        let mut decoder = McuDecoder::new(&mut bytes, self.header, &first, tolerate);
+        let mut decoder = McuDecoder::new(
+            &mut bytes,
+            self.header,
+            &DecoderPosition::default(),
+            AnomalyPolicy::Tolerate,
+        );
         while starts.contains(&decoder.reader.bytes.position()) {
             decoder.decode_stretch(&mut each)?;
             match decoder.reader.halt {
@@ -525,7 +529,8 @@ fn for_each_position<B>(
     scratch: &mut Scratch,
     mut each: impl FnMut(DecoderPosition) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    let (mut src, limit) = (io::Cursor::new(data), data.len() as u64);
+    let mut src = io::Cursor::new(data);
+    let limit = data.len() as u64;
     let buffer = &mut scratch.read_buffer;
     let mut bytes = ByteReader::new(&mut src, from.byte_offset, limit, buffer);
     let mut decoder = McuDecoder::new(&mut bytes, header, &from, AnomalyPolicy::Tolerate);
@@ -645,7 +650,8 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
     }
 
     fn next_measured(&mut self) -> Result<Option<DecodedMcu>, MediumError> {
-        let (mut dc_ranges, mut edge_rows) = (EMPTY_DC_RANGES, EdgeRows::default());
+        let mut dc_ranges = EMPTY_DC_RANGES;
+        let mut edge_rows = EdgeRows::default();
         let dc_sums = match self.anomalies {
             AnomalyPolicy::Tolerate => self.next_mcu(|_| {}),
             AnomalyPolicy::Stop => self.next_mcu(|block| {
@@ -762,7 +768,8 @@ impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
         let mut at = self.reader.bytes.position();
         each(WalkEvent::Entered, at);
         self.dc_values = DcValues::default();
-        let (mut since_restart, mut next_restart) = (0, None);
+        let mut since_restart = 0;
+        let mut next_restart = None;
         loop {
             let mut top_row = UnscaledTopRow::default();
             let dc_sums = self.next_mcu(|block| top_row.add(block))?;

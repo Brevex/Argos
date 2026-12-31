@@ -64,7 +64,8 @@ impl HeaderDonor {
         if !jpeg::read_soi(&mut src)? {
             return Ok(None);
         }
-        let (mut bytes, mut size) = (SOI_MARKER.to_vec(), None);
+        let mut bytes = SOI_MARKER.to_vec();
+        let mut size = None;
         while bytes.len() <= MAX_HEADER_BYTES
             && let Some(code) = jpeg::read_marker(&mut src)?
             && jpeg::has_segment(code)
@@ -102,7 +103,8 @@ impl HeaderDonor {
 
     #[must_use]
     pub fn from_reference(photograph: &[u8]) -> Option<Self> {
-        let (src, end) = (&mut Cursor::new(photograph), photograph.len() as u64);
+        let src = &mut Cursor::new(photograph);
+        let end = photograph.len() as u64;
         let donor = Self::read(src, ByteOffset::new(0), end, &mut Scratch::new()).ok()??;
         Some(Self {
             origin: Origin::Reference,
@@ -134,7 +136,8 @@ impl HeaderDonor {
     #[must_use]
     pub fn header(&self, scratch: &mut Scratch) -> Option<JpegHeader> {
         let bytes = self.bytes_with_size(u32::from(self.width), 1)?;
-        let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
+        let src = &mut Cursor::new(&bytes);
+        let end = bytes.len() as u64;
         let (header, _) = JpegHeader::read(src, ByteOffset::new(0), end, scratch).ok()??;
         Some(header)
     }
@@ -494,7 +497,8 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
             pixels(end.div_ceil(mcus_per_row), mcu_height)?,
         );
         let file = donor.bytes_with_size(width, height)?;
-        let (src, limit) = (&mut Cursor::new(&file), file.len() as u64);
+        let src = &mut Cursor::new(&file);
+        let limit = file.len() as u64;
         let start = ByteOffset::new(0);
         let photograph =
             Photograph::read(src, start, limit, self.grids.clone(), self.scratch).ok()??;
@@ -596,9 +600,14 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
 
     fn opens_as_image(&mut self, graft: &Graft, data: &[u8]) -> bool {
         let header = Some(&*graft.donated_header.bytes);
-        let (extents, resume_points) = (&[graft.range], &[graft.resume_point]);
-        compose(header, data, extents, resume_points, self.scratch)
-            .is_some_and(|composed| composed.is_image(self.scratch, &mut self.cost))
+        compose(
+            header,
+            data,
+            &[graft.range],
+            &[graft.resume_point],
+            self.scratch,
+        )
+        .is_some_and(|composed| composed.is_image(self.scratch, &mut self.cost))
     }
 
     fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
@@ -611,7 +620,8 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
 
 impl RenderedTail {
     fn first_mcu_of(&self, piece: &DecodedTail<'_>) -> Option<usize> {
-        let (mcus_per_row, count) = (self.photograph.mcus_per_row(), piece.mcus.len());
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let count = piece.mcus.len();
         let marked = piece.mcus.start_position().mcu_index();
         let mut possible = possible_first_mcus(self.photograph.header(), marked, mcus_per_row);
         if piece.ends_image {

@@ -157,19 +157,25 @@ fn write_manifest(
     description: &str,
     progress: &dyn ProgressSink,
 ) -> anyhow::Result<PathBuf> {
-    let (stage, unit, total) = (Stage::Manifest, Unit::Steps, 1);
     let findings = store.records().len() as u64;
-    progress.emit(ScanEvent::StageStarted { stage, unit, total });
+    progress.emit(ScanEvent::StageStarted {
+        stage: Stage::Manifest,
+        unit: Unit::Steps,
+        total: 1,
+    });
     let written = store
         .finish(env!("CARGO_PKG_VERSION"), description, report)
         .context("cannot write manifest")?;
     progress.emit(ScanEvent::StageProgress {
-        stage,
-        unit,
-        done: total,
-        total,
+        stage: Stage::Manifest,
+        unit: Unit::Steps,
+        done: 1,
+        total: 1,
     });
-    progress.emit(ScanEvent::StageFinished { stage, findings });
+    progress.emit(ScanEvent::StageFinished {
+        stage: Stage::Manifest,
+        findings,
+    });
     Ok(written)
 }
 
@@ -507,8 +513,10 @@ impl Acquisition {
         report: &mut dyn FnMut(AcquisitionProgress),
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<CopyEnd> {
-        let (passes, image) = (&mut self.passes, &mut self.image);
-        let (map_writer, save_interval) = (&self.map_writer, self.save_interval);
+        let passes = &mut self.passes;
+        let image = &mut self.image;
+        let map_writer = &self.map_writer;
+        let save_interval = self.save_interval;
         thread::scope(|scope| {
             let (map_sender, maps) = mpsc::sync_channel::<CopyMap>(0);
             let saving =

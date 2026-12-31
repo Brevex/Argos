@@ -354,7 +354,8 @@ fn locate_leftovers_in<V: Read + Seek>(
     unreadable: &Spans,
     stage: &RunningStage<'_>,
 ) -> Vec<ByteRange> {
-    let (mut block_map, mut buffer) = (BlockMap::default(), Vec::new());
+    let mut block_map = BlockMap::default();
+    let mut buffer = Vec::new();
     for plan in regions {
         if stage.must_stop() {
             break;
@@ -375,10 +376,8 @@ pub(super) fn find_break<V: Read + Seek>(
     min_long_side: u32,
     scratch: &mut Scratch,
 ) -> Option<BrokenImage> {
-    let (grids, end) = (
-        grids_of_image(volumes, image.start),
-        image.end_saturating().get(),
-    );
+    let grids = grids_of_image(volumes, image.start);
+    let end = image.end_saturating().get();
     let photograph = Photograph::read(view, image.start, end, grids, scratch).ok()??;
     if !meets_min_long_side(Some(photograph.header().dimensions()), min_long_side) {
         return None;
@@ -495,7 +494,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     }
 
     fn follow_first_pieces(&mut self, broken: &[BrokenImage]) -> Vec<FollowedPhotograph> {
-        let (stage, taken) = (self.context.stage, &self.outcome.taken);
+        let stage = self.context.stage;
+        let taken = &self.outcome.taken;
         let followed = map_parallel(broken, &mut self.workers, stage, |worker, broken| {
             stage.step();
             let followed = worker.follow_first_piece(broken.start, taken);
@@ -551,7 +551,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     fn read_index(&mut self, codings: &[(JpegHeader, &CodingGroup)]) -> Vec<DecodableRuns> {
         const WINDOWS_PER_WORKER: usize = 8;
 
-        let (context, taken) = (self.context, &self.outcome.taken);
+        let context = self.context;
+        let taken = &self.outcome.taken;
         let leftovers = context.leftovers.iter();
         let windows = plan_read_windows(leftovers.flat_map(|&run| taken.gaps_in(run)));
         let mut index: Vec<DecodableRuns> =
@@ -585,7 +586,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     fn assemble(&mut self, mut open: Vec<IndexedPhotograph>, index: &[DecodableRuns]) {
         let context = self.context;
         for round in 0..MAX_ROUNDS {
-            let (candidates, taken) = (&self.candidates, &self.outcome.taken);
+            let candidates = &self.candidates;
+            let taken = &self.outcome.taken;
             let assembled =
                 map_parallel(&open, &mut self.workers, context.stage, |worker, open| {
                     if round == 0 {
@@ -717,7 +719,8 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
 
     fn claim_rebuilt(&mut self, mut rebuilt: Vec<(usize, Rebuilt)>) -> HashSet<usize> {
         rebuilt.sort_by_key(|(candidate, rebuilt)| (rebuilt.gap_len, *candidate));
-        let (mut claimed, mut refused) = (Spans::default(), HashSet::new());
+        let mut claimed = Spans::default();
+        let mut refused = HashSet::new();
         for (candidate, rebuilt) in rebuilt {
             if rebuilt
                 .parts
@@ -1161,9 +1164,12 @@ fn reassemble_pngs<V: Read + Seek + Send>(
             }
             if let Some(Reassembly { extents, .. }) = attempt.reassembly {
                 outcome.taken.extend(extents.iter().copied());
-                let (stage, confidence) = (Stage::Reassembly, Confidence::Reassembled);
-                let whole = Finding::new(broken.format, stage, confidence, extents);
-                outcome.whole.push(whole);
+                outcome.whole.push(Finding::new(
+                    broken.format,
+                    Stage::Reassembly,
+                    Confidence::Reassembled,
+                    extents,
+                ));
             }
         }
         buffer = region.bytes;

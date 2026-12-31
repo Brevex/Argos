@@ -696,7 +696,8 @@ impl LaneTarget {
             target.sharpness[..LEVEL_COMPONENTS].copy_from_slice(&tolerance.map(f32::recip));
         }
         if let Some(row) = window.row_above {
-            let ([left, right], [blue, red]) = (row.brightness, row.color);
+            let [left, right] = row.brightness;
+            let [blue, red] = row.color;
             target.levels[TOP_ROW_LANE..].copy_from_slice(&[left, right, blue, red]);
             let [brightness, blue, red] = row_step.map(f32::recip);
             target.sharpness[TOP_ROW_LANE..].copy_from_slice(&[brightness, brightness, blue, red]);
@@ -767,7 +768,8 @@ impl<'a> GainEstimator<'a> {
         const HOPELESS_GAIN: f32 = -4.0;
         const MAX_DISTANCE: f32 = 4.0;
 
-        let (scale, reference) = (&self.expected.scale, reference_of(&windows[0]));
+        let scale = &self.expected.scale;
+        let reference = reference_of(&windows[0]);
         let mut trend = scale.unpack(&windows[0], &reference);
         let mut shift: Lanes = std::array::from_fn(|lane| trend[lane] - track[0].levels[lane]);
         let mut gains = [0.0; LANES];
@@ -941,7 +943,8 @@ mod tests {
     fn the_mcus_in_front_of_a_restart_marker_count() {
         for seed in 0x57A2_0001..0x57A2_0007 {
             let image = photo_jpeg_with_restarts(640, 480, seed, 640);
-            let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
+            let src = &mut Cursor::new(&image);
+            let end = image.len() as u64;
             let scratch = &mut Scratch::new();
             let (header, data) = JpegHeader::read(src, ByteOffset::new(0), end, scratch)
                 .expect("memory")

@@ -41,7 +41,8 @@ impl Composed {
     pub(super) fn is_image(&self, scratch: &mut Scratch, cost: &mut Cost) -> bool {
         let length = self.bytes.len() as u64;
         cost.add_exact_decode(length);
-        let (src, start) = (&mut Cursor::new(&self.bytes), ByteOffset::new(0));
+        let src = &mut Cursor::new(&self.bytes);
+        let start = ByteOffset::new(0);
         let verdict = jpeg::validate(src, start, length, scratch);
         matches!(verdict, Ok(Verdict::Whole(whole)) if whole == length)
             && raster::dimensions(Format::Jpeg, &self.bytes).is_some()
@@ -57,7 +58,8 @@ pub fn compose(
     scratch: &mut Scratch,
 ) -> Option<Composed> {
     let header_bytes = donated_header.unwrap_or(data);
-    let (src, limit) = (&mut Cursor::new(header_bytes), header_bytes.len() as u64);
+    let src = &mut Cursor::new(header_bytes);
+    let limit = header_bytes.len() as u64;
     let (header, data_start) = JpegHeader::read(src, ByteOffset::new(0), limit, scratch).ok()??;
     if to_usize(header.mcu_count()) > MAX_MCUS {
         return None;
@@ -152,7 +154,8 @@ impl Composer<'_> {
             self.push_gap(mcu_count, DcValues::default())?;
         }
         let mcus_per_row = self.header.mcus_per_row();
-        let ((_, mcu_height), (_, height)) = (self.header.mcu_size(), self.header.dimensions());
+        let (_, mcu_height) = self.header.mcu_size();
+        let (_, height) = self.header.dimensions();
         let missing_rows = self.missing.iter().map(|mcus| {
             let first = mcus.start / mcus_per_row * mcu_height;
             let end = mcus.end.div_ceil(mcus_per_row).saturating_mul(mcu_height);
@@ -532,10 +535,8 @@ impl<'a> DecodedTail<'a> {
     }
 
     pub(super) fn own_data(&self) -> Option<(MediumBytes<'a>, u8)> {
-        let (at, buffered) = (
-            self.offset_of_mcu(0),
-            self.mcus.positions[0].buffered_bits(),
-        );
+        let at = self.offset_of_mcu(0);
+        let buffered = self.mcus.positions[0].buffered_bits();
         if buffered == 0 {
             return Some((self.data.skip(at)?, 0));
         }
@@ -655,7 +656,8 @@ impl PieceBoundary {
         raster: &Raster,
         end: usize,
     ) -> Option<Vec<Self>> {
-        let (mcus, start) = (&tail.mcus, tail.start_on_medium()?);
+        let mcus = &tail.mcus;
+        let start = tail.start_on_medium()?;
         let mut boundaries: Vec<Self> = cluster_ends(photograph.grids(), tail)?
             .map(|(offset, mcus_behind)| Self {
                 offset,
@@ -888,7 +890,8 @@ impl EdgeLines {
         const MIN_MARGIN: f32 = 20.0;
 
         let widest = max_mcus_per_row.min(windows * EDGE_WINDOW_MCUS / 2);
-        let (mut best, mut second) = ((0.0, None), 0.0);
+        let mut best = (0.0, None);
+        let mut second = 0.0;
         for mcus_per_row in MIN_MCUS_PER_ROW..=widest {
             let evidence: f32 = self
                 .width_evidence(mcus_per_row)

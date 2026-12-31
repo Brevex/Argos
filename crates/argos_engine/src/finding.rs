@@ -607,7 +607,8 @@ impl PixelImage {
                 .iter()
                 .any(|&[first, end]| (first..end).contains(&row))
         };
-        let (mut height, mut pixels) = (0, Vec::with_capacity(self.pixels.len()));
+        let mut height = 0;
+        let mut pixels = Vec::with_capacity(self.pixels.len());
         for (row, bytes) in (0..self.height).zip(self.pixels.chunks_exact(row_bytes)) {
             if !is_missing(row) {
                 height += 1;

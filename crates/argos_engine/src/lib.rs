@@ -660,9 +660,11 @@ mod tests {
 
     #[test]
     fn a_pause_that_ends_as_a_thread_falls_asleep_still_wakes_it() {
-        let (control, round) = (Arc::new(Control::default()), Arc::new(AtomicU32::new(0)));
+        let control = Arc::new(Control::default());
+        let round = Arc::new(AtomicU32::new(0));
         let (awake, woken) = mpsc::channel();
-        let (sleeper, turn) = (Arc::clone(&control), Arc::clone(&round));
+        let sleeper = Arc::clone(&control);
+        let turn = Arc::clone(&round);
         thread::spawn(move || {
             for expected in 1..=ROUNDS {
                 while turn.load(Ordering::Acquire) != expected {

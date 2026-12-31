@@ -191,7 +191,8 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         thumbnail: &Thumbnail,
         known: &KnownParts,
     ) -> (Vec<PlacedPart>, usize) {
-        let (header, samples) = (self.photograph.header(), &known.mcus.samples);
+        let header = self.photograph.header();
+        let samples = &known.mcus.samples;
         let overlay = ThumbnailOverlay::best_match(thumbnail, header, samples, samples.len());
         let overlays = overlay.map_or_else(
             || ThumbnailOverlay::layouts(thumbnail, header).collect(),
@@ -342,7 +343,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let deviation_of = |image_end: &ImageEnd<'_>| {
             let place = |share: u32| image_end.last_mcus(max_mcus / PLACES * share);
             let deviations = (1..=PLACES).filter_map(|share| {
-                let ((start, mcus), (next, fewer)) = (place(share), place(share - 1));
+                let (start, mcus) = place(share);
+                let (next, fewer) = place(share - 1);
                 let between = mcus.checked_sub(fewer).filter(|mcus| *mcus > 0)?;
                 let bytes = usize::try_from(next.checked_sub(start)?).ok()?;
                 let rate = to_f32(bytes) / to_f32(to_usize(between));
@@ -384,7 +386,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         predictors: &[Predictor<'t>],
         image_end: &ImageEnd<'_>,
     ) -> Option<(PlacedPart, Predictor<'t>)> {
-        let (gap, header) = (known.gap(), self.photograph.header());
+        let gap = known.gap();
+        let header = self.photograph.header();
         let (start, bytes) = self.read_before_image_end(&gap, image_end)?;
         let bytes = bytes.as_slice();
         let data = MediumBytes { start, bytes };
@@ -464,7 +467,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
     ) -> Option<usize> {
         const WINDOW_ALLOWANCE: f32 = 0.4;
 
-        let (photograph, mcu_count) = (self.photograph, self.photograph.mcu_count());
+        let photograph = self.photograph;
+        let mcu_count = self.photograph.mcu_count();
         let first_mcu = mcu_count.checked_sub(tail.mcus.len())?;
         let header_bytes = known.header_bytes(photograph)?;
         let raster = tail.render_alone(header_bytes, photograph.header(), first_mcu, dc_values)?;
@@ -491,8 +495,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         dc_values: DcValues,
         evidence: f32,
     ) -> Option<PlacedPart> {
-        let (mcu_count, mcus_per_row) =
-            (self.photograph.mcu_count(), self.photograph.mcus_per_row());
+        let mcu_count = self.photograph.mcu_count();
+        let mcus_per_row = self.photograph.mcus_per_row();
         let first_mcu = mcu_count.checked_sub(tail.mcus.len())?;
         let missing = first_mcu.checked_sub(gap.mcu_index)?;
         if missing == 0 || tail.mcus.len() < mcus_per_row {
@@ -568,7 +572,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         data: MediumBytes<'_>,
         ends_image: bool,
     ) -> Option<LastPiece<UnplacedPiece>> {
-        let (header, mcus_per_row) = (self.photograph.header(), self.photograph.mcus_per_row());
+        let header = self.photograph.header();
+        let mcus_per_row = self.photograph.mcus_per_row();
         let tail = DecodedTail::decode(header, data, 0, ends_image, self.scratch)?;
         let too_many = tail
             .mcus
@@ -599,7 +604,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         tail: &DecodedTail<'_>,
         first: usize,
     ) -> Option<LastPiece<UnplacedPiece>> {
-        let (photograph, header) = (self.photograph, self.photograph.header());
+        let photograph = self.photograph;
+        let header = self.photograph.header();
         let mcus_per_row = photograph.mcus_per_row();
         let mut fitting = tail.clone();
         fitting.mcus.drop_first(first);
@@ -668,7 +674,8 @@ impl KnownParts {
         photograph: &Photograph,
         piece: &UnplacedPiece,
     ) -> Option<PictureOffset> {
-        let (gap, header) = (self.gap(), photograph.header());
+        let gap = self.gap();
+        let header = photograph.header();
         let (samples, level_shift) = match self.parts.last() {
             Some(last) => (&last.data.mcus.samples, last.level_shift(header)),
             None => (&self.mcus.samples, Level::default()),
@@ -909,7 +916,8 @@ impl BottomEdge<'_> {
         const MIN_EVIDENCE: f32 = 5.0;
         const MIN_MARGIN: f32 = 5.0;
 
-        let (start, rate) = (below.start(), below.bytes_per_mcu_at_start);
+        let start = below.start();
+        let rate = below.bytes_per_mcu_at_start;
         let is_near = |missing: &usize| {
             let excess = self.gap.log_excess(start, *missing, rate);
             (MIN_EXCESS..=MAX_EXCESS).contains(&excess) && is_possible(*missing)
@@ -1010,7 +1018,8 @@ impl PieceChain {
         photograph: &Photograph,
         piece: &UnplacedPiece,
     ) -> Option<PictureOffset> {
-        let (above, end) = (self.bottom_edge(), self.end());
+        let above = self.bottom_edge();
+        let end = self.end();
         let marked_end = to_usize(self.last().piece.data.mcus.end_position().mcu_index());
         let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
             end.mcus + missing + piece.data.mcus.len() < photograph.mcu_count()
@@ -1025,7 +1034,8 @@ impl PieceChain {
         below: &PlacedPart,
         first_free: usize,
     ) -> Option<PictureOffset> {
-        let (above, end) = (self.bottom_edge(), self.end());
+        let above = self.bottom_edge();
+        let end = self.end();
         let header = photograph.header();
         let ChainedPiece { piece, offset } = self.last();
         let step = above.step_to(&below.data, photograph.mcus_per_row(), |missing| {
@@ -1258,7 +1268,8 @@ impl<'a> MiddleSearch<'a> {
     }
 
     fn possible_first_mcus(&self, chain: &PieceChain) -> Option<Range<usize>> {
-        let (known, first) = (self.gap.mcu_index, &chain.first().piece.data);
+        let known = self.gap.mcu_index;
+        let first = &chain.first().piece.data;
         let bytes = usize::try_from(first.start().checked_sub(self.gap.offset)?).ok()?;
         let rate = self
             .gap
@@ -1525,7 +1536,8 @@ impl SkippingGap {
     }
 
     fn log_likelihood(&self, first_mcu: usize, behind: &PieceData) -> f32 {
-        let (end, rate) = (behind.start(), behind.bytes_per_mcu_at_start);
+        let end = behind.start();
+        let rate = behind.bytes_per_mcu_at_start;
         let missing = first_mcu - self.start.mcu_index;
         let all = self.start.log_likelihood(end, missing, rate);
         if self.skipped_mcus == 0 {
@@ -1590,7 +1602,8 @@ impl ThumbnailAlignment {
         let evidence = bands.iter().map(|band| {
             let row = self.row_shift_at(band.vertical_position) + to_f32(MAX_ROW_SHIFT);
             let nearest = floor_to_usize(row.round()).clamp(1, ROW_SHIFTS - 2);
-            let (off, here) = (row - to_f32(nearest), band.evidence_by_shift[nearest]);
+            let off = row - to_f32(nearest);
+            let here = band.evidence_by_shift[nearest];
             let above = band.evidence_by_shift[nearest - 1] - here;
             let below = band.evidence_by_shift[nearest + 1] - here;
             here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)

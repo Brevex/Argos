@@ -674,7 +674,8 @@ nothing that a table has
         ) -> PathBuf {
             let target = self.directory(target);
             self.targets.push(target.clone());
-            let (id, path) = (self.targets.len(), target.display());
+            let id = self.targets.len();
+            let path = target.display();
             writeln!(
                 self.table,
                 "{id} 1 {number} / {path} rw - {kind_source_and_options}"

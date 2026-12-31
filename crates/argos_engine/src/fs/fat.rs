@@ -260,7 +260,8 @@ pub struct LayoutClue {
 
 impl LayoutClue {
     pub fn candidate_layouts(&self, at: ByteOffset) -> impl Iterator<Item = Layout> {
-        let (index, folder) = (self.cluster - FIRST_CLUSTER, self.folder);
+        let index = self.cluster - FIRST_CLUSTER;
+        let folder = self.folder;
         cluster_sizes(self.kind)
             .map_while(move |bytes| Layout::with_cluster_at(index, bytes, at))
             .filter(move |layout| layout.start <= folder)

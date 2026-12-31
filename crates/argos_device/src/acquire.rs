@@ -392,7 +392,8 @@ impl CopyPasses {
             .bytes_in(RegionState::Read)
             .div_ceil(COMPARED_SAMPLES);
         let mut ranges = Vec::new();
-        let (mut passed_bytes, mut next_sample) = (0, 0);
+        let mut passed_bytes = 0;
+        let mut next_sample = 0;
         let runs = self.map.runs();
         for (run, _) in runs.filter(|(_, state)| *state == RegionState::Read) {
             let run_bytes = run.end - run.start;

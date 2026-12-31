@@ -86,7 +86,8 @@ pub struct Features {
 
 #[must_use]
 pub fn features(image: &PixelImage) -> Features {
-    let (pixels, width) = (image.pixels(), image.width() as usize);
+    let pixels = image.pixels();
+    let width = image.width() as usize;
     let mut colors = DistinctValues::<{ DISTINCT_COLORS / 64 }>::default();
     let mut luma_levels = DistinctValues::<{ 256 / 64 }>::default();
     let mut transparent = Tally::default();

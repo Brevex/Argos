@@ -511,7 +511,8 @@ impl<V: Read + Seek> FileRecovery<'_, '_, V> {
     }
 
     fn read_files(&mut self, located: &mut LocatedVolume) -> Files {
-        let (view, structures) = (&mut *self.view, self.structures);
+        let view = &mut *self.view;
+        let structures = self.structures;
         let origin = located.volume.origin;
         match &mut located.reader {
             VolumeReader::Ntfs(fs) => {
@@ -922,7 +923,8 @@ impl OrphanRecords {
                     break;
                 }
                 let census = &mut recovery.coverage.residue_census;
-                let (view, folders) = (&mut *recovery.view, &mut *recovery.folders);
+                let view = &mut *recovery.view;
+                let folders = &mut *recovery.folders;
                 ntfs::for_each_orphan(view, outside.into(), census, folders, |record| {
                     has_orphans = true;
                     if ntfs_readers(volumes).any(|fs| record.is_copy_in(fs)) {

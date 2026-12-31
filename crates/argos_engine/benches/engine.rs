@@ -119,7 +119,8 @@ fn photograph_around_others_of_its_camera() -> Vec<u8> {
 fn reassembly(c: &mut Criterion) {
     let disk = photograph_around_others_of_its_camera();
     let len = disk.len() as u64;
-    let (src, scratch) = (&mut Cursor::new(&disk), &mut Scratch::new());
+    let src = &mut Cursor::new(&disk);
+    let scratch = &mut Scratch::new();
     let photograph = Photograph::read(src, START, len, ClusterGrid::default(), scratch)
         .expect(NO_BAD_SECTORS)
         .expect("a header that says all");

@@ -261,7 +261,8 @@ mod platform {
     fn take_session(
         mut args: impl Iterator<Item = String>,
     ) -> (Option<Vec<(String, String)>>, Vec<String>) {
-        let (mut session, mut others) = (None, Vec::new());
+        let mut session = None;
+        let mut others = Vec::new();
         while let Some(arg) = args.next() {
             if arg == SESSION_FLAG {
                 let variable = args.next().as_deref().and_then(parse_forwarded_variable);

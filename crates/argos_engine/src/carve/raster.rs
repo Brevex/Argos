@@ -343,7 +343,8 @@ mod tests {
 
     fn shot(moved: (usize, usize)) -> Raster {
         let image = Camera::COMPACT.picture_moved((1024, 768), TAKEN, 0x5C0E_0000, moved);
-        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
+        let src = &mut Cursor::new(&image);
+        let len = image.len() as u64;
         let (header, _) = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
             .expect("memory")
             .expect("a header");

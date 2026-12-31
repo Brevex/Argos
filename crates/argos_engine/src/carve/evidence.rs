@@ -1012,7 +1012,9 @@ impl ThumbnailOverlay {
     }
 
     fn score(&self, header: &JpegHeader, samples: &[McuSample], penalty: f32) -> OverlayScore {
-        let (mut evidence, mut best_end, mut evidence_before_drop) = (0.0, 0, None);
+        let mut evidence = 0.0;
+        let mut best_end = 0;
+        let mut evidence_before_drop = None;
         let predictor = Predictor::without_samples(header, Some(self));
         for (sum, end) in predictor.walk_evidence(samples, 0, RowsAbove::BeforeData) {
             if sum > evidence {
@@ -1374,7 +1376,8 @@ mod tests {
 
     fn header_of_a_photograph() -> JpegHeader {
         let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
-        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
+        let src = &mut Cursor::new(&image);
+        let len = image.len() as u64;
         let (header, _) = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
             .expect("memory")
             .expect("a header");
