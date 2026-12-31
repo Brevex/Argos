@@ -895,6 +895,10 @@ fn reopen_image(path: &Path, map: &MapFile) -> anyhow::Result<File> {
     Ok(file)
 }
 
+#[cfg_attr(
+    not(unix),
+    expect(clippy::unnecessary_wraps, reason = "Only Unix asks who owns a file.")
+)]
 fn have_same_owner(one: &File, other: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
