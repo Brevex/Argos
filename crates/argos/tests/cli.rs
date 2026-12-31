@@ -637,7 +637,7 @@ fn a_later_search_takes_two_photographs_apart_that_lay_as_one() {
     let mut apart = found_later(in_turns);
     apart.sort_by_key(|image| *image == shots[1]);
     assert!(apart == shots, "both of them and nothing else");
-    assert!(found_later(without_the_other_pieces).is_empty());
+    assert_eq!(found_later(without_the_other_pieces).len(), 0);
 }
 
 #[test]
