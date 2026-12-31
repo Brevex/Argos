@@ -128,15 +128,21 @@ pub fn node_kind(path: &Path) -> Option<NodeKind> {
 
 #[must_use]
 pub fn is_device(path: &Path) -> bool {
-    if is_shadow_copy(path) || path.to_str().and_then(parse_windows_node).is_some() {
-        return true;
-    }
-    #[cfg(unix)]
-    if let Ok(found) = std::fs::metadata(path) {
-        use std::os::unix::fs::FileTypeExt as _;
-        let kind = found.file_type();
-        return kind.is_block_device() || kind.is_char_device();
-    }
+    is_shadow_copy(path)
+        || path.to_str().and_then(parse_windows_node).is_some()
+        || is_device_file(path)
+}
+
+#[cfg(unix)]
+fn is_device_file(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(path)
+        .map(|found| found.file_type())
+        .is_ok_and(|kind| kind.is_block_device() || kind.is_char_device())
+}
+
+#[cfg(not(unix))]
+fn is_device_file(_: &Path) -> bool {
     false
 }
 
