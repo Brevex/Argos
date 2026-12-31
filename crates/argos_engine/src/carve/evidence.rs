@@ -62,7 +62,7 @@ pub(super) fn bottom_row_at(samples: &[McuSample], at: usize) -> RowLevel {
 fn mean_row(samples: &[McuSample], at: usize, row_of: impl Fn(&EdgeRows) -> RowLevel) -> RowLevel {
     let (left, right) = samples[at..at + WINDOW_MCUS].split_at(WINDOW_MCUS / 2);
     let [left, right] = [left, right]
-        .map(|half| mean_of_levels((half.iter()).map(|sample| row_of(&sample.edge_rows).level())));
+        .map(|half| mean_of_levels(half.iter().map(|sample| row_of(&sample.edge_rows).level())));
     RowLevel {
         brightness: [left[0], right[0]],
         color: [left[1].midpoint(right[1]), left[2].midpoint(right[2])],
@@ -125,7 +125,8 @@ impl<'a> Predictor<'a> {
     }
 
     fn thumbnail_level_at(&self, at: usize) -> Level {
-        (self.thumbnail_at(at)).map_or([0.0; LEVEL_COMPONENTS], |shown| shown.level)
+        self.thumbnail_at(at)
+            .map_or([0.0; LEVEL_COMPONENTS], |shown| shown.level)
     }
 
     pub(super) fn evidence_curve(
@@ -293,7 +294,9 @@ impl<'a> Predictor<'a> {
             highest = highest.max(sum);
             curve.push(sum);
         }
-        let last = (curve.iter()).position(|sum| *sum >= highest - CHANCE_ALLOWANCE);
+        let last = curve
+            .iter()
+            .position(|sum| *sum >= highest - CHANCE_ALLOWANCE);
         ThumbnailMatch {
             level_shift: shift,
             evidence: highest_detection,
@@ -346,7 +349,9 @@ impl PredictionMap {
     }
 
     pub(super) fn fit(&self, levels: &[Level], apart: usize, first: usize) -> Option<(f32, Level)> {
-        let differences: Vec<(Level, Level)> = (levels.iter().enumerate())
+        let differences: Vec<(Level, Level)> = levels
+            .iter()
+            .enumerate()
             .map(|(window, level)| {
                 let shown = self.0.get(first + window * apart)?;
                 Some((difference(shown.level, *level), shown.tolerance))
@@ -356,7 +361,8 @@ impl PredictionMap {
             return None;
         }
         let shift = median_level(&differences.iter().map(|(off, _)| *off));
-        let fit = (differences.iter())
+        let fit = differences
+            .iter()
             .map(|(off, tolerance)| level_likelihood(difference(*off, shift), *tolerance))
             .map(|likelihood| likelihood.max(MIN_LIKELIHOOD).ln())
             .sum();
@@ -425,7 +431,9 @@ impl Evidence {
             thumbnail.map(|shown| self.ratio_by_thumbnail(&level, shown, level_likelihood));
         let by_row_above = self.ratio_by_row_above(&window, expected, row_likelihood);
         let log_ratio = if by_thumbnail.is_some() || by_row_above.is_some() {
-            let ratio = (self.source_experts).mix_and_learn([by_thumbnail, by_row_above]);
+            let ratio = self
+                .source_experts
+                .mix_and_learn([by_thumbnail, by_row_above]);
             ((1.0 - UNPREDICTED_PROBABILITY) * ratio + UNPREDICTED_PROBABILITY).ln()
         } else {
             0.0
@@ -455,7 +463,7 @@ impl Evidence {
             return 1.0;
         }
         let own = own.unwrap_or_else(|| first_level_likelihood(observed.level));
-        let error = (self.thumbnail_shift).error(observed.level, shown.level);
+        let error = self.thumbnail_shift.error(observed.level, shown.level);
         let gain = self.levels.precision_gain(observed, own, shown.tolerance);
         let step = step_deviation(shown.tolerance);
         let step_gain = self.levels.precision_gain(observed, own, step);
@@ -463,14 +471,17 @@ impl Evidence {
             let persisting = last_error.map(|error| error * PERSISTING_ERROR_SHARE);
             level_likelihood(difference(error, persisting), step) * step_gain
         };
-        let error_above = (observed.own_row_above)
+        let error_above = observed
+            .own_row_above
             .map(|above| self.thumbnail_shift.error(above.level, above.thumbnail));
         let likelihood = self.thumbnail_experts.mix_and_learn([
             Some(level_likelihood(error, shown.tolerance) * gain),
             self.last_thumbnail_error.map(after),
             error_above.map(after),
         ]);
-        let tolerance = (shown.tolerance).map(|tolerance| RESTING_TOLERANCE_FACTOR * tolerance);
+        let tolerance = shown
+            .tolerance
+            .map(|tolerance| RESTING_TOLERANCE_FACTOR * tolerance);
         let is_shown_at_rest = is_within(error, tolerance) && self.levels.rests_at(observed.level);
         (likelihood / own).max(if is_shown_at_rest { 1.0 } else { 0.0 })
     }
@@ -486,8 +497,9 @@ impl Evidence {
             return None;
         }
         let shift = self.row_above_shift;
-        let shape_log_ratio = (expected.shape_log_ratio)
-            .unwrap_or_else(|| (self.seam).halves_log_ratio(window, &above, shift.shift[0]));
+        let shape_log_ratio = expected
+            .shape_log_ratio
+            .unwrap_or_else(|| self.seam.halves_log_ratio(window, &above, shift.shift[0]));
         let top_row = ObservedLevel::alone(window.top_row.level());
         let own = own.unwrap_or_else(|| first_level_likelihood(top_row.level));
         let row_step = self.top_rows.row_step;
@@ -511,7 +523,9 @@ impl Evidence {
             }
         }
         self.top_rows.learn(top_row, row_error);
-        let own_row_error = (expected.own_row_above).map(|above| difference(level, above.level));
+        let own_row_error = expected
+            .own_row_above
+            .map(|above| difference(level, above.level));
         self.levels.learn(level, own_row_error);
     }
 }
@@ -604,9 +618,12 @@ impl LevelTrend {
             row_above.map(|above| by(above, self.row_step)),
             Some(by(self.mean, self.spread)),
             Some(by(self.resting_level, self.resting_deviation)),
-            (self.is_level_known).then(|| by(nearest_extreme(level), MIN_DEVIATION)),
+            self.is_level_known
+                .then(|| by(nearest_extreme(level), MIN_DEVIATION)),
             observed.thumbnail_step.map(|step| by(self.last, step)),
-            (row_above.zip(observed.thumbnail_step)).map(|(above, step)| by(above, step)),
+            row_above
+                .zip(observed.thumbnail_step)
+                .map(|(above, step)| by(above, step)),
         ]
     }
 
@@ -634,8 +651,10 @@ impl LevelTrend {
             let step = difference(level, self.last);
             update_deviation(&mut self.step, step, 0.3, 40.0);
             update_deviation(&mut self.spread, difference(level, self.mean), 0.15, 60.0);
-            let is_calm =
-                (step.iter().zip(RESTING_DEVIATION)).all(|(step, limit)| step.abs() < limit);
+            let is_calm = step
+                .iter()
+                .zip(RESTING_DEVIATION)
+                .all(|(step, limit)| step.abs() < limit);
             if is_calm {
                 let error = difference(level, self.resting_level);
                 update_deviation(&mut self.resting_deviation, error, 0.15, 4.0);
@@ -656,7 +675,10 @@ fn is_same_level(one: Level, other: Level) -> bool {
 }
 
 fn is_within(error: Level, limit: Level) -> bool {
-    (error.iter().zip(limit)).all(|(error, limit)| error.abs() <= limit)
+    error
+        .iter()
+        .zip(limit)
+        .all(|(error, limit)| error.abs() <= limit)
 }
 
 fn nearest_extreme(level: Level) -> Level {
@@ -826,7 +848,9 @@ impl<const N: usize> ExpertMix<N> {
     }
 
     fn weight_of_present(&self, likelihoods: [Option<f32>; N]) -> f32 {
-        (self.0.iter().zip(likelihoods))
+        self.0
+            .iter()
+            .zip(likelihoods)
             .filter(|(_, likelihood)| likelihood.is_some())
             .map(|(weight, _)| weight)
             .sum()
@@ -965,7 +989,10 @@ impl ThumbnailOverlay {
             let penalty = if quarters > 0 { ROTATION_PENALTY } else { 0.0 };
             for overlay in Self::layouts(&thumbnail.rotated(quarters), header) {
                 let score = overlay.score(header, samples, penalty);
-                if (best.as_ref()).is_none_or(|(_, best)| score.evidence > best.evidence) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best)| score.evidence > best.evidence)
+                {
                     best = Some((overlay, score));
                 }
             }
@@ -976,7 +1003,9 @@ impl ThumbnailOverlay {
         if score.evidence_before_drop <= 0.0 || score.evidence_before_drop < required {
             return None;
         }
-        let is_same_picture = (overlay.fit_tones(samples, score.best_end).iter())
+        let is_same_picture = overlay
+            .fit_tones(samples, score.best_end)
+            .iter()
             .zip(MAX_DEVIATION)
             .all(|(line, limit)| line.deviation <= limit);
         is_same_picture.then_some(overlay)
@@ -1063,7 +1092,8 @@ impl ThumbnailOverlay {
             })
             .collect();
         std::array::from_fn(|component| {
-            let pairs: Vec<(f32, f32)> = (pairs.iter())
+            let pairs: Vec<(f32, f32)> = pairs
+                .iter()
                 .map(|(shown, real)| (shown[component], real[component]))
                 .collect();
             ToneLine::through(&pairs, component)
@@ -1153,7 +1183,9 @@ impl ToneLine {
         const MIN_PAIRS: usize = 8;
         const UNIT_SLOPE_WEIGHT: f32 = 2000.0;
 
-        let near = (pairs.iter()).filter(|(shown, real)| self.error(*shown, *real) <= max_error);
+        let near = pairs
+            .iter()
+            .filter(|(shown, real)| self.error(*shown, *real) <= max_error);
         let (mut count, mut shown_sum, mut real_sum) = (0, 0.0, 0.0);
         for (shown, real) in near.clone() {
             count += 1;
@@ -1194,7 +1226,10 @@ pub(super) fn window_levels(samples: &[McuSample]) -> Vec<Level> {
 }
 
 fn window_starts(samples: &[McuSample], from: usize) -> impl Iterator<Item = usize> + use<> {
-    let end = (samples.len().checked_sub(WINDOW_MCUS)).map_or(from, |last| last + 1);
+    let end = samples
+        .len()
+        .checked_sub(WINDOW_MCUS)
+        .map_or(from, |last| last + 1);
     (from..end).step_by(WINDOW_MCUS)
 }
 
@@ -1204,13 +1239,20 @@ fn window_starts_from_end(samples: &[McuSample]) -> impl Iterator<Item = usize> 
 }
 
 fn window_level(samples: &[McuSample], at: usize) -> Level {
-    mean_of_levels((samples[at..at + WINDOW_MCUS].iter()).map(|sample| sample.level))
+    mean_of_levels(
+        samples[at..at + WINDOW_MCUS]
+            .iter()
+            .map(|sample| sample.level),
+    )
 }
 
 fn recent_rows_start(samples: &[McuSample], mcus_per_row: usize) -> usize {
     const ROWS: usize = 6;
 
-    (samples.len().saturating_sub(ROWS * mcus_per_row)).max(mcus_per_row)
+    samples
+        .len()
+        .saturating_sub(ROWS * mcus_per_row)
+        .max(mcus_per_row)
 }
 
 fn usual_row_step(samples: &[McuSample], mcus_per_row: usize) -> Level {

@@ -169,8 +169,9 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         broken.retain(|broken| broken.meets_min_long_side(self.config.min_long_side));
         self.report.coverage.reassembly_skipped_small = (all - broken.len()) as u64;
 
-        let (photographs, pngs): (Vec<_>, Vec<_>) =
-            (broken.into_iter()).partition(|broken| broken.format == Format::Jpeg);
+        let (photographs, pngs): (Vec<_>, Vec<_>) = broken
+            .into_iter()
+            .partition(|broken| broken.format == Format::Jpeg);
         let scan_end = self.range.end_saturating().get();
         let regions = plan_regions(&pngs, scan_end);
         let around = match self.report.leftovers {
@@ -513,7 +514,11 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         let read = map_parallel(starts, &mut self.workers, context.stage, |worker, start| {
             worker.read_donor(*start)
         });
-        let not_on_medium = (context.reference.cloned().into_iter()).chain(HeaderDonor::typical());
+        let not_on_medium = context
+            .reference
+            .cloned()
+            .into_iter()
+            .chain(HeaderDonor::typical());
         let scratch = &mut Scratch::new();
         for donor in read.into_iter().flatten().flatten().chain(not_on_medium) {
             if let Some(header) = donor.header(scratch) {
@@ -714,7 +719,11 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
         rebuilt.sort_by_key(|(candidate, rebuilt)| (rebuilt.gap_len, *candidate));
         let (mut claimed, mut refused) = (Spans::default(), HashSet::new());
         for (candidate, rebuilt) in rebuilt {
-            if (rebuilt.parts.iter()).any(|part| claimed.overlaps(part.range)) {
+            if rebuilt
+                .parts
+                .iter()
+                .any(|part| claimed.overlaps(part.range))
+            {
                 refused.insert(candidate);
             } else {
                 claimed.extend(rebuilt.parts.iter().map(|part| part.range));
@@ -956,7 +965,11 @@ impl PhotographCandidate {
 
     fn is_open_after(&self, claimed: &Spans) -> bool {
         let mut continuations = self.assembly.possible_continuations.iter().flatten();
-        let has_changed = (self.assembly.extents.iter()).any(|&extent| claimed.overlaps(extent))
+        let has_changed = self
+            .assembly
+            .extents
+            .iter()
+            .any(|&extent| claimed.overlaps(extent))
             || continuations.any(|place| claimed.contains(place.get()));
         !self.is_settled && has_changed
     }
@@ -999,14 +1012,18 @@ impl PhotographCandidate {
 }
 
 fn order_by_gain(groups: CodingGroups, candidates: &[PhotographCandidate]) -> Vec<CodingGroup> {
-    let (mut codings, mut others): (Vec<_>, Vec<_>) =
-        (groups.into_values()).partition(|coding| !coding.photographs.is_empty());
+    let (mut codings, mut others): (Vec<_>, Vec<_>) = groups
+        .into_values()
+        .partition(|coding| !coding.photographs.is_empty());
     for coding in &mut codings {
         sort_by_most_gain(&mut coding.photographs, candidates, |index| *index);
     }
     sort_by_most_gain(&mut codings, candidates, |coding| coding.photographs[0]);
     let is_common = |coding: &CodingGroup| {
-        (coding.donors.iter()).any(|donor| donor.start_on_medium().is_none())
+        coding
+            .donors
+            .iter()
+            .any(|donor| donor.start_on_medium().is_none())
     };
     others.retain(|coding| coding.donors.len() > 1 || is_common(coding));
     others.sort_by_key(|coding| Reverse((is_common(coding), coding.donors.len())));

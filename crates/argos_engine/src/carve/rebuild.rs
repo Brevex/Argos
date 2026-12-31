@@ -170,7 +170,9 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         }
         let max_row_bytes =
             to_f32(self.photograph.mcus_per_row()) * gap.bytes_per_mcu? * MAX_EXCESS.exp();
-        let reach = (gap.offset).saturating_add(floor_to_usize(max_row_bytes) as u64);
+        let reach = gap
+            .offset
+            .saturating_add(floor_to_usize(max_row_bytes) as u64);
         let until = self.max_photograph_end(&gap);
         for orphan in self.orphans_between(gap.data_end..reach) {
             for piece in self.pieces_in_run(known, orphan, until) {
@@ -195,7 +197,8 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
             || ThumbnailOverlay::layouts(thumbnail, header).collect(),
             |overlay| vec![overlay],
         );
-        let mut predictors: Vec<Predictor<'_>> = (overlays.iter())
+        let mut predictors: Vec<Predictor<'_>> = overlays
+            .iter()
             .map(|overlay| Predictor::new(header, Some(overlay), samples, samples.len()))
             .collect();
 
@@ -293,7 +296,9 @@ impl<R: Read + Seek> LayoutSearch<'_, R> {
         };
         let next_gaps = missing.iter().skip(1).map(|gap| gap.start);
         let part_ends = next_gaps.chain([self.photograph.mcu_count()]);
-        (missing.iter().zip(part_ends))
+        missing
+            .iter()
+            .zip(part_ends)
             .position(|(gap, end)| is_small(gap) && is_discontinuous(gap.end..end))
     }
 
@@ -348,7 +353,10 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
             deviations.fold(f32::MAX, f32::min)
         };
         let range = gap.offset..self.max_photograph_end(gap);
-        let mut likely: Vec<(f32, ImageEnd<'a>)> = (self.leftovers.image_ends.within(range))
+        let mut likely: Vec<(f32, ImageEnd<'a>)> = self
+            .leftovers
+            .image_ends
+            .within(range)
             .map(|image_end| (deviation_of(image_end), *image_end))
             .filter(|(deviation, _)| *deviation <= MAX_DEVIATION)
             .collect();
@@ -384,7 +392,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let last_blank = sectors.iter().rposition(is_blank::<SECTOR_BYTES>);
         let written = last_blank.map_or(0, |sector| (sector + 1) * SECTOR_BYTES);
         let mut tail = self.decode_tail(&gap, data, written)?;
-        let (shown, predictor) = (predictors.iter())
+        let (shown, predictor) = predictors
+            .iter()
             .filter_map(|predictor| {
                 let shown = self.match_as_last(predictor, &tail.mcus.samples)?;
                 Some((shown, predictor))
@@ -432,7 +441,7 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
     ) -> Option<DecodedTail<'b>> {
         let header = self.photograph.header();
         let mut tail = DecodedTail::decode(header, data, from, true, self.scratch)?;
-        let too_many = (tail.mcus.len()).saturating_sub(self.max_end_mcus(gap));
+        let too_many = tail.mcus.len().saturating_sub(self.max_end_mcus(gap));
         tail.mcus.drop_first(too_many);
         Some(tail)
     }
@@ -465,7 +474,9 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
                 + WINDOW_ALLOWANCE * to_f32(boundary.mcus_behind / WINDOW_MCUS)
                 + boundary.discontinuity / PICTURE_EVIDENCE_DIVISOR
         });
-        let most = (evidence.enumerate()).max_by(|(_, one), (_, other)| one.total_cmp(other));
+        let most = evidence
+            .enumerate()
+            .max_by(|(_, one), (_, other)| one.total_cmp(other));
         let (best, _) = most?;
         if best > 0 && PieceBoundary::is_seamless(&boundaries, best) {
             return None;
@@ -517,7 +528,9 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let orphans = self.leftovers.orphans;
         let first =
             orphans.partition_point(|orphan| orphan.range.end_saturating().get() <= range.start);
-        (orphans[first..].iter()).take_while(move |orphan| orphan.range.start.get() < range.end)
+        orphans[first..]
+            .iter()
+            .take_while(move |orphan| orphan.range.start.get() < range.end)
     }
 
     fn pieces_in_run(
@@ -557,7 +570,10 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
     ) -> Option<LastPiece<UnplacedPiece>> {
         let (header, mcus_per_row) = (self.photograph.header(), self.photograph.mcus_per_row());
         let tail = DecodedTail::decode(header, data, 0, ends_image, self.scratch)?;
-        let too_many = (tail.mcus.len()).saturating_sub(self.max_end_mcus(&known.gap()));
+        let too_many = tail
+            .mcus
+            .len()
+            .saturating_sub(self.max_end_mcus(&known.gap()));
         let (shown, _) = find_picture(&tail.mcus.samples[too_many..], mcus_per_row);
         if shown.is_empty() {
             return None;
@@ -598,7 +614,8 @@ impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
         let raster = fitting.render_alone(header_bytes, header, first_mcu, dc_values)?;
         let end = first_mcu + fitting.mcus.len();
         let mut boundaries = PieceBoundary::find_all(photograph, &fitting, &raster, end)?;
-        let last_without_evidence = (boundaries.iter())
+        let last_without_evidence = boundaries
+            .iter()
             .rposition(|boundary| boundary.lacks_row_evidence(photograph, &fitting.mcus));
         boundaries.drain(..last_without_evidence.unwrap_or(0));
         let (start, mut piece) =
@@ -659,7 +676,9 @@ impl KnownParts {
         let above = BottomEdge { samples, gap };
         let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
             let first_mcu = gap.mcu_index + missing;
-            let left = (photograph.mcu_count()).checked_sub(first_mcu + piece.data.mcus.len());
+            let left = photograph
+                .mcu_count()
+                .checked_sub(first_mcu + piece.data.mcus.len());
             left.is_some_and(|left| (left == 0) == piece.ends_image)
                 && piece.can_begin_at(header, first_mcu)
         })?;
@@ -683,7 +702,10 @@ impl KnownParts {
             });
         Some(Rebuilt {
             first_piece_len: self.first_piece_len,
-            gap_len: (first_part.data.start()).saturating_sub(self.first_gap.offset),
+            gap_len: first_part
+                .data
+                .start()
+                .saturating_sub(self.first_gap.offset),
             parts: parts.collect::<Option<_>>()?,
         })
     }
@@ -720,7 +742,9 @@ impl GapStart {
         const MIN_DEVIATION: f32 = 0.02;
         const DEVIATION_PER_LOG_RATIO: f32 = 0.25;
 
-        let log_ratio = (self.bytes_per_mcu).map_or(1.0, |own| (own / rate_behind).ln().abs());
+        let log_ratio = self
+            .bytes_per_mcu
+            .map_or(1.0, |own| (own / rate_behind).ln().abs());
         let usual = MIN_DEVIATION + DEVIATION_PER_LOG_RATIO * log_ratio;
         let deviation = self.log_excess(end, missing, rate_behind) / usual;
         -2.5 * (1.0 + deviation * deviation / 4.0).ln()
@@ -904,7 +928,9 @@ impl BottomEdge<'_> {
         steps.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
         let (&(most, evidence, step), others) = steps.split_first()?;
         let further = (mcus_per_row..2 * mcus_per_row).filter(is_near);
-        let second = (others.iter().map(|(all, ..)| *all))
+        let second = others
+            .iter()
+            .map(|(all, ..)| *all)
             .chain(further.map(by_bytes))
             .fold(f32::MIN, f32::max);
         (evidence >= MIN_EVIDENCE && most >= second + MIN_MARGIN).then_some(step)
@@ -948,7 +974,10 @@ impl PieceChain {
     }
 
     fn longest(&self) -> &ChainedPiece {
-        let longest = (self.pieces.iter()).max_by_key(|chained| chained.piece.data.mcus.len());
+        let longest = self
+            .pieces
+            .iter()
+            .max_by_key(|chained| chained.piece.data.mcus.len());
         longest.unwrap_or(self.first())
     }
 
@@ -982,7 +1011,7 @@ impl PieceChain {
         piece: &UnplacedPiece,
     ) -> Option<PictureOffset> {
         let (above, end) = (self.bottom_edge(), self.end());
-        let marked_end = to_usize((self.last().piece.data.mcus.end_position()).mcu_index());
+        let marked_end = to_usize(self.last().piece.data.mcus.end_position().mcu_index());
         let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
             end.mcus + missing + piece.data.mcus.len() < photograph.mcu_count()
                 && piece.can_begin_at(photograph.header(), marked_end + missing)
@@ -1076,7 +1105,10 @@ struct ThumbnailAlignment {
 impl<'a> MiddleSearch<'a> {
     fn new(photograph: &'a Photograph, known: &KnownParts, behind: &'a [PlacedPart]) -> Self {
         let first_piece = (0, window_levels(&known.mcus.samples));
-        let parts = (known.parts.iter().chain(behind))
+        let parts = known
+            .parts
+            .iter()
+            .chain(behind)
             .map(|part| (part.first_mcu, window_levels(&part.data.mcus.samples)));
         Self {
             photograph,
@@ -1094,7 +1126,9 @@ impl<'a> MiddleSearch<'a> {
         if chains.is_empty() {
             return Vec::new();
         }
-        let views = (predictors.iter()).filter_map(|predictor| self.placements(predictor, &chains));
+        let views = predictors
+            .iter()
+            .filter_map(|predictor| self.placements(predictor, &chains));
         let Some((_, map, placements)) =
             views.max_by(|(one, ..), (other, ..)| one.total_cmp(other))
         else {
@@ -1143,7 +1177,8 @@ impl<'a> MiddleSearch<'a> {
 
         let mcus_per_row = self.photograph.mcus_per_row();
         let shifts = -MAX_SHIFT..=MAX_SHIFT;
-        let placed: Vec<(&PieceChain, usize)> = (chains.iter())
+        let placed: Vec<(&PieceChain, usize)> = chains
+            .iter()
             .filter_map(|ChainPlacements { chain, all, .. }| {
                 let best = all
                     .iter()
@@ -1164,7 +1199,9 @@ impl<'a> MiddleSearch<'a> {
                 .iter()
                 .map(|(first, levels)| shown(levels, *first));
             let of_placed = placed.iter().map(|(chain, first_mcu)| {
-                let near = (shifts.clone()).filter_map(|aside| first_mcu.checked_add_signed(aside));
+                let near = shifts
+                    .clone()
+                    .filter_map(|aside| first_mcu.checked_add_signed(aside));
                 let evidence = near.map(|first_mcu| {
                     let pieces = chain.pieces.iter().map(|ChainedPiece { piece, offset }| {
                         shown(&piece.window_levels, first_mcu + offset.mcus)
@@ -1175,8 +1212,10 @@ impl<'a> MiddleSearch<'a> {
             });
             of_known.chain(of_placed).sum()
         };
-        let best =
-            (shifts.clone().map(|shift| (evidence_of(shift), shift))).max_by(|one, other| {
+        let best = shifts
+            .clone()
+            .map(|shift| (evidence_of(shift), shift))
+            .max_by(|one, other| {
                 let is_nearer = other.1.abs().cmp(&one.1.abs());
                 one.0.total_cmp(&other.0).then(is_nearer)
             });
@@ -1192,16 +1231,23 @@ impl<'a> MiddleSearch<'a> {
         const MAX_ASKED: usize = 20;
 
         let possible = self.possible_first_mcus(chain)?;
-        let mut all: Vec<Placement> = (self.likely_columns(map, chain, &possible).into_iter())
+        let mut all: Vec<Placement> = self
+            .likely_columns(map, chain, &possible)
+            .into_iter()
             .flat_map(|first_mcu| self.placements_in_column(map, chain, first_mcu..possible.end))
             .collect();
         all.sort_by(|one, other| (other.unshifted_evidence()).total_cmp(&one.unshifted_evidence()));
         let required = MIN_END_EVIDENCE + to_f32(all.len()).ln();
-        let evidence = (all.iter().take(MAX_ASKED))
+        let evidence = all
+            .iter()
+            .take(MAX_ASKED)
             .filter_map(|placement| chain.thumbnail_evidence(predictor, placement.first_mcu))
             .find(|evidence| *evidence >= required)?;
 
-        let best = (all.iter().map(Placement::best_evidence)).fold(NO_EVIDENCE, f32::max);
+        let best = all
+            .iter()
+            .map(Placement::best_evidence)
+            .fold(NO_EVIDENCE, f32::max);
         for placement in &mut all {
             placement.column_score -= best;
         }
@@ -1253,7 +1299,9 @@ impl<'a> MiddleSearch<'a> {
                 *best = best.max(fit * to_f32(step));
             }
         }
-        let mut columns: Vec<(f32, usize)> = (possible.clone().take(mcus_per_row))
+        let mut columns: Vec<(f32, usize)> = possible
+            .clone()
+            .take(mcus_per_row)
             .filter(|first_mcu| {
                 let mut rows = (*first_mcu..possible.end).step_by(mcus_per_row);
                 rows.any(|first_mcu| self.can_begin_at(chain, first_mcu))
@@ -1279,7 +1327,9 @@ impl<'a> MiddleSearch<'a> {
     ) -> Vec<Placement> {
         let mcus_per_row = self.photograph.mcus_per_row();
         let rows = column.clone().step_by(mcus_per_row);
-        let bands: Vec<Vec<Vec<RowBand>>> = (chain.pieces.iter())
+        let bands: Vec<Vec<Vec<RowBand>>> = chain
+            .pieces
+            .iter()
             .map(|ChainedPiece { piece, offset }| {
                 let first_mcu = column.start + offset.mcus;
                 self.evidence_bands(map, &piece.window_levels, first_mcu, rows.len())
@@ -1362,7 +1412,9 @@ impl<'a> MiddleSearch<'a> {
         map: &PredictionMap,
         chains: &[ChainPlacements<'_>],
     ) -> Vec<Option<(usize, ThumbnailAlignment)>> {
-        let known: Vec<RowBand> = (self.known.iter())
+        let known: Vec<RowBand> = self
+            .known
+            .iter()
             .flat_map(|(first_mcu, levels)| self.evidence_bands(map, levels, *first_mcu, 1))
             .flatten()
             .collect();
@@ -1371,7 +1423,8 @@ impl<'a> MiddleSearch<'a> {
             .collect();
         layouts.sort_by(|one, other| other.evidence.total_cmp(&one.evidence));
         let highest = layouts.first().map_or(0.0, |layout| layout.evidence);
-        let likelihoods: Vec<f32> = (layouts.iter())
+        let likelihoods: Vec<f32> = layouts
+            .iter()
             .map(|layout| (layout.evidence - highest).exp())
             .collect();
         let half = likelihoods.iter().sum::<f32>() / 2.0;
@@ -1383,7 +1436,8 @@ impl<'a> MiddleSearch<'a> {
                     place.0 += likelihood;
                 }
             }
-            (places.into_iter())
+            places
+                .into_iter()
                 .find(|(_, (likelihood, _))| *likelihood > half)
                 .map(|(first_mcu, (_, alignment))| (first_mcu, alignment))
         });
@@ -1403,7 +1457,8 @@ impl<'a> MiddleSearch<'a> {
         let mut first_mcus = Vec::with_capacity(chains.len());
         for ChainPlacements { chain, all, .. } in chains {
             let first = &chain.first().piece.data;
-            let best = (all.iter())
+            let best = all
+                .iter()
                 .filter(|placement| placement.first_mcu > gap.start.mcu_index)
                 .map(|placement| {
                     let shown = alignment.evidence(&placement.bands) + placement.column_score;

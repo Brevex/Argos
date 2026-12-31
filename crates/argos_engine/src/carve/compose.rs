@@ -70,7 +70,8 @@ pub fn compose(
         end: data_start,
         missing: Vec::new(),
     };
-    let mut part_starts: Vec<usize> = (resume_points.iter())
+    let mut part_starts: Vec<usize> = resume_points
+        .iter()
         .map(|point| to_usize(point.extent))
         .collect();
     part_starts.push(extents.len());
@@ -141,7 +142,8 @@ impl Composer<'_> {
         if self.end.mcu_index() < until {
             self.missing.push(self.end.mcu_index()..until);
         }
-        (self.file).push_grey(self.header, &self.end, until, dc_values)
+        self.file
+            .push_grey(self.header, &self.end, until, dc_values)
     }
 
     fn finish(mut self, first_part_len: u64) -> Option<Composed> {
@@ -156,8 +158,10 @@ impl Composer<'_> {
             let end = mcus.end.div_ceil(mcus_per_row).saturating_mul(mcu_height);
             [first, end.min(height)]
         });
-        let missing_mcus =
-            (self.missing.iter()).map(|mcus| to_usize(mcus.start)..to_usize(mcus.end));
+        let missing_mcus = self
+            .missing
+            .iter()
+            .map(|mcus| to_usize(mcus.start)..to_usize(mcus.end));
         Some(Composed {
             missing_rows: missing_rows.collect(),
             first_part_len,
@@ -200,7 +204,8 @@ impl BitWriter {
             data_byte_before(bytes, end).filter(|_| to.buffered_bits() > 0 && end > at);
         let whole_bytes_end = split_byte.map_or(end, |(at, _)| at);
         if self.pending_bits == 0 {
-            (self.bytes).extend(bytes.get(at..whole_bytes_end).unwrap_or_default());
+            self.bytes
+                .extend(bytes.get(at..whole_bytes_end).unwrap_or_default());
         } else {
             while let Some(byte) = bytes.get(at..whole_bytes_end).and_then(<[u8]>::first) {
                 self.push_bits(u32::from(*byte), 8);
@@ -351,7 +356,7 @@ impl DecodedMcus {
         let outcome = source.follow(start, bytes_to_next_sector(data.start), |mcu| {
             let end = mcu.next.rebased(skipped + mcu.next.byte_offset());
             let is_at_marker = end.mcu_index().is_multiple_of(interval);
-            (mcus.positions).push(if is_at_marker {
+            mcus.positions.push(if is_at_marker {
                 end.byte_aligned()
             } else {
                 end
@@ -679,11 +684,16 @@ impl PieceBoundary {
         const MIN_SHARE: f32 = 0.3;
         const COMPARED: usize = 4;
 
-        let mut next: Vec<f32> = (boundaries.iter().skip(index + 1).take(COMPARED))
+        let mut next: Vec<f32> = boundaries
+            .iter()
+            .skip(index + 1)
+            .take(COMPARED)
             .map(|boundary| boundary.discontinuity)
             .collect();
         let usual = median(&mut next).min(0.0);
-        (boundaries.get(index)).is_some_and(|own| own.discontinuity < MIN_SHARE * usual)
+        boundaries
+            .get(index)
+            .is_some_and(|own| own.discontinuity < MIN_SHARE * usual)
     }
 
     pub(super) fn lacks_row_evidence(&self, photograph: &Photograph, mcus: &DecodedMcus) -> bool {
@@ -705,7 +715,9 @@ impl PieceBoundary {
 
     pub(super) fn piece_start(boundaries: &[Self]) -> Option<usize> {
         let first = boundaries.first()?.offset;
-        (boundaries.iter().map(|boundary| boundary.offset))
+        boundaries
+            .iter()
+            .map(|boundary| boundary.offset)
             .take_while(|offset| ((offset - first) as u64) < MAX_SYNC_BYTES)
             .last()
     }
@@ -808,7 +820,8 @@ pub(super) fn continuation_evidence(
     missing: usize,
 ) -> Option<(f32, Level)> {
     let touching = above.get((above.len() + missing).checked_sub(mcus_per_row)?..)?;
-    let pairs: Vec<(RowLevel, &McuSample)> = (touching.iter())
+    let pairs: Vec<(RowLevel, &McuSample)> = touching
+        .iter()
         .map(|sample| sample.edge_rows.bottom)
         .zip(below)
         .collect();
@@ -816,7 +829,8 @@ pub(super) fn continuation_evidence(
         return None;
     }
     let differences = |halves: fn(&RowLevel) -> [f32; 2]| -> Vec<[f32; 2]> {
-        (pairs.iter())
+        pairs
+            .iter()
             .map(|(bottom, sample)| (halves(bottom), halves(&sample.edge_rows.top)))
             .map(|(bottom, top)| [bottom[0] - top[0], bottom[1] - top[1]])
             .collect()
@@ -830,13 +844,16 @@ pub(super) fn continuation_evidence(
 
     let mut evidence = 0.0;
     for pairs in pairs.chunks(EDGE_WINDOW_MCUS) {
-        let top: Vec<[f32; 2]> = (pairs.iter())
+        let top: Vec<[f32; 2]> = pairs
+            .iter()
             .map(|(_, sample)| sample.edge_rows.top.brightness)
             .collect();
-        let level: Vec<[f32; 2]> = (pairs.iter())
+        let level: Vec<[f32; 2]> = pairs
+            .iter()
             .map(|(_, sample)| [sample.level[0]; 2])
             .collect();
-        let bottom: Vec<[f32; 2]> = (pairs.iter())
+        let bottom: Vec<[f32; 2]> = pairs
+            .iter()
             .map(|(bottom, _)| bottom.brightness.map(|half| half - brightness))
             .collect();
         evidence += robust_distance(&top, &level) - robust_distance(&top, &bottom);
@@ -856,7 +873,8 @@ impl EdgeLines {
         let top: Vec<[f32; 2]> = rows.clone().map(|rows| rows.top.brightness).collect();
         let levels: Vec<[f32; 2]> = samples.iter().map(|sample| [sample.level[0]; 2]).collect();
         Self {
-            own_distances: (top.rchunks_exact(EDGE_WINDOW_MCUS))
+            own_distances: top
+                .rchunks_exact(EDGE_WINDOW_MCUS)
                 .zip(levels.rchunks_exact(EDGE_WINDOW_MCUS))
                 .map(|(top, levels)| robust_distance(top, levels))
                 .collect(),
@@ -872,7 +890,9 @@ impl EdgeLines {
         let widest = max_mcus_per_row.min(windows * EDGE_WINDOW_MCUS / 2);
         let (mut best, mut second) = ((0.0, None), 0.0);
         for mcus_per_row in MIN_MCUS_PER_ROW..=widest {
-            let evidence: f32 = (self.width_evidence(mcus_per_row).take(windows))
+            let evidence: f32 = self
+                .width_evidence(mcus_per_row)
+                .take(windows)
                 .map(|evidence| evidence.max(0.0))
                 .sum();
             if evidence > best.0 {
@@ -887,7 +907,8 @@ impl EdgeLines {
 
     fn width_evidence(&self, mcus_per_row: usize) -> impl ExactSizeIterator<Item = f32> {
         let above = &self.bottom[..self.bottom.len().saturating_sub(mcus_per_row)];
-        (self.top.rchunks_exact(EDGE_WINDOW_MCUS))
+        self.top
+            .rchunks_exact(EDGE_WINDOW_MCUS)
             .zip(above.rchunks_exact(EDGE_WINDOW_MCUS))
             .zip(&self.own_distances)
             .map(|((top, above), own)| 0.5 * (own - robust_distance(top, above)))

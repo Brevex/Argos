@@ -117,7 +117,10 @@ fn decode_png(bytes: &[u8]) -> Option<(FrameSize, Vec<u8>)> {
     let (mut decoder, frame) = open_png(bytes)?;
     let samples = decoder.decode_raw().ok()?;
     let samples = match decoder.depth()? {
-        BitDepth::Sixteen => (samples.as_chunks::<2>().0.iter())
+        BitDepth::Sixteen => samples
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| pair[0])
             .collect(),
         _ => samples,

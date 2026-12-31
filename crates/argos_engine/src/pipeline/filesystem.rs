@@ -130,7 +130,9 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
         }
 
         let nothing = Spans::default();
-        let layouts: Vec<CandidateLayout<'_>> = (volumes.ntfs.iter())
+        let layouts: Vec<CandidateLayout<'_>> = volumes
+            .ntfs
+            .iter()
             .map(|volume| CandidateLayout {
                 layout: volume.layout(),
                 ranges: vec![(volume.range.start.get()..self.medium.len).into()],
@@ -420,7 +422,8 @@ fn volumes_without_header<V: Read + Seek>(
     let apfs = Apfs::from_objects(view, &structures.apfs_objects, &containers);
     let ntfs = Ntfs::from_tables(view, &structures.ntfs_tables, &known_ntfs);
     let btrfs = Btrfs::from_blocks(view, &structures.btrfs_blocks, &known_btrfs, &starts);
-    (apfs.map(VolumeReader::Apfs).into_iter())
+    apfs.map(VolumeReader::Apfs)
+        .into_iter()
         .chain(ntfs.into_iter().map(VolumeReader::Ntfs))
         .chain(btrfs.into_iter().map(VolumeReader::Btrfs))
         .collect()

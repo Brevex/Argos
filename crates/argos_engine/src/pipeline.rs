@@ -646,7 +646,8 @@ fn map_parallel<T: Sync, W: Send, A: Send>(
     stage: &RunningStage<'_>,
     work: impl Fn(&mut W, &T) -> A + Sync,
 ) -> Vec<Option<A>> {
-    let mut workers: Vec<(&mut W, Vec<(usize, A)>)> = (workers.iter_mut())
+    let mut workers: Vec<(&mut W, Vec<(usize, A)>)> = workers
+        .iter_mut()
         .map(|worker| (worker, Vec::new()))
         .collect();
     for_each_parallel(
@@ -802,7 +803,9 @@ impl RunningStage<'_> {
 
     fn elapsed(&self) -> Duration {
         let paused = self.monitor.control.time_paused();
-        (self.started.elapsed()).saturating_sub(paused.saturating_sub(self.paused_before))
+        self.started
+            .elapsed()
+            .saturating_sub(paused.saturating_sub(self.paused_before))
     }
 
     fn elapsed_ms(&self) -> u64 {

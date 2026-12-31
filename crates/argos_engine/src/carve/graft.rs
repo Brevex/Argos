@@ -517,7 +517,9 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
         const MAX_SAMPLES: usize = 4096;
         const MISMATCH_TOLERANCE: f32 = 1.15;
 
-        let mut nearest: Vec<&HeaderDonor> = (self.donors.iter())
+        let mut nearest: Vec<&HeaderDonor> = self
+            .donors
+            .iter()
             .filter(|donor| donor.mcu_size == picture.mcu_size)
             .collect();
         nearest.sort_by_key(|donor| {
@@ -541,7 +543,10 @@ impl<'a, R: Read + Seek> DonorSearch<'a, R> {
             Some((mismatch, is_plausible, donor, header))
         });
         let mut fits: Vec<(f32, bool, &HeaderDonor, JpegHeader)> = fits.collect();
-        let least = (fits.iter().map(|(mismatch, ..)| *mismatch)).fold(f32::MAX, f32::min);
+        let least = fits
+            .iter()
+            .map(|(mismatch, ..)| *mismatch)
+            .fold(f32::MAX, f32::min);
         fits.retain(|(mismatch, ..)| *mismatch <= MISMATCH_TOLERANCE * least);
         let plausible = fits.iter().position(|(_, is_plausible, ..)| *is_plausible);
         let (_, _, donor, header) = fits.into_iter().nth(plausible.unwrap_or(0))?;
@@ -657,7 +662,9 @@ fn touching_mcus(
     samples: &[McuSample],
     mcus_per_row: usize,
 ) -> impl Iterator<Item = (&McuSample, &McuSample)> {
-    (samples.iter()).zip(samples.get(mcus_per_row..).unwrap_or_default())
+    samples
+        .iter()
+        .zip(samples.get(mcus_per_row..).unwrap_or_default())
 }
 
 struct WithRestoredSoi<'a, R> {
@@ -706,7 +713,9 @@ fn scale_quantizers(mut tables: &mut [u8], factor: f64) {
             u16::MAX
         };
         for (index, entry) in table.chunks_exact_mut(entry_bytes).enumerate() {
-            let quantizer = (entry.iter()).fold(0, |value, byte| value << 8 | u16::from(*byte));
+            let quantizer = entry
+                .iter()
+                .fold(0, |value, byte| value << 8 | u16::from(*byte));
             let exact = f64::from(quantizer) * factor;
             let whole = if index == 0 {
                 exact.floor()

@@ -118,7 +118,9 @@ impl Photograph {
     fn piece_ranges(&self, joins: &[Join], end: u64) -> impl Iterator<Item = ByteRange> {
         let starts = iter::once(self.start).chain(joins.iter().map(|join| join.offset));
         let ends = joins.iter().map(|join| join.cut.offset).chain([end]);
-        (starts.zip(ends)).map(|(start, end)| ByteRange::from(start..end))
+        starts
+            .zip(ends)
+            .map(|(start, end)| ByteRange::from(start..end))
     }
 
     pub(super) fn row_evidence(&self, samples: &[McuSample], first: usize) -> f32 {
@@ -249,7 +251,10 @@ pub fn assemble<R: Read + Seek>(
         earlier_ends: None,
         discontinuous: None,
     };
-    let assembly = (search.run().ok()).map(|assembly| search.decoder.confirm(assembly));
+    let assembly = search
+        .run()
+        .ok()
+        .map(|assembly| search.decoder.confirm(assembly));
     (assembly, search.decoder.cost)
 }
 
@@ -332,7 +337,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
             self.follow(join);
         } else if !self.prefix.evidence_end.is_drop {
             let (prefix, first) = (&self.prefix, self.first_mcu());
-            (self.earlier_ends).get_or_insert_with(|| prefix.deepest_drops(first));
+            self.earlier_ends
+                .get_or_insert_with(|| prefix.deepest_drops(first));
         } else if self.unexplained_drops.len() < MAX_UNEXPLAINED_DROPS {
             self.skip_drop();
         } else {
@@ -349,8 +355,9 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         joins.sort_by(|a, b| b.evidence_gain.total_cmp(&a.evidence_gain));
 
         let mut joins = joins.into_iter();
-        let mut worth_taking =
-            (joins.by_ref()).take_while(|join| join.evidence_gain >= MIN_JOIN_EVIDENCE);
+        let mut worth_taking = joins
+            .by_ref()
+            .take_while(|join| join.evidence_gain >= MIN_JOIN_EVIDENCE);
         let best = worth_taking.find_map(|join| {
             let discontinuity = self.decoder.discontinuity_at(&join);
             (discontinuity <= MAX_DISCONTINUITY).then_some(Join {
@@ -394,14 +401,17 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         };
         let contiguous = trials.contiguous_evidence(is_drop);
         let plausible = trials.short_trials(proposals, contiguous.short, self.must_stop)?;
-        let joins = (plausible.iter())
+        let joins = plausible
+            .iter()
             .filter_map(|(proposal, score)| trials.long_trial(proposal, *score, contiguous));
         Ok(joins.collect())
     }
 
     fn propose(&self, cut: CutPoint, predictor: &Predictor<'_>) -> Vec<Proposal> {
         let (photograph, joins) = (self.decoder.photograph, &self.decoder.joins);
-        let own: Spans = (photograph.piece_ranges(joins, cut.offset.saturating_add(1))).collect();
+        let own: Spans = photograph
+            .piece_ranges(joins, cut.offset.saturating_add(1))
+            .collect();
         let is_excluded = |offset| {
             self.area.taken.contains(offset)
                 || own.contains(offset)
@@ -422,9 +432,11 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         if own_end.mcu_index() < first {
             join.own_end = own_end;
         }
-        (self.unexplained_drops).retain(|drop| drop.mcu_index <= first);
+        self.unexplained_drops
+            .retain(|drop| drop.mcu_index <= first);
         let cuts = self.prefix.cuts.iter();
-        (self.inner_cuts).extend(cuts.take_while(|cut| cut.mcu_index() < first));
+        self.inner_cuts
+            .extend(cuts.take_while(|cut| cut.mcu_index() < first));
         self.decoder.joins.push(join);
         self.read_last_piece();
         self.end_incomplete_at_discontinuity();
@@ -432,7 +444,11 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
 
     fn skip_drop(&mut self) {
         let dropped_at = self.prefix.evidence_end.mcu_index;
-        let row = (self.decoder.photograph.mcus_per_row()).next_multiple_of(WINDOW_MCUS);
+        let row = self
+            .decoder
+            .photograph
+            .mcus_per_row()
+            .next_multiple_of(WINDOW_MCUS);
         let (next, mcus) = (dropped_at + row, self.prefix.samples.len());
         if next >= mcus || !self.prefix.makes_up_for_drop(dropped_at) {
             self.unexplained_drops.push(Position {
@@ -447,7 +463,10 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     fn undo_wrong_join(&mut self) -> bool {
         let piece = self.decoder.joins.len();
         if self.prefix.evidence_end.is_drop
-            || (self.unexplained_drops.last()).is_some_and(|drop| drop.piece == piece)
+            || self
+                .unexplained_drops
+                .last()
+                .is_some_and(|drop| drop.piece == piece)
             || !matches!(self.prefix.end, PieceEnd::Short | PieceEnd::Broke)
         {
             return false;
@@ -458,7 +477,11 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         if self.end_at_discontinuity(RowEvidence::Ignored).is_some() {
             return true;
         }
-        let weakest = (self.decoder.joins.iter().enumerate())
+        let weakest = self
+            .decoder
+            .joins
+            .iter()
+            .enumerate()
             .filter(|(_, join)| {
                 foreign_evidence >= MIN_PLAUSIBLE_EVIDENCE
                     || join.discontinuity > MAX_SEAMLESS_DISCONTINUITY
@@ -496,7 +519,9 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn end_at_discontinuity(&mut self, rows: RowEvidence) -> Option<f32> {
-        let found = (self.decoder).locate_discontinuity(&self.prefix, &self.inner_cuts, rows);
+        let found = self
+            .decoder
+            .locate_discontinuity(&self.prefix, &self.inner_cuts, rows);
         let (cut, discontinuity) = found?;
         let joins = &self.decoder.joins;
         let piece = joins.partition_point(|join| join.cut.mcu_index() <= cut.mcu_index());
@@ -509,7 +534,8 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
 
     fn end_at(&mut self, cut: CutPoint) {
         self.prefix.truncate_at(cut);
-        (self.unexplained_drops).retain(|drop| drop.mcu_index <= cut.mcu_index());
+        self.unexplained_drops
+            .retain(|drop| drop.mcu_index <= cut.mcu_index());
         self.earlier_ends = None;
     }
 
@@ -556,15 +582,18 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
             .filter(|position| position.mcu_index <= furthest.mcu_index)
             .unwrap_or(furthest);
         let sure_joins = &joins[..reached.piece];
-        let next =
-            (joins.get(reached.piece)).filter(|join| join.own_end.mcu_index() == reached.mcu_index);
+        let next = joins
+            .get(reached.piece)
+            .filter(|join| join.own_end.mcu_index() == reached.mcu_index);
         Assembly {
-            extents: (photograph.piece_ranges(sure_joins, reached.offset))
+            extents: photograph
+                .piece_ranges(sure_joins, reached.offset)
                 .filter(|piece| piece.len > 0)
                 .collect(),
             mcus: u32::try_from(reached.mcu_index).unwrap_or(u32::MAX),
             is_whole: end.is_some() && doubtful.is_none(),
-            certainty: (sure_joins.iter())
+            certainty: sure_joins
+                .iter()
                 .map(|join| join.evidence_gain)
                 .fold(f32::MAX, f32::min),
             possible_continuations: next
@@ -573,10 +602,18 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
     }
 
     fn first_doubtful_position(&self, is_complete: bool) -> Option<Position> {
-        let joins = (self.decoder.joins.iter().enumerate())
+        let joins = self
+            .decoder
+            .joins
+            .iter()
+            .enumerate()
             .map(|(piece, join)| (Position::at(piece, join.own_end), join));
-        let weak_joins = (joins.clone()).map(|(position, join)| (position, join.missing_evidence));
-        let drops = (self.unexplained_drops.iter())
+        let weak_joins = joins
+            .clone()
+            .map(|(position, join)| (position, join.missing_evidence));
+        let drops = self
+            .unexplained_drops
+            .iter()
             .map(|drop| (*drop, self.missing_evidence_behind(drop, is_complete)));
         let weak: Vec<(Position, f32)> = weak_joins
             .chain(drops)
@@ -586,11 +623,11 @@ impl<R: Read + Seek> JoinSearch<'_, R> {
         let count_makes_up =
             is_complete && missing <= count_evidence(self.decoder.photograph.mcu_count());
 
-        let ambiguous = (joins.clone()).find(|(_, join)| join.is_rival_complete);
+        let ambiguous = joins.clone().find(|(_, join)| join.is_rival_complete);
         let bare = joins
             .filter(|(_, join)| !is_complete && join.discontinuity > MAX_SEAMLESS_DISCONTINUITY);
         let doubtful_joins = ambiguous.into_iter().chain(bare);
-        (weak.into_iter())
+        weak.into_iter()
             .filter(|_| !count_makes_up)
             .map(|(position, _)| position)
             .chain(doubtful_joins.map(|(position, _)| position))
@@ -760,13 +797,18 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
                 return CandidateScore::default();
             }
         };
-        let curve = (self.predictor).evidence_curve(samples, first, RowsAbove::BeforeData);
+        let curve = self
+            .predictor
+            .evidence_curve(samples, first, RowsAbove::BeforeData);
         let (mut picture, mut mcus) = highest_before_drop(&curve, first_cluster);
         let mut count = 0.0;
         if has_all_mcus {
             if matches!(piece.end, PieceEnd::Complete(_)) {
                 count = count_evidence(photograph.mcu_count());
-            } else if (curve.last()).is_some_and(|last| picture - last < MAX_EVIDENCE_DROP) {
+            } else if curve
+                .last()
+                .is_some_and(|last| picture - last < MAX_EVIDENCE_DROP)
+            {
                 picture = 0.0;
             } else {
                 let before_last = &curve[..curve.len().saturating_sub(LAST_WINDOWS)];
@@ -777,7 +819,7 @@ impl<R: Read + Seek> CutTrials<'_, '_, R> {
             picture,
             count,
             mcus,
-            bytes: (piece.bytes_read).saturating_sub(start.split_mcu_bytes()),
+            bytes: piece.bytes_read.saturating_sub(start.split_mcu_bytes()),
         }
     }
 }
@@ -1020,7 +1062,9 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
 
     fn discontinuity_at(&mut self, join: &Join) -> f32 {
         let next = ByteRange::new(ByteOffset::new(join.offset), join.checked_bytes);
-        let pieces: Vec<_> = (self.photograph.piece_ranges(&self.joins, join.cut.offset))
+        let pieces: Vec<_> = self
+            .photograph
+            .piece_ranges(&self.joins, join.cut.offset)
             .chain([next])
             .collect();
         self.decode_raster(&pieces).map_or(0.0, |raster| {
@@ -1043,7 +1087,9 @@ impl<'a, R: Read + Seek> PieceDecoder<'a, R> {
             RowEvidence::Counts => photograph.row_evidence(samples, cut.mcu_index()),
             RowEvidence::Ignored => 0.0,
         };
-        let mut discontinuities = (inner_cuts.iter().chain(&prefix.cuts))
+        let mut discontinuities = inner_cuts
+            .iter()
+            .chain(&prefix.cuts)
             .map(|cut| (*cut, raster.discontinuity(cut.mcu_index()..mcus)))
             .filter(|(cut, discontinuity)| is_discontinuous(*discontinuity, || row_evidence(cut)));
         let first = discontinuities.next()?;
@@ -1151,7 +1197,9 @@ impl DecodedPrefix<'_> {
     }
 
     fn truncate_at(&mut self, cut: CutPoint) {
-        let kept = (self.cuts).partition_point(|earlier| earlier.offset <= cut.offset);
+        let kept = self
+            .cuts
+            .partition_point(|earlier| earlier.offset <= cut.offset);
         self.cuts.truncate(kept);
         self.samples.truncate(cut.mcu_index());
         self.end = PieceEnd::Discontinuity;
@@ -1165,7 +1213,9 @@ impl DecodedPrefix<'_> {
 
     fn find_evidence_end(&self, first: usize) -> EvidenceEnd {
         let (mut highest, mut highest_at) = (0.0, first);
-        let evidence = (self.predictor(first)).walk_evidence(&self.samples, first, RowsAbove::All);
+        let evidence = self
+            .predictor(first)
+            .walk_evidence(&self.samples, first, RowsAbove::All);
         for (sum, mcu_index) in evidence {
             let has_dropped = highest - sum > MAX_EVIDENCE_DROP;
             if has_dropped && !self.is_within_own_cluster(highest_at..mcu_index) {
@@ -1185,7 +1235,9 @@ impl DecodedPrefix<'_> {
     }
 
     fn is_within_own_cluster(&self, mcus: Range<usize>) -> bool {
-        let cluster = (self.cuts).partition_point(|cut| cut.mcu_index() <= mcus.start);
+        let cluster = self
+            .cuts
+            .partition_point(|cut| cut.mcu_index() <= mcus.start);
         let end = self.cuts.get(cluster);
         end.is_some_and(|end| mcus.end <= end.mcu_index())
             && self.cluster_continues_picture(cluster, mcus.start)
@@ -1221,7 +1273,10 @@ impl DecodedPrefix<'_> {
         const MAX_ENDS: usize = 4;
 
         let grid = self.photograph.grids.own();
-        let cuts: Vec<CutPoint> = (self.cuts.iter().copied())
+        let cuts: Vec<CutPoint> = self
+            .cuts
+            .iter()
+            .copied()
             .filter(|cut| grid.contains(cut.offset))
             .collect();
         let Some(last) = cuts.len().checked_sub(1) else {
@@ -1258,7 +1313,9 @@ impl DecodedPrefix<'_> {
         let max_mcus = MAX_ROWS * self.photograph.mcus_per_row();
         let (mut highest, mut highest_at, mut depth) = (0.0_f32, first, 0.0_f32);
         let mut drops: Vec<(f32, usize)> = Vec::new();
-        let evidence = (self.predictor(first)).walk_evidence(&self.samples, first, RowsAbove::All);
+        let evidence = self
+            .predictor(first)
+            .walk_evidence(&self.samples, first, RowsAbove::All);
         for (sum, mcu_index) in evidence {
             depth = depth.max(highest - sum);
             if sum >= highest || mcu_index - highest_at > max_mcus {
@@ -1355,7 +1412,9 @@ struct Continuation {
 
 impl Continuation {
     fn split_mcu_bytes(&self) -> u64 {
-        (self.cut.offset).saturating_sub(self.cut.boundary.byte_offset())
+        self.cut
+            .offset
+            .saturating_sub(self.cut.boundary.byte_offset())
     }
 
     fn extents_until(&self, end: u64) -> [ByteRange; 2] {
