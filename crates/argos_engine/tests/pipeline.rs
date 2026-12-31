@@ -186,7 +186,8 @@ fn position_in(image: &[u8], part: &[u8]) -> usize {
 }
 
 fn is_whole_jpeg(bytes: &[u8]) -> bool {
-    let (medium, len) = (&mut Cursor::new(bytes), bytes.len() as u64);
+    let medium = &mut Cursor::new(bytes);
+    let len = bytes.len() as u64;
     let verdict = carve::validate(Format::Jpeg, medium, offset(0), len, &mut Scratch::new());
     verdict.expect(NO_BAD_SECTORS) == Verdict::Whole(len)
 }
@@ -382,7 +383,9 @@ fn a_photograph_whose_tail_is_gone_comes_back_as_the_part_that_decodes() {
 
 #[test]
 fn a_corrupt_candidate_is_counted_and_never_reported() {
-    let (jpeg, intact, survivor) = (Jpeg::new().build(), png(32, 32), png(16, 16));
+    let jpeg = Jpeg::new().build();
+    let intact = png(32, 32);
+    let survivor = png(16, 16);
     let without_its_picture = &jpeg[..256];
     let with_another_segment_length = with_bytes(&jpeg, 4, &[!jpeg[4]]);
     let with_a_header_its_checksum_denies = with_bytes(&intact, 20, &[!intact[20]]);
@@ -1104,7 +1107,8 @@ mod filesystem {
     }
 
     fn reads_of_the_file(image: &[u8], stages: Stages, swept: usize) -> (u64, u64) {
-        let (is_recovering, reads) = (AtomicBool::new(false), AtomicU64::new(0));
+        let is_recovering = AtomicBool::new(false);
+        let reads = AtomicU64::new(0);
         let first_sector = UNREAD_FILE_AT as u64..(UNREAD_FILE_AT + SECTOR) as u64;
         let view = Intercepted {
             inner: Cursor::new(image),
@@ -1132,7 +1136,8 @@ mod filesystem {
         };
 
         let image = volume_with_other_bytes_called("photo.jpg");
-        let (whole, up_to_the_file) = (image.len(), UNREAD_FILE_AT);
+        let whole = image.len();
+        let up_to_the_file = UNREAD_FILE_AT;
         let reads = |stages, swept| reads_of_the_file(&image, stages, swept);
         assert_eq!(reads(all, whole), (0, 1), "the sweep saw it");
         assert_eq!(reads(only_metadata, whole), (1, 1), "nobody looked");
@@ -1914,7 +1919,8 @@ mod orphans {
 
         assert_eq!(artifacts.len(), 3, "{artifacts:?}");
         let named = names_of(&artifacts).iter().flatten().count();
-        let (volumes, lost) = (report.volumes.len(), report.lost_files.len());
+        let volumes = report.volumes.len();
+        let lost = report.lost_files.len();
         let is_shown = volumes != 0;
         let expected = if is_shown { (3, 1, 0) } else { (0, 0, 3) };
         assert_eq!((named, volumes, lost), expected);
@@ -4539,7 +4545,8 @@ mod reassembly {
         let [first, second] = shots_of_one_scene;
         let [first_at, second_at] = [4, 12].map(|block| block * BLOCK);
         let first_until_the_second = &first[..second_at - first_at];
-        let (beginning, end_at) = (&second[..12 * BLOCK], 36 * BLOCK);
+        let beginning = &second[..12 * BLOCK];
+        let end_at = 36 * BLOCK;
         let disk = Disk::noisy(100 * BLOCK, 0x51ED_0AB6)
             .with(first_at, first_until_the_second)
             .with(second_at, beginning)

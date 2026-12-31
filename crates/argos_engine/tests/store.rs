@@ -359,7 +359,8 @@ mod ownership {
     }
 
     fn fill(mut store: Store) {
-        let (found, sha256) = (finding(&[(0, 3)]), digest(b"abc"));
+        let found = finding(&[(0, 3)]);
+        let sha256 = digest(b"abc");
         save(&mut store, &artifact(&found, sha256), b"abc");
         store.preview(sha256, b"preview").expect("save the preview");
         store

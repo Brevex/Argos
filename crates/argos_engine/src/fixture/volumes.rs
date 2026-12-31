@@ -242,7 +242,8 @@ impl NtfsVolume {
 
     #[must_use]
     pub fn with_layout(len: usize, layout: NtfsLayout) -> Self {
-        let (table, formatted) = (layout.table.clone(), layout.formatted);
+        let table = layout.table.clone();
+        let formatted = layout.formatted;
         let cluster_bytes = layout.cluster as u64;
         let mut volume = Self {
             bytes: vec![0; len],
@@ -618,7 +619,8 @@ impl NtfsRecord {
         let mut rest = self.attributes.as_mut_slice();
         while !rest.is_empty() {
             let len = u64_at(rest, 0) >> 32;
-            let (is_non_resident, first_cluster) = (rest[8] == 1, u64_at(rest, 16));
+            let is_non_resident = rest[8] == 1;
+            let first_cluster = u64_at(rest, 16);
             if is_non_resident && first_cluster == 0 {
                 let held = u64_at(rest, 24).wrapping_add(1) * cluster_bytes;
                 let size = u64_at(rest, 48);
@@ -2393,7 +2395,8 @@ fn build_apfs_tree(
     has_fixed_sizes: bool,
     mut store: impl FnMut(u64, Vec<u8>) -> u64,
 ) -> u64 {
-    let (mut level, mut nodes) = (0, leaves);
+    let mut level = 0;
+    let mut nodes = leaves;
     loop {
         let is_root = nodes.len() == 1;
         let first_place = u64::from(level) * APFS_NODES_PER_LEVEL + 1;

@@ -135,7 +135,8 @@ fn noisy_disk(blocks: usize, seed: u64) -> Disk {
 }
 
 fn plant(mut disk: Disk, image: &[u8], blocks_at: &[(usize, usize)]) -> Fragmented {
-    let (mut extents, mut rest) = (Vec::new(), image);
+    let mut extents = Vec::new();
+    let mut rest = image;
     for &(blocks, at) in blocks_at {
         let (piece, after) = rest.split_at(rest.len().min(blocks * BLOCK));
         disk = disk.with(at * BLOCK, piece);
@@ -196,7 +197,8 @@ fn reassemble_on(layout: &Fragmented, claimed: &[ByteRange], grid: ClusterGrid) 
 }
 
 fn reassemble_at_cost(layout: &Fragmented) -> (Assembly, Cost) {
-    let (mut medium, start) = (Medium::new(&layout.disk), layout.extents[0].start);
+    let mut medium = Medium::new(&layout.disk);
+    let start = layout.extents[0].start;
     let (path, cost) = medium.reassemble(start, &[], ClusterGrid::default(), &never);
     (path.expect("nothing stopped it"), cost)
 }
@@ -394,7 +396,8 @@ fn a_piece_has_no_byte_behind_the_end_of_the_medium_or_of_what_is_free() {
     for end in 24 * BLOCK - 9..24 * BLOCK + 9 {
         let claimed = [range(end, disk.len() - end)];
         for (bytes, claimed) in [(&disk[..end], &[][..]), (&disk, &claimed)] {
-            let (mut medium, start) = (Medium::new(bytes), ByteOffset::new(4 * BLOCK as u64));
+            let mut medium = Medium::new(bytes);
+            let start = ByteOffset::new(4 * BLOCK as u64);
             let (path, _) = medium.reassemble(start, claimed, ClusterGrid::default(), &never);
             let whole_blocks = (end / BLOCK - 4) * BLOCK;
             assert_eq!(
@@ -571,7 +574,8 @@ fn a_piece_ends_where_a_cluster_of_another_volume_begins() {
     ] {
         println!("{} {seed:x}", camera.model);
         let [own, other] = [seed, seed + 0x0010_0000].map(|seed| picture(camera, seed));
-        let (start, held) = (4 * BLOCK + behind, &own[..20 * BLOCK - behind]);
+        let start = 4 * BLOCK + behind;
+        let held = &own[..20 * BLOCK - behind];
         assert_ends_behind(start, held, &other[24 * BLOCK..]);
         assert_ends_behind(start, held, &text);
     }
@@ -1016,7 +1020,8 @@ fn a_search_ends_when_it_is_told_to() {
     assert_eq!(attempt.cost.hypotheses, 0);
 
     let photo = split_evenly(450, &picture(Camera::COMPACT, 0x0432_100B), &[4, 300]);
-    let (mut medium, start) = (Medium::new(&photo.disk), photo.extents[0].start);
+    let mut medium = Medium::new(&photo.disk);
+    let start = photo.extents[0].start;
     let (path, _) = medium.reassemble(start, &[], ClusterGrid::default(), &at_once);
     assert_eq!(path, None);
 }
@@ -1057,7 +1062,8 @@ mod rebuild {
         ) -> Self {
             let start = 4 * BLOCK + bytes;
             let noise = Disk::noisy(start + image.len() + 64 * BLOCK, 0x9A11_0000_0000_0001);
-            let (mut disk, mut gaps) = (noise.with(start, &image), Vec::new());
+            let mut disk = noise.with(start, &image);
+            let mut gaps = Vec::new();
             for blocks in gaps_in_blocks {
                 let gap = blocks.start * BLOCK - bytes..blocks.end * BLOCK - bytes;
                 let (here, rest) = written.split_at(gap.len());
@@ -1078,7 +1084,8 @@ mod rebuild {
         }
 
         fn rebuild_from(&self, held_bytes: usize, claimed: &[ByteRange]) -> Option<Rebuilt> {
-            let (mut medium, start) = (Medium::new(&self.disk), ByteOffset::new(self.start as u64));
+            let mut medium = Medium::new(&self.disk);
+            let start = ByteOffset::new(self.start as u64);
             let photograph = medium.photograph(start, ClusterGrid::of_blocks(start.get()));
             let runs = medium.decodable_runs(photograph.header());
             let known = [range(self.start, held_bytes)];
@@ -1162,13 +1169,15 @@ mod rebuild {
             const MAX_LEVELS_OFF: u8 = 8;
 
             let [own, new] = [&self.image, &made.bytes].map(|jpeg| pixels(jpeg));
-            let (all, first_missing) = (0..own.width(), made.missing_rows[0][0]);
+            let all = 0..own.width();
+            let first_missing = made.missing_rows[0][0];
             let above = 0..first_missing.saturating_sub(BLURRED);
             let off = max_difference(&own, &new, above, all.clone());
             assert_eq!(off, 0, "above row {first_missing}");
 
             let (header, _) = jpeg_header(&self.image);
-            let (per_row, (width, height)) = (header.mcus_per_row(), header.mcu_size());
+            let per_row = header.mcus_per_row();
+            let (width, height) = header.mcu_size();
             let rows = |mcu_rows: Range<u32>| {
                 mcu_rows.start * height + BLURRED..mcu_rows.end * height - BLURRED
             };
@@ -1252,7 +1261,8 @@ mod rebuild {
             (Camera::PHONE, 0x0A_0003, 2048),
         ] {
             println!("{} {seed:x}, {behind} bytes behind", camera.model);
-            let (image, gaps) = (picture(camera, seed), slice::from_ref(&gap));
+            let image = picture(camera, seed);
+            let gaps = slice::from_ref(&gap);
             let written = &picture(camera, 0x0E_0001)[37 * 1024 + 1..];
             PhotographWithGaps::behind_a_block(behind, image, gaps, written).assert_comes_back();
         }
@@ -1464,7 +1474,8 @@ mod rebuild {
             for byte in &mut without_markers {
                 *byte &= 0x7F;
             }
-            let (image, gaps) = (picture(camera, seed), [8..12, 24..28]);
+            let image = picture(camera, seed);
+            let gaps = [8..12, 24..28];
             PhotographWithGaps::behind_a_block(behind, image, &gaps, &without_markers)
                 .assert_comes_back();
         }
@@ -1600,7 +1611,8 @@ mod rebuild {
             (Camera::TURNED, 0x0A_0003),
         ] {
             println!("{} {seed:x}", camera.model);
-            let (image, gaps) = (picture(camera, seed), [10..19, 21..30]);
+            let image = picture(camera, seed);
+            let gaps = [10..19, 21..30];
             let photo = PhotographWithGaps::with_gaps(image, &gaps, &noise(1, 1 << 17));
             let rebuilt = photo.rebuild().expect("the end of the photograph");
             photo.assert_rebuilt_from(&photo.left_behind_gaps()[1..], &rebuilt);
@@ -2035,7 +2047,8 @@ mod graft {
         let donors = donors.map(|(block, photograph)| {
             let start = block * BLOCK;
             let medium = [vec![0; start], photograph.clone()].concat();
-            let (at, end) = (ByteOffset::new(start as u64), medium.len() as u64);
+            let at = ByteOffset::new(start as u64);
+            let end = medium.len() as u64;
             HeaderDonor::read(&mut Cursor::new(medium), at, end, &mut Scratch::new())
                 .expect(NO_BAD_SECTORS)
                 .expect("a header that reads others")

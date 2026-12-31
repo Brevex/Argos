@@ -343,7 +343,8 @@ impl CopyInMemory {
     }
 
     fn assert_has_all_but(&self, bad: &BTreeSet<u64>, data: &[u8]) {
-        let (map, image) = (self.passes.map(), self.image.get_ref());
+        let map = self.passes.map();
+        let image = self.image.get_ref();
         assert_eq!(map.size(), data.len() as u64);
         for (bytes, state) in map.runs() {
             let sectors = sectors_of(&bytes);

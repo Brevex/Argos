@@ -586,7 +586,8 @@ mod ntfs {
     }
 
     pub fn orphans(image: &[u8], range: ByteRange) -> (Vec<FileRecord>, Census) {
-        let (mut found, mut census) = (Vec::new(), Census::default());
+        let mut found = Vec::new();
+        let mut census = Census::default();
         let folders = &mut FolderCatalog::default();
         ntfs::for_each_orphan(
             &mut Cursor::new(image),
@@ -723,7 +724,8 @@ mod ntfs {
     #[test]
     fn a_deleted_ntfs_file_comes_back_from_a_volume_of_any_layout() {
         for volume in PlacedVolume::of_every_layout() {
-            let (image, place) = (&volume.image, &volume.place);
+            let image = &volume.image;
+            let place = &volume.place;
             let expected = volume.deleted_file();
             assert_eq!(bytes_in(image, &expected.extents), volume.file.content);
             let copy_of_the_boot_sector = place.end - volume.layout.sector;
@@ -744,7 +746,8 @@ mod ntfs {
     #[test]
     fn a_volume_that_lost_both_boot_sectors_is_found_by_its_table() {
         for volume in PlacedVolume::of_every_layout() {
-            let (layout, place) = (&volume.layout, &volume.place);
+            let layout = &volume.layout;
+            let place = &volume.place;
             let mut image = volume.image.clone();
             image[place.start..][..SECTOR].fill(0);
             image[place.end - layout.sector..place.end].fill(0);
@@ -1375,7 +1378,9 @@ mod ntfs {
     #[test]
     fn an_index_entry_with_lengths_that_do_not_fit_its_name_has_no_record() {
         let mut index = ntfs_index_buffer(&three_index_entries(), &[]);
-        let (first_entry, entry_bytes, name_bytes) = (64, 400_u16, 300_u16);
+        let first_entry = 64;
+        let entry_bytes = 400_u16;
+        let name_bytes = 300_u16;
         put(&mut index, first_entry + 8, &entry_bytes.to_le_bytes());
         put(&mut index, first_entry + 10, &name_bytes.to_le_bytes());
 

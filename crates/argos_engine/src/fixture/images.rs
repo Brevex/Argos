@@ -152,13 +152,15 @@ pub fn photo_jpeg(width: u16, height: u16, seed: u64) -> Vec<u8> {
 
 #[must_use]
 pub fn photo_jpeg_with_quality(width: u16, height: u16, seed: u64, quality: u8) -> Vec<u8> {
-    let (pixels, size) = (photo_luma(width, height, seed), (width, height));
+    let pixels = photo_luma(width, height, seed);
+    let size = (width, height);
     encode_jpeg(&pixels, size, ColorType::Luma, quality, |_| {})
 }
 
 #[must_use]
 pub fn photo_jpeg_with_restarts(width: u16, height: u16, seed: u64, interval: u16) -> Vec<u8> {
-    let (pixels, size) = (photo_luma(width, height, seed), (width, height));
+    let pixels = photo_luma(width, height, seed);
+    let size = (width, height);
     encode_jpeg(&pixels, size, ColorType::Luma, JPEG_QUALITY, |encoder| {
         encoder.set_restart_interval(interval);
     })
@@ -166,13 +168,15 @@ pub fn photo_jpeg_with_restarts(width: u16, height: u16, seed: u64, interval: u1
 
 #[must_use]
 pub fn photo_jpeg_rgb(width: u16, height: u16, seed: u64) -> Vec<u8> {
-    let (pixels, size) = (photo_rgb(width, height, seed), (width, height));
+    let pixels = photo_rgb(width, height, seed);
+    let size = (width, height);
     encode_jpeg(&pixels, size, ColorType::Rgb, JPEG_QUALITY, |_| {})
 }
 
 #[must_use]
 pub fn photo_jpeg_non_interleaved(width: u16, height: u16, seed: u64) -> Vec<u8> {
-    let (pixels, size) = (photo_rgb(width, height, seed), (width, height));
+    let pixels = photo_rgb(width, height, seed);
+    let size = (width, height);
     encode_jpeg(&pixels, size, ColorType::Rgb, JPEG_QUALITY, |encoder| {
         encoder.set_optimized_huffman_tables(true);
     })
@@ -190,7 +194,9 @@ pub fn flat_jpeg(width: u16, height: u16) -> Vec<u8> {
 fn photo_luma(width: u16, height: u16, seed: u64) -> Vec<u8> {
     let mut subject = Noise::new(seed ^ GOLDEN_RATIO_64);
     let [slope_x, slope_y, offset, bands] = [(); 4].map(|()| u32::from(subject.next_byte()));
-    let (slope_x, slope_y, bands) = (slope_x % 200 + 25, slope_y % 200 + 25, bands % 5 + 1);
+    let slope_x = slope_x % 200 + 25;
+    let slope_y = slope_y % 200 + 25;
+    let bands = bands % 5 + 1;
     let (across, down) = (u32::from(width), u32::from(height));
     with_grain(across, down, seed, |x, y| {
         x * slope_x / across + y * slope_y / down + offset + x * bands / across * 40
@@ -224,7 +230,8 @@ pub fn with_brightness_shift(image: &[u8], within: Range<usize>) -> Vec<u8> {
 }
 
 fn brightness(image: &[u8]) -> Option<u64> {
-    let (src, end) = (&mut Cursor::new(image), image.len() as u64);
+    let src = &mut Cursor::new(image);
+    let end = image.len() as u64;
     let scratch = &mut Scratch::new();
     match carve::validate(Format::Jpeg, src, ByteOffset::new(0), end, scratch) {
         Ok(Verdict::Whole(len)) if len == end => {}
@@ -635,7 +642,8 @@ pub fn without_exif(picture: &[u8]) -> Vec<u8> {
 
 #[must_use]
 pub fn jpeg_header(image: &[u8]) -> (JpegHeader, DecoderPosition) {
-    let (src, len) = (&mut Cursor::new(image), image.len() as u64);
+    let src = &mut Cursor::new(image);
+    let len = image.len() as u64;
     JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
         .expect(NO_BAD_SECTORS)
         .expect("a header")
@@ -690,7 +698,8 @@ pub fn with_appended_images(picture: &[u8], others: &[impl AsRef<[u8]>], align: 
     add_row(PRIMARY_IMAGE, first_len, 0);
     let mut end = first_len;
     for other in others {
-        let (at, len) = (end.next_multiple_of(align), other.as_ref().len());
+        let at = end.next_multiple_of(align);
+        let len = other.as_ref().len();
         add_row(LARGE_THUMBNAIL, len, at - INDEX_AT);
         end = at + len;
     }

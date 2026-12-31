@@ -16,7 +16,8 @@ use argos_engine::fixture::{NO_BAD_SECTORS, ReadCounter, with_bytes};
 const START: ByteOffset = ByteOffset::new(0);
 
 fn verdict_at(format: Format, bytes: &[u8], start: usize) -> Verdict {
-    let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
+    let mut src = Cursor::new(bytes);
+    let end = bytes.len() as u64;
     let start = ByteOffset::new(start as u64);
     carve::validate(format, &mut src, start, end, &mut Scratch::new()).expect(NO_BAD_SECTORS)
 }
@@ -38,7 +39,8 @@ fn broken_at(bytes: &[u8], start: usize) -> BrokenImage {
 }
 
 fn scan(bytes: &[u8]) -> ScanOutcome {
-    let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
+    let mut src = Cursor::new(bytes);
+    let end = bytes.len() as u64;
     entropy::scan(&mut src, START, end, &mut Scratch::new()).expect(NO_BAD_SECTORS)
 }
 
@@ -472,7 +474,8 @@ fn a_thumbnail_is_found_as_long_as_it_is_whole_itself() {
 #[test]
 fn the_images_that_follow_one_are_where_its_index_says() {
     let listed_by = |bytes: &[u8], start: usize| {
-        let (mut src, end) = (Cursor::new(bytes), bytes.len() as u64);
+        let mut src = Cursor::new(bytes);
+        let end = bytes.len() as u64;
         let start = ByteOffset::new(start as u64);
         jpeg::appended_images(&mut src, start, end, &mut Scratch::new()).expect(NO_BAD_SECTORS)
     };
@@ -914,7 +917,8 @@ mod recording {
         let mut lines = Vec::new();
         let scratch = &mut Scratch::new();
         for (name, image) in corpus() {
-            let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
+            let src = &mut Cursor::new(&image);
+            let end = image.len() as u64;
             let whole = entropy::scan(src, START, end, scratch).expect(NO_BAD_SECTORS);
             lines.push(format!("{name}\tscan\t{}", render(&whole)));
 

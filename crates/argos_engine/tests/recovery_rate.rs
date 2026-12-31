@@ -89,7 +89,8 @@ fn half_with_thumbnail_and_all_with_restart_markers(index: usize) -> Vec<u8> {
 }
 
 fn each_scene_twice(index: usize) -> Vec<u8> {
-    let (seed, moved) = (seed(index / 2), [(0, 0), (6, 4)][index % 2]);
+    let seed = seed(index / 2);
+    let moved = [(0, 0), (6, 4)][index % 2];
     let camera = [Camera::COMPACT, Camera::PHONE][index / 2 % 2];
     camera.picture_moved((1600, 1200), TAKEN, seed, moved)
 }
@@ -186,7 +187,9 @@ fn recover(pattern: &Pattern) -> Recovery {
     let took = began.elapsed();
 
     let mut has_beginning = [false; PHOTOGRAPHS];
-    let (mut whole, mut wrong, mut shown) = (0, 0, Spans::default());
+    let mut whole = 0;
+    let mut wrong = 0;
+    let mut shown = Spans::default();
     for artifact in &artifacts {
         let extents = &artifact.finding.extents;
         let read = disk.read_extents(extents);
@@ -356,8 +359,10 @@ mod chunks {
     }
 
     fn search(layout: &Fragmented<SparseDisk>, claimed: &Spans, limits: SearchLimits) -> Attempt {
-        let (src, medium_len) = (&mut layout.disk.clone(), layout.disk.len);
-        let (start, scratch) = (layout.extents[0].start, &mut Scratch::new());
+        let src = &mut layout.disk.clone();
+        let medium_len = layout.disk.len;
+        let start = layout.extents[0].start;
+        let scratch = &mut Scratch::new();
         let broken = match png::validate(src, start, medium_len, scratch) {
             Ok(Verdict::Broken(broken)) => broken,
             verdict => panic!("no image in pieces: {verdict:?}"),
@@ -400,7 +405,8 @@ mod chunks {
 
     #[test]
     fn an_image_whose_rest_is_not_on_the_medium_is_not_found() {
-        let (image, header) = (image(), 8 * MIB);
+        let image = image();
+        let header = 8 * MIB;
         let held = &image[..image.len() / 2];
         let layout = Fragmented {
             disk: SparseDisk::noisy(64 * MIB).with(header, held),
@@ -747,7 +753,8 @@ mod disk_history {
         fn pixel_offsets(&self, mcu: u32) -> impl Iterator<Item = usize> + Clone + use<> {
             const EDGE_BLENDED_WITH_NEXT_MCU: u32 = 2;
 
-            let ((columns, rows), width) = (self.mcu_size, self.pixels.width());
+            let (columns, rows) = self.mcu_size;
+            let width = self.pixels.width();
             let left = mcu % self.mcus_per_row * columns;
             let top = mcu / self.mcus_per_row * rows;
             let inner = |edge, size| {
@@ -1191,7 +1198,8 @@ mod disk_history {
             }
             disk.extend(noise(8, MIB));
             let data_clusters = |index: usize| {
-                let (start, photo) = (starts[index], &album[index]);
+                let start = starts[index];
+                let photo = &album[index];
                 let data_at = start + photo.mcu_boundaries[0];
                 data_at.div_ceil(CLUSTER)..(start + photo.bytes.len()) / CLUSTER
             };
@@ -1206,7 +1214,8 @@ mod disk_history {
                 } else {
                     from + len
                 };
-                let (at, overwritten) = (from * CLUSTER, &mut disk[from * CLUSTER..to * CLUSTER]);
+                let at = from * CLUSTER;
+                let overwritten = &mut disk[from * CLUSTER..to * CLUSTER];
                 let content = (self.content)(at - starts[index], overwritten.len(), &others[index]);
                 overwritten.copy_from_slice(&content);
             }

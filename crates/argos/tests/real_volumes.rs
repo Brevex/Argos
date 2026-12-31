@@ -386,7 +386,8 @@ fn assert_deleted_are_found_by_metadata(
     not_written_over: &[&Photo],
     system: &System,
 ) {
-    let (system_name, count) = (system.description(), not_written_over.len());
+    let system_name = system.description();
+    let count = not_written_over.len();
     assert!(count > 7, "{system_name} left {count} of 10");
     for photo in not_written_over.iter().filter(|photo| photo.path != KEPT) {
         let found = photo.find_whole(artifacts, &system_name);

@@ -128,7 +128,8 @@ fn read_ntfs_orphans(src: &mut BoundedReader<&[u8]>, medium: &[u8], folders: &mu
     };
 
     let whole = range(0, medium.len());
-    let (mut census, mut described) = (ntfs::Census::default(), 0);
+    let mut census = ntfs::Census::default();
+    let mut described = 0;
     ntfs::for_each_orphan(src, whole, &mut census, folders, |orphan| {
         described += 1;
         let pieces = orphan.extents_in(LAYOUT);
@@ -655,7 +656,8 @@ fn assert_verdict_fits(verdict: &Verdict, start: ByteOffset, end: u64) {
 }
 
 fn read_jpeg(bytes: &[u8]) {
-    let (src, scratch) = (&mut BoundedReader::new(bytes), &mut Scratch::new());
+    let src = &mut BoundedReader::new(bytes);
+    let scratch = &mut Scratch::new();
     let end = bytes.len() as u64;
     let verdict = jpeg::validate(src, START, end, scratch).expect(NO_BAD_SECTORS);
     assert_verdict_fits(&verdict, START, end);
@@ -720,7 +722,8 @@ fn exif_blocks() {
 }
 
 fn read_png(bytes: &[u8]) {
-    let (src, end) = (&mut BoundedReader::new(bytes), bytes.len() as u64);
+    let src = &mut BoundedReader::new(bytes);
+    let end = bytes.len() as u64;
     let verdict = png::validate(src, START, end, &mut Scratch::new());
     assert_verdict_fits(&verdict.expect(NO_BAD_SECTORS), START, end);
 }
@@ -882,7 +885,8 @@ fn decodable_runs(
 }
 
 fn read_fragments(medium: &[u8]) {
-    let (src, scratch) = (&mut BoundedReader::new(medium), &mut Scratch::new());
+    let src = &mut BoundedReader::new(medium);
+    let scratch = &mut Scratch::new();
     let len = medium.len() as u64;
     let mut hits = Vec::new();
     Detector::new().find_signatures(medium, START, 8, &mut hits);
@@ -944,7 +948,8 @@ fn search_pieces(medium: &[u8], image: BrokenImage, scratch: &mut Scratch) {
 }
 
 fn reassemble_photograph(medium: &[u8], start: ByteOffset, scratch: &mut Scratch) {
-    let (len, nothing) = (medium.len() as u64, Spans::default());
+    let len = medium.len() as u64;
+    let nothing = Spans::default();
     let src = &mut BoundedReader::new(medium);
     let photograph = Photograph::read(src, start, len, ClusterGrid::default(), scratch);
     let Some(photograph) = photograph.expect(NO_BAD_SECTORS) else {
@@ -1002,7 +1007,8 @@ fn is_one_photograph(
     let Some(composed) = compose(donated_header, data, extents, resume_points, scratch) else {
         return false;
     };
-    let (bytes, len) = (&composed.bytes, composed.bytes.len() as u64);
+    let bytes = &composed.bytes;
+    let len = composed.bytes.len() as u64;
     let verdict = carve::validate(Format::Jpeg, &mut Cursor::new(bytes), START, len, scratch);
     assert!(
         matches!(verdict, Ok(Verdict::Whole(length)) if length == len),
@@ -1033,7 +1039,8 @@ fn forged_resume_points(point: ResumePoint) -> Vec<ResumePoint> {
 }
 
 fn rebuild_around_gaps(medium: &[u8]) -> usize {
-    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let len = medium.len() as u64;
+    let scratch = &mut Scratch::new();
     let src = &mut BoundedReader::new(medium);
     let photograph = Photograph::read(src, START, len, ClusterGrid::default(), scratch);
     let Some(photograph) = photograph.expect(NO_BAD_SECTORS) else {
@@ -1110,7 +1117,8 @@ fn photographs_with_gaps() {
 }
 
 fn graft_orphans(medium: &[u8]) -> usize {
-    let (len, scratch) = (medium.len() as u64, &mut Scratch::new());
+    let len = medium.len() as u64;
+    let scratch = &mut Scratch::new();
     let own = HeaderDonor::read(&mut BoundedReader::new(medium), START, len, scratch);
     let typical = HeaderDonor::typical().swap_remove(0);
     let grids = ClusterGrids::from(ClusterGrid::of_blocks(0));
@@ -1121,14 +1129,16 @@ fn graft_orphans(medium: &[u8]) -> usize {
         let runs = decodable_runs(src, len, &header, scratch);
         for run in runs.orphans(&Spans::default()) {
             let src = &mut BoundedReader::new(medium);
-            let (donors, grids) = (slice::from_ref(&donor), &grids);
+            let donors = slice::from_ref(&donor);
+            let grids = &grids;
             let orphan = OrphanData { run, grids };
             let (grafts, _) = graft::find_pieces(src, orphan, donors, scratch, &|| false);
             let ranges: Vec<ByteRange> = grafts.iter().map(|graft| graft.range).collect();
             assert_on_medium_once(&ranges, medium);
             for graft in &grafts {
                 let header = Some(&*graft.donated_header.bytes);
-                let (extents, resume_points) = ([graft.range], [graft.resume_point]);
+                let extents = [graft.range];
+                let resume_points = [graft.resume_point];
                 let data = bytes_in(medium, &extents);
                 let is_one = is_one_photograph(header, &data, &extents, &resume_points);
                 assert!(is_one, "{graft:?}");
