@@ -1307,10 +1307,11 @@ mod tests {
                 at: ByteOffset::new(at as u64),
                 address: 0,
             });
-            let of = |medium: &[u8], blocks| detect_node_bytes(&mut Cursor::new(medium), blocks);
-            assert_eq!(of(&medium, &blocks), Some(bytes as u64));
-            assert_eq!(of(&medium, &blocks[..1]), None);
-            assert_eq!(of(&medium[..AT + bytes - 1], &blocks), None);
+            let detect =
+                |medium: &[u8], blocks| detect_node_bytes(&mut Cursor::new(medium), blocks);
+            assert_eq!(detect(&medium, &blocks), Some(bytes as u64));
+            assert_eq!(detect(&medium, &blocks[..1]), None);
+            assert_eq!(detect(&medium[..AT + bytes - 1], &blocks), None);
         }
     }
 }

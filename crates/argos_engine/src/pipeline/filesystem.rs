@@ -1201,10 +1201,10 @@ mod tests {
 
     const CLUSTER: u64 = 4096;
 
-    fn vote(began_at: usize, witness: usize) -> LayoutVote {
+    fn vote(start: usize, witness: usize) -> LayoutVote {
         LayoutVote {
             layout: Layout {
-                start: ByteOffset::new(began_at as u64 * CLUSTER),
+                start: ByteOffset::new(start as u64 * CLUSTER),
                 cluster_bytes: CLUSTER,
             },
             location: ByteOffset::new(witness as u64 * CLUSTER),
@@ -1212,66 +1212,65 @@ mod tests {
         }
     }
 
-    fn chance(noise: &mut Noise, count: usize) -> Vec<LayoutVote> {
+    fn random_votes(noise: &mut Noise, count: usize) -> Vec<LayoutVote> {
         (0..count)
             .map(|witness| {
-                let within = if witness % 10 == 0 {
+                let end = if witness % 10 == 0 {
                     1 << 28
                 } else {
                     2_500_000
                 };
-                vote(noise.below(within), witness)
+                vote(noise.below(end), witness)
             })
             .collect()
     }
 
-    fn began_at(elected: &[Vec<LayoutVote>]) -> Vec<(u64, usize)> {
-        let at = |votes: &Vec<LayoutVote>| votes[0].layout.start.get() / CLUSTER;
-        elected
+    fn starts_and_votes(agreed: &[Vec<LayoutVote>]) -> Vec<(u64, usize)> {
+        agreed
             .iter()
-            .map(|votes| (at(votes), votes.len()))
+            .map(|votes| (votes[0].layout.start.get() / CLUSTER, votes.len()))
             .collect()
     }
 
     #[test]
-    fn chance_elects_nothing_however_close_it_puts_its_votes() {
+    fn random_votes_agree_on_nothing_however_close_they_are() {
         let mut noise = Noise::new(0x51ED_2A11);
         for count in [2, 30, 1000, 20_000, 300_000] {
             for _ in 0..10 {
-                let elected = find_agreed_layouts(chance(&mut noise, count));
-                assert_eq!(began_at(&elected), [], "{count} votes");
+                let agreed = find_agreed_layouts(random_votes(&mut noise, count));
+                assert_eq!(starts_and_votes(&agreed), [], "{count} votes");
             }
         }
     }
 
     #[test]
-    fn volumes_are_told_from_chance_and_from_each_other() {
-        let mut votes = chance(&mut Noise::new(7), 20_000);
-        for (began_at, files) in [(8, 40), (256, 25)] {
-            votes.extend((0..files).map(|file| vote(began_at, 100_000 * began_at + file)));
+    fn volumes_are_told_from_random_votes_and_from_each_other() {
+        let mut votes = random_votes(&mut Noise::new(7), 20_000);
+        for (start, files) in [(8, 40), (256, 25)] {
+            votes.extend((0..files).map(|file| vote(start, 100_000 * start + file)));
         }
 
-        let elected = find_agreed_layouts(votes);
+        let agreed = find_agreed_layouts(votes);
 
-        assert_eq!(began_at(&elected), [(8, 40), (256, 25)]);
+        assert_eq!(starts_and_votes(&agreed), [(8, 40), (256, 25)]);
     }
 
     #[test]
     fn as_many_have_to_agree_as_there_are_that_do_not() {
         let needed = |others: usize, sizes: u32| {
-            let agreed = |files: &usize| {
-                let mut votes: Vec<_> = (0..others)
+            let is_agreed_on = |files: &usize| {
+                let votes = (0..others)
                     .flat_map(|other| (0..sizes).map(move |size| (other, size)))
                     .map(|(other, size)| {
                         let mut vote = vote(1000 + 37 * other, other);
                         vote.layout.cluster_bytes <<= size;
                         vote
                     })
+                    .chain((0..*files).map(|file| vote(8, others + file)))
                     .collect();
-                votes.extend((0..*files).map(|file| vote(8, others + file)));
                 !find_agreed_layouts(votes).is_empty()
             };
-            (1..100).find(agreed)
+            (1..100).find(is_agreed_on)
         };
 
         assert_eq!(needed(0, 1), Some(2));

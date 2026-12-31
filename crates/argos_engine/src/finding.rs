@@ -772,9 +772,8 @@ pub trait ArtifactSink {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ByteOffset, ByteRange, Spans, days_since_epoch, push_coalescing, sort_and_coalesce,
-    };
+    use super::{Spans, days_since_epoch, push_coalescing, sort_and_coalesce};
+    use crate::fixture::range;
 
     #[test]
     fn a_day_of_the_calendar_is_counted_from_1970() {
@@ -822,12 +821,12 @@ mod tests {
         assert!(!spans.insert(60..60), "nothing to add");
         spans.insert(70..80);
 
-        let held = |at: &u64| (10..50).contains(at) || (70..80).contains(at);
+        let is_covered = |at: &u64| (10..50).contains(at) || (70..80).contains(at);
         for at in 0..90 {
-            assert_eq!(spans.contains(at), held(&at), "{at}");
-            let next = (at..90).find(held).unwrap_or(u64::MAX);
+            assert_eq!(spans.contains(at), is_covered(&at), "{at}");
+            let next = (at..90).find(is_covered).unwrap_or(u64::MAX);
             assert_eq!(spans.next_covered(at), next, "the next from {at} on");
-            let gap = (at..=90).find(|at| !held(at));
+            let gap = (at..=90).find(|at| !is_covered(at));
             assert_eq!(
                 Some(spans.next_uncovered(at)),
                 gap,
@@ -836,7 +835,7 @@ mod tests {
             for end in at + 1..90 {
                 assert_eq!(
                     spans.overlaps(at..end),
-                    (at..end).any(|at| held(&at)),
+                    (at..end).any(|at| is_covered(&at)),
                     "{at}..{end}"
                 );
             }
@@ -844,9 +843,9 @@ mod tests {
         assert_eq!(spans.end_by_start.len(), 2, "runs that touch are one");
 
         for (start, end) in [(0, 90), (15, 45), (45, 75), (5, 10), (50, 70), (7, 7)] {
-            let parts: Vec<u64> = spans.gaps_in(start..end).flatten().collect();
-            let free: Vec<u64> = (start..end).filter(|at| !held(at)).collect();
-            assert_eq!(parts, free, "{start}..{end}");
+            let gaps: Vec<u64> = spans.gaps_in(start..end).flatten().collect();
+            let uncovered: Vec<u64> = (start..end).filter(|at| !is_covered(at)).collect();
+            assert_eq!(gaps, uncovered, "{start}..{end}");
         }
     }
 
@@ -872,14 +871,19 @@ mod tests {
 
     #[test]
     fn runs_that_touch_or_overlap_become_one() {
-        let run = |start, len| ByteRange::new(ByteOffset::new(start), len);
-        let mut runs = vec![run(40, 10), run(0, 10), run(10, 5), run(42, 3), run(12, 8)];
+        let mut runs = vec![
+            range(40, 10),
+            range(0, 10),
+            range(10, 5),
+            range(42, 3),
+            range(12, 8),
+        ];
         sort_and_coalesce(&mut runs);
-        assert_eq!(runs, [run(0, 20), run(40, 10)]);
+        assert_eq!(runs, [range(0, 20), range(40, 10)]);
 
         push_coalescing(&mut runs, 50, 5);
         push_coalescing(&mut runs, 60, 5);
-        assert_eq!(runs, [run(0, 20), run(40, 15), run(60, 5)]);
+        assert_eq!(runs, [range(0, 20), range(40, 15), range(60, 5)]);
     }
 
     #[test]
@@ -892,28 +896,23 @@ mod tests {
 
     #[test]
     fn a_file_ends_before_the_first_byte_that_is_in_a_set() {
-        let file = |extents: &[(u64, u64)]| -> Vec<ByteRange> {
-            let extents = extents.iter();
-            let extents = extents.map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len));
-            extents.collect()
-        };
-        let set: Spans = [ByteRange::new(ByteOffset::new(100), 10)]
-            .into_iter()
-            .collect();
-        for (extents, before) in [
+        let set: Spans = [range(100, 10)].into_iter().collect();
+        for (file, before) in [
             (
-                vec![(200, 10), (95, 10), (300, 10)],
-                vec![(200, 10), (95, 5)],
+                vec![range(200, 10), range(95, 10), range(300, 10)],
+                vec![range(200, 10), range(95, 5)],
             ),
-            (vec![(200, 10), (105, 10), (300, 10)], vec![(200, 10)]),
-            (vec![(100, 1), (200, 10)], vec![]),
-            (vec![(110, 10), (90, 10)], vec![(110, 10), (90, 10)]),
+            (
+                vec![range(200, 10), range(105, 10), range(300, 10)],
+                vec![range(200, 10)],
+            ),
+            (vec![range(100, 1), range(200, 10)], vec![]),
+            (
+                vec![range(110, 10), range(90, 10)],
+                vec![range(110, 10), range(90, 10)],
+            ),
         ] {
-            assert_eq!(
-                set.uncovered_prefix(&file(&extents)),
-                file(&before),
-                "{extents:?}"
-            );
+            assert_eq!(set.uncovered_prefix(&file), before, "{file:?}");
         }
     }
 }

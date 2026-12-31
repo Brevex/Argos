@@ -710,17 +710,18 @@ mod tests {
     use std::sync::Arc;
 
     use super::{ExtentBuilder, MAX_FOLDER_DEPTH, MAX_PATH_BYTES, PathInterner, valid_prefix};
-    use crate::finding::{ByteOffset, ByteRange};
+    use crate::fixture::range;
 
     fn path(
         paths: &mut PathInterner,
         known: &[(usize, &str, usize)],
         folder: usize,
     ) -> Option<Arc<str>> {
-        paths.resolve(&folder, |number| {
-            let mut known = known.iter();
-            let (_, name, within) = known.find(|(known, ..)| known == number)?;
-            Some((*name, *within))
+        paths.resolve(&folder, |wanted| {
+            known
+                .iter()
+                .find(|(number, ..)| number == wanted)
+                .map(|&(_, name, parent)| (name, parent))
         })
     }
 
@@ -769,29 +770,26 @@ mod tests {
 
     #[test]
     fn a_file_ends_before_its_first_gap_and_at_its_size() {
-        let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
-
         let mut content = ExtentBuilder::new(100);
-        content.append_at(0, held(5000, 30));
-        content.append_at(30, held(5030, 10));
-        content.append_at(60, held(6000, 40));
-        assert_eq!(content.extents, [held(5000, 40)], "20 bytes are missing");
+        content.append_at(0, range(5000, 30));
+        content.append_at(30, range(5030, 10));
+        content.append_at(60, range(6000, 40));
+        assert_eq!(content.extents, [range(5000, 40)], "20 bytes are missing");
 
-        content.append_at(40, held(7000, 4096));
-        content.append_at(100, held(8000, 4096));
-        assert_eq!(content.extents, [held(5000, 40), held(7000, 60)]);
+        content.append_at(40, range(7000, 4096));
+        content.append_at(100, range(8000, 4096));
+        assert_eq!(content.extents, [range(5000, 40), range(7000, 60)]);
         assert!(content.is_complete());
     }
 
     #[test]
     fn a_table_is_read_up_to_the_first_piece_that_cannot_be_its_own() {
-        let held = |at, len| ByteRange::new(ByteOffset::new(at), len);
-        let (first, last) = (held(0, 100), held(200, 100));
+        let (first, last) = (range(0, 100), range(200, 100));
         for (second, expected) in [
-            (held(300, 100), vec![first, held(300, 100), last]),
-            (held(50, 100), vec![first]),
-            (held(1000, 100), vec![first]),
-            (held(950, 100), vec![first, held(950, 50)]),
+            (range(300, 100), vec![first, range(300, 100), last]),
+            (range(50, 100), vec![first]),
+            (range(1000, 100), vec![first]),
+            (range(950, 100), vec![first, range(950, 50)]),
         ] {
             let medium = &mut Cursor::new([0; 1000]);
             let read = valid_prefix(medium, vec![first, second, last]);

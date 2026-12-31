@@ -750,9 +750,9 @@ mod tests {
 
     use super::{Inventory, MAX_NOTED_FILES, MAX_PREVIEW_EDGE, encode_preview, preview_size};
     use crate::finding::{
-        ByteOffset, ByteRange, Capture, Confidence, Finding, Format, PixelImage, ResumePoint,
-        Stage, Timestamps,
+        Capture, Confidence, Finding, Format, PixelImage, ResumePoint, Stage, Timestamps,
     };
+    use crate::fixture::range;
     use crate::fs::KnownFile;
 
     fn solid(width: u32, height: u32, rgba: [u8; 4]) -> PixelImage {
@@ -834,9 +834,13 @@ mod tests {
     }
 
     fn image() -> Finding {
-        let extent = ByteRange::new(ByteOffset::new(4096), 900);
-        let confidence = Confidence::ContiguousCarve;
-        Finding::new(Format::Jpeg, Stage::Carve, confidence, [extent])
+        let extents = [range(4096, 900)];
+        Finding::new(
+            Format::Jpeg,
+            Stage::Carve,
+            Confidence::ContiguousCarve,
+            extents,
+        )
     }
 
     fn taken(text: &str) -> Capture {
@@ -847,8 +851,11 @@ mod tests {
     }
 
     fn lost(inventory: Inventory) -> Vec<String> {
-        let files = inventory.into_lost_files().into_iter();
-        files.map(|file| file.name).collect()
+        inventory
+            .into_lost_files()
+            .into_iter()
+            .map(|file| file.name)
+            .collect()
     }
 
     #[test]
@@ -938,8 +945,8 @@ mod tests {
         ] {
             let mut inventory = Inventory::default();
             inventory.note(&written("beach.jpg", 900));
-            let extents = [(4_096, 300), end].map(|(at, len): (u64, u64)| (at..at + len).into());
-            let rest = ResumePoint {
+            let extents = [(4_096, 300), end].map(|(start, len)| range(start, len));
+            let resume_point = ResumePoint {
                 extent: 1,
                 mcu_index: 70,
                 skipped_bits: 0,
@@ -950,7 +957,7 @@ mod tests {
                 confidence: Confidence::Rebuilt,
                 extents: Box::new(extents),
                 declared_size,
-                resume_points: Box::new([rest]),
+                resume_points: Box::new([resume_point]),
                 ..image()
             };
 

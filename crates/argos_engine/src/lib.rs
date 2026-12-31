@@ -577,13 +577,8 @@ mod tests {
 
     use super::{Control, Discard, ProgressSink, RunState, ScanEvent, lock_ignoring_poison};
 
-    fn reached(code: &str) -> Vec<String> {
-        let code: String = code
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(str::chars)
-            .filter(|c| !c.is_whitespace())
-            .collect();
+    fn imported_modules(code: &str) -> Vec<String> {
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         let name = |path: &str| {
             path.chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -617,16 +612,15 @@ mod tests {
     }
 
     #[test]
-    fn the_names_a_file_reaches_are_all_seen() {
+    fn every_module_a_file_imports_is_found() {
         let code = "use crate::finding::Finding;\n\
-                    // crate::store is only mentioned here\n\
                     use crate::{\n    carve::{Verdict, Scratch},\n    triage,\n};\n\
                     let at = crate::fs::volumes::sweep;";
-        assert_eq!(reached(code), ["finding", "carve", "triage", "fs"]);
+        assert_eq!(imported_modules(code), ["finding", "carve", "triage", "fs"]);
     }
 
     #[test]
-    fn readers_carvers_and_triage_speak_only_the_shared_vocabulary() {
+    fn readers_carvers_and_triage_import_only_the_shared_types() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut breaches = Vec::new();
         for module in ["finding", "fs", "carve", "triage"] {
@@ -638,20 +632,20 @@ mod tests {
             for file in files {
                 let text = fs::read_to_string(&file)
                     .unwrap_or_else(|err| panic!("reading {} failed: {err}", file.display()));
-                let shipped = text.split("\nmod tests {").next().unwrap_or_default();
+                let code = text.split("\nmod tests {").next().unwrap_or_default();
                 let outside = if file == root {
                     "super::"
                 } else {
                     "super::super::"
                 };
-                if shipped.contains(outside) {
-                    breaches.push(format!("{} climbs out with `{outside}`", file.display()));
+                if code.contains(outside) {
+                    breaches.push(format!("{} imports from `{outside}`", file.display()));
                 }
                 breaches.extend(
-                    reached(shipped)
+                    imported_modules(code)
                         .into_iter()
                         .filter(|name| name != module && name != "finding")
-                        .map(|name| format!("{} reaches `crate::{name}`", file.display())),
+                        .map(|name| format!("{} imports `crate::{name}`", file.display())),
                 );
             }
         }
@@ -692,18 +686,18 @@ mod tests {
         }
     }
 
-    struct Impatient {
+    struct ResumingListener {
         control: Control,
         waiting: AtomicU32,
-        told: Mutex<Vec<RunState>>,
+        states: Mutex<Vec<RunState>>,
     }
 
-    impl ProgressSink for Impatient {
+    impl ProgressSink for ResumingListener {
         fn emit(&self, event: ScanEvent) {
             let ScanEvent::StateChanged { state } = event else {
                 return;
             };
-            lock_ignoring_poison(&self.told).push(state);
+            lock_ignoring_poison(&self.states).push(state);
             if state == RunState::Paused {
                 while self.waiting.load(Ordering::Acquire) < THREADS {
                     hint::spin_loop();
@@ -719,10 +713,10 @@ mod tests {
     #[test]
     fn a_pause_is_announced_once_however_many_threads_it_stops() {
         for round in 0..100 {
-            let listener = Impatient {
+            let listener = ResumingListener {
                 control: Control::default(),
                 waiting: AtomicU32::new(0),
-                told: Mutex::default(),
+                states: Mutex::default(),
             };
             listener.control.pause();
             thread::scope(|scope| {
@@ -733,9 +727,8 @@ mod tests {
                     });
                 }
             });
-            let told = lock_ignoring_poison(&listener.told);
             assert_eq!(
-                *told,
+                *lock_ignoring_poison(&listener.states),
                 [RunState::Paused, RunState::Running],
                 "in round {round}"
             );

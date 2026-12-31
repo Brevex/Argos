@@ -941,52 +941,33 @@ fn read_exact_at<V: Read + Seek>(view: &mut V, at: u64, buf: &mut [u8]) -> io::R
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read, Seek, SeekFrom};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use super::{
         CACHE_BLOCK_BYTES, CachedView, MAX_CACHED_BLOCKS, MAX_SILENCE_MS, Monitor, RunningStage,
         StageBound, consolidate,
     };
-    use crate::finding::{
-        ByteOffset, ByteRange, Confidence, Finding, Format, ResumePoint, Spans, Stage,
-    };
-    use crate::fixture::ReadCounter;
-    use crate::{Control, ProgressSink, ScanEvent, Unit};
+    use crate::finding::{Confidence, Finding, Format, ResumePoint, Spans, Stage};
+    use crate::fixture::{Events, ReadCounter, range};
+    use crate::{Control, ScanEvent, Unit};
 
-    #[derive(Default)]
-    struct Spoken {
-        progress: AtomicU64,
-        last: Mutex<Option<(Unit, u64, u64)>>,
-    }
-
-    impl Spoken {
-        fn count(&self) -> u64 {
-            self.progress.load(Ordering::Relaxed)
-        }
-
-        fn last(&self) -> Option<(Unit, u64, u64)> {
-            *self.last.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-    }
-
-    impl ProgressSink for Spoken {
-        fn emit(&self, event: ScanEvent) {
-            if let ScanEvent::StageProgress {
-                unit, done, total, ..
-            } = event
-            {
-                self.progress.fetch_add(1, Ordering::Relaxed);
-                *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((unit, done, total));
-            }
-        }
+    fn reported(events: &Events) -> Vec<(Unit, u64, u64)> {
+        events
+            .seen()
+            .into_iter()
+            .filter_map(|event| match event {
+                ScanEvent::StageProgress {
+                    unit, done, total, ..
+                } => Some((unit, done, total)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn stage_with_budget<'a>(
         control: &'a Control,
-        progress: &'a Spoken,
+        progress: &'a Events,
         budget: Duration,
     ) -> RunningStage<'a> {
         let monitor = Monitor { control, progress };
@@ -994,29 +975,25 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_speaks_for_a_stage_that_has_not_finished_an_item() {
-        let (control, sink) = (Control::default(), Spoken::default());
-        let mut stage = stage_with_budget(&control, &sink, Duration::from_mins(10));
+    fn a_tick_reports_a_stage_that_has_not_finished_an_item() {
+        let (control, events) = (Control::default(), Events::new());
+        let mut stage = stage_with_budget(&control, &events, Duration::from_mins(10));
 
         stage.tick();
         assert_eq!(stage.done.load(Ordering::Relaxed), 0, "no item finished");
-        assert_eq!(sink.count(), 0, "a stage that just started has said enough");
+        assert_eq!(reported(&events), [], "the stage has just started");
 
         stage.started -= Duration::from_millis(MAX_SILENCE_MS + 1);
         stage.tick();
-        assert_eq!(
-            sink.count(),
-            1,
-            "the clock, not the work, is what makes a deadline-bounded stage speak"
-        );
+        let [(unit, done, total)] = reported(&events)[..] else {
+            panic!("the clock, not the work, makes a stage with a deadline report");
+        };
         assert_eq!(
             stage.done.load(Ordering::Relaxed),
             0,
             "a tick is not a step"
         );
-
-        let (unit, done, total) = sink.last().expect("the tick reported");
-        assert_eq!(unit, Unit::Seconds, "a budget is spoken of in seconds");
+        assert_eq!(unit, Unit::Seconds, "a budget is reported in seconds");
         assert_eq!(total, 600, "the denominator is the budget");
         assert!(
             done >= 5,
@@ -1024,20 +1001,22 @@ mod tests {
         );
 
         stage.tick();
-        assert_eq!(sink.count(), 1, "one caller wins the interval");
+        assert_eq!(reported(&events).len(), 1, "one caller wins the interval");
     }
 
     #[test]
     fn time_spent_paused_is_not_taken_from_a_budget() {
-        let (control, sink) = (Control::default(), Spoken::default());
-        let mut stage = stage_with_budget(&control, &sink, Duration::from_mins(10));
+        let (control, events) = (Control::default(), Events::new());
+        let mut stage = stage_with_budget(&control, &events, Duration::from_mins(10));
         stage.started -= Duration::from_hours(8);
         assert!(stage.is_out_of_time(), "the premise: hours went by");
 
         control.add_paused_time(Duration::from_mins(8 * 60 - 1));
         assert!(!stage.is_out_of_time());
         stage.tick();
-        let (_, done, _) = sink.last().expect("the tick reported");
+        let [(_, done, _)] = reported(&events)[..] else {
+            panic!("the tick reports");
+        };
         assert!(
             (60..120).contains(&done),
             "one minute of searching reported as {done} seconds"
@@ -1046,16 +1025,15 @@ mod tests {
 
     #[test]
     fn a_stage_that_overran_its_budget_reports_it_full_and_not_past_full() {
-        let (control, sink) = (Control::default(), Spoken::default());
-        let mut stage = stage_with_budget(&control, &sink, Duration::from_secs(10));
+        let (control, events) = (Control::default(), Events::new());
+        let mut stage = stage_with_budget(&control, &events, Duration::from_secs(10));
 
         stage.started -= Duration::from_secs(90);
         stage.tick();
 
-        let (_, done, total) = sink.last().expect("the tick reported");
         assert_eq!(
-            (done, total),
-            (10, 10),
+            reported(&events),
+            [(Unit::Seconds, 10, 10)],
             "a bar past its end reports a run that overshot as one still going"
         );
     }
@@ -1064,9 +1042,9 @@ mod tests {
     fn a_view_that_keeps_blocks_reads_as_the_medium_does() {
         let len = 5 * CACHE_BLOCK_BYTES + 777;
         let medium: Vec<u8> = (0..len).map(|at| at.to_le_bytes()[at % 3]).collect();
-        let bad = 2 * CACHE_BLOCK_BYTES as u64 + 10;
-        let mut damage = Spans::default();
-        damage.insert(bad..bad + 512);
+        let damage: Spans = [range(2 * CACHE_BLOCK_BYTES + 10, 512)]
+            .into_iter()
+            .collect();
         let reads = ReadCounter::default();
         let mut inner = reads.counting(Cursor::new(&medium));
         let mut view = CachedView::new(&mut inner, &damage);
@@ -1121,17 +1099,17 @@ mod tests {
         findings
     }
 
-    fn finding(confidence: Confidence, extents: &[(u64, u64)]) -> Finding {
-        let extents = extents.iter();
-        let extents: Vec<ByteRange> = extents
-            .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
+    fn finding(confidence: Confidence, extents: &[(usize, usize)]) -> Finding {
+        let extents: Vec<_> = extents
+            .iter()
+            .map(|&(start, len)| range(start, len))
             .collect();
         Finding::new(Format::Jpeg, Stage::Carve, confidence, extents)
     }
 
     #[test]
     fn a_picture_ends_before_the_first_damage_it_meets() {
-        let damage = [ByteRange::new(ByteOffset::new(100), 10)];
+        let damage = [range(100, 10)];
         let mut findings = vec![
             finding(Confidence::FsMetadata, &[(200, 10), (95, 10), (300, 10)]),
             finding(Confidence::ContiguousCarve, &[(110, 10)]),
@@ -1141,15 +1119,15 @@ mod tests {
 
         assert_eq!(consolidate(&mut findings, &damage), 2);
 
-        let head = Finding {
+        let cut = Finding {
             declared_size: Some(30),
             ..finding(Confidence::PartialOrThumbnail, &[(200, 10), (95, 5)])
         };
-        assert_eq!(findings, [whole, head]);
+        assert_eq!(findings, [whole, cut]);
     }
 
     fn rebuilt() -> Finding {
-        let rest = ResumePoint {
+        let resume_point = ResumePoint {
             extent: 1,
             mcu_index: 700,
             skipped_bits: 3,
@@ -1157,7 +1135,7 @@ mod tests {
         };
         Finding {
             stage: Stage::Reassembly,
-            resume_points: [rest].into(),
+            resume_points: [resume_point].into(),
             ..finding(Confidence::Rebuilt, &[(0, 100), (300, 50)])
         }
     }
@@ -1169,12 +1147,10 @@ mod tests {
             (300, &[(0, 100)], Confidence::PartialOrThumbnail),
             (40, &[(0, 40)], Confidence::PartialOrThumbnail),
         ] {
-            let damage = [ByteRange::new(ByteOffset::new(bad), 10)];
             let mut findings = vec![rebuilt()];
-            assert_eq!(consolidate(&mut findings, &damage), 1);
-            let left = extents.len();
+            assert_eq!(consolidate(&mut findings, &[range(bad, 10)]), 1);
             let expected = Finding {
-                resume_points: rebuilt().resume_points[..left - 1].into(),
+                resume_points: rebuilt().resume_points[..extents.len() - 1].into(),
                 declared_size: Some(350),
                 stage: Stage::Reassembly,
                 ..finding(confidence, extents)
@@ -1281,7 +1257,7 @@ mod tests {
 
     #[test]
     fn two_whole_files_can_begin_at_one_byte() {
-        let file = |confidence, extents: &[(u64, u64)]| Finding {
+        let file = |confidence, extents: &[(usize, usize)]| Finding {
             stage: Stage::Filesystem,
             ..finding(confidence, extents)
         };
@@ -1294,7 +1270,7 @@ mod tests {
         assert_eq!(kept, [copy, original]);
     }
 
-    fn spanning_carve_over_named_files(count: u64) -> Vec<Finding> {
+    fn spanning_carve_over_named_files(count: usize) -> Vec<Finding> {
         let carve = finding(Confidence::ContiguousCarve, &[(0, count * 4096 + 4096)]);
         let files =
             (0..count).map(|index| finding(Confidence::FsMetadata, &[(index * 4096 + 16, 512)]));
@@ -1303,17 +1279,16 @@ mod tests {
 
     #[test]
     fn merging_scales_with_the_findings_rather_than_their_square() {
-        const ALL: u64 = 32_000;
-        let time = |count: u64| {
-            let media = (0..ALL / count).map(|_| spanning_carve_over_named_files(count));
-            let media: Vec<_> = media.collect();
-            let at = Instant::now();
+        const ALL: usize = 32_000;
+        let seconds = |count: usize| {
+            let media = vec![spanning_carve_over_named_files(count); ALL / count];
+            let started = Instant::now();
             for findings in media {
-                assert_eq!(merged(findings).len() as u64, count + 1);
+                assert_eq!(merged(findings).len(), count + 1);
             }
-            at.elapsed().as_secs_f64()
+            started.elapsed().as_secs_f64()
         };
-        let fastest = |count| (0..5).map(|_| time(count)).fold(f64::INFINITY, f64::min);
+        let fastest = |count| (0..5).map(|_| seconds(count)).fold(f64::INFINITY, f64::min);
         let apart = fastest(1_000).max(f64::MIN_POSITIVE);
         let together = fastest(ALL);
 
