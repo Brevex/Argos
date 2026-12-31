@@ -308,6 +308,19 @@ impl Camera {
     }
 
     #[must_use]
+    pub fn cmyk_picture(&self, size: (usize, usize), seed: u64) -> Vec<u8> {
+        let scene = render_scene(size, seed, (0, 0));
+        let inks: Vec<u8> = scene
+            .pixels
+            .as_chunks()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue]| [!red, !green, !blue, 0])
+            .collect();
+        self.encode_pixels(&inks, size, ColorType::CmykAsYcck)
+    }
+
+    #[must_use]
     pub fn letterboxed_picture(
         &self,
         size: (usize, usize),
@@ -351,17 +364,21 @@ impl Camera {
     }
 
     fn encode(&self, image: &RgbImage) -> Vec<u8> {
-        let size = (image.width as u16, image.height as u16);
-        encode_jpeg(
-            &image.pixels,
-            size,
-            ColorType::Rgb,
-            self.quality,
-            |encoder| {
-                encoder.set_sampling_factor(self.sampling);
-                encoder.set_restart_interval(self.restart_interval);
-            },
-        )
+        let size = (image.width, image.height);
+        self.encode_pixels(&image.pixels, size, ColorType::Rgb)
+    }
+
+    fn encode_pixels(
+        &self,
+        pixels: &[u8],
+        (width, height): (usize, usize),
+        color: ColorType,
+    ) -> Vec<u8> {
+        let size = (width as u16, height as u16);
+        encode_jpeg(pixels, size, color, self.quality, |encoder| {
+            encoder.set_sampling_factor(self.sampling);
+            encoder.set_restart_interval(self.restart_interval);
+        })
     }
 }
 

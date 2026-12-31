@@ -400,6 +400,7 @@ impl JpegHeader {
     pub(super) fn dynamic_range_used(&self, dc_ranges: &[DcRanges]) -> f64 {
         self.components
             .iter()
+            .take(LEVEL_COMPONENTS)
             .enumerate()
             .map(|(index, component)| {
                 let widest = dc_ranges

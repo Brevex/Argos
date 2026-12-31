@@ -4647,6 +4647,29 @@ mod reassembly {
     }
 
     #[test]
+    fn a_loose_piece_of_a_cmyk_picture_does_not_stop_the_scan() {
+        for camera in [Camera::COMPACT, Camera::MARKED] {
+            println!("{}", camera.model);
+            let [one, other, lost] = [0x000A_0017, 0x000A_0018, 0x000A_0019]
+                .map(|seed| camera.cmyk_picture((1024, 768), seed));
+            let without_its_header = &lost[5 * BLOCK..];
+            let disk = Disk::noisy(300 * BLOCK, 0x51ED_0ABB)
+                .with(4 * BLOCK, &one)
+                .with(100 * BLOCK, &other)
+                .with(200 * BLOCK, without_its_header)
+                .into_bytes();
+
+            let (artifacts, report) = scan(&disk);
+
+            assert_eq!(report.state, RunState::Finished);
+            for whole in [&one, &other] {
+                let confidence = confidence_of(&artifacts, whole);
+                assert_eq!(confidence, Some(Confidence::ContiguousCarve));
+            }
+        }
+    }
+
+    #[test]
     fn a_photograph_that_is_given_lends_its_header() {
         let [lost, given] = [0x000A_0014, 0x000A_0015].map(|seed| picture(Camera::UNCOMMON, seed));
         let without_its_header = &lost[5 * BLOCK..];
