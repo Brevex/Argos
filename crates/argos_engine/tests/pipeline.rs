@@ -3000,8 +3000,10 @@ mod output {
 
     impl Read for ChangesAfterOneRead<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let index = self.changing_byte.checked_sub(self.inner.position());
-            let index = index.and_then(|index| usize::try_from(index).ok());
+            let index = self
+                .changing_byte
+                .checked_sub(self.inner.position())
+                .and_then(|index| usize::try_from(index).ok());
             let read = self.inner.read(buf)?;
             if let Some(byte) = index.and_then(|index| buf[..read].get_mut(index))
                 && self.is_writing.load(Ordering::Acquire)

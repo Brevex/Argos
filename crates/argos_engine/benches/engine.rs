@@ -32,8 +32,10 @@ fn whole_scan(c: &mut Criterion) {
     }
     let disk = disk.into_bytes();
     let view = Cursor::new(disk.as_slice());
-    let config = ScanConfig::builder().min_long_side(0).build();
-    let config = config.expect("a valid configuration");
+    let config = ScanConfig::builder()
+        .min_long_side(0)
+        .build()
+        .expect("a valid configuration");
 
     let mut group = c.benchmark_group("scan");
     group.throughput(Throughput::Bytes(disk.len() as u64));

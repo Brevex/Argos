@@ -726,13 +726,15 @@ impl<R: Read + Seek> Read for ExtentReader<'_, R> {
             }
         };
         if !self.is_positioned {
-            let at = extent.start.checked_add(self.offset_in_extent);
-            let at = at.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "extent position overflows the medium's address space",
-                )
-            })?;
+            let at = extent
+                .start
+                .checked_add(self.offset_in_extent)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "extent position overflows the medium's address space",
+                    )
+                })?;
             self.src.seek(SeekFrom::Start(at.get()))?;
             self.is_positioned = true;
         }

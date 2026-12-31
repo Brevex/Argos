@@ -198,8 +198,8 @@ impl Fat {
     {
         let table = self.read_table(src, origin);
         let mut listing = self.walk_tree(src, table);
-        let in_use = listing.clusters.owned.runs();
-        let in_use = in_use.map(|run| self.bytes_of(run)).collect();
+        let owned = listing.clusters.owned.runs();
+        let in_use = owned.map(|run| self.bytes_of(run)).collect();
         self.mark_in_use(src, &mut listing);
         let is_confirmed = self.add_orphans(src, folder_sectors, origin, &mut listing);
         let Listing {
@@ -726,10 +726,11 @@ impl Fat {
         let mut table = AllocationTable::default();
         for start in (0..len).step_by(PIECE_BYTES) {
             let piece_len = (len - start).min(PIECE_BYTES as u64);
-            let offsets = self.table_offsets().into_iter();
-            let copies =
-                offsets.map(|at| read_zero_filled(src, at.saturating_add(start), piece_len));
-            let copies: Vec<Vec<u8>> = copies.collect();
+            let copies: Vec<Vec<u8>> = self
+                .table_offsets()
+                .into_iter()
+                .map(|at| read_zero_filled(src, at.saturating_add(start), piece_len))
+                .collect();
             for (index, at) in (start..start + piece_len).step_by(unit).enumerate() {
                 let first = self.cluster_of_link(at);
                 let last_copy_first = copies.iter().rev();
@@ -995,8 +996,11 @@ impl Fat {
             let Range { start, end } = sectors.into();
             start.max(data.start)..end.min(data.end)
         };
-        let regions = folder_sectors.iter().map(clamp_to_data);
-        let regions: Vec<_> = regions.filter(|region| !region.is_empty()).collect();
+        let regions: Vec<_> = folder_sectors
+            .iter()
+            .map(clamp_to_data)
+            .filter(|region| !region.is_empty())
+            .collect();
 
         let mut is_proven = Vec::new();
         for region in &regions {
@@ -1092,8 +1096,10 @@ fn append_entries<R: Read + Seek>(
 ) -> bool {
     for (_, chunk) in readable_chunks(src, vec![held.start.get()], held.len, SECTOR) {
         let (chunk, _) = chunk.as_chunks();
-        let used = chunk.iter().take_while(|entry: &&RawEntry| entry[0] != 0);
-        let used = used.count();
+        let used = chunk
+            .iter()
+            .take_while(|entry: &&RawEntry| entry[0] != 0)
+            .count();
         entries.extend_from_slice(&chunk[..used]);
         if used < chunk.len() {
             return true;
@@ -1314,8 +1320,9 @@ impl ContentSearch<'_> {
         let accepts_shorter = proof == Proof::ShorterImage && self.has_reliable_number(file);
         let accepts_others = proof >= Proof::ExactLengthAtLowHalf && self.has_half_number(file);
         let with_low_half = (file.first, 0)..=(file.first, u64::MAX);
-        let others = self.images_by_low_half.range(with_low_half);
-        let others = others
+        let others = self
+            .images_by_low_half
+            .range(with_low_half)
             .map(|&(_, first)| first)
             .take_while(|_| accepts_others);
         iter::once(file.first).chain(others).find_map(|first| {

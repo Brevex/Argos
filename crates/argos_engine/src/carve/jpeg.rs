@@ -365,11 +365,15 @@ pub mod exif {
         let is_index = |entry: &usize| tiff.u16_at(*entry) == Some(TAG_IMAGES);
         let entry = tiff.entries(ifd)?.find(is_index)?;
         let len = tiff.usize_at(entry + COUNT_AT)?;
-        let rows = tiff.usize_at(entry + VALUE_AT)?;
-        let rows = tiff.bytes.get(rows..rows.checked_add(len)?)?;
-        let rows = rows.as_chunks::<IMAGE_BYTES>().0.iter();
-        let places = rows.filter_map(|row| tiff.first_u32(&row[IMAGE_PLACE_AT..]));
-        Some(places.filter(|place| *place > 0).collect())
+        let start = tiff.usize_at(entry + VALUE_AT)?;
+        let rows = tiff.bytes.get(start..start.checked_add(len)?)?;
+        let places = rows
+            .as_chunks::<IMAGE_BYTES>()
+            .0
+            .iter()
+            .filter_map(|row| tiff.first_u32(&row[IMAGE_PLACE_AT..]))
+            .filter(|place| *place > 0);
+        Some(places.collect())
     }
 
     #[must_use]

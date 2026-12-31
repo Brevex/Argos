@@ -135,8 +135,12 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             owned.insert(run);
             claimed
         };
-        let unreadable = self.report.unreadable.iter();
-        let unreadable = unreadable.map(|&run| claim(run.into())).sum();
+        let unreadable = self
+            .report
+            .unreadable
+            .iter()
+            .map(|&run| claim(run.into()))
+            .sum();
         let recovered = recovered.runs().map(&mut claim).sum();
         let in_use = self.in_use.runs().map(&mut claim).sum();
 
@@ -703,8 +707,9 @@ fn matches_capture_time(written: SystemTime, time: i64) -> bool {
 }
 
 fn parse_calendar_seconds(text: &str) -> Option<i64> {
-    let parts = text.split(|letter: char| !letter.is_ascii_digit());
-    let mut parts = parts.filter(|part| !part.is_empty());
+    let mut parts = text
+        .split(|letter: char| !letter.is_ascii_digit())
+        .filter(|part| !part.is_empty());
     let mut next = || parts.next()?.parse::<u16>().ok();
     let days = days_since_epoch(next()?, next()?, next()?)?;
     let [hours, minutes, seconds] = [next()?, next()?, next()?].map(i64::from);

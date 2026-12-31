@@ -715,8 +715,9 @@ impl<'a> GainEstimator<'a> {
         const MAX_WINDOWS: usize = 32;
         const MIN_WINDOWS: usize = 4;
 
-        let track = &self.tracks[first_expected % WINDOW_MCUS];
-        let track = (track.get(first_expected / WINDOW_MCUS..)).unwrap_or_default();
+        let track = self.tracks[first_expected % WINDOW_MCUS]
+            .get(first_expected / WINDOW_MCUS..)
+            .unwrap_or_default();
         let first_row_above = self.first_row_above.unwrap_or_default();
         let first_with_row = (first_row_above.saturating_sub(first_expected)).div_ceil(WINDOW_MCUS);
         let count = (windows.len().min(track.len())).min(first_with_row + MAX_WINDOWS);

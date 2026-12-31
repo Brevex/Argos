@@ -784,8 +784,8 @@ fn pixels_of_damaged_images() {
 
 #[test]
 fn a_sixteen_bit_png_decodes() {
-    let image = raster::decode_rgba(Format::Png, &png_with_checksums(16).bytes);
-    let image = image.expect("a valid image");
+    let png = png_with_checksums(16).bytes;
+    let image = raster::decode_rgba(Format::Png, &png).expect("a valid image");
     assert_eq!((image.width(), image.height()), (6, 5));
 }
 
@@ -888,8 +888,8 @@ fn read_fragments(medium: &[u8]) {
     Detector::new().find_signatures(medium, START, 8, &mut hits);
     let mut broken = Vec::new();
     for hit in hits {
-        let verdict = carve::validate(hit.format, src, hit.offset, len, scratch);
-        let verdict = verdict.expect(NO_BAD_SECTORS);
+        let verdict =
+            carve::validate(hit.format, src, hit.offset, len, scratch).expect(NO_BAD_SECTORS);
         assert_verdict_fits(&verdict, hit.offset, len);
         if let Verdict::Broken(image) = verdict {
             broken.push(image);
@@ -1173,8 +1173,9 @@ fn scan(medium: &[u8]) {
     let (artifacts, _) = fixture::scan(&view, medium.len() as u64, config);
     for artifact in artifacts {
         let content = bytes_in(medium, &artifact.finding.extents);
-        let composed = artifact.composed_from(&content);
-        let composed = composed.expect("the parts of one image");
+        let composed = artifact
+            .composed_from(&content)
+            .expect("the parts of one image");
         assert_eq!(
             composed, artifact.bytes,
             "reported bytes are not on the medium"
@@ -1534,9 +1535,11 @@ mod damage {
     }
 
     fn rounds() -> usize {
-        let rounds = env::var("ARGOS_HOSTILE_ROUNDS").ok();
-        let rounds = rounds.and_then(|rounds| rounds.parse().ok());
-        rounds.unwrap_or(1).max(1)
+        env::var("ARGOS_HOSTILE_ROUNDS")
+            .ok()
+            .and_then(|rounds| rounds.parse().ok())
+            .unwrap_or(1)
+            .max(1)
     }
 
     fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -3302,8 +3302,7 @@ mod fat {
         let found = deleted_files(&image, &[]);
 
         let up_to_the_later_file = cut_to(photo, 3 * FAT_CLUSTER);
-        let expected = [&before, &up_to_the_later_file];
-        let expected = expected.map(|file| (file, Confidence::FsMetadata));
+        let expected = [&before, &up_to_the_later_file].map(|file| (file, Confidence::FsMetadata));
         assert_placed(&found, &expected);
     }
 
@@ -3950,8 +3949,10 @@ mod fat {
                     found.name.as_ref() == Some(&file.plan.name)
                         && found.confidence == Confidence::FsMetadata
                 };
-                let found = found.iter().find(is_it_by_the_table);
-                let found = found.expect("the file, by the table");
+                let found = found
+                    .iter()
+                    .find(is_it_by_the_table)
+                    .expect("the file, by the table");
                 assert_eq!(found.extents, file.plan.extents(), "{:?}", card.kind);
             }
         }
@@ -4909,8 +4910,9 @@ mod apfs {
         let mut headers = found.headers.iter();
         let header = headers.find(|header| header.kind == FsKind::Apfs);
         let mut src = Cursor::new(image);
-        let container = header.and_then(|header| Apfs::locate(&mut src, header.at));
-        let container = container.expect("an APFS container");
+        let container = header
+            .and_then(|header| Apfs::locate(&mut src, header.at))
+            .expect("an APFS container");
         container.recover_deleted(&mut src, &found.apfs_objects)
     }
 
@@ -5435,8 +5437,8 @@ mod apfs {
 
         let (mut container, [file]) = container_for(["kept.jpg"]);
         write_versions(&mut container, &[&[&[&file]]]);
-        let objects = &container.object_offsets()[..LEAF_TWO_MAPS_THEIR_NODES_AND_THE_VOLUME];
-        let objects = objects.to_vec();
+        let objects =
+            container.object_offsets()[..LEAF_TWO_MAPS_THEIR_NODES_AND_THE_VOLUME].to_vec();
         let image = container.into_bytes();
         assert_files(&deleted_files(&image), &[], "it exists");
 
@@ -5565,8 +5567,11 @@ mod apfs {
         let files_before: &[&ApfsFile] = &[&gone, &kept, &open];
         write_versions(&mut container, &[&[files_before], &[&files_before[1..]]]);
         let superblocks = container.superblock_offsets();
-        let objects = container.object_offsets().iter().copied();
-        let objects = objects.filter(|at| !superblocks.contains(at));
+        let objects = container
+            .object_offsets()
+            .iter()
+            .copied()
+            .filter(|at| !superblocks.contains(at));
         let kept_at = APFS_DATA_AT + FILE_BYTES;
         let in_use = objects.chain([kept_at, kept_at + APFS_BLOCK]);
         let mut expected: Vec<usize> = in_use.map(|at| at / APFS_BLOCK).collect();

@@ -662,21 +662,22 @@ nothing that a table has
             self
         }
 
-        fn mount(
+        fn mount(&mut self, number: &str, kind: &str, source: &str, target: &str) -> PathBuf {
+            self.mount_with(number, &format!("{kind} {source} rw"), target)
+        }
+
+        fn mount_with(
             &mut self,
             number: &str,
-            kind: &str,
-            source: &str,
+            kind_source_and_options: &str,
             target: &str,
-            options: &str,
         ) -> PathBuf {
             let target = self.directory(target);
             self.targets.push(target.clone());
-            let id = self.targets.len();
+            let (id, path) = (self.targets.len(), target.display());
             writeln!(
                 self.table,
-                "{id} 1 {number} / {} rw - {kind} {source} {options}",
-                target.display()
+                "{id} 1 {number} / {path} rw - {kind_source_and_options}"
             )
             .expect("a string takes any text");
             target
@@ -732,7 +733,7 @@ nothing that a table has
             .number("sda2", "8:2")
             .disk("sdb");
         let source = machine.node("sda2");
-        let out = machine.mount("8:2", "ext4", &source, "home", "rw");
+        let out = machine.mount("8:2", "ext4", &source, "home");
         assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sda1", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), Overlap::Separate);
@@ -752,7 +753,7 @@ nothing that a table has
         let mut machine = Machine::new();
         machine.disk("cciss!c0d0").number("cciss!c0d0", "104:0");
         let disk = "cciss/c0d0";
-        let out = machine.mount("104:0", "ext4", &machine.node(disk), "srv", "rw");
+        let out = machine.mount("104:0", "ext4", &machine.node(disk), "srv");
         assert_eq!(machine.overlap(disk, &out), machine.shared(disk));
         assert_eq!(machine.mounts(disk), [out]);
     }
@@ -766,8 +767,8 @@ nothing that a table has
             .number("sda", "8:0")
             .disk("sdb")
             .number("sdb", "8:16");
-        machine.mount("8:0", "ext4", "/dev/sda", "mnt", "rw");
-        let out = machine.mount("8:16", "ext4", "/dev/sdb", "mnt", "rw");
+        machine.mount("8:0", "ext4", "/dev/sda", "mnt");
+        let out = machine.mount("8:16", "ext4", "/dev/sdb", "mnt");
         assert_eq!(machine.overlap("sda", &out), Overlap::Separate);
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
     }
@@ -784,7 +785,7 @@ nothing that a table has
             .disk("sdc")
             .btrfs("0001", &["sda2", "sdb1"]);
         let source = machine.node("sda2");
-        let out = machine.mount("0:38", "btrfs", &source, "home", "rw,subvol=/home");
+        let out = machine.mount_with("0:38", &format!("btrfs {source} rw,subvol=/home"), "home");
         assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
         assert_eq!(machine.overlap("sdc", &out), Overlap::Separate);
@@ -819,17 +820,17 @@ nothing that a table has
             symlink(node, mapped.join(name)).expect("name the mapping");
         }
         let volume = machine.node("mapper/vg-home");
-        let home = machine.mount("253:1", "ext4", &volume, "home", "rw");
+        let home = machine.mount("253:1", "ext4", &volume, "home");
         assert_eq!(machine.overlap("nvme0n1", &home), machine.shared("nvme0n1"));
         assert_eq!(machine.overlap("sda", &home), Overlap::Separate);
 
         machine.btrfs("0002", &["dm-0"]);
         let source = machine.node("mapper/luks");
-        let data = machine.mount("0:41", "btrfs", &source, "data", "rw");
+        let data = machine.mount("0:41", "btrfs", &source, "data");
         assert_eq!(machine.overlap("nvme0n1", &data), machine.shared("nvme0n1"));
 
         let source = machine.node("nvme0n1p1");
-        let boot = machine.mount("259:1", "vfat", &source, "boot", "rw");
+        let boot = machine.mount("259:1", "vfat", &source, "boot");
         assert_eq!(
             machine.overlap("mapper/vg-home", &boot),
             machine.shared("nvme0n1")
@@ -859,7 +860,7 @@ nothing that a table has
             .device("loop0", "sys/devices/virtual/block/loop0")
             .number("loop0", "7:0");
         let [disk, attached] = ["sda", "loop0"].map(|name| machine.node(name));
-        let home = machine.mount("8:0", "ext4", &disk, "home", "rw");
+        let home = machine.mount("8:0", "ext4", &disk, "home");
         let image = home.join("disk.img");
         fs::write(&image, b"").expect("create the image");
         fs::write(
@@ -869,7 +870,7 @@ nothing that a table has
             format!("{}\n", image.display()),
         )
         .expect("back the loop device");
-        let inside = machine.mount("7:0", "ext4", &attached, "mnt", "rw");
+        let inside = machine.mount("7:0", "ext4", &attached, "mnt");
 
         assert_eq!(machine.overlap("sda", &inside), machine.shared("sda"));
         assert_eq!(machine.overlap("loop0", &inside), machine.shared("loop0"));
@@ -891,7 +892,7 @@ nothing that a table has
             ("fuse.sshfs", "me@nas:/home/me", Overlap::Separate),
             ("nfs4", "localhost:/export", Overlap::Unknown),
         ] {
-            let out = machine.mount("0:50", kind, source, "out", "rw");
+            let out = machine.mount("0:50", kind, source, "out");
             assert_eq!(machine.overlap("sda", &out), expected, "{kind} {source}");
         }
         assert!(machine.ask(|kernel| kernel.list_mounts().is_empty()));
@@ -903,14 +904,14 @@ nothing that a table has
         let mut machine = Machine::new();
         machine.disk("sda").number("sda", "8:0").disk("sdb");
         let disk = machine.node("sda");
-        let below = machine.mount("8:0", "ext4", &disk, "below", "rw");
+        let below = machine.mount("8:0", "ext4", &disk, "below");
         let upper = below.join("upper");
         fs::create_dir(&upper).expect("create the upper directory");
         let upper = upper.display().to_string();
 
-        let options = format!("rw,lowerdir=/lower,upperdir={upper},workdir=/work");
-        let overlaid = machine.mount("0:60", "overlay", "overlay", "merged", &options);
-        let encrypted = machine.mount("0:61", "ecryptfs", &upper, "private", "rw");
+        let overlay = format!("overlay overlay rw,lowerdir=/lower,upperdir={upper},workdir=/work");
+        let overlaid = machine.mount_with("0:60", &overlay, "merged");
+        let encrypted = machine.mount("0:61", "ecryptfs", &upper, "private");
         for out in [overlaid, encrypted] {
             assert_eq!(machine.overlap("sda", &out), machine.shared("sda"));
             assert_eq!(machine.overlap("sdb", &out), Overlap::Separate);
@@ -923,15 +924,15 @@ nothing that a table has
     fn a_kernel_filesystem_that_names_no_disk_is_apart_from_a_medium_nothing_holds() {
         let mut machine = Machine::new();
         machine.disk("sda");
-        for (kind, source, options) in [
-            ("zfs", "tank/home", "rw,xattr"),
-            ("overlay", "overlay", "rw,upperdir=/out/of/sight/here"),
+        for mounted in [
+            "zfs tank/home rw,xattr",
+            "overlay overlay rw,upperdir=/out/of/sight/here",
         ] {
-            let out = machine.mount("0:70", kind, source, "out", options);
+            let out = machine.mount_with("0:70", mounted, "out");
             machine.held = true;
-            assert_eq!(machine.overlap("sda", &out), Overlap::Unknown, "{kind}");
+            assert_eq!(machine.overlap("sda", &out), Overlap::Unknown, "{mounted}");
             machine.held = false;
-            assert_eq!(machine.overlap("sda", &out), Overlap::Separate, "{kind}");
+            assert_eq!(machine.overlap("sda", &out), Overlap::Separate, "{mounted}");
         }
     }
 
@@ -948,7 +949,7 @@ nothing that a table has
             ("0:80", "fuse.mergerfs", "1:2"),
             ("43:0", "ext4", "/dev/nbd0"),
         ] {
-            let out = machine.mount(number, kind, source, "out", "rw");
+            let out = machine.mount(number, kind, source, "out");
             assert_eq!(machine.overlap("sda", &out), Overlap::Unknown, "{kind}");
         }
     }
@@ -957,7 +958,7 @@ nothing that a table has
     #[cfg_attr(miri, ignore = "plants a tree of files")]
     fn a_medium_the_kernel_does_not_know_is_not_apart_from_anything() {
         let mut machine = Machine::new();
-        let out = machine.mount("0:50", "tmpfs", "tmpfs", "out", "rw");
+        let out = machine.mount("0:50", "tmpfs", "tmpfs", "out");
         assert_eq!(machine.overlap("sdz", &out), Overlap::Unknown);
     }
 
@@ -968,7 +969,7 @@ nothing that a table has
         machine.disk("sda");
         let directory = machine.directory("round");
         let source = directory.display().to_string();
-        let out = machine.mount("0:90", "fuse.bindfs", &source, "round", "rw");
+        let out = machine.mount("0:90", "fuse.bindfs", &source, "round");
         assert_eq!(machine.overlap("sda", &out), Overlap::Unknown);
     }
 }

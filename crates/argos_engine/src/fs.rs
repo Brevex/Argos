@@ -391,8 +391,8 @@ pub fn scan_window(window: &[u8], start: ByteOffset, found: &mut FsStructures) -
                 found.ntfs_tables.push(place);
             }
         } else if ntfs::is_index_buffer(raw) {
-            let entries = ntfs::index_entries(raw, place).into_iter();
-            let entries = entries
+            let entries = ntfs::index_entries(raw, place)
+                .into_iter()
                 .filter(|IndexEntry { name, .. }| name.is_folder || is_media_name(&name.name));
             found.ntfs_index_entries.extend(entries);
         } else if let Some(block) = TreeBlock::parse(raw, place) {

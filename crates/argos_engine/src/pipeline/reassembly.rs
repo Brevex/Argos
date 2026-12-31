@@ -240,12 +240,14 @@ impl<V: Read + Seek + Send> Scan<'_, V> {
             }
         }
         if let Some(leftovers) = &mut self.report.leftovers {
-            let contiguous = outcome.contiguous.iter();
-            let contiguous = contiguous.filter_map(|start| discontinuous.get(start));
-            let whole = outcome.whole.iter().flat_map(|image| &image.extents);
-            let whole: Spans = whole.chain(contiguous).copied().collect();
-            let runs = leftovers.iter().flat_map(|&run| whole.gaps_in(run));
-            *leftovers = runs.map(ByteRange::from).collect();
+            let contiguous = outcome
+                .contiguous
+                .iter()
+                .filter_map(|start| discontinuous.get(start));
+            let of_whole_images = outcome.whole.iter().flat_map(|image| &image.extents);
+            let claimed: Spans = of_whole_images.chain(contiguous).copied().collect();
+            let unclaimed = leftovers.iter().flat_map(|&run| claimed.gaps_in(run));
+            *leftovers = unclaimed.map(ByteRange::from).collect();
         }
         self.findings.extend(outcome.whole);
         self.findings.extend(outcome.partial);
@@ -690,8 +692,9 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
     }
 
     fn claim_partial(&mut self) -> Spans {
-        let partial = self.candidates.iter_mut();
-        let mut partial: Vec<&mut PhotographCandidate> = partial
+        let mut partial: Vec<&mut PhotographCandidate> = self
+            .candidates
+            .iter_mut()
             .filter(|candidate| !candidate.assembly.is_whole)
             .collect();
         partial.sort_by(|one, other| {
@@ -758,12 +761,17 @@ impl<'a, V: Read + Seek + Send> PhotographSearch<'a, V> {
 
     fn finish(mut self) {
         let taken = &self.outcome.taken;
-        let whole = (self.candidates.iter().enumerate()).filter(|(_, candidate)| {
-            !candidate.is_settled
-                && candidate.assembly.is_whole
-                && candidate.is_unclaimed(&candidate.assembly, taken)
-        });
-        let whole = whole.map(|(index, _)| index).collect();
+        let whole = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                !candidate.is_settled
+                    && candidate.assembly.is_whole
+                    && candidate.is_unclaimed(&candidate.assembly, taken)
+            })
+            .map(|(index, _)| index)
+            .collect();
         let claimed = self.claim_whole(whole);
         self.candidates.retain(|candidate| !candidate.is_settled);
 
@@ -1241,9 +1249,10 @@ struct RegionView<'a> {
 
 impl Read for RegionView<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let within = self.position.checked_sub(self.region.start);
-        let within = within.and_then(|within| usize::try_from(within).ok());
-        let mut rest = within
+        let mut rest = self
+            .position
+            .checked_sub(self.region.start)
+            .and_then(|within| usize::try_from(within).ok())
             .and_then(|within| self.region.bytes.get(within..))
             .unwrap_or_default();
         let read = rest.read(buf)?;
