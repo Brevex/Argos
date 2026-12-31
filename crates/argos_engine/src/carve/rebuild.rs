@@ -1199,16 +1199,17 @@ impl<'a> MiddleSearch<'a> {
                 .iter()
                 .map(|(first, levels)| shown(levels, *first));
             let of_placed = placed.iter().map(|(chain, first_mcu)| {
-                let near = shifts
+                shifts
                     .clone()
-                    .filter_map(|aside| first_mcu.checked_add_signed(aside));
-                let evidence = near.map(|first_mcu| {
-                    let pieces = chain.pieces.iter().map(|ChainedPiece { piece, offset }| {
-                        shown(&piece.window_levels, first_mcu + offset.mcus)
-                    });
-                    pieces.sum::<f32>() + chain.column_score(first_mcu, mcus_per_row)
-                });
-                evidence.fold(f32::MIN, f32::max)
+                    .filter_map(|other_shift| first_mcu.checked_add_signed(other_shift))
+                    .map(|first_mcu| {
+                        let of_pieces =
+                            chain.pieces.iter().map(|ChainedPiece { piece, offset }| {
+                                shown(&piece.window_levels, first_mcu + offset.mcus)
+                            });
+                        of_pieces.sum::<f32>() + chain.column_score(first_mcu, mcus_per_row)
+                    })
+                    .fold(f32::MIN, f32::max)
             });
             of_known.chain(of_placed).sum()
         };
