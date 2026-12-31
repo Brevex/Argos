@@ -1288,7 +1288,7 @@ mod tests {
 
     const TOLERANCE: Level = [4.0, 1.5, 1.5];
 
-    const NOTHING: f32 = 10.0;
+    const NEGLIGIBLE: f32 = 10.0;
 
     fn noise(seed: u32) -> impl Iterator<Item = f32> {
         let mut state = seed;
@@ -1301,188 +1301,22 @@ mod tests {
 
     fn picture(seed: u32) -> Vec<f32> {
         let mut noise = noise(seed);
-        let mut thing = 0.0;
-        let levels = (0..WINDOWS).map(|window| {
-            if window % 7 == 0 {
-                thing = noise.next().unwrap_or(0.0) * 90.0;
-            }
-            128.0 + thing + noise.next().unwrap_or(0.0) * 3.0
-        });
-        levels.collect()
+        let mut object = 0.0;
+        (0..WINDOWS)
+            .map(|window| {
+                if window % 7 == 0 {
+                    object = noise.next().unwrap_or(0.0) * 90.0;
+                }
+                128.0 + object + noise.next().unwrap_or(0.0) * 3.0
+            })
+            .collect()
     }
 
     fn grey(brightness: f32) -> Level {
         [brightness, MID_LEVEL, MID_LEVEL]
     }
 
-    fn reach(data: &[f32], shown: &[f32], above: &[f32], is_level_known: bool) -> (f32, f32) {
-        let mut evidence = Evidence::new(is_level_known, INITIAL_ROW_STEP);
-        let (mut sum, mut least, mut most) = (0.0_f32, 0.0_f32, 0.0_f32);
-        for ((&bright, &shown), &above) in data.iter().zip(shown).zip(above) {
-            let edge = |brightness| RowLevel {
-                brightness: [brightness; 2],
-                color: [MID_LEVEL; LEVEL_COMPONENTS - 1],
-            };
-            let window = Window {
-                level: grey(bright),
-                top_row: edge(bright),
-            };
-            sum += evidence.add(
-                window,
-                &Expectation {
-                    thumbnail: Some(Prediction {
-                        level: grey(shown),
-                        tolerance: TOLERANCE,
-                    }),
-                    row_above: Some(edge(above)),
-                    ..Expectation::default()
-                },
-            );
-            (least, most) = (least.min(sum), most.max(sum));
-        }
-        (least, most)
-    }
-
-    fn told(data: &[f32], shown: &[f32], is_level_known: bool) -> f32 {
-        reach(data, shown, shown, is_level_known).1
-    }
-
-    #[test]
-    fn a_picture_that_was_foretold_tells() {
-        let photograph = picture(7);
-        let shown: Vec<f32> = photograph
-            .iter()
-            .zip(noise(8))
-            .map(|(level, off)| level + 2.0 * off)
-            .collect();
-        for is_level_known in [true, false] {
-            assert!(told(&photograph, &shown, is_level_known) > 100.0);
-            let other = told(&picture(9), &shown, is_level_known);
-            assert!(other < NOTHING, "{is_level_known}: {other}");
-        }
-    }
-
-    #[test]
-    fn what_is_finer_than_the_thumbnail_is_nothing_against_the_photograph() {
-        let sky = [200.0; WINDOWS / 8];
-        let shown: Vec<f32> = noise(3).take(sky.len()).map(|off| 201.0 + off).collect();
-        for is_level_known in [true, false] {
-            let (least, _) = reach(&sky, &shown, &shown, is_level_known);
-            assert!(least > -NOTHING, "{is_level_known}: {least}");
-        }
-    }
-
-    #[test]
-    fn what_rests_on_one_level_is_nothing_against_a_thumbnail_that_shows_it() {
-        let things = picture(7);
-        for level in [0.0, 128.0, 255.0] {
-            let bar = [level; WINDOWS];
-            let shown = noise(11).map(|off| (level - 3.0 * off.abs()).abs());
-            let shown: Vec<f32> = shown.take(WINDOWS).collect();
-            for is_level_known in [true, false] {
-                let least = |shown| reach(&bar, shown, &bar, is_level_known).0;
-                let [own, other] = [&shown, &things].map(|shown| least(shown));
-                assert!(own > -1.0, "{level}, {is_level_known}: {own}");
-                assert!(other < -NOTHING, "{level}, {is_level_known}: {other}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_end_at_black_or_white_tells_little_however_long_it_is() {
-        let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
-        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
-        let (header, _) = header.expect("memory").expect("a header");
-        let units = to_usize(header.mcu_count());
-        for level in [1.0, 6.0, 249.0, 254.0] {
-            let thumbnail = Thumbnail {
-                width: 160,
-                height: 120,
-                levels: vec![grey(level); 160 * 120],
-            };
-            let sketch =
-                ThumbnailOverlay::lay_over(&thumbnail, false, &header).expect("the same shape");
-            for rough in [1.0, 3.0, 6.0] {
-                let end = noise(13).take(units / 2);
-                let end: Vec<McuSample> = end.map(|off| look(grey(level + rough * off))).collect();
-                let guide = Predictor::without_samples(&header, Some(&sketch));
-                let shown = guide.match_from_end(&end, units - end.len());
-                let tells = shown.expect("a thumbnail").evidence;
-                assert!(tells < 2.0 * NOTHING, "{level}, {rough}: {tells}");
-            }
-        }
-    }
-
-    #[test]
-    fn what_goes_on_as_it_began_tells_nothing() {
-        let dark: Vec<f32> = noise(5).take(WINDOWS).map(|off| 2.0 + off.abs()).collect();
-        let sky: Vec<f32> = noise(6).take(WINDOWS).map(|off| 200.0 + off).collect();
-        let back_to = |end: f32| -> Vec<f32> {
-            let away = |(window, off): (usize, f32)| {
-                if window % 9 == 0 {
-                    end + (128.0 - end) * off.abs()
-                } else {
-                    end
-                }
-            };
-            noise(4).take(WINDOWS).enumerate().map(away).collect()
-        };
-        for (name, data, shown) in [
-            ("black in a dark picture", vec![0.0; WINDOWS], &dark),
-            ("something that comes back to black", back_to(0.0), &dark),
-            (
-                "something that comes back to white",
-                back_to(255.0),
-                &vec![253.0; WINDOWS],
-            ),
-            ("a sky in a sky", vec![200.0; WINDOWS], &sky),
-            (
-                "a sky a little brighter than that",
-                vec![204.0; WINDOWS],
-                &sky,
-            ),
-        ] {
-            for is_level_known in [true, false] {
-                let most = told(&data, shown, is_level_known);
-                assert!(most < NOTHING, "{name}, {is_level_known}: {most}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_view_that_goes_wrong_at_once_is_none_whatever_it_tells_behind() {
-        let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
-        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let header = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new());
-        let (header, _) = header.expect("memory").expect("a header");
-        let (width, height) = (160, 120);
-        let things = picture(12);
-        let shown = |x: usize, y: usize| match y.checked_sub(height / 3) {
-            None => 200.0 - to_f32(y) / 4.0,
-            Some(y) => things[(y / 8 * (width / 8) + x / 8) * 7 % WINDOWS],
-        };
-        let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
-        let thumbnail = Thumbnail {
-            width,
-            height,
-            levels: places.map(|(x, y)| grey(shown(x, y))).collect(),
-        };
-        let sketch =
-            ThumbnailOverlay::lay_over(&thumbnail, false, &header).expect("the same shape");
-        let is_chosen = |wall: Range<usize>| {
-            let mut levels = sketch.levels.clone();
-            levels[wall].fill(grey(60.0));
-            let looks: Vec<McuSample> = levels.into_iter().map(look).collect();
-            ThumbnailOverlay::best_match(&thumbnail, &header, &looks, looks.len()).is_some()
-        };
-        let row = to_usize(header.mcus_per_row());
-        assert!(is_chosen(0..0));
-        assert!(is_chosen(60 * row..64 * row), "something in the picture");
-        assert!(!is_chosen(row..8 * row));
-    }
-
-    fn look(level: Level) -> McuSample {
+    fn sample(level: Level) -> McuSample {
         let edge = RowLevel {
             brightness: [level[0]; 2],
             color: [level[1], level[2]],
@@ -1494,5 +1328,201 @@ mod tests {
                 bottom: edge,
             },
         }
+    }
+
+    fn header_of_a_photograph() -> JpegHeader {
+        let image = Camera::COMPACT.picture((1024, 768), TAKEN, 0x5C0E_0000);
+        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
+        let (header, _) = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
+            .expect("memory")
+            .expect("a header");
+        header
+    }
+
+    fn lowest_and_highest_evidence(
+        data: &[f32],
+        thumbnail: &[f32],
+        row_above: &[f32],
+        is_level_known: bool,
+    ) -> (f32, f32) {
+        let edge = |brightness| RowLevel {
+            brightness: [brightness; 2],
+            color: [MID_LEVEL; LEVEL_COMPONENTS - 1],
+        };
+        let mut evidence = Evidence::new(is_level_known, INITIAL_ROW_STEP);
+        let (mut sum, mut lowest, mut highest) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for ((&brightness, &shown), &above) in data.iter().zip(thumbnail).zip(row_above) {
+            let window = Window {
+                level: grey(brightness),
+                top_row: edge(brightness),
+            };
+            let expectation = Expectation {
+                thumbnail: Some(Prediction {
+                    level: grey(shown),
+                    tolerance: TOLERANCE,
+                }),
+                row_above: Some(edge(above)),
+                ..Expectation::default()
+            };
+            sum += evidence.add(window, &expectation);
+            (lowest, highest) = (lowest.min(sum), highest.max(sum));
+        }
+        (lowest, highest)
+    }
+
+    fn highest_evidence(data: &[f32], thumbnail: &[f32], is_level_known: bool) -> f32 {
+        lowest_and_highest_evidence(data, thumbnail, thumbnail, is_level_known).1
+    }
+
+    #[test]
+    fn a_picture_is_evidence_for_its_own_thumbnail_and_not_for_another() {
+        let photograph = picture(7);
+        let thumbnail: Vec<f32> = photograph
+            .iter()
+            .zip(noise(8))
+            .map(|(level, off)| level + 2.0 * off)
+            .collect();
+        for is_level_known in [true, false] {
+            assert!(highest_evidence(&photograph, &thumbnail, is_level_known) > 100.0);
+            let other = highest_evidence(&picture(9), &thumbnail, is_level_known);
+            assert!(other < NEGLIGIBLE, "{is_level_known}: {other}");
+        }
+    }
+
+    #[test]
+    fn detail_finer_than_the_thumbnail_is_no_evidence_against_a_photograph() {
+        let sky = [200.0; WINDOWS / 8];
+        let thumbnail: Vec<f32> = noise(3).take(sky.len()).map(|off| 201.0 + off).collect();
+        for is_level_known in [true, false] {
+            let (lowest, _) =
+                lowest_and_highest_evidence(&sky, &thumbnail, &thumbnail, is_level_known);
+            assert!(lowest > -NEGLIGIBLE, "{is_level_known}: {lowest}");
+        }
+    }
+
+    #[test]
+    fn a_bar_of_one_level_is_no_evidence_against_a_thumbnail_that_shows_it() {
+        let another_picture = picture(7);
+        for level in [0.0, 128.0, 255.0] {
+            let bar = [level; WINDOWS];
+            let thumbnail: Vec<f32> = noise(11)
+                .map(|off| (level - 3.0 * off.abs()).abs())
+                .take(WINDOWS)
+                .collect();
+            for is_level_known in [true, false] {
+                let [own, other] = [&thumbnail, &another_picture].map(|thumbnail| {
+                    lowest_and_highest_evidence(&bar, thumbnail, &bar, is_level_known).0
+                });
+                assert!(own > -1.0, "{level}, {is_level_known}: {own}");
+                assert!(other < -NEGLIGIBLE, "{level}, {is_level_known}: {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_at_black_or_white_is_little_evidence_however_long_it_is() {
+        let header = header_of_a_photograph();
+        let mcu_count = to_usize(header.mcu_count());
+        for level in [1.0, 6.0, 249.0, 254.0] {
+            let thumbnail = Thumbnail {
+                width: 160,
+                height: 120,
+                levels: vec![grey(level); 160 * 120],
+            };
+            let overlay =
+                ThumbnailOverlay::lay_over(&thumbnail, false, &header).expect("the same shape");
+            let predictor = Predictor::without_samples(&header, Some(&overlay));
+            for roughness in [1.0, 3.0, 6.0] {
+                let end: Vec<McuSample> = noise(13)
+                    .take(mcu_count / 2)
+                    .map(|off| sample(grey(level + roughness * off)))
+                    .collect();
+                let evidence = predictor
+                    .match_from_end(&end, mcu_count - end.len())
+                    .expect("a thumbnail")
+                    .evidence;
+                assert!(
+                    evidence < 2.0 * NEGLIGIBLE,
+                    "{level}, {roughness}: {evidence}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn data_that_stays_at_its_first_level_is_no_evidence() {
+        let dark: Vec<f32> = noise(5).take(WINDOWS).map(|off| 2.0 + off.abs()).collect();
+        let sky: Vec<f32> = noise(6).take(WINDOWS).map(|off| 200.0 + off).collect();
+        let returning_to = |level: f32| -> Vec<f32> {
+            noise(4)
+                .take(WINDOWS)
+                .enumerate()
+                .map(|(window, off)| {
+                    if window % 9 == 0 {
+                        level + (128.0 - level) * off.abs()
+                    } else {
+                        level
+                    }
+                })
+                .collect()
+        };
+        for (name, data, thumbnail) in [
+            ("black in a dark picture", vec![0.0; WINDOWS], &dark),
+            (
+                "something that comes back to black",
+                returning_to(0.0),
+                &dark,
+            ),
+            (
+                "something that comes back to white",
+                returning_to(255.0),
+                &vec![253.0; WINDOWS],
+            ),
+            ("a sky in a sky", vec![200.0; WINDOWS], &sky),
+            (
+                "a sky a little brighter than that",
+                vec![204.0; WINDOWS],
+                &sky,
+            ),
+        ] {
+            for is_level_known in [true, false] {
+                let highest = highest_evidence(&data, thumbnail, is_level_known);
+                assert!(highest < NEGLIGIBLE, "{name}, {is_level_known}: {highest}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_that_is_wrong_from_the_start_is_refused_whatever_follows() {
+        let header = header_of_a_photograph();
+        let (width, height) = (160, 120);
+        let objects = picture(12);
+        let sky_over_objects = |x: usize, y: usize| match y.checked_sub(height / 3) {
+            None => 200.0 - to_f32(y) / 4.0,
+            Some(y) => objects[(y / 8 * (width / 8) + x / 8) * 7 % WINDOWS],
+        };
+        let thumbnail = Thumbnail {
+            width,
+            height,
+            levels: (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| grey(sky_over_objects(x, y)))
+                .collect(),
+        };
+        let overlay =
+            ThumbnailOverlay::lay_over(&thumbnail, false, &header).expect("the same shape");
+        let is_matched_with_a_wall_at = |wall: Range<usize>| {
+            let mut levels = overlay.levels.clone();
+            levels[wall].fill(grey(60.0));
+            let samples: Vec<McuSample> = levels.into_iter().map(sample).collect();
+            ThumbnailOverlay::best_match(&thumbnail, &header, &samples, samples.len()).is_some()
+        };
+        let row = to_usize(header.mcus_per_row());
+        assert!(is_matched_with_a_wall_at(0..0));
+        assert!(
+            is_matched_with_a_wall_at(60 * row..64 * row),
+            "something in the picture"
+        );
+        assert!(!is_matched_with_a_wall_at(row..8 * row));
     }
 }

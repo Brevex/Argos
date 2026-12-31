@@ -338,71 +338,82 @@ mod tests {
     use crate::finding::ByteOffset;
     use crate::fixture::images::{Camera, TAKEN};
 
-    fn shot(seed: u64, moved: (usize, usize)) -> Raster {
-        let bytes = Camera::COMPACT.picture_moved((1024, 768), TAKEN, seed, moved);
-        let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
-        let header = JpegHeader::read(src, ByteOffset::new(0), end, &mut Scratch::new());
-        let (header, _) = header.expect("memory").expect("a header");
+    fn shot(moved: (usize, usize)) -> Raster {
+        let image = Camera::COMPACT.picture_moved((1024, 768), TAKEN, 0x5C0E_0000, moved);
+        let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
+        let (header, _) = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
+            .expect("memory")
+            .expect("a header");
         assert_eq!(to_usize(header.mcu_count()), 64 * 96);
-        Raster::decode(&bytes, &header).expect("a picture")
+        Raster::decode(&image, &header).expect("a picture")
     }
 
-    fn joined(first: &Raster, second: &Raster, unit: usize) -> Raster {
-        let at = |pixel: usize| {
-            let (x, y) = (pixel % first.width, pixel / first.width);
-            y / first.mcu_height * first.mcus_per_row + x / first.mcu_width
-        };
-        let levels = first.brightness.iter().zip(&second.brightness).enumerate();
-        let levels =
-            levels.map(|(pixel, (one, other))| if at(pixel) < unit { *one } else { *other });
+    fn joined(first: &Raster, second: &Raster, cut_mcu: usize) -> Raster {
+        let brightness = (0..first.brightness.len())
+            .map(|pixel| {
+                let (x, y) = (pixel % first.width, pixel / first.width);
+                let mcu = y / first.mcu_height * first.mcus_per_row + x / first.mcu_width;
+                let shown = if mcu < cut_mcu { first } else { second };
+                shown.brightness[pixel]
+            })
+            .collect();
         Raster {
-            brightness: levels.collect(),
+            brightness,
             missing_mcus: Vec::new(),
             ..*first
         }
     }
 
-    fn places(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
-        let units = (rows.start * 64..rows.end * 64).step_by(97);
-        units.map(|unit| unit..unit + 512)
+    fn windows_in(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        (rows.start * 64..rows.end * 64)
+            .step_by(97)
+            .map(|mcu| mcu..mcu + 512)
     }
 
     #[test]
     fn a_picture_with_texture_goes_on_as_itself_and_as_no_other_shot() {
-        let own = shot(0x5C0E_0000, (0, 0));
-        for units in places(42..88) {
-            let itself = own.discontinuity(units.clone());
-            assert!(itself < -60.0, "{units:?}: {itself}");
+        let own = shot((0, 0));
+        for mcus in windows_in(42..88) {
+            let discontinuity = own.discontinuity(mcus.clone());
+            assert!(discontinuity < -60.0, "{mcus:?}: {discontinuity}");
         }
         for moved in [(2, 0), (0, 2), (6, 4), (20, 9)] {
-            let other = shot(0x5C0E_0000, moved);
-            for units in places(42..88) {
-                let speaks = joined(&own, &other, units.start).discontinuity(units.clone());
-                assert!(speaks > 60.0, "{moved:?}, {units:?}: {speaks}");
+            let other = shot(moved);
+            for mcus in windows_in(42..88) {
+                let discontinuity = joined(&own, &other, mcus.start).discontinuity(mcus.clone());
+                assert!(discontinuity > 60.0, "{moved:?}, {mcus:?}: {discontinuity}");
             }
         }
     }
 
     #[test]
-    fn a_plain_sky_says_nothing_of_either() {
-        let [own, other] = [(0, 0), (6, 4)].map(|moved| shot(0x5C0E_0000, moved));
-        for units in places(2..37) {
-            for picture in [&own, &joined(&own, &other, units.start)] {
-                let speaks = picture.discontinuity(units.clone());
-                assert!(speaks.abs() < 30.0, "{units:?}: {speaks}");
+    fn a_plain_sky_is_evidence_for_neither() {
+        let [own, other] = [(0, 0), (6, 4)].map(shot);
+        for mcus in windows_in(2..37) {
+            for picture in [&own, &joined(&own, &other, mcus.start)] {
+                let discontinuity = picture.discontinuity(mcus.clone());
+                assert!(discontinuity.abs() < 30.0, "{mcus:?}: {discontinuity}");
             }
         }
     }
 
     #[test]
-    fn lines_that_come_in_threes_do_not_speak_against_a_picture() {
-        let mut drawn = shot(0x5C0E_0000, (0, 0));
-        let lines = drawn.brightness.chunks(drawn.width);
-        let larger = lines.flat_map(|line| [line; 3]).take(768);
-        drawn.brightness = larger.flatten().copied().collect();
-        for units in places(2..88) {
-            let speaks = drawn.discontinuity(units.clone());
-            assert!(speaks < 10.0, "{units:?}: {speaks}");
+    fn lines_that_come_in_threes_are_no_discontinuity() {
+        let own = shot((0, 0));
+        let enlarged = Raster {
+            brightness: own
+                .brightness
+                .chunks(own.width)
+                .flat_map(|line| [line; 3])
+                .take(768)
+                .flatten()
+                .copied()
+                .collect(),
+            ..own
+        };
+        for mcus in windows_in(2..88) {
+            let discontinuity = enlarged.discontinuity(mcus.clone());
+            assert!(discontinuity < 10.0, "{mcus:?}: {discontinuity}");
         }
     }
 }

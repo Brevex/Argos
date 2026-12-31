@@ -1446,24 +1446,24 @@ mod tests {
     fn what_is_no_image_to_its_reader_is_not_whole() {
         let image = photo_jpeg(320, 240, 0x101E_0001);
         let (src, len) = (&mut Cursor::new(&image), image.len() as u64);
-        let (start, taken) = (ByteOffset::new(0), Spans::default());
-        let photograph =
-            Photograph::read(src, start, len, ClusterGrid::default(), &mut Scratch::new());
-        let photograph = photograph.expect("memory").expect("a header");
+        let (start, grid, taken) = (ByteOffset::new(0), ClusterGrid::default(), Spans::default());
+        let photograph = Photograph::read(src, start, len, grid, &mut Scratch::new())
+            .expect("memory")
+            .expect("a header");
         let scratch = &mut Scratch::new();
         let mut decoder = PieceDecoder::new(src, &photograph, &taken, len, scratch);
         let mut is_whole = |pieces: &[(u64, u64)]| {
-            let pieces = pieces.iter();
-            let path = Assembly {
+            let assembly = Assembly {
                 extents: pieces
-                    .map(|&(from, to)| ByteRange::new(ByteOffset::new(from), to - from))
+                    .iter()
+                    .map(|&(start, end)| ByteRange::from(start..end))
                     .collect(),
                 mcus: photograph.header.mcu_count(),
                 is_whole: true,
                 certainty: 40.0,
                 possible_continuations: None,
             };
-            decoder.confirm(path).is_whole
+            decoder.confirm(assembly).is_whole
         };
         let half = len / 2;
         assert!(is_whole(&[(0, half), (half, len)]));
@@ -1477,15 +1477,15 @@ mod tests {
 
     #[test]
     fn evidence_counts_from_the_end_of_the_first_cluster() {
-        let first = 4 * WINDOW_MCUS;
-        let falls = [9.0, 25.0, 12.0, -20.0, -60.0, -90.0];
-        assert!(highest_before_drop(&falls, first).0 <= 0.0);
+        let first_cluster = 4 * WINDOW_MCUS;
+        let only_drops = [9.0, 25.0, 12.0, -20.0, -60.0, -90.0];
+        assert!(highest_before_drop(&only_drops, first_cluster).0 <= 0.0);
         let goes_on = [9.0, 25.0, 12.0, 20.0, 31.0, 18.0];
-        let (most, units) = highest_before_drop(&goes_on, first);
-        assert!((most - 31.0).abs() < 1e-6 && units == 5 * WINDOW_MCUS);
-        let ends = [5.0, 9.0, 16.0, 22.0, 22.0 - MAX_EVIDENCE_DROP - 1.0, 80.0];
-        assert!((highest_before_drop(&ends, first).0 - 22.0).abs() < 1e-6);
-        assert!((highest_before_drop(&[3.0, 8.0], first).0 - 8.0).abs() < 1e-6);
-        assert!(highest_before_drop(&[], first).0 <= 0.0);
+        let (highest, mcus) = highest_before_drop(&goes_on, first_cluster);
+        assert!((highest - 31.0).abs() < 1e-6 && mcus == 5 * WINDOW_MCUS);
+        let drops_and_rises = [5.0, 9.0, 16.0, 22.0, 22.0 - MAX_EVIDENCE_DROP - 1.0, 80.0];
+        assert!((highest_before_drop(&drops_and_rises, first_cluster).0 - 22.0).abs() < 1e-6);
+        assert!((highest_before_drop(&[3.0, 8.0], first_cluster).0 - 8.0).abs() < 1e-6);
+        assert!(highest_before_drop(&[], first_cluster).0 <= 0.0);
     }
 }

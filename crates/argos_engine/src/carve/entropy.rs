@@ -1546,35 +1546,29 @@ mod tests {
     }
 
     fn tables() -> Vec<HuffmanTable> {
-        let mut built = Vec::new();
-        let values: Vec<u8> = (0..=255_u8).collect();
-
-        for length in 1..=MAX_CODE_BITS {
-            let mut counts = [0_u8; MAX_CODE_BITS];
-            let available = 1_usize << length.min(8);
-            counts[length - 1] = u8::try_from(available.min(255)).unwrap_or(255);
-            if let Some(table) = HuffmanTable::build(&counts, &values) {
-                built.push(table);
-            }
-        }
-
-        let spread = [1_u8; MAX_CODE_BITS];
-        if let Some(table) = HuffmanTable::build(&spread, &values) {
-            built.push(table);
-        }
-
-        let mut greedy = [0_u8; MAX_CODE_BITS];
-        greedy[7] = 200;
-        if let Some(table) = HuffmanTable::build(&greedy, &values[..4]) {
-            built.push(table);
-        }
-
-        assert!(built.len() > 4, "the shapes must actually build");
-        built
+        let symbols: Vec<u8> = (0..=255).collect();
+        let codes_of_length = |length: usize, codes: u8| {
+            let mut counts = [0; MAX_CODE_BITS];
+            counts[length - 1] = codes;
+            counts
+        };
+        let tables: Vec<HuffmanTable> = (1..=MAX_CODE_BITS)
+            .map(|length| {
+                let codes = u8::try_from(1 << length.min(8)).unwrap_or(u8::MAX);
+                (codes_of_length(length, codes), symbols.len())
+            })
+            .chain([
+                ([1; MAX_CODE_BITS], symbols.len()),
+                (codes_of_length(8, 200), 4),
+            ])
+            .filter_map(|(counts, len)| HuffmanTable::build(&counts, &symbols[..len]))
+            .collect();
+        assert!(tables.len() > 4, "the shapes must actually build");
+        tables
     }
 
     #[test]
-    fn a_dc_value_is_come_to_with_the_codes_there_are() {
+    fn any_dc_value_is_reached_with_the_codes_there_are() {
         for categories in [
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..],
             &[0, 3, 7],

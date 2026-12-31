@@ -911,31 +911,31 @@ mod tests {
     use crate::fixture::images::photo_jpeg_with_restarts;
 
     #[test]
-    fn the_units_in_front_of_a_restart_marker_count() {
+    fn the_mcus_in_front_of_a_restart_marker_count() {
         for seed in 0x57A2_0001..0x57A2_0007 {
             let image = photo_jpeg_with_restarts(640, 480, seed, 640);
             let (src, end) = (&mut Cursor::new(&image), image.len() as u64);
             let scratch = &mut Scratch::new();
-            let header = JpegHeader::read(src, ByteOffset::new(0), end, scratch);
-            let (header, data) = header.expect("memory").expect("a header");
-            let begins = usize::try_from(data.byte_offset()).expect("in memory");
-            let mut ends = Vec::new();
-            let rest = &mut Cursor::new(&image[begins..]);
+            let (header, data) = JpegHeader::read(src, ByteOffset::new(0), end, scratch)
+                .expect("memory")
+                .expect("a header");
+            let data_start = data.byte_offset();
+            let in_memory = usize::try_from(data_start).expect("in memory");
+            let mut mcu_ends = Vec::new();
             let source = ScanSource {
-                src: rest,
+                src: &mut Cursor::new(&image[in_memory..]),
                 header: &header,
                 limit: end,
                 scratch,
             };
-            let whole = source.follow(data, 0, |unit| {
-                ends.push(data.byte_offset() + unit.next.byte_offset());
+            let whole = source.follow(data, 0, |mcu| {
+                mcu_ends.push(data_start + mcu.next.byte_offset());
                 ControlFlow::Continue(())
             });
             assert!(whole.expect("memory").is_complete());
 
             let block = BLOCK_BYTES as u64;
-            for at in (data.byte_offset().next_multiple_of(block)..end - block).step_by(BLOCK_BYTES)
-            {
+            for at in (data_start.next_multiple_of(block)..end - block).step_by(BLOCK_BYTES) {
                 let mut runs = DecodableRuns::default();
                 let source = ScanSource {
                     src,
@@ -947,11 +947,13 @@ mod tests {
                 let batch = runs.batches.first().expect("a run");
                 let last = batch.runs.last().expect("a run");
                 assert!(last.ends_image, "{seed:x}, {at}");
-                let left = to_f32(to_usize(last.mcus)) - batch.mcus_up_to(last, at);
-                let behind = ends.len() - ends.partition_point(|end| *end <= at);
-                let most = to_f32(2 * MISCOUNTED_MCUS);
-                let off = (left - to_f32(behind)).abs();
-                assert!(off < most, "{seed:x}, {at}: {left} of {behind}");
+                let counted = to_f32(to_usize(last.mcus)) - batch.mcus_up_to(last, at);
+                let remaining = mcu_ends.len() - mcu_ends.partition_point(|end| *end <= at);
+                let miscounted = (counted - to_f32(remaining)).abs();
+                assert!(
+                    miscounted < to_f32(2 * MISCOUNTED_MCUS),
+                    "{seed:x}, {at}: {counted} of {remaining}"
+                );
             }
         }
     }
