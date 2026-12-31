@@ -459,7 +459,7 @@ session: they are places on the medium, and files that are not there.
 
 | Rule | Held by |
 | --- | --- |
-| Nothing writes to the medium | `Source` has no way to write. `argos_device/tests/read_only.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
+| Nothing writes to the medium | `Source` has no way to write. `mod read_only` in `argos_device/tests/device.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | A damaged field, or a sector that does not read, costs only the structure it is in | the reads in `argos_engine/src/fs.rs` return `Option`, and the same tests |
@@ -476,7 +476,7 @@ session: they are places on the medium, and files that are not there.
 | A label hides nothing and decides nothing | a picture is labelled after it was written, and `argos/tests/cli.rs` compares a scan with labels and previews to one without |
 | The same medium gives the same manifest | `argos/tests/cli.rs` compares it whole, on three operating systems |
 | The window recovers nothing by itself | it depends on `argos_ipc` and on nothing else of the project |
-| It gets what a terminal gets | `argos/tests/serve.rs` compares the two manifests |
+| It gets what a terminal gets | `mod serve` in `argos/tests/cli.rs` compares the two manifests |
 | Nothing prints into the protocol | a lint denies printing in `argos` and the libraries, except in `argos/src/console.rs`. There results go to the standard output, and what a job shows while it runs to the standard error, so that a result can be sent to a file |
 | What a medium holds does nothing to the terminal | names, cameras and dates pass through `sanitize` in `argos/src/console.rs`, which takes out control characters and those that turn the order of the letters around |
 | `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
