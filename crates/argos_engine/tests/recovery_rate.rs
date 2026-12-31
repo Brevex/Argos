@@ -1,389 +1,362 @@
-//! How much comes back, and what finding it costs.
-//!
-//! Nothing may be reported that was not planted. That much is absolute: a
-//! search that recovers more by sometimes joining bytes that never were one
-//! file is worse than one that recovers less, because nobody can tell its
-//! results apart. The rates are measured, printed under `--nocapture`, and held
-//! to floors, so that a search that gets worse fails here.
-
+use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use argos_engine::carve::Scratch;
-use argos_engine::carve::blocks::BLOCK_BYTES as BLOCK;
-use argos_engine::carve::compose::compose;
-use argos_engine::finding::{ByteOffset, ByteRange, Finding, Spans};
-use argos_engine::fixture::images::{Camera, SparseDisk, photo_jpeg};
-use argos_engine::fixture::{Collected, Collector};
-use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
+use argos_engine::carve::BLOCK_BYTES as BLOCK;
+use argos_engine::finding::{ByteOffset, ByteRange, Spans};
+use argos_engine::fixture::images::{Camera, SparseDisk, TAKEN, photo_jpeg, without_exif};
+use argos_engine::fixture::{self, Collected};
+use argos_engine::{ScanConfig, ScanConfigBuilder, ScanReport};
 
-const MEMORY: &str = "memory has no bad sectors";
-
-/// One way the files of a disk end up in pieces.
-struct Pattern {
-    name: &'static str,
-    /// One of its photographs.
-    photograph: fn(sample: usize) -> Vec<u8>,
-    /// Pieces that each of them is in.
-    pieces: usize,
-    /// Blocks between two pieces.
-    gap: usize,
-    /// Bytes more behind the first half of the pieces.
-    far: u64,
-    /// Sector that the volume begins at, whose clusters are of [`BLOCK`] bytes.
-    volume: u64,
-    /// The order that the pieces lie in: of each, the photograph and the place
-    /// that it has in that.
-    order: fn(photograph: usize, piece: usize) -> (usize, usize),
-    /// The piece of each photograph that something was written over.
-    lost: Option<usize>,
-    /// Percent of the photographs that have to come back whole, and of the bytes that are
-    /// left of all of them that have to be in something that comes back.
-    floor: usize,
-    shown: u64,
+fn scan_without_deadline<V>(
+    view: &V,
+    len: u64,
+    workers: usize,
+    config: ScanConfigBuilder,
+) -> (Vec<Collected>, ScanReport)
+where
+    V: Read + Seek + Send + Clone,
+{
+    let config = config
+        .workers(NonZeroUsize::new(workers).expect("not zero"))
+        .reassembly_budget(None)
+        .build();
+    fixture::scan(view, len, config.expect("a valid configuration"))
 }
 
-/// Photographs on each disk.
-const SAMPLES: usize = 8;
+const PHOTOGRAPHS: usize = 8;
 
-/// One photograph after the other, from its first piece to its last.
-fn forwards(photograph: usize, piece: usize) -> (usize, usize) {
+const FIRST_SECTOR_SINCE_WINDOWS_VISTA: u64 = 2048;
+const FIRST_SECTOR_UP_TO_WINDOWS_XP: u64 = 63;
+
+const BEYOND_A_SEARCH_BLOCK_BY_BLOCK: u64 = 192 << 20;
+
+const PERCENT_WITH_COLOURS: u64 = 75;
+
+struct Pattern {
+    name: &'static str,
+    photograph: fn(index: usize) -> Vec<u8>,
+    pieces: usize,
+    gap_blocks: usize,
+    gap_in_the_middle: u64,
+    first_sector: u64,
+    order: fn(photograph: usize, piece: usize) -> (usize, usize),
+    overwritten_piece: Option<usize>,
+    min_whole_percent: usize,
+    min_shown_percent: u64,
+}
+
+fn first_to_last(photograph: usize, piece: usize) -> (usize, usize) {
     (photograph, piece)
 }
 
-/// From its last piece to its first.
-fn backwards(photograph: usize, piece: usize) -> (usize, usize) {
+fn last_to_first(photograph: usize, piece: usize) -> (usize, usize) {
     (photograph, usize::MAX - piece)
 }
 
-/// Behind each piece the next one of the photograph before. Without a gap a
-/// break lies in front of the middle of another photograph.
-fn mixed(photograph: usize, piece: usize) -> (usize, usize) {
+fn interleaved(photograph: usize, piece: usize) -> (usize, usize) {
     (photograph + piece, piece)
 }
 
-/// All first pieces, then all second ones.
-fn apart(photograph: usize, piece: usize) -> (usize, usize) {
+fn all_first_pieces_first(photograph: usize, piece: usize) -> (usize, usize) {
     (piece, photograph)
 }
 
-/// The pieces in no order at all.
 fn shuffled(photograph: usize, piece: usize) -> (usize, usize) {
     ((photograph * 5 + piece * 11 + 3) % 13, photograph)
 }
 
-/// When all of them were taken.
-const TAKEN: &str = "2008:07:12 15:30:00";
-
-fn seed(sample: usize) -> u64 {
-    0x51ED_2A11_0000_0001_u64.wrapping_mul(sample as u64 + 1)
+fn seed(index: usize) -> u64 {
+    0x51ED_2A11_0000_0001_u64.wrapping_mul(index as u64 + 1)
 }
 
-/// Photographs of all kinds. Half of them have a thumbnail to go by, as what a
-/// camera writes has, and of the others there is nothing but their rows.
-fn various(sample: usize) -> Vec<u8> {
-    let seed = seed(sample);
-    match sample % 4 {
-        0 => Camera::COMPACT.picture(1600, 1200, TAKEN, seed),
-        1 => without_exif(&Camera::PHONE.picture(1600, 1200, TAKEN, seed)),
-        2 => Camera::PHONE.picture(2048, 1536, TAKEN, seed),
+fn half_with_thumbnail(index: usize) -> Vec<u8> {
+    let seed = seed(index);
+    match index % 4 {
+        0 => Camera::COMPACT.picture((1600, 1200), TAKEN, seed),
+        1 => without_exif(&Camera::PHONE.picture((1600, 1200), TAKEN, seed)),
+        2 => Camera::PHONE.picture((2048, 1536), TAKEN, seed),
         _ => photo_jpeg(2048, 1536, seed),
     }
 }
 
-/// The same from a camera that writes restart markers.
-fn marked(sample: usize) -> Vec<u8> {
-    let seed = seed(sample);
-    match sample % 4 {
-        0 | 1 => Camera::MARKED.picture(1600, 1200, TAKEN, seed),
-        _ => without_exif(&Camera::MARKED.picture(2048, 1536, TAKEN, seed)),
+fn half_with_thumbnail_and_all_with_restart_markers(index: usize) -> Vec<u8> {
+    let seed = seed(index);
+    match index % 4 {
+        0 | 1 => Camera::MARKED.picture((1600, 1200), TAKEN, seed),
+        _ => without_exif(&Camera::MARKED.picture((2048, 1536), TAKEN, seed)),
     }
 }
 
-/// Each scene twice, from a hand that moved a little in between.
-fn twice(sample: usize) -> Vec<u8> {
-    let (seed, moved) = (seed(sample / 2), [(0, 0), (6, 4)][sample % 2]);
-    let camera = [Camera::COMPACT, Camera::PHONE][sample / 2 % 2];
-    camera.picture_moved(1600, 1200, TAKEN, seed, moved)
+fn each_scene_twice(index: usize) -> Vec<u8> {
+    let seed = seed(index / 2);
+    let moved = [(0, 0), (6, 4)][index % 2];
+    let camera = [Camera::COMPACT, Camera::PHONE][index / 2 % 2];
+    camera.picture_moved((1600, 1200), TAKEN, seed, moved)
 }
 
-/// `picture` without the segment that a camera begins it with.
-fn without_exif(picture: &[u8]) -> Vec<u8> {
-    assert_eq!(picture[2..4], [0xFF, 0xE1], "the EXIF comes first");
-    let segment = usize::from(u16::from_be_bytes([picture[4], picture[5]]));
-    [&picture[..2], &picture[4 + segment..]].concat()
-}
-
-/// A photograph and where its pieces were planted.
 struct Planted {
     image: Vec<u8>,
     extents: Vec<ByteRange>,
 }
 
 impl Planted {
-    /// Where in the file the bytes of `extent` lie, when one of its pieces holds
-    /// them.
-    fn place_of(&self, extent: ByteRange) -> Option<usize> {
-        let mut before = 0;
-        self.extents.iter().find_map(|piece| {
-            let within = extent.start.get().checked_sub(piece.start.get());
-            let within = within.filter(|_| extent.end_saturating() <= piece.end_saturating());
-            let place = within.map(|within| before + within);
-            before += piece.len;
-            place.and_then(|place| usize::try_from(place).ok())
-        })
+    fn offset_in_image(&self, extent: ByteRange) -> Option<usize> {
+        let mut piece_offset = 0;
+        for piece in &self.extents {
+            let is_inside =
+                piece.start <= extent.start && extent.end_saturating() <= piece.end_saturating();
+            if is_inside {
+                let offset = piece_offset + extent.start.get() - piece.start.get();
+                return usize::try_from(offset).ok();
+            }
+            piece_offset += piece.len;
+        }
+        None
     }
 
-    /// Whether nothing in what was `found`, whose extents hold these `bytes`, is of another
-    /// file. Nothing between them is left out either, unless it says so.
-    fn holds(&self, found: &Finding, bytes: &[u8]) -> bool {
-        let extents = found.extents.iter();
-        let places: Option<Vec<usize>> = extents.map(|&extent| self.place_of(extent)).collect();
-        places.is_some_and(|places| {
-            let is_run = self.image[places[0]..].starts_with(bytes);
-            is_run || !found.rests.is_empty() && places.is_sorted()
+    fn is_source_of(&self, artifact: &Collected, extents_content: &[u8]) -> bool {
+        let finding = &artifact.finding;
+        let offsets: Option<Vec<usize>> = finding
+            .extents
+            .iter()
+            .map(|extent| self.offset_in_image(*extent))
+            .collect();
+        offsets.is_some_and(|offsets| {
+            let is_unbroken = self.image[offsets[0]..].starts_with(extents_content);
+            let says_where_it_resumes = !finding.resume_points.is_empty();
+            is_unbroken || says_where_it_resumes && offsets.is_sorted()
         })
     }
 }
 
-/// The photographs of `pattern` on a disk.
-fn planted(pattern: &Pattern) -> (SparseDisk, Vec<Planted>) {
-    let mut photographs: Vec<Planted> = (0..SAMPLES)
-        .map(|sample| Planted {
-            image: (pattern.photograph)(sample),
+fn plant(pattern: &Pattern) -> (SparseDisk, Vec<Planted>) {
+    let mut photographs: Vec<Planted> = (0..PHOTOGRAPHS)
+        .map(|index| Planted {
+            image: (pattern.photograph)(index),
             extents: vec![ByteRange::new(ByteOffset::new(0), 0); pattern.pieces],
         })
         .collect();
-    let mut pieces: Vec<(usize, usize)> = (0..SAMPLES)
+    let mut pieces: Vec<(usize, usize)> = (0..PHOTOGRAPHS)
         .flat_map(|photograph| (0..pattern.pieces).map(move |piece| (photograph, piece)))
         .collect();
     pieces.sort_by_key(|&(photograph, piece)| (pattern.order)(photograph, piece));
 
-    let mut placed = Vec::new();
-    let mut at = pattern.volume * 512;
-    for (index, &(which, piece)) in pieces.iter().enumerate() {
+    let mut left = Vec::new();
+    let mut at = pattern.first_sector * 512;
+    for (index, &(photograph, piece)) in pieces.iter().enumerate() {
         if index == pieces.len() / 2 {
-            at += pattern.far;
+            at += pattern.gap_in_the_middle;
         }
-        let photograph = &mut photographs[which];
-        // Not all of one size, so that the count alone does not tell them apart.
-        let each = photograph.image.len() / pattern.pieces / BLOCK - which % 3;
-        let from = piece * each * BLOCK;
+        let Planted { image, extents } = &mut photographs[photograph];
+        let unlike_its_neighbours = photograph % 3;
+        let blocks = image.len() / pattern.pieces / BLOCK - unlike_its_neighbours;
+        let from = piece * blocks * BLOCK;
         let is_last = piece + 1 == pattern.pieces;
-        let to = if is_last {
-            photograph.image.len()
+        let end = if is_last {
+            image.len()
         } else {
-            from + each * BLOCK
+            from + blocks * BLOCK
         };
-        photograph.extents[piece] = ByteRange::new(ByteOffset::new(at), (to - from) as u64);
-        if pattern.lost != Some(piece) {
-            placed.push((at, photograph.image[from..to].to_vec()));
+        extents[piece] = ByteRange::new(ByteOffset::new(at), (end - from) as u64);
+        if pattern.overwritten_piece != Some(piece) {
+            left.push((at, image[from..end].to_vec()));
         }
-        at += ((to - from).next_multiple_of(BLOCK) + pattern.gap * BLOCK) as u64;
+        at += ((end - from).next_multiple_of(BLOCK) + pattern.gap_blocks * BLOCK) as u64;
     }
-    let mut disk = SparseDisk::noisy(at + 64 * BLOCK as u64, 0x5DEE_CE66_D000_0001);
-    for (at, bytes) in placed {
-        disk = disk.with(at, &bytes);
-    }
+    let noise = SparseDisk::noisy(at + 64 * BLOCK as u64);
+    let disk = left
+        .iter()
+        .fold(noise, |disk, (at, piece)| disk.with(*at, piece));
     (disk, photographs)
 }
 
-/// What came of a disk.
-struct Measured {
-    /// Photographs that came back whole.
+struct Recovery {
     whole: usize,
-    /// Photographs that came back up to somewhere.
-    parts: usize,
-    /// Percent of the bytes that are left of the photographs that something shows.
-    shown: u64,
-    /// Artifacts that have bytes of two photographs, or others than those that they say.
+    beginnings: usize,
+    shown_percent: u64,
     wrong: usize,
     took: Duration,
 }
 
-/// Scans the disk of `pattern` as `argos scan` does.
-fn measure(pattern: &Pattern) -> Measured {
-    let (disk, photographs) = planted(pattern);
-    let workers = NonZeroUsize::new(4).expect("not zero");
-    let config = ScanConfig::builder()
-        .workers(workers)
-        .min_long_side(0)
-        // What comes back does not depend on how busy the machine is.
-        .reassembly_budget(None)
-        .build()
-        .expect("a valid configuration");
-    let views = vec![disk.clone(); workers.get()];
-    let medium = Medium::new(views, disk.len()).expect("a medium");
-    let mut sink = Collector::new();
+fn recover(pattern: &Pattern) -> Recovery {
+    let (disk, photographs) = plant(pattern);
     let began = Instant::now();
-    ScanSession::new(config)
-        .start(medium, &mut sink, &Discard)
-        .expect("a scan");
+    let config = ScanConfig::builder().min_long_side(0);
+    let (artifacts, _) = scan_without_deadline(&disk, disk.len, 4, config);
     let took = began.elapsed();
 
-    let mut has_part = [false; SAMPLES];
-    let (mut whole, mut wrong) = (0, 0);
-    let (mut shown, scratch) = (Spans::default(), &mut Scratch::new());
-    for Collected { finding, bytes, .. } in sink.artifacts() {
-        let extents = &finding.extents;
+    let mut has_beginning = [false; PHOTOGRAPHS];
+    let mut whole = 0;
+    let mut wrong = 0;
+    let mut shown = Spans::default();
+    for artifact in &artifacts {
+        let extents = &artifact.finding.extents;
         let read = disk.read_extents(extents);
-        let mut owners = photographs.iter();
-        let owner = owners.position(|photograph| photograph.holds(finding, &read));
-        let is_sound = if finding.rests.is_empty() {
-            read == *bytes
-        } else {
-            let lent = finding.lent.as_ref().map(|lent| &*lent.header);
-            let made = compose(lent, &read, extents, &finding.rests, scratch);
-            made.is_some_and(|made| made.bytes == *bytes)
-        };
-        let Some(owner) = owner.filter(|_| is_sound) else {
+        let is_as_described = artifact
+            .composed_from(&read)
+            .is_some_and(|composed| composed == artifact.bytes);
+        let source = photographs
+            .iter()
+            .position(|photograph| photograph.is_source_of(artifact, &read));
+        let Some(source) = source.filter(|_| is_as_described) else {
             wrong += 1;
             continue;
         };
         shown.extend(extents.iter().copied());
-        if *bytes == photographs[owner].image {
+        let photograph = &photographs[source];
+        if artifact.bytes == photograph.image {
             whole += 1;
-        } else if extents[0].start == photographs[owner].extents[0].start {
-            has_part[owner] = true;
+        } else if extents[0].start == photograph.extents[0].start {
+            has_beginning[source] = true;
         }
     }
-    let pieces = photographs.iter().flat_map(|photograph| {
-        let pieces = photograph.extents.iter().enumerate();
-        pieces.filter(|(piece, _)| pattern.lost != Some(*piece))
-    });
-    let (mut left, mut seen) = (0, 0);
-    for (_, piece) in pieces {
-        left += piece.len;
-        let (mut at, end) = (piece.start.get(), piece.end_saturating().get());
-        while at < end {
-            let from = shown.first_in(at).min(end);
-            at = shown.first_out(from).min(end);
-            seen += at - from;
-        }
-    }
-    Measured {
+    let left = photographs
+        .iter()
+        .flat_map(|photograph| {
+            photograph
+                .extents
+                .iter()
+                .enumerate()
+                .filter(|(piece, _)| pattern.overwritten_piece != Some(*piece))
+        })
+        .map(|(_, piece)| *piece);
+    Recovery {
         whole,
-        parts: has_part.into_iter().filter(|has| *has).count(),
-        shown: seen * 100 / left,
+        beginnings: has_beginning.into_iter().filter(|has| *has).count(),
+        shown_percent: percent_covered(&shown, left),
         wrong,
         took,
     }
 }
 
+fn percent_covered(shown: &Spans, pieces: impl Iterator<Item = ByteRange>) -> u64 {
+    let (mut all, mut covered) = (0, 0);
+    for piece in pieces {
+        all += piece.len;
+        let (mut at, end) = (piece.start.get(), piece.end_saturating().get());
+        while at < end {
+            let from = shown.next_covered(at).min(end);
+            at = shown.next_uncovered(from).min(end);
+            covered += at - from;
+        }
+    }
+    covered * 100 / all
+}
+
+const fn pattern(
+    name: &'static str,
+    pieces: usize,
+    gap_blocks: usize,
+    order: fn(usize, usize) -> (usize, usize),
+) -> Pattern {
+    Pattern {
+        name,
+        photograph: half_with_thumbnail,
+        pieces,
+        gap_blocks,
+        gap_in_the_middle: 0,
+        first_sector: FIRST_SECTOR_SINCE_WINDOWS_VISTA,
+        order,
+        overwritten_piece: None,
+        min_whole_percent: 100,
+        min_shown_percent: 100,
+    }
+}
+
+const PATTERNS: [Pattern; 15] = [
+    pattern("2 pieces, small gap", 2, 1, first_to_last),
+    pattern("2 pieces, large gap", 2, 90, first_to_last),
+    pattern("2 pieces, stored backwards", 2, 9, last_to_first),
+    Pattern {
+        first_sector: FIRST_SECTOR_UP_TO_WINDOWS_XP,
+        ..pattern("2 pieces, volume at sector 63", 2, 0, interleaved)
+    },
+    Pattern {
+        gap_in_the_middle: BEYOND_A_SEARCH_BLOCK_BY_BLOCK,
+        ..pattern("2 pieces, far apart", 2, 9, all_first_pieces_first)
+    },
+    pattern("2 pieces, another behind them", 2, 0, interleaved),
+    pattern("3 pieces", 3, 12, first_to_last),
+    pattern("3 pieces, another behind them", 3, 0, interleaved),
+    Pattern {
+        first_sector: FIRST_SECTOR_UP_TO_WINDOWS_XP,
+        ..pattern("4 pieces, in no order", 4, 5, shuffled)
+    },
+    Pattern {
+        photograph: half_with_thumbnail_and_all_with_restart_markers,
+        ..pattern("4 pieces, restart markers", 4, 0, interleaved)
+    },
+    Pattern {
+        photograph: each_scene_twice,
+        ..pattern("2 pieces, each scene twice", 2, 0, interleaved)
+    },
+    Pattern {
+        photograph: each_scene_twice,
+        ..pattern("3 pieces, each scene twice", 3, 0, interleaved)
+    },
+    Pattern {
+        overwritten_piece: Some(0),
+        min_whole_percent: 0,
+        min_shown_percent: PERCENT_WITH_COLOURS,
+        ..pattern("beginning written over", 3, 0, interleaved)
+    },
+    Pattern {
+        overwritten_piece: Some(1),
+        min_whole_percent: 0,
+        min_shown_percent: 85,
+        ..pattern("middle written over", 3, 0, interleaved)
+    },
+    Pattern {
+        overwritten_piece: Some(2),
+        min_whole_percent: 0,
+        min_shown_percent: 90,
+        ..pattern("end written over", 3, 0, interleaved)
+    },
+];
+
 #[test]
 fn recovery_rates_per_fragmentation_pattern() {
-    let pattern = |name, pieces, gap, order| Pattern {
-        name,
-        photograph: various,
-        pieces,
-        gap,
-        far: 0,
-        volume: 2048,
-        order,
-        lost: None,
-        floor: 100,
-        shown: 100,
-    };
-    let patterns = [
-        pattern("2 pieces, small gap", 2, 1, forwards),
-        pattern("2 pieces, large gap", 2, 90, forwards),
-        pattern("2 pieces, stored backwards", 2, 9, backwards),
-        // Where every volume began up to Windows XP: between two blocks.
-        Pattern {
-            volume: 63,
-            ..pattern("2 pieces, volume at sector 63", 2, 0, mixed)
-        },
-        // Further than any search block by block goes.
-        Pattern {
-            far: 192 << 20,
-            ..pattern("2 pieces, far apart", 2, 9, apart)
-        },
-        pattern("2 pieces, another behind them", 2, 0, mixed),
-        pattern("3 pieces", 3, 12, forwards),
-        pattern("3 pieces, another behind them", 3, 0, mixed),
-        Pattern {
-            volume: 63,
-            ..pattern("4 pieces, in no order", 4, 5, shuffled)
-        },
-        Pattern {
-            photograph: marked,
-            ..pattern("4 pieces, restart markers", 4, 0, mixed)
-        },
-        // Behind a break goes on the other shot of the same scene.
-        Pattern {
-            photograph: twice,
-            ..pattern("2 pieces, each scene twice", 2, 0, mixed)
-        },
-        Pattern {
-            photograph: twice,
-            ..pattern("3 pieces, each scene twice", 3, 0, mixed)
-        },
-        // Two of the eight are without colours, and no camera writes a header for that.
-        Pattern {
-            lost: Some(0),
-            floor: 0,
-            shown: 75,
-            ..pattern("beginning written over", 3, 0, mixed)
-        },
-        Pattern {
-            lost: Some(1),
-            floor: 0,
-            shown: 85,
-            ..pattern("middle written over", 3, 0, mixed)
-        },
-        Pattern {
-            lost: Some(2),
-            floor: 0,
-            shown: 90,
-            ..pattern("end written over", 3, 0, mixed)
-        },
-    ];
-
     println!(
         "{:<30} {:>5} {:>5} {:>5} {:>5} {:>7}",
         "pattern", "back", "shown", "parts", "wrong", "seconds"
     );
-    for pattern in patterns {
-        let Measured {
+    for pattern in PATTERNS {
+        let Recovery {
             whole,
-            parts,
-            shown,
+            beginnings,
+            shown_percent,
             wrong,
             took,
-        } = measure(&pattern);
-        let percent = whole * 100 / SAMPLES;
+        } = recover(&pattern);
+        let whole_percent = whole * 100 / PHOTOGRAPHS;
         println!(
-            "{:<30} {percent:>4}% {shown:>4}% {parts:>5} {wrong:>5} {:>7.1}",
+            "{:<30} {whole_percent:>4}% {shown_percent:>4}% {beginnings:>5} {wrong:>5} {:>7.1}",
             pattern.name,
             took.as_secs_f32(),
         );
-        assert_eq!(wrong, 0, "{}: bytes that never were one file", pattern.name);
-        assert!(
-            percent >= pattern.floor,
-            "{}: {percent}% instead of {}%",
-            pattern.name,
-            pattern.floor
-        );
-        assert!(
-            shown >= pattern.shown,
-            "{}: {shown}% shown instead of {}%",
-            pattern.name,
-            pattern.shown
-        );
-        // The first piece is there and says what it is.
-        if matches!(pattern.lost, Some(1..)) {
-            assert_eq!(parts, SAMPLES, "{}: beginnings", pattern.name);
+        assert_eq!(wrong, 0, "bytes that never were one file");
+        assert!(whole_percent >= pattern.min_whole_percent);
+        assert!(shown_percent >= pattern.min_shown_percent);
+        let has_all_beginnings_and_no_whole = matches!(pattern.overwritten_piece, Some(1..));
+        if has_all_beginnings_and_no_whole {
+            assert_eq!(beginnings, PHOTOGRAPHS);
         }
     }
 }
 
-/// PNGs, which are followed from chunk to chunk within a stretch of the medium.
 mod chunks {
-    use argos_engine::carve::reassemble::{Attempt, Broken, Limits, follow_chunks};
-    use argos_engine::carve::{Scratch, Verdict, png};
-    use argos_engine::fixture::images::{Planted, photo_png, planted};
+    use std::time::{Duration, Instant};
 
-    use super::{BLOCK, ByteOffset, ByteRange, Duration, Instant, MEMORY, Spans, SparseDisk};
+    use argos_engine::carve::png::{self, Attempt, PieceSearch, SearchLimits};
+    use argos_engine::carve::{Scratch, Verdict};
+    use argos_engine::finding::{ByteOffset, ByteRange, Spans};
+    use argos_engine::fixture::NO_BAD_SECTORS;
+    use argos_engine::fixture::images::{
+        Fragmented, SparseDisk, fragmented_on_sparse_disk, photo_png,
+    };
+
+    use super::BLOCK;
 
     const MIB: u64 = 1024 * 1024;
 
@@ -391,82 +364,82 @@ mod chunks {
         photo_png(300, 200, 0x1234_5678_9ABC_DEF0, 8 << 10)
     }
 
-    fn follow(layout: &Planted, claimed: &Spans, limits: Limits) -> Attempt {
-        let (src, end) = (&mut layout.source(), layout.disk.len());
+    fn search(layout: &Fragmented<SparseDisk>, claimed: &Spans, limits: SearchLimits) -> Attempt {
+        let src = &mut layout.disk.clone();
+        let medium_len = layout.disk.len;
+        let start = layout.extents[0].start;
         let scratch = &mut Scratch::new();
-        let header = layout.extents[0].start;
-        let broken: Broken = match png::validate(src, header, end, scratch) {
+        let broken = match png::validate(src, start, medium_len, scratch) {
             Ok(Verdict::Broken(broken)) => broken,
             verdict => panic!("no image in pieces: {verdict:?}"),
         };
-        follow_chunks(src, broken, claimed, end, limits, scratch, &|| false).expect(MEMORY)
+        let search = PieceSearch {
+            src,
+            medium_len,
+            taken: claimed,
+            limits,
+            must_stop: || false,
+            scratch,
+        };
+        search.run(broken).expect(NO_BAD_SECTORS)
+    }
+
+    fn assert_is_found(layout: &Fragmented<SparseDisk>, claimed: &Spans, limits: SearchLimits) {
+        let found = search(layout, claimed, limits).reassembly;
+        assert_eq!(found.expect("the image").extents, layout.extents);
     }
 
     #[test]
     fn a_piece_megabytes_from_its_header_is_found_on_either_side() {
         for starts in [[8 * MIB, 32 * MIB], [40 * MIB, 8 * MIB]] {
-            let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
-            let found = follow(&layout, &Spans::default(), Limits::default());
-            let found = found.reassembly.expect("the image");
-            assert_eq!(found.extents, layout.extents);
-            assert_eq!(layout.planted_bytes(), image());
+            let layout = fragmented_on_sparse_disk(64 * MIB, &image(), &starts, BLOCK);
+            assert_is_found(&layout, &Spans::default(), SearchLimits::default());
+            assert_eq!(layout.disk.read_extents(&layout.extents), image());
         }
     }
 
-    /// An allocator writes on from where it stopped, so the places nearest the
-    /// break are looked at first, wherever on the medium that is.
     #[test]
     fn the_places_nearest_the_break_come_first() {
         let starts = [40 * MIB, 42 * MIB];
-        let layout = planted(64 * MIB, &image(), &starts, BLOCK as u64);
-        let limits = Limits {
+        let layout = fragmented_on_sparse_disk(64 * MIB, &image(), &starts, BLOCK);
+        let limits = SearchLimits {
             max_hypotheses: 1_100,
-            ..Limits::default()
+            ..SearchLimits::default()
         };
-        let found = follow(&layout, &Spans::default(), limits).reassembly;
-        assert_eq!(found.expect("the image").extents, layout.extents);
+        assert_is_found(&layout, &Spans::default(), limits);
     }
 
     #[test]
     fn an_image_whose_rest_is_not_on_the_medium_is_not_found() {
-        let (image, header) = (image(), 8 * MIB);
+        let image = image();
+        let header = 8 * MIB;
         let held = &image[..image.len() / 2];
-        let layout = Planted {
-            disk: SparseDisk::noisy(64 * MIB, 0x5DEE_CE66_D000_0001).with(header, held),
+        let layout = Fragmented {
+            disk: SparseDisk::noisy(64 * MIB).with(header, held),
             extents: vec![ByteRange::new(ByteOffset::new(header), held.len() as u64)],
             image,
         };
-        let found = follow(&layout, &Spans::default(), Limits::default());
+        let found = search(&layout, &Spans::default(), SearchLimits::default());
         assert_eq!(found.reassembly, None);
     }
 
-    /// A disk hands the search one extent for each file already recovered, over
-    /// a million on a terabyte, and it asks about them for every block it
-    /// considers.
     #[test]
     fn what_was_recovered_elsewhere_neither_changes_the_search_nor_slows_it() {
         let starts = [4, 1500].map(|block| (block * BLOCK) as u64);
-        let layout = planted(8 * MIB, &image(), &starts, BLOCK as u64);
-        let elsewhere = |files: u64| -> Spans {
-            (0..files)
+        let layout = fragmented_on_sparse_disk(8 * MIB, &image(), &starts, BLOCK);
+        let fastest_of_three = |files_elsewhere: u64| {
+            let claimed: Spans = (0..files_elsewhere)
                 .map(|index| ByteRange::new(ByteOffset::new(8 * MIB + index * 8192), 4096))
-                .collect()
-        };
-
-        // The fastest of three, because a busy machine slows some of them.
-        let search = |claimed: &Spans| {
+                .collect();
             let runs = [(); 3].map(|()| {
                 let began = Instant::now();
-                let attempt = follow(&layout, claimed, Limits::default());
-                let took = began.elapsed();
-                let found = attempt.reassembly.expect("the image");
-                assert_eq!(found.extents, layout.extents);
-                took
+                assert_is_found(&layout, &claimed, SearchLimits::default());
+                began.elapsed()
             });
             runs.into_iter().min().expect("three runs")
         };
 
-        let [none, some, all] = [0, 100_000, 400_000].map(|files| search(&elsewhere(files)));
+        let [none, some, all] = [0, 100_000, 400_000].map(fastest_of_three);
         let unmeasurable = Duration::from_millis(50);
         assert!(
             all < none * 5 + unmeasurable && all < some * 2 + unmeasurable,
@@ -475,28 +448,23 @@ mod chunks {
     }
 }
 
-/// Recall on images whose answers somebody else published.
-///
-/// Everything above looks for what this project planted. A published corpus,
-/// such as the DFRWS carving challenges of 2006 and 2007 or the `CFReDS` file
-/// carving cases of NIST, was split up by people with no stake in this tool.
-/// They are too large to keep here, so `ARGOS_CORPUS_DIR` names a directory
-/// that holds, for each case, `case.raw` (or `.dd`, `.img`, `.bin`) and
-/// `case.sha256`, the digests of the files in it as `sha256sum` writes them.
-/// Without it there is nothing to measure and the test passes.
 mod published {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::io::Cursor;
-    use std::num::NonZeroUsize;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
+    use argos_engine::ScanConfig;
     use argos_engine::finding::Digest;
-    use argos_engine::fixture::Collector;
     use argos_engine::fixture::images::{Disk, photo_jpeg};
-    use argos_engine::{Discard, Medium, ScanConfig, ScanSession};
 
-    /// The names `sha256sum` wrote, by digest.
-    fn answers(text: &str) -> Result<BTreeMap<String, String>, String> {
+    use super::scan_without_deadline;
+
+    type NamesByDigest = BTreeMap<String, String>;
+
+    fn parse_sha256sum(text: &str) -> Result<NamesByDigest, String> {
+        const BINARY_MODE: char = '*';
+
         let mut names = BTreeMap::new();
         for (index, line) in text.lines().map(str::trim).enumerate() {
             if line.is_empty() || line.starts_with('#') {
@@ -509,36 +477,32 @@ mod published {
                         && digest.bytes().all(|digit| digit.is_ascii_hexdigit())
                 })
                 .ok_or_else(|| format!("line {}: not a digest and a name", index + 1))?;
-            // Before the name of a file read in binary mode stands an asterisk.
-            let name = name.trim_start().trim_start_matches('*');
+            let name = name.trim_start().trim_start_matches(BINARY_MODE);
             names.insert(digest.to_lowercase(), name.to_owned());
         }
         Ok(names)
     }
 
-    /// Scans `image`: how many artifacts came back, and which of `wanted` did
-    /// not, byte for byte.
-    fn scan(image: &[u8], wanted: &BTreeMap<String, String>) -> (usize, Vec<String>) {
-        let workers = NonZeroUsize::new(4).expect("not zero");
-        // Neither a size nor a clock decides what counts; the answers do.
-        let config = ScanConfig::builder()
-            .workers(workers)
-            .min_long_side(0)
-            .reassembly_budget(None)
-            .build()
-            .expect("a valid configuration");
-        let views = vec![Cursor::new(image.to_vec()); workers.get()];
-        let medium = Medium::new(views, image.len() as u64).expect("a medium");
-        let mut sink = Collector::new();
-        ScanSession::new(config)
-            .start(medium, &mut sink, &Discard)
-            .expect("a scan");
-
+    fn count_artifacts_and_name_missed(
+        image: &[u8],
+        wanted: &NamesByDigest,
+    ) -> (usize, Vec<String>) {
+        let config = ScanConfig::builder().min_long_side(0);
+        let (artifacts, _) =
+            scan_without_deadline(&Cursor::new(image), image.len() as u64, 4, config);
         let mut missed = wanted.clone();
-        for artifact in sink.artifacts() {
+        for artifact in &artifacts {
             missed.remove(&artifact.sha256.to_string());
         }
-        (sink.artifacts().len(), missed.into_values().collect())
+        (artifacts.len(), missed.into_values().collect())
+    }
+
+    fn image_beside(list: &Path) -> PathBuf {
+        ["raw", "dd", "img", "bin"]
+            .map(|kind| list.with_extension(kind))
+            .into_iter()
+            .find(|image| image.is_file())
+            .unwrap_or_else(|| panic!("no image beside {}", list.display()))
     }
 
     #[test]
@@ -548,20 +512,18 @@ mod published {
             return;
         };
         let mut cases = 0;
-        for entry in std::fs::read_dir(&directory).expect("the corpus directory") {
+        for entry in fs::read_dir(&directory).expect("the corpus directory") {
             let list = entry.expect("an entry of the corpus directory").path();
             if list.extension().is_none_or(|kind| kind != "sha256") {
                 continue;
             }
-            let image = ["raw", "dd", "img", "bin"]
-                .map(|kind| list.with_extension(kind))
-                .into_iter()
-                .find(|image| image.is_file())
-                .unwrap_or_else(|| panic!("no image beside {}", list.display()));
-            let text = std::fs::read_to_string(&list).expect("a readable list of answers");
-            let wanted = answers(&text).unwrap_or_else(|why| panic!("{}: {why}", list.display()));
+            let image = image_beside(&list);
+            let text = fs::read_to_string(&list).expect("a readable list of answers");
+            let wanted =
+                parse_sha256sum(&text).unwrap_or_else(|why| panic!("{}: {why}", list.display()));
 
-            let (recovered, missed) = scan(&std::fs::read(&image).expect("an image"), &wanted);
+            let content = fs::read(&image).expect("an image");
+            let (recovered, missed) = count_artifacts_and_name_missed(&content, &wanted);
 
             cases += 1;
             println!(
@@ -577,37 +539,848 @@ mod published {
         assert!(cases > 0, "no .sha256 file in {}", directory.display());
     }
 
-    /// What measures the others has to tell a file that came back from one that
-    /// did not.
     #[test]
     fn a_recovery_counts_as_found_and_an_absent_file_as_missed() {
         let photographs = [1, 2].map(|seed| photo_jpeg(320, 240, 0xC0F5_0000_0000_0000 + seed));
-        let digest =
-            |bytes: &[u8]| Digest::new(<sha2::Sha256 as sha2::Digest>::digest(bytes).into());
-        let list = format!(
-            "{}  present.jpg\n{} *absent.jpg\n",
-            digest(&photographs[0]),
-            digest(&photographs[1])
-        );
+        let [present, absent] = [&photographs[0], &photographs[1]]
+            .map(|bytes| Digest::new(<sha2::Sha256 as sha2::Digest>::digest(bytes).into()));
+        let list = format!("{present}  present.jpg\n{absent} *absent.jpg\n");
         let image = Disk::filled(4 << 20)
             .with(1 << 20, &photographs[0])
             .into_bytes();
 
-        let (recovered, missed) = scan(&image, &answers(&list).expect("two answers"));
+        let wanted = parse_sha256sum(&list).expect("two answers");
+        let (recovered, missed) = count_artifacts_and_name_missed(&image, &wanted);
 
         assert_eq!(recovered, 1);
         assert_eq!(missed, ["absent.jpg"]);
     }
 
-    /// A list cut short would flatter the recall.
     #[test]
     fn an_answer_that_cannot_be_read_is_refused() {
         let digest = "0".repeat(64);
         let good = format!("# a comment\n\n{digest}  a name.jpg\n");
-        assert_eq!(answers(&good).expect("one answer")[&digest], "a name.jpg");
+        let names = parse_sha256sum(&good).expect("one answer");
+        assert_eq!(names[&digest], "a name.jpg");
 
         for bad in [digest.as_str(), "nothexdigits  x.jpg"] {
-            answers(bad).unwrap_err();
+            parse_sha256sum(bad).unwrap_err();
+        }
+    }
+}
+
+mod disk_history {
+    use std::fmt::Display;
+    use std::io::Cursor;
+    use std::ops::Range;
+
+    use argos_engine::carve::raster::decode_rgba;
+    use argos_engine::finding::{Confidence, Format, PixelImage};
+    use argos_engine::fixture::Collected;
+    use argos_engine::fixture::images::{Camera, Noise, TAKEN, jpeg_header, mcu_boundaries, noise};
+    use argos_engine::fixture::volumes::{
+        APFS_VOLUME, ApfsContainer, BTRFS_DATA, BTRFS_DATA_AT, BTRFS_FS_TREE, BTRFS_METADATA,
+        BTRFS_METADATA_AT, BtrfsVolume, EXT4_BLOCK, EXT4_BLOCKS_PER_GROUP, EXT4_DATA_AT, EXT4_ROOT,
+        Ext4Volume, FatVolume, FilePlan, NTFS_FIRST_FILE, NTFS_RECORD, NtfsLayout, NtfsRecord,
+        NtfsVolume, SECTOR, mbr,
+    };
+    use argos_engine::{ScanConfig, ScanReport};
+
+    use super::scan_without_deadline;
+
+    const MIB: usize = 1 << 20;
+    const CLUSTER: usize = 4096;
+
+    const PARTITION_AT: usize = MIB;
+    const VOLUME_BYTES: usize = 32 * MIB;
+    const FILE_AREA: Range<usize> = 3 * MIB..VOLUME_BYTES - 2 * MIB;
+
+    const NTFS_TABLE_OF_WINDOWS: usize = 2 * MIB;
+    const NTFS_TABLE_OF_LINUX: usize = 4 * CLUSTER;
+    const EXT4_GROUP: usize = EXT4_BLOCKS_PER_GROUP * EXT4_BLOCK;
+
+    const DECODER_TOLERANCE: i32 = 2;
+    const THUMBNAIL_TOLERANCE: i32 = 6;
+    const MAX_PERCENT_ONE_ROW_OFF: usize = 2;
+
+    fn scan(disk: &[u8]) -> (Vec<Collected>, ScanReport) {
+        let len = disk.len() as u64;
+        scan_without_deadline(&Cursor::new(disk), len, 2, ScanConfig::builder())
+    }
+
+    fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        std::thread::scope(|scope| {
+            let work = &work;
+            let running: Vec<_> = (0..count)
+                .map(|index| scope.spawn(move || work(index)))
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| thread.join().expect("no panic"))
+                .collect()
+        })
+    }
+
+    fn count_true(flags: &[bool]) -> usize {
+        flags.iter().filter(|flag| **flag).count()
+    }
+
+    struct Photo {
+        name: String,
+        bytes: Vec<u8>,
+        pieces: usize,
+        pixels: PixelImage,
+        mcu_boundaries: Vec<usize>,
+        mcus_per_row: u32,
+        mcu_size: (u32, u32),
+    }
+
+    #[derive(Default)]
+    struct ShownMcus {
+        is_own: Vec<bool>,
+        one_row_off: usize,
+        foreign: usize,
+    }
+
+    impl Photo {
+        fn take(index: usize, seed: u64) -> Self {
+            let sizes = [(1024, 768), (1280, 960), (1600, 1200), (2048, 1536)];
+            let camera = if index % 3 == 2 {
+                Camera::PHONE
+            } else {
+                Camera::COMPACT
+            };
+            let taken = format!("2008:07:{:02} 15:42:07", 1 + index % 28);
+            let seed = (seed + index as u64).wrapping_mul(0x51ED_2A11_0000_0001);
+            let bytes = camera.picture(sizes[index % sizes.len()], &taken, seed);
+            let (header, _) = jpeg_header(&bytes);
+            Self {
+                name: format!("IMG_{:04}.JPG", 100 + index),
+                pieces: if index % 5 == 1 { 2 } else { 1 },
+                pixels: decode_rgba(Format::Jpeg, &bytes).expect("a picture"),
+                mcu_boundaries: mcu_boundaries(&bytes),
+                mcus_per_row: header.mcus_per_row(),
+                mcu_size: header.mcu_size(),
+                bytes,
+            }
+        }
+
+        fn mcu_count(&self) -> usize {
+            self.mcu_boundaries.len() - 1
+        }
+
+        fn piece_bytes(&self) -> usize {
+            (self.bytes.len() / self.pieces).next_multiple_of(CLUSTER)
+        }
+
+        fn intact_mcus(&self, volume: &[u8], parts: &[(usize, usize)]) -> Vec<bool> {
+            let mut is_sector_intact = Vec::new();
+            let mut content = self.bytes.as_slice();
+            for &(at, len) in parts {
+                let (part, rest) = content.split_at(len);
+                let sectors = part
+                    .chunks(SECTOR)
+                    .zip(volume[at..][..len].chunks(SECTOR))
+                    .map(|(was, is)| was == is);
+                is_sector_intact.extend(sectors);
+                content = rest;
+            }
+            self.mcu_boundaries
+                .windows(2)
+                .map(|boundaries| {
+                    let last_byte_of_previous_mcu = boundaries[0] - 1;
+                    let first_sector = last_byte_of_previous_mcu / SECTOR;
+                    let sectors = first_sector..boundaries[1].div_ceil(SECTOR);
+                    is_sector_intact[sectors].iter().all(|is| *is)
+                })
+                .collect()
+        }
+
+        fn compare(&self, artifact: &Collected) -> Option<ShownMcus> {
+            let finding = &artifact.finding;
+            let picture = decode_rgba(finding.format, &artifact.bytes)?;
+            let size = |picture: &PixelImage| (picture.width(), picture.height());
+            if size(&picture) != size(&self.pixels) {
+                return None;
+            }
+            let is_placed_by_thumbnail = finding.confidence == Confidence::Rebuilt;
+            let tolerance = if is_placed_by_thumbnail {
+                DECODER_TOLERANCE + THUMBNAIL_TOLERANCE
+            } else {
+                DECODER_TOLERANCE
+            };
+            let count = u32::try_from(self.mcu_count()).expect("a small picture");
+            let mut shown = ShownMcus::default();
+            for mcu in 0..count {
+                let matches_own = |own: u32| self.is_shown(own, &picture, mcu, tolerance);
+                let is_own = matches_own(mcu);
+                shown.is_own.push(is_own);
+                if is_own || self.is_of_one_color(&picture, mcu) {
+                    continue;
+                }
+                let (above, below) = (mcu.checked_sub(self.mcus_per_row), mcu + self.mcus_per_row);
+                let mut rows_beside = above.into_iter().chain((below < count).then_some(below));
+                if is_placed_by_thumbnail && rows_beside.any(matches_own) {
+                    shown.one_row_off += 1;
+                } else {
+                    shown.foreign += 1;
+                }
+            }
+            Some(shown)
+        }
+
+        fn is_shown(&self, own: u32, picture: &PixelImage, mcu: u32, tolerance: i32) -> bool {
+            const MAX_SPREAD_BY_ROUNDING: i32 = 6;
+
+            (0..4).all(|channel| {
+                let level = |of: &PixelImage, at: usize| i32::from(of.rgba()[at + channel]);
+                let levels = || {
+                    self.pixel_offsets(own)
+                        .zip(self.pixel_offsets(mcu))
+                        .map(|(own, at)| (level(&self.pixels, own), level(picture, at)))
+                };
+                let is_unclipped = |level: i32| (1..255).contains(&level);
+                let errors = levels()
+                    .filter(|(was, is)| is_unclipped(*was) && is_unclipped(*is))
+                    .map(|(was, is)| is - was);
+                let extremes = errors.clone().max().zip(errors.min());
+                extremes.is_none_or(|(most, least)| most - least <= MAX_SPREAD_BY_ROUNDING)
+                    && levels().all(|(was, is)| (is - was).abs() <= tolerance)
+            })
+        }
+
+        fn is_of_one_color(&self, picture: &PixelImage, mcu: u32) -> bool {
+            let mut pixels = self
+                .pixel_offsets(mcu)
+                .map(|at| &picture.rgba()[at..at + 4]);
+            let first = pixels.next().expect("an MCU has pixels");
+            pixels.all(|pixel| {
+                pixel
+                    .iter()
+                    .zip(first)
+                    .all(|(level, first)| i32::from(level.abs_diff(*first)) <= DECODER_TOLERANCE)
+            })
+        }
+
+        fn pixel_offsets(&self, mcu: u32) -> impl Iterator<Item = usize> + Clone + use<> {
+            const EDGE_BLENDED_WITH_NEXT_MCU: u32 = 2;
+
+            let (columns, rows) = self.mcu_size;
+            let width = self.pixels.width();
+            let left = mcu % self.mcus_per_row * columns;
+            let top = mcu / self.mcus_per_row * rows;
+            let inner = |edge, size| {
+                edge + EDGE_BLENDED_WITH_NEXT_MCU..edge + size - EDGE_BLENDED_WITH_NEXT_MCU
+            };
+            inner(top, rows).flat_map(move |row| {
+                inner(left, columns).map(move |column| (row * width + column) as usize * 4)
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FileSystem {
+        Ntfs,
+        NtfsOfLinux,
+        Ext4,
+        Fat32,
+        ExFat,
+        Btrfs,
+        Apfs,
+    }
+
+    impl FileSystem {
+        fn volume_with(self, files: &[FilePlan], older_files: usize) -> Vec<u8> {
+            match self {
+                Self::Ntfs => ntfs_volume(NTFS_TABLE_OF_WINDOWS, files, older_files),
+                Self::NtfsOfLinux => ntfs_volume(NTFS_TABLE_OF_LINUX, files, older_files),
+                Self::Ext4 => ext4_volume(files),
+                Self::Btrfs => btrfs_volume(files, older_files),
+                Self::Apfs => apfs_volume(files),
+                Self::Fat32 | Self::ExFat => panic!("only the first life of a card is here"),
+            }
+        }
+
+        fn volume_with_album(self, album: &[Photo]) -> (Vec<u8>, Vec<FilePlan>) {
+            match self {
+                Self::Fat32 => card_with_album(FatVolume::fat32(VOLUME_BYTES, CLUSTER), album),
+                Self::ExFat => card_with_album(FatVolume::exfat(VOLUME_BYTES, CLUSTER), album),
+                _ => {
+                    let (photos, others) = plan_album(album);
+                    let files = [others, photos.clone()].concat();
+                    (self.volume_with(&files, 64), photos)
+                }
+            }
+        }
+
+        fn parts_blanked_by_format(self) -> Vec<(usize, usize)> {
+            match self {
+                Self::Ntfs | Self::NtfsOfLinux => vec![(0, 8 * 1024)],
+                Self::Ext4 => (0..VOLUME_BYTES)
+                    .step_by(EXT4_GROUP)
+                    .map(|group| (group, EXT4_DATA_AT))
+                    .chain([(VOLUME_BYTES - 64 * 1024, 64 * 1024)])
+                    .collect(),
+                Self::Btrfs => vec![(0, 2 * MIB), (VOLUME_BYTES - 2 * MIB, 2 * MIB)],
+                Self::Fat32 | Self::ExFat | Self::Apfs => Vec::new(),
+            }
+        }
+
+        fn quick_format(self, volume: &mut [u8], files: &[FilePlan]) {
+            let formatted = self.volume_with(files, 0);
+            for (old, new) in volume.chunks_mut(CLUSTER).zip(formatted.chunks(CLUSTER)) {
+                if new.iter().any(|byte| *byte != 0) {
+                    old.copy_from_slice(new);
+                }
+            }
+            let parts = files.iter().flat_map(|file| file.parts.iter().copied());
+            for (at, len) in self.parts_blanked_by_format().into_iter().chain(parts) {
+                volume[at..at + len].copy_from_slice(&formatted[at..at + len]);
+            }
+        }
+    }
+
+    fn ntfs_volume(table_at: usize, files: &[FilePlan], older_files: usize) -> Vec<u8> {
+        let system_files = usize::try_from(NTFS_FIRST_FILE).expect("a small number");
+        let records = system_files + older_files + files.len();
+        let clusters = (records * NTFS_RECORD).div_ceil(CLUSTER) as u64;
+        let layout = NtfsLayout {
+            table: vec![((table_at / CLUSTER) as u64, clusters)],
+            ..NtfsLayout::default()
+        };
+        let mut volume = NtfsVolume::with_layout(VOLUME_BYTES, layout);
+        for number in 0..older_files {
+            let record = NtfsRecord::live(&format!("note-{number}.txt"));
+            volume.add(record.attribute(0x80, b"a few words"));
+        }
+        for file in files {
+            volume.add_file(NtfsRecord::live(&file.name), file);
+        }
+        volume.into_bytes()
+    }
+
+    fn ext4_volume(files: &[FilePlan]) -> Vec<u8> {
+        let mut volume = Ext4Volume::new(VOLUME_BYTES);
+        let folder = volume.folder(EXT4_ROOT, "Pictures");
+        for file in files {
+            volume.add(folder, file);
+        }
+        volume.into_bytes()
+    }
+
+    fn btrfs_volume(files: &[FilePlan], older_files: usize) -> Vec<u8> {
+        const METADATA_BYTES: usize = 3 * MIB / 4;
+        const METADATA_BEHIND_WHAT_A_FORMAT_BLANKS: usize = FILE_AREA.start - METADATA_BYTES;
+
+        let fsid_of_this_format = [u8::from(older_files > 0); 16];
+        let mut volume = BtrfsVolume::new(VOLUME_BYTES).with_fsid(fsid_of_this_format);
+        volume.remove_chunk(BTRFS_METADATA_AT);
+        volume.remove_chunk(BTRFS_DATA_AT);
+        volume.add_chunk(
+            BTRFS_METADATA,
+            METADATA_BEHIND_WHAT_A_FORMAT_BLANKS,
+            METADATA_BYTES,
+        );
+        volume.add_chunk(BTRFS_DATA, FILE_AREA.start, VOLUME_BYTES - FILE_AREA.start);
+        let mut held: Vec<_> = (0..older_files)
+            .map(|number| volume.add_inline(&format!("note-{number}.txt"), b"a few words"))
+            .collect();
+        held.extend(files.iter().map(|file| volume.add(file)));
+        let held: Vec<_> = held.iter().collect();
+        volume.write(BTRFS_FS_TREE, &held.chunks(8).collect::<Vec<_>>());
+        volume.commit();
+        volume.into_bytes()
+    }
+
+    fn apfs_volume(files: &[FilePlan]) -> Vec<u8> {
+        let mut container = ApfsContainer::new(VOLUME_BYTES);
+        let held: Vec<_> = files.iter().map(|file| container.add(file)).collect();
+        let held: Vec<_> = held.iter().collect();
+        container.write(APFS_VOLUME, &held.chunks(8).collect::<Vec<_>>());
+        container.commit();
+        container.into_bytes()
+    }
+
+    fn plan_album(album: &[Photo]) -> (Vec<FilePlan>, Vec<FilePlan>) {
+        let mut free = FILE_AREA.start;
+        let mut allocate = |len: usize| {
+            let len = len.next_multiple_of(CLUSTER);
+            if free / EXT4_GROUP != (free + len) / EXT4_GROUP {
+                free = free.next_multiple_of(EXT4_GROUP) + EXT4_DATA_AT;
+            }
+            free += len;
+            free - len
+        };
+        let (mut photos, mut others) = (Vec::new(), Vec::new());
+        for (index, photo) in album.iter().enumerate() {
+            let mut parts = Vec::new();
+            for part in photo.bytes.chunks(photo.piece_bytes()) {
+                parts.push((allocate(part.len()), part.len()));
+                let len = (1 + 7 * index % 40) * CLUSTER;
+                let name = format!("other-{index}-{}.dat", parts.len());
+                let content = noise(others.len() as u64 + 1, len);
+                others.push(FilePlan::new(&name, allocate(len), len).with_content(content));
+            }
+            let plan = FilePlan::fragmented(&photo.name, &parts);
+            photos.push(plan.with_content(photo.bytes.clone()));
+        }
+        (photos, others)
+    }
+
+    fn card_with_album(mut volume: FatVolume, album: &[Photo]) -> (Vec<u8>, Vec<FilePlan>) {
+        const ROOT: usize = FatVolume::ROOT;
+
+        volume.write(ROOT, "FIRST.DAT", &noise(1, FILE_AREA.start));
+        let folder = volume.folder(ROOT, "DCIM", 2);
+        let mut plans = Vec::new();
+        for (index, photo) in album.iter().enumerate() {
+            let holes: Vec<_> = (1..photo.pieces)
+                .map(|hole| {
+                    let seed = (index * 8 + hole) as u64;
+                    let gone = volume.write(ROOT, "GONE.DAT", &noise(seed, photo.piece_bytes()));
+                    volume.write(ROOT, "KEPT.DAT", &noise(seed + 1, 9 * CLUSTER));
+                    gone
+                })
+                .collect();
+            for hole in &holes {
+                volume.delete(hole);
+            }
+            plans.push(volume.write(folder, &photo.name, &photo.bytes).plan);
+        }
+        (volume.into_bytes(), plans)
+    }
+
+    fn files_written_since(percent: usize, run: usize, photos: &[Photo]) -> Vec<FilePlan> {
+        let mut free_runs = shuffled_free_runs(percent, run);
+        let mut photos = photos.iter();
+        let mut files = Vec::new();
+        while !free_runs.is_empty() {
+            let index = files.len();
+            let photo = (index % 4 == 0).then(|| photos.next()).flatten();
+            let (name, content) = match (index % 4, photo) {
+                (0, Some(photo)) => (format!("NEW_{index:04}.JPG"), photo.bytes.clone()),
+                (1, _) => (
+                    format!("new-{index}.txt"),
+                    b"All work and no play. ".repeat(8 * run / 22),
+                ),
+                (2, _) => (format!("new-{index}.bin"), vec![0; 8 * run]),
+                _ => (format!("new-{index}.zip"), noise(index as u64 + 1, 8 * run)),
+            };
+            let kept = free_runs.len().saturating_sub(content.len().div_ceil(run));
+            let parts: Vec<_> = free_runs
+                .split_off(kept)
+                .into_iter()
+                .zip(content.chunks(run))
+                .map(|(at, part)| (at, part.len()))
+                .collect();
+            let len = parts.iter().map(|(_, len)| len).sum();
+            files.push(FilePlan::fragmented(&name, &parts).with_content(content[..len].to_vec()));
+        }
+        files
+    }
+
+    fn shuffled_free_runs(percent: usize, run: usize) -> Vec<usize> {
+        let mut random = Noise::new((percent * run) as u64 + 1);
+        let mut runs: Vec<usize> = (FILE_AREA.start..FILE_AREA.end - run)
+            .step_by(run)
+            .filter(|at| at % EXT4_GROUP >= EXT4_DATA_AT)
+            .collect();
+        for index in (1..runs.len()).rev() {
+            runs.swap(index, random.below(index + 1));
+        }
+        runs.truncate(percent * VOLUME_BYTES / 100 / run);
+        runs
+    }
+
+    struct History {
+        first: FileSystem,
+        second: FileSystem,
+        percent_written_since: usize,
+        run_written_since: usize,
+        min_whole: usize,
+        min_named: usize,
+        min_percent_back: usize,
+    }
+
+    struct UsedDisk {
+        bytes: Vec<u8>,
+        album_files: Vec<FilePlan>,
+        files_of_today: Vec<FilePlan>,
+    }
+
+    impl History {
+        fn name(&self) -> String {
+            let (percent, kib) = (self.percent_written_since, self.run_written_since / 1024);
+            format!(
+                "{:?}, {:?}, {percent}% in {kib} KiB",
+                self.first, self.second
+            )
+        }
+
+        fn disk(&self, album: &[Photo], others: &[Photo]) -> UsedDisk {
+            let sectors = |bytes: usize| u32::try_from(bytes / SECTOR).expect("a small disk");
+            let partition = (sectors(PARTITION_AT), sectors(VOLUME_BYTES), 7);
+            let (volume, album_files) = self.first.volume_with_album(album);
+            let files_of_today =
+                files_written_since(self.percent_written_since, self.run_written_since, others);
+            let mut bytes = vec![0; PARTITION_AT + VOLUME_BYTES];
+            bytes[..SECTOR].copy_from_slice(&mbr(&[partition]));
+            bytes[PARTITION_AT..].copy_from_slice(&volume);
+            self.second
+                .quick_format(&mut bytes[PARTITION_AT..], &files_of_today);
+            UsedDisk {
+                bytes,
+                album_files,
+                files_of_today,
+            }
+        }
+    }
+
+    fn holds(file: &FilePlan, at: usize) -> bool {
+        file.parts
+            .iter()
+            .any(|&(start, len)| (start..start + len).contains(&at))
+    }
+
+    fn offset_in_volume(artifact: &Collected) -> usize {
+        let at = artifact.finding.start().get();
+        usize::try_from(at).expect("a small disk") - PARTITION_AT
+    }
+
+    impl UsedDisk {
+        fn is_in_a_file_of_today(&self, artifact: &Collected) -> bool {
+            let at = offset_in_volume(artifact);
+            self.files_of_today.iter().any(|file| holds(file, at))
+        }
+
+        fn count_files_of_today_called_lost(
+            &self,
+            artifacts: &[Collected],
+            report: &ScanReport,
+        ) -> usize {
+            let is_put_together_by_its_volume = |artifact: &Collected| {
+                self.files_of_today
+                    .iter()
+                    .any(|file| file.parts.len() > 1 && artifact.bytes == file.content)
+            };
+            let recovered = artifacts
+                .iter()
+                .filter(|artifact| !is_put_together_by_its_volume(artifact))
+                .filter_map(|artifact| artifact.finding.name.as_deref());
+            let lost = report.lost_files.iter().map(|file| &*file.name);
+            recovered
+                .chain(lost)
+                .filter(|name| self.files_of_today.iter().any(|file| file.name == *name))
+                .count()
+        }
+
+        fn count_misnamed(&self, artifacts: &[Collected]) -> usize {
+            let is_misnamed = |artifact: &&Collected| {
+                let mut files = self.album_files.iter().chain(&self.files_of_today);
+                artifact.finding.name.as_deref().is_some_and(|name| {
+                    !files.any(|file| file.name == name && holds(file, offset_in_volume(artifact)))
+                })
+            };
+            artifacts.iter().filter(is_misnamed).count()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Outcome {
+        whole_left: usize,
+        whole_back: usize,
+        named: usize,
+        mcus_left: usize,
+        mcus_back: usize,
+        mcus_one_row_off: usize,
+        mcus_foreign: usize,
+        called_lost: usize,
+        misnamed: usize,
+    }
+
+    impl Outcome {
+        fn of(history: &History, album: &[Photo], others: &[Photo]) -> Self {
+            let disk = history.disk(album, others);
+            let (artifacts, report) = scan(&disk.bytes);
+            let mut outcome = Self {
+                called_lost: disk.count_files_of_today_called_lost(&artifacts, &report),
+                misnamed: disk.count_misnamed(&artifacts),
+                ..Self::default()
+            };
+            for file in &disk.files_of_today {
+                let photo = others
+                    .iter()
+                    .find(|photo| photo.bytes.starts_with(&file.content));
+                if let Some(photo) = photo {
+                    let in_file = |artifact: &&Collected| holds(file, offset_in_volume(artifact));
+                    outcome.compare(photo, artifacts.iter().filter(in_file));
+                }
+            }
+            for (photo, file) in album.iter().zip(&disk.album_files) {
+                let mut of_photo = artifacts.iter().filter(|artifact| {
+                    holds(file, offset_in_volume(artifact)) && !disk.is_in_a_file_of_today(artifact)
+                });
+                let is_back = outcome.compare(photo, of_photo.clone());
+                let is_left = photo.intact_mcus(&disk.bytes[PARTITION_AT..], &file.parts);
+                outcome.whole_left += usize::from(is_left.iter().all(|is_left| *is_left));
+                outcome.mcus_left += count_true(&is_left);
+                outcome.mcus_back += count_true(&is_back);
+                let whole = of_photo.rfind(|artifact| artifact.bytes == photo.bytes);
+                if let Some(artifact) = whole {
+                    let finding = &artifact.finding;
+                    let is_named = finding.name.as_deref() == Some(photo.name.as_str());
+                    let times = &finding.timestamps;
+                    let is_dated = times.created.is_some() || times.modified.is_some();
+                    outcome.whole_back += 1;
+                    outcome.named += usize::from(is_named && is_dated);
+                }
+            }
+            outcome
+        }
+
+        fn compare<'a>(
+            &mut self,
+            photo: &Photo,
+            artifacts: impl Iterator<Item = &'a Collected>,
+        ) -> Vec<bool> {
+            let mut is_back = vec![false; photo.mcu_count()];
+            for shown in artifacts.filter_map(|artifact| photo.compare(artifact)) {
+                self.mcus_one_row_off += shown.one_row_off;
+                self.mcus_foreign += shown.foreign;
+                for (is_back, is_own) in is_back.iter_mut().zip(shown.is_own) {
+                    *is_back |= is_own;
+                }
+            }
+            is_back
+        }
+
+        fn percent_back(&self) -> usize {
+            self.mcus_back * 100 / self.mcus_left.max(1)
+        }
+
+        fn columns(&self, album_mcus: usize) -> [usize; 9] {
+            [
+                self.whole_left,
+                self.whole_back,
+                self.named,
+                self.mcus_left * 100 / album_mcus,
+                self.percent_back(),
+                self.mcus_one_row_off,
+                self.mcus_foreign,
+                self.called_lost,
+                self.misnamed,
+            ]
+        }
+    }
+
+    fn print_row(name: &str, cells: [impl Display; 9]) {
+        let cells = cells.map(|cell| format!("{cell:>9}")).concat();
+        println!("{name:<30}{cells}");
+    }
+
+    struct Overwrite {
+        name: &'static str,
+        photo_shift: usize,
+        content: fn(offset_in_photo: usize, len: usize, another: &[u8]) -> Vec<u8>,
+        reaches_the_next: bool,
+    }
+
+    fn zeros(_: usize, len: usize, _: &[u8]) -> Vec<u8> {
+        vec![0; len]
+    }
+
+    fn random(offset_in_photo: usize, len: usize, _: &[u8]) -> Vec<u8> {
+        noise(offset_in_photo as u64, len)
+    }
+
+    fn another_below_its_sky(offset_in_photo: usize, len: usize, another: &[u8]) -> Vec<u8> {
+        another[another.len() / 2 + offset_in_photo % CLUSTER..]
+            .iter()
+            .cycle()
+            .take(len)
+            .copied()
+            .collect()
+    }
+
+    impl Overwrite {
+        fn photos_per_overwrite(&self) -> usize {
+            if self.reaches_the_next { 2 } else { 1 }
+        }
+
+        fn disk(&self, album: &[Photo], others: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+            let mut random = Noise::new(0x51ED_0AB6);
+            let mut disk = noise(7, MIB);
+            let mut starts = Vec::new();
+            for photo in album {
+                disk.resize(disk.len().next_multiple_of(CLUSTER) + self.photo_shift, 0);
+                starts.push(disk.len());
+                disk.extend(&photo.bytes);
+            }
+            disk.extend(noise(8, MIB));
+            let data_clusters = |index: usize| {
+                let start = starts[index];
+                let photo = &album[index];
+                let data_at = start + photo.mcu_boundaries[0];
+                data_at.div_ceil(CLUSTER)..(start + photo.bytes.len()) / CLUSTER
+            };
+            for index in (0..album.len()).step_by(self.photos_per_overwrite()) {
+                let clusters = data_clusters(index);
+                let inner = clusters.start + 2..clusters.end - 4;
+                let len = 16 + random.below(inner.len() * 2 / 3 - 16);
+                let from = inner.start + random.below(inner.len() - len);
+                let to = if self.reaches_the_next {
+                    let next = data_clusters(index + 1);
+                    next.start + 1 + random.below(next.len() / 2)
+                } else {
+                    from + len
+                };
+                let at = from * CLUSTER;
+                let overwritten = &mut disk[from * CLUSTER..to * CLUSTER];
+                let content = (self.content)(at - starts[index], overwritten.len(), &others[index]);
+                overwritten.copy_from_slice(&content);
+            }
+            (disk, starts)
+        }
+
+        fn percent_back_and_foreign_mcus(
+            &self,
+            album: &[Photo],
+            others: &[Vec<u8>],
+        ) -> (usize, usize) {
+            let (disk, starts) = self.disk(album, others);
+            let (artifacts, _) = scan(&disk);
+            let (mut mcus_left, mut mcus_back, mut mcus_foreign) = (0, 0, 0);
+            let photos = album.iter().zip(starts);
+            for (photo, start) in photos.step_by(self.photos_per_overwrite()) {
+                let shown = artifacts
+                    .iter()
+                    .filter(|artifact| artifact.finding.start().get() == start as u64)
+                    .find_map(|artifact| photo.compare(artifact))
+                    .unwrap_or_default();
+                let is_left = photo.intact_mcus(&disk, &[(start, photo.bytes.len())]);
+                mcus_left += count_true(&is_left);
+                mcus_back += count_true(&shown.is_own);
+                mcus_foreign += shown.foreign + shown.one_row_off;
+            }
+            (mcus_back * 100 / mcus_left, mcus_foreign)
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_pictures_that_something_was_written_into() {
+        const PICTURES: usize = 24;
+        const MIN_PERCENT_BACK: usize = 98;
+
+        let overwrite = |name, photo_shift, content, reaches_the_next| Overwrite {
+            name,
+            photo_shift,
+            content,
+            reaches_the_next,
+        };
+        let another = another_below_its_sky;
+        let overwrites = [
+            overwrite("nothing", 0, zeros, false),
+            overwrite("noise", 0, random, false),
+            overwrite("another picture", 0, another, false),
+            overwrite("the same on other clusters", 3584, another, false),
+            overwrite("noise, up into the next", 0, random, true),
+            overwrite("a picture, up into the next", 0, another, true),
+        ];
+        let album = in_parallel(PICTURES, |index| Photo::take(index, 101));
+        let others = in_parallel(PICTURES, |index| {
+            Camera::COMPACT.picture((2048, 1536), TAKEN, 0x0E_0001 + index as u64)
+        });
+        let outcomes = in_parallel(overwrites.len(), |index| {
+            overwrites[index].percent_back_and_foreign_mcus(&album, &others)
+        });
+        for (overwrite, (percent_back, foreign)) in overwrites.iter().zip(&outcomes) {
+            println!(
+                "{:<28} {percent_back:>4}% back, {foreign} foreign",
+                overwrite.name
+            );
+        }
+        for (overwrite, (percent_back, foreign)) in overwrites.iter().zip(outcomes) {
+            assert_eq!(foreign, 0, "{}", overwrite.name);
+            assert!(
+                percent_back >= MIN_PERCENT_BACK,
+                "{}: {percent_back}%",
+                overwrite.name
+            );
+        }
+    }
+
+    const fn history(
+        first: FileSystem,
+        second: FileSystem,
+        (percent_written_since, run_written_since): (usize, usize),
+        [min_whole, min_named, min_percent_back]: [usize; 3],
+    ) -> History {
+        History {
+            first,
+            second,
+            percent_written_since,
+            run_written_since,
+            min_whole,
+            min_named,
+            min_percent_back,
+        }
+    }
+
+    const HISTORIES: [History; 18] = {
+        use FileSystem::{Apfs, Btrfs, ExFat, Ext4, Fat32, Ntfs, NtfsOfLinux};
+
+        const NOTHING: (usize, usize) = (0, MIB);
+        [
+            history(Ntfs, Ntfs, NOTHING, [16, 16, 100]),
+            history(Ntfs, Ext4, NOTHING, [16, 16, 100]),
+            history(Ntfs, Btrfs, NOTHING, [16, 16, 100]),
+            history(NtfsOfLinux, Ext4, NOTHING, [16, 16, 100]),
+            history(Ext4, Ntfs, NOTHING, [16, 16, 100]),
+            history(Ext4, Ext4, NOTHING, [16, 0, 100]),
+            history(Btrfs, Ext4, NOTHING, [16, 16, 100]),
+            history(Btrfs, Btrfs, NOTHING, [16, 16, 100]),
+            history(Apfs, Ntfs, NOTHING, [16, 16, 100]),
+            history(Fat32, Ntfs, NOTHING, [16, 16, 100]),
+            history(ExFat, Ext4, NOTHING, [14, 14, 95]),
+            history(Ntfs, Ntfs, (25, MIB), [8, 8, 99]),
+            history(Ext4, Ntfs, (50, MIB), [3, 3, 90]),
+            history(Ntfs, Ntfs, (10, MIB / 16), [11, 11, 94]),
+            history(Ntfs, Ntfs, (25, MIB / 16), [3, 3, 59]),
+            history(Ext4, Ntfs, (25, MIB / 4), [5, 5, 78]),
+            history(Fat32, Ntfs, (5, MIB / 16), [11, 0, 92]),
+            history(ExFat, Ext4, (10, MIB / 16), [9, 9, 91]),
+        ]
+    };
+
+    #[test]
+    fn what_is_left_of_an_album_after_a_format() {
+        const COLUMNS: [&str; 9] = [
+            "whole", "back", "named", "% left", "% back", "row off", "foreign", "lost", "misnamed",
+        ];
+
+        let mut album = in_parallel(20, |index| Photo::take(index, 1));
+        let others = album.split_off(16);
+        let outcomes = in_parallel(HISTORIES.len(), |index| {
+            Outcome::of(&HISTORIES[index], &album, &others)
+        });
+
+        let album_mcus = album.iter().map(Photo::mcu_count).sum();
+        print_row("history", COLUMNS);
+        for (history, outcome) in HISTORIES.iter().zip(&outcomes) {
+            print_row(&history.name(), outcome.columns(album_mcus));
+        }
+        for (history, outcome) in HISTORIES.iter().zip(&outcomes) {
+            let case = format!("{}: {outcome:?}", history.name());
+            assert_eq!(outcome.mcus_foreign, 0, "{case}");
+            assert!(
+                outcome.mcus_one_row_off * 100 <= outcome.mcus_left * MAX_PERCENT_ONE_ROW_OFF,
+                "{case}"
+            );
+            assert_eq!(outcome.called_lost, 0, "{case}");
+            assert_eq!(outcome.misnamed, 0, "{case}");
+            assert!(outcome.whole_back >= history.min_whole, "{case}");
+            assert!(outcome.named >= history.min_named, "{case}");
+            assert!(outcome.percent_back() >= history.min_percent_back, "{case}");
         }
     }
 }

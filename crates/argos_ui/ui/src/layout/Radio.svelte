@@ -1,11 +1,4 @@
 <script lang="ts">
-  /**
-   * One of several, in the shape the theme gives it.
-   *
-   * It is a real radio button in every shape, so the arrow keys move between
-   * the members of a group and Tab stops at it once. Whoever uses it wraps it
-   * in the `label` that is its row.
-   */
   let {
     name,
     value,
@@ -13,7 +6,6 @@
     disabled = false,
     onSelect,
   }: {
-    /** The group. One member of each is chosen. */
     name: string;
     value: string;
     checked: boolean;
@@ -45,13 +37,10 @@
     border-color: var(--choice-border-selected);
   }
 
-  /* The row carries the ring: it is what the choice is made on. */
   input:focus-visible {
     outline: none;
   }
 
-  /* A character display's own radio button: three cells, the middle one lit.
-     The chosen one is set in the ink of the row it is on. */
   :global(html[data-choice='bracket']) input {
     display: inline-block;
     width: max-content;

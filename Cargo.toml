@@ -1,11 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# `argos_ui` is a crate of this project but not a member of this workspace.
-# The Tauri dependency tree is an order of magnitude larger than the engine's
-# and would otherwise decide the outcome of `cargo audit`, `cargo udeps`,
-# `feature-powerset` and `clippy::cargo/multiple_crate_versions` for code that
-# reads evidence. It builds in a CI lane of its own.
+# A workspace of its own, so that the tree of Tauri decides no lint or audit here.
 exclude = ["crates/argos_ui"]
 
 [workspace.package]
@@ -22,6 +18,7 @@ argos_ipc = { path = "crates/argos_ipc", version = "0.1.0" }
 
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+crc32c = "0.6.9"
 crc32fast = "1.5.6"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
@@ -34,6 +31,7 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 tempfile = "3.27.0"
+thiserror = "2.0.27"
 ts-rs = { version = "12.0.1", default-features = false }
 windows-sys = { version = "0.101.0", default-features = false }
 zune-jpeg = { version = "0.5.19", default-features = false, features = ["std"] }
@@ -57,13 +55,12 @@ perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 suspicious = { level = "warn", priority = -1 }
 
-# Additional lints are from the `restriction` and `nursery` group that prevent specific
-# constructs being used in source code in order to drive up consistency,
-# quality, and brevity
+# From the `restriction` and `nursery` groups.
 allow_attributes_without_reason = "warn"
 as_pointer_underscore = "warn"
 assertions_on_result_states = "warn"
 clone_on_ref_ptr = "warn"
+cognitive_complexity = "warn"
 deref_by_slicing = "warn"
 disallowed_script_idents = "warn"
 empty_drop = "warn"
@@ -77,20 +74,17 @@ renamed_function_params = "warn"
 semicolon_outside_block = "warn"
 undocumented_unsafe_blocks = "warn"
 unnecessary_safety_comment = "warn"
-unnecessary_safety_doc = "warn"
 unneeded_field_pattern = "warn"
 unused_result_ok = "warn"
-too_long_first_doc_paragraph = "warn"
 
-# May cause issues with structured logging otherwise.
-literal_string_with_formatting_args = "allow"
+# The code has no doc comments.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
-# The suites decode thousands of camera-sized frames. Optimised, with overflow
-# checks still on, they finish in under a minute rather than several.
+# The tests decode thousands of photographs: a minute with this, and several without.
 [profile.test]
 opt-level = 2
 
-# Benchmarks are profiled, and a profile without symbols is not actionable
-# (`M-HOTPATH`).
+# Symbols for a profiler.
 [profile.bench]
 debug = 1

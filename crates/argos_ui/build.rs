@@ -1,15 +1,3 @@
-//! Build script of the window.
-//!
-//! Besides what Tauri generates, it has the Windows program ask to run as
-//! Administrator, which reading `\\.\PhysicalDrive0` takes. Windows grants that
-//! only to a program whose manifest asks for it before it starts.
-
-/// The application manifest inside the Windows program.
-///
-/// `requireAdministrator` makes Windows ask before there is a window, and the
-/// engine inherits the answer. The Common Controls are what Tauri's own
-/// manifest asks for, which this one replaces: without them the folder picker
-/// looks like Windows 95.
 const WINDOWS_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>

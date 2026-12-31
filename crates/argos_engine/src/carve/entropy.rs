@@ -1,714 +1,370 @@
-//! Decoding of a JPEG's entropy-coded data, MCU by MCU: what tells whether bytes
-//! are an image.
-//!
-//! Walking the segments does not tell it. Bytes without an `0xFF` pass for
-//! picture data. After one, about a quarter of the byte values make the walk
-//! skip a segment whose length it read from the unknown bytes themselves, up to
-//! 65,533 of them. Decoding the picture data settles it:
-//!
-//! - **Complete** means that every MCU the frame requires decoded, and that
-//!   `EOI` came next. Nothing else counts.
-//! - **Progress** is MCUs decoded. Garbage meets a code that is in no Huffman
-//!   table within a few bytes, so luck cannot inflate it.
-//! - **Position** is the exact byte the decoder stopped on, where a fragment is
-//!   cut.
-//! - **Geometry** maps an MCU to a row of pixels, so that a join can be judged
-//!   by the picture there.
-//! - **Level** is how bright an MCU is and of what colour, on the whole. Its
-//!   blocks begin with these values, so nothing has to be transformed for them.
-//! - **Edges** are how bright its first and its last line of pixels are. Seven
-//!   more coefficients of a block say that. Two lines that touch are alike where
-//!   whole MCUs are not, so they tell best whether a row belongs under another.
-//!
-//! All other coefficients are decoded and dropped. The frames it knows are the
-//! baseline and extended sequential Huffman ones (`SOF0`, `SOF1`) that have all
-//! their components in one scan. Any other is [`ScanStop::Unsupported`] and is
-//! not reassembled, because nothing here could check it.
-//!
-//! A decoder can go on from any place between two MCUs ([`follow`]), and one
-//! that knows none can be let in anywhere ([`wander`]).
-
 use std::io::{self, Read, Seek};
+use std::iter;
+use std::ops::{ControlFlow, Range, RangeInclusive};
+use std::sync::Arc;
 
-use super::{Bytes, SECTOR_BYTES, Scratch, jpeg};
+use super::{ByteReader, SECTOR_BYTES, Scratch, jpeg};
 use crate::finding::{ByteOffset, MediumError};
 
-/// Components a frame may declare: one for greyscale, three for colour and four
-/// for CMYK. T.81 allows 255, and nothing in use has them.
 const MAX_COMPONENTS: usize = 4;
 
-/// Huffman table slots per class. Source: T.81 §B.2.4.2 — four DC, four AC.
 const MAX_TABLES: usize = 4;
 
-/// Coefficients in one 8x8 block. Source: T.81 §A.3.
 const BLOCK_COEFFICIENTS: usize = 64;
 
-/// Samples along one edge of a block. Source: T.81 §A.3.
 const BLOCK_SAMPLES: u32 = 8;
 
-/// Longest Huffman code. Source: T.81 §B.2.4.2 — code lengths run 1..=16.
+const MAX_DC_CATEGORY: u8 = 15;
+
 const MAX_CODE_BITS: usize = 16;
 
-/// Largest sampling factor. Source: T.81 §B.2.2 — `H` and `V` are 1..=4.
-const MAX_SAMPLING: u32 = 4;
+const SAMPLING_FACTORS: RangeInclusive<u16> = 1..=4;
 
-/// Samples of a block over which its DC coefficient is spread: eight times it
-/// is their sum over eight. Source: T.81 §A.3.3.
 const DC_SCALE: f32 = 8.0;
 
-/// The level of a component whose DC values are zero. Source: T.81 §A.3.1.
-pub const MIDDLE_LEVEL: f32 = 128.0;
-
-/// Where the coefficients of a block lie that change from line to line and not
-/// along a line, the slowest first. Source: T.81 §A.3.6, the zig-zag order.
-const LINE_COEFFICIENTS: [usize; 8] = [0, 2, 3, 9, 10, 20, 21, 35];
-
-/// How much one of them adds to the first line of a block, before it is
-/// multiplied by its quantizer: `cos(v π / 16) / (4 √2)`, and for the DC
-/// coefficient the share that every line has. Those of the odd ones are taken
-/// from the last line. Source: T.81 §A.3.3.
-const LINE_SHARES: Shares = [
-    0.125, 0.173_380, 0.163_320, 0.146_984, 0.125, 0.098_211, 0.067_650, 0.034_488,
-];
-
-/// What those that change from line to line are usually divided by, in parts of
-/// what the first of them is: for brightness, and for the colours. Source: T.81
-/// §K.1, the tables that most encoders scale.
-const LINE_SHAPES: [Shares; 2] = [
-    [0.0, 1.0, 1.167, 1.167, 1.5, 2.0, 4.083, 6.0],
-    [0.0, 1.0, 1.333, 2.611, 5.5, 5.5, 5.5, 5.5],
-];
-
-/// A number for each of [`LINE_COEFFICIENTS`].
-type Shares = [f32; LINE_COEFFICIENTS.len()];
-
-/// What these are in one block, its DC value first.
-type Column = [i32; LINE_COEFFICIENTS.len()];
-
-/// How much further a DC coefficient may lie than that of a white block or a
-/// black one: one level, for encoders that are not exact. In 189 photographs, 97
-/// of them each of another camera, no unit was darker than black, and none was
-/// brighter than white by more than a tenth of a level.
 const DC_SLACK: i32 = 8;
 
-/// Largest MCU count a frame may require (`A-BOUNDED-ALLOC`). It lies above the
-/// 67 million of a 65,535 x 65,535 frame with the smallest MCUs.
-const MAX_MCUS: u32 = 1 << 27;
-
-/// Why an entropy scan stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanStop {
-    /// Every MCU the frame requires decoded, and the stream reached `EOI`:
-    /// these bytes are this image.
     Complete,
-    /// The data stopped decoding as this frame's scan.
     Broke,
-    /// The image ended before its last MCU. What decoded is data of an image,
-    /// and lies at another place of it.
     Short,
-    /// The image went on behind its last MCU, up to its end. What decoded has a
-    /// part in it that belongs to something else.
     Long,
-    /// Whoever followed the decoder had enough.
-    Left,
-    /// The frame is one this decoder does not know: progressive or arithmetic,
-    /// with a scan for each component, or with tables that lie elsewhere.
-    /// Nothing is claimed about it. The outcome ends where the data of its first
-    /// scan begins.
+    StoppedByCaller,
     Unsupported,
 }
 
-/// What decoding a candidate's entropy-coded scan established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanOutcome {
-    /// MCUs decoded before stopping.
     pub mcus_decoded: u32,
-    /// MCUs the frame header requires. Zero when no frame was parsed.
     pub mcus_required: u32,
-    /// MCUs per row, for mapping an MCU index to a place in the picture.
-    pub mcus_across: u32,
-    /// Pixel rows one MCU spans.
-    pub mcu_rows: u32,
-    /// Pixel columns one MCU spans.
-    pub mcu_columns: u32,
-    /// Pixel width the frame header declares, zero when no frame was parsed.
-    /// Known before any of the data is decoded, and so for an image that never
-    /// completes.
+    pub mcus_per_row: u32,
+    pub mcu_height: u32,
+    pub mcu_width: u32,
     pub width: u32,
-    /// Pixel height the frame header declares. Zero when no frame was parsed.
     pub height: u32,
-    /// First byte past the last one the decoder consumed, those it read while
-    /// failing included: where the stream stopped being this image.
     pub end: ByteOffset,
-    /// First byte past the last whole MCU: where the picture itself stops. A
-    /// part of an image ends here, or it would carry a tail of whatever
-    /// followed it on the medium.
-    pub settled: ByteOffset,
-    /// Why it stopped.
+    pub last_mcu_end: ByteOffset,
     pub stop: ScanStop,
-    /// MCUs between the restart markers the frame declares, zero when it
-    /// declares none.
     pub restart_interval: u16,
 }
 
 impl ScanOutcome {
-    /// Whether the bytes decoded end to end as the frame they claim to be.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.stop == ScanStop::Complete
-            && self.mcus_required > 0
-            && self.mcus_decoded == self.mcus_required
+        self.stop == ScanStop::Complete && self.mcus_decoded == self.mcus_required
     }
 
-    /// An outcome describing a candidate nothing could be established about.
-    fn nothing(end: u64, restart_interval: u16, stop: ScanStop) -> Self {
+    fn without_mcus(end: u64, restart_interval: u16, stop: ScanStop) -> Self {
         Self {
             mcus_decoded: 0,
             mcus_required: 0,
-            mcus_across: 0,
-            mcu_rows: 0,
-            mcu_columns: 0,
+            mcus_per_row: 0,
+            mcu_height: 0,
+            mcu_width: 0,
             width: 0,
             height: 0,
             end: ByteOffset::new(end),
-            settled: ByteOffset::new(end),
+            last_mcu_end: ByteOffset::new(end),
             stop,
             restart_interval,
         }
     }
 }
 
-/// Decodes the entropy-coded data of the JPEG at `start`.
-///
-/// Reads at most `limit - start` bytes. Corruption is no error: it is
-/// [`ScanStop::Broke`], with how far the decoder got.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
 pub fn scan<R: Read + Seek>(
     src: &mut R,
     start: ByteOffset,
     limit: u64,
     scratch: &mut Scratch,
 ) -> Result<ScanOutcome, MediumError> {
-    let Scratch { stream, seg, .. } = scratch;
-    let mut bytes = Bytes::new(src, start.get(), limit, stream);
-    let header = match parse_header(&mut bytes, seg)? {
-        Ok(header) => header,
-        Err(outcome) => return Ok(outcome),
-    };
-    decode_scan(&mut bytes, &header, Cursor::default(), Odd::MayPass, |_| {
-        true
-    })
+    let payload = &mut scratch.payload;
+    let mut bytes = ByteReader::new(src, start.get(), limit, &mut scratch.read_buffer);
+    let segments = HeaderSegments::read(&mut bytes, payload)?;
+    let restart_interval = segments.restart_interval;
+    match segments.into_header(payload) {
+        Ok(header) => {
+            let first = DecoderPosition::default();
+            let tolerate = AnomalyPolicy::Tolerate;
+            decode_scan(&mut bytes, &header, first, tolerate, |_| {
+                ControlFlow::Continue(())
+            })
+        }
+        Err(stop) => {
+            let end = bytes.position();
+            Ok(ScanOutcome::without_mcus(end, restart_interval, stop))
+        }
+    }
 }
 
-/// Decodes on from `from` over `src`, whose first byte is the one that `from`
-/// stands at, and tells `each` of every MCU for as long as it says to go on.
-///
-/// Behind the rest of one piece `src` can hold the beginning of any other. A
-/// search tries thousands of them for one piece, which itself is decoded once.
-///
-/// It stops at the first blank sector. An erased area decodes as flat blocks
-/// for megabytes, and a search would pay for them at every piece that runs into
-/// one. A sector of the medium begins at `sector_at`.
-///
-/// It stops as well at a block brighter than white or darker than black. The
-/// data says only how far a block lies from the one before, so that of another
-/// image goes on from wherever the last piece ended, and soon leaves the range
-/// that a picture has.
-///
-/// The places are those of `src`, and the MCUs count from the start of the
-/// image.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub fn follow<R: Read + Seek>(
-    src: &mut R,
-    header: &Header,
-    from: Place,
-    sector_at: u64,
-    limit: u64,
-    scratch: &mut Scratch,
-    each: impl FnMut(&Unit) -> bool,
-) -> Result<ScanOutcome, MediumError> {
-    let mut bytes = Bytes::new(src, 0, limit, &mut scratch.stream);
-    bytes.align_sectors(sector_at);
-    decode_scan(&mut bytes, header, from.cursor, Odd::Ends, each)
+#[derive(Debug)]
+pub struct ScanSource<'a, R> {
+    pub src: &'a mut R,
+    pub header: &'a JpegHeader,
+    pub limit: u64,
+    pub scratch: &'a mut Scratch,
 }
 
-/// What a decoder meets that was let in anywhere ([`wander`]).
+impl<R: Read + Seek> ScanSource<'_, R> {
+    pub fn follow(
+        self,
+        from: DecoderPosition,
+        sector_start: u64,
+        each: impl FnMut(&DecodedMcu) -> ControlFlow<()>,
+    ) -> Result<ScanOutcome, MediumError> {
+        let mut bytes = ByteReader::new(self.src, 0, self.limit, &mut self.scratch.read_buffer);
+        bytes.set_sector_start(sector_start);
+        decode_scan(&mut bytes, self.header, from, AnomalyPolicy::Stop, each)
+    }
+
+    pub fn decode_from_unknown_offset(
+        self,
+        starts: Range<u64>,
+        mut each: impl FnMut(WalkEvent, u64),
+    ) -> Result<(), MediumError> {
+        let buffer = &mut self.scratch.read_buffer;
+        let mut bytes = ByteReader::new(self.src, starts.start, self.limit, buffer);
+        let mut decoder = McuDecoder::new(
+            &mut bytes,
+            self.header,
+            &DecoderPosition::default(),
+            AnomalyPolicy::Tolerate,
+        );
+        while starts.contains(&decoder.reader.bytes.position()) {
+            decoder.decode_stretch(&mut each)?;
+            match decoder.reader.halt {
+                Halt::None => {}
+                Halt::Marker(jpeg::RST0..=jpeg::RST7) => decoder.reader.resume(),
+                Halt::Marker(_) | Halt::Ended => decoder.reader.skip_to_next_sector(),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-pub enum Met {
-    /// It was let in, or in again.
-    Entry,
-    /// An MCU, with its first line. What its level is cannot be told, only how
-    /// far it lies from that of the one before.
-    Unit(Sums, Line),
-    /// The first restart marker in its place. Behind it the levels are those of
-    /// the image, and do not go on from the ones before it.
-    Restart,
-    /// The data is not of this coding, or is so no longer.
-    Fault,
-    /// An image ended, with its last marker in its place.
-    End,
+pub enum WalkEvent {
+    Entered,
+    Mcu(DcSums, UnscaledTopRow),
+    Restarted,
+    Faulted,
+    ImageEnded,
 }
 
-/// Decodes whatever `src` holds from `from` on as data of the coding of
-/// `header`, and tells `each` what it meets and up to which byte that goes.
-///
-/// A Huffman decoder that is let in between two codes is in step with the data
-/// before long, because a short code is read right by chance every few bits
-/// (Klein & Wiseman, "Parallel Huffman Decoding with Applications to JPEG
-/// Files", 2003). Measured on 93 cameras, half of the time that takes less than
-/// 100 bytes, and never took 2 KiB.
-///
-/// Behind a fault it is let in again at the next bit, and behind a marker that
-/// belongs to no data at the next sector. No stretch begins at `until` or behind
-/// it. The one under way there is read to its end, or up to `limit`.
-///
-/// # Errors
-///
-/// Fails when `src` cannot be read.
-pub fn wander<R: Read + Seek>(
-    src: &mut R,
-    header: &Header,
-    from: u64,
-    until: u64,
-    limit: u64,
-    scratch: &mut Scratch,
-    mut each: impl FnMut(Met, u64),
-) -> Result<(), MediumError> {
-    let interval = u32::from(header.restart_interval);
-    let mut bytes = Bytes::new(src, from, limit, &mut scratch.stream);
-    let mut reader = BitReader::resuming(&mut bytes, Cursor::default());
-    let mut at = from;
-    while at < until {
-        each(Met::Entry, at);
-        let mut predictors = [0; MAX_COMPONENTS];
-        // MCUs since the last restart marker, and which one comes next, as soon
-        // as one has been met.
-        let (mut since, mut expected) = (0_u32, None);
-        loop {
-            let mut line = Line::default();
-            let predictors = &mut predictors;
-            let unit = decode_mcu(
-                &mut reader,
-                header,
-                predictors,
-                &ANY_REACH,
-                |place, column| {
-                    header.add_to_line(&mut line, place, column);
-                },
-            )?;
-            if let Some(sums) = unit.filter(|_| interval == 0 || since < interval) {
-                since += 1;
-                reader.settle();
-                at = reader.bytes.pos();
-                each(Met::Unit(sums, line), at);
-                continue;
-            }
-            let marker = reader.marker_at(at);
-            if let Some(code @ jpeg::RST0..=jpeg::RST7) = marker
-                && interval > 0
-                && expected.is_none_or(|expected| expected == code && since == interval)
-            {
-                reader.resume();
-                at = reader.bytes.pos();
-                if expected.is_none() {
-                    each(Met::Restart, at);
-                }
-                expected = Some(jpeg::RST0 + (code - jpeg::RST0 + 1) % 8);
-                since = 0;
-                *predictors = [0; MAX_COMPONENTS];
-                continue;
-            }
-            let is_end = marker == Some(jpeg::EOI) && (interval == 0 || expected.is_some());
-            if is_end {
-                each(Met::End, at);
-            } else {
-                reader.settle();
-                each(Met::Fault, reader.broke_at());
-            }
-            break;
-        }
-        match reader.halt {
-            Halt::None => {}
-            Halt::Marker(jpeg::RST0..=jpeg::RST7) => reader.resume(),
-            Halt::Marker(_) | Halt::Ended => reader.enter_next_sector(),
-        }
-        at = reader.bytes.pos();
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug)]
+pub struct DecodedMcu {
+    pub dc_sums: DcSums,
+    pub dc_ranges: DcRanges,
+    pub edge_rows: EdgeRows,
+    pub next: DecoderPosition,
 }
 
-/// The first place between two MCUs in `data` that is one whatever lies before
-/// it. The data is cut anywhere, at its first byte.
-///
-/// A decoder that is let in at the wrong bit reads what is not there until it
-/// is in step, and only one in a few hundred meets something that cannot be. But
-/// all that are in step come to the same places. So this is the first that a
-/// decoder comes to from each bit of the first [`LET_IN_BYTES`]. `None` when they
-/// do not come together within [`TOGETHER_BYTES`].
-///
-/// Of the place it is known where it lies. Its unit and its DC values are zero.
-pub(super) fn enter(data: &[u8], header: &Header, scratch: &mut Scratch) -> Option<Place> {
-    let data = &data[..data.len().min(TOGETHER_BYTES)];
-    // The places that the first of them comes to, and how many of these some other
-    // did not.
-    let mut known: Vec<Place> = Vec::new();
-    let mut before = 0;
-    for start in 0..data.len().min(LET_IN_BYTES) {
-        for skipped in 0..8 {
-            let place = Place::within(&data[start..], skipped, 0, DcValues::default(), header)?;
-            let from = place.moved(place.at + start as u64);
-            if known.is_empty() {
-                places_from(data, from, header, scratch, |place| {
-                    known.push(place);
-                    true
-                });
-                continue;
-            }
-            let mut met = None;
-            places_from(data, from, header, scratch, |place| {
-                met = known.binary_search_by_key(&place.bit(), Place::bit).ok();
-                met.is_none()
-            });
-            before = before.max(met?);
-        }
-    }
-    known.get(before).copied()
+pub type DcSums = [i32; MAX_COMPONENTS];
+
+pub type DcRanges = [(i32, i32); LEVEL_COMPONENTS];
+
+const EMPTY_DC_RANGES: DcRanges = [(i32::MAX, i32::MIN); LEVEL_COMPONENTS];
+
+pub(super) type DcValues = [i32; MAX_COMPONENTS];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecoderPosition {
+    byte_offset: u64,
+    bit_buffer: u64,
+    buffered_bits: u32,
+    dc_values: DcValues,
+    mcu_index: u32,
+    next_restart: u8,
 }
 
-/// Calls `each` with every place between two MCUs of `data` to which a decoder
-/// comes that is let in at the place `from`, until it returns `false`.
-fn places_from(
-    data: &[u8],
-    from: Place,
-    header: &Header,
-    scratch: &mut Scratch,
-    mut each: impl FnMut(Place) -> bool,
-) {
-    let mut src = io::Cursor::new(data);
-    let mut bytes = Bytes::new(&mut src, from.at, data.len() as u64, &mut scratch.stream);
-    let mut reader = BitReader::resuming(&mut bytes, from.cursor);
-    // Behind a fault it goes on at the next bit.
-    while reader.halt == Halt::None {
-        let predictors = &mut DcValues::default();
-        let unit = decode_mcu(&mut reader, header, predictors, &ANY_REACH, |_, _| {});
-        let Ok(unit) = unit else { return };
-        if unit.is_none() {
-            continue;
-        }
-        reader.settle();
-        let (accumulator, bits) = (reader.accumulator, reader.bits);
-        let place = Place {
-            cursor: Cursor {
-                accumulator,
-                bits,
-                ..from.cursor
-            },
-            at: reader.bytes.pos(),
-        };
-        if !each(place) {
-            return;
-        }
-    }
-}
-
-/// Bytes at whose bits decoders are let in to find the first place.
-///
-/// Several can agree for some MCUs on places that are none. At 6,582 ends of
-/// clusters within photographs all that were let in at one byte did so 1,146
-/// times, for up to 14 MCUs. Those of 32 bytes did it twice, and pass over one or
-/// two of the photograph's own MCUs for that.
-const LET_IN_BYTES: usize = 32;
-
-/// Bytes within which decoders that were let in at different bits come to the
-/// same places. Half of them need fewer than 100, and one of a hundred more than
-/// 640 ([`wander`]).
-const TOGETHER_BYTES: usize = 4096;
-
-/// How bright an MCU is on the whole, and of what colour: the mean of its
-/// samples, for each of the first three components.
-pub type Level = [f32; LEVELS];
-
-/// Components of a [`Level`].
-pub const LEVELS: usize = 3;
-
-/// The first and the last line of pixels of an MCU.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Edges {
-    /// The first line.
-    pub upper: Edge,
-    /// The last line.
-    pub lower: Edge,
-}
-
-/// One line of pixels across an MCU, or across several beside each other.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Edge {
-    /// How bright its left half is, and its right one. They are the same when
-    /// one block is as wide as that.
-    pub halves: [f32; HALVES],
-    /// Of what colour it is.
-    pub colour: [f32; LEVELS - 1],
-}
-
-/// Halves of an [`Edge`].
-pub const HALVES: usize = 2;
-
-impl Default for Edge {
-    /// That of an MCU whose coefficients are all zero.
-    fn default() -> Self {
-        Self {
-            halves: [MIDDLE_LEVEL; HALVES],
-            colour: [MIDDLE_LEVEL; LEVELS - 1],
-        }
-    }
-}
-
-impl Edge {
-    /// The level of the whole line.
+impl DecoderPosition {
     #[must_use]
-    pub fn level(&self) -> Level {
-        let [left, right] = self.halves;
-        let [blue, red] = self.colour;
-        [left.midpoint(right), blue, red]
+    pub fn byte_offset(&self) -> u64 {
+        self.byte_offset
     }
 
-    /// Adds how far a `component` lies from the middle in the block in `column`,
-    /// of so many that lie `across` the MCU.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "an MCU has at most four blocks in a row"
-    )]
-    fn add(&mut self, component: usize, column: u32, across: u32, off: f32) {
-        if let Some(colour) = component.checked_sub(1) {
-            self.colour[colour] += off / across as f32;
-        } else {
-            add_to_halves(&mut self.halves, column, across, off);
-        }
+    #[must_use]
+    pub fn mcu_index(&self) -> u32 {
+        self.mcu_index
     }
-}
 
-/// Adds `off` to what the block in `column` lies in, of so many that lie `across`
-/// an MCU.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "an MCU has at most four blocks in a row"
-)]
-fn add_to_halves(halves: &mut [f32; HALVES], column: u32, across: u32, off: f32) {
-    if across == 1 {
-        *halves = halves.map(|half| half + off);
-    } else {
-        let half = usize::from(column * 2 >= across);
-        halves[half] += off * HALVES as f32 / across as f32;
+    pub(super) fn bit_offset(&self) -> u64 {
+        self.byte_offset * 8 - u64::from(self.buffered_bits)
     }
-}
 
-/// What the data says of the first line of pixels of an MCU. By how much that
-/// has to be multiplied is known only of the image that it is part of
-/// ([`Header::steps`], [`Header::slopes`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Line {
-    /// The DC value of the blocks that it lies in, on the left and on the right.
-    pub blocks: [f32; HALVES],
-    /// How much brighter than those it is, in slopes.
-    pub halves: [f32; HALVES],
-    /// The same for the colours.
-    pub colour: [f32; LEVELS - 1],
-}
+    pub(super) fn buffered_bits(&self) -> u32 {
+        self.buffered_bits
+    }
 
-/// How the edges of an MCU come from the blocks of one component.
-#[derive(Clone, Copy, Debug)]
-struct EdgeMap {
-    /// What one step of each coefficient adds to the first line.
-    shares: Shares,
-    /// Blocks beside each other in the MCU, and blocks below each other.
-    across: u32,
-    down: u32,
-}
+    pub(super) fn dc_values(&self) -> DcValues {
+        self.dc_values
+    }
 
-impl EdgeMap {
-    fn new(entry: &ScanComponent, quantizers: &[Quantizers; MAX_TABLES]) -> Self {
-        let quantizers = quantizers.get(usize::from(entry.component.quantizer));
-        let quantizers = quantizers.copied().unwrap_or_default().map(f32::from);
-        let (across, down) = entry.layout();
+    pub(super) fn at_bit(
+        data: &[u8],
+        skipped: u8,
+        mcu_index: u32,
+        dc_values: DcValues,
+        header: &JpegHeader,
+    ) -> Option<Self> {
+        let (byte_offset, bit_buffer) = match data {
+            _ if skipped == 0 => (0, 0),
+            [0xFF, 0x00, ..] => (2, 0xFF),
+            [0xFF, ..] | [] => return None,
+            [byte, ..] => (1, u64::from(*byte)),
+        };
+        let mcus_before = mcu_index.saturating_sub(1);
+        let restarts = mcus_before.checked_div(u32::from(header.restart_interval));
+        Some(Self {
+            byte_offset,
+            bit_buffer,
+            buffered_bits: 8_u32.checked_sub(u32::from(skipped))? % 8,
+            dc_values,
+            mcu_index,
+            next_restart: (restarts.unwrap_or(0) % 8) as u8,
+        })
+    }
+
+    #[must_use]
+    pub fn rebased(self, at: u64) -> Self {
         Self {
-            shares: std::array::from_fn(|place| LINE_SHARES[place] * quantizers[place]),
-            across,
-            down,
+            byte_offset: at,
+            ..self
+        }
+    }
+
+    pub(super) fn byte_aligned(self) -> Self {
+        Self {
+            buffered_bits: 0,
+            ..self
         }
     }
 }
 
-/// How far from the middle the first and the last line of a block with such a
-/// `column` lie.
-fn lines_of(column: &Column, shares: &Shares) -> [f32; 2] {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a coefficient of a picture takes 16 bits, and of what is no picture no digit \
-                  counts"
-    )]
-    let added: Shares = std::array::from_fn(|place| column[place] as f32 * shares[place]);
-    let pairs = added.as_chunks().0.iter();
-    let (even, odd) = pairs.fold((0.0, 0.0), |(even, odd), [one, other]| {
-        (even + one, odd + other)
-    });
-    [even + odd, even - odd]
-}
-
-/// A JPEG up to its data: how that is coded, and what picture it makes.
-///
-/// Building the Huffman tables is the expensive half of a decode, and every one
-/// that goes on somewhere in the image uses them again.
 #[derive(Clone, Debug)]
-pub struct Header {
-    scan: ScanHeader,
-    tables: Tables,
-    geometry: McuGeometry,
+pub struct JpegHeader {
+    components: Vec<ScanComponent>,
     restart_interval: u16,
     width: u32,
     height: u32,
-    /// What the coefficients of [`LINE_COEFFICIENTS`] of each component were
-    /// divided by, and zero for one the image has not.
-    quantizers: [Quantizers; LEVELS],
-    /// How far from zero the DC values of each component can lie.
-    reach: Reach,
-    /// How the first components make the edges of an MCU.
-    edges: [EdgeMap; LEVELS],
+    mcu_width: u32,
+    mcu_height: u32,
+    mcus_per_row: u32,
+    mcu_count: u32,
 }
 
-impl Header {
-    /// Reads the JPEG at `start` up to its data. `None` when it has a coding
-    /// this decoder does not know, or is no JPEG.
-    ///
-    /// # Errors
-    ///
-    /// Fails when `src` cannot be read.
+#[derive(Clone, Debug)]
+struct ScanComponent {
+    dc_table: Arc<HuffmanTable>,
+    ac_table: Arc<HuffmanTable>,
+    blocks_across: u16,
+    blocks_down: u16,
+    quantizers: VerticalQuantizers,
+    row_weights: RowWeights,
+    dc_limit: i32,
+}
+
+impl ScanComponent {
+    fn blocks_per_mcu(&self) -> u16 {
+        self.blocks_across * self.blocks_down
+    }
+}
+
+impl JpegHeader {
     pub fn read<R: Read + Seek>(
         src: &mut R,
         start: ByteOffset,
         limit: u64,
         scratch: &mut Scratch,
-    ) -> Result<Option<(Self, Place)>, MediumError> {
-        let Scratch { stream, seg, .. } = scratch;
-        let mut bytes = Bytes::new(src, start.get(), limit, stream);
-        let header = parse_header(&mut bytes, seg)?.ok();
-        let first = Place {
-            cursor: Cursor::default(),
-            at: bytes.pos(),
+    ) -> Result<Option<(Self, DecoderPosition)>, MediumError> {
+        let payload = &mut scratch.payload;
+        let mut bytes = ByteReader::new(src, start.get(), limit, &mut scratch.read_buffer);
+        let segments = HeaderSegments::read(&mut bytes, payload)?;
+        let first = DecoderPosition {
+            byte_offset: bytes.position(),
+            ..DecoderPosition::default()
         };
+        let header = segments.into_header(payload).ok();
         Ok(header.map(|header| (header, first)))
     }
 
-    /// The same for data of any image of this coding. Its levels are all off by
-    /// some, so they can lie anywhere, and it has as many MCUs as it likes.
     #[must_use]
-    pub fn of_any_image(&self) -> Self {
-        let geometry = McuGeometry {
-            total: u32::MAX,
-            ..self.geometry
-        };
-        Self {
-            reach: ANY_REACH,
-            geometry,
+    pub fn without_limits(&self) -> Self {
+        let mut header = Self {
+            mcu_count: u32::MAX,
             ..self.clone()
+        };
+        for component in &mut header.components {
+            component.dc_limit = i32::MAX;
         }
+        header
     }
 
-    /// MCUs of the whole image.
-    #[must_use]
-    pub fn units(&self) -> u32 {
-        self.geometry.total
-    }
-
-    /// MCUs in a row of the picture.
-    #[must_use]
-    pub fn across(&self) -> u32 {
-        self.geometry.across
-    }
-
-    /// MCUs between two restart markers, and zero when there are none.
-    pub(super) fn restart_interval(&self) -> u16 {
-        self.restart_interval
-    }
-
-    /// Pixel columns and rows of the picture.
     #[must_use]
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Pixel columns and rows of one MCU.
     #[must_use]
-    pub fn unit_size(&self) -> (u32, u32) {
-        (self.geometry.columns, self.geometry.rows)
+    pub fn mcu_size(&self) -> (u32, u32) {
+        (self.mcu_width, self.mcu_height)
     }
 
-    /// How far the level of each component moves when all its DC values do by
-    /// one. A component the image has not stays at the level of no colour.
     #[must_use]
-    pub fn steps(&self) -> Level {
-        self.quantizers
-            .map(|quantizers| f32::from(quantizers[0]) / DC_SCALE)
+    pub fn mcus_per_row(&self) -> u32 {
+        self.mcus_per_row
     }
 
-    /// How many of the first MCUs that have such `spreads` cannot be of one picture
-    /// with the last ones, and by how much the DC values of these can be raised: for
-    /// each component the least and the most.
-    ///
-    /// No block is brighter than white or darker than black, so what lies in front of
-    /// one that would be is something else. `None` for more components than a [`Level`]
-    /// has.
-    pub(super) fn room(&self, spreads: &[Spread]) -> Option<(usize, Spread)> {
-        if self.scan.count > LEVELS {
-            return None;
+    #[must_use]
+    pub fn mcu_count(&self) -> u32 {
+        self.mcu_count
+    }
+
+    pub(super) fn restart_interval(&self) -> u16 {
+        self.restart_interval
+    }
+
+    #[must_use]
+    pub fn blocks_per_mcu(&self) -> [u16; LEVEL_COMPONENTS] {
+        std::array::from_fn(|index| {
+            let component = self.components.get(index);
+            component.map_or(1, ScanComponent::blocks_per_mcu)
+        })
+    }
+
+    #[must_use]
+    pub fn level_per_dc_step(&self) -> Level {
+        self.level_of(|component| f32::from(component.quantizers[0]) / DC_SCALE)
+    }
+
+    pub(super) fn dc_values_of_shift(&self, level_shift: Level) -> DcValues {
+        let mut values = DcValues::default();
+        let steps = level_shift.into_iter().zip(self.level_per_dc_step());
+        for (value, (shift, step)) in values.iter_mut().zip(steps) {
+            if step > 0.0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a few thousand steps at the most"
+                )]
+                let steps = (shift / step).round() as i32;
+                *value = steps;
+            }
         }
-        let mut room: Spread = [(i32::MIN, i32::MAX); LEVELS];
-        let is_unfit = |spread: &Spread| {
-            let mut left = room;
-            for ((left, own), reach) in left.iter_mut().zip(spread).zip(self.reach) {
-                left.0 = left.0.max((-reach).saturating_sub(own.0));
-                left.1 = left.1.min(reach.saturating_sub(own.1));
-            }
-            let is_unfit = left.iter().any(|(least, most)| least > most);
-            if !is_unfit {
-                room = left;
-            }
-            is_unfit
-        };
-        let last = spreads.iter().rposition(is_unfit);
-        Some((last.map_or(0, |last| last + 1), room))
+        values
     }
 
-    /// Which part of what lies between black and white MCUs with such `spreads` take up, by
-    /// the component of which they take the most. It is more than one when no picture with
-    /// these steps has them all.
-    ///
-    /// Behind a restart marker the data says how bright an MCU is, so there it is how far they
-    /// go from the middle.
-    pub(super) fn taken_up(&self, spreads: &[Spread]) -> f64 {
-        let components = self.reach.iter().take(self.scan.count).enumerate();
-        let parts = components.map(|(component, reach)| {
-            let ends = spreads.iter().map(|spread| spread[component]);
-            let widest = ends.reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
-            let (least, most) = widest.unwrap_or_default();
-            let [least, most, reach] = [least, most, *reach].map(f64::from);
-            if self.restart_interval > 0 {
-                most.max(-least) / reach
-            } else {
-                (most - least) / (2.0 * reach)
-            }
-        });
-        parts.fold(0.0, f64::max)
+    #[must_use]
+    pub fn vertical_scale(&self) -> Level {
+        self.level_of(|component| f32::from(component.quantizers[1]))
     }
 
-    /// Says of the sums of an MCU what its level is.
-    pub(super) fn levels(&self) -> impl Fn(&Sums) -> Level + use<> {
-        let (steps, blocks) = (self.steps(), self.blocks().map(f32::from));
+    fn level_of(&self, number: impl Fn(&ScanComponent) -> f32) -> Level {
+        std::array::from_fn(|index| self.components.get(index).map_or(0.0, &number))
+    }
+
+    pub(super) fn level_of_dc_sums(&self) -> impl Fn(&DcSums) -> Level + use<> {
+        let steps = self.level_per_dc_step();
+        let blocks = self.blocks_per_mcu().map(f32::from);
         move |sums| {
             std::array::from_fn(|component| {
                 #[expect(
@@ -716,95 +372,68 @@ impl Header {
                     reason = "a level takes 15 bits, and of what is no level no digit counts"
                 )]
                 let sum = sums[component] as f32;
-                sum / blocks[component] * steps[component] + MIDDLE_LEVEL
+                sum / blocks[component] * steps[component] + MID_LEVEL
             })
         }
     }
 
-    /// By what the numbers of a [`Line`] have to be multiplied that say how far
-    /// it is off from its blocks.
-    #[must_use]
-    pub fn slopes(&self) -> Level {
-        self.quantizers.map(|quantizers| f32::from(quantizers[1]))
-    }
-
-    /// Adds what a block says, whose place and `column` these are.
-    fn add_to_edges(&self, edges: &mut Edges, place: BlockPlace, column: &Column) {
-        let BlockPlace { component, block } = place;
-        let Some(map) = self.edges.get(component) else {
-            return;
-        };
-        let lines = lines_of(column, &map.shares);
-        let (row, column) = (block / map.across, block % map.across);
-        if row == 0 {
-            edges.upper.add(component, column, map.across, lines[0]);
+    pub(super) fn dc_shift_range(&self, dc_ranges: &[DcRanges]) -> Option<(usize, DcRanges)> {
+        if self.components.len() > LEVEL_COMPONENTS {
+            return None;
         }
-        if row + 1 == map.down {
-            edges.lower.add(component, column, map.across, lines[1]);
+        let mut shifts: DcRanges = [(i32::MIN, i32::MAX); LEVEL_COMPONENTS];
+        for (index, mcu) in dc_ranges.iter().enumerate().rev() {
+            let mut narrowed = shifts;
+            let own = self.components.iter().zip(mcu);
+            for ((down, up), (component, (least, most))) in narrowed.iter_mut().zip(own) {
+                *down = (*down).max((-component.dc_limit).saturating_sub(*least));
+                *up = (*up).min(component.dc_limit.saturating_sub(*most));
+            }
+            if narrowed.iter().any(|(down, up)| down > up) {
+                return Some((index + 1, shifts));
+            }
+            shifts = narrowed;
         }
+        Some((0, shifts))
     }
 
-    /// The same for the first line alone, without the quantizers of this image.
-    fn add_to_line(&self, line: &mut Line, place: BlockPlace, column: &Column) {
-        let BlockPlace { component, block } = place;
-        let Some(map) = self.edges.get(component).filter(|map| block < map.across) else {
-            return;
-        };
-        let [first, _] = lines_of(column, &TYPICAL_SHARES[component.min(1)]);
-        if let Some(colour) = component.checked_sub(1) {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "an MCU has at most four blocks in a row"
-            )]
-            let share = first / map.across as f32;
-            line.colour[colour] += share;
-        } else {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a DC value of a picture takes 16 bits"
-            )]
-            let dc = column[0] as f32;
-            add_to_halves(&mut line.blocks, block, map.across, dc);
-            add_to_halves(&mut line.halves, block, map.across, first);
-        }
+    pub(super) fn dynamic_range_used(&self, dc_ranges: &[DcRanges]) -> f64 {
+        self.components
+            .iter()
+            .take(LEVEL_COMPONENTS)
+            .enumerate()
+            .map(|(index, component)| {
+                let widest = dc_ranges
+                    .iter()
+                    .map(|mcu| mcu[index])
+                    .reduce(|all, own| (all.0.min(own.0), all.1.max(own.1)));
+                let (least, most) = widest.unwrap_or_default();
+                let [least, most, limit] = [least, most, component.dc_limit].map(f64::from);
+                if self.restart_interval > 0 {
+                    most.max(-least) / limit
+                } else {
+                    (most - least) / (2.0 * limit)
+                }
+            })
+            .fold(0.0, f64::max)
     }
 
-    /// Blocks of each component in an MCU, and one for a component the image has
-    /// not.
-    #[must_use]
-    pub fn blocks(&self) -> [u16; LEVELS] {
-        std::array::from_fn(|index| {
-            let blocks = self.scan.entries[index].blocks;
-            u16::try_from(blocks).unwrap_or(1).max(1)
-        })
-    }
-
-    /// Writes an MCU without detail, piece by piece for `write`, as a number and
-    /// how many bits it has.
-    ///
-    /// Its blocks go from `values` towards `goal`, each as far as the image has a
-    /// code for. `None` when it has none for a block without detail.
-    pub(super) fn write_plain(
+    pub(super) fn encode_flat_mcu(
         &self,
         values: &mut DcValues,
         goal: &DcValues,
         mut write: impl FnMut(u32, u32),
     ) -> Option<()> {
-        /// The code behind the last coefficient of a block that is not zero.
-        /// Source: T.81 §F.1.2.2.
         const END_OF_BLOCK: u8 = 0x00;
 
-        let entries = &self.scan.entries[..self.scan.count];
-        for (entry, (value, goal)) in entries.iter().zip(values.iter_mut().zip(goal)) {
-            let dc = self.tables.dc[entry.dc_table].as_ref()?;
-            let (end, end_bits) = self.tables.ac[entry.ac_table]
-                .as_ref()?
-                .code(END_OF_BLOCK)?;
-            for _ in 0..entry.blocks {
-                let (category, step) = dc.step(goal.wrapping_sub(*value))?;
-                let (code, bits) = dc.code(category)?;
+        let values = values.iter_mut().zip(goal);
+        for (component, (value, goal)) in self.components.iter().zip(values) {
+            let dc = &component.dc_table;
+            let (end, end_bits) = component.ac_table.code_of(END_OF_BLOCK)?;
+            for _ in 0..component.blocks_per_mcu() {
+                let (category, step) = dc.dc_step_towards(goal.wrapping_sub(*value))?;
+                let (code, bits) = dc.code_of(category)?;
                 write(code, bits);
-                // Source: T.81 §F.1.2.1: a negative one is written less one.
                 let raw = step.wrapping_sub(i32::from(step < 0)).cast_unsigned();
                 write(raw & ((1 << category) - 1), u32::from(category));
                 write(end, end_bits);
@@ -814,765 +443,510 @@ impl Header {
         Some(())
     }
 
-    /// What decoding the data depends on, for telling images whose data can be
-    /// read as that of one another.
-    ///
-    /// Encoders write the same tables under different numbers and in different
-    /// orders, so it is what the tables hold that is compared.
     #[must_use]
-    pub fn coding(&self) -> Box<[u8]> {
-        self.coded_with(|across, down| [across, down])
+    pub fn coding_key(&self) -> Box<[u8]> {
+        self.coding_key_with(|across, down| [across, down])
     }
 
-    /// The same but for where in an MCU its blocks lie. A camera that turns a picture
-    /// writes those of two columns as those of two rows, and nothing in the data says so.
     #[must_use]
-    pub(crate) fn coding_of_blocks(&self) -> Box<[u8]> {
-        self.coded_with(|across, down| [across * down, 1])
+    pub(crate) fn coding_key_without_layout(&self) -> Box<[u8]> {
+        self.coding_key_with(|across, down| [across * down, 1])
     }
 
-    /// What decoding depends on when the blocks of a component lie as `layout` has it.
-    fn coded_with(&self, layout: impl Fn(u32, u32) -> [u32; 2]) -> Box<[u8]> {
+    fn coding_key_with(&self, layout: impl Fn(u16, u16) -> [u16; 2]) -> Box<[u8]> {
         let mut coding = self.restart_interval.to_be_bytes().to_vec();
-        for entry in &self.scan.entries[..self.scan.count] {
-            let (across, down) = entry.layout();
-            coding.extend(layout(across, down).into_iter().flat_map(u32::to_be_bytes));
-            let dc = self.tables.dc[entry.dc_table].iter();
-            for table in dc.chain(&self.tables.ac[entry.ac_table]) {
-                table.describe(&mut coding);
-            }
+        for component in &self.components {
+            let blocks = layout(component.blocks_across, component.blocks_down).map(u32::from);
+            coding.extend(blocks.map(u32::to_be_bytes).as_flattened());
+            component.dc_table.append_key(&mut coding);
+            component.ac_table.append_key(&mut coding);
         }
         coding.into()
     }
-}
 
-/// For each component, how far from zero its DC values can lie.
-type Reach = [i32; MAX_COMPONENTS];
-
-/// Any of them.
-const ANY_REACH: Reach = [i32::MAX; MAX_COMPONENTS];
-
-/// For each component of an MCU, the sum of the DC values of its blocks.
-pub type Sums = [i32; MAX_COMPONENTS];
-
-/// For each component of an MCU, the least and the greatest DC value of its blocks.
-pub type Spread = [(i32, i32); LEVELS];
-
-/// That of an MCU without blocks.
-const NO_SPREAD: Spread = [(i32::MAX, i32::MIN); LEVELS];
-
-/// One MCU that decoded.
-#[derive(Clone, Copy, Debug)]
-pub struct Unit {
-    /// What its [`Level`] comes from ([`Header::steps`], [`MIDDLE_LEVEL`]).
-    pub sums: Sums,
-    /// How far apart its blocks are, for who follows the data ([`follow`]).
-    pub spread: Spread,
-    /// How bright it is at its edges, for the same.
-    pub edges: Edges,
-    /// Where the next one begins.
-    pub behind: Place,
-}
-
-/// A place between two MCUs, with all it takes to go on from there.
-#[derive(Clone, Copy, Debug)]
-pub struct Place {
-    cursor: Cursor,
-    at: u64,
-}
-
-impl Place {
-    /// First byte that was not read on the way there.
-    ///
-    /// An MCU rarely ends on a byte. The bits left of the one before are kept.
-    #[must_use]
-    pub fn at(&self) -> u64 {
-        self.at
-    }
-
-    /// MCUs of the image before it.
-    #[must_use]
-    pub fn unit(&self) -> u32 {
-        self.cursor.decoded
-    }
-
-    /// The same place in a source where its byte lies at `at`.
-    #[must_use]
-    pub fn moved(self, at: u64) -> Self {
-        Self { at, ..self }
-    }
-
-    /// The place `skipped` bits behind the first one of `data`, at which `unit`
-    /// MCUs of the image of `header` lie before it, the last of which has such DC
-    /// `values`. `None` when no data begins there.
-    pub(super) fn within(
-        data: &[u8],
-        skipped: u8,
-        unit: u32,
-        values: DcValues,
-        header: &Header,
-    ) -> Option<Self> {
-        let (at, accumulator) = match data {
-            _ if skipped == 0 => (0, 0),
-            [0xFF, 0x00, ..] => (2, 0xFF),
-            [0xFF, ..] | [] => return None,
-            [byte, ..] => (1, u64::from(*byte)),
-        };
-        // A marker at the place itself is yet to come.
-        let interval = u32::from(header.restart_interval);
-        let restarts = unit.saturating_sub(1).checked_div(interval).unwrap_or(0);
-        Some(Self {
-            cursor: Cursor {
-                predictors: values,
-                decoded: unit,
-                expected_restart: u8::try_from(restarts % 8).unwrap_or(0),
-                accumulator,
-                bits: if skipped == 0 {
-                    0
-                } else {
-                    8_u32.checked_sub(u32::from(skipped))?
-                },
-                halt: Halt::None,
-            },
-            at,
-        })
-    }
-
-    /// The same place without the bits that are left of its byte. In front of a restart
-    /// marker they belong to nothing.
-    pub(super) fn aligned(self) -> Self {
-        let cursor = Cursor {
-            accumulator: 0,
-            bits: 0,
-            ..self.cursor
-        };
-        Self { cursor, ..self }
-    }
-
-    /// Bits of the byte before [`Place::at`] that belong to the next MCU.
-    pub(super) fn left(&self) -> u32 {
-        self.cursor.bits
-    }
-
-    /// The DC values that the next MCU goes on from.
-    pub(super) fn values(&self) -> DcValues {
-        self.cursor.predictors
-    }
-
-    /// Bits of its source before it, those of stuffed bytes included.
-    pub(super) fn bit(&self) -> u64 {
-        self.at * 8 - u64::from(self.cursor.bits)
+    fn outcome(
+        &self,
+        stop: ScanStop,
+        mcus_decoded: u32,
+        last_mcu_end: u64,
+        end: u64,
+    ) -> ScanOutcome {
+        ScanOutcome {
+            mcus_decoded,
+            mcus_required: self.mcu_count,
+            mcus_per_row: self.mcus_per_row,
+            mcu_height: self.mcu_height,
+            mcu_width: self.mcu_width,
+            width: self.width,
+            height: self.height,
+            end: ByteOffset::new(end),
+            last_mcu_end: ByteOffset::new(last_mcu_end),
+            stop,
+            restart_interval: self.restart_interval,
+        }
     }
 }
 
-/// For each component, the DC value of its last block, which the next one
-/// states how far it is from.
-pub(super) type DcValues = [i32; MAX_COMPONENTS];
+const SYNC_START_BYTES: usize = 32;
 
-/// How far a scan had got, with all it takes to go on from there.
-#[derive(Clone, Copy, Debug, Default)]
-struct Cursor {
-    predictors: DcValues,
-    decoded: u32,
-    expected_restart: u8,
-    /// Bits pulled but not yet consumed, most significant first.
-    accumulator: u64,
-    /// How many of `accumulator`'s low bits are valid.
-    bits: u32,
-    halt: Halt,
-}
+const SYNC_WINDOW_BYTES: usize = 4096;
 
-/// Walks the marker segments up to and including `SOS`. The other half of the
-/// answer is what there is to say of an image that ends the matter there.
-fn parse_header<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
-    seg: &mut Vec<u8>,
-) -> Result<Result<Header, ScanOutcome>, MediumError> {
-    let mut tables = Tables::default();
-    let mut frame: Option<Frame> = None;
-    let mut quantizers = [Quantizers::default(); MAX_TABLES];
-    let mut restart_interval = 0_u16;
-    // Whether the frame is progressive, lossless, hierarchical or arithmetic.
-    let mut is_foreign = false;
-    let mut stop = ScanStop::Broke;
-
-    let mut goes_on = jpeg::starts_image(bytes)?;
-    while goes_on && let Some(code) = jpeg::marker(bytes)? {
-        goes_on = match code {
-            jpeg::DHT => jpeg::read_segment(bytes, seg)? && tables.absorb(seg).is_some(),
-            jpeg::DQT => {
-                let is_whole = jpeg::read_segment(bytes, seg)?;
-                // Whether an image decodes does not depend on what these say.
-                read_quantizers(seg, &mut quantizers);
-                is_whole
-            }
-            jpeg::DRI => {
-                let interval = jpeg::read_interval(bytes)?;
-                restart_interval = interval.unwrap_or(0);
-                interval.is_some()
-            }
-            // Baseline and extended sequential, Huffman coded.
-            jpeg::SOF0 | jpeg::SOF1 => {
-                frame = if jpeg::read_segment(bytes, seg)? {
-                    Frame::parse(code, seg)
-                } else {
-                    None
-                };
-                frame.is_some()
-            }
-            _ if jpeg::is_frame(code) => {
-                is_foreign = true;
-                jpeg::skip_segment(bytes)?
-            }
-            jpeg::SOS => {
-                if !jpeg::read_segment(bytes, seg)? {
-                    break;
+pub(super) fn synchronize(
+    data: &[u8],
+    header: &JpegHeader,
+    scratch: &mut Scratch,
+) -> Option<DecoderPosition> {
+    let data = &data[..data.len().min(SYNC_WINDOW_BYTES)];
+    let mut positions: Vec<DecoderPosition> = Vec::new();
+    let mut first_shared = 0;
+    for start in 0..data.len().min(SYNC_START_BYTES) {
+        for skipped in 0..8 {
+            let rest = &data[start..];
+            let from = DecoderPosition::at_bit(rest, skipped, 0, DcValues::default(), header)?;
+            let from = from.rebased(from.byte_offset + start as u64);
+            let is_first = positions.is_empty();
+            let shared = for_each_position(data, from, header, scratch, |position| {
+                if is_first {
+                    positions.push(position);
+                    return ControlFlow::Continue(());
                 }
-                if is_foreign {
-                    stop = ScanStop::Unsupported;
-                    break;
+                let bit = position.bit_offset();
+                match positions.binary_search_by_key(&bit, DecoderPosition::bit_offset) {
+                    Ok(index) => ControlFlow::Break(index),
+                    Err(_) => ControlFlow::Continue(()),
                 }
-                let Some(frame) = frame else {
-                    break;
-                };
-                let Some(scan) = ScanHeader::parse(seg, &frame) else {
-                    break;
-                };
-                if scan.count < frame.count || !tables.hold_those_of(&scan) {
-                    stop = ScanStop::Unsupported;
-                    break;
-                }
-                let Some(geometry) = McuGeometry::of(&frame, &scan) else {
-                    break;
-                };
-                return Ok(Ok(Header {
-                    quantizers: scan.quantizers(&quantizers),
-                    reach: scan.reach(&quantizers, frame.precision),
-                    edges: std::array::from_fn(|component| {
-                        EdgeMap::new(&scan.entries[component], &quantizers)
-                    }),
-                    scan,
-                    tables,
-                    geometry,
-                    restart_interval,
-                    width: frame.width,
-                    height: frame.height,
-                }));
-            }
-            // Nothing the entropy decoder needs, and a length to skip that is
-            // trusted only as far as the read limit.
-            jpeg::DNL | jpeg::JPG | jpeg::DAC | 0xE0..=0xEF | jpeg::COM => {
-                jpeg::skip_segment(bytes)?
-            }
-            _ => false,
-        };
-    }
-    let end = bytes.pos();
-    Ok(Err(ScanOutcome::nothing(end, restart_interval, stop)))
-}
-
-/// What the coefficients of [`LINE_COEFFICIENTS`] were divided by, the DC
-/// coefficient first.
-type Quantizers = [u16; LINE_COEFFICIENTS.len()];
-
-/// Notes these values of every table in a `DQT` payload. Source: T.81 §B.2.4.1.
-fn read_quantizers(payload: &[u8], quantizers: &mut [Quantizers; MAX_TABLES]) {
-    let mut rest = payload;
-    while let [selector, values @ ..] = rest {
-        let wide = if selector >> 4 > 0 { 2 } else { 1 };
-        let Some(values) = values.get(..BLOCK_COEFFICIENTS * wide) else {
-            return;
-        };
-        if let Some(table) = quantizers.get_mut(usize::from(selector & 0x0F)) {
-            *table = LINE_COEFFICIENTS.map(|coefficient| {
-                let value = &values[coefficient * wide..][..wide];
-                value
-                    .iter()
-                    .fold(0, |sum, byte| sum << 8 | u16::from(*byte))
             });
-        }
-        rest = &rest[1 + values.len()..];
-    }
-}
-
-/// The frame header's geometry and components.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    /// Bits of a sample, eight or twelve.
-    precision: u8,
-    width: u32,
-    height: u32,
-    components: [Component; MAX_COMPONENTS],
-    count: usize,
-    hmax: u32,
-    vmax: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Component {
-    id: u8,
-    horizontal: u32,
-    vertical: u32,
-    /// Which quantisation table its coefficients were divided by.
-    quantizer: u8,
-}
-
-impl Frame {
-    /// Parses the payload of the marker `code`, which is `SOF0` or `SOF1`: precision,
-    /// dimensions, then for each component its id, packed sampling factors and
-    /// quantisation table. Source: T.81 §B.2.2.
-    fn parse(code: u8, payload: &[u8]) -> Option<Self> {
-        let precision = *payload.first()?;
-        // No decoder opens an image with another, nor with a fifth quantisation table.
-        // Source: T.81 Table B.2.
-        if precision != 8 && (code != jpeg::SOF1 || precision != 12) {
-            return None;
-        }
-        let height = u32::from(u16::from_be_bytes([*payload.get(1)?, *payload.get(2)?]));
-        let width = u32::from(u16::from_be_bytes([*payload.get(3)?, *payload.get(4)?]));
-        let count = usize::from(*payload.get(5)?);
-        if width == 0 || height == 0 || count == 0 || count > MAX_COMPONENTS {
-            return None;
-        }
-
-        let mut components = [Component::default(); MAX_COMPONENTS];
-        let mut hmax = 1_u32;
-        let mut vmax = 1_u32;
-        for (index, component) in components.iter_mut().take(count).enumerate() {
-            let at = 6 + index * 3;
-            let sampling = *payload.get(at + 1)?;
-            let horizontal = u32::from(sampling >> 4);
-            let vertical = u32::from(sampling & 0x0F);
-            let quantizer = *payload.get(at + 2)?;
-            if horizontal == 0
-                || vertical == 0
-                || horizontal > MAX_SAMPLING
-                || vertical > MAX_SAMPLING
-                || usize::from(quantizer) >= MAX_TABLES
-            {
-                return None;
-            }
-            *component = Component {
-                id: *payload.get(at)?,
-                horizontal,
-                vertical,
-                quantizer,
-            };
-            hmax = hmax.max(horizontal);
-            vmax = vmax.max(vertical);
-        }
-
-        Some(Self {
-            precision,
-            width,
-            height,
-            components,
-            count,
-            hmax,
-            vmax,
-        })
-    }
-
-    fn component(&self, id: u8) -> Option<Component> {
-        self.components
-            .iter()
-            .take(self.count)
-            .copied()
-            .find(|component| component.id == id)
-    }
-}
-
-/// The scan header: which components, and which Huffman tables each uses.
-#[derive(Clone, Copy, Debug)]
-struct ScanHeader {
-    entries: [ScanComponent; MAX_COMPONENTS],
-    count: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ScanComponent {
-    component: Component,
-    dc_table: usize,
-    ac_table: usize,
-    /// Blocks of it in one MCU: as many as its sampling factors make in a scan
-    /// of several components, and one in a scan of its own.
-    blocks: u32,
-}
-
-impl ScanComponent {
-    /// Blocks of it beside each other in an MCU, and blocks below each other.
-    fn layout(&self) -> (u32, u32) {
-        if self.blocks > 1 {
-            (self.component.horizontal, self.component.vertical)
-        } else {
-            (1, 1)
-        }
-    }
-}
-
-impl ScanHeader {
-    /// Parses an `SOS` payload. Source: T.81 §B.2.3.
-    ///
-    /// The three bytes behind the components tell the scans of a progressive
-    /// frame apart. Some encoders write anything there, and decoders of the
-    /// frames read here ignore it.
-    fn parse(payload: &[u8], frame: &Frame) -> Option<Self> {
-        let count = usize::from(*payload.first()?);
-        if count == 0 || count > MAX_COMPONENTS || count > frame.count {
-            return None;
-        }
-        let mut entries = [ScanComponent::default(); MAX_COMPONENTS];
-        for (index, entry) in entries.iter_mut().take(count).enumerate() {
-            let at = 1 + index * 2;
-            let selector = *payload.get(at + 1)?;
-            let dc_table = usize::from(selector >> 4);
-            let ac_table = usize::from(selector & 0x0F);
-            if dc_table >= MAX_TABLES || ac_table >= MAX_TABLES {
-                return None;
-            }
-            let component = frame.component(*payload.get(at)?)?;
-            *entry = ScanComponent {
-                component,
-                dc_table,
-                ac_table,
-                blocks: if count == 1 {
-                    1
-                } else {
-                    component.horizontal * component.vertical
-                },
-            };
-        }
-        Some(Self { entries, count })
-    }
-
-    /// Of `tables` the one of each component.
-    fn quantizers(&self, tables: &[Quantizers; MAX_TABLES]) -> [Quantizers; LEVELS] {
-        std::array::from_fn(|index| {
-            let entry = self.entries[..self.count].get(index);
-            let table = entry.map(|entry| usize::from(entry.component.quantizer));
-            let table = table.and_then(|table| tables.get(table));
-            table.copied().unwrap_or_default()
-        })
-    }
-
-    /// How far from zero the DC values of each component can lie when they were
-    /// divided by their entry of `tables`. Source: T.81 §A.3.3.
-    fn reach(&self, tables: &[Quantizers; MAX_TABLES], precision: u8) -> Reach {
-        // Eight times half of what a sample can be.
-        let furthest = 8 << (precision - 1);
-        let mut reach = ANY_REACH;
-        for (reach, entry) in reach.iter_mut().zip(&self.entries[..self.count]) {
-            let table = tables.get(usize::from(entry.component.quantizer));
-            if let Some(table) = table.filter(|table| table[0] > 0) {
-                let quantizer = i32::from(table[0]);
-                *reach = (furthest + DC_SLACK + quantizer / 2) / quantizer;
+            if !is_first {
+                first_shared = first_shared.max(shared.break_value()?);
             }
         }
-        reach
     }
+    positions.get(first_shared).copied()
 }
 
-/// The Huffman tables a frame has declared so far.
-#[derive(Clone, Debug, Default)]
-struct Tables {
-    dc: [Option<HuffTable>; MAX_TABLES],
-    ac: [Option<HuffTable>; MAX_TABLES],
-}
-
-impl Tables {
-    /// Whether every table `scan` uses has been declared. A frame of a video can
-    /// leave them out.
-    fn hold_those_of(&self, scan: &ScanHeader) -> bool {
-        let mut entries = scan.entries.iter().take(scan.count);
-        entries.all(|entry| self.dc[entry.dc_table].is_some() && self.ac[entry.ac_table].is_some())
-    }
-
-    /// Absorbs a `DHT` payload, which may hold several tables back to back.
-    /// Source: T.81 §B.2.4.2.
-    fn absorb(&mut self, payload: &[u8]) -> Option<()> {
-        let mut at = 0_usize;
-        while at < payload.len() {
-            let selector = *payload.get(at)?;
-            let class = selector >> 4;
-            let slot = usize::from(selector & 0x0F);
-            if class > 1 || slot >= MAX_TABLES {
-                return None;
-            }
-            let counts = payload.get(at + 1..at + 1 + MAX_CODE_BITS)?;
-            let total: usize = counts.iter().map(|&count| usize::from(count)).sum();
-            // A Huffman table cannot hold more values than there are symbols.
-            if total > 256 {
-                return None;
-            }
-            let values = payload.get(at + 1 + MAX_CODE_BITS..at + 1 + MAX_CODE_BITS + total)?;
-            let table = HuffTable::build(counts, values)?;
-            if class == 0 {
-                self.dc[slot] = Some(table);
-            } else {
-                self.ac[slot] = Some(table);
-            }
-            at += 1 + MAX_CODE_BITS + total;
+fn for_each_position<B>(
+    data: &[u8],
+    from: DecoderPosition,
+    header: &JpegHeader,
+    scratch: &mut Scratch,
+    mut each: impl FnMut(DecoderPosition) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let mut src = io::Cursor::new(data);
+    let limit = data.len() as u64;
+    let buffer = &mut scratch.read_buffer;
+    let mut bytes = ByteReader::new(&mut src, from.byte_offset, limit, buffer);
+    let mut decoder = McuDecoder::new(&mut bytes, header, &from, AnomalyPolicy::Tolerate);
+    while decoder.reader.halt == Halt::None {
+        if decoder.decode_blocks(|_| {}).is_some() {
+            decoder.reader.return_whole_bytes();
+            each(DecoderPosition {
+                dc_values: from.dc_values,
+                ..decoder.position()
+            })?;
         }
-        Some(())
     }
+    ControlFlow::Continue(())
 }
 
-/// Symbols one Huffman table may hold: codes map to byte values. Source: T.81
-/// §B.2.4.2.
-const MAX_SYMBOLS: usize = 256;
-
-/// Code bits one lookup resolves. Ten covers most of the codes an encoder
-/// emits, for two kilobytes per table; longer ones are walked bit by bit.
-const LUT_BITS: u32 = 10;
-
-/// Entries in a direct-lookup table: one per possible `LUT_BITS` prefix.
-const LUT_SIZE: usize = 1 << LUT_BITS;
-
-/// A prefix that no code of `LUT_BITS` or fewer bits matches. A real entry has
-/// its length in the high byte, so it is never zero.
-const LUT_MISS: u16 = 0;
-
-/// A canonical Huffman decoding table, in the form T.81 §F.2.2.3 uses. All
-/// inline, because a search copies the tables of an image once per fragment it
-/// keeps.
-#[derive(Clone, Debug)]
-struct HuffTable {
-    /// Symbol and code length for every `LUT_BITS`-bit prefix, packed as
-    /// `(length << 8) | symbol`, or [`LUT_MISS`].
-    lut: [u16; LUT_SIZE],
-    /// Smallest code of each length, indexed by length.
-    mincode: [i32; MAX_CODE_BITS + 1],
-    /// Largest code of each length; `-1` when the length has no codes.
-    maxcode: [i32; MAX_CODE_BITS + 1],
-    /// Index into `values` of the first symbol of each length.
-    valptr: [usize; MAX_CODE_BITS + 1],
-    values: [u8; MAX_SYMBOLS],
-    symbols: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnomalyPolicy {
+    Tolerate,
+    Stop,
 }
 
-impl HuffTable {
-    fn build(counts: &[u8], values: &[u8]) -> Option<Self> {
-        let mut mincode = [0_i32; MAX_CODE_BITS + 1];
-        let mut maxcode = [-1_i32; MAX_CODE_BITS + 1];
-        let mut valptr = [0_usize; MAX_CODE_BITS + 1];
-
-        let mut code = 0_i32;
-        let mut index = 0_usize;
-        for length in 1..=MAX_CODE_BITS {
-            let count = usize::from(*counts.get(length - 1)?);
-            if count == 0 {
-                // No codes of this length: `maxcode` stays -1, which matches
-                // nothing.
-                code <<= 1;
-                continue;
-            }
-            valptr[length] = index;
-            mincode[length] = code;
-            code = code.checked_add(i32::try_from(count).ok()?)?;
-            maxcode[length] = code - 1;
-            index += count;
-            // A canonical table's codes must stay within their bit width.
-            if code > 1 << length {
-                return None;
-            }
-            code <<= 1;
+fn decode_scan<R: Read + Seek>(
+    bytes: &mut ByteReader<'_, R>,
+    header: &JpegHeader,
+    from: DecoderPosition,
+    anomalies: AnomalyPolicy,
+    mut each: impl FnMut(&DecodedMcu) -> ControlFlow<()>,
+) -> Result<ScanOutcome, MediumError> {
+    bytes.restart_blank_search();
+    let mut decoder = McuDecoder::new(bytes, header, &from, anomalies);
+    let (mut last, mut last_before_blank) = (None, None);
+    let stop = loop {
+        if decoder.mcu_index >= header.mcu_count() {
+            break decoder.check_image_end(last)?;
         }
-
-        let mut symbols = [0_u8; MAX_SYMBOLS];
-        let taken = values.len().min(MAX_SYMBOLS);
-        symbols[..taken].copy_from_slice(&values[..taken]);
-        let mut table = Self {
-            lut: [LUT_MISS; LUT_SIZE],
-            mincode,
-            maxcode,
-            valptr,
-            values: symbols,
-            symbols: taken,
+        if !decoder.pass_restart()? {
+            break decoder.reader.stop_reason();
+        }
+        let Some(mcu) = decoder.next_measured()? else {
+            break decoder.reader.stop_reason();
         };
-        table.fill_lut();
-        Some(table)
+        let is_past_blank = mcu.next.byte_offset > decoder.reader.bytes.first_blank_sector;
+        if anomalies == AnomalyPolicy::Stop && (is_past_blank || decoder.reader.has_stray_fill) {
+            break ScanStop::Broke;
+        }
+        last = Some(mcu.next);
+        if !is_past_blank {
+            last_before_blank = last;
+        }
+        if each(&mcu).is_break() {
+            break ScanStop::StoppedByCaller;
+        }
+    };
+
+    let McuDecoder { mut reader, .. } = decoder;
+    reader.return_whole_bytes();
+    let mut end = reader.bytes.position();
+    if matches!(stop, ScanStop::Broke | ScanStop::Short | ScanStop::Long) {
+        end = (end - reader.fill_bytes).min(reader.bytes.first_blank_sector);
+        last = last_before_blank;
+    }
+    let (mcus_decoded, last_mcu_end) = last.map_or((from.mcu_index, end), |last| {
+        (last.mcu_index, last.byte_offset)
+    });
+    Ok(header.outcome(stop, mcus_decoded, last_mcu_end, end))
+}
+
+struct McuDecoder<'a, 'b, R> {
+    header: &'a JpegHeader,
+    reader: BitReader<'a, 'b, R>,
+    anomalies: AnomalyPolicy,
+    dc_values: DcValues,
+    mcu_index: u32,
+    next_restart: u8,
+}
+
+impl<'a, 'b, R: Read + Seek> McuDecoder<'a, 'b, R> {
+    fn new(
+        bytes: &'a mut ByteReader<'b, R>,
+        header: &'a JpegHeader,
+        from: &DecoderPosition,
+        anomalies: AnomalyPolicy,
+    ) -> Self {
+        Self {
+            header,
+            reader: BitReader::new(bytes, from),
+            anomalies,
+            dc_values: from.dc_values,
+            mcu_index: from.mcu_index,
+            next_restart: from.next_restart,
+        }
     }
 
-    /// The code of `symbol`, and how many bits it has. `None` when there is none.
-    fn code(&self, symbol: u8) -> Option<(u32, u32)> {
-        let index = self.values[..self.symbols]
-            .iter()
-            .position(|value| *value == symbol)?;
-        (1..=MAX_CODE_BITS).find_map(|length| {
-            let into = i32::try_from(index.checked_sub(self.valptr[length])?).ok()?;
-            let code = self.mincode[length].checked_add(into)?;
-            let is_one = code <= self.maxcode[length];
-            is_one.then_some((u32::try_from(code).ok()?, u32::try_from(length).ok()?))
+    fn position(&self) -> DecoderPosition {
+        DecoderPosition {
+            byte_offset: self.reader.bytes.position(),
+            bit_buffer: self.reader.bit_buffer,
+            buffered_bits: self.reader.buffered_bits,
+            dc_values: self.dc_values,
+            mcu_index: self.mcu_index,
+            next_restart: self.next_restart,
+        }
+    }
+
+    fn pass_restart(&mut self) -> Result<bool, MediumError> {
+        let interval = u32::from(self.header.restart_interval);
+        if self.mcu_index == 0 || !self.mcu_index.is_multiple_of(interval) {
+            return Ok(true);
+        }
+        if self.reader.read_marker()? != Some(jpeg::RST0 + self.next_restart) {
+            return Ok(false);
+        }
+        self.reader.resume();
+        self.next_restart = (self.next_restart + 1) % 8;
+        self.dc_values = DcValues::default();
+        Ok(true)
+    }
+
+    fn next_measured(&mut self) -> Result<Option<DecodedMcu>, MediumError> {
+        let mut dc_ranges = EMPTY_DC_RANGES;
+        let mut edge_rows = EdgeRows::default();
+        let dc_sums = match self.anomalies {
+            AnomalyPolicy::Tolerate => self.next_mcu(|_| {}),
+            AnomalyPolicy::Stop => self.next_mcu(|block| {
+                if let Some((least, most)) = dc_ranges.get_mut(block.component_index) {
+                    *least = (*least).min(block.coefficients[0]);
+                    *most = (*most).max(block.coefficients[0]);
+                }
+                edge_rows.add(block);
+            }),
+        }?;
+        Ok(dc_sums.map(|dc_sums| {
+            self.mcu_index += 1;
+            DecodedMcu {
+                dc_sums,
+                dc_ranges,
+                edge_rows,
+                next: self.position(),
+            }
+        }))
+    }
+
+    #[inline]
+    fn next_mcu(&mut self, each: impl FnMut(&Block<'_>)) -> Result<Option<DcSums>, MediumError> {
+        let dc_sums = self.decode_blocks(each);
+        if dc_sums.is_some() {
+            self.reader.return_whole_bytes();
+        } else {
+            self.reader.check_medium()?;
+        }
+        Ok(dc_sums)
+    }
+
+    #[inline]
+    fn decode_blocks(&mut self, mut each: impl FnMut(&Block<'_>)) -> Option<DcSums> {
+        let mut dc_sums: DcSums = [0; MAX_COMPONENTS];
+        let values = self.dc_values.iter_mut().zip(&mut dc_sums);
+        for (component_index, (component, (dc_value, dc_sum))) in
+            self.header.components.iter().zip(values).enumerate()
+        {
+            for row in 0..component.blocks_down {
+                for column in 0..component.blocks_across {
+                    let mut coefficients = VerticalCoefficients::default();
+                    let reader = &mut self.reader;
+                    reader.read_block(component, dc_value, |coefficient, value| {
+                        if let Some(vertical) = coefficients.get_mut(VERTICAL_INDEX[coefficient]) {
+                            *vertical = value;
+                        }
+                    })?;
+                    if self.anomalies == AnomalyPolicy::Stop
+                        && dc_value.saturating_abs() > component.dc_limit
+                    {
+                        return None;
+                    }
+                    coefficients[0] = *dc_value;
+                    *dc_sum = dc_sum.wrapping_add(*dc_value);
+                    each(&Block {
+                        component,
+                        component_index,
+                        column,
+                        row,
+                        coefficients,
+                    });
+                }
+            }
+        }
+        Some(dc_sums)
+    }
+
+    fn check_image_end(&mut self, last: Option<DecoderPosition>) -> Result<ScanStop, MediumError> {
+        if self.reader.read_marker()? == Some(jpeg::EOI) {
+            return Ok(ScanStop::Complete);
+        }
+        let at = self.reader.bytes.position();
+        let is_long = match last {
+            Some(last) => self.has_more_mcus(&last)?,
+            None => false,
+        };
+        self.reader.bytes.move_to(at);
+        Ok(if is_long {
+            ScanStop::Long
+        } else {
+            ScanStop::Broke
         })
     }
 
-    /// How a DC value goes `off` from the one before, or on the way there as this
-    /// table lets it: the category of the step, and the step.
-    fn step(&self, off: i32) -> Option<(u8, i32)> {
-        /// The largest category that a decoder takes.
-        const MOST: u8 = 15;
+    fn has_more_mcus(&mut self, last: &DecoderPosition) -> Result<bool, MediumError> {
+        const MOST: usize = 512;
 
-        let has = |category: &u8| self.code(*category).is_some();
-        let category = i32::BITS - off.unsigned_abs().leading_zeros();
-        let category = u8::try_from(category).unwrap_or(u8::MAX);
-        if category <= MOST && has(&category) {
-            return Some((category, off));
+        if last
+            .mcu_index
+            .is_multiple_of(u32::from(self.header.restart_interval))
+        {
+            return Ok(false);
         }
-        let sign = if off < 0 { -1 } else { 1 };
-        // As far as it gets.
-        if let Some(less) = (1..=MOST.min(category)).rev().find(has) {
-            return Some((less, sign * ((1 << less) - 1)));
+        self.reader.bytes.move_to(last.byte_offset);
+        let mut decoder = McuDecoder::new(
+            self.reader.bytes,
+            self.header,
+            last,
+            AnomalyPolicy::Tolerate,
+        );
+        let mut end = None;
+        for _ in 0..MOST {
+            if decoder.next_mcu(|_| {})?.is_none() {
+                break;
+            }
+            end = Some(decoder.reader.bytes.position());
         }
-        // Too far, so that the next step leads back there.
-        let more = (category..=MOST).find(has)?;
-        Some((more, sign * (1 << (more - 1)) + off))
+        Ok(end.is_some_and(|end| decoder.reader.marker_at(end) == Some(jpeg::EOI)))
     }
 
-    /// Appends how many codes of each length there are, and what they stand for.
-    fn describe(&self, out: &mut Vec<u8>) {
-        let codes = self.mincode.iter().zip(&self.maxcode).skip(1);
-        out.extend(codes.flat_map(|(first, last)| {
-            let count = if *last < 0 { 0 } else { last - first + 1 };
-            u16::try_from(count).unwrap_or(u16::MAX).to_be_bytes()
-        }));
-        out.extend(&self.values[..self.symbols]);
-    }
-
-    /// Records, for every short prefix, what the walk over the code would
-    /// decide.
-    ///
-    /// A code of `length` bits answers for every prefix that begins with it.
-    /// One the walk would refuse, because its symbol lies outside the table,
-    /// stays [`LUT_MISS`].
-    fn fill_lut(&mut self) {
-        for length in 1..=LUT_BITS as usize {
-            if self.maxcode[length] < 0 {
+    fn decode_stretch(&mut self, each: &mut impl FnMut(WalkEvent, u64)) -> Result<(), MediumError> {
+        let interval = u32::from(self.header.restart_interval);
+        let mut at = self.reader.bytes.position();
+        each(WalkEvent::Entered, at);
+        self.dc_values = DcValues::default();
+        let mut since_restart = 0;
+        let mut next_restart = None;
+        loop {
+            let mut top_row = UnscaledTopRow::default();
+            let dc_sums = self.next_mcu(|block| top_row.add(block))?;
+            if let Some(dc_sums) = dc_sums.filter(|_| interval == 0 || since_restart < interval) {
+                since_restart += 1;
+                at = self.reader.bytes.position();
+                each(WalkEvent::Mcu(dc_sums, top_row), at);
                 continue;
             }
-            for code in self.mincode[length]..=self.maxcode[length] {
-                let Ok(offset) = usize::try_from(code - self.mincode[length]) else {
-                    continue;
-                };
-                let Some(symbol) = self
-                    .valptr
-                    .get(length)
-                    .and_then(|base| base.checked_add(offset))
-                    .filter(|at| *at < self.symbols)
-                    .and_then(|at| self.values.get(at))
-                    .copied()
-                else {
-                    continue;
-                };
-                let Ok(code) = usize::try_from(code) else {
-                    continue;
-                };
-                let shift = LUT_BITS as usize - length;
-                let first = code << shift;
-                let length = u16::try_from(length).unwrap_or(u16::MAX);
-                let entry = (length << 8) | u16::from(symbol);
-                let end = (first + (1 << shift)).min(LUT_SIZE);
-                if let Some(slots) = self.lut.get_mut(first..end) {
-                    slots.fill(entry);
+            match self.reader.marker_at(at) {
+                Some(code @ jpeg::RST0..=jpeg::RST7)
+                    if interval > 0
+                        && next_restart
+                            .is_none_or(|next| next == code && since_restart == interval) =>
+                {
+                    self.reader.resume();
+                    at = self.reader.bytes.position();
+                    if next_restart.is_none() {
+                        each(WalkEvent::Restarted, at);
+                    }
+                    next_restart = Some(jpeg::RST0 + (code - jpeg::RST0 + 1) % 8);
+                    since_restart = 0;
+                    self.dc_values = DcValues::default();
+                }
+                Some(jpeg::EOI) if interval == 0 || next_restart.is_some() => {
+                    each(WalkEvent::ImageEnded, at);
+                    return Ok(());
+                }
+                _ => {
+                    self.reader.return_whole_bytes();
+                    each(WalkEvent::Faulted, self.reader.data_end());
+                    return Ok(());
                 }
             }
         }
     }
 }
 
-/// Where the bit reader stopped feeding.
+const FAST_FILL_BYTES: u32 = 7;
+
+struct BitReader<'a, 'b, R> {
+    bytes: &'a mut ByteReader<'b, R>,
+    bit_buffer: u64,
+    buffered_bits: u32,
+    returnable_bytes: u32,
+    halt: Halt,
+    failure: Option<MediumError>,
+    fill_bytes: u64,
+    has_stray_fill: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Halt {
-    /// Still inside entropy-coded data.
     #[default]
     None,
-    /// A marker was met; the scan cannot continue through it.
     Marker(u8),
-    /// The read limit or the medium ended.
     Ended,
 }
 
-/// Bytes one fast refill pulls: enough for about eleven symbols before the next
-/// check. Eight would leave no room in a `u64` for the leftover bits of a
-/// partial byte.
-const FAST_FILL_BYTES: u32 = 7;
-
-/// Reads entropy-coded bits, undoing byte stuffing and stopping at markers.
-///
-/// Fragments are cut at the position this reports, so what was read ahead is
-/// handed back ([`BitReader::settle`]) wherever that position is looked at.
-struct BitReader<'a, 'b, R> {
-    bytes: &'a mut Bytes<'b, R>,
-    /// Bits pulled but not yet consumed, most significant first.
-    accumulator: u64,
-    /// How many of `accumulator`'s low bits are valid.
-    bits: u32,
-    /// Whole bytes at the end of `accumulator` that a fast refill pulled, which
-    /// [`BitReader::settle`] may give back. Each took one byte of the source;
-    /// one the slow path pulled may have taken two, as `FF 00`, and is not
-    /// counted.
-    clean: u32,
-    halt: Halt,
-    /// Fill bytes in the marker that ended the data.
-    fill: u64,
-    /// Whether there was fill in the data itself, where no marker followed it.
-    is_filled: bool,
-}
-
 impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
-    /// A reader carrying on from where `cursor` left off, leftover bits
-    /// included: an MCU rarely ends on a byte.
-    fn resuming(bytes: &'a mut Bytes<'b, R>, cursor: Cursor) -> Self {
+    fn new(bytes: &'a mut ByteReader<'b, R>, from: &DecoderPosition) -> Self {
         Self {
             bytes,
-            accumulator: cursor.accumulator,
-            bits: cursor.bits,
-            // A cursor is taken settled, with no whole byte to hand back.
-            clean: 0,
-            halt: cursor.halt,
-            fill: 0,
-            is_filled: false,
+            bit_buffer: from.bit_buffer,
+            buffered_bits: from.buffered_bits,
+            returnable_bytes: 0,
+            halt: Halt::None,
+            failure: None,
+            fill_bytes: 0,
+            has_stray_fill: false,
         }
     }
 
-    /// Pulls [`FAST_FILL_BYTES`] at once when none of them is `0xFF`. Called
-    /// only with an empty accumulator, so that everything in it is whole, clean
-    /// bytes and [`BitReader::settle`] can count them.
+    fn read_block(
+        &mut self,
+        component: &ScanComponent,
+        dc_value: &mut i32,
+        mut each: impl FnMut(usize, i32),
+    ) -> Option<()> {
+        let category = self.read_symbol(&component.dc_table)?;
+        if category > MAX_DC_CATEGORY {
+            return None;
+        }
+        if category > 0 {
+            let difference = self.read_coefficient(category.into())?;
+            *dc_value = dc_value.wrapping_add(difference);
+        }
+        let mut coefficient = 1;
+        while coefficient < BLOCK_COEFFICIENTS {
+            let symbol = self.read_symbol(&component.ac_table)?;
+            match (symbol >> 4, symbol & 0x0F) {
+                (15, 0) => coefficient += 16,
+                (_, 0) => return Some(()),
+                (run, size) => {
+                    coefficient += usize::from(run);
+                    if coefficient >= BLOCK_COEFFICIENTS {
+                        return None;
+                    }
+                    each(coefficient, self.read_coefficient(size.into())?);
+                    coefficient += 1;
+                }
+            }
+        }
+        (coefficient == BLOCK_COEFFICIENTS).then_some(())
+    }
+
     #[inline]
-    fn fast_fill(&mut self) -> bool {
-        debug_assert_eq!(self.bits, 0, "a fast refill assumes an empty accumulator");
-        let Some(packed) = self.bytes.take_clean(FAST_FILL_BYTES as usize) else {
-            return false;
+    fn read_coefficient(&mut self, size: u32) -> Option<i32> {
+        let bits = if self.buffered_bits >= size {
+            self.buffered_bits -= size;
+            ((self.bit_buffer >> self.buffered_bits) & 0xFFFF) as i32 & ((1 << size) - 1)
+        } else {
+            (0..size).try_fold(0, |bits, _| Some(bits << 1 | self.read_bit()?))?
         };
-        self.accumulator = packed;
-        self.bits = FAST_FILL_BYTES * 8;
-        self.clean = FAST_FILL_BYTES;
-        true
+        Some(if bits < 1 << (size - 1) {
+            bits - (1 << size) + 1
+        } else {
+            bits
+        })
     }
 
-    /// Gives back every whole buffered byte. At every MCU boundary, where the
-    /// position is looked at, the reader is then within one byte of what was
-    /// really consumed.
     #[inline]
-    fn settle(&mut self) {
-        let whole = (self.bits / 8).min(self.clean);
-        if whole == 0 {
-            return;
+    fn read_symbol(&mut self, table: &HuffmanTable) -> Option<u8> {
+        if self.buffered_bits >= LUT_BITS {
+            let prefix = (self.bit_buffer >> (self.buffered_bits - LUT_BITS)) & LUT_MASK;
+            let entry = table.lut[prefix as usize];
+            if entry != LUT_MISS {
+                let [length, symbol] = entry.to_be_bytes();
+                self.buffered_bits -= u32::from(length);
+                return Some(symbol);
+            }
         }
-        let shift = whole * 8;
-        self.bytes.rewind(whole as usize);
-        self.accumulator >>= shift;
-        self.bits -= shift;
-        self.clean -= whole;
+        let mut code = 0;
+        for length in 1..=MAX_CODE_BITS {
+            code = code << 1 | self.read_bit()?;
+            if code <= table.max_code[length] {
+                let offset = usize::try_from(code - table.min_code[length]).ok()?;
+                let symbols = &table.symbols[..table.symbol_count];
+                return symbols
+                    .get(table.first_symbol_index[length] + offset)
+                    .copied();
+            }
+        }
+        None
     }
 
-    /// Pulls the next byte of entropy data, resolving `FF 00` and noting the
-    /// marker that ends the scan. Source: T.81 §B.1.1.5.
-    fn next_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
-        if self.halt != Halt::None {
-            return Ok(None);
+    #[inline]
+    fn read_bit(&mut self) -> Option<i32> {
+        if self.buffered_bits == 0 {
+            self.refill()?;
         }
+        self.buffered_bits -= 1;
+        Some(((self.bit_buffer >> self.buffered_bits) & 1) as i32)
+    }
+
+    #[inline]
+    fn refill(&mut self) -> Option<()> {
+        let unescaped = self.bytes.take_unescaped(FAST_FILL_BYTES as usize);
+        (self.bit_buffer, self.buffered_bits, self.returnable_bytes) = match unescaped {
+            Some(packed) => (packed, FAST_FILL_BYTES * 8, FAST_FILL_BYTES),
+            None => (u64::from(self.next_data_byte()?), 8, 0),
+        };
+        Some(())
+    }
+
+    fn next_data_byte(&mut self) -> Option<u8> {
+        self.read_data_byte().unwrap_or_else(|failure| {
+            self.halt = Halt::Ended;
+            self.failure = Some(failure);
+            None
+        })
+    }
+
+    fn read_data_byte(&mut self) -> Result<Option<u8>, MediumError> {
         match self.bytes.next()? {
-            // It introduces either stuffing, fill bytes, or a marker.
             Some(0xFF) => {}
             Some(byte) => return Ok(Some(byte)),
             None => {
@@ -1580,167 +954,60 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
                 return Ok(None);
             }
         }
-        let second = self.bytes.pos();
-        let code = jpeg::marker_code(self.bytes)?;
+        let second = self.bytes.position();
+        let code = jpeg::read_marker_code(self.bytes)?;
         if code == Some(0x00) {
-            self.is_filled |= self.bytes.pos() > second + 1;
+            self.has_stray_fill |= self.bytes.position() > second + 1;
             return Ok(Some(0xFF));
         }
-        self.end(code, second);
+        self.halt_at(code, second);
         Ok(None)
     }
 
-    /// Notes the marker that ended the data and was just read. Without fill,
-    /// its second byte was at `second` and its last.
-    // Out of line, because inlined it slows the loop that reads the bytes.
     #[inline(never)]
-    fn end(&mut self, code: Option<u8>, second: u64) {
+    fn halt_at(&mut self, code: Option<u8>, second: u64) {
         self.halt = code.map_or(Halt::Ended, Halt::Marker);
-        self.fill = self.bytes.pos().saturating_sub(second + 1);
+        self.fill_bytes = self.bytes.position().saturating_sub(second + 1);
     }
 
-    /// One bit, most significant first; `None` once the data ends.
+    fn check_medium(&mut self) -> Result<(), MediumError> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
     #[inline]
-    fn bit(&mut self) -> Result<Option<u32>, MediumError> {
-        if self.bits == 0 && !self.fast_fill() {
-            let Some(byte) = self.next_data_byte()? else {
-                return Ok(None);
-            };
-            self.accumulator = u64::from(byte);
-            self.bits = 8;
-            self.clean = 0;
-        }
-        self.bits -= 1;
-        Ok(Some(((self.accumulator >> self.bits) & 1) as u32))
+    fn return_whole_bytes(&mut self) {
+        let whole = (self.buffered_bits / 8).min(self.returnable_bytes);
+        self.bytes.rewind(whole as usize);
+        self.bit_buffer >>= whole * 8;
+        self.buffered_bits -= whole * 8;
+        self.returnable_bytes -= whole;
     }
 
-    /// `count` bits as an unsigned value: in one piece when they are buffered,
-    /// and otherwise bit by bit, which refills and meets the markers.
-    #[inline]
-    fn receive(&mut self, count: u32) -> Result<Option<u32>, MediumError> {
-        if count == 0 {
-            return Ok(Some(0));
-        }
-        if self.bits >= count {
-            self.bits -= count;
-            let mask = (1_u64 << count) - 1;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "count is at most the 16 bits a coefficient category can ask for"
-            )]
-            return Ok(Some(((self.accumulator >> self.bits) & mask) as u32));
-        }
-        let mut value = 0_u32;
-        for _ in 0..count {
-            let Some(bit) = self.bit()? else {
-                return Ok(None);
-            };
-            value = (value << 1) | bit;
-        }
-        Ok(Some(value))
+    fn read_marker(&mut self) -> Result<Option<u8>, MediumError> {
+        self.return_whole_bytes();
+        self.buffered_bits = 0;
+        let second = self.bytes.position() + 1;
+        let code = jpeg::read_marker(self.bytes)?;
+        self.halt_at(code, second);
+        Ok(code)
     }
 
-    /// Decodes one Huffman-coded symbol. Source: T.81 §F.2.2.3.
-    ///
-    /// Most codes are short and buffered, and the lookup resolves them without
-    /// reading anything. The walk below decides the others.
-    #[inline]
-    fn symbol(&mut self, table: &HuffTable) -> Result<Option<u8>, MediumError> {
-        if self.bits >= LUT_BITS {
-            // The mask bounds the value to LUT_SIZE, so the table indexes it.
-            let prefix = usize::try_from(
-                (self.accumulator >> (self.bits - LUT_BITS)) & (LUT_SIZE as u64 - 1),
-            )
-            .unwrap_or(0);
-            let entry = table.lut[prefix];
-            if entry != LUT_MISS {
-                self.bits -= u32::from(entry >> 8);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the low byte of the entry is the symbol"
-                )]
-                return Ok(Some(entry as u8));
-            }
-        }
-        let mut code = 0_i32;
-        for length in 1..=MAX_CODE_BITS {
-            let Some(bit) = self.bit()? else {
-                return Ok(None);
-            };
-            code = (code << 1) | i32::try_from(bit).unwrap_or(0);
-            if table.maxcode[length] >= code {
-                let offset = usize::try_from(code - table.mincode[length]).unwrap_or(usize::MAX);
-                return Ok(table
-                    .valptr
-                    .get(length)
-                    .and_then(|base| base.checked_add(offset))
-                    .filter(|at| *at < table.symbols)
-                    .and_then(|at| table.values.get(at))
-                    .copied());
-            }
-        }
-        // Sixteen bits without matching a code: not this table's data.
-        Ok(None)
-    }
-
-    /// Drops the bits up to the next byte boundary, as a restart marker or the
-    /// end of a scan requires. Source: T.81 §B.1.1.5.
-    fn align(&mut self) {
-        // First the whole bytes go back, or they would be dropped with the
-        // bits.
-        self.settle();
-        self.bits = 0;
-        self.clean = 0;
-    }
-
-    /// The marker that stopped the scan, read now if it has not been met yet.
-    fn marker(&mut self) -> Result<Option<u8>, MediumError> {
-        if self.halt == Halt::None {
-            // Nothing has ended the data yet, so the next bytes must be the
-            // marker.
-            self.align();
-            let second = self.bytes.pos() + 1;
-            let code = jpeg::marker(self.bytes)?;
-            self.end(code, second);
-        }
-        Ok(match self.halt {
-            Halt::Marker(code) => Some(code),
-            Halt::Ended | Halt::None => None,
-        })
-    }
-
-    /// The marker that ended the data, when it began at `at`, where the last MCU
-    /// ended. One further on cut another short.
     fn marker_at(&self, at: u64) -> Option<u8> {
-        let Halt::Marker(code) = self.halt else {
-            return None;
-        };
-        (self.broke_at() == at).then_some(code)
+        match self.halt {
+            Halt::Marker(code) if self.data_end() == at => Some(code),
+            _ => None,
+        }
     }
 
-    /// The byte behind what was read of data that does not go on: its position, or
-    /// where the marker began that ended it.
-    fn broke_at(&self) -> u64 {
-        let marker = match self.halt {
-            Halt::Marker(_) => self.fill + 2,
+    fn data_end(&self) -> u64 {
+        let marker_bytes = match self.halt {
+            Halt::Marker(_) => self.fill_bytes + 2,
             Halt::None | Halt::Ended => 0,
         };
-        self.bytes.pos().saturating_sub(marker)
+        self.bytes.position() - marker_bytes
     }
 
-    /// Goes to the next sector, to read whatever is there as data.
-    fn enter_next_sector(&mut self) {
-        let into = self.bytes.pos() % SECTOR_BYTES as u64;
-        self.bytes.skip(SECTOR_BYTES as u64 - into);
-        self.halt = Halt::None;
-        self.fill = 0;
-        self.accumulator = 0;
-        self.bits = 0;
-        self.clean = 0;
-    }
-
-    /// What there is to say of data that did not decode.
-    fn broke(&self) -> ScanStop {
+    fn stop_reason(&self) -> ScanStop {
         if self.halt == Halt::Marker(jpeg::EOI) {
             ScanStop::Short
         } else {
@@ -1748,436 +1015,551 @@ impl<'a, 'b, R: Read + Seek> BitReader<'a, 'b, R> {
         }
     }
 
-    /// The place it is at, `decoded` MCUs into the scan. It has to be settled.
-    fn place(&self, predictors: DcValues, decoded: u32, expected_restart: u8) -> Place {
-        Place {
-            cursor: Cursor {
-                predictors,
-                decoded,
-                expected_restart,
-                accumulator: self.accumulator,
-                bits: self.bits,
-                halt: self.halt,
-            },
-            at: self.bytes.pos(),
-        }
-    }
-
-    /// Clears a consumed restart marker so decoding can resume after it.
     fn resume(&mut self) {
-        if matches!(self.halt, Halt::Marker(_)) {
-            self.halt = Halt::None;
-            self.fill = 0;
-        }
-        self.align();
+        self.halt = Halt::None;
+        self.fill_bytes = 0;
+    }
+
+    fn skip_to_next_sector(&mut self) {
+        let into_sector = self.bytes.position() % SECTOR_BYTES as u64;
+        self.bytes.skip(SECTOR_BYTES as u64 - into_sector);
+        self.resume();
     }
 }
 
-/// What a decode does at what hardly any image holds: a sector of one value
-/// throughout, a block brighter than white or darker than black, or fill bytes that
-/// no marker follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Odd {
-    /// It goes on, since a flat picture can hold the first and a careless encoder
-    /// write the others, and an image that decodes to its end keeps all of it.
-    MayPass,
-    /// It ends there.
-    Ends,
+#[derive(Default)]
+struct HeaderSegments {
+    dc_tables: [Option<Arc<HuffmanTable>>; MAX_TABLES],
+    ac_tables: [Option<Arc<HuffmanTable>>; MAX_TABLES],
+    quantizers: [VerticalQuantizers; MAX_TABLES],
+    frame: Option<Frame>,
+    restart_interval: u16,
+    has_unsupported_frame: bool,
+    has_scan: bool,
 }
 
-/// Decodes the scan from `start` on, telling `each` of every MCU until it says
-/// `false`, and returns how much of the frame that accounted for.
-fn decode_scan<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
-    header: &Header,
-    start: Cursor,
-    odd: Odd,
-    mut each: impl FnMut(&Unit) -> bool,
-) -> Result<ScanOutcome, MediumError> {
-    let (geometry, restart_interval) = (header.geometry, header.restart_interval);
-    let (width, height) = (header.width, header.height);
-    let reach = match odd {
-        Odd::MayPass => ANY_REACH,
-        Odd::Ends => header.reach,
-    };
-
-    bytes.watch_for_blank();
-    let mut reader = BitReader::resuming(bytes, start);
-    let mut predictors = start.predictors;
-    let mut decoded = start.decoded;
-    let mut expected_restart = start.expected_restart;
-    // The last MCU boundary reached, where a later decode may go on. Inside an
-    // MCU the predictors and the bits describe a block that is half read.
-    let mut snapshot: Option<Place> = None;
-    // The last one before the first blank sector, once the decoder is past that.
-    let mut before_blank = None;
-    let mut is_past_blank = false;
-
-    let stop = loop {
-        if decoded >= geometry.total {
-            break ended(&mut reader, header, snapshot)?;
+impl HeaderSegments {
+    fn read<R: Read + Seek>(
+        bytes: &mut ByteReader<'_, R>,
+        payload: &mut Vec<u8>,
+    ) -> Result<Self, MediumError> {
+        let mut segments = Self::default();
+        let mut may_go_on = jpeg::read_soi(bytes)?;
+        while may_go_on && let Some(code) = jpeg::read_marker(bytes)? {
+            may_go_on = segments.read_segment(code, bytes, payload)?;
         }
-        if restart_interval > 0
-            && decoded > 0
-            && decoded.is_multiple_of(u32::from(restart_interval))
-        {
-            // They run RST0 to RST7 in order. A stream that skips one is not
-            // this scan.
-            reader.align();
-            if reader.marker()? != Some(jpeg::RST0 + expected_restart) {
-                break reader.broke();
+        Ok(segments)
+    }
+
+    fn read_segment<R: Read + Seek>(
+        &mut self,
+        code: u8,
+        bytes: &mut ByteReader<'_, R>,
+        payload: &mut Vec<u8>,
+    ) -> Result<bool, MediumError> {
+        Ok(match code {
+            jpeg::DHT => {
+                jpeg::read_segment(bytes, payload)? && self.read_huffman_tables(payload).is_some()
             }
-            expected_restart = (expected_restart + 1) % 8;
-            predictors = [0_i32; MAX_COMPONENTS];
-            reader.resume();
-        }
-
-        let (mut edges, mut spread) = (Edges::default(), NO_SPREAD);
-        let unit = match odd {
-            Odd::MayPass => decode_mcu(&mut reader, header, &mut predictors, &reach, |_, _| {}),
-            Odd::Ends => decode_mcu(
-                &mut reader,
-                header,
-                &mut predictors,
-                &reach,
-                |place, column| {
-                    if let Some((least, greatest)) = spread.get_mut(place.component) {
-                        (*least, *greatest) = ((*least).min(column[0]), (*greatest).max(column[0]));
-                    }
-                    header.add_to_edges(&mut edges, place, column);
-                },
-            ),
-        };
-        let Some(sums) = unit? else {
-            break reader.broke();
-        };
-        if odd == Odd::Ends && reader.is_filled {
-            break ScanStop::Broke;
-        }
-        decoded += 1;
-        reader.settle();
-        let at = reader.bytes.pos();
-        if at > reader.bytes.blank && !is_past_blank {
-            is_past_blank = true;
-            before_blank = snapshot;
-            if odd == Odd::Ends {
-                break ScanStop::Broke;
+            jpeg::DQT => {
+                let is_whole = jpeg::read_segment(bytes, payload)?;
+                self.read_quantizers(payload);
+                is_whole
             }
-        }
-        let behind = reader.place(predictors, decoded, expected_restart);
-        snapshot = Some(behind);
-        if !each(&Unit {
-            sums,
-            spread,
-            edges,
-            behind,
-        }) {
-            break ScanStop::Left;
-        }
-    };
-
-    reader.settle();
-    let mut end = reader.bytes.pos();
-    if matches!(stop, ScanStop::Broke | ScanStop::Short | ScanStop::Long) {
-        // An erased area reads as fill, or as flat blocks. Behind a scan that
-        // broke off, it is no part of the image.
-        end = (end - reader.fill).min(reader.bytes.blank);
-        if is_past_blank {
-            snapshot = before_blank;
-            decoded = snapshot.map_or(start.decoded, |last| last.cursor.decoded);
-        }
-    }
-    Ok(ScanOutcome {
-        mcus_decoded: decoded,
-        mcus_required: geometry.total,
-        mcus_across: geometry.across,
-        mcu_rows: geometry.rows,
-        mcu_columns: geometry.columns,
-        restart_interval,
-        width,
-        height,
-        end: ByteOffset::new(end),
-        settled: ByteOffset::new(snapshot.map_or(end, |last| last.at)),
-        stop,
-    })
-}
-
-/// How a scan ends once every MCU is accounted for, the `last` of them included. The
-/// frame must end there.
-fn ended<R: Read + Seek>(
-    reader: &mut BitReader<'_, '_, R>,
-    header: &Header,
-    last: Option<Place>,
-) -> Result<ScanStop, MediumError> {
-    reader.align();
-    if reader.marker()? == Some(jpeg::EOI) {
-        return Ok(ScanStop::Complete);
-    }
-    // A `DNL` segment may follow by the letter of T.81, and a frame that needs one
-    // has stated its height already.
-    let at = reader.bytes.pos();
-    let is_long = match last {
-        Some(last) => goes_on(reader.bytes, header, last)?,
-        None => false,
-    };
-    reader.bytes.go_to(at);
-    Ok(if is_long {
-        ScanStop::Long
-    } else {
-        ScanStop::Broke
-    })
-}
-
-/// Whether more MCUs follow the `last` one of a frame, up to the end of the image.
-fn goes_on<R: Read + Seek>(
-    bytes: &mut Bytes<'_, R>,
-    header: &Header,
-    last: Place,
-) -> Result<bool, MediumError> {
-    /// Most MCUs that are looked at. When more follow, an image is broken for the
-    /// bytes they take.
-    const MOST: usize = 512;
-
-    // No MCU follows the last one of an interval, only a marker.
-    let interval = u32::from(header.restart_interval);
-    if interval > 0 && last.cursor.decoded.is_multiple_of(interval) {
-        return Ok(false);
-    }
-    bytes.go_to(last.at);
-    let mut reader = BitReader::resuming(bytes, last.cursor);
-    let mut predictors = last.cursor.predictors;
-    let mut end = None;
-    for _ in 0..MOST {
-        let unit = decode_mcu(&mut reader, header, &mut predictors, &ANY_REACH, |_, _| {})?;
-        if unit.is_none() {
-            break;
-        }
-        reader.settle();
-        end = Some(reader.bytes.pos());
-    }
-    Ok(end.is_some_and(|end| reader.marker_at(end) == Some(jpeg::EOI)))
-}
-
-/// Which block of an MCU one is: of which component, and which of those.
-#[derive(Clone, Copy)]
-struct BlockPlace {
-    component: usize,
-    block: u32,
-}
-
-/// Decodes one minimum coded unit, and tells `each` what its blocks say; `None`
-/// when the data is not one, or one of its DC values lies further from zero than
-/// `reach`.
-fn decode_mcu<R: Read + Seek>(
-    reader: &mut BitReader<'_, '_, R>,
-    header: &Header,
-    predictors: &mut [i32; MAX_COMPONENTS],
-    reach: &Reach,
-    mut each: impl FnMut(BlockPlace, &Column),
-) -> Result<Option<Sums>, MediumError> {
-    let Header { scan, tables, .. } = header;
-    let mut sums: Sums = [0; MAX_COMPONENTS];
-    let entries = scan.entries.iter().take(scan.count).zip(reach);
-    let entries = entries.zip(predictors.iter_mut()).zip(&mut sums);
-    for (component, (((entry, reach), predictor), sum)) in entries.enumerate() {
-        let (Some(dc), Some(ac)) = (
-            tables.dc[entry.dc_table].as_ref(),
-            tables.ac[entry.ac_table].as_ref(),
-        ) else {
-            return Ok(None);
-        };
-        for block in 0..entry.blocks {
-            let mut column = Column::default();
-            let is_whole = decode_block(reader, dc, ac, predictor, |coefficient, raw, size| {
-                if let Some(value) = column.get_mut(LINE_PLACES[coefficient]) {
-                    *value = extend(raw, size);
-                }
-            })?;
-            if !is_whole || predictor.saturating_abs() > *reach {
-                return Ok(None);
+            jpeg::DRI => {
+                let interval = jpeg::read_restart_interval(bytes)?;
+                self.restart_interval = interval.unwrap_or(0);
+                interval.is_some()
             }
-            column[0] = *predictor;
-            each(BlockPlace { component, block }, &column);
-            *sum = sum.wrapping_add(*predictor);
-        }
-    }
-    Ok(Some(sums))
-}
-
-/// Which of `LINE_COEFFICIENTS` each coefficient of a block is, and more than
-/// there are for all others.
-const LINE_PLACES: [usize; BLOCK_COEFFICIENTS] = {
-    let mut places = [LINE_COEFFICIENTS.len(); BLOCK_COEFFICIENTS];
-    let mut place = 0;
-    while place < LINE_COEFFICIENTS.len() {
-        places[LINE_COEFFICIENTS[place]] = place;
-        place += 1;
-    }
-    places
-};
-
-/// What `LINE_SHARES` become with the usual quantizers, without the DC
-/// coefficient.
-const TYPICAL_SHARES: [Shares; LINE_SHAPES.len()] = {
-    let mut shares = LINE_SHAPES;
-    let mut shape = 0;
-    while shape < shares.len() {
-        let mut place = 0;
-        while place < LINE_SHARES.len() {
-            shares[shape][place] *= LINE_SHARES[place];
-            place += 1;
-        }
-        shape += 1;
-    }
-    shares
-};
-
-/// Decodes the coefficients of one 8x8 block and drops them, but for telling
-/// `each` where every one behind the first lies, with its bits and how many they
-/// are. After a wrong splice a code that is in no table, or a run that leaves the
-/// block, comes within a handful of bytes.
-fn decode_block<R: Read + Seek>(
-    reader: &mut BitReader<'_, '_, R>,
-    dc: &HuffTable,
-    ac: &HuffTable,
-    predictor: &mut i32,
-    mut each: impl FnMut(usize, u32, u32),
-) -> Result<bool, MediumError> {
-    // DC coefficient: a category, then that many bits of difference.
-    // Source: T.81 §F.2.2.1.
-    let Some(category) = reader.symbol(dc)? else {
-        return Ok(false);
-    };
-    // The difference category cannot exceed the coefficient's bit width.
-    if category > 15 {
-        return Ok(false);
-    }
-    if category > 0 {
-        let Some(raw) = reader.receive(u32::from(category))? else {
-            return Ok(false);
-        };
-        *predictor = predictor.wrapping_add(extend(raw, u32::from(category)));
-    }
-
-    // AC coefficients: run-length pairs until end of block.
-    // Source: T.81 §F.2.2.2.
-    let mut coefficient = 1_usize;
-    while coefficient < BLOCK_COEFFICIENTS {
-        let Some(symbol) = reader.symbol(ac)? else {
-            return Ok(false);
-        };
-        let run = usize::from(symbol >> 4);
-        let size = u32::from(symbol & 0x0F);
-        if size == 0 {
-            if run == 15 {
-                // A run of sixteen zeroes, which still has to fit the block.
-                coefficient += 16;
-                continue;
+            jpeg::SOF0 | jpeg::SOF1 => {
+                self.frame = if jpeg::read_segment(bytes, payload)? {
+                    Frame::parse(code, payload)
+                } else {
+                    None
+                };
+                self.frame.is_some()
             }
-            // End of block.
-            return Ok(true);
-        }
-        coefficient += run;
-        if coefficient >= BLOCK_COEFFICIENTS {
-            return Ok(false);
-        }
-        let Some(raw) = reader.receive(size)? else {
-            return Ok(false);
-        };
-        each(coefficient, raw, size);
-        coefficient += 1;
+            _ if jpeg::is_frame(code) => {
+                self.has_unsupported_frame = true;
+                jpeg::skip_segment(bytes)?
+            }
+            jpeg::SOS => {
+                self.has_scan = jpeg::read_segment(bytes, payload)?;
+                false
+            }
+            jpeg::DNL | jpeg::JPG | jpeg::DAC | 0xE0..=0xEF | jpeg::COM => {
+                jpeg::skip_segment(bytes)?
+            }
+            _ => false,
+        })
     }
-    Ok(coefficient == BLOCK_COEFFICIENTS)
-}
 
-/// Sign-extends a `size`-bit value the way T.81 §F.2.2.1 defines.
-fn extend(value: u32, size: u32) -> i32 {
-    if size == 0 {
-        return 0;
-    }
-    let threshold = 1_u32 << (size - 1);
-    let value = i64::from(value);
-    if value < i64::from(threshold) {
-        i32::try_from(value - (1_i64 << size) + 1).unwrap_or(0)
-    } else {
-        i32::try_from(value).unwrap_or(0)
-    }
-}
-
-/// How the frame's samples divide into minimum coded units.
-#[derive(Clone, Copy, Debug)]
-struct McuGeometry {
-    across: u32,
-    total: u32,
-    /// Pixel rows and columns one MCU spans.
-    rows: u32,
-    columns: u32,
-}
-
-impl McuGeometry {
-    /// Source: T.81 §A.2.2 (interleaved) and §A.2.3 (non-interleaved).
-    fn of(frame: &Frame, scan: &ScanHeader) -> Option<Self> {
-        let (across, down, rows, columns) = if scan.count == 1 {
-            // A single-component scan is a grid of that component's blocks.
-            let component = scan.entries[0].component;
-            let width = ceil_div(frame.width.checked_mul(component.horizontal)?, frame.hmax);
-            let height = ceil_div(frame.height.checked_mul(component.vertical)?, frame.vmax);
-            (
-                ceil_div(width, BLOCK_SAMPLES),
-                ceil_div(height, BLOCK_SAMPLES),
-                BLOCK_SAMPLES.checked_mul(frame.vmax)? / component.vertical.max(1),
-                BLOCK_SAMPLES.checked_mul(frame.hmax)? / component.horizontal.max(1),
-            )
-        } else {
-            let mcu_width = BLOCK_SAMPLES.checked_mul(frame.hmax)?;
-            let mcu_height = BLOCK_SAMPLES.checked_mul(frame.vmax)?;
-            (
-                ceil_div(frame.width, mcu_width),
-                ceil_div(frame.height, mcu_height),
-                mcu_height,
-                mcu_width,
-            )
-        };
-        let total = across.checked_mul(down)?;
-        if total == 0 || total > MAX_MCUS {
-            return None;
+    fn read_huffman_tables(&mut self, mut payload: &[u8]) -> Option<()> {
+        while let Some((&selector, rest)) = payload.split_first() {
+            let tables = match selector >> 4 {
+                0 => &mut self.dc_tables,
+                1 => &mut self.ac_tables,
+                _ => return None,
+            };
+            let table = tables.get_mut(usize::from(selector & 0x0F))?;
+            let (counts, rest) = rest.split_first_chunk()?;
+            let symbols = counts.iter().copied().map(usize::from).sum();
+            let (symbols, rest) = rest.split_at_checked(symbols)?;
+            *table = Some(Arc::new(HuffmanTable::build(counts, symbols)?));
+            payload = rest;
         }
-        Some(Self {
-            across,
-            total,
-            rows: rows.max(1),
-            columns: columns.max(1),
+        Some(())
+    }
+
+    fn read_quantizers(&mut self, mut payload: &[u8]) {
+        while let Some((&selector, rest)) = payload.split_first() {
+            let bytes = if selector >> 4 > 0 { 2 } else { 1 };
+            let Some((values, rest)) = rest.split_at_checked(BLOCK_COEFFICIENTS * bytes) else {
+                return;
+            };
+            if let Some(table) = self.quantizers.get_mut(usize::from(selector & 0x0F)) {
+                *table = VERTICAL_COEFFICIENTS.map(|coefficient| {
+                    let value = &values[coefficient * bytes..][..bytes];
+                    value
+                        .iter()
+                        .fold(0, |sum, byte| sum << 8 | u16::from(*byte))
+                });
+            }
+            payload = rest;
+        }
+    }
+
+    fn into_header(self, sos: &[u8]) -> Result<JpegHeader, ScanStop> {
+        if !self.has_scan {
+            return Err(ScanStop::Broke);
+        }
+        if self.has_unsupported_frame {
+            return Err(ScanStop::Unsupported);
+        }
+        let frame = self.frame.as_ref().ok_or(ScanStop::Broke)?;
+        let selected = frame.select(sos).ok_or(ScanStop::Broke)?;
+        if selected.len() < frame.components.len() {
+            return Err(ScanStop::Unsupported);
+        }
+        let components: Option<_> = selected
+            .iter()
+            .map(|selected| self.scan_component(selected, frame))
+            .collect();
+        let [mcu_width, mcu_height] = frame.mcu_size();
+        let mcus_per_row = frame.width.div_ceil(mcu_width);
+        Ok(JpegHeader {
+            components: components.ok_or(ScanStop::Unsupported)?,
+            restart_interval: self.restart_interval,
+            width: frame.width,
+            height: frame.height,
+            mcu_width,
+            mcu_height,
+            mcus_per_row,
+            mcu_count: mcus_per_row * frame.height.div_ceil(mcu_height),
+        })
+    }
+
+    fn scan_component(&self, selected: &SelectedComponent, frame: &Frame) -> Option<ScanComponent> {
+        let component = selected.component;
+        let quantizers = self.quantizers[component.quantizer];
+        Some(ScanComponent {
+            dc_table: Arc::clone(self.dc_tables[selected.dc_table].as_ref()?),
+            ac_table: Arc::clone(self.ac_tables[selected.ac_table].as_ref()?),
+            blocks_across: component.blocks_across,
+            blocks_down: component.blocks_down,
+            quantizers,
+            row_weights: row_weights(quantizers.map(f32::from)),
+            dc_limit: frame.dc_limit(i32::from(quantizers[0])),
         })
     }
 }
 
-fn ceil_div(value: u32, divisor: u32) -> u32 {
-    if divisor == 0 {
-        return 0;
+#[derive(Debug)]
+struct Frame {
+    precision: u8,
+    width: u32,
+    height: u32,
+    components: Vec<FrameComponent>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FrameComponent {
+    id: u8,
+    blocks_across: u16,
+    blocks_down: u16,
+    quantizer: usize,
+}
+
+struct SelectedComponent {
+    component: FrameComponent,
+    dc_table: usize,
+    ac_table: usize,
+}
+
+impl Frame {
+    fn parse(code: u8, payload: &[u8]) -> Option<Self> {
+        let (&[precision, h0, h1, w0, w1, count], declared) = payload.split_first_chunk()?;
+        if precision != 8 && (code != jpeg::SOF1 || precision != 12) {
+            return None;
+        }
+        let [height, width] = [[h0, h1], [w0, w1]].map(|size| u32::from(u16::from_be_bytes(size)));
+        let count = usize::from(count);
+        if width == 0 || height == 0 || !(1..=MAX_COMPONENTS).contains(&count) {
+            return None;
+        }
+        let components = declared
+            .as_chunks()
+            .0
+            .get(..count)?
+            .iter()
+            .map(|&[id, sampling, quantizer]| {
+                let factors = [sampling >> 4, sampling & 0x0F].map(u16::from);
+                let are_valid = factors
+                    .iter()
+                    .all(|factor| SAMPLING_FACTORS.contains(factor));
+                let [blocks_across, blocks_down] = if count == 1 { [1, 1] } else { factors };
+                let quantizer = usize::from(quantizer);
+                (are_valid && quantizer < MAX_TABLES).then_some(FrameComponent {
+                    id,
+                    blocks_across,
+                    blocks_down,
+                    quantizer,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            precision,
+            width,
+            height,
+            components,
+        })
     }
-    value.div_ceil(divisor)
+
+    fn mcu_size(&self) -> [u32; 2] {
+        let factors = self.components.iter().fold([1, 1], |[across, down], own| {
+            [across.max(own.blocks_across), down.max(own.blocks_down)]
+        });
+        factors.map(|blocks| BLOCK_SAMPLES * u32::from(blocks))
+    }
+
+    fn select(&self, payload: &[u8]) -> Option<Vec<SelectedComponent>> {
+        let (&count, selected) = payload.split_first()?;
+        let count = usize::from(count);
+        if !(1..=self.components.len()).contains(&count) {
+            return None;
+        }
+        selected
+            .as_chunks()
+            .0
+            .get(..count)?
+            .iter()
+            .map(|&[id, tables]| {
+                let [dc_table, ac_table] = [tables >> 4, tables & 0x0F].map(usize::from);
+                let component = *self
+                    .components
+                    .iter()
+                    .find(|component| component.id == id)?;
+                (dc_table.max(ac_table) < MAX_TABLES).then_some(SelectedComponent {
+                    component,
+                    dc_table,
+                    ac_table,
+                })
+            })
+            .collect()
+    }
+
+    fn dc_limit(&self, quantizer: i32) -> i32 {
+        let furthest = 8 << (self.precision - 1);
+        if quantizer > 0 {
+            (furthest + DC_SLACK + quantizer / 2) / quantizer
+        } else {
+            i32::MAX
+        }
+    }
+}
+
+const MAX_SYMBOLS: usize = 256;
+
+const LUT_BITS: u32 = 10;
+
+const LUT_SIZE: usize = 1 << LUT_BITS;
+
+const LUT_MASK: u64 = (1 << LUT_BITS) - 1;
+
+const LUT_MISS: u16 = 0;
+
+#[derive(Clone, Debug)]
+struct HuffmanTable {
+    lut: [u16; LUT_SIZE],
+    min_code: [i32; MAX_CODE_BITS + 1],
+    max_code: [i32; MAX_CODE_BITS + 1],
+    first_symbol_index: [usize; MAX_CODE_BITS + 1],
+    symbols: [u8; MAX_SYMBOLS],
+    symbol_count: usize,
+}
+
+impl HuffmanTable {
+    fn build(counts: &[u8; MAX_CODE_BITS], symbols: &[u8]) -> Option<Self> {
+        let mut table = Self {
+            lut: [LUT_MISS; LUT_SIZE],
+            min_code: [0; MAX_CODE_BITS + 1],
+            max_code: [-1; MAX_CODE_BITS + 1],
+            first_symbol_index: [0; MAX_CODE_BITS + 1],
+            symbols: [0; MAX_SYMBOLS],
+            symbol_count: symbols.len(),
+        };
+        table
+            .symbols
+            .get_mut(..symbols.len())?
+            .copy_from_slice(symbols);
+        let (mut code, mut index) = (0, 0);
+        for (length, &count) in (1..).zip(counts) {
+            if count > 0 {
+                table.first_symbol_index[length] = index;
+                table.min_code[length] = code;
+                index += usize::from(count);
+                code += i32::from(count);
+                table.max_code[length] = code - 1;
+                if code > 1 << length {
+                    return None;
+                }
+            }
+            code <<= 1;
+        }
+        table.fill_lut(counts);
+        Some(table)
+    }
+
+    fn fill_lut(&mut self, counts: &[u8; MAX_CODE_BITS]) {
+        let lengths = (1..)
+            .zip(counts)
+            .flat_map(|(length, &count)| iter::repeat_n(length, count.into()));
+        let mut unfilled = self.lut.iter_mut();
+        for (length, &symbol) in lengths.zip(&self.symbols[..self.symbol_count]) {
+            let entry = u16::from_be_bytes([length, symbol]);
+            unfilled
+                .by_ref()
+                .take(LUT_SIZE >> length)
+                .for_each(|slot| *slot = entry);
+        }
+    }
+
+    fn code_of(&self, symbol: u8) -> Option<(u32, u32)> {
+        let index = self.symbols[..self.symbol_count]
+            .iter()
+            .position(|value| *value == symbol)?;
+        (1..=MAX_CODE_BITS).find_map(|length| {
+            let offset = index.checked_sub(self.first_symbol_index[length])?;
+            let code = self.min_code[length] + i32::try_from(offset).ok()?;
+            let bits = u32::try_from(length).ok()?;
+            (code <= self.max_code[length]).then_some((code.cast_unsigned(), bits))
+        })
+    }
+
+    fn dc_step_towards(&self, difference: i32) -> Option<(u8, i32)> {
+        let has_code = |category: &u8| self.code_of(*category).is_some();
+        let bits = i32::BITS - difference.unsigned_abs().leading_zeros();
+        let category = u8::try_from(bits).unwrap_or(u8::MAX);
+        if category <= MAX_DC_CATEGORY && has_code(&category) {
+            return Some((category, difference));
+        }
+        let sign = if difference < 0 { -1 } else { 1 };
+        if let Some(category) = (1..=MAX_DC_CATEGORY.min(category)).rev().find(has_code) {
+            return Some((category, sign * ((1 << category) - 1)));
+        }
+        let category = (category..=MAX_DC_CATEGORY).find(has_code)?;
+        Some((category, sign * (1 << (category - 1)) + difference))
+    }
+
+    fn append_key(&self, out: &mut Vec<u8>) {
+        for (first, last) in self.min_code.iter().zip(&self.max_code).skip(1) {
+            out.extend(u16::try_from(last - first + 1).unwrap_or(0).to_be_bytes());
+        }
+        out.extend(&self.symbols[..self.symbol_count]);
+    }
+}
+
+pub const LEVEL_COMPONENTS: usize = 3;
+
+pub type Level = [f32; LEVEL_COMPONENTS];
+
+pub const MID_LEVEL: f32 = 128.0;
+
+pub const ROW_HALVES: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLevel {
+    pub brightness: [f32; ROW_HALVES],
+    pub color: [f32; LEVEL_COMPONENTS - 1],
+}
+
+impl Default for RowLevel {
+    fn default() -> Self {
+        Self {
+            brightness: [MID_LEVEL; ROW_HALVES],
+            color: [MID_LEVEL; LEVEL_COMPONENTS - 1],
+        }
+    }
+}
+
+impl RowLevel {
+    #[must_use]
+    pub fn level(&self) -> Level {
+        let [left, right] = self.brightness;
+        let [blue, red] = self.color;
+        [left.midpoint(right), blue, red]
+    }
+
+    fn add(&mut self, block: &Block<'_>, offset: f32) {
+        if block.component_index == 0 {
+            block.add_to_halves(&mut self.brightness, offset);
+        } else {
+            block.add_to_color(&mut self.color, offset);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeRows {
+    pub top: RowLevel,
+    pub bottom: RowLevel,
+}
+
+impl EdgeRows {
+    fn add(&mut self, block: &Block<'_>) {
+        let [top, bottom] = block.edge_offsets(&block.component.row_weights);
+        if block.row == 0 {
+            self.top.add(block, top);
+        }
+        if block.row + 1 == block.component.blocks_down {
+            self.bottom.add(block, bottom);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UnscaledTopRow {
+    pub dc: [f32; ROW_HALVES],
+    pub above_dc: [f32; ROW_HALVES],
+    pub color_above_dc: [f32; LEVEL_COMPONENTS - 1],
+}
+
+impl UnscaledTopRow {
+    fn add(&mut self, block: &Block<'_>) {
+        if block.row > 0 {
+            return;
+        }
+        let [top, _] = block.edge_offsets(&TYPICAL_ROW_WEIGHTS[block.component_index.min(1)]);
+        if block.component_index == 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a DC value of a picture takes 16 bits"
+            )]
+            block.add_to_halves(&mut self.dc, block.coefficients[0] as f32);
+            block.add_to_halves(&mut self.above_dc, top);
+        } else {
+            block.add_to_color(&mut self.color_above_dc, top);
+        }
+    }
+}
+
+struct Block<'a> {
+    component: &'a ScanComponent,
+    component_index: usize,
+    column: u16,
+    row: u16,
+    coefficients: VerticalCoefficients,
+}
+
+impl Block<'_> {
+    fn edge_offsets(&self, weights: &RowWeights) -> [f32; 2] {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a coefficient of a picture takes 16 bits, and of what is no picture no digit \
+                      counts"
+        )]
+        let added: RowWeights =
+            std::array::from_fn(|index| self.coefficients[index] as f32 * weights[index]);
+        let (even, odd) = added
+            .as_chunks()
+            .0
+            .iter()
+            .fold((0.0, 0.0), |(even, odd), [one, other]| {
+                (even + one, odd + other)
+            });
+        [even + odd, even - odd]
+    }
+
+    fn add_to_halves(&self, halves: &mut [f32; ROW_HALVES], offset: f32) {
+        let across = self.component.blocks_across;
+        if across == 1 {
+            *halves = halves.map(|half| half + offset);
+        } else {
+            let half = usize::from(self.column * 2 >= across);
+            halves[half] += offset * 2.0 / f32::from(across);
+        }
+    }
+
+    fn add_to_color(&self, color: &mut [f32; LEVEL_COMPONENTS - 1], offset: f32) {
+        if let Some(color) = color.get_mut(self.component_index - 1) {
+            *color += offset / f32::from(self.component.blocks_across);
+        }
+    }
+}
+
+const VERTICAL_COEFFICIENTS: [usize; 8] = [0, 2, 3, 9, 10, 20, 21, 35];
+
+const VERTICAL_INDEX: [usize; BLOCK_COEFFICIENTS] = {
+    let mut indices = [VERTICAL_COEFFICIENTS.len(); BLOCK_COEFFICIENTS];
+    let mut index = 0;
+    while index < VERTICAL_COEFFICIENTS.len() {
+        indices[VERTICAL_COEFFICIENTS[index]] = index;
+        index += 1;
+    }
+    indices
+};
+
+type VerticalCoefficients = [i32; VERTICAL_COEFFICIENTS.len()];
+
+type VerticalQuantizers = [u16; VERTICAL_COEFFICIENTS.len()];
+
+type RowWeights = [f32; VERTICAL_COEFFICIENTS.len()];
+
+const ROW_WEIGHTS: RowWeights = [
+    0.125, 0.173_380, 0.163_320, 0.146_984, 0.125, 0.098_211, 0.067_650, 0.034_488,
+];
+
+const TYPICAL_ROW_WEIGHTS: [RowWeights; 2] = [
+    row_weights([0.0, 1.0, 1.167, 1.167, 1.5, 2.0, 4.083, 6.0]),
+    row_weights([0.0, 1.0, 1.333, 2.611, 5.5, 5.5, 5.5, 5.5]),
+];
+
+const fn row_weights(mut quantizers: RowWeights) -> RowWeights {
+    let mut index = 0;
+    while index < quantizers.len() {
+        quantizers[index] *= ROW_WEIGHTS[index];
+        index += 1;
+    }
+    quantizers
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HuffTable, LUT_BITS, LUT_MISS, LUT_SIZE, MAX_CODE_BITS};
+    use super::{HuffmanTable, LUT_BITS, LUT_MISS, LUT_SIZE, MAX_CODE_BITS};
 
-    /// What the walk of T.81 §F.2.2.3 decides for a short prefix, written a
-    /// second time from the loop in [`BitReader::symbol`], so that the lookup
-    /// is compared with something other than itself.
-    fn canonical(table: &HuffTable, prefix: u16) -> Option<(u8, u32)> {
+    fn canonical(table: &HuffmanTable, prefix: u16) -> Option<(u8, u32)> {
         let mut code = 0_i32;
         for length in 1..=LUT_BITS as usize {
             let bit = i32::from((prefix >> (LUT_BITS as usize - length)) & 1);
             code = (code << 1) | bit;
-            if table.maxcode[length] >= code {
-                let offset = usize::try_from(code - table.mincode[length]).unwrap_or(usize::MAX);
+            if table.max_code[length] >= code {
+                let offset = usize::try_from(code - table.min_code[length]).unwrap_or(usize::MAX);
                 let symbol = table
-                    .valptr
+                    .first_symbol_index
                     .get(length)
                     .and_then(|base| base.checked_add(offset))
-                    .filter(|at| *at < table.symbols)
-                    .and_then(|at| table.values.get(at))
+                    .filter(|at| *at < table.symbol_count)
+                    .and_then(|at| table.symbols.get(at))
                     .copied()?;
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -2189,44 +1571,30 @@ mod tests {
         None
     }
 
-    /// Tables of every shape: codes of one length, of many lengths, a single
-    /// code, a full byte of codes, and counts that describe more symbols than
-    /// there are.
-    fn tables() -> Vec<HuffTable> {
-        let mut built = Vec::new();
-        let values: Vec<u8> = (0..=255_u8).collect();
-
-        for length in 1..=MAX_CODE_BITS {
-            let mut counts = [0_u8; MAX_CODE_BITS];
-            let available = 1_usize << length.min(8);
-            counts[length - 1] = u8::try_from(available.min(255)).unwrap_or(255);
-            if let Some(table) = HuffTable::build(&counts, &values) {
-                built.push(table);
-            }
-        }
-
-        // One code of every length.
-        let spread = [1_u8; MAX_CODE_BITS];
-        if let Some(table) = HuffTable::build(&spread, &values) {
-            built.push(table);
-        }
-
-        // Counts that promise more symbols than there are, which the walk
-        // refuses.
-        let mut greedy = [0_u8; MAX_CODE_BITS];
-        greedy[7] = 200;
-        if let Some(table) = HuffTable::build(&greedy, &values[..4]) {
-            built.push(table);
-        }
-
-        assert!(built.len() > 4, "the shapes must actually build");
-        built
+    fn tables() -> Vec<HuffmanTable> {
+        let symbols: Vec<u8> = (0..=255).collect();
+        let codes_of_length = |length: usize, codes: u8| {
+            let mut counts = [0; MAX_CODE_BITS];
+            counts[length - 1] = codes;
+            counts
+        };
+        let tables: Vec<HuffmanTable> = (1..=MAX_CODE_BITS)
+            .map(|length| {
+                let codes = u8::try_from(1 << length.min(8)).unwrap_or(u8::MAX);
+                (codes_of_length(length, codes), symbols.len())
+            })
+            .chain([
+                ([1; MAX_CODE_BITS], symbols.len()),
+                (codes_of_length(8, 200), 4),
+            ])
+            .filter_map(|(counts, len)| HuffmanTable::build(&counts, &symbols[..len]))
+            .collect();
+        assert!(tables.len() > 4, "the shapes must actually build");
+        tables
     }
 
-    /// A table need not have a code for how far a value lies. Whichever it has, some
-    /// of them lead there, and each is read as what was written.
     #[test]
-    fn a_dc_value_is_come_to_with_the_codes_there_are() {
+    fn any_dc_value_is_reached_with_the_codes_there_are() {
         for categories in [
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][..],
             &[0, 3, 7],
@@ -2235,12 +1603,12 @@ mod tests {
         ] {
             let mut counts = [0; MAX_CODE_BITS];
             counts[3] = u8::try_from(categories.len()).expect("a few");
-            let table = HuffTable::build(&counts, categories).expect("a table");
+            let table = HuffmanTable::build(&counts, categories).expect("a table");
             for goal in [0_i32, 1, -1, 6, -7, 100, -1023, 1024, 2047] {
                 let [mut value, mut steps] = [0; 2];
                 while value != goal || steps == 0 {
-                    let (category, step) = table.step(goal - value).expect("a way");
-                    let (code, bits) = table.code(category).expect("one it has");
+                    let (category, step) = table.dc_step_towards(goal - value).expect("a way");
+                    let (code, bits) = table.code_of(category).expect("one it has");
                     let prefix = u16::try_from(code << (LUT_BITS - bits)).expect("a prefix");
                     assert_eq!(canonical(&table, prefix), Some((category, bits)));
                     let bits = i32::BITS - step.unsigned_abs().leading_zeros();
@@ -2256,9 +1624,6 @@ mod tests {
         }
     }
 
-    /// The lookup stands in front of what decides whether bytes are a
-    /// photograph, so it has to be the answer of the walk and no approximation.
-    /// Every prefix there is gets compared.
     #[test]
     fn the_lookup_agrees_with_the_canonical_walk_on_every_prefix() {
         for table in tables() {

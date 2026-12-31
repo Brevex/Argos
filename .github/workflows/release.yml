@@ -1,9 +1,7 @@
 name: Release
 
-# Installers are built from a tag and from nothing else, so the artefacts on a
-# release page always correspond to a commit someone named. `workflow_dispatch`
-# builds the same four bundles and stops short of publishing, which is how a
-# change to the packaging is tried before a version number is spent on it.
+# A tag builds the installers and publishes them. `workflow_dispatch` only builds
+# them, to try a change to the packaging.
 on:
   push:
     tags: ["v*"]
@@ -14,9 +12,7 @@ env:
 
 jobs:
   version:
-    # Seconds, and it runs first: three bundle jobs are the best part of an
-    # hour, and a tag that disagrees with the manifests would produce
-    # installers whose file names lie about what is inside them.
+    # First, because it takes seconds and the bundles take most of an hour.
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
@@ -40,17 +36,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 22.04 rather than latest: a bundle linked against the glibc of
-          # 24.04 refuses to start on Debian 12 and on Ubuntu 22.04, which is
-          # most of the machines that would install a .deb.
+          # With the glibc of 24.04 it would not start on Debian 12 or Ubuntu 22.04.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: deb,rpm
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-          # One .dmg for both Mac architectures, so nobody has to know which
-          # machine they have. The engine is lipo'd below to match.
+          # One .dmg for both architectures.
           - os: macos-latest
             target: universal-apple-darwin
             bundles: dmg
@@ -86,9 +79,7 @@ jobs:
         working-directory: crates/argos_ui/ui
         run: npm ci
 
-      # The engine is a separate binary in a separate workspace, and the shell
-      # finds it beside itself at runtime. Building it here and staging it
-      # under the name the bundler looks for is what puts it there.
+      # Under the name that the bundler looks for.
       - name: Engine
         if: matrix.target != 'universal-apple-darwin'
         shell: bash
@@ -110,20 +101,15 @@ jobs:
             target/x86_64-apple-darwin/release/argos \
             target/aarch64-apple-darwin/release/argos
 
-      # Both paths are given explicitly. The CLI otherwise finds them by
-      # searching downwards from the working directory, and this project keeps
-      # the Tauri config and the frontend in sibling directories rather than
-      # in the layout that search expects.
+      # The CLI does not find these in the layout of this project.
       - name: Bundle
         working-directory: crates/argos_ui/ui
         env:
           TAURI_APP_PATH: ${{ github.workspace }}/crates/argos_ui
           TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/argos_ui/ui
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-        # Signing goes here when there are certificates to sign with: Windows
-        # wants `signCommand` in tauri.conf.json plus the certificate in a
-        # secret, macOS wants APPLE_CERTIFICATE, APPLE_SIGNING_IDENTITY and the
-        # notarisation credentials as environment variables on this step.
+        # Not signed yet. Windows wants `signCommand` in tauri.conf.json, and macOS
+        # APPLE_CERTIFICATE, APPLE_SIGNING_IDENTITY and the notarisation credentials here.
 
       - name: Collect
         shell: bash
@@ -152,8 +138,6 @@ jobs:
           path: staging
           merge-multiple: true
 
-      # A forensic tool that cannot be verified after download is a strange
-      # thing to ship, and the sums cost one line.
       - name: Checksums
         working-directory: staging
         run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt

@@ -1,14 +1,6 @@
 <script lang="ts">
-  /**
-   * What a job can be pointed at: the drives, and the images opened by hand.
-   *
-   * Every column repeats what the engine reported. What a mounted drive, or one
-   * that trims, means for a recovery is the engine's to judge
-   * (`A-SHELL-NO-DOMAIN`). Of an image only the path is known, because nothing
-   * has read it yet.
-   */
   import type { Device } from '../lib/dto';
-  import { bytes, kind } from '../lib/format';
+  import { formatBytes, formatDriveClass } from '../lib/format';
   import Button from './Button.svelte';
   import Radio from './Radio.svelte';
 
@@ -24,9 +16,7 @@
     onSettings,
   }: {
     devices: Device[];
-    /** Paths of the images opened in this window. */
     images: string[];
-    /** How far the list of drives is. An empty one means three things. */
     listing: 'reading' | 'failed' | 'read';
     selected: string;
     disabled: boolean;
@@ -42,8 +32,8 @@
     read: 'No drives found. Connect one and refresh, or open an image file.',
   };
 
-  function size(device: Device): string {
-    return device.capacityBytes === null ? 'size unknown' : bytes(device.capacityBytes);
+  function formatCapacity(device: Device): string {
+    return device.capacityBytes === null ? 'size unknown' : formatBytes(device.capacityBytes);
   }
 </script>
 
@@ -56,10 +46,10 @@
       {#if device?.model}<span class="model">{device.model}</span>{/if}
     </span>
     <span class="kind">
-      {device ? kind(device.class) : 'image file'}
+      {device ? formatDriveClass(device.class) : 'image file'}
       {#if device?.trim === 'enabled'}<span class="seal">TRIM</span>{/if}
     </span>
-    <span class="size">{device ? size(device) : ''}</span>
+    <span class="size">{device ? formatCapacity(device) : ''}</span>
     <span class="mounted">
       {#if device && device.mounts.length > 0}
         <span class={['seal', { quiet: !device.writableMount }]} title={device.mounts.join('\n')}>
@@ -84,7 +74,6 @@
     <Button {disabled} onclick={onOpenImage} title="Use a copy of a drive saved in a file">
       Open image…
     </Button>
-    <!-- At the far end, away from what touches a drive. -->
     <span class="far"><Button onclick={onSettings}>Settings</Button></span>
   </header>
 
@@ -121,16 +110,12 @@
     margin-left: auto;
   }
 
-  /* Four rows, whatever is in them, so that nothing below moves when the list
-     arrives. A fifth brings a scrollbar. */
   .table {
     height: calc(var(--row-height) * 4 + 2px);
-    /* Between the edge of a chosen row and that of the table. */
     padding: 2px;
     border: 1px solid var(--inset-border);
     border-radius: var(--input-radius);
     background: var(--inset);
-    box-shadow: var(--inset-shadow);
     overflow-y: auto;
   }
 
@@ -147,11 +132,9 @@
     grid-template-columns: minmax(1rem, max-content) minmax(0, 2.3fr) minmax(0, 0.9fr) minmax(0, 0.6fr) 9rem;
     align-items: center;
     gap: var(--space-4);
-    /* A quarter of the table, less its share of the gap around the rows. */
     height: calc(var(--row-height) - 1px);
     padding: 0 var(--space-5);
     color: var(--text);
-    background: var(--row);
     border: 1px solid transparent;
     border-radius: var(--row-radius);
   }
@@ -193,7 +176,6 @@
     color: var(--text-dim);
   }
 
-  /* The row in use keeps its ink: it is what the figures below are about. */
   .disabled:not(.selected) :is(.name, .model, .kind, .size) {
     color: var(--disabled-text);
   }
@@ -216,8 +198,6 @@
     min-width: 0;
   }
 
-  /* A fact about the drive in the fewest words. The loud one bears on what can
-     be recovered, the quiet one only describes. */
   .seal {
     flex: none;
     padding: 0 var(--space-2);
@@ -225,14 +205,12 @@
     line-height: 1.5;
     white-space: nowrap;
     color: var(--badge-text);
-    background: var(--badge);
     border: 1px solid var(--badge-border);
     border-radius: var(--badge-radius);
   }
 
   .seal.quiet {
     color: var(--badge-quiet-text);
-    background: var(--badge-quiet);
     border-color: var(--badge-quiet-border);
   }
 
@@ -242,7 +220,6 @@
     border-color: var(--button-border-disabled);
   }
 
-  /* One ink on the chosen row, whatever the theme filled it with. */
   .selected :is(.model, .kind, .size, .seal) {
     color: inherit;
   }

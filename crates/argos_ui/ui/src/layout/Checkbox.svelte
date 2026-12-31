@@ -1,10 +1,4 @@
 <script lang="ts">
-  /**
-   * On or off, in the shape the theme gives it.
-   *
-   * It is a real checkbox in every shape, to the keyboard and to a screen
-   * reader. Whoever uses it wraps it in the `label` that names it.
-   */
   let {
     checked,
     disabled = false,
@@ -24,11 +18,6 @@
 />
 
 <style>
-  /*
-   * The same footprint whichever shape it takes, so the words beside it do not
-   * move when the theme changes. A tick box is drawn centred in the switch's
-   * width, which also leaves it a target far bigger than the box.
-   */
   input {
     appearance: none;
     -webkit-appearance: none;
@@ -51,7 +40,6 @@
     outline-offset: 2px;
   }
 
-  /* a switch: a track with a thumb that slides across it */
   :global(html[data-checkbox='switch']) input {
     border-radius: var(--switch-radius);
     background: var(--switch-track);
@@ -83,7 +71,6 @@
     left: calc(100% - 0.99rem);
   }
 
-  /* a tick box: a sunken well with a mark cut into it */
   :global(html[data-checkbox='checkbox']) input::before {
     content: '';
     position: absolute;
@@ -120,16 +107,12 @@
     box-shadow: var(--check-shadow-hover);
   }
 
-  /* brackets: a cell that is lit or unlit */
   :global(html[data-checkbox='bracket']) input::before {
     content: '[ ]';
     position: absolute;
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    /* An absolutely positioned box offset from the left shrinks to the room
-       left of it, which is narrower than three characters: without this the
-       brackets stack one above the other. */
     width: max-content;
     white-space: pre;
     font-family: var(--font);

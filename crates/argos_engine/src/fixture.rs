@@ -1,71 +1,112 @@
-//! What a scan needs in a test: a sink and a listener that keep everything in
-//! memory, and a medium that counts the reads. No file and no device is
-//! involved.
-
 pub mod images;
 pub mod volumes;
 
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::finding::{Artifact, ArtifactSink, Capture, Digest, Finding, LostFile};
-use crate::session::{ProgressSink, ScanEvent};
+use crate::carve::Scratch;
+use crate::carve::compose::compose;
+use crate::finding::{
+    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Digest, Finding, LostFile,
+    debug_redacting,
+};
+use crate::{
+    Discard, Medium, ProgressSink, ScanConfig, ScanEvent, ScanReport, ScanSession,
+    lock_ignoring_poison,
+};
 
-/// One artifact as a [`Collector`] received it: provenance plus the bytes.
+pub const NO_BAD_SECTORS: &str = "memory has no bad sectors";
+
+#[must_use]
+pub const fn range(start: usize, len: usize) -> ByteRange {
+    ByteRange::new(ByteOffset::new(start as u64), len as u64)
+}
+
+#[must_use]
+pub fn bytes_in(medium: &[u8], extents: &[ByteRange]) -> Vec<u8> {
+    let read = |extent: &ByteRange| {
+        let start = usize::try_from(extent.start.get()).expect("an offset in memory");
+        let len = usize::try_from(extent.len).expect("a length in memory");
+        &medium[start..][..len]
+    };
+    extents.iter().flat_map(read).copied().collect()
+}
+
+pub fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+#[must_use]
+pub fn with_bytes(bytes: &[u8], at: usize, value: &[u8]) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    put(&mut changed, at, value);
+    changed
+}
+
+pub fn scan<V>(view: &V, len: u64, config: ScanConfig) -> (Vec<Collected>, ScanReport)
+where
+    V: Read + Seek + Send + Clone,
+{
+    let views = vec![view.clone(); config.workers().get()];
+    let medium = Medium::new(views, len).expect("a view for each worker");
+    let mut sink = Collector::new();
+    let report = ScanSession::new(config)
+        .start(medium, &mut sink, &Discard)
+        .expect("nothing refuses an artifact");
+    (sink.artifacts, report)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Collected {
-    /// What was found, and where.
     pub finding: Finding,
-    /// Digest recorded at recovery time.
     pub sha256: Digest,
-    /// What the picture records about itself and its camera.
     pub capture: Capture,
-    /// The file that it probably was.
     pub probable_file: Option<LostFile>,
-    /// The bytes the sink was handed.
     pub bytes: Vec<u8>,
 }
 
-impl std::fmt::Debug for Collected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Recovered bytes are never printed, not even by a test that fails
-        // (`A-NO-CONTENT-IN-LOGS`).
-        f.debug_struct("Collected")
-            .field("finding", &self.finding)
-            .field("sha256", &self.sha256)
-            .field("capture", &self.capture)
-            .field("probable_file", &self.probable_file)
-            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
-            .finish()
+debug_redacting!(Collected { finding, sha256, capture, probable_file } hides { bytes });
+
+impl Collected {
+    #[must_use]
+    pub fn composed_from(&self, extents_content: &[u8]) -> Option<Vec<u8>> {
+        let finding = &self.finding;
+        if finding.resume_points.is_empty() {
+            return Some(extents_content.to_vec());
+        }
+        let header = finding.donated_header.as_ref();
+        let composed = compose(
+            header.map(|header| &*header.bytes),
+            extents_content,
+            &finding.extents,
+            &finding.resume_points,
+            &mut Scratch::new(),
+        );
+        composed.map(|composed| composed.bytes)
     }
 }
 
-/// An [`ArtifactSink`] that keeps everything it is given, in order.
 #[derive(Debug, Default)]
 pub struct Collector {
     artifacts: Vec<Collected>,
-    /// The sink refuses the artifact at this index, if set.
-    fail_at: Option<usize>,
+    refused: Option<usize>,
 }
 
 impl Collector {
-    /// A sink that accepts everything.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A sink that refuses the artifact at `index`.
     #[must_use]
     pub fn failing_at(index: usize) -> Self {
         Self {
-            artifacts: Vec::new(),
-            fail_at: Some(index),
+            refused: Some(index),
+            ..Self::default()
         }
     }
 
-    /// Everything accepted so far, in the order the engine emitted it.
     #[must_use]
     pub fn artifacts(&self) -> &[Collected] {
         &self.artifacts
@@ -73,115 +114,79 @@ impl Collector {
 }
 
 impl ArtifactSink for Collector {
-    type Error = std::io::Error;
+    type Error = io::Error;
 
-    fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> Result<(), Self::Error> {
-        if self.fail_at == Some(self.artifacts.len()) {
-            return Err(std::io::Error::other("collector refused this artifact"));
+    fn accept(&mut self, artifact: &Artifact<'_>, bytes: &mut dyn Read) -> io::Result<()> {
+        if self.refused == Some(self.artifacts.len()) {
+            return Err(io::Error::other("collector refused this artifact"));
         }
-        let mut collected = Vec::new();
-        bytes.read_to_end(&mut collected)?;
-        self.artifacts.push(Collected {
+        let mut collected = Collected {
             finding: artifact.finding.clone(),
             sha256: artifact.sha256,
             capture: artifact.capture.clone(),
             probable_file: artifact.probable_file.cloned(),
-            bytes: collected,
-        });
+            bytes: Vec::new(),
+        };
+        bytes.read_to_end(&mut collected.bytes)?;
+        self.artifacts.push(collected);
         Ok(())
     }
 }
 
-/// A view that counts what the engine asks the medium for.
-///
-/// The results do not show how often a scan reads each artifact. On a spinning
-/// disk, reading everything three times decides whether a recovery ever ends.
-#[derive(Debug)]
-pub struct Counted<V> {
-    inner: V,
-    bytes: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
-}
-
-/// What a set of [`Counted`] views were asked for, together.
-#[derive(Clone, Debug, Default)]
-pub struct Reads {
-    bytes: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
-}
-
-impl Reads {
-    /// A fresh tally.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A view over `inner` that reports into this tally.
-    pub fn watching<V>(&self, inner: V) -> Counted<V> {
-        Counted {
-            inner,
-            bytes: Arc::clone(&self.bytes),
-            reads: Arc::clone(&self.reads),
-        }
-    }
-
-    /// Bytes handed back by every view so far.
-    #[must_use]
-    pub fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
-    }
-
-    /// Read calls every view has answered so far.
-    #[must_use]
-    pub fn reads(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
-    }
-}
-
-impl<V: Read> Read for Counted<V> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        self.bytes.fetch_add(read as u64, Ordering::Relaxed);
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        Ok(read)
-    }
-}
-
-impl<V: Seek> Seek for Counted<V> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
-/// A [`ProgressSink`] that records every event it is given.
 #[derive(Debug, Default)]
-pub struct Events {
-    seen: Mutex<Vec<ScanEvent>>,
-}
+pub struct Events(Mutex<Vec<ScanEvent>>);
 
 impl Events {
-    /// A collector with no events yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Every event received so far.
     #[must_use]
     pub fn seen(&self) -> Vec<ScanEvent> {
-        self.seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock_ignoring_poison(&self.0).clone()
     }
 }
 
 impl ProgressSink for Events {
     fn emit(&self, event: ScanEvent) {
-        self.seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event);
+        lock_ignoring_poison(&self.0).push(event);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReadCounter(Arc<AtomicU64>);
+
+impl ReadCounter {
+    pub fn counting<V>(&self, inner: V) -> CountedReader<V> {
+        CountedReader {
+            inner,
+            counter: self.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
+pub struct CountedReader<V> {
+    inner: V,
+    counter: ReadCounter,
+}
+
+impl<V: Read> Read for CountedReader<V> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.counter.0.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
+impl<V: Seek> Seek for CountedReader<V> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
     }
 }

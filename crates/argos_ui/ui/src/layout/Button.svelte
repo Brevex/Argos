@@ -1,8 +1,4 @@
 <script lang="ts">
-  /**
-   * A button of one of three kinds: the one that runs the job, the ordinary
-   * one, and the one that is a word in a sentence.
-   */
   import type { Snippet } from 'svelte';
   import type { HTMLButtonAttributes } from 'svelte/elements';
 
@@ -14,9 +10,7 @@
     ...rest
   }: HTMLButtonAttributes & {
     kind?: 'action' | 'ordinary' | 'link';
-    /** The measures of the row under the figures, rather than of a form. */
     large?: boolean;
-    /** Fixed, where a label that changes must not move what is beside it. */
     width?: string;
     children: Snippet;
   } = $props();
@@ -76,8 +70,6 @@
     animation: none;
   }
 
-  /* A button that cannot be pressed gives up its fill, accent included: a
-     dimmed accent still looks like the thing to press. */
   button:disabled {
     color: var(--disabled-text);
     background: var(--button-disabled);
@@ -113,9 +105,6 @@
     cursor: default;
   }
 
-  /* The slow breathing of the button the Enter key would press, on the one
-     desktop that had it. Every other theme gives it no duration, and then it
-     never runs. */
   @keyframes pulse {
     to {
       box-shadow: var(--action-pulse);

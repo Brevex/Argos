@@ -7,11 +7,11 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# `fixture`: synthetic disks and pictures, for the tests of this crate and of
-# those that use it. No program can reach it.
+# The module `fixture`, for tests.
 test-util = []
 
 [dependencies]
+crc32c.workspace = true
 crc32fast.workspace = true
 crossbeam-channel.workspace = true
 jpeg-encoder.workspace = true
@@ -20,6 +20,7 @@ miniz_oxide.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 zune-jpeg.workspace = true
 zune-png.workspace = true
 

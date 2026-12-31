@@ -1,0 +1,990 @@
+use std::collections::HashSet;
+use std::io::{Read, Seek};
+use std::ops::Range;
+
+use super::entropy::{
+    DcSums, JpegHeader, LEVEL_COMPONENTS, Level, MID_LEVEL, ROW_HALVES, RowLevel, ScanSource,
+    UnscaledTopRow, WalkEvent,
+};
+use super::evidence::{
+    Evidence, Expectation, McuSample, OwnRowAbove, Prediction, Predictor, WINDOW_MCUS, Window,
+    bottom_row_at,
+};
+use super::{BLOCK_BYTES, ClusterGrid, floor_to_usize, to_f32, to_usize};
+use crate::finding::{ByteRange, MediumError, Spans};
+
+const SYNC_BYTES: u64 = 1024;
+
+const MIN_RUN_BYTES: u64 = 2 * SYNC_BYTES;
+
+const MIN_FINAL_RUN_BYTES: u64 = SYNC_BYTES / 4;
+
+const EOI_BYTES: u64 = 2;
+
+const COUNT_INTERVAL_BYTES: u64 = 512;
+
+const PARTS_PER_DC_STEP: f32 = 8.0;
+const _: () = assert!(WINDOW_MCUS == 8);
+
+const PARTS_PER_SLOPE: f32 = 64.0;
+const COLOR_PARTS_PER_SLOPE: f32 = 16.0;
+
+const JUDGED_MCUS: usize = 640;
+
+const MISCOUNTED_MCUS: usize = 16;
+const MCU_SHIFTS: [isize; 4] = [8, -8, 16, -16];
+
+#[derive(Clone, Debug, Default)]
+pub struct DecodableRuns {
+    batches: Vec<RunBatch>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RunBatch {
+    runs: Vec<DecodableRun>,
+    mcu_counts: Vec<u32>,
+    windows: Vec<PackedWindow>,
+}
+
+#[derive(Clone, Debug)]
+struct DecodableRun {
+    entry: u64,
+    mcus_before_start: u32,
+    start: u64,
+    end: u64,
+    mcus: u32,
+    ends_image: bool,
+    owned_until: u64,
+    counts: Range<usize>,
+    windows: Range<usize>,
+}
+
+type PackedWindow = [i16; LANES];
+type Lanes = [f32; LANES];
+
+const LANES: usize = 8;
+const COLOR_LANE: usize = LEVEL_COMPONENTS;
+const TOP_ROW_LANE: usize = LANES / 2;
+
+#[derive(Clone, Debug)]
+pub struct ImageEnds<'a>(Vec<ImageEnd<'a>>);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageEnd<'a> {
+    batch: &'a RunBatch,
+    run: &'a DecodableRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrphanRun {
+    pub range: ByteRange,
+    pub mcus: u32,
+    pub ends_image: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Proposal {
+    pub(super) offset: u64,
+    pub(super) evidence: f32,
+    pub(super) distance_penalty: f32,
+    pub(super) ends_image: bool,
+}
+
+impl DecodableRuns {
+    pub fn read<R: Read + Seek>(
+        &mut self,
+        source: ScanSource<'_, R>,
+        starts: Range<u64>,
+    ) -> Result<(), MediumError> {
+        let mut reader = RunReader {
+            batch: self.batches.pop().unwrap_or_default(),
+            open: OpenRun::default(),
+            blocks_per_mcu: source.header.blocks_per_mcu().map(i64::from),
+            owned_until: starts.end,
+        };
+        let outcome =
+            source.decode_from_unknown_offset(starts, |event, at| reader.handle(event, at));
+        if !reader.batch.runs.is_empty() {
+            self.batches.push(reader.batch);
+        }
+        outcome
+    }
+
+    pub fn append(&mut self, behind: Self) {
+        self.batches.extend(behind.batches);
+    }
+
+    pub fn keep_only_ranges(&mut self) {
+        for batch in &mut self.batches {
+            batch.mcu_counts.clear();
+            batch.windows.clear();
+            for run in &mut batch.runs {
+                (run.counts, run.windows) = (0..0, 0..0);
+            }
+        }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        for batch in &mut self.batches {
+            batch.runs.shrink_to_fit();
+            batch.mcu_counts.shrink_to_fit();
+            batch.windows.shrink_to_fit();
+        }
+    }
+
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.batches
+            .iter()
+            .map(|batch| {
+                size_of_val(batch.runs.as_slice())
+                    + size_of_val(batch.mcu_counts.as_slice())
+                    + size_of_val(batch.windows.as_slice())
+            })
+            .sum()
+    }
+
+    pub(super) fn cluster_count(&self, grid: ClusterGrid) -> usize {
+        let bytes: u64 = self.runs().map(|(_, run)| run.end - run.start).sum();
+        usize::try_from(bytes / grid.cluster_bytes()).unwrap_or(usize::MAX)
+    }
+
+    #[must_use]
+    pub fn image_ends(&self) -> ImageEnds<'_> {
+        let mut ends: Vec<ImageEnd> = self
+            .runs()
+            .filter(|(_, run)| run.ends_image)
+            .map(|(batch, run)| ImageEnd { batch, run })
+            .collect();
+        ends.sort_unstable_by_key(|end| (end.end(), end.run.start));
+        ends.dedup_by_key(|end| end.end());
+        ImageEnds(ends)
+    }
+
+    #[must_use]
+    pub fn orphans(&self, taken: &Spans) -> Vec<OrphanRun> {
+        struct Stretch {
+            range: Range<u64>,
+            entry: u64,
+            mcus: u32,
+            ends_image: bool,
+        }
+
+        let mut stretches: Vec<Stretch> = Vec::new();
+        for (_, run) in self.runs() {
+            let marker_bytes = if run.ends_image { EOI_BYTES } else { 0 };
+            let end = run.end.saturating_add(marker_bytes);
+            match stretches.last_mut() {
+                Some(last) if last.range.end >= end => {}
+                Some(last) if last.entry == run.entry => {
+                    (last.range.end, last.ends_image) = (end, run.ends_image);
+                    last.mcus = last.mcus.saturating_add(run.mcus);
+                }
+                _ => stretches.push(Stretch {
+                    range: run.start..end,
+                    entry: run.entry,
+                    mcus: run.mcus,
+                    ends_image: run.ends_image,
+                }),
+            }
+        }
+        stretches
+            .into_iter()
+            .flat_map(|stretch| {
+                taken
+                    .gaps_in(stretch.range.clone())
+                    .map(move |gap| OrphanRun {
+                        ends_image: stretch.ends_image && gap.end == stretch.range.end,
+                        range: ByteRange::from(gap),
+                        mcus: stretch.mcus,
+                    })
+            })
+            .collect()
+    }
+
+    pub(super) fn propose(
+        &self,
+        expected: &ExpectedMcus,
+        end: u64,
+        grid: ClusterGrid,
+        is_taken: impl Fn(u64) -> bool,
+    ) -> Vec<Proposal> {
+        let (places, before_end) = self.promising_places(expected, end, grid, is_taken);
+        let mut proposals: Vec<Proposal> = places
+            .iter()
+            .filter_map(|place| {
+                let evidence = place.evidence(expected);
+                let distance_penalty = to_f32(place.order.abs_diff(before_end) + 1).ln();
+                (evidence > 0.0).then(|| Proposal {
+                    offset: place.offset,
+                    evidence: evidence - distance_penalty,
+                    distance_penalty,
+                    ends_image: place.count_tolerance.is_some(),
+                })
+            })
+            .collect();
+        proposals.sort_by(|a, b| (b.evidence.total_cmp(&a.evidence)).then(a.offset.cmp(&b.offset)));
+        let mut seen = HashSet::new();
+        proposals.retain(|proposal| seen.insert(proposal.offset));
+        proposals
+    }
+
+    fn promising_places(
+        &self,
+        expected: &ExpectedMcus,
+        end: u64,
+        grid: ClusterGrid,
+        is_taken: impl Fn(u64) -> bool,
+    ) -> (Vec<PlaceEstimate<'_>>, usize) {
+        const ONE_IN: usize = 64;
+        const MIN_PLACES: usize = 2048;
+        const MAX_PLACES: usize = 32_768;
+
+        let estimator = GainEstimator::new(expected);
+        let most = (self.cluster_count(grid) / ONE_IN).clamp(MIN_PLACES, MAX_PLACES);
+        let (mut places, mut image_ends) = (Vec::new(), Vec::new());
+        let mut min_gain = 0.0;
+        let (mut order, mut before_end) = (0, 0);
+        for (batch, run) in self.runs() {
+            for offset in run.places(grid) {
+                order += 1;
+                if offset < end {
+                    before_end = order;
+                }
+                let place = batch.estimate(run, offset, order, &estimator);
+                let ends_image = place.count_tolerance.is_some();
+                if (ends_image || place.gain > min_gain) && !is_taken(offset) {
+                    if ends_image {
+                        &mut image_ends
+                    } else {
+                        &mut places
+                    }
+                    .push(place);
+                }
+            }
+            if places.len() > 4 * most {
+                keep_best(&mut places, most);
+                min_gain = places
+                    .iter()
+                    .fold(f32::MAX, |least, place| least.min(place.gain));
+            }
+            if image_ends.len() > 4 * MAX_PLACES {
+                keep_best(&mut image_ends, MAX_PLACES);
+            }
+        }
+        keep_best(&mut places, most);
+        keep_best(&mut image_ends, MAX_PLACES);
+        places.append(&mut image_ends);
+        (places, before_end)
+    }
+
+    fn runs(&self) -> impl Iterator<Item = (&RunBatch, &DecodableRun)> {
+        self.batches
+            .iter()
+            .flat_map(|batch| batch.runs.iter().map(move |run| (batch, run)))
+    }
+}
+
+fn keep_best(places: &mut Vec<PlaceEstimate<'_>>, most: usize) {
+    if places.len() > most {
+        places.select_nth_unstable_by(most, |a, b| b.gain.total_cmp(&a.gain));
+        places.truncate(most);
+    }
+}
+
+impl<'a> ImageEnds<'a> {
+    pub(super) fn within(&self, range: Range<u64>) -> impl Iterator<Item = &ImageEnd<'a>> {
+        let first = self.0.partition_point(|end| end.end() < range.start);
+        self.0[first..]
+            .iter()
+            .take_while(move |end| end.end() <= range.end)
+    }
+}
+
+impl ImageEnd<'_> {
+    pub(super) fn end(&self) -> u64 {
+        self.run.end.saturating_add(EOI_BYTES)
+    }
+
+    pub(super) fn last_mcus(&self, most: u32) -> (u64, u32) {
+        let counts = self.batch.sector_counts(self.run);
+        let before = self.run.mcus.saturating_sub(most);
+        let sector = counts.partition_point(|mcus| *mcus < before);
+        counts.get(sector).map_or((self.end(), 0), |mcus| {
+            let into_counts = sector as u64 * COUNT_INTERVAL_BYTES;
+            (
+                self.run.first_count_at().saturating_add(into_counts),
+                self.run.mcus - mcus,
+            )
+        })
+    }
+}
+
+struct RunReader {
+    batch: RunBatch,
+    open: OpenRun,
+    blocks_per_mcu: [i64; LEVEL_COMPONENTS],
+    owned_until: u64,
+}
+
+#[derive(Default)]
+struct OpenRun {
+    entry: u64,
+    mcus_before_start: u32,
+    start: u64,
+    first_count: usize,
+    first_window: usize,
+    mcus: u32,
+    next_count_at: u64,
+    dc_sums: [i64; LEVEL_COMPONENTS],
+    top_row: UnscaledTopRow,
+}
+
+impl RunReader {
+    fn handle(&mut self, event: WalkEvent, at: u64) {
+        match event {
+            WalkEvent::Entered => self.open(at, 0, at),
+            WalkEvent::Mcu(dc_sums, top_row) => self.add_mcu(&dc_sums, &top_row, at),
+            WalkEvent::Restarted => {
+                self.close(at, false);
+                self.open(self.open.entry, self.open.mcus, at);
+            }
+            WalkEvent::Faulted => self.close(at, false),
+            WalkEvent::ImageEnded => self.close(at, true),
+        }
+    }
+
+    fn open(&mut self, entry: u64, mcus_before_start: u32, start: u64) {
+        self.open = OpenRun {
+            entry,
+            mcus_before_start,
+            start,
+            first_count: self.batch.mcu_counts.len(),
+            first_window: self.batch.windows.len(),
+            next_count_at: start.next_multiple_of(COUNT_INTERVAL_BYTES),
+            ..OpenRun::default()
+        };
+        self.count_up_to(start);
+    }
+
+    fn count_up_to(&mut self, at: u64) {
+        while at >= self.open.next_count_at {
+            self.batch.mcu_counts.push(self.open.mcus);
+            self.open.next_count_at += COUNT_INTERVAL_BYTES;
+        }
+    }
+
+    fn add_mcu(&mut self, dc_sums: &DcSums, top_row: &UnscaledTopRow, end: u64) {
+        let open = &mut self.open;
+        open.mcus = open.mcus.saturating_add(1);
+        for (sum, dc_sum) in open.dc_sums.iter_mut().zip(dc_sums) {
+            *sum += i64::from(*dc_sum);
+        }
+        let index = (to_usize(open.mcus) - 1) % WINDOW_MCUS;
+        let half = index * ROW_HALVES / WINDOW_MCUS;
+        open.top_row.dc[half] += top_row.dc.iter().sum::<f32>();
+        open.top_row.above_dc[half] += top_row.above_dc.iter().sum::<f32>();
+        let color_sums = &mut open.top_row.color_above_dc;
+        for (sum, color) in color_sums.iter_mut().zip(top_row.color_above_dc) {
+            *sum += color;
+        }
+        if index + 1 == WINDOW_MCUS {
+            let window = pack_window(&open.dc_sums, &open.top_row, self.blocks_per_mcu);
+            self.batch.windows.push(window);
+            open.dc_sums = [0; LEVEL_COMPONENTS];
+            open.top_row = UnscaledTopRow::default();
+        }
+        self.count_up_to(end);
+    }
+
+    fn close(&mut self, end: u64, ends_image: bool) {
+        let Self { batch, open, .. } = self;
+        let min_bytes = if ends_image {
+            MIN_FINAL_RUN_BYTES
+        } else {
+            MIN_RUN_BYTES
+        };
+        if end.saturating_sub(open.start) < min_bytes {
+            batch.mcu_counts.truncate(open.first_count);
+            batch.windows.truncate(open.first_window);
+            return;
+        }
+        batch.mcu_counts.push(open.mcus);
+        batch.runs.push(DecodableRun {
+            entry: open.entry,
+            mcus_before_start: open.mcus_before_start,
+            start: open.start,
+            end,
+            mcus: open.mcus,
+            ends_image,
+            owned_until: self.owned_until,
+            counts: open.first_count..batch.mcu_counts.len(),
+            windows: open.first_window..batch.windows.len(),
+        });
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a level wraps, and the cast of a float saturates"
+)]
+fn pack_window(
+    dc_sums: &[i64; LEVEL_COMPONENTS],
+    top_row: &UnscaledTopRow,
+    blocks_per_mcu: [i64; LEVEL_COMPONENTS],
+) -> PackedWindow {
+    let [brightness, blue, red] = std::array::from_fn(|component| {
+        let blocks = blocks_per_mcu[component];
+        (dc_sums[component] + blocks / 2).div_euclid(blocks) as i16
+    });
+    let mean_in_parts = |sum: f32, parts: f32| (sum * parts / to_f32(WINDOW_MCUS)).round();
+    let color_off = top_row
+        .color_above_dc
+        .map(|sum| (mean_in_parts(sum, COLOR_PARTS_PER_SLOPE) as i8).cast_unsigned());
+    let [left, right] = top_row
+        .dc
+        .map(|sum| mean_in_parts(sum, PARTS_PER_DC_STEP) as i64 as i16);
+    let [left_off, right_off] = top_row
+        .above_dc
+        .map(|sum| mean_in_parts(sum, PARTS_PER_SLOPE) as i16);
+    [
+        brightness,
+        blue,
+        red,
+        i16::from_le_bytes(color_off),
+        left,
+        right,
+        left_off,
+        right_off,
+    ]
+}
+
+fn reference_of(first: &PackedWindow) -> PackedWindow {
+    let [brightness, blue, red, ..] = *first;
+    [brightness, blue, red, 0, brightness, brightness, 0, 0]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LaneScale {
+    lanes: Lanes,
+    color: [f32; LEVEL_COMPONENTS - 1],
+}
+
+impl LaneScale {
+    fn new(header: &JpegHeader) -> Self {
+        let [brightness, blue, red] = header
+            .level_per_dc_step()
+            .map(|step| step / PARTS_PER_DC_STEP);
+        let [slope, blue_slope, red_slope] = header.vertical_scale();
+        let slope = slope / PARTS_PER_SLOPE;
+        Self {
+            lanes: [
+                brightness, blue, red, 0.0, brightness, brightness, slope, slope,
+            ],
+            color: [blue_slope, red_slope].map(|slope| slope / COLOR_PARTS_PER_SLOPE),
+        }
+    }
+
+    fn unpack(&self, window: &PackedWindow, reference: &PackedWindow) -> Lanes {
+        let lanes: Lanes = std::array::from_fn(|lane| {
+            f32::from(window[lane].wrapping_sub(reference[lane])) * self.lanes[lane]
+        });
+        let [brightness, blue, red, _, left, right, left_off, right_off] = lanes;
+        let color_off = window[COLOR_LANE].to_le_bytes().map(u8::cast_signed);
+        [
+            brightness,
+            blue,
+            red,
+            0.0,
+            left + left_off,
+            right + right_off,
+            blue + f32::from(color_off[0]) * self.color[0],
+            red + f32::from(color_off[1]) * self.color[1],
+        ]
+    }
+}
+
+impl DecodableRun {
+    fn places(&self, grid: ClusterGrid) -> impl Iterator<Item = u64> + use<> {
+        const MIN_BYTES_BEHIND: u64 = SYNC_BYTES / 2;
+
+        let min_behind = if self.ends_image { 0 } else { MIN_BYTES_BEHIND };
+        let until = self.end.saturating_sub(min_behind).min(self.owned_until);
+        let first = grid.ceil(self.entry.saturating_sub(MIN_RUN_BYTES));
+        let step = usize::try_from(grid.cluster_bytes()).unwrap_or(usize::MAX);
+        (first..until).step_by(step)
+    }
+
+    fn first_count_at(&self) -> u64 {
+        self.start.next_multiple_of(COUNT_INTERVAL_BYTES)
+    }
+
+    fn mcus_per_byte(&self) -> f32 {
+        to_f32(to_usize(self.mcus)) / bytes_to_f32(self.end - self.start).max(1.0)
+    }
+
+    fn mcus_before_counts(&self, at: u64, counts: &[u32]) -> f32 {
+        const MAX_INTERVALS: usize = BLOCK_BYTES / 512;
+
+        let intervals = counts.len().saturating_sub(1).min(MAX_INTERVALS);
+        let rate = if intervals == 0 {
+            self.mcus_per_byte()
+        } else {
+            let mcus = to_f32(to_usize(counts[intervals] - counts[0]));
+            mcus / (to_f32(intervals) * bytes_to_f32(COUNT_INTERVAL_BYTES))
+        };
+        if at >= self.start {
+            return bytes_to_f32(at - self.start) * rate;
+        }
+        let mcus_before_start = to_f32(to_usize(self.mcus_before_start));
+        let rate = if self.mcus_before_start == 0 {
+            rate
+        } else {
+            mcus_before_start / bytes_to_f32(self.start - self.entry)
+        };
+        if at < self.entry {
+            -bytes_to_f32(self.entry - at) * rate - mcus_before_start
+        } else {
+            -bytes_to_f32(self.start - at) * rate
+        }
+    }
+}
+
+fn bytes_to_f32(bytes: u64) -> f32 {
+    to_f32(usize::try_from(bytes).unwrap_or(usize::MAX))
+}
+
+impl RunBatch {
+    fn sector_counts(&self, run: &DecodableRun) -> &[u32] {
+        let counts = &self.mcu_counts[run.counts.clone()];
+        &counts[..counts.len().saturating_sub(1)]
+    }
+
+    fn mcus_up_to(&self, run: &DecodableRun, at: u64) -> f32 {
+        let counts = self.sector_counts(run);
+        let Some(into_counts) = at.checked_sub(run.first_count_at()) else {
+            return run.mcus_before_counts(at, counts);
+        };
+        let sector = usize::try_from(into_counts / COUNT_INTERVAL_BYTES).unwrap_or(usize::MAX);
+        let (before, rate) = match counts.get(sector..).unwrap_or_default() {
+            [before, next, ..] => {
+                let mcus = to_f32(to_usize(next - before));
+                (*before, mcus / bytes_to_f32(COUNT_INTERVAL_BYTES))
+            }
+            [before] => (*before, run.mcus_per_byte()),
+            [] => (run.mcus, run.mcus_per_byte()),
+        };
+        to_f32(to_usize(before)) + bytes_to_f32(into_counts % COUNT_INTERVAL_BYTES) * rate
+    }
+
+    fn estimate(
+        &self,
+        run: &DecodableRun,
+        offset: u64,
+        order: usize,
+        estimator: &GainEstimator<'_>,
+    ) -> PlaceEstimate<'_> {
+        let expected = estimator.expected;
+        let mcus_before = self.mcus_up_to(run, offset);
+        let synchronized_at = (offset + SYNC_BYTES).max(run.start + SYNC_BYTES / 2);
+        let part_of_a_row = mcus_before.max(0.0) + 0.25 * to_f32(expected.mcus_per_row);
+        let skipped = self.mcus_up_to(run, synchronized_at).min(part_of_a_row);
+        let first = floor_to_usize((skipped / to_f32(WINDOW_MCUS)).ceil());
+        let windows = self.windows[run.windows.clone()]
+            .get(first..)
+            .unwrap_or_default();
+        let first_expected =
+            floor_to_usize(to_f32(first * WINDOW_MCUS) - mcus_before + 0.5) + MISCOUNTED_MCUS;
+
+        let gain_at = |shift| estimator.gain(first_expected.saturating_add_signed(shift), windows);
+        let mut gain = gain_at(0);
+        if run.start + BLOCK_BYTES as u64 > offset || gain > 0.0 {
+            gain = MCU_SHIFTS.into_iter().map(gain_at).fold(gain, f32::max);
+        }
+        PlaceEstimate {
+            windows,
+            offset,
+            order,
+            first_expected,
+            gain,
+            count_tolerance: self.missing_mcus_tolerance(run, offset, mcus_before, expected),
+        }
+    }
+
+    fn missing_mcus_tolerance(
+        &self,
+        run: &DecodableRun,
+        offset: u64,
+        mcus_before: f32,
+        expected: &ExpectedMcus,
+    ) -> Option<f32> {
+        const MISCOUNTED_BYTES: f32 = 256.0;
+
+        if !run.ends_image {
+            return None;
+        }
+        let ahead = (offset + 2 * BLOCK_BYTES as u64).min(run.end);
+        let mcus_ahead = self.mcus_up_to(run, ahead) - mcus_before;
+        let tolerance = 4.0 + MISCOUNTED_BYTES * mcus_ahead / bytes_to_f32(ahead - offset);
+        let left = to_f32(to_usize(run.mcus)) - mcus_before;
+        ((left - expected.missing_mcus).abs() < tolerance).then_some(tolerance)
+    }
+}
+
+pub(super) struct ExpectedMcus {
+    windows: Vec<ExpectedWindow>,
+    judged_mcus: usize,
+    mcus_per_row: usize,
+    mcu_count: f32,
+    missing_mcus: f32,
+    row_step: Level,
+    scale: LaneScale,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ExpectedWindow {
+    thumbnail: Option<Prediction>,
+    row_above: Option<RowLevel>,
+}
+
+impl ExpectedMcus {
+    pub(super) fn new(header: &JpegHeader, predictor: &Predictor<'_>, known: &[McuSample]) -> Self {
+        let mcu_count = to_usize(header.mcu_count());
+        let mcus_per_row = to_usize(header.mcus_per_row());
+        let row_above = |mcu: usize| {
+            let above = mcu.checked_sub(mcus_per_row)?;
+            (above + WINDOW_MCUS <= known.len()).then(|| bottom_row_at(known, above))
+        };
+        let window_at = |mcu: usize| ExpectedWindow {
+            thumbnail: predictor.thumbnail_at(mcu),
+            row_above: row_above(mcu),
+        };
+        let judged = JUDGED_MCUS.min(mcu_count.saturating_sub(known.len() + WINDOW_MCUS - 1));
+        Self {
+            windows: (0..judged + 2 * MISCOUNTED_MCUS)
+                .map(|index| (known.len() + index).checked_sub(MISCOUNTED_MCUS))
+                .map(|mcu| mcu.map_or_else(ExpectedWindow::default, window_at))
+                .collect(),
+            judged_mcus: judged + MISCOUNTED_MCUS,
+            mcus_per_row,
+            mcu_count: to_f32(mcu_count),
+            missing_mcus: to_f32(mcu_count.saturating_sub(known.len())),
+            row_step: predictor.row_step(),
+            scale: LaneScale::new(header),
+        }
+    }
+}
+
+struct GainEstimator<'a> {
+    expected: &'a ExpectedMcus,
+    tracks: [Vec<LaneTarget>; WINDOW_MCUS],
+    has_thumbnail: bool,
+    first_row_above: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaneTarget {
+    levels: Lanes,
+    sharpness: Lanes,
+}
+
+impl LaneTarget {
+    fn new(window: &ExpectedWindow, row_step: Level) -> Self {
+        let mut target = Self::default();
+        if let Some(Prediction { level, tolerance }) = window.thumbnail {
+            target.levels[..LEVEL_COMPONENTS].copy_from_slice(&level);
+            target.sharpness[..LEVEL_COMPONENTS].copy_from_slice(&tolerance.map(f32::recip));
+        }
+        if let Some(row) = window.row_above {
+            let [left, right] = row.brightness;
+            let [blue, red] = row.color;
+            target.levels[TOP_ROW_LANE..].copy_from_slice(&[left, right, blue, red]);
+            let [brightness, blue, red] = row_step.map(f32::recip);
+            target.sharpness[TOP_ROW_LANE..].copy_from_slice(&[brightness, brightness, blue, red]);
+        }
+        target
+    }
+}
+
+impl<'a> GainEstimator<'a> {
+    fn new(expected: &'a ExpectedMcus) -> Self {
+        let windows = &expected.windows;
+        Self {
+            expected,
+            tracks: std::array::from_fn(|first| Self::track(expected, first)),
+            has_thumbnail: windows.iter().any(|window| window.thumbnail.is_some()),
+            first_row_above: windows.iter().position(|window| window.row_above.is_some()),
+        }
+    }
+
+    fn track(expected: &ExpectedMcus, first: usize) -> Vec<LaneTarget> {
+        let windows = expected.windows[first..].iter().step_by(WINDOW_MCUS);
+        let is_known =
+            |window: &&ExpectedWindow| window.thumbnail.is_some() || window.row_above.is_some();
+        let unknown = windows
+            .clone()
+            .take_while(|window| !is_known(window))
+            .count();
+        let known = windows.clone().skip(unknown).take_while(is_known).count();
+        windows
+            .take(unknown + known)
+            .map(|window| LaneTarget::new(window, expected.row_step))
+            .collect()
+    }
+
+    fn gain(&self, first_expected: usize, windows: &[PackedWindow]) -> f32 {
+        const MAX_WINDOWS: usize = 32;
+        const MIN_WINDOWS: usize = 4;
+
+        let track = self.tracks[first_expected % WINDOW_MCUS]
+            .get(first_expected / WINDOW_MCUS..)
+            .unwrap_or_default();
+        let first_row_above = self.first_row_above.unwrap_or_default();
+        let first_with_row = first_row_above
+            .saturating_sub(first_expected)
+            .div_ceil(WINDOW_MCUS);
+        let count = windows
+            .len()
+            .min(track.len())
+            .min(first_with_row + MAX_WINDOWS);
+        let first_known = if self.has_thumbnail {
+            0
+        } else {
+            first_with_row
+        };
+        if count < first_known + MIN_WINDOWS {
+            return 0.0;
+        }
+        self.gain_along(&track[..count], &windows[..count], first_with_row)
+    }
+
+    fn gain_along(
+        &self,
+        track: &[LaneTarget],
+        windows: &[PackedWindow],
+        first_with_row: usize,
+    ) -> f32 {
+        const GLANCE_WINDOWS: usize = 8;
+        const HOPELESS_GAIN: f32 = -4.0;
+        const MAX_DISTANCE: f32 = 4.0;
+
+        let scale = &self.expected.scale;
+        let reference = reference_of(&windows[0]);
+        let mut trend = scale.unpack(&windows[0], &reference);
+        let mut shift: Lanes = std::array::from_fn(|lane| trend[lane] - track[0].levels[lane]);
+        let mut gains = [0.0; LANES];
+        for (index, (window, target)) in windows.iter().zip(track).enumerate().skip(1) {
+            let shown = scale.unpack(window, &reference);
+            if index == first_with_row {
+                for lane in TOP_ROW_LANE..LANES {
+                    trend[lane] = shown[lane];
+                    shift[lane] = shown[lane] - target.levels[lane];
+                }
+            }
+            for lane in 0..LANES {
+                let from_trend = shown[lane] - trend[lane];
+                let from_target = shown[lane] - target.levels[lane] - shift[lane];
+                let distance = |error: f32| {
+                    let distance = error.abs() * target.sharpness[lane];
+                    if distance < MAX_DISTANCE {
+                        distance
+                    } else {
+                        MAX_DISTANCE
+                    }
+                };
+                gains[lane] += distance(from_trend) - distance(from_target);
+                trend[lane] += 0.5 * from_trend;
+                shift[lane] += 0.33 * from_target;
+            }
+            if index == GLANCE_WINDOWS && self.combine(&gains) < HOPELESS_GAIN {
+                break;
+            }
+        }
+        self.combine(&gains)
+    }
+
+    fn combine(&self, gains: &Lanes) -> f32 {
+        const SHARE_OF_BOTH: f32 = 0.7;
+
+        let (by_thumbnail, by_row_above) = gains.split_at(TOP_ROW_LANE);
+        let [by_thumbnail, by_row_above] =
+            [by_thumbnail, by_row_above].map(|gains| gains.iter().sum::<f32>());
+        match (self.has_thumbnail, self.first_row_above.is_some()) {
+            (true, true) => {
+                let by_both = SHARE_OF_BOTH * (by_thumbnail + by_row_above);
+                by_thumbnail.max(by_row_above).max(by_both)
+            }
+            (_, false) => by_thumbnail,
+            (false, true) => by_row_above,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaceEstimate<'a> {
+    windows: &'a [PackedWindow],
+    offset: u64,
+    order: usize,
+    first_expected: usize,
+    gain: f32,
+    count_tolerance: Option<f32>,
+}
+
+impl PlaceEstimate<'_> {
+    fn evidence(&self, expected: &ExpectedMcus) -> f32 {
+        const SHIFT_PENALTIES: [f32; 3] = [0.0, 3.0, 4.5];
+
+        let best = ([0].into_iter().chain(MCU_SHIFTS))
+            .map(|shift| {
+                let first_expected = self.first_expected.saturating_add_signed(shift);
+                let penalty = SHIFT_PENALTIES[shift.unsigned_abs() / WINDOW_MCUS];
+                self.highest_evidence(first_expected, expected) - penalty
+            })
+            .fold(0.0, f32::max);
+        let by_count = self.count_tolerance.map_or(0.0, |tolerance| {
+            (expected.mcu_count / (2.0 * tolerance)).ln()
+        });
+        best + by_count
+    }
+
+    fn highest_evidence(&self, first_expected: usize, expected: &ExpectedMcus) -> f32 {
+        const MAX_DROP: f32 = 8.0;
+
+        let mut evidence = Evidence::new(false, expected.row_step);
+        let (mut sum, mut highest) = (0.0_f32, 0.0_f32);
+        for index in 0..self.windows.len() {
+            let at = first_expected + index * WINDOW_MCUS;
+            if at >= expected.judged_mcus {
+                break;
+            }
+            let ExpectedWindow {
+                thumbnail,
+                row_above,
+            } = expected.windows[at];
+            let own_row_above = if row_above.is_none() {
+                self.own_row_above(index, at, expected)
+            } else {
+                None
+            };
+            let expectation = Expectation {
+                thumbnail,
+                row_above,
+                shape_log_ratio: None,
+                own_row_above,
+            };
+            sum += evidence.add(self.window(index, &expected.scale), &expectation);
+            highest = highest.max(sum);
+            if highest - sum > MAX_DROP {
+                break;
+            }
+        }
+        highest
+    }
+
+    fn own_row_above(
+        &self,
+        index: usize,
+        at: usize,
+        expected: &ExpectedMcus,
+    ) -> Option<OwnRowAbove> {
+        let windows_per_row = to_f32(expected.mcus_per_row) / to_f32(WINDOW_MCUS);
+        let above = to_f32(index) - windows_per_row;
+        if above <= 0.0 || windows_per_row < 1.0 {
+            return None;
+        }
+        let (first, share) = (floor_to_usize(above), above.fract());
+        let [left, right] =
+            [first, first + 1].map(|index| self.window(index, &expected.scale).level);
+        let thumbnail = at
+            .checked_sub(expected.mcus_per_row)
+            .and_then(|above| expected.windows[above].thumbnail);
+        Some(OwnRowAbove {
+            level: std::array::from_fn(|component| {
+                left[component] * (1.0 - share) + right[component] * share
+            }),
+            thumbnail: thumbnail.map_or([0.0; LEVEL_COMPONENTS], |shown| shown.level),
+        })
+    }
+
+    fn window(&self, index: usize, scale: &LaneScale) -> Window {
+        let lanes = scale.unpack(&self.windows[index], &reference_of(&self.windows[0]));
+        let [
+            brightness,
+            blue,
+            red,
+            _,
+            left,
+            right,
+            top_row_blue,
+            top_row_red,
+        ] = lanes.map(|level| level + MID_LEVEL);
+        Window {
+            level: [brightness, blue, red],
+            top_row: RowLevel {
+                brightness: [left, right],
+                color: [top_row_blue, top_row_red],
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::ops::ControlFlow;
+
+    use super::{BLOCK_BYTES, DecodableRuns, MISCOUNTED_MCUS, to_f32, to_usize};
+    use crate::carve::Scratch;
+    use crate::carve::entropy::{JpegHeader, ScanSource};
+    use crate::finding::ByteOffset;
+    use crate::fixture::images::photo_jpeg_with_restarts;
+
+    #[test]
+    fn the_mcus_in_front_of_a_restart_marker_count() {
+        for seed in 0x57A2_0001..0x57A2_0007 {
+            let image = photo_jpeg_with_restarts(640, 480, seed, 640);
+            let src = &mut Cursor::new(&image);
+            let end = image.len() as u64;
+            let scratch = &mut Scratch::new();
+            let (header, data) = JpegHeader::read(src, ByteOffset::new(0), end, scratch)
+                .expect("memory")
+                .expect("a header");
+            let data_start = data.byte_offset();
+            let in_memory = usize::try_from(data_start).expect("in memory");
+            let mut mcu_ends = Vec::new();
+            let source = ScanSource {
+                src: &mut Cursor::new(&image[in_memory..]),
+                header: &header,
+                limit: end,
+                scratch,
+            };
+            let whole = source.follow(data, 0, |mcu| {
+                mcu_ends.push(data_start + mcu.next.byte_offset());
+                ControlFlow::Continue(())
+            });
+            assert!(whole.expect("memory").is_complete());
+
+            let block = BLOCK_BYTES as u64;
+            for at in (data_start.next_multiple_of(block)..end - block).step_by(BLOCK_BYTES) {
+                let mut runs = DecodableRuns::default();
+                let source = ScanSource {
+                    src,
+                    header: &header,
+                    limit: end,
+                    scratch,
+                };
+                runs.read(source, at..end).expect("memory");
+                let batch = runs.batches.first().expect("a run");
+                let last = batch.runs.last().expect("a run");
+                assert!(last.ends_image, "{seed:x}, {at}");
+                let counted = to_f32(to_usize(last.mcus)) - batch.mcus_up_to(last, at);
+                let remaining = mcu_ends.len() - mcu_ends.partition_point(|end| *end <= at);
+                let miscounted = (counted - to_f32(remaining)).abs();
+                assert!(
+                    miscounted < to_f32(2 * MISCOUNTED_MCUS),
+                    "{seed:x}, {at}: {counted} of {remaining}"
+                );
+            }
+        }
+    }
+}

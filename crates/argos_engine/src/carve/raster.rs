@@ -1,245 +1,339 @@
-//! Whether a picture is torn where one of its pieces ends and the next begins.
-//!
-//! Two photographs of one scene, taken a moment apart, have the same tones in
-//! nearly the same places. What the [`evidence`](super::evidence) tells of the
-//! one it tells of the other, all the more as a search takes whichever cluster
-//! fits best, a few units early or late. But no hand holds a camera still to
-//! the pixel. A line of pixels foretells most of the next one in its picture,
-//! and little of one that lies a few pixels further along or further down.
-//!
-//! That takes the pixels, so the photograph is decoded up to there. It is asked
-//! about the places where a search would go on, and not about all it tries. And
-//! it is asked about every end of a cluster within a piece, behind which the data
-//! of another photograph can lie without a fault.
-
+use std::io::Cursor;
 use std::ops::Range;
 
-use super::decode;
-use super::entropy::Header;
-use super::evidence::{count, real};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bit_depth::BitDepth;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_png::PngDecoder;
 
-/// Pixels of a line that are compared at a time. Fewer say little, and along
-/// more of them the picture changes.
-const WINDOW: usize = 64;
+use super::entropy::JpegHeader;
+use super::{to_f32, to_usize};
+use crate::finding::{Format, PixelImage};
 
-/// Lines above a join and below it that say how alike they are there. A video
-/// camera draws its lines in pairs, and only the third is of another.
-const NEAR: usize = 3;
+pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-/// How much of what varies along a line is grain and rounding, as a variance. A
-/// line that varies by no more than that foretells nothing.
-const GRAIN: f64 = 2.0;
+pub const MAX_RGBA_PIXELS: u64 = 64 * 1024 * 1024;
 
-/// The share of a line that no other foretells, however alike they are.
-const LEAST_LEFT: f64 = 0.03;
+type FrameSize = (u32, u32);
 
-/// How bright each pixel of a photograph is, as far as its data goes.
+#[derive(Clone, Copy)]
+struct FrameLimits {
+    edge: usize,
+    pixels: u64,
+}
+
+const IMAGE_LIMITS: FrameLimits = FrameLimits {
+    edge: 32 * 1024,
+    pixels: MAX_RGBA_PIXELS,
+};
+
+const THUMBNAIL_LIMITS: FrameLimits = FrameLimits {
+    edge: 16 * 1024,
+    pixels: 1024 * 1024,
+};
+
+impl FrameLimits {
+    fn decoder_options(self) -> DecoderOptions {
+        DecoderOptions::default()
+            .set_max_width(self.edge)
+            .set_max_height(self.edge)
+    }
+
+    fn check(self, (width, height): (usize, usize)) -> Option<FrameSize> {
+        let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+        let pixels = u64::from(width) * u64::from(height);
+        (1..=self.pixels)
+            .contains(&pixels)
+            .then_some((width, height))
+    }
+}
+
+#[must_use]
+pub fn decode_rgba(format: Format, bytes: &[u8]) -> Option<PixelImage> {
+    let ((width, height), rgba) = match format {
+        Format::Jpeg => decode_jpeg(bytes, ColorSpace::RGBA, IMAGE_LIMITS)?,
+        Format::Png => decode_png(bytes)?,
+    };
+    Some(PixelImage::new(width, height, rgba))
+}
+
+#[must_use]
+pub fn dimensions(format: Format, bytes: &[u8]) -> Option<FrameSize> {
+    match format {
+        Format::Jpeg => Some(open_jpeg(bytes, ColorSpace::RGBA, IMAGE_LIMITS)?.1),
+        Format::Png => Some(open_png(bytes)?.1),
+    }
+}
+
+pub(crate) fn rows_held(format: Format, image: &PixelImage) -> u32 {
+    let row_bytes = image.width() as usize * PixelImage::BYTES_PER_PIXEL;
+    let held = image
+        .rgba()
+        .chunks_exact(row_bytes)
+        .take_while(|row| format != Format::Jpeg || row[3] == u8::MAX)
+        .count();
+    u32::try_from(held).unwrap_or(image.height())
+}
+
+pub(super) fn decode_ycbcr(bytes: &[u8]) -> Option<(FrameSize, Vec<u8>)> {
+    decode_jpeg(bytes, ColorSpace::YCbCr, THUMBNAIL_LIMITS)
+}
+
+fn decode_jpeg(
+    bytes: &[u8],
+    color: ColorSpace,
+    limits: FrameLimits,
+) -> Option<(FrameSize, Vec<u8>)> {
+    let (mut decoder, frame) = open_jpeg(bytes, color, limits)?;
+    let samples = decoder.decode().ok()?;
+    fills_frame(&samples, frame, color).then_some((frame, samples))
+}
+
+fn open_jpeg(
+    bytes: &[u8],
+    color: ColorSpace,
+    limits: FrameLimits,
+) -> Option<(JpegDecoder<Cursor<&[u8]>>, FrameSize)> {
+    if bytes.len() > MAX_DECODE_BYTES {
+        return None;
+    }
+    let options = limits.decoder_options().jpeg_set_out_colorspace(color);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let frame = limits.check(decoder.dimensions()?)?;
+    Some((decoder, frame))
+}
+
+fn open_png(bytes: &[u8]) -> Option<(PngDecoder<Cursor<&[u8]>>, FrameSize)> {
+    if bytes.len() > MAX_DECODE_BYTES {
+        return None;
+    }
+    let options = IMAGE_LIMITS.decoder_options();
+    let mut decoder = PngDecoder::new_with_options(Cursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let frame = IMAGE_LIMITS.check(decoder.dimensions()?)?;
+    Some((decoder, frame))
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(FrameSize, Vec<u8>)> {
+    let (mut decoder, frame) = open_png(bytes)?;
+    let samples = decoder.decode_raw().ok()?;
+    let samples = match decoder.depth()? {
+        BitDepth::Sixteen => samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0])
+            .collect(),
+        _ => samples,
+    };
+    let color = decoder.colorspace()?;
+    if !fills_frame(&samples, frame, color) {
+        return None;
+    }
+    let rgba = match color {
+        ColorSpace::Luma => to_rgba(&samples, |[luma]| [luma, luma, luma, u8::MAX]),
+        ColorSpace::LumaA => to_rgba(&samples, |[luma, alpha]| [luma, luma, luma, alpha]),
+        ColorSpace::RGB => to_rgba(&samples, |[red, green, blue]| [red, green, blue, u8::MAX]),
+        ColorSpace::RGBA => samples,
+        _ => return None,
+    };
+    Some((frame, rgba))
+}
+
+fn fills_frame(samples: &[u8], (width, height): FrameSize, color: ColorSpace) -> bool {
+    samples.len() == to_usize(width) * to_usize(height) * color.num_components()
+}
+
+fn to_rgba<const N: usize>(samples: &[u8], convert: impl Fn([u8; N]) -> [u8; 4]) -> Vec<u8> {
+    let (pixels, _) = samples.as_chunks();
+    let rgba: Vec<[u8; 4]> = pixels.iter().map(|pixel| convert(*pixel)).collect();
+    rgba.into_flattened()
+}
+
+const WINDOW_PIXELS: usize = 64;
+
+const WINDOW_ROWS: usize = 32;
+
+const NEIGHBOR_ROWS: usize = 3;
+
+const NOISE_VARIANCE: f64 = 2.0;
+
+const MIN_UNEXPLAINED: f64 = 0.03;
+
+const GARBLED_MCUS: usize = 2;
+
 #[derive(Debug)]
 pub(super) struct Raster {
     width: usize,
-    levels: Vec<u8>,
-    /// Units in a row of the picture, and the pixels of one.
-    across: usize,
-    unit_columns: usize,
-    unit_rows: usize,
-    /// Units that show nothing of the photograph.
-    missing: Vec<Range<usize>>,
+    brightness: Vec<u8>,
+    mcus_per_row: usize,
+    mcu_width: usize,
+    mcu_height: usize,
+    missing_mcus: Vec<Range<usize>>,
 }
 
 impl Raster {
-    /// Decodes the JPEG `bytes`, whose header is `header`. `None` when no decoder
-    /// for that is here.
-    pub(super) fn decode(bytes: &[u8], header: &Header) -> Option<Self> {
-        let (width, _, levels) = decode::decode_luma(bytes)?;
-        let (unit_columns, unit_rows) = header.unit_size();
+    pub(super) fn decode(bytes: &[u8], header: &JpegHeader) -> Option<Self> {
+        let ((width, _), brightness) = decode_jpeg(bytes, ColorSpace::Luma, IMAGE_LIMITS)?;
+        let (mcu_width, mcu_height) = header.mcu_size();
         Some(Self {
-            width,
-            levels,
-            across: count(header.across()),
-            unit_columns: count(unit_columns),
-            unit_rows: count(unit_rows),
-            missing: Vec::new(),
+            width: to_usize(width),
+            brightness,
+            mcus_per_row: to_usize(header.mcus_per_row()),
+            mcu_width: to_usize(mcu_width),
+            mcu_height: to_usize(mcu_height),
+            missing_mcus: Vec::new(),
         })
     }
 
-    /// The same for a photograph of which some units are `missing`. No line in them
-    /// says anything.
-    pub(super) fn without(self, missing: &[Range<usize>]) -> Self {
+    pub(super) fn without_mcus(self, missing: &[Range<usize>]) -> Self {
         Self {
-            missing: missing.to_vec(),
+            missing_mcus: missing.to_vec(),
             ..self
         }
     }
 
-    /// How much the pixels speak against going on with `units` behind those
-    /// before them.
-    ///
-    /// Where the first row of these units touches the one above, that foretells
-    /// so much of it. The lines around there foretell so much of each other, and
-    /// where that is less it says nothing: a leaf ends somewhere, and a sky is
-    /// all grain. This is by how much more that leaves open, as a logarithm, and
-    /// it is less than nothing where the picture goes on.
-    pub(super) fn torn(&self, units: Range<usize>) -> f32 {
-        /// Units that are garbled in any join but the right one: the one that
-        /// goes across it, and the next.
-        const GARBLED: usize = 2;
-
-        let mut unit = units.start + GARBLED;
-        let end = units.end.min(units.start + self.across);
-        let mut speaks = 0.0;
-        while unit < end {
-            let row = unit / self.across;
-            let row_end = end.min((row + 1) * self.across);
-            let (y, first) = (row * self.unit_rows, row * self.across);
-            let columns = (unit - first) * self.unit_columns..(row_end - first) * self.unit_columns;
-            let columns = columns.start..columns.end.min(self.width);
-            for x in columns.clone().step_by(WINDOW) {
-                if x + WINDOW > columns.end {
+    pub(super) fn discontinuity(&self, mcus: Range<usize>) -> f32 {
+        let first = mcus.start + GARBLED_MCUS;
+        let end = mcus.end.min(mcus.start + self.mcus_per_row);
+        let mut discontinuity = 0.0;
+        for row in first / self.mcus_per_row..end.div_ceil(self.mcus_per_row) {
+            let row_start = row * self.mcus_per_row;
+            let next_row_start = row_start + self.mcus_per_row;
+            let left = (first.max(row_start) - row_start) * self.mcu_width;
+            let right = (end.min(next_row_start) - row_start) * self.mcu_width;
+            let right = right.min(self.width);
+            for x in (left..right).step_by(WINDOW_PIXELS) {
+                let window_end = x + WINDOW_PIXELS;
+                if window_end > right {
                     break;
                 }
-                let next = first + self.across + (x + WINDOW).div_ceil(self.unit_columns);
-                let near = (1..=NEAR).flat_map(|off| [y.checked_sub(off), Some(y + off)]);
-                // Where the rows of units above and below meet the next ones.
-                let rows = [
-                    y.checked_sub(self.unit_rows),
-                    (next <= units.end).then_some(y + self.unit_rows),
-                ];
-                let around = near.chain(rows).flatten();
-                let around = around.filter_map(|y| self.foretold(x, y));
-                let least = around.fold(1.0, f64::min);
-                if let Some(here) = self.foretold(x, y) {
-                    speaks += foretells_less(here, least, WINDOW);
-                }
+                let has_next_row = next_row_start + window_end.div_ceil(self.mcu_width) <= mcus.end;
+                let y = row * self.mcu_height;
+                discontinuity += self.row_explanation_loss(x, y, has_next_row).unwrap_or(0.0);
             }
-            unit = row_end;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "of a logarithm no such digit counts"
-        )]
-        let speaks = speaks as f32;
-        speaks
+        narrow(discontinuity)
     }
 
-    /// How much the pixels speak for each column of units to be the one that the first of
-    /// the last `units` in front of `end` belongs in.
-    ///
-    /// A picture that is drawn with its rows cut at the wrong unit goes on across the edges
-    /// of the drawing, and not at its own.
-    pub(super) fn columns(&self, units: usize, end: usize) -> Vec<f32> {
-        let seams = self.seams(end.saturating_sub(units)..end);
-        // The column that it was drawn in, but for whole rows.
-        let drawn = end + units * (self.across - 1);
-        let last = |first: usize| (drawn + self.across - first - 1) % self.across;
-        (0..self.across).map(|first| seams[last(first)]).collect()
+    fn row_explanation_loss(&self, x: usize, y: usize, has_next_row: bool) -> Option<f64> {
+        let here = self.explained_by_row_above(x, y)?;
+        let nearby = (1..=NEIGHBOR_ROWS)
+            .flat_map(|distance| [y.checked_sub(distance), Some(y + distance)])
+            .chain([
+                y.checked_sub(self.mcu_height),
+                has_next_row.then_some(y + self.mcu_height),
+            ])
+            .flatten()
+            .filter_map(|y| self.explained_by_row_above(x, y));
+        Some(explanation_loss(here, nearby, WINDOW_PIXELS))
     }
 
-    /// How much the pixels speak against going on from a unit to the one behind it, for
-    /// each column of units in the rows that lie in `units` as a whole. The last unit
-    /// of a row goes on with the first of the next.
-    ///
-    /// It is the same as [`Raster::torn`] asks, of columns of pixels.
-    fn seams(&self, units: Range<usize>) -> Vec<f32> {
-        /// Lines that are compared at a time.
-        const LINES: usize = 32;
+    fn explained_by_row_above(&self, x: usize, y: usize) -> Option<f64> {
+        let above = self.row_window(x, y.checked_sub(1)?)?;
+        let below = self.row_window(x, y)?;
+        let pairs = above.iter().copied().zip(below.iter().copied());
+        Some(squared_correlation(pairs))
+    }
 
-        let rows = units.start.div_ceil(self.across)..units.end / self.across;
-        let at_once = (LINES / self.unit_rows).max(1);
-        let last = self.unit_columns - 1;
-        let mut seams = vec![0.0; self.across];
-        for (column, seam) in seams.iter_mut().enumerate() {
-            let mut speaks = 0.0;
-            for first in rows.clone().step_by(at_once) {
-                let of_rows = |row: usize| row * self.across + column;
-                let shown = (first..first + at_once).map(of_rows);
-                if shown.clone().any(|unit| unit + 1 >= units.end) {
+    fn row_window(&self, x: usize, y: usize) -> Option<&[u8; WINDOW_PIXELS]> {
+        let row_start = y / self.mcu_height * self.mcus_per_row;
+        let first = row_start + x / self.mcu_width;
+        let end = row_start + (x + WINDOW_PIXELS).div_ceil(self.mcu_width);
+        let is_missing = |missing: &Range<usize>| missing.start < end && first < missing.end;
+        if self.missing_mcus.iter().any(is_missing) {
+            return None;
+        }
+        self.brightness.get(y * self.width + x..)?.first_chunk()
+    }
+
+    pub(super) fn column_scores(&self, count: usize, end: usize) -> Vec<f32> {
+        let discontinuities = self.column_discontinuities(end.saturating_sub(count)..end);
+        let drawn = end + count * (self.mcus_per_row - 1);
+        let last = |first: usize| (drawn + self.mcus_per_row - first - 1) % self.mcus_per_row;
+        (0..self.mcus_per_row)
+            .map(|first| discontinuities[last(first)])
+            .collect()
+    }
+
+    fn column_discontinuities(&self, mcus: Range<usize>) -> Vec<f32> {
+        let rows = mcus.start.div_ceil(self.mcus_per_row)..mcus.end / self.mcus_per_row;
+        let rows_at_once = (WINDOW_ROWS / self.mcu_height).max(1);
+        let discontinuity_at = |column: usize| {
+            let mut discontinuity = 0.0;
+            for first_row in rows.clone().step_by(rows_at_once) {
+                let window = first_row..first_row + rows_at_once;
+                if (window.end - 1) * self.mcus_per_row + column + 1 >= mcus.end {
                     break;
                 }
-                // How much of a column of pixels, `x` behind the left edge of these units, the
-                // one before it foretells.
-                let foretold = |x: usize| {
-                    let pairs = shown.clone().flat_map(|unit| {
-                        let lines = 0..self.unit_rows;
-                        lines.map(move |y| (self.level(unit, x - 1, y), self.level(unit, x, y)))
-                    });
-                    share(pairs)
-                };
-                let here = foretold(last + 1);
-                let near = [last - 1, last, last + 2, last + 3].map(foretold);
-                speaks += foretells_less(here, near.into_iter().fold(1.0, f64::min), LINES);
+                discontinuity += self.column_explanation_loss(window, column);
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "of a logarithm no such digit counts"
-            )]
-            let speaks = speaks as f32;
-            *seam = speaks;
-        }
-        seams
-    }
-
-    /// The pixel that lies `x` columns and `y` lines behind the first one of `unit`. Those
-    /// behind its last column are in the unit behind it.
-    fn level(&self, unit: usize, x: usize, y: usize) -> u8 {
-        let (unit, x) = (unit + x / self.unit_columns, x % self.unit_columns);
-        let (row, column) = (unit / self.across, unit % self.across);
-        let line = row * self.unit_rows + y;
-        let at = line * self.width + column * self.unit_columns + x;
-        self.levels.get(at).copied().unwrap_or(0)
-    }
-
-    /// The share of the line `y` that the one above it foretells, over a window
-    /// from column `x` on.
-    fn foretold(&self, x: usize, y: usize) -> Option<f64> {
-        let line = |y: usize| {
-            let row = y / self.unit_rows * self.across;
-            let units = row + x / self.unit_columns..row + (x + WINDOW).div_ceil(self.unit_columns);
-            let mut missing = self.missing.iter();
-            if missing.any(|gone| gone.start < units.end && units.start < gone.end) {
-                return None;
-            }
-            self.levels
-                .get(y * self.width + x..)?
-                .first_chunk::<WINDOW>()
+            narrow(discontinuity)
         };
-        let (above, below) = (line(y.checked_sub(1)?)?, line(y)?);
-        Some(share(above.iter().copied().zip(below.iter().copied())))
+        (0..self.mcus_per_row).map(discontinuity_at).collect()
+    }
+
+    fn column_explanation_loss(&self, rows: Range<usize>, column: usize) -> f64 {
+        let explained = |x: usize| self.explained_by_column_before(rows.clone(), column, x);
+        let edge = self.mcu_width;
+        let nearby = [edge - 2, edge - 1, edge + 1, edge + 2]
+            .into_iter()
+            .map(explained);
+        explanation_loss(explained(edge), nearby, WINDOW_ROWS)
+    }
+
+    fn explained_by_column_before(&self, rows: Range<usize>, column: usize, x: usize) -> f64 {
+        squared_correlation(rows.flat_map(|row| {
+            let mcu = row * self.mcus_per_row + column;
+            (0..self.mcu_height).map(move |y| (self.pixel(mcu, x - 1, y), self.pixel(mcu, x, y)))
+        }))
+    }
+
+    fn pixel(&self, mcu: usize, x: usize, y: usize) -> u8 {
+        let (mcu, x) = (mcu + x / self.mcu_width, x % self.mcu_width);
+        let (row, column) = (mcu / self.mcus_per_row, mcu % self.mcus_per_row);
+        let y = row * self.mcu_height + y;
+        let x = column * self.mcu_width + x;
+        self.brightness
+            .get(y * self.width + x)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
-/// How much more a line leaves open that `here` tells its share of, than the one
-/// of which the least is told around there does. Both have so many `pixels`.
-fn foretells_less(here: f64, least: f64, pixels: usize) -> f64 {
-    let left = |share: f64| 1.0 - share + LEAST_LEFT;
-    f64::from(real(pixels)) / 2.0 * (left(here) / left(least)).ln()
+fn explanation_loss(here: f64, nearby: impl Iterator<Item = f64>, pixels: usize) -> f64 {
+    let unexplained = |share: f64| 1.0 - share + MIN_UNEXPLAINED;
+    let least_nearby = nearby.fold(1.0, f64::min);
+    f64::from(to_f32(pixels)) / 2.0 * (unexplained(here) / unexplained(least_nearby)).ln()
 }
 
-/// The share that one of two lines foretells of the other, whose pixels these are: the
-/// square of their correlation, and nothing when they run against each other.
-fn share(pixels: impl Iterator<Item = (u8, u8)>) -> f64 {
-    // Each of these fits, for a window of bytes.
-    let [
-        mut one,
-        mut other,
-        mut ones,
-        mut others,
-        mut both,
-        mut pairs,
-    ] = [0_i32; 6];
-    for (first, second) in pixels {
+fn squared_correlation(pairs: impl Iterator<Item = (u8, u8)>) -> f64 {
+    let mut count = 0;
+    let (mut sum, mut square_sum) = ([0, 0], [0, 0]);
+    let mut product_sum = 0;
+    for (first, second) in pairs {
         let (first, second) = (i32::from(first), i32::from(second));
-        one += first;
-        other += second;
-        ones += first * first;
-        others += second * second;
-        both += first * second;
-        pairs += 1;
+        count += 1;
+        sum[0] += first;
+        sum[1] += second;
+        square_sum[0] += first * first;
+        square_sum[1] += second * second;
+        product_sum += first * second;
     }
-    let grain = GRAIN * f64::from(pairs) * f64::from(pairs);
-    let varies = f64::from(pairs * ones - one * one) + grain;
-    let vary = f64::from(pairs * others - other * other) + grain;
-    let common = f64::from((pairs * both - one * other).max(0));
-    common * common / (varies * vary)
+    let noise = NOISE_VARIANCE * f64::from(count) * f64::from(count);
+    let variance = |of: usize| f64::from(count * square_sum[of] - sum[of] * sum[of]) + noise;
+    let covariance = f64::from((count * product_sum - sum[0] * sum[1]).max(0));
+    covariance * covariance / (variance(0) * variance(1))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "of a logarithm no such digit counts"
+)]
+fn narrow(value: f64) -> f32 {
+    value as f32
 }
 
 #[cfg(test)]
@@ -247,86 +341,88 @@ mod tests {
     use std::io::Cursor;
     use std::ops::Range;
 
-    use super::{Header, Raster, count};
-    use crate::carve::Scratch;
+    use super::{JpegHeader, Raster};
+    use crate::carve::{Scratch, to_usize};
     use crate::finding::ByteOffset;
-    use crate::fixture::images::Camera;
+    use crate::fixture::images::{Camera, TAKEN};
 
-    /// The scene of `seed` when the camera has `moved` by so many pixels.
-    fn shot(seed: u64, moved: (usize, usize)) -> Raster {
-        let bytes = Camera::COMPACT.picture_moved(1024, 768, "2008:07:12 15:30:00", seed, moved);
-        let (src, end) = (&mut Cursor::new(&bytes), bytes.len() as u64);
-        let header = Header::read(src, ByteOffset::new(0), end, &mut Scratch::new());
-        let (header, _) = header.expect("memory").expect("a header");
-        assert_eq!(count(header.units()), 64 * 96);
-        Raster::decode(&bytes, &header).expect("a picture")
+    fn shot(moved: (usize, usize)) -> Raster {
+        let image = Camera::COMPACT.picture_moved((1024, 768), TAKEN, 0x5C0E_0000, moved);
+        let src = &mut Cursor::new(&image);
+        let len = image.len() as u64;
+        let (header, _) = JpegHeader::read(src, ByteOffset::new(0), len, &mut Scratch::new())
+            .expect("memory")
+            .expect("a header");
+        assert_eq!(to_usize(header.mcu_count()), 64 * 96);
+        Raster::decode(&image, &header).expect("a picture")
     }
 
-    /// `first` up to `unit`, and `second` from there on.
-    fn joined(first: &Raster, second: &Raster, unit: usize) -> Raster {
-        let at = |pixel: usize| {
-            let (x, y) = (pixel % first.width, pixel / first.width);
-            y / first.unit_rows * first.across + x / first.unit_columns
-        };
-        let levels = first.levels.iter().zip(&second.levels).enumerate();
-        let levels =
-            levels.map(|(pixel, (one, other))| if at(pixel) < unit { *one } else { *other });
+    fn joined(first: &Raster, second: &Raster, cut_mcu: usize) -> Raster {
+        let brightness = (0..first.brightness.len())
+            .map(|pixel| {
+                let (x, y) = (pixel % first.width, pixel / first.width);
+                let mcu = y / first.mcu_height * first.mcus_per_row + x / first.mcu_width;
+                let shown = if mcu < cut_mcu { first } else { second };
+                shown.brightness[pixel]
+            })
+            .collect();
         Raster {
-            levels: levels.collect(),
-            missing: Vec::new(),
+            brightness,
+            missing_mcus: Vec::new(),
             ..*first
         }
     }
 
-    /// Places in every part of a row between two rows of units, each with as many
-    /// units behind it as a search looks at.
-    fn places(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
-        let units = (rows.start * 64..rows.end * 64).step_by(97);
-        units.map(|unit| unit..unit + 512)
+    fn windows_in(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        (rows.start * 64..rows.end * 64)
+            .step_by(97)
+            .map(|mcu| mcu..mcu + 512)
     }
 
-    /// The camera moved by two pixels at the least. That is a fifth of a percent
-    /// of the picture, and its thumbnail shows no difference.
     #[test]
     fn a_picture_with_texture_goes_on_as_itself_and_as_no_other_shot() {
-        let own = shot(0x5C0E_0000, (0, 0));
-        // Below its horizon.
-        for units in places(42..88) {
-            let itself = own.torn(units.clone());
-            assert!(itself < -60.0, "{units:?}: {itself}");
+        let own = shot((0, 0));
+        for mcus in windows_in(42..88) {
+            let discontinuity = own.discontinuity(mcus.clone());
+            assert!(discontinuity < -60.0, "{mcus:?}: {discontinuity}");
         }
         for moved in [(2, 0), (0, 2), (6, 4), (20, 9)] {
-            let other = shot(0x5C0E_0000, moved);
-            for units in places(42..88) {
-                let speaks = joined(&own, &other, units.start).torn(units.clone());
-                assert!(speaks > 60.0, "{moved:?}, {units:?}: {speaks}");
+            let other = shot(moved);
+            for mcus in windows_in(42..88) {
+                let discontinuity = joined(&own, &other, mcus.start).discontinuity(mcus.clone());
+                assert!(discontinuity > 60.0, "{moved:?}, {mcus:?}: {discontinuity}");
             }
         }
     }
 
-    /// What is all noise is as much so in any picture.
     #[test]
-    fn a_plain_sky_says_nothing_of_either() {
-        let [own, other] = [(0, 0), (6, 4)].map(|moved| shot(0x5C0E_0000, moved));
-        for units in places(2..37) {
-            for picture in [&own, &joined(&own, &other, units.start)] {
-                let speaks = picture.torn(units.clone());
-                assert!(speaks.abs() < 30.0, "{units:?}: {speaks}");
+    fn a_plain_sky_is_evidence_for_neither() {
+        let [own, other] = [(0, 0), (6, 4)].map(shot);
+        for mcus in windows_in(2..37) {
+            for picture in [&own, &joined(&own, &other, mcus.start)] {
+                let discontinuity = picture.discontinuity(mcus.clone());
+                assert!(discontinuity.abs() < 30.0, "{mcus:?}: {discontinuity}");
             }
         }
     }
 
-    /// A picture that was drawn larger than it was taken repeats its lines, and
-    /// where a new one begins it is less like the one above than others are.
     #[test]
-    fn lines_that_come_in_threes_do_not_speak_against_a_picture() {
-        let mut drawn = shot(0x5C0E_0000, (0, 0));
-        let lines = drawn.levels.chunks(drawn.width);
-        let larger = lines.flat_map(|line| [line; 3]).take(768);
-        drawn.levels = larger.flatten().copied().collect();
-        for units in places(2..88) {
-            let speaks = drawn.torn(units.clone());
-            assert!(speaks < 10.0, "{units:?}: {speaks}");
+    fn lines_that_come_in_threes_are_no_discontinuity() {
+        let own = shot((0, 0));
+        let enlarged = Raster {
+            brightness: own
+                .brightness
+                .chunks(own.width)
+                .flat_map(|line| [line; 3])
+                .take(768)
+                .flatten()
+                .copied()
+                .collect(),
+            ..own
+        };
+        for mcus in windows_in(2..88) {
+            let discontinuity = enlarged.discontinuity(mcus.clone());
+            assert!(discontinuity < 10.0, "{mcus:?}: {discontinuity}");
         }
     }
 }

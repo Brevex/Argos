@@ -1,10 +1,4 @@
 <script lang="ts">
-  /**
-   * A window in front of the main one, with the same frame and caption.
-   *
-   * It is the platform's own modal: the browser keeps the focus inside, makes
-   * what is behind it inert and turns Escape into a request to close.
-   */
   import type { Snippet } from 'svelte';
 
   import Caption from './Caption.svelte';
@@ -16,34 +10,29 @@
     children,
   }: {
     title: string;
-    /** How wide it is at most. It never outgrows the main window. */
     width: string;
-    /** Dismissal: the X, Escape and a press outside all arrive here. */
     onClose: () => void;
     children: Snippet;
   } = $props();
 
   const uid = $props.id();
 
-  let element: HTMLDialogElement;
+  let dialog: HTMLDialogElement;
 
   $effect(() => {
-    // A dialog that is removed instead of closed does not give the focus back.
     const opener = document.activeElement;
-    element.showModal();
+    dialog.showModal();
     return () => {
       if (opener instanceof HTMLElement) opener.focus();
     };
   });
 </script>
 
-<!-- The element fills the main window, so a press on it and not on the frame
-     is a press outside. Escape is the keyboard's version. -->
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog
-  bind:this={element}
+  bind:this={dialog}
   aria-labelledby={uid}
-  onclick={(event) => event.target === element && onClose()}
+  onclick={(event) => event.target === dialog && onClose()}
   oncancel={(event) => {
     event.preventDefault();
     onClose();
@@ -85,8 +74,6 @@
     background: none;
   }
 
-  /* Sized against the viewport rather than in fixed measures: the main window
-     can be small, and a dialog that outgrew it would have no way out. */
   .frame {
     position: relative;
     display: flex;
@@ -102,7 +89,6 @@
     overflow: hidden;
   }
 
-  /* The same bright line inside the dark edge that the main window has. */
   .frame::before {
     content: '';
     position: absolute;
@@ -121,7 +107,5 @@
     padding: var(--space-5) var(--space-6) var(--space-6);
     background: var(--pane);
     border: 1px solid var(--main-border);
-    border-radius: var(--main-radius);
-    box-shadow: var(--main-shadow);
   }
 </style>

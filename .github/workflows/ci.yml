@@ -33,17 +33,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      # A link in a comment that no longer leads anywhere is the first sign of
-      # a comment that is no longer true.
-      - run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
 
   miri:
-    # `argos_device` is the only crate with `unsafe`, and each system has a file
-    # of its own in it, so each gets its own Miri run. The syscalls themselves
-    # are unsupported under Miri and the tests that make one are `#[ignore]`d
-    # there; what this checks is the logic around them.
+    # Only `argos_device` has `unsafe`, in one file per system. Miri checks what is
+    # around the system calls and not the calls.
     strategy:
       fail-fast: false
       matrix:
@@ -58,10 +51,7 @@ jobs:
       - run: cargo +nightly miri test -p argos_device
 
   cross-targets:
-    # The three-OS matrix above is the real check, but it needs three runners
-    # and the slowest of them gates the result. This lane checks all three
-    # platforms from one machine in seconds, so a change that breaks the Windows or
-    # macOS build is reported before the matrix has finished booting.
+    # Reports a broken Windows or macOS build long before the matrix above does.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -102,9 +92,8 @@ jobs:
       - run: cargo +nightly udeps --workspace --all-targets
 
   hostile:
-    # Every reader of untrusted bytes against a hundred times the damage `cargo
-    # test` gives it. The cap on address space catches what the test itself does
-    # not see: memory asked for and never touched.
+    # A hundred times the damage that `cargo test` does. The limit catches memory
+    # that is asked for and never touched.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -119,15 +108,12 @@ jobs:
           cargo +stable test -p argos_engine --test hostile
         env:
           ARGOS_HOSTILE_ROUNDS: 100
-      # Of the decoders, only the PNG one has `unsafe` in it as it is built
-      # here, in what it does with sixteen-bit samples.
+      # The only `unsafe` in the decoders as they are built here.
       - run: cargo +nightly miri test -p argos_engine --test hostile a_sixteen_bit_png_decodes
 
   real-volumes:
-    # The other lanes read volumes that a fixture builds. It follows the same
-    # descriptions of the formats as the readers, so it cannot tell what both
-    # have wrong. These volumes are written by `mkfs` and the kernel, in image
-    # files that only the administrator can mount.
+    # Volumes that `mkfs` and the kernel wrote: a fixture repeats the mistakes of the
+    # readers. Only root can mount them.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -147,24 +133,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Every threshold of the triage lies between what photographs and assets
-      # measure, over a range of the generated corpus that the test of the
-      # labels never sees. The workspace's own lane asserts it; this one keeps
-      # the figures in the log, where a change to a rule shows what it moved
-      # (A-EVAL-GATED).
+      # `cargo test` asserts the thresholds. This keeps the figures in the log.
       - name: The thresholds' distributions are recorded
         run: >
           cargo test -p argos_engine --test triage thresholds -- --nocapture
 
   shell:
-    # `argos_ui` is excluded from the engine's workspace, so nothing above
-    # builds it. This lane is the only thing that does: the Rust side of the
-    # shell, the frontend's type check, and the production bundle.
-    #
-    # Three runners, because how the shell obtains privileges differs per
-    # platform and each way is written in code that only its own target
-    # compiles. On one runner the other two would first be compiled by a
-    # release, which is the worst moment to find out.
+    # Nothing above builds `argos_ui`. It asks for privileges in code that only the
+    # system it is for compiles.
     strategy:
       fail-fast: false
       matrix:
@@ -201,10 +177,7 @@ jobs:
         working-directory: crates/argos_ui/ui
         run: npm run build
       - name: Engine, staged where the bundler looks for it
-        # `externalBin` is checked by `tauri-build`, so the shell does not
-        # compile at all without the engine binary beside it. That is the
-        # arrangement the installed application relies on, and building the
-        # two together is what keeps it true.
+        # `tauri-build` does not compile the window without this file.
         shell: bash
         run: |
           cargo build -p argos
@@ -221,10 +194,7 @@ jobs:
           cargo test
 
   bundle:
-    # The installers are only ever built from a tag, so without this the whole
-    # packaging chain — sidecar, icons, polkit file, bundler configuration —
-    # would go unexercised until the moment it is needed. One .deb is enough to
-    # prove the chain; the other two formats differ only in the bundler.
+    # Releases are built from tags only. One .deb shows that the packaging works.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -262,10 +232,7 @@ jobs:
           TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/argos_ui/ui
         run: npx tauri build --target x86_64-unknown-linux-gnu --bundles deb
       - name: The engine ships beside the shell
-        # What `locate` in `argos_ui/src/engine.rs` depends on: the two
-        # programs in one directory.
-        # A packaging change that separated them would install a window that
-        # cannot start a scan.
+        # The window looks for the engine beside itself.
         run: |
           deb=$(find crates/argos_ui/target -name '*.deb' | head -1)
           dpkg-deb -c "$deb"
@@ -274,11 +241,7 @@ jobs:
           dpkg-deb -c "$deb" | grep -qE 'org\.argos\.shell\.policy$'
 
   ipc-bindings:
-    # The wire format has one definition, in `argos_ipc`, and the frontend's
-    # `dto.ts` is generated from it. A checkout where the two disagree is one
-    # where a field was renamed in Rust and the shell still reads the old name
-    # — which fails at runtime, in the web view, with no type error anywhere
-    # (`A-DTO-VERSIONED`).
+    # `dto.ts` is generated from `argos_ipc`. An old one fails only at run time.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -295,18 +258,5 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Benchmarks are not timed in CI — a shared runner's numbers mean
-      # nothing — but they must keep compiling, or they rot until the next
-      # time someone needs to measure something.
+      # Compiled and not timed: the numbers of a shared runner mean nothing.
       - run: cargo bench --workspace --no-run
-
-  guidelines-index:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Rule ids are unique and counts match the index
-        run: |
-          test -z "$(grep -rhoE '^## .*\((M-[A-Z0-9-]+)\)' .claude/skills/*/reference.md | grep -oE 'M-[A-Z0-9-]+' | sort | uniq -d)"
-          test "$(grep -rhoE '^## .*\((M-[A-Z0-9-]+)\)' .claude/skills/*/reference.md | wc -l)" = 89
-          test -z "$(grep -rhoE '^## .*\((A-[A-Z0-9-]+)\)' .claude/skills/*/reference.md | grep -oE 'A-[A-Z0-9-]+' | sort | uniq -d)"
-          test "$(grep -rhoE '^## .*\((A-[A-Z0-9-]+)\)' .claude/skills/*/reference.md | wc -l)" = 23

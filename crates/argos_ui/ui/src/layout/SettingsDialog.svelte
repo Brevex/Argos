@@ -1,18 +1,11 @@
 <script lang="ts">
-  /**
-   * What the next scan is asked for, and how the window looks.
-   *
-   * A switch chooses what to ask the engine. What a stage does is the engine's,
-   * and so is refusing what it cannot run (`A-SHELL-NO-DOMAIN`). Anything that
-   * runs at once belongs beside what it acts on, and not here.
-   */
   import type { Snippet } from 'svelte';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
-  import { home } from '../lib/ipc';
+  import { invokerHome } from '../lib/ipc';
   import { session } from '../lib/session.svelte';
-  import { change, customized, reset, settings } from '../lib/settings.svelte';
-  import { active, choose, everyTheme } from '../themes/index.svelte';
+  import { areCustomized, changeSettings, resetSettings, settings } from '../lib/settings.svelte';
+  import { activeTheme, chooseTheme, loadAllThemes } from '../themes/index.svelte';
   import Button from './Button.svelte';
   import Checkbox from './Checkbox.svelte';
   import Dialog from './Dialog.svelte';
@@ -35,25 +28,23 @@
 
   type Section = keyof typeof SECTIONS;
 
-  let open = $state<Section>('recovery');
+  let openSection = $state<Section>('recovery');
 
-  /** A run under way was asked for already. These are for the next one. */
-  const locked = $derived(session.running);
+  const isLocked = $derived(session.isRunning);
 
-  /** Why the photograph could not be chosen. */
   let problem = $state('');
 
-  const themes = everyTheme();
+  const themes = loadAllThemes();
 
   async function chooseReference(): Promise<void> {
     problem = '';
     try {
       const picked = await openDialog({
         title: 'A photograph from the same camera',
-        defaultPath: await home(),
+        defaultPath: await invokerHome(),
         filters: [{ name: 'Photographs', extensions: ['jpg', 'jpeg', 'JPG', 'JPEG'] }],
       });
-      if (picked !== null) change({ reference: picked });
+      if (picked !== null) changeSettings({ reference: picked });
     } catch (err) {
       problem = String(err);
     }
@@ -70,8 +61,8 @@
     <label class="option">
       <Checkbox
         checked={settings[field]}
-        disabled={locked}
-        onChange={(on) => change({ [field]: on })}
+        disabled={isLocked}
+        onChange={(on) => changeSettings({ [field]: on })}
       />
       <span class="words">
         <span class="name">{name}</span>
@@ -84,7 +75,6 @@
   </li>
 {/snippet}
 
-<!-- A number inside the sentence that it completes. -->
 {#snippet limit(
   field: 'minLongSide' | 'jobs' | 'reassemblyBudget',
   before: string,
@@ -99,9 +89,9 @@
       value={settings[field]}
       {placeholder}
       {min}
-      disabled={locked}
+      disabled={isLocked}
       label="{before}, {after}"
-      onChange={(value) => change({ [field]: value })}
+      onChange={(value) => changeSettings({ [field]: value })}
     />
     <span>{after}</span>
   </div>
@@ -126,8 +116,8 @@
         <button
           type="button"
           autofocus={id === 'recovery'}
-          aria-current={open === id ? 'true' : undefined}
-          onclick={() => (open = id as Section)}
+          aria-current={openSection === id ? 'true' : undefined}
+          onclick={() => (openSection = id as Section)}
         >
           {name}
         </button>
@@ -137,18 +127,17 @@
     <div class="panel">
       <div class="lead">
         <p>
-          {locked && open !== 'appearance'
+          {isLocked && openSection !== 'appearance'
             ? 'A scan is running. These can be changed when it ends.'
-            : SECTIONS[open].lead}
+            : SECTIONS[openSection].lead}
         </p>
-        {#if open !== 'appearance' && customized()}
-          <Button kind="link" disabled={locked} onclick={reset}>Restore defaults</Button>
+        {#if openSection !== 'appearance' && areCustomized()}
+          <Button kind="link" disabled={isLocked} onclick={resetSettings}>Restore defaults</Button>
         {/if}
       </div>
 
       <ul>
-        {#if open === 'recovery'}
-          <!-- In the order a scan runs them. -->
+        {#if openSection === 'recovery'}
           {@render option(
             'filesystem',
             'Filesystem records',
@@ -179,17 +168,17 @@
               reassembly.
             </p>
             <div class="picker">
-              <Button disabled={locked} onclick={chooseReference}>
+              <Button disabled={isLocked} onclick={chooseReference}>
                 {settings.reference === null ? 'Choose photograph…' : 'Change photograph…'}
               </Button>
               {#if settings.reference !== null}
-                <Button disabled={locked} onclick={() => change({ reference: null })}>Remove</Button>
+                <Button disabled={isLocked} onclick={() => changeSettings({ reference: null })}>Remove</Button>
                 <span class="chosen" title={settings.reference}><bdi>{settings.reference}</bdi></span>
               {/if}
             </div>
             {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
           </li>
-        {:else if open === 'output'}
+        {:else if openSection === 'output'}
           {@render option(
             'previews',
             'Thumbnails',
@@ -219,12 +208,12 @@
             <li>
               <div role="radiogroup" aria-label="Theme">
                 {#each loaded as { id, name } (id)}
-                  <label class={['theme', { selected: id === active.id }]}>
+                  <label class={['theme', { selected: id === activeTheme.id }]}>
                     <Radio
                       name="theme"
                       value={id}
-                      checked={id === active.id}
-                      onSelect={() => void choose(id)}
+                      checked={id === activeTheme.id}
+                      onSelect={() => void chooseTheme(id)}
                     />
                     {name}
                   </label>
@@ -239,8 +228,6 @@
 </Dialog>
 
 <style>
-  /* One height for every section, so that choosing another does not resize the
-     window under the pointer. */
   .columns {
     display: flex;
     gap: var(--space-6);
@@ -279,7 +266,6 @@
     border-color: var(--row-hover-border);
   }
 
-  /* A chosen row of a list, the way the drive table draws one. */
   nav button[aria-current],
   .theme.selected {
     color: var(--row-selected-text);
@@ -305,8 +291,6 @@
   .panel {
     flex: 1;
     min-width: 0;
-    /* Room for the focus ring at the edge, and for a scrollbar beside the
-       words and not on them. */
     padding: 2px var(--space-3) 2px 2px;
     overflow-y: auto;
   }
@@ -367,7 +351,6 @@
     color: var(--text-dim);
   }
 
-  /* Under the words of the option it bounds: past the checkbox and its gap. */
   .nested {
     margin: var(--space-3) 0 0 calc(2.2rem + var(--space-4));
   }
@@ -395,8 +378,6 @@
     margin-top: var(--space-3);
   }
 
-  /* Cut at the front: the end of a path is what tells two photographs apart.
-     The `bdi` keeps its slashes where they were. */
   .chosen {
     min-width: 0;
     overflow: hidden;

@@ -1,30 +1,9 @@
-import type { ThemeModule } from './contract';
-
-/**
- * The theme the window opens with: a darkroom.
- *
- * Bringing back a deleted picture is close to developing one, and this is the
- * room that is done in. The surfaces are the neutral greys a darkroom is
- * painted in so that nothing in it colours a print, and the one saturated
- * colour is the amber of the safelight, the lamp that can be on while the work
- * is under way.
- *
- * So amber means the work: the chosen drive, the progress, the button that
- * starts it, and nothing else. What is known about a drive is a label with a
- * grey edge: it is on every row, and what is on every row must not be louder
- * than the row that was chosen.
- *
- * Every surface is opaque and flat. What is above something is a lighter grey
- * than it, what is cut into something is a darker one, and every control has
- * an edge that can be seen without looking for it.
- */
 export default {
   id: 'default',
   name: 'Default',
   scheme: 'dark',
   controls: { checkbox: 'switch', choice: 'dot' },
   tokens: {
-    // frame
     '--backdrop': '#26282a',
     '--backdrop-glow': 'none',
     '--window-border': 'transparent',
@@ -34,8 +13,6 @@ export default {
     '--window-inset': '0rem',
     '--main-surface': 'transparent',
     '--main-border': 'transparent',
-    '--main-shadow': 'none',
-    '--main-radius': '0',
 
     '--titlebar': 'transparent',
     '--titlebar-border': 'transparent',
@@ -44,22 +21,15 @@ export default {
     '--titlebar-text-weight': '600',
     '--titlebar-text-shadow': 'none',
 
-    // caption group
-    // Bare glyphs: the buttons of a frame are not part of the work.
     '--winbtn-align': 'center',
-    '--winbtn-offset-top': '0rem',
     '--winbtn-offset-right': '0.57rem',
     '--winbtn-height': '1.86rem',
     '--winbtn-width': '2.43rem',
     '--winbtn-close-width': '2.43rem',
     '--winbtn-glyph': '0.86rem',
-    '--winbtn-border': 'transparent',
     '--winbtn-radius': '3px',
     '--winbtn-gap': '0.14rem',
-    '--winbtn-group': 'transparent',
-    '--winbtn-group-border': 'transparent',
     '--winbtn-group-radius': '0',
-    '--winbtn-group-shadow': 'none',
     '--winbtn-divider': 'transparent',
     '--winbtn-divider-light': 'transparent',
     '--winbtn-face': 'transparent',
@@ -77,10 +47,8 @@ export default {
     '--winbtn-stroke': '1.2',
     '--winbtn-face-off': 'transparent',
     '--winbtn-close-off': 'transparent',
-    '--winbtn-group-border-off': 'transparent',
     '--winbtn-divider-off': 'transparent',
 
-    // panes
     '--pane': '#303335',
     '--pane-border': '#44484b',
     '--pane-shadow': 'none',
@@ -88,12 +56,9 @@ export default {
     '--scrim': 'rgba(16, 17, 18, 0.66)',
     '--form-pane': '#303335',
     '--form-pane-border': '#44484b',
-    '--form-pane-shadow': 'none',
     '--dialog-frame': '#26282a',
     '--dialog-blur': 'none',
 
-    // rows
-    '--row': 'transparent',
     '--row-hover': '#2c2f31',
     '--row-hover-border': 'transparent',
     '--row-selected': '#383127',
@@ -108,11 +73,9 @@ export default {
     '--choice-mark': 'radial-gradient(circle, #e09a3e 0 42%, transparent 50%)',
     '--choice-shadow': 'none',
 
-    // fields
     '--inset': '#1c1e1f',
     '--inset-border': '#5c6063',
     '--inset-border-hover': '#969a9d',
-    '--inset-shadow': 'none',
     '--input-radius': '3px',
     '--field-border': '#85898c',
     '--field-border-hover': '#b9b6ae',
@@ -124,7 +87,6 @@ export default {
     '--track-edge': '#5c6063',
     '--track-lit': '#1c1e1f',
 
-    // buttons
     '--action': '#e09a3e',
     '--action-hover': '#edae5a',
     '--action-active': '#c5832c',
@@ -156,12 +118,9 @@ export default {
     '--focus-outline': '2px solid #ebe8e1',
     '--focus-offset': '2px',
 
-    // progress
-    // Flat, and level with the groove it fills.
     '--ring-highlight': '100%',
     '--ring-edge': '100%',
     '--ring-glow': '0%',
-    '--ring-cap': 'butt',
     '--progress-running': '#e09a3e',
     '--progress-paused': '#b9b6ae',
     '--progress-done': '#7fb685',
@@ -171,8 +130,6 @@ export default {
     '--sheen-duration': '0s',
     '--sheen-easing': 'linear',
 
-    // controls
-    // A slide switch, the kind on the front of a timer.
     '--switch-track': '#1c1e1f',
     '--switch-track-on': '#e09a3e',
     '--switch-border': '#969a9d',
@@ -190,12 +147,8 @@ export default {
     '--check-border-hover': '#ebe8e1',
     '--check-shadow-hover': 'none',
 
-    // Two weights of the same label: the fact that bears on the recovery is in
-    // full ink, the one that does not is in the dimmer one.
-    '--badge': 'transparent',
     '--badge-border': '#85898c',
     '--badge-text': '#d8d4c8',
-    '--badge-quiet': 'transparent',
     '--badge-quiet-border': '#5c6063',
     '--badge-quiet-text': '#b9b6ae',
     '--badge-radius': '2px',
@@ -206,7 +159,6 @@ export default {
     '--scrollbar-border': 'transparent',
     '--scrollbar-radius': '3px',
 
-    // ground
     '--text-glow': 'none',
 
     '--text': '#ebe8e1',
@@ -219,7 +171,6 @@ export default {
     '--accent-text': '#1f1608',
     '--danger': '#f0857a',
 
-    // The face of whichever desktop this is running on.
     '--font': 'system-ui, sans-serif',
   },
   icons: {
@@ -229,4 +180,4 @@ export default {
     up: '<path d="M4 1.2 6.8 4.6H1.2z" fill="currentColor"/>',
     down: '<path d="M4 4.8 1.2 1.4h5.6z" fill="currentColor"/>',
   },
-} satisfies ThemeModule;
+} as const;

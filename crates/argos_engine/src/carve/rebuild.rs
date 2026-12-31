@@ -1,793 +1,183 @@
-//! Puts a photograph together around what is gone of it.
-//!
-//! Of a photograph of which some was written over, the beginning says what it is
-//! and the rest is still its data. The header states how many units it has. So the
-//! units of the end are counted from the last one back, and each has its place in
-//! the picture, whatever became of those in between.
-//!
-//! An end belongs to a beginning when two things say so that know nothing of each
-//! other: the bytes that lie between the two are as many as the missing units
-//! take, and the thumbnail shows what the end does.
-//!
-//! Where less than a row is gone, what lies below the hole touches what lies above
-//! it. The lines at which they do say how many units are missing, and no thumbnail
-//! has to show these. So parts can go on from the beginning like a chain.
-//!
-//! What lies between two larger holes is counted from neither side. The bytes and
-//! the thumbnail say together in which row of the picture it belongs, and the
-//! pixels say in which column its first unit does, because each row goes on from
-//! the one above it.
-//!
-//! The data of a part says how much brighter each block is than the one before it,
-//! and that one is gone. How bright they are on the whole the thumbnail says, or
-//! the part that it touches.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
-use std::ops::Range;
+use std::ops::{Add, Range, Sub};
+use std::{array, iter, slice};
 
-use super::blocks::is_blank;
-use super::compose::{Composed, Entered, Units, compose};
-use super::entropy::{DcValues, Level};
-use super::evidence::{
-    Guide, Look, Overview, Shown, Sketch, Thumbnail, WINDOW_UNITS, count, levels_of, real, whole,
+use super::compose::{
+    Composed, DecodableRange, DecodedMcus, DecodedTail, EDGE_WINDOW_MCUS, LastPiece, MediumBytes,
+    PieceBoundary, compose, continuation_evidence, find_picture, start_of_picture_with,
 };
-use super::join::{Photograph, TORN};
-use super::piece::{Border, WINDOW, from_the_end, goes_on, shown_in, values_of};
+use super::entropy::{DcValues, JpegHeader, Level};
+use super::evidence::{
+    McuSample, PredictionMap, Predictor, Thumbnail, ThumbnailMatch, ThumbnailOverlay, WINDOW_MCUS,
+    window_levels,
+};
+use super::join::{MAX_DISCONTINUITY, Photograph};
 use super::raster::Raster;
-use super::reassemble::{Assembled, Cost};
-use super::strands::{Ending, Endings, Stray};
-use super::{SECTOR_BYTES, Scratch, decode};
-use crate::finding::{ByteOffset, ByteRange, Rest, Spans};
+use super::runs::{ImageEnd, ImageEnds, OrphanRun};
+use super::{
+    Cost, SECTOR_BYTES, Scratch, floor_to_usize, is_blank, raster, read_extents, to_f32, to_usize,
+};
+use crate::finding::{ByteOffset, ByteRange, ResumePoint, Spans, total_len};
 
-/// What the thumbnail has to tell for an end to be the photograph's, and how much more
-/// by the square of how far the bytes in between are from what is expected.
-///
-/// Of 864 ends 98 in 100 tell as much, and the others have one of 150 units that are
-/// left. Of 41 among 16,197 ends of other scenes that told half of it three do so,
-/// when their bytes are off by anything. Another shot of the scene tells as much as its
-/// own. Only the bytes refuse that.
-const LEAST_TOLD: f32 = 42.0;
-const TOLD_BY_EXCESS: f32 = 400.0;
+const MIN_END_EVIDENCE: f32 = 42.0;
+const EVIDENCE_PER_SQUARED_EXCESS: f32 = 400.0;
 
-/// The logarithm of how many times more bytes may lie between the two parts than
-/// the units take that are missing, and of how many times fewer.
-///
-/// The first is by [`LESS_EXCESS`] less for a photograph of which all is missing,
-/// and by a share of that for any other. The end of the next file lies behind all
-/// of that one as well. So what is between has at least twice the bytes when all
-/// is missing, and many times as many when little is.
-const MOST_EXCESS: f32 = 0.55;
-const LESS_EXCESS: f32 = 0.25;
-const LEAST_EXCESS: f32 = -0.5;
+const MAX_EXCESS: f32 = 0.55;
+const MAX_EXCESS_REDUCTION: f32 = 0.25;
+const MIN_EXCESS: f32 = -0.5;
 
-/// How much fewer they may be when nothing of the beginning says how many bytes a
-/// unit takes there. Above a meadow lies a sky.
-const UNKNOWN_ABOVE: f32 = 0.4;
+const UNKNOWN_RATE_ALLOWANCE: f32 = 0.4;
 
-/// Rows of units by which a thumbnail is asked how it lies over its picture, up and down.
-///
-/// Those of cameras lie up to three rows too low or too high at one end, and in a hundred
-/// one by more than six.
-const ROWS_OFF: usize = 7;
-const ROWS: usize = 2 * ROWS_OFF + 1;
+const MAX_ROW_SHIFT: usize = 7;
+const ROW_SHIFTS: usize = 2 * MAX_ROW_SHIFT + 1;
 
-/// By how much less than the bytes the thumbnail and the pixels count for a place in the
-/// picture. Units that lie beside each other tell nearly the same.
-const ALIKE: f32 = 10.0;
+const PICTURE_EVIDENCE_DIVISOR: f32 = 10.0;
 
-/// How much may speak against a piece in the best of its places before it has none.
-///
-/// Of 784 pieces that got their place nothing spoke by more than 9 against that but for one,
-/// and by 20 at the least against seven of another shot of the scene.
-const NO_PLACE: f32 = 11.0;
+const UNPLACED_PENALTY: f32 = 11.0;
 
-/// Rows of units that a beginning has at the least, and what lies between two holes. Fewer
-/// say too little of whose they are.
-const LEAST_ROWS: usize = 2;
+const NO_EVIDENCE: f32 = -1.0e9;
 
-/// A photograph of which some is gone, put together around that.
+const MIN_ROWS: usize = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rebuilt {
-    /// Bytes of its beginning that the file has, in the order of the photograph.
-    pub beginning: u64,
-    /// Bytes of the medium between that and the first of the `parts`.
-    pub gap: u64,
-    /// What it goes on with, in its order.
+    pub first_piece_len: u64,
+    pub gap_len: u64,
     pub parts: Box<[Part]>,
 }
 
-/// A part of a photograph with a hole in front of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
-    /// Its bytes, from the first on that the file has.
     pub range: ByteRange,
-    /// How the photograph goes on with it. The first part is the extent behind those of the
-    /// beginning, and each of the others the next one.
-    pub rest: Rest,
-    /// Units that it has.
-    pub units: u32,
+    pub resume_point: ResumePoint,
+    pub mcus: u32,
 }
 
-/// Looks for what is left of `photograph` behind its beginning, which lies in `head`.
-///
-/// `endings` are where images end in the leftovers of the medium that have its coding, and
-/// `strays` what lies in these. `taken` are bytes that somebody has.
-pub fn around<R: Read + Seek>(
+#[derive(Clone, Copy, Debug)]
+pub struct Leftovers<'a> {
+    pub image_ends: &'a ImageEnds<'a>,
+    pub orphans: &'a [OrphanRun],
+    pub taken: &'a Spans,
+}
+
+pub fn find_remaining_parts<R: Read + Seek>(
     src: &mut R,
     photograph: &Photograph,
-    head: &[ByteRange],
-    endings: &Endings<'_>,
-    strays: &[Stray],
-    taken: &Spans,
+    first_piece: &[ByteRange],
+    leftovers: Leftovers<'_>,
     scratch: &mut Scratch,
 ) -> (Option<Rebuilt>, Cost) {
-    let mut search = Search {
+    let mut search = LayoutSearch {
         src,
         scratch,
         photograph,
-        taken,
+        leftovers,
         cost: Cost::default(),
     };
-    let rebuilt = search.run(head, endings, strays);
+    let rebuilt = search.find_parts(first_piece);
     (rebuilt, search.cost)
 }
 
-/// The search for the parts of one photograph.
-struct Search<'a, R> {
+struct LayoutSearch<'a, R> {
     src: &'a mut R,
     scratch: &'a mut Scratch,
     photograph: &'a Photograph,
-    taken: &'a Spans,
+    leftovers: Leftovers<'a>,
     cost: Cost,
 }
 
-/// The beginning of the photograph, with the parts that go on from it.
-struct Head {
-    extents: Vec<ByteRange>,
-    bytes: Vec<u8>,
-    units: Units,
-    /// Where these end.
-    own: Front,
-    /// Those that have their place, in the order of the photograph.
-    parts: Vec<Candidate>,
-    /// Where the last of all these ends.
-    front: Front,
-    /// Bytes of the beginning that the file of the photograph has with them.
-    beginning: u64,
-}
-
-/// Where what is known of the photograph ends, in front of a hole.
-#[derive(Clone, Copy)]
-struct Front {
-    /// How many units of the photograph lie in front of there.
-    units: usize,
-    /// Where on the medium the last whole one ends, and where the data does.
-    end: u64,
-    behind: u64,
-    /// Bytes to a unit in the last rows. `None` when there are no units.
-    rate: Option<f32>,
-}
-
-impl Front {
-    /// Bytes to a unit in what lies between it and data that has so many at its
-    /// beginning.
-    fn rate_up_to(&self, rate: f32) -> f32 {
-        self.rate.map_or(rate, |own| own.midpoint(rate))
-    }
-
-    /// The least that [`excess`] is of the bytes between it and any other part.
-    fn least_excess(&self) -> f32 {
-        match self.rate {
-            Some(_) => LEAST_EXCESS,
-            None => LEAST_EXCESS - UNKNOWN_ABOVE,
-        }
-    }
-}
-
-/// Data that may be a part of the photograph, with its place in that.
-struct Candidate {
-    range: ByteRange,
-    bytes: Vec<u8>,
-    units: Units,
-    /// Where on the medium the last whole one of these ends.
-    end: u64,
-    first: usize,
-    skipped_bits: u8,
-    values: DcValues,
-}
-
-/// A piece of a picture as wide as the photograph's, with something else on both sides.
-struct Piece {
-    range: ByteRange,
-    bytes: Vec<u8>,
-    units: Units,
-    /// Where on the medium the last whole one of these ends.
-    end: u64,
-    skipped_bits: u8,
-    /// Whether an image ends with it.
-    is_end: bool,
-    /// The levels of its windows.
-    levels: Vec<Level>,
-    /// How much the pixels speak for each column of units to be that of its first one.
-    columns: Vec<f32>,
-    /// Bytes to a unit in its first rows.
-    rate: f32,
-}
-
-/// Pieces that touch, with less than a row gone between each and the next. So they have one
-/// place in the picture together.
-struct Run {
-    pieces: Vec<Linked>,
-    /// Units from the first to the last, with those that are gone in between.
-    units: usize,
-    /// Where on the medium the first one begins, and where the last whole one ends.
-    start: u64,
-    end: u64,
-    /// Bytes to a unit in its first rows and in its last ones.
-    rates: (f32, Option<f32>),
-    /// Whether an image ends with it.
-    is_end: bool,
-}
-
-/// A piece of a run.
-struct Linked {
-    piece: Piece,
-    /// Units of the run in front of it.
-    behind: usize,
-    /// By how much its levels are raised when those of the first piece are not.
-    raised: Level,
-}
-
-/// Where in the picture a run can lie by one view of the thumbnail.
-#[derive(Default)]
-struct Places {
-    /// How much that tells of the run in the best of them. Nought when there are none.
-    tells: f32,
-    all: Vec<Place>,
-}
-
-/// A place in the picture that a run can have.
-struct Place {
-    first: usize,
-    /// How much the pixels speak for it, less what everything together says for the best one.
-    seam: f32,
-    bands: Vec<Band>,
-}
-
-/// Some rows of units, and how well a thumbnail shows them by how it lies.
-#[derive(Clone, Copy)]
-struct Band {
-    /// Where in the picture their middle is: nought at the top, and one at the bottom.
-    down: f32,
-    /// How well when it lies so many rows lower than the picture, from `-ROWS_OFF` to
-    /// `ROWS_OFF`.
-    told: [f32; ROWS],
-}
-
-/// How a thumbnail lies over its picture: how many rows too low at the top, and how many
-/// at the bottom.
-#[derive(Clone, Copy, Debug)]
-struct Lie {
-    top: f32,
-    bottom: f32,
-}
-
-impl<R: Read + Seek> Search<'_, R> {
-    fn run(
-        &mut self,
-        extents: &[ByteRange],
-        endings: &Endings<'_>,
-        strays: &[Stray],
-    ) -> Option<Rebuilt> {
-        let mut head = self.head(extents)?;
-        self.go_on(&mut head, strays);
-        if head.front.units < self.photograph.total()
+impl<R: Read + Seek> LayoutSearch<'_, R> {
+    fn find_parts(&mut self, first_piece: &[ByteRange]) -> Option<Rebuilt> {
+        let mut known = self.read_known(first_piece)?;
+        self.extend_across_small_gaps(&mut known);
+        if known.gap().mcu_index < self.photograph.mcu_count()
             && let Some(thumbnail) = self.photograph.thumbnail()
         {
-            let (parts, counted) = self.shown_by(thumbnail, &head, endings, strays);
-            self.join(&mut head, parts, counted);
-            self.go_on(&mut head, strays);
+            let (parts, counted) = self.find_parts_by_thumbnail(thumbnail, &known);
+            self.add_consistent_parts(&mut known, parts, counted);
+            self.extend_across_small_gaps(&mut known);
         }
-        let first = u32::try_from(head.extents.len()).ok()?;
-        let start = head.parts.first()?.range.start.get();
-        let parts = (first..).zip(&head.parts);
-        let parts = parts.map(|(extent, part)| part.numbered(extent));
-        Some(Rebuilt {
-            beginning: head.beginning,
-            gap: start.saturating_sub(head.own.end),
-            parts: parts.collect::<Option<_>>()?,
-        })
+        known.rebuilt()
     }
 
-    /// The parts that lie behind those of `head` by what the `thumbnail` shows, and how many
-    /// of the last ones have their place by the end of the photograph.
-    fn shown_by(
-        &mut self,
-        thumbnail: &Thumbnail,
-        head: &Head,
-        endings: &Endings<'_>,
-        strays: &[Stray],
-    ) -> (Vec<Candidate>, usize) {
-        let header = self.photograph.header();
-        let looks = &head.units.looks;
-        // When the beginning does not say how the thumbnail lies, the end has to.
-        let sketches = match Sketch::choose(thumbnail, header, looks, looks.len()) {
-            Some(sketch) => vec![sketch],
-            None => Sketch::of(thumbnail, header).collect(),
-        };
-        let views = sketches.iter();
-        let views = views.map(|sketch| Guide::new(header, Some(sketch), looks, looks.len()));
-        let views: Vec<Guide<'_>> = views.collect();
-
-        let near = self.near(&head.front, endings);
-        let end = near.iter().find_map(|ending| {
-            let (end, guide) = self.candidate(head, &views, endings, ending)?;
-            self.placed(head, &end).then_some((end, guide))
-        });
-        let (end, views) = match end {
-            Some((end, guide)) => (Some(end), vec![guide]),
-            // A beginning that none of them shows speaks against the thumbnail.
-            None if views.len() > 1 && !looks.is_empty() => return (Vec::new(), 0),
-            None => (None, views),
-        };
-        let pieces = self.pieces(head, end.as_ref(), strays);
-        let mut runs = self.runs(pieces);
-        // An end by itself has been looked at, and the photograph has only one.
-        runs.retain(|run| !run.is_end || (end.is_none() && run.pieces.len() > 1));
-        let mut parts = Vec::new();
-        if let Some(end) = end {
-            let last = runs.last();
-            if let Some((first, off)) = last.and_then(|run| self.up_to(run, &end, head.front.units))
-                && let Some(run) = runs.pop()
-            {
-                parts = self.parts_of(run, first, off);
-            }
-            parts.push(end);
-        }
-        // All in front of one that is torn off was counted from there.
-        while parts.len() > 1 {
-            let composed = self.composed(head, &parts);
-            let torn = composed.map_or(Some(0), |composed| self.torn(&composed));
-            let Some(torn) = torn else { break };
-            parts.drain(..torn.saturating_sub(head.parts.len()).max(1));
-        }
-        let counted = parts.len();
-        let shown = self.between(head, &views, &parts, runs);
-        parts.splice(..0, shown);
-        (parts, counted)
-    }
-
-    /// Reads the beginning of the photograph again.
-    ///
-    /// Up to where the second row shows whose data it is nothing but a fault does.
-    /// So of a beginning that ends before that nothing counts but the header.
-    fn head(&mut self, extents: &[ByteRange]) -> Option<Head> {
-        let (header, first) = (self.photograph.header(), self.photograph.data_place());
-        let start = extents.first()?.start;
-        let mut extents = extents.to_vec();
+    fn read_known(&mut self, first_piece: &[ByteRange]) -> Option<KnownParts> {
+        let data_start = self.photograph.data_start_in_file();
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let start = first_piece.first()?.start;
+        let mut extents = first_piece.to_vec();
         let mut bytes = self.read(&extents)?;
-        self.cost.path_decodes = self.cost.path_decodes.saturating_add(1);
-        self.cost.path_bytes = self.cost.path_bytes.saturating_add(bytes.len() as u64);
-        let mut units = Units::read(&bytes, header, first, start.get(), self.scratch)?;
-        let across = self.photograph.across();
-        if units.len() < LEAST_ROWS * across {
-            bytes.truncate(usize::try_from(first.at()).ok()?);
-            extents = vec![ByteRange::new(start, first.at())];
-            units = Units::none(first);
-        }
-        let last = extents.last()?.end_saturating().get();
-        let front = Front {
-            units: units.len(),
-            end: last.checked_sub(bytes.len() as u64 - units.last().at())?,
-            behind: last,
-            rate: units.last_rate(across),
+        self.cost.add_path_decode(bytes.len() as u64);
+        let data = MediumBytes {
+            start: start.get(),
+            bytes: &bytes,
         };
-        Some(Head {
+        let header = self.photograph.header();
+        let mut mcus = DecodedMcus::decode(data, header, data_start, self.scratch)?;
+        if mcus.len() < MIN_ROWS * mcus_per_row {
+            bytes.truncate(usize::try_from(data_start.byte_offset()).ok()?);
+            extents = vec![ByteRange::new(start, data_start.byte_offset())];
+            mcus = DecodedMcus::empty(data_start);
+        }
+        let data_end = extents.last()?.end_saturating().get();
+        let undecoded = bytes.len() as u64 - mcus.end_position().byte_offset();
+        Some(KnownParts {
+            first_gap: GapStart {
+                mcu_index: mcus.len(),
+                offset: data_end.checked_sub(undecoded)?,
+                data_end,
+                bytes_per_mcu: mcus.bytes_per_mcu_at_end(mcus_per_row),
+            },
             extents,
             bytes,
-            units,
-            own: front,
+            mcus,
             parts: Vec::new(),
-            front,
-            beginning: 0,
+            first_piece_len: 0,
         })
     }
 
-    /// The bytes in `extents`, when a photograph can be as large.
     fn read(&mut self, extents: &[ByteRange]) -> Option<Vec<u8>> {
-        let mut stream = Assembled::new(self.src, extents);
-        let length = usize::try_from(stream.len()).ok()?;
-        if length > decode::MAX_DECODE_BYTES {
+        if total_len(extents) > raster::MAX_DECODE_BYTES as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(length);
-        stream.read_to_end(&mut bytes).ok()?;
-        (bytes.len() == length).then_some(bytes)
+        read_extents(self.src, extents)
     }
 
-    /// The endings behind the `front` that can be the photograph's by what the index says
-    /// of them, the likeliest first.
-    fn near(&self, front: &Front, endings: &Endings<'_>) -> Vec<Ending> {
-        /// Most that are read. Many of them are the ends of small images, which are
-        /// read in no time.
-        const MOST: usize = 8;
-        /// How far from what is expected the bytes in between are at the most, as a
-        /// logarithm.
-        const LOOSE: f32 = 1.0;
-        /// Places of an ending at which it is asked.
-        const PLACES: u32 = 16;
-
-        let missing = self.photograph.total() - front.units;
-        let most = u32::try_from(missing.saturating_sub(1)).unwrap_or(u32::MAX);
-        let near = endings.within(front.end..self.furthest(front));
-        let mut near: Vec<(f32, Ending)> = near
-            .filter_map(|ending| {
-                let place = |share: u32| endings.last_units(ending, most / PLACES * share);
-                let places = (1..=PLACES).map(|share| (place(share), place(share - 1)));
-                let excess = places.filter_map(|((at, units), (next, fewer))| {
-                    let rate = real(usize::try_from(next.checked_sub(at)?).ok()?)
-                        / real(count(units.checked_sub(fewer).filter(|units| *units > 0)?));
-                    let gap = at.checked_sub(front.end)?;
-                    let gone = missing.checked_sub(count(units))?;
-                    Some(excess(gap, gone, front.rate_up_to(rate)).abs())
-                });
-                let least = excess.fold(f32::MAX, f32::min);
-                (least <= LOOSE).then_some((least, *ending))
-            })
-            .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near.truncate(MOST);
-        near.into_iter().map(|(_, ending)| ending).collect()
-    }
-
-    /// Where on the medium the photograph ends at the latest.
-    fn furthest(&self, front: &Front) -> u64 {
-        /// How many times more bytes the units that are missing may have than those
-        /// in the last rows in front of them: below a sky may lie a meadow.
-        const BUSIER: f32 = 8.0;
-        /// Bytes to a unit that any photograph may have.
-        const LEAST_RATE: f32 = 16.0;
-
-        let missing = real(self.photograph.total() - front.units);
-        let reach = missing * front.rate_up_to(0.0).max(LEAST_RATE) * BUSIER;
-        front.end.saturating_add(whole(reach) as u64)
-    }
-
-    /// The data in front of `ending`, as far back as it can be the photograph's, and
-    /// where on the medium it lies.
-    fn back(
-        &mut self,
-        front: &Front,
-        endings: &Endings<'_>,
-        ending: &Ending,
-    ) -> Option<(u64, Vec<u8>)> {
-        let most = self.most(front);
-        let (at, _) = endings.last_units(ending, u32::try_from(most).ok()?);
-        let sector = |at: u64| at - at % SECTOR_BYTES as u64;
-        let start = sector(at).max(front.behind.next_multiple_of(SECTOR_BYTES as u64));
-        let range = ByteRange::new(
-            ByteOffset::new(start),
-            ending.end().checked_sub(start).filter(|len| *len > 0)?,
-        );
-        if self.taken.overlaps(range) {
-            return None;
+    fn extend_across_small_gaps(&mut self, known: &mut KnownParts) {
+        let before = known.parts.len();
+        while let Some(next) = self.next_touching_part(known) {
+            known.parts.push(next);
         }
-        let bytes = self.read(&[range])?;
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(range.len);
-        Some((start, bytes))
-    }
-
-    /// The most units that the end of the photograph can have. One is gone at least.
-    fn most(&self, front: &Front) -> usize {
-        self.photograph.total() - front.units - 1
-    }
-
-    /// The part of `ending` that is the end of the photograph, when one is by any of
-    /// the `views` of its thumbnail, and that view.
-    fn candidate<'g>(
-        &mut self,
-        head: &Head,
-        views: &[Guide<'g>],
-        endings: &Endings<'_>,
-        ending: &Ending,
-    ) -> Option<(Candidate, Guide<'g>)> {
-        let (start, bytes) = self.back(&head.front, endings, ending)?;
-        // What was erased or never written has no data, and none in front of it is
-        // that of this ending.
-        let sectors = bytes.as_chunks().0;
-        let blank = sectors.iter().rposition(is_blank::<SECTOR_BYTES>);
-        let written = blank.map_or(0, |last| (last + 1) * SECTOR_BYTES);
-        let mut back = self.entered(&head.front, start, &bytes, written, true)?;
-        let shown = views
-            .iter()
-            .filter_map(|guide| Some((self.shown(guide, &back.units.looks)?, guide)));
-        let (shown, guide) = shown.max_by(|one, other| one.0.tells.total_cmp(&other.0.tells))?;
-        if shown.tells < LEAST_TOLD {
-            return None;
-        }
-        let values = self.fitted(&mut back.units, shown.off)?;
-        let at = self.border(head, &back, values, &shown)?;
-        let mut back = self.entered(&head.front, start, &bytes, at, true)?;
-        let off = self.shown(guide, &back.units.looks)?.off;
-        let values = self.fitted(&mut back.units, off)?;
-        let end = self.weighed(&head.front, back, values, shown.tells)?;
-        Some((end, *guide))
-    }
-
-    /// The byte of `back` from which on it is the photograph's, which its last units
-    /// are by what they have `shown`. Its first unit goes on from `values`.
-    ///
-    /// More of it lies in front of those as a rule, and in front of that what was
-    /// written over the rest. That can be data of another photograph, and then it
-    /// decodes as well. Files are written in clusters, so the border is the end of one.
-    /// At each the pixels tell whether the picture goes on there, and the evidence
-    /// tells of the units behind it whose they are. It is where both together say most.
-    ///
-    /// `None` when the picture goes on there all the same. Then all of it is another one.
-    fn border(
-        &self,
-        head: &Head,
-        back: &Entered<'_>,
-        values: DcValues,
-        shown: &Shown,
-    ) -> Option<usize> {
-        /// What a window may tell against the photograph besides what a plain one does.
-        /// Another shot of the scene tells less than that, and so goes on to where the
-        /// beginning ends. Nothing lies between the two then.
-        const SLACK: f32 = 0.4;
-
-        let first = self.photograph.total().checked_sub(back.units.len())?;
-        let raster = self.alone(head, back, first, values)?;
-        let borders = Border::all(self.photograph, back, &raster, self.photograph.total())?;
-        let says = |index: usize| {
-            let Border { own, torn, .. } = borders[index];
-            shown.last(own) + SLACK * real(own / WINDOW_UNITS) + torn / ALIKE
-        };
-        let best = (0..borders.len()).max_by(|one, other| says(*one).total_cmp(&says(*other)))?;
-        // In front of the first nothing decodes, or the picture is torn there. Nothing
-        // marks any other.
-        if best > 0 && Border::goes_on(&borders, best) {
-            return None;
-        }
-        Border::begin(&borders[best..])
-    }
-
-    /// The picture that `back` shows alone when it goes on from `values` and its first
-    /// unit is `first` of the photograph, with grey in front of that.
-    fn alone(
-        &self,
-        head: &Head,
-        back: &Entered<'_>,
-        first: usize,
-        values: DcValues,
-    ) -> Option<Raster> {
-        let (header, data) = (self.photograph.header(), self.photograph.data_place());
-        let known = head.bytes.get(..usize::try_from(data.at()).ok()?)?;
-        back.alone(known, header, first, values)
-    }
-
-    /// What `looks` show when they are the last units of the photograph.
-    fn shown(&self, guide: &Guide<'_>, looks: &[Look]) -> Option<Shown> {
-        let first = self.photograph.total().checked_sub(looks.len())?;
-        guide.shown_from_the_end(looks, first)
-    }
-
-    /// The last units of `bytes`, which lie at `start` of the medium and end with an
-    /// image when they say `is_end`: those behind the byte `at`, and no more than can be
-    /// the photograph's.
-    fn entered<'b>(
-        &mut self,
-        front: &Front,
-        start: u64,
-        bytes: &'b [u8],
-        at: usize,
-        is_end: bool,
-    ) -> Option<Entered<'b>> {
-        let header = self.photograph.header();
-        let mut entered = Entered::up_to_the_end(header, start, bytes, at, is_end, self.scratch)?;
-        let units = &mut entered.units;
-        units.cut(units.len().saturating_sub(self.most(front)));
-        Some(entered)
-    }
-
-    /// The end of the photograph that `back` is when its first unit goes on from
-    /// `values`. `None` when the bytes and the units that are gone do not go together,
-    /// or not as well as they have to for one that `tells` no more.
-    fn weighed(
-        &self,
-        front: &Front,
-        back: Entered<'_>,
-        values: DcValues,
-        tells: f32,
-    ) -> Option<Candidate> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
-        let first = total.checked_sub(back.units.len())?;
-        let missing = first.checked_sub(front.units)?;
-        // By less than a row nobody can tell how many bytes a unit takes there.
-        if missing == 0 || back.units.len() < across {
-            return None;
-        }
-        let begins = back.begins_at()?;
-        let gap = begins.checked_sub(front.end)?;
-        let rate = front.rate_up_to(back.units.first_rate(across)?);
-        let excess = excess(gap, missing, rate);
-        let most = MOST_EXCESS - LESS_EXCESS * real(missing) / real(total);
-        let is_enough = tells >= LEAST_TOLD + TOLD_BY_EXCESS * excess * excess;
-        if !is_enough || !(front.least_excess()..=most).contains(&excess) {
-            return None;
-        }
-
-        let (range, bytes, skipped_bits) = data_of(&back)?;
-        Some(Candidate {
-            range,
-            bytes,
-            end: back.ends_at(),
-            units: back.units,
-            first,
-            skipped_bits,
-            values,
-        })
-    }
-
-    /// Leaves out the first of `units` that cannot be of one picture with the last ones.
-    /// Returns the DC values from which the rest goes on when its levels are raised by
-    /// `off`, or by as little more or less as takes no block out of what lies between
-    /// black and white.
-    ///
-    /// Behind a marker the levels are those of the photograph, and it is the thumbnail
-    /// that is off. `None` when it is by more than one of the same picture.
-    fn fitted(&self, units: &mut Units, off: Level) -> Option<DcValues> {
-        /// By how many levels a thumbnail is off at the most.
-        const MOST_OFF: f32 = 12.0;
-
-        let header = self.photograph.header();
-        if header.restart_interval() > 0 {
-            let is_near = off.iter().all(|off| off.abs() <= MOST_OFF);
-            return is_near.then(DcValues::default);
-        }
-        let (unfit, room) = header.room(&units.spreads)?;
-        units.cut(unfit);
-        let mut values = units.first().values();
-        let raised = self.values(off);
-        for ((value, raised), (least, most)) in values.iter_mut().zip(raised).zip(room) {
-            *value = value.wrapping_add(raised.clamp(least, most));
-        }
-        Some(values)
-    }
-
-    /// The DC values that raise the levels of what goes on from them by `off`.
-    fn values(&self, off: Level) -> DcValues {
-        let mut values = DcValues::default();
-        for (component, step) in self.photograph.header().steps().into_iter().enumerate() {
-            if step > 0.0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "a few thousand steps at the most"
-                )]
-                let value = (off[component] / step).round() as i32;
-                values[component] = value;
-            }
-        }
-        values
-    }
-
-    /// Whether the photograph can end with `end`. Their pixels can say that they are not of
-    /// one picture.
-    fn placed(&mut self, head: &Head, end: &Candidate) -> bool {
-        let composed = self.composed(head, std::slice::from_ref(end));
-        composed.is_some_and(|composed| self.torn(&composed).is_none())
-    }
-
-    /// Adds the `parts` to those of `head`, but for those of which the pixels say that they are
-    /// not of one picture with the ones beside them. The last ones are `counted` from the end
-    /// and stay.
-    fn join(&mut self, head: &mut Head, mut parts: Vec<Candidate>, counted: usize) {
-        while !parts.is_empty() {
-            let open = parts.len().saturating_sub(counted);
-            let Some(composed) = self.composed(head, &parts) else {
-                // Without them it was an image.
-                parts.drain(..if open > 0 { open } else { parts.len() });
-                continue;
-            };
-            let torn = self.torn(&composed);
-            let torn = torn.and_then(|torn| torn.checked_sub(head.parts.len()));
-            let Some(torn) = torn.filter(|_| open > 0) else {
-                head.beginning = composed.beginning;
-                break;
-            };
-            let is_less = |torn: usize| parts[torn - 1].units.len() < parts[torn].units.len();
-            let other = torn > 0 && (torn >= open || is_less(torn));
-            parts.remove(torn - usize::from(other));
-        }
-        head.parts.append(&mut parts);
-        head.front = head.last(self.photograph.across());
-    }
-
-    /// The first part of the photograph in `composed` of which the pixels say that it does
-    /// not go on with what is in front of it. What is below a hole touches what is above it
-    /// when less than a row is gone.
-    fn torn(&self, composed: &Composed) -> Option<usize> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
-        let missing = &composed.missing;
-        let is_near = |gone: &Range<usize>| gone.len() < across;
-        if !missing.iter().any(is_near) {
-            return None;
-        }
-        let raster = Raster::decode(&composed.bytes, self.photograph.header());
-        let raster = raster.map(|raster| raster.without(missing));
-        let is_torn = |part: Range<usize>| {
-            let raster = raster.as_ref();
-            raster.is_none_or(|raster| raster.torn(part) > TORN)
-        };
-        let ends = missing.iter().skip(1).map(|gone| gone.start);
-        let mut holes = missing.iter().zip(ends.chain([total]));
-        holes.position(|(gone, end)| is_near(gone) && is_torn(gone.end..end))
-    }
-
-    /// Makes the file of the photograph with `parts` behind those of `head`. `None` when it is
-    /// no image.
-    fn composed(&mut self, head: &Head, parts: &[Candidate]) -> Option<Composed> {
-        let parts = head.parts.iter().chain(parts);
-        let known = head.extents.iter().copied();
-        let extents: Vec<ByteRange> = known.chain(parts.clone().map(|part| part.range)).collect();
-        let bytes = parts.clone().map(|part| part.bytes.as_slice());
-        let data: Vec<&[u8]> = [head.bytes.as_slice()].into_iter().chain(bytes).collect();
-        let first = u32::try_from(head.extents.len()).ok()?;
-        let rests = (first..).zip(parts);
-        let rests = rests.map(|(extent, part)| Some(part.numbered(extent)?.rest));
-        let rests: Vec<Rest> = rests.collect::<Option<_>>()?;
-        let composed = compose(None, &data.concat(), &extents, &rests, self.scratch)?;
-        let is_image = composed.is_image(self.scratch, &mut self.cost);
-        is_image.then_some(composed)
-    }
-}
-
-/// Parts that lie less than a row apart, so that the units below the hole touch those above.
-impl<R: Read + Seek> Search<'_, R> {
-    /// Adds to those of `head` the parts of the photograph that go on from the last of them,
-    /// one after the other.
-    fn go_on(&mut self, head: &mut Head, strays: &[Stray]) {
-        let across = self.photograph.across();
-        let before = head.parts.len();
-        while let Some(next) = self.next(head, strays) {
-            head.front = next.front(across);
-            head.parts.push(next);
-        }
-        // All behind one that is torn off was counted from there.
-        while head.parts.len() > before {
-            let torn = match self.composed(head, &[]) {
+        while known.parts.len() > before {
+            let discontinuous = match self.compose_with(known, &[]) {
                 Some(composed) => {
-                    head.beginning = composed.beginning;
-                    self.torn(&composed)
+                    known.first_piece_len = composed.first_part_len;
+                    self.first_discontinuous_part(&composed)
                 }
                 None => Some(before),
             };
-            let Some(torn) = torn else { break };
-            head.parts.truncate(torn.max(before));
-            head.front = head.last(across);
+            let Some(discontinuous) = discontinuous else {
+                break;
+            };
+            known.parts.truncate(discontinuous.max(before));
         }
     }
 
-    /// The part of the photograph behind those of `head`: the first piece in the `strays` that
-    /// goes on from the last of these.
-    fn next(&mut self, head: &Head, strays: &[Stray]) -> Option<Candidate> {
-        let front = head.front;
-        if front.units >= self.photograph.total() {
+    fn next_touching_part(&mut self, known: &KnownParts) -> Option<PlacedPart> {
+        let gap = known.gap();
+        if gap.mcu_index >= self.photograph.mcu_count() {
             return None;
         }
-        let reach = front.end.saturating_add(self.reach(front.rate?));
-        let until = self.furthest(&front);
-        let first =
-            strays.partition_point(|stray| stray.range.end_saturating().get() <= front.behind);
-        for stray in &strays[first..] {
-            if stray.range.start.get() >= reach {
-                break;
-            }
-            for piece in self.pieces_of(head, stray, until) {
-                let place = self.behind(head, &piece);
-                let part = place.and_then(|(first, off)| self.part_at(piece, first, off));
+        let max_row_bytes =
+            to_f32(self.photograph.mcus_per_row()) * gap.bytes_per_mcu? * MAX_EXCESS.exp();
+        let reach = gap
+            .offset
+            .saturating_add(floor_to_usize(max_row_bytes) as u64);
+        let until = self.max_photograph_end(&gap);
+        for orphan in self.orphans_between(gap.data_end..reach) {
+            for piece in self.pieces_in_run(known, orphan, until) {
+                let offset = known.offset_behind(self.photograph, &piece);
+                let part = offset.and_then(|offset| piece.place(self.photograph.header(), offset));
                 if part.is_some() {
                     return part;
                 }
@@ -796,861 +186,1458 @@ impl<R: Read + Seek> Search<'_, R> {
         None
     }
 
-    /// The first unit of `piece` when it goes on from the last part of `head`, and by how much
-    /// its levels are raised then. An image that ends with it has to have as many units as the
-    /// photograph.
-    fn behind(&self, head: &Head, piece: &Piece) -> Option<(usize, Level)> {
-        let (above, raised) = match head.parts.last() {
-            Some(last) => (&last.units, self.raised(last)),
-            None => (&head.units, Level::default()),
-        };
-        let first = |gone: usize| head.front.units + gone;
-        let gap = piece.range.start.get().checked_sub(head.front.end)?;
-        let (gone, off) = self.gone(above, &piece.units, gap, |gone| {
-            let behind = first(gone) + piece.units.len();
-            let left = self.photograph.total().checked_sub(behind);
-            let is_counted = left.is_some_and(|left| (left == 0) == piece.is_end);
-            is_counted && self.is_place_of(piece, first(gone))
-        })?;
-        Some((first(gone), sum(raised, off)))
-    }
+    fn find_parts_by_thumbnail(
+        &mut self,
+        thumbnail: &Thumbnail,
+        known: &KnownParts,
+    ) -> (Vec<PlacedPart>, usize) {
+        let header = self.photograph.header();
+        let samples = &known.mcus.samples;
+        let overlay = ThumbnailOverlay::best_match(thumbnail, header, samples, samples.len());
+        let overlays = overlay.map_or_else(
+            || ThumbnailOverlay::layouts(thumbnail, header).collect(),
+            |overlay| vec![overlay],
+        );
+        let mut predictors: Vec<Predictor<'_>> = overlays
+            .iter()
+            .map(|overlay| Predictor::new(header, Some(overlay), samples, samples.len()))
+            .collect();
 
-    /// The `pieces`, each together with those that touch it. They are in the order of the
-    /// medium, which is that of the photograph.
-    fn runs(&self, pieces: Vec<Piece>) -> Vec<Run> {
-        let across = self.photograph.across();
-        let mut runs: Vec<Run> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            let place = runs.last().and_then(|run| self.in_run(run, &piece));
-            match (runs.last_mut(), place) {
-                (Some(run), Some((behind, raised))) => run.add(piece, behind, raised, across),
-                _ => runs.push(Run::of(piece, across)),
-            }
+        let mut end = None;
+        if let Some((part, predictor)) = self.find_end(known, &predictors) {
+            (end, predictors) = (Some(part), vec![predictor]);
+        } else if predictors.len() > 1 && !samples.is_empty() {
+            return (Vec::new(), 0);
         }
-        runs
+        let pieces = self.find_pieces(known, end.as_ref());
+        let mut chains = PieceChain::join_touching(self.photograph, pieces);
+        chains.retain(|chain| !chain.ends_image() || end.is_none() && chain.pieces.len() > 1);
+        let mut parts = end.map_or_else(Vec::new, |end| self.parts_up_to(end, known, &mut chains));
+        let counted = parts.len();
+        let middle = MiddleSearch::new(self.photograph, known, &parts);
+        let between = middle.place_chains(&predictors, chains);
+        parts.splice(..0, between);
+        (parts, counted)
     }
 
-    /// How many units of `run` lie in front of `piece` when this goes on from the last one of
-    /// that, and by how much its levels are raised then.
-    fn in_run(&self, run: &Run, piece: &Piece) -> Option<(usize, Level)> {
-        let last = run.pieces.last()?;
-        let units = &last.piece.units;
-        // Only what a restart marker says of the two counts, and that is their distance.
-        let unit = |gone: usize| count(units.first().unit()) + units.len() + gone;
-        let gap = piece.range.start.get().saturating_sub(run.end);
-        let (gone, off) = self.gone(units, &piece.units, gap, |gone| {
-            let behind = run.units + gone + piece.units.len();
-            behind < self.photograph.total() && self.is_place_of(piece, unit(gone))
-        })?;
-        Some((run.units + gone, sum(last.raised, off)))
+    fn parts_up_to(
+        &mut self,
+        end: PlacedPart,
+        known: &KnownParts,
+        chains: &mut Vec<PieceChain>,
+    ) -> Vec<PlacedPart> {
+        let mut parts = Vec::new();
+        let first_free = known.gap().mcu_index + 1;
+        if let Some(chain) = chains.last()
+            && let Some(offset) = chain.offset_before(self.photograph, &end, first_free)
+            && let Some(chain) = chains.pop()
+        {
+            parts = chain.place(self.photograph.header(), offset);
+        }
+        parts.push(end);
+        while parts.len() > 1 {
+            let discontinuous = match self.compose_with(known, &parts) {
+                Some(composed) => self.first_discontinuous_part(&composed),
+                None => Some(0),
+            };
+            let Some(discontinuous) = discontinuous else {
+                break;
+            };
+            parts.drain(..discontinuous.saturating_sub(known.parts.len()).max(1));
+        }
+        parts
     }
 
-    /// The first unit of `run` when `below` goes on from the last piece of it, behind the
-    /// `known` ones, and by how much the levels of its first piece are raised then.
-    fn up_to(&self, run: &Run, below: &Candidate, known: usize) -> Option<(usize, Level)> {
-        let last = run.pieces.last()?;
-        let first = |gone: usize| {
-            let first = below.first.checked_sub(gone + run.units);
-            first.filter(|first| *first > known)
-        };
-        let gap = below.range.start.get().checked_sub(run.end)?;
-        let (gone, off) = self.gone(&last.piece.units, &below.units, gap, |gone| {
-            first(gone).is_some_and(|first| self.is_place_of(&last.piece, first + last.behind))
-        })?;
-        let less = sum(last.raised, off).map(|off| -off);
-        Some((first(gone)?, sum(self.raised(below), less)))
-    }
-
-    /// The parts of the photograph that the pieces of `run` are when its first unit is `first`
-    /// and the levels of its first piece are raised by `off`.
-    fn parts_of(&self, run: Run, first: usize, off: Level) -> Vec<Candidate> {
-        let parts = run.pieces.into_iter().filter_map(|linked| {
-            let Linked {
-                piece,
-                behind,
-                raised,
-            } = linked;
-            self.part_at(piece, first + behind, sum(off, raised))
-        });
-        parts.collect()
-    }
-
-    /// How many units are gone between those `above` and those `below`, fewer than a row, and
-    /// by how much the levels of the second are raised to go on from those of the first. So
-    /// many bytes lie in the `gap`, and only some numbers are `open`. `None` when the lines at
-    /// which the two touch do not say it.
-    ///
-    /// Of 1,544 holes of less than a row 1,414 were told to the unit, three by up to two
-    /// units off and three by more.
-    fn gone(
-        &self,
-        above: &Units,
-        below: &Units,
-        gap: u64,
-        is_open: impl Fn(usize) -> bool,
-    ) -> Option<(usize, Level)> {
-        /// How much the lines have to tell, and how much more than for any other number.
-        const LEAST: f32 = 5.0;
-        const LEAD: f32 = 5.0;
-
-        let across = self.photograph.across();
-        let rates = (above.last_rate(across), below.first_rate(across));
-        let rate = rates.0?.midpoint(rates.1?);
-        let is_near = |gone: &usize| {
-            (LEAST_EXCESS..=MOST_EXCESS).contains(&excess(gap, *gone, rate)) && is_open(*gone)
-        };
-        // When a row or more is gone, only the bytes say so.
-        let further = (across..2 * across).filter(is_near);
-        let further = further.map(|gone| by_bytes(gap, gone, rates));
-        let mut second = further.fold(f32::MIN, f32::max);
-        let mut best: Option<(f32, usize, f32, Level)> = None;
-        for gone in (1..across).filter(is_near) {
-            let Some((tells, off)) = goes_on(&above.looks, &below.looks, across, gone) else {
+    fn add_consistent_parts(
+        &mut self,
+        known: &mut KnownParts,
+        mut parts: Vec<PlacedPart>,
+        counted: usize,
+    ) {
+        while !parts.is_empty() {
+            let uncounted = parts.len().saturating_sub(counted);
+            let Some(composed) = self.compose_with(known, &parts) else {
+                parts.drain(
+                    ..if uncounted > 0 {
+                        uncounted
+                    } else {
+                        parts.len()
+                    },
+                );
                 continue;
             };
-            let all = tells + by_bytes(gap, gone, rates);
-            match best {
-                Some((most, ..)) if most >= all => second = second.max(all),
-                _ => {
-                    second = best.map_or(second, |(most, ..)| second.max(most));
-                    best = Some((all, gone, tells, off));
-                }
-            }
+            let discontinuous = self
+                .first_discontinuous_part(&composed)
+                .and_then(|part| part.checked_sub(known.parts.len()))
+                .filter(|_| uncounted > 0);
+            let Some(discontinuous) = discontinuous else {
+                known.first_piece_len = composed.first_part_len;
+                break;
+            };
+            let mcus = |part: usize| parts[part].data.mcus.len();
+            let removed = discontinuous
+                .checked_sub(1)
+                .filter(|before| discontinuous >= uncounted || mcus(*before) < mcus(discontinuous))
+                .unwrap_or(discontinuous);
+            parts.remove(removed);
         }
-        let (all, gone, tells, off) = best?;
-        (tells >= LEAST && all >= second + LEAD).then_some((gone, off))
+        known.parts.append(&mut parts);
     }
 
-    /// The most bytes that less than a row takes where one unit takes so many.
-    fn reach(&self, rate: f32) -> u64 {
-        whole(real(self.photograph.across()) * rate * MOST_EXCESS.exp()) as u64
+    fn first_discontinuous_part(&self, composed: &Composed) -> Option<usize> {
+        let missing = &composed.missing_mcus;
+        let is_small = |gap: &Range<usize>| gap.len() < self.photograph.mcus_per_row();
+        if !missing.iter().any(is_small) {
+            return None;
+        }
+        let raster = Raster::decode(&composed.bytes, self.photograph.header())
+            .map(|raster| raster.without_mcus(missing));
+        let is_discontinuous = |part: Range<usize>| {
+            let raster = raster.as_ref();
+            raster.is_none_or(|raster| raster.discontinuity(part) > MAX_DISCONTINUITY)
+        };
+        let part_ends = missing
+            .iter()
+            .skip(1)
+            .map(|gap| gap.start)
+            .chain([self.photograph.mcu_count()]);
+        missing
+            .iter()
+            .zip(part_ends)
+            .position(|(gap, end)| is_small(gap) && is_discontinuous(gap.end..end))
     }
 
-    /// By how much the levels of `part` are raised to be those of the photograph.
-    fn raised(&self, part: &Candidate) -> Level {
-        let steps = self.photograph.header().steps();
-        let from = part.units.first().values();
-        std::array::from_fn(|component| {
-            let raised = part.values[component].wrapping_sub(from[component]);
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a few thousand steps at the most"
-            )]
-            let raised = raised as f32;
-            raised * steps[component]
+    fn compose_with(&mut self, known: &KnownParts, parts: &[PlacedPart]) -> Option<Composed> {
+        let mut extents = known.extents.clone();
+        let mut bytes = known.bytes.clone();
+        let mut resume_points = Vec::new();
+        for part in known.parts.iter().chain(parts) {
+            resume_points.push(part.resume_point(extents.len())?);
+            extents.push(part.data.range);
+            bytes.extend(&part.data.bytes);
+        }
+        let composed = compose(None, &bytes, &extents, &resume_points, self.scratch)?;
+        let is_image = composed.is_image(self.scratch, &mut self.cost);
+        is_image.then_some(composed)
+    }
+}
+
+impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
+    fn find_end<'t>(
+        &mut self,
+        known: &KnownParts,
+        predictors: &[Predictor<'t>],
+    ) -> Option<(PlacedPart, Predictor<'t>)> {
+        let image_ends = self.likely_image_ends(&known.gap());
+        image_ends.iter().find_map(|image_end| {
+            let (end, predictor) = self.match_image_end(known, predictors, image_end)?;
+            let composed = self.compose_with(known, slice::from_ref(&end))?;
+            let is_consistent = self.first_discontinuous_part(&composed).is_none();
+            is_consistent.then_some((end, predictor))
+        })
+    }
+
+    fn likely_image_ends(&self, gap: &GapStart) -> Vec<ImageEnd<'a>> {
+        const MAX_ENDS: usize = 8;
+        const MAX_DEVIATION: f32 = 1.0;
+        const PLACES: u32 = 16;
+
+        let missing = self.photograph.mcu_count() - gap.mcu_index;
+        let max_mcus = u32::try_from(missing.saturating_sub(1)).unwrap_or(u32::MAX);
+        let deviation_of = |image_end: &ImageEnd<'_>| {
+            let place = |share: u32| image_end.last_mcus(max_mcus / PLACES * share);
+            (1..=PLACES)
+                .filter_map(|share| {
+                    let (start, mcus) = place(share);
+                    let (next, fewer) = place(share - 1);
+                    let between = mcus.checked_sub(fewer).filter(|mcus| *mcus > 0)?;
+                    let bytes = usize::try_from(next.checked_sub(start)?).ok()?;
+                    let rate = to_f32(bytes) / to_f32(to_usize(between));
+                    let missing = missing.checked_sub(to_usize(mcus))?;
+                    let is_behind = start >= gap.offset;
+                    is_behind.then(|| gap.log_excess(start, missing, rate).abs())
+                })
+                .fold(f32::MAX, f32::min)
+        };
+        let range = gap.offset..self.max_photograph_end(gap);
+        let mut likely: Vec<(f32, ImageEnd<'a>)> = self
+            .leftovers
+            .image_ends
+            .within(range)
+            .map(|image_end| (deviation_of(image_end), *image_end))
+            .filter(|(deviation, _)| *deviation <= MAX_DEVIATION)
+            .collect();
+        likely.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+        likely.truncate(MAX_ENDS);
+        likely.into_iter().map(|(_, image_end)| image_end).collect()
+    }
+
+    fn max_photograph_end(&self, gap: &GapStart) -> u64 {
+        const MAX_RATE_INCREASE: f32 = 8.0;
+        const MIN_RATE: f32 = 16.0;
+
+        let missing = to_f32(self.photograph.mcu_count() - gap.mcu_index);
+        let reach = missing * gap.expected_rate(0.0).max(MIN_RATE) * MAX_RATE_INCREASE;
+        gap.offset.saturating_add(floor_to_usize(reach) as u64)
+    }
+
+    fn max_end_mcus(&self, gap: &GapStart) -> usize {
+        self.photograph.mcu_count() - gap.mcu_index - 1
+    }
+
+    fn match_image_end<'t>(
+        &mut self,
+        known: &KnownParts,
+        predictors: &[Predictor<'t>],
+        image_end: &ImageEnd<'_>,
+    ) -> Option<(PlacedPart, Predictor<'t>)> {
+        let gap = known.gap();
+        let header = self.photograph.header();
+        let (start, bytes) = self.read_before_image_end(&gap, image_end)?;
+        let bytes = bytes.as_slice();
+        let data = MediumBytes { start, bytes };
+        let sectors = bytes.as_chunks().0;
+        let last_blank = sectors.iter().rposition(is_blank::<SECTOR_BYTES>);
+        let written = last_blank.map_or(0, |sector| (sector + 1) * SECTOR_BYTES);
+        let mut tail = self.decode_tail(&gap, data, written)?;
+        let (shown, predictor) = predictors
+            .iter()
+            .filter_map(|predictor| {
+                let shown = self.match_as_last(predictor, &tail.mcus.samples)?;
+                Some((shown, predictor))
+            })
+            .max_by(|(one, _), (other, _)| one.evidence.total_cmp(&other.evidence))?;
+        if shown.evidence < MIN_END_EVIDENCE {
+            return None;
+        }
+        let dc_values = fit_dc_values(header, &mut tail.mcus, shown.level_shift)?;
+        let own_start = self.find_own_start(known, &tail, dc_values, &shown)?;
+        let mut tail = self.decode_tail(&gap, data, own_start)?;
+        let shift = self
+            .match_as_last(predictor, &tail.mcus.samples)?
+            .level_shift;
+        let dc_values = fit_dc_values(header, &mut tail.mcus, shift)?;
+        let end = self.accept_end(&gap, tail, dc_values, shown.evidence)?;
+        Some((end, *predictor))
+    }
+
+    fn read_before_image_end(
+        &mut self,
+        gap: &GapStart,
+        image_end: &ImageEnd<'_>,
+    ) -> Option<(u64, Vec<u8>)> {
+        const SECTOR: u64 = SECTOR_BYTES as u64;
+
+        let max_mcus = u32::try_from(self.max_end_mcus(gap)).ok()?;
+        let (first, _) = image_end.last_mcus(max_mcus);
+        let start = (first - first % SECTOR).max(gap.data_end.next_multiple_of(SECTOR));
+        let length = image_end.end().checked_sub(start).filter(|len| *len > 0)?;
+        let range = ByteRange::new(ByteOffset::new(start), length);
+        if self.leftovers.taken.overlaps(range) {
+            return None;
+        }
+        let bytes = self.read(&[range])?;
+        self.cost.add_hypothesis(length);
+        Some((start, bytes))
+    }
+
+    fn decode_tail<'b>(
+        &mut self,
+        gap: &GapStart,
+        data: MediumBytes<'b>,
+        from: usize,
+    ) -> Option<DecodedTail<'b>> {
+        let header = self.photograph.header();
+        let mut tail = DecodedTail::decode(header, data, from, true, self.scratch)?;
+        let too_many = tail.mcus.len().saturating_sub(self.max_end_mcus(gap));
+        tail.mcus.drop_first(too_many);
+        Some(tail)
+    }
+
+    fn match_as_last(
+        &self,
+        predictor: &Predictor<'_>,
+        samples: &[McuSample],
+    ) -> Option<ThumbnailMatch> {
+        let first = self.photograph.mcu_count().checked_sub(samples.len())?;
+        predictor.match_from_end(samples, first)
+    }
+
+    fn find_own_start(
+        &self,
+        known: &KnownParts,
+        tail: &DecodedTail<'_>,
+        dc_values: DcValues,
+        shown: &ThumbnailMatch,
+    ) -> Option<usize> {
+        const WINDOW_ALLOWANCE: f32 = 0.4;
+
+        let photograph = self.photograph;
+        let mcu_count = self.photograph.mcu_count();
+        let first_mcu = mcu_count.checked_sub(tail.mcus.len())?;
+        let header_bytes = known.header_bytes(photograph)?;
+        let raster = tail.render_alone(header_bytes, photograph.header(), first_mcu, dc_values)?;
+        let boundaries = PieceBoundary::find_all(photograph, tail, &raster, mcu_count)?;
+        let (best, _) = boundaries
+            .iter()
+            .map(|boundary| {
+                shown.evidence_of_last(boundary.mcus_behind)
+                    + WINDOW_ALLOWANCE * to_f32(boundary.mcus_behind / WINDOW_MCUS)
+                    + boundary.discontinuity / PICTURE_EVIDENCE_DIVISOR
+            })
+            .enumerate()
+            .max_by(|(_, one), (_, other)| one.total_cmp(other))?;
+        if best > 0 && PieceBoundary::is_seamless(&boundaries, best) {
+            return None;
+        }
+        PieceBoundary::piece_start(&boundaries[best..])
+    }
+
+    fn accept_end(
+        &self,
+        gap: &GapStart,
+        tail: DecodedTail<'_>,
+        dc_values: DcValues,
+        evidence: f32,
+    ) -> Option<PlacedPart> {
+        let mcu_count = self.photograph.mcu_count();
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let first_mcu = mcu_count.checked_sub(tail.mcus.len())?;
+        let missing = first_mcu.checked_sub(gap.mcu_index)?;
+        if missing == 0 || tail.mcus.len() < mcus_per_row {
+            return None;
+        }
+        let data = PieceData::of(tail, mcus_per_row)?;
+        let excess = gap.log_excess(data.start(), missing, data.bytes_per_mcu_at_start);
+        let max_excess = MAX_EXCESS - MAX_EXCESS_REDUCTION * to_f32(missing) / to_f32(mcu_count);
+        let required = MIN_END_EVIDENCE + EVIDENCE_PER_SQUARED_EXCESS * excess * excess;
+        let is_accepted = evidence >= required && (gap.min_excess()..=max_excess).contains(&excess);
+        is_accepted.then_some(PlacedPart {
+            data,
+            first_mcu,
+            dc_values,
         })
     }
 }
 
-/// What lies between two holes.
-impl<R: Read + Seek> Search<'_, R> {
-    /// The parts of the photograph between those of `head` and those `behind`, which are the
-    /// `runs` that the thumbnail shows by the one of its `views` that shows most.
-    ///
-    /// Each lies behind the one in front of it, on the medium and in the picture. The
-    /// thumbnail can lie a little too low or too high over all of them, and then does so over
-    /// the parts of which it is known where they belong.
-    fn between(
+impl<'a, R: Read + Seek> LayoutSearch<'a, R> {
+    fn find_pieces(&mut self, known: &KnownParts, end: Option<&PlacedPart>) -> Vec<UnplacedPiece> {
+        let gap = known.gap();
+        let until = end.map_or_else(|| self.max_photograph_end(&gap), |end| end.data.start());
+        let orphans = self.orphans_between(gap.data_end..until);
+        orphans
+            .flat_map(|orphan| self.pieces_in_run(known, orphan, until))
+            .collect()
+    }
+
+    fn orphans_between(
         &self,
-        head: &Head,
-        views: &[Guide<'_>],
-        behind: &[Candidate],
-        runs: Vec<Run>,
-    ) -> Vec<Candidate> {
-        let end = behind.first();
-        let last = end.map_or(self.photograph.total(), |end| end.first);
-        let mut known = vec![(0, levels_of(&head.units.looks))];
-        let parts = head.parts.iter().chain(behind);
-        known.extend(parts.map(|part| (part.first, levels_of(&part.units.looks))));
-        let views = views.iter().filter(|_| !runs.is_empty());
-        let views = views.filter_map(|guide| {
-            let mut view = guide.overview()?;
-            let places_in = |view: &Overview| -> Vec<Places> {
-                let places = runs.iter();
-                let places = places.map(|run| self.places(&head.front, guide, view, last, run));
-                places.map(Option::unwrap_or_default).collect()
-            };
-            let mut places = places_in(&view);
-            let found: Vec<(&Run, &Places)> = runs.iter().zip(&places).collect();
-            let aside = self.beside(&view, &known, &found);
-            if aside != 0 {
-                view = view.moved(aside);
-                places = places_in(&view);
-            }
-            let tells: f32 = places.iter().map(|places| places.tells).sum();
-            (tells > 0.0).then_some((tells, view, places))
-        });
-        let most = views.max_by(|one, other| one.0.total_cmp(&other.0));
-        let Some((_, view, places)) = most else {
+        range: Range<u64>,
+    ) -> impl Iterator<Item = &'a OrphanRun> + use<'a, R> {
+        let orphans = self.leftovers.orphans;
+        let first =
+            orphans.partition_point(|orphan| orphan.range.end_saturating().get() <= range.start);
+        orphans[first..]
+            .iter()
+            .take_while(move |orphan| orphan.range.start.get() < range.end)
+    }
+
+    fn pieces_in_run(
+        &mut self,
+        known: &KnownParts,
+        orphan: &OrphanRun,
+        until: u64,
+    ) -> Vec<UnplacedPiece> {
+        if to_usize(orphan.mcus) < MIN_ROWS * self.photograph.mcus_per_row() {
             return Vec::new();
+        }
+        let Range { start, end } = orphan.range.into();
+        let decodable = DecodableRange {
+            range: start.max(known.gap().data_end)..end.min(until),
+            ends_image: orphan.ends_image && end <= until,
+            grids: self.photograph.grids(),
         };
-
-        let known = known.iter().flat_map(|(first, levels)| {
-            let bands = self.bands(&view, levels, *first, 1);
-            bands.into_iter().flatten()
-        });
-        let known: Vec<Band> = known.collect();
-        let found: Vec<(&Run, &Places)> = runs.iter().zip(&places).collect();
-        let laid = self.laid(&head.front, end, &known, &found);
-        let parts = runs.into_iter().zip(laid).filter_map(|(run, laid)| {
-            let (first, lie) = laid?;
-            let off = self.brightness(&view, lie, &run, first)?;
-            Some(self.parts_of(run, first, off))
-        });
-        parts.flatten().collect()
-    }
-
-    /// By how many units the thumbnail shows the picture too far to the right in this `view`.
-    ///
-    /// That is what the parts say of which it is `known` where they are, and the runs that
-    /// were `found`, whose pixels say in which column they begin.
-    fn beside(
-        &self,
-        view: &Overview,
-        known: &[(usize, Vec<Level>)],
-        found: &[(&Run, &Places)],
-    ) -> isize {
-        /// The most. That is a pixel of the thumbnail, or two.
-        const ASIDE: isize = 2;
-
-        let across = self.photograph.across();
-        let best = found.iter().filter_map(|(run, places)| {
-            let best = |one: &&Place, other: &&Place| one.best().total_cmp(&other.best());
-            Some((*run, places.all.iter().max_by(best)?.first))
-        });
-        let best: Vec<(&Run, usize)> = best.collect();
-        let ways = (-ASIDE..=ASIDE).map(|aside| {
-            let moved = view.moved(aside);
-            let shown = |levels: &[Level], first: usize| -> f32 {
-                let bands = self.bands(&moved, levels, first, 1).into_iter().flatten();
-                bands
-                    .map(|band| band.told.into_iter().fold(f32::MIN, f32::max))
-                    .sum()
-            };
-            let of_known = known.iter().map(|(first, levels)| shown(levels, *first));
-            let of_found = best.iter().map(|(run, first)| {
-                let near = (-ASIDE..=ASIDE).filter_map(|off| first.checked_add_signed(off));
-                let ways = near.map(|first| {
-                    let pieces = run.pieces.iter();
-                    let shown = pieces.map(|of| shown(&of.piece.levels, first + of.behind));
-                    shown.sum::<f32>() + run.seam(first, across)
-                });
-                ways.fold(f32::MIN, f32::max)
-            });
-            (of_known.chain(of_found).sum::<f32>(), aside)
-        });
-        let most = ways.max_by(|one, other| {
-            let less = other.1.abs().cmp(&one.1.abs());
-            one.0.total_cmp(&other.0).then(less)
-        });
-        most.map_or(0, |(_, aside)| aside)
-    }
-
-    /// The pieces in those of the `strays` that lie between the parts of `head` and the `end`
-    /// of the photograph, or the furthest place that this can have. They are in the order of
-    /// the medium.
-    fn pieces(&mut self, head: &Head, end: Option<&Candidate>, strays: &[Stray]) -> Vec<Piece> {
-        let front = &head.front;
-        let until = end.map_or_else(|| self.furthest(front), |end| end.range.start.get());
-        let is_behind = |stray: &Stray| stray.range.end_saturating().get() <= front.behind;
-        let near = strays[strays.partition_point(is_behind)..].iter();
-        let near = near.take_while(|stray| stray.range.start.get() < until);
-        let mut pieces = Vec::new();
-        for stray in near {
-            pieces.extend(self.pieces_of(head, stray, until));
-        }
-        pieces
-    }
-
-    /// The pieces in what `stray` has behind the parts of `head` and in front of the byte
-    /// `until` of the medium.
-    fn pieces_of(&mut self, head: &Head, stray: &Stray, until: u64) -> Vec<Piece> {
-        if count(stray.units) < LEAST_ROWS * self.photograph.across() {
-            return Vec::new();
-        }
-        let Range { start, end } = stray.range.into();
-        let mut pieces = from_the_end(
-            self,
-            start.max(head.front.behind)..end.min(until),
-            stray.is_end && end <= until,
-            self.photograph.grids(),
-            Self::read_range,
-            |search, start, bytes, is_end| search.piece(head, start, bytes, is_end),
-        );
+        let last_piece = |search: &mut Self, data: MediumBytes<'_>, ends_image| {
+            search.last_piece_in(known, data, ends_image)
+        };
+        let mut pieces = decodable.pieces_backwards(self, Self::read_range, last_piece);
         pieces.reverse();
         pieces
     }
 
-    /// The bytes of the medium in `range`, to look for pieces in them.
     fn read_range(&mut self, range: Range<u64>) -> Option<Vec<u8>> {
-        let length = range.end.checked_sub(range.start)?;
-        self.cost.hypotheses = self.cost.hypotheses.saturating_add(1);
-        self.cost.probe_bytes = self.cost.probe_bytes.saturating_add(length);
-        self.read(&[ByteRange::new(ByteOffset::new(range.start), length)])
+        let range = ByteRange::from(range);
+        self.cost.add_hypothesis(range.len);
+        self.read(&[range])
     }
 
-    /// Where the last piece in `bytes` begins, which lie at `start` of the medium and end with
-    /// an image when they say `is_end`, and that piece. `None` when none of them is of a
-    /// picture as wide.
-    fn piece(
+    fn last_piece_in(
         &mut self,
-        head: &Head,
-        start: u64,
-        bytes: &[u8],
-        is_end: bool,
-    ) -> Option<(u64, Option<Piece>)> {
+        known: &KnownParts,
+        data: MediumBytes<'_>,
+        ends_image: bool,
+    ) -> Option<LastPiece<UnplacedPiece>> {
         let header = self.photograph.header();
-        let back = Entered::up_to_the_end(header, start, bytes, 0, is_end, self.scratch)?;
-        let across = self.photograph.across();
-        let too_many = back.units.len().saturating_sub(self.most(&head.front));
-        let (shown, _) = shown_in(&back.units.looks[too_many..], across);
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let tail = DecodedTail::decode(header, data, 0, ends_image, self.scratch)?;
+        let too_many = tail
+            .mcus
+            .len()
+            .saturating_sub(self.max_end_mcus(&known.gap()));
+        let (shown, _) = find_picture(&tail.mcus.samples[too_many..], mcus_per_row);
         if shown.is_empty() {
             return None;
         }
-        let begin_of = |unit: usize| start + back.begin_of(too_many + unit) as u64;
-        if too_many + shown.end < back.units.len() {
-            return Some((begin_of(shown.end), None));
+        let nothing_from = |mcu: usize| LastPiece {
+            start: tail.mcu_on_medium(too_many + mcu),
+            piece: None,
+        };
+        if too_many + shown.end < tail.mcus.len() {
+            return Some(nothing_from(shown.end));
         }
-        if shown.len() < LEAST_ROWS * across {
-            return Some((begin_of(shown.start), None));
+        if shown.len() < MIN_ROWS * mcus_per_row {
+            return Some(nothing_from(shown.start));
         }
-        let first = shown.start.saturating_sub(2 * WINDOW);
-        let piece = self.cut_out(head, &back, too_many + first, is_end);
-        Some(piece.unwrap_or((begin_of(first), None)))
+        let first = shown.start.saturating_sub(2 * EDGE_WINDOW_MCUS);
+        let piece = self.cut_out_piece(known, &tail, too_many + first);
+        Some(piece.unwrap_or(nothing_from(first)))
     }
 
-    /// The same of `back`, whose last units are the piece, none in front of the `first`.
-    fn cut_out(
+    fn cut_out_piece(
         &mut self,
-        head: &Head,
-        back: &Entered<'_>,
+        known: &KnownParts,
+        tail: &DecodedTail<'_>,
         first: usize,
-        is_end: bool,
-    ) -> Option<(u64, Option<Piece>)> {
+    ) -> Option<LastPiece<UnplacedPiece>> {
         let photograph = self.photograph;
-        let (header, across) = (photograph.header(), photograph.across());
-        let mut fit = back.clone();
-        fit.units.cut(first);
-        let shown = fit.units.len();
-        let values = values_of(header, &mut fit.units)?;
-        // Whatever it is that they begin with, the rows of a picture lie as far apart.
-        let first = if header.restart_interval() > 0 {
-            count(fit.units.first().unit())
+        let header = self.photograph.header();
+        let mcus_per_row = photograph.mcus_per_row();
+        let mut fitting = tail.clone();
+        fitting.mcus.drop_first(first);
+        let shown = fitting.mcus.len();
+        let dc_values = fitting.mcus.centered_dc_values(header)?;
+        let first_mcu = if header.restart_interval() > 0 {
+            to_usize(fitting.mcus.start_position().mcu_index())
         } else {
-            across.min(photograph.total() - fit.units.len())
+            mcus_per_row.min(photograph.mcu_count() - fitting.mcus.len())
         };
-        let drawn = self.alone(head, &fit, first, values)?;
-        let end = first + fit.units.len();
-        let mut borders = Border::all(photograph, &fit, &drawn, end)?;
-        let is_silent = |border: &Border| border.is_silent(photograph, &fit.units);
-        if let Some(last) = borders.iter().rposition(is_silent) {
-            borders.drain(..last);
-        }
-        let (begins, mut piece) = Border::cut(&borders, header, &fit, is_end, self.scratch)?;
-        // A picture that goes on and has more contrast than there is between black and white
-        // is another photograph's, written with finer steps.
-        if fit.units.len() < shown
-            && let Some(begins) = Border::goes_back(photograph, back, piece.units.len())
+        let header_bytes = known.header_bytes(photograph)?;
+        let raster = fitting.render_alone(header_bytes, header, first_mcu, dc_values)?;
+        let end = first_mcu + fitting.mcus.len();
+        let mut boundaries = PieceBoundary::find_all(photograph, &fitting, &raster, end)?;
+        let last_without_evidence = boundaries
+            .iter()
+            .rposition(|boundary| boundary.lacks_row_evidence(photograph, &fitting.mcus));
+        boundaries.drain(..last_without_evidence.unwrap_or(0));
+        let (start, mut piece) =
+            PieceBoundary::decode_piece(&boundaries, header, &fitting, self.scratch)?;
+        if fitting.mcus.len() < shown
+            && let Some(start) = start_of_picture_with(photograph, tail, piece.mcus.len())
         {
-            return Some((begins, None));
+            return Some(LastPiece { start, piece: None });
         }
-        values_of(header, &mut piece.units)?;
-        if piece.units.len() < LEAST_ROWS * across {
-            return Some((begins, None));
+        piece.mcus.centered_dc_values(header)?;
+        if piece.mcus.len() < MIN_ROWS * mcus_per_row {
+            return Some(LastPiece { start, piece: None });
         }
-        let (range, bytes, skipped_bits) = data_of(&piece)?;
-        let piece = Piece {
-            range,
-            bytes,
-            end: piece.ends_at(),
-            skipped_bits,
-            is_end,
-            levels: levels_of(&piece.units.looks),
-            columns: drawn.columns(piece.units.len(), end),
-            rate: piece.units.first_rate(across)?,
-            units: piece.units,
+        let piece = UnplacedPiece {
+            ends_image: tail.ends_image,
+            window_levels: window_levels(&piece.mcus.samples),
+            column_scores: raster.column_scores(piece.mcus.len(), end),
+            data: PieceData::of(piece, mcus_per_row)?,
         };
-        Some((begins, Some(piece)))
-    }
-
-    /// Where in the picture `run` can lie, in front of unit `last`, by what the `guide` says,
-    /// of which this is the `view`. `None` when that shows it in none of these places.
-    fn places(
-        &self,
-        front: &Front,
-        guide: &Guide<'_>,
-        view: &Overview,
-        last: usize,
-        run: &Run,
-    ) -> Option<Places> {
-        /// Columns of units of which every row is looked at. Of 1,011 pieces the first one lay
-        /// in the best for 95 in 100, and in the second best for nearly all others.
-        const COLUMNS: usize = 4;
-        /// Windows of the longest piece that the columns are judged by.
-        const WINDOWS: usize = 128;
-        /// Places that are asked how much the thumbnail tells there.
-        const ASKED: usize = 20;
-        const NOWHERE: f32 = -1.0e9;
-
-        let (known, across) = (front.units, self.photograph.across());
-        let gap = run.start.checked_sub(front.end)?;
-        let gap = real(usize::try_from(gap).ok()?) / front.rate_up_to(run.rates.0).max(1.0);
-        let from = known + 1 + whole(gap * (-MOST_EXCESS).exp());
-        let until = known + whole(gap * (-front.least_excess()).exp()) + 2 * across;
-        // Something is gone behind it, or it is the end of the photograph.
-        let behind_all = last.checked_sub(run.units)?;
-        let (from, until) = if run.is_end {
-            (from.max(behind_all), until.min(behind_all + 1))
-        } else {
-            (from, until.min(behind_all))
-        };
-
-        let Linked { piece, behind, .. } = run.longest()?;
-        let every = piece.levels.len().div_ceil(WINDOWS).max(1);
-        let few: Vec<Level> = piece.levels.iter().copied().step_by(every).collect();
-        let mut shown = vec![NOWHERE; across];
-        for first in from..until {
-            let best = &mut shown[first % across];
-            let fit = view.fit(&few, every * WINDOW_UNITS, first + behind);
-            *best = best.max(fit.map_or(NOWHERE, |(fits, _)| fits * real(every)));
-        }
-        // The first place in each, and what speaks for it.
-        let columns = (from..until).take(across);
-        let columns = columns.map(|first| (shown[first % across] + run.seam(first, across), first));
-        let is_place = |first: &usize| self.is_place_of(piece, *first + behind);
-        let places_in = |first: usize| (first..until).step_by(across);
-        let columns = columns.filter(|(_, first)| places_in(*first).any(|first| is_place(&first)));
-        let mut columns: Vec<(f32, usize)> = columns.collect();
-        columns.sort_by(|one, other| other.0.total_cmp(&one.0));
-        columns.truncate(COLUMNS);
-
-        let mut all: Vec<Place> = Vec::new();
-        for (_, first) in columns {
-            let rows = places_in(first).len();
-            let pieces = run.pieces.iter();
-            let bands =
-                pieces.map(|of| self.bands(view, &of.piece.levels, first + of.behind, rows));
-            let bands: Vec<Vec<Vec<Band>>> = bands.collect();
-            let places = places_in(first).enumerate();
-            let places = places.filter(|(_, first)| is_place(first));
-            all.extend(places.filter_map(|(row, first)| {
-                let bands = bands.iter().map(|bands| bands.get(row).cloned());
-                let bands: Vec<Vec<Band>> = bands.collect::<Option<_>>()?;
-                Some(Place {
-                    first,
-                    seam: run.seam(first, across),
-                    bands: bands.concat(),
-                })
-            }));
-        }
-        all.sort_by(|one, other| other.here().total_cmp(&one.here()));
-        let mut tells = all.iter().take(ASKED).filter_map(|place| {
-            let shown = run.pieces.iter().map(|of| {
-                let looks = &of.piece.units.looks;
-                let shown = guide.shown_from_the_end(looks, place.first + of.behind)?;
-                Some(shown.tells)
-            });
-            shown.sum::<Option<f32>>()
-        });
-        // The end of a photograph has one place in it. This has the best of many, and so has to
-        // tell more by as much as says which.
-        let needed = LEAST_TOLD + real(all.len()).ln();
-        let tells = tells.find(|tells| *tells >= needed)?;
-
-        // A thumbnail can show a picture badly and yet show nothing else as well.
-        let best = all.iter().map(Place::best).fold(NOWHERE, f32::max);
-        for place in &mut all {
-            place.seam -= best;
-        }
-        all.retain(|place| place.best() > -NO_PLACE * ALIKE);
-        Some(Places { tells, all })
-    }
-
-    /// Whether `piece` can begin with unit `first` by what its data says of that. Nothing
-    /// does but a restart marker, whose eight numbers go round.
-    fn is_place_of(&self, piece: &Piece, first: usize) -> bool {
-        let round = 8 * usize::from(self.photograph.header().restart_interval());
-        round == 0 || first % round == count(piece.units.first().unit()) % round
-    }
-
-    /// How well `view` shows some data whose windows have these `levels`, a few rows at a time,
-    /// for each of so many `rows` that its first unit can lie in: that of unit `first`, and
-    /// those below.
-    fn bands(
-        &self,
-        view: &Overview,
-        levels: &[Level],
-        first: usize,
-        rows: usize,
-    ) -> Vec<Vec<Band>> {
-        /// Rows of units in a band: so few that the thumbnail lies the same over all of them, and
-        /// enough to say how.
-        const HEIGHT: usize = 8;
-
-        let across = self.photograph.across();
-        let in_a_band = (HEIGHT * across / WINDOW_UNITS).max(1);
-        let many = (levels.len() / in_a_band).max(1);
-        let mut places: Vec<Vec<Band>> = Vec::new();
-        places.resize_with(rows, Vec::new);
-        for band in 0..many {
-            let (from, until) = (band * in_a_band, (band + 1) * in_a_band);
-            let is_last = band + 1 == many;
-            let levels = &levels[from..if is_last { levels.len() } else { until }];
-            let first = first + from * WINDOW_UNITS;
-            let told: Vec<Option<f32>> = (0..rows + 2 * ROWS_OFF)
-                .map(|row| {
-                    let first = (first + row * across).checked_sub(ROWS_OFF * across)?;
-                    Some(view.fit(levels, WINDOW_UNITS, first)?.0)
-                })
-                .collect();
-            let inside = told.iter().position(Option::is_some);
-            let inside = inside.zip(told.iter().rposition(Option::is_some));
-            let Some((from, until)) = inside else {
-                return Vec::new();
-            };
-            let middle = first + levels.len() * WINDOW_UNITS / 2;
-            for (row, place) in places.iter_mut().enumerate() {
-                // Where that leads out of the picture it is as well as in the last row that
-                // does not.
-                let at = |off: usize| told[(row + off).clamp(from, until)].unwrap_or_default();
-                place.push(Band {
-                    down: self.down(middle + row * across),
-                    told: std::array::from_fn(at),
-                });
-            }
-        }
-        places
-    }
-
-    /// Where in the picture `unit` lies: nought at the top, and one at the bottom.
-    fn down(&self, unit: usize) -> f32 {
-        real(unit) / real(self.photograph.total())
-    }
-
-    /// The first unit of each of the runs that were `found`, and how the thumbnail lies over
-    /// the picture when it is that, which the parts that are `known` say too. `None` for one
-    /// that has no place, behind those in front of it and in front of the `end`, that is
-    /// likelier than all others together.
-    ///
-    /// Of 709 places in the picture 94 in 100 were the right one to the unit, and most others
-    /// lay a row away. Of 17 that were less likely than that four were right.
-    fn laid(
-        &self,
-        front: &Front,
-        end: Option<&Candidate>,
-        known: &[Band],
-        found: &[(&Run, &Places)],
-    ) -> Vec<Option<(usize, Lie)>> {
-        let (total, across) = (self.photograph.total(), self.photograph.across());
-        let mut ways: Vec<(f32, Lie, Vec<Option<usize>>)> = Vec::new();
-        for lie in Lie::all() {
-            let mut told = lie.usual(total / across) + lie.told(known) / ALIKE;
-            let mut front = (front.units, front.end, front.rate);
-            let mut firsts = Vec::new();
-            // What lies behind the last one that has a place and has none itself.
-            let mut skipped = (0, 0);
-            for (run, places) in found {
-                let (behind, at, rate) = front;
-                let rates = (rate, Some(run.rates.0));
-                let gap = run.start.saturating_sub(at);
-                let open = places.all.iter().filter(|place| place.first > behind);
-                let told_of = open.map(|place| {
-                    let shown = lie.told(&place.bands) + place.seam;
-                    let by_bytes = by_bytes_around(gap, place.first - behind, rates, skipped);
-                    (shown / ALIKE + by_bytes, place.first)
-                });
-                let first = told_of
-                    .max_by(|one, other| one.0.total_cmp(&other.0))
-                    .filter(|(told, _)| *told > -NO_PLACE);
-                told += first.map_or(-NO_PLACE, |(told, _)| told);
-                if let Some((_, first)) = first {
-                    front = (first + run.units, run.end, run.rates.1);
-                    skipped = (0, 0);
-                } else {
-                    skipped.0 += run.end - run.start;
-                    skipped.1 += run.units;
-                }
-                firsts.push(first.map(|(_, first)| first));
-            }
-            if let Some(end) = end {
-                let (behind, at, rate) = front;
-                let gap = end.range.start.get().saturating_sub(at);
-                let rates = (rate, end.units.first_rate(across));
-                told += by_bytes_around(gap, end.first - behind, rates, skipped);
-            }
-            ways.push((told, lie, firsts));
-        }
-        // The best ways for two rows can say nearly the same. So it is what all of them say
-        // together, each as likely as it is.
-        ways.sort_by(|one, other| other.0.total_cmp(&one.0));
-        let most = ways.first().map_or(0.0, |(told, ..)| *told);
-        let likely: Vec<f32> = ways.iter().map(|(told, ..)| (told - most).exp()).collect();
-        let half = likely.iter().sum::<f32>() / 2.0;
-        let places = (0..found.len()).map(|run| {
-            let mut places: BTreeMap<usize, (f32, Lie)> = BTreeMap::new();
-            for (likely, (_, lie, firsts)) in likely.iter().zip(&ways) {
-                if let Some(first) = firsts[run] {
-                    places.entry(first).or_insert((0.0, *lie)).0 += likely;
-                }
-            }
-            let place = places.into_iter().find(|(_, (likely, _))| *likely > half);
-            place.map(|(first, (_, lie))| (first, lie))
-        });
-        places.collect()
-    }
-
-    /// By how much the levels of the first piece of `run` are raised when that begins with unit
-    /// `first`, for the longest to be as bright as the `view` of the thumbnail shows it that
-    /// lies so.
-    fn brightness(&self, view: &Overview, lie: Lie, run: &Run, first: usize) -> Option<Level> {
-        let across = self.photograph.across();
-        let longest = run.longest()?;
-        let (piece, first) = (&longest.piece, first + longest.behind);
-        let row = lie.row(self.down(first + piece.units.len() / 2)) + real(ROWS_OFF);
-        let shown_at = (first + whole(row.round()) * across).checked_sub(ROWS_OFF * across);
-        let (_, off) = shown_at
-            .and_then(|at| view.fit(&piece.levels, WINDOW_UNITS, at))
-            .or_else(|| view.fit(&piece.levels, WINDOW_UNITS, first))?;
-        Some(sum(off, longest.raised.map(|raised| -raised)))
-    }
-
-    /// The part of the photograph that `piece` is when its first unit is `first` and its levels
-    /// are raised by `off`.
-    fn part_at(&self, piece: Piece, first: usize, off: Level) -> Option<Candidate> {
-        let Piece {
-            range,
-            bytes,
-            mut units,
-            end,
-            skipped_bits,
-            ..
-        } = piece;
-        let held = units.len();
-        let values = self.fitted(&mut units, off)?;
-        (units.len() == held).then_some(Candidate {
-            range,
-            bytes,
-            units,
-            end,
-            first,
-            skipped_bits,
-            values,
+        Some(LastPiece {
+            start,
+            piece: Some(piece),
         })
     }
 }
 
-impl Run {
-    /// One of a single `piece`, in a picture with so many units `across`.
-    fn of(piece: Piece, across: usize) -> Self {
-        Self {
-            units: piece.units.len(),
-            start: piece.range.start.get(),
-            end: piece.end,
-            is_end: piece.is_end,
-            rates: (piece.rate, piece.units.last_rate(across)),
-            pieces: vec![Linked {
-                piece,
-                behind: 0,
-                raised: Level::default(),
-            }],
-        }
-    }
-
-    /// Adds `piece` at its end, with so many units in front of it.
-    fn add(&mut self, piece: Piece, behind: usize, raised: Level, across: usize) {
-        self.is_end = piece.is_end;
-        self.units = behind + piece.units.len();
-        self.end = piece.end;
-        self.rates.1 = piece.units.last_rate(across);
-        self.pieces.push(Linked {
-            piece,
-            behind,
-            raised,
-        });
-    }
-
-    fn longest(&self) -> Option<&Linked> {
-        (self.pieces.iter()).max_by_key(|linked| linked.piece.units.len())
-    }
-
-    /// How much the pixels of its pieces speak for `first` to be its first unit.
-    fn seam(&self, first: usize, across: usize) -> f32 {
-        let pieces = self.pieces.iter();
-        let seams = pieces.map(|of| of.piece.columns[(first + of.behind) % across]);
-        seams.sum()
-    }
+struct KnownParts {
+    extents: Vec<ByteRange>,
+    bytes: Vec<u8>,
+    mcus: DecodedMcus,
+    first_gap: GapStart,
+    parts: Vec<PlacedPart>,
+    first_piece_len: u64,
 }
 
-impl Head {
-    /// Where the last of its parts ends, in a picture with so many units `across`.
-    fn last(&self, across: usize) -> Front {
+impl KnownParts {
+    fn gap(&self) -> GapStart {
         self.parts
             .last()
-            .map_or(self.own, |last| last.front(across))
+            .map_or(self.first_gap, PlacedPart::gap_behind)
+    }
+
+    fn header_bytes(&self, photograph: &Photograph) -> Option<&[u8]> {
+        let header_len = photograph.data_start_in_file().byte_offset();
+        self.bytes.get(..usize::try_from(header_len).ok()?)
+    }
+
+    fn offset_behind(
+        &self,
+        photograph: &Photograph,
+        piece: &UnplacedPiece,
+    ) -> Option<PictureOffset> {
+        let gap = self.gap();
+        let header = photograph.header();
+        let (samples, level_shift) = match self.parts.last() {
+            Some(last) => (&last.data.mcus.samples, last.level_shift(header)),
+            None => (&self.mcus.samples, Level::default()),
+        };
+        let above = BottomEdge { samples, gap };
+        let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
+            let first_mcu = gap.mcu_index + missing;
+            let left = photograph
+                .mcu_count()
+                .checked_sub(first_mcu + piece.data.mcus.len());
+            left.is_some_and(|left| (left == 0) == piece.ends_image)
+                && piece.can_begin_at(header, first_mcu)
+        })?;
+        let end = PictureOffset {
+            mcus: gap.mcu_index,
+            level_shift,
+        };
+        Some(end + step)
+    }
+
+    fn rebuilt(&self) -> Option<Rebuilt> {
+        let first_part = self.parts.first()?;
+        let parts = (self.extents.len()..)
+            .zip(&self.parts)
+            .map(|(extent, part)| {
+                Some(Part {
+                    range: part.data.range,
+                    resume_point: part.resume_point(extent)?,
+                    mcus: u32::try_from(part.data.mcus.len()).ok()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Rebuilt {
+            first_piece_len: self.first_piece_len,
+            gap_len: first_part
+                .data
+                .start()
+                .saturating_sub(self.first_gap.offset),
+            parts,
+        })
     }
 }
 
-impl Candidate {
-    /// It as the part of a photograph that begins with the extent of that number.
-    fn numbered(&self, extent: u32) -> Option<Part> {
-        Some(Part {
-            range: self.range,
-            rest: Rest {
-                extent,
-                unit: u32::try_from(self.first).ok()?,
-                skipped_bits: self.skipped_bits,
-                dc_values: self.values,
-            },
-            units: u32::try_from(self.units.len()).ok()?,
+#[derive(Clone, Copy)]
+struct GapStart {
+    mcu_index: usize,
+    offset: u64,
+    data_end: u64,
+    bytes_per_mcu: Option<f32>,
+}
+
+impl GapStart {
+    fn expected_rate(&self, rate_behind: f32) -> f32 {
+        self.bytes_per_mcu
+            .map_or(rate_behind, |own| own.midpoint(rate_behind))
+    }
+
+    fn log_excess(&self, end: u64, missing: usize, rate_behind: f32) -> f32 {
+        let bytes = usize::try_from(end.saturating_sub(self.offset)).unwrap_or(usize::MAX);
+        let expected = to_f32(missing.max(1)) * self.expected_rate(rate_behind);
+        (to_f32(bytes).max(1.0) / expected.max(1.0)).ln()
+    }
+
+    fn min_excess(&self) -> f32 {
+        match self.bytes_per_mcu {
+            Some(_) => MIN_EXCESS,
+            None => MIN_EXCESS - UNKNOWN_RATE_ALLOWANCE,
+        }
+    }
+
+    fn log_likelihood(&self, end: u64, missing: usize, rate_behind: f32) -> f32 {
+        const MIN_DEVIATION: f32 = 0.02;
+        const DEVIATION_PER_LOG_RATIO: f32 = 0.25;
+
+        let log_ratio = self
+            .bytes_per_mcu
+            .map_or(1.0, |own| (own / rate_behind).ln().abs());
+        let usual = MIN_DEVIATION + DEVIATION_PER_LOG_RATIO * log_ratio;
+        let deviation = self.log_excess(end, missing, rate_behind) / usual;
+        -2.5 * (1.0 + deviation * deviation / 4.0).ln()
+    }
+}
+
+struct PieceData {
+    range: ByteRange,
+    bytes: Vec<u8>,
+    mcus: DecodedMcus,
+    end: u64,
+    skipped_bits: u8,
+    bytes_per_mcu_at_start: f32,
+    bytes_per_mcu_at_end: f32,
+}
+
+impl PieceData {
+    fn of(tail: DecodedTail<'_>, mcus_per_row: usize) -> Option<Self> {
+        let (own, skipped_bits) = tail.own_data()?;
+        Some(Self {
+            range: own.range(),
+            bytes: own.bytes.to_vec(),
+            end: tail.end_on_medium(),
+            skipped_bits,
+            bytes_per_mcu_at_start: tail.mcus.bytes_per_mcu_at_start(mcus_per_row)?,
+            bytes_per_mcu_at_end: tail.mcus.bytes_per_mcu_at_end(mcus_per_row)?,
+            mcus: tail.mcus,
         })
     }
 
-    /// Where it ends, in a picture with so many units `across`.
-    fn front(&self, across: usize) -> Front {
-        Front {
-            units: self.first + self.units.len(),
-            end: self.end,
-            behind: self.range.end_saturating().get(),
-            rate: self.units.last_rate(across),
+    fn start(&self) -> u64 {
+        self.range.start.get()
+    }
+
+    fn gap_behind(&self, first_mcu: usize) -> GapStart {
+        GapStart {
+            mcu_index: first_mcu + self.mcus.len(),
+            offset: self.end,
+            data_end: self.range.end_saturating().get(),
+            bytes_per_mcu: Some(self.bytes_per_mcu_at_end),
         }
     }
 }
 
-impl Place {
-    /// What everything together says for it when the thumbnail lies as its picture does.
-    fn here(&self) -> f32 {
-        self.seam
-            + self
-                .bands
-                .iter()
-                .map(|band| band.told[ROWS_OFF])
-                .sum::<f32>()
+struct PlacedPart {
+    data: PieceData,
+    first_mcu: usize,
+    dc_values: DcValues,
+}
+
+impl PlacedPart {
+    fn gap_behind(&self) -> GapStart {
+        self.data.gap_behind(self.first_mcu)
     }
 
-    /// The most that it says for it when that lies a little too low or too high.
-    fn best(&self) -> f32 {
-        let by_row = |row: usize| -> f32 { self.bands.iter().map(|band| band.told[row]).sum() };
-        self.seam + (0..ROWS).map(by_row).fold(f32::MIN, f32::max)
+    fn level_shift(&self, header: &JpegHeader) -> Level {
+        let steps = header.level_per_dc_step();
+        let own = self.data.mcus.start_position().dc_values();
+        array::from_fn(|component| {
+            let shift = self.dc_values[component].wrapping_sub(own[component]);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a few thousand steps at the most"
+            )]
+            let shift = shift as f32;
+            shift * steps[component]
+        })
+    }
+
+    fn resume_point(&self, extent: usize) -> Option<ResumePoint> {
+        Some(ResumePoint {
+            extent: u32::try_from(extent).ok()?,
+            mcu_index: u32::try_from(self.first_mcu).ok()?,
+            skipped_bits: self.data.skipped_bits,
+            dc_values: self.dc_values,
+        })
     }
 }
 
-impl Lie {
-    /// All that are asked about: in steps of a quarter of a row, as far as there is a row
-    /// beside it.
-    fn all() -> impl Iterator<Item = Self> {
-        /// A band says it to a tenth of a row.
-        const STEPS: usize = 4;
+struct UnplacedPiece {
+    data: PieceData,
+    ends_image: bool,
+    window_levels: Vec<Level>,
+    column_scores: Vec<f32>,
+}
 
-        let most = ROWS_OFF - 1;
-        let steps =
-            move || (0..=2 * most * STEPS).map(move |at| real(at) / real(STEPS) - real(most));
-        steps().flat_map(move |top| steps().map(move |bottom| Self { top, bottom }))
+impl UnplacedPiece {
+    fn can_begin_at(&self, header: &JpegHeader, first_mcu: usize) -> bool {
+        let cycle = 8 * usize::from(header.restart_interval());
+        let own_index = to_usize(self.data.mcus.start_position().mcu_index());
+        cycle == 0 || first_mcu % cycle == own_index % cycle
     }
 
-    /// How usual it is for a picture that has so many `rows`, as a logarithm.
-    ///
-    /// In the middle a thumbnail is off by a part of one of its pixels, whichever of those of
-    /// the picture it was made from. From there up and down it is off by nothing as a rule,
-    /// and by a hundredth of the height when it shows a little more than the picture does.
-    fn usual(self, rows: usize) -> f32 {
-        /// Rows of pixels in a thumbnail. The rule for the files of cameras demands 160 by 120.
-        const PIXELS: f32 = 120.0;
-        const MIDDLE: f32 = 0.3;
-        const BENT: f32 = 0.3;
-
-        let pixel = real(rows) / PIXELS;
-        let middle = self.row(0.5) / (MIDDLE * pixel);
-        let bent = (self.bottom - self.top) / (BENT * pixel);
-        -0.5 * middle * middle - (1.0 + bent * bent).ln()
+    fn place(mut self, header: &JpegHeader, offset: PictureOffset) -> Option<PlacedPart> {
+        let mcu_count = self.data.mcus.len();
+        let dc_values = fit_dc_values(header, &mut self.data.mcus, offset.level_shift)?;
+        (self.data.mcus.len() == mcu_count).then_some(PlacedPart {
+            data: self.data,
+            first_mcu: offset.mcus,
+            dc_values,
+        })
     }
+}
 
-    /// The row at the place `down` in the picture.
-    fn row(self, down: f32) -> f32 {
-        self.top + (self.bottom - self.top) * down
+fn fit_dc_values(
+    header: &JpegHeader,
+    mcus: &mut DecodedMcus,
+    level_shift: Level,
+) -> Option<DcValues> {
+    const MAX_THUMBNAIL_DEVIATION: f32 = 12.0;
+
+    if header.restart_interval() > 0 {
+        let is_near = |shift: &f32| shift.abs() <= MAX_THUMBNAIL_DEVIATION;
+        return level_shift.iter().all(is_near).then(DcValues::default);
     }
+    let limits = mcus.drop_unfit(header)?;
+    Some(mcus.shifted_dc_values(header.dc_values_of_shift(level_shift), limits))
+}
 
-    /// How well the thumbnail shows all of `bands` when it lies so. Between whole rows that
-    /// is on the parabola through the three that are nearest.
-    fn told(self, bands: &[Band]) -> f32 {
-        let of = |band: &Band| {
-            let row = self.row(band.down) + real(ROWS_OFF);
-            let middle = whole(row.round()).clamp(1, ROWS - 2);
-            let (off, here) = (row - real(middle), band.told[middle]);
-            let (above, below) = (band.told[middle - 1] - here, band.told[middle + 1] - here);
-            here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)
+#[derive(Clone, Copy, Default)]
+struct PictureOffset {
+    mcus: usize,
+    level_shift: Level,
+}
+
+impl Add for PictureOffset {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        let level = |component| self.level_shift[component] + rhs.level_shift[component];
+        Self {
+            mcus: self.mcus + rhs.mcus,
+            level_shift: array::from_fn(level),
+        }
+    }
+}
+
+impl Sub for PictureOffset {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        let level = |component| self.level_shift[component] - rhs.level_shift[component];
+        Self {
+            mcus: self.mcus - rhs.mcus,
+            level_shift: array::from_fn(level),
+        }
+    }
+}
+
+struct BottomEdge<'a> {
+    samples: &'a [McuSample],
+    gap: GapStart,
+}
+
+impl BottomEdge<'_> {
+    fn step_to(
+        &self,
+        below: &PieceData,
+        mcus_per_row: usize,
+        is_possible: impl Fn(usize) -> bool,
+    ) -> Option<PictureOffset> {
+        const MIN_EVIDENCE: f32 = 5.0;
+        const MIN_MARGIN: f32 = 5.0;
+
+        let start = below.start();
+        let rate = below.bytes_per_mcu_at_start;
+        let is_near = |missing: &usize| {
+            let excess = self.gap.log_excess(start, *missing, rate);
+            (MIN_EXCESS..=MAX_EXCESS).contains(&excess) && is_possible(*missing)
         };
-        bands.iter().map(of).sum()
+        let by_bytes = |missing: usize| self.gap.log_likelihood(start, missing, rate);
+        let below = &below.mcus.samples;
+        let mut steps: Vec<(f32, f32, PictureOffset)> = (1..mcus_per_row)
+            .filter(is_near)
+            .filter_map(|mcus| {
+                let (evidence, level_shift) =
+                    continuation_evidence(self.samples, below, mcus_per_row, mcus)?;
+                let step = PictureOffset { mcus, level_shift };
+                Some((evidence + by_bytes(mcus), evidence, step))
+            })
+            .collect();
+        steps.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
+        let (&(most, evidence, step), others) = steps.split_first()?;
+        let further = (mcus_per_row..2 * mcus_per_row)
+            .filter(is_near)
+            .map(by_bytes);
+        let second = others
+            .iter()
+            .map(|(all, ..)| *all)
+            .chain(further)
+            .fold(f32::MIN, f32::max);
+        (evidence >= MIN_EVIDENCE && most >= second + MIN_MARGIN).then_some(step)
     }
 }
 
-/// Two levels added up.
-fn sum(one: Level, other: Level) -> Level {
-    std::array::from_fn(|component| one[component] + other[component])
+struct PieceChain {
+    pieces: Vec<ChainedPiece>,
 }
 
-/// The bytes from the first unit of `back` on: where they lie on the medium, themselves, and
-/// how many bits of the first are another unit's.
-fn data_of(back: &Entered<'_>) -> Option<(ByteRange, Vec<u8>, u8)> {
-    let (at, skipped_bits) = back.begins()?;
-    let bytes = back.bytes.get(at..)?.to_vec();
-    let start = ByteOffset::new(back.start + at as u64);
-    Some((
-        ByteRange::new(start, bytes.len() as u64),
-        bytes,
-        skipped_bits,
-    ))
+struct ChainedPiece {
+    piece: UnplacedPiece,
+    offset: PictureOffset,
 }
 
-/// How likely it is that so many `bytes` are gone with `units` when what lies on both sides of
-/// these has so many bytes to a unit: the logarithm of a Student's t with four degrees of
-/// freedom.
-fn by_bytes(bytes: u64, units: usize, rates: Rates) -> f32 {
-    let (rate, usual) = expected(rates);
-    let off = excess(bytes, units, rate) / usual;
-    -2.5 * (1.0 + off * off / 4.0).ln()
-}
-
-/// The same when so many of the bytes and of the units are `skipped`: data that has no place
-/// and may be the photograph's for all that. Then only the others are to be guessed.
-fn by_bytes_around(bytes: u64, units: usize, rates: Rates, skipped: (u64, usize)) -> f32 {
-    let (taken, held) = skipped;
-    let all = by_bytes(bytes, units, rates);
-    if held == 0 {
-        return all;
+impl PieceChain {
+    fn join_touching(photograph: &Photograph, pieces: Vec<UnplacedPiece>) -> Vec<Self> {
+        let mut chains: Vec<Self> = Vec::new();
+        for piece in pieces {
+            let last = chains.last_mut().and_then(|chain| {
+                let offset = chain.offset_behind(photograph, &piece)?;
+                Some((chain, offset))
+            });
+            if let Some((chain, offset)) = last {
+                chain.pieces.push(ChainedPiece { piece, offset });
+            } else {
+                let offset = PictureOffset::default();
+                let pieces = vec![ChainedPiece { piece, offset }];
+                chains.push(Self { pieces });
+            }
+        }
+        chains
     }
-    let others = units.checked_sub(held).filter(|others| *others > 0);
-    let around = others.map_or(0.0, |others| {
-        // Fewer units are as many times surer.
-        let surer = real(units) / real(others);
-        by_bytes(bytes.saturating_sub(taken), others, rates).exp() * surer
-    });
-    (all.exp().midpoint(around)).ln()
-}
 
-/// Bytes to a unit in the last rows in front of a hole, and in the first ones behind it.
-type Rates = (Option<f32>, Option<f32>);
+    fn first(&self) -> &ChainedPiece {
+        &self.pieces[0]
+    }
 
-/// Bytes to a unit in the hole, and by how much they are usually off from that, as a logarithm.
-fn expected(rates: Rates) -> (f32, f32) {
-    /// By how much they are when both sides have as many, and by what share of the logarithm of
-    /// how many times more one of them has. Of 2,007 holes half were off by less than 0.016
-    /// where the two differed by less than a twentieth, and by less than 0.175 where one had
-    /// half as many again.
-    const ALIKE: f32 = 0.02;
-    const UNLIKE: f32 = 0.25;
+    fn last(&self) -> &ChainedPiece {
+        &self.pieces[self.pieces.len() - 1]
+    }
 
-    match rates {
-        (Some(above), Some(below)) => (
-            above.midpoint(below),
-            ALIKE + UNLIKE * (above / below).ln().abs(),
-        ),
-        (rate, None) | (None, rate) => (rate.unwrap_or(1.0), ALIKE + UNLIKE),
+    fn longest(&self) -> &ChainedPiece {
+        let longest = self
+            .pieces
+            .iter()
+            .max_by_key(|chained| chained.piece.data.mcus.len());
+        longest.unwrap_or(self.first())
+    }
+
+    fn ends_image(&self) -> bool {
+        self.last().piece.ends_image
+    }
+
+    fn end(&self) -> PictureOffset {
+        let ChainedPiece { piece, offset } = self.last();
+        PictureOffset {
+            mcus: offset.mcus + piece.data.mcus.len(),
+            level_shift: offset.level_shift,
+        }
+    }
+
+    fn gap_behind(&self, first_mcu: usize) -> GapStart {
+        let ChainedPiece { piece, offset } = self.last();
+        piece.data.gap_behind(first_mcu + offset.mcus)
+    }
+
+    fn bottom_edge(&self) -> BottomEdge<'_> {
+        BottomEdge {
+            samples: &self.last().piece.data.mcus.samples,
+            gap: self.gap_behind(0),
+        }
+    }
+
+    fn offset_behind(
+        &self,
+        photograph: &Photograph,
+        piece: &UnplacedPiece,
+    ) -> Option<PictureOffset> {
+        let above = self.bottom_edge();
+        let end = self.end();
+        let marked_end = to_usize(self.last().piece.data.mcus.end_position().mcu_index());
+        let step = above.step_to(&piece.data, photograph.mcus_per_row(), |missing| {
+            end.mcus + missing + piece.data.mcus.len() < photograph.mcu_count()
+                && piece.can_begin_at(photograph.header(), marked_end + missing)
+        })?;
+        Some(end + step)
+    }
+
+    fn offset_before(
+        &self,
+        photograph: &Photograph,
+        below: &PlacedPart,
+        first_free: usize,
+    ) -> Option<PictureOffset> {
+        let above = self.bottom_edge();
+        let end = self.end();
+        let header = photograph.header();
+        let ChainedPiece { piece, offset } = self.last();
+        let step = above.step_to(&below.data, photograph.mcus_per_row(), |missing| {
+            let first_mcu = below.first_mcu.checked_sub(missing + end.mcus);
+            first_mcu.is_some_and(|first_mcu| {
+                first_mcu >= first_free && piece.can_begin_at(header, first_mcu + offset.mcus)
+            })
+        })?;
+        let below = PictureOffset {
+            mcus: below.first_mcu,
+            level_shift: below.level_shift(header),
+        };
+        Some(below - (end + step))
+    }
+
+    fn place(self, header: &JpegHeader, offset: PictureOffset) -> Vec<PlacedPart> {
+        self.pieces
+            .into_iter()
+            .filter_map(|chained| chained.piece.place(header, offset + chained.offset))
+            .collect()
+    }
+
+    fn column_score(&self, first_mcu: usize, mcus_per_row: usize) -> f32 {
+        self.pieces
+            .iter()
+            .map(|ChainedPiece { piece, offset }| {
+                piece.column_scores[(first_mcu + offset.mcus) % mcus_per_row]
+            })
+            .sum()
+    }
+
+    fn thumbnail_evidence(&self, predictor: &Predictor<'_>, first_mcu: usize) -> Option<f32> {
+        self.pieces
+            .iter()
+            .map(|ChainedPiece { piece, offset }| {
+                let samples = &piece.data.mcus.samples;
+                let shown = predictor.match_from_end(samples, first_mcu + offset.mcus)?;
+                Some(shown.evidence)
+            })
+            .sum()
     }
 }
 
-/// The logarithm of how many times more bytes are gone than so many `units` have at
-/// `rate` bytes to a unit.
-fn excess(bytes: u64, units: usize, rate: f32) -> f32 {
-    let bytes = real(usize::try_from(bytes).unwrap_or(usize::MAX));
-    (bytes.max(1.0) / (real(units.max(1)) * rate).max(1.0)).ln()
+struct MiddleSearch<'a> {
+    photograph: &'a Photograph,
+    gap: GapStart,
+    end: Option<&'a PlacedPart>,
+    known: Vec<(usize, Vec<Level>)>,
+}
+
+struct ChainPlacements<'c> {
+    chain: &'c PieceChain,
+    evidence: f32,
+    all: Vec<Placement>,
+}
+
+struct Placement {
+    first_mcu: usize,
+    column_score: f32,
+    bands: Vec<RowBand>,
+}
+
+#[derive(Clone, Copy)]
+struct RowBand {
+    vertical_position: f32,
+    evidence_by_shift: [f32; ROW_SHIFTS],
+}
+
+struct Layout {
+    evidence: f32,
+    alignment: ThumbnailAlignment,
+    first_mcus: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThumbnailAlignment {
+    top: f32,
+    bottom: f32,
+}
+
+impl<'a> MiddleSearch<'a> {
+    fn new(photograph: &'a Photograph, known: &KnownParts, behind: &'a [PlacedPart]) -> Self {
+        let first_piece = (0, window_levels(&known.mcus.samples));
+        let parts = known
+            .parts
+            .iter()
+            .chain(behind)
+            .map(|part| (part.first_mcu, window_levels(&part.data.mcus.samples)));
+        Self {
+            photograph,
+            gap: known.gap(),
+            end: behind.first(),
+            known: iter::once(first_piece).chain(parts).collect(),
+        }
+    }
+
+    fn place_chains(
+        &self,
+        predictors: &[Predictor<'_>],
+        chains: Vec<PieceChain>,
+    ) -> Vec<PlacedPart> {
+        if chains.is_empty() {
+            return Vec::new();
+        }
+        let Some((_, map, placements)) = predictors
+            .iter()
+            .filter_map(|predictor| self.placements(predictor, &chains))
+            .max_by(|(one, ..), (other, ..)| one.total_cmp(other))
+        else {
+            return Vec::new();
+        };
+        let layout = self.most_likely_layout(&map, &placements);
+        chains
+            .into_iter()
+            .zip(layout)
+            .filter_map(|(chain, place)| {
+                let (first_mcu, alignment) = place?;
+                let offset = self.offset_by_thumbnail(&map, alignment, &chain, first_mcu)?;
+                Some(chain.place(self.photograph.header(), offset))
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn placements<'c>(
+        &self,
+        predictor: &Predictor<'_>,
+        chains: &'c [PieceChain],
+    ) -> Option<(f32, PredictionMap, Vec<ChainPlacements<'c>>)> {
+        let placements_in = |map: &PredictionMap| -> Vec<ChainPlacements<'c>> {
+            chains
+                .iter()
+                .map(|chain| {
+                    let (evidence, all) = self
+                        .find_placements(predictor, map, chain)
+                        .unwrap_or_default();
+                    ChainPlacements {
+                        chain,
+                        evidence,
+                        all,
+                    }
+                })
+                .collect()
+        };
+        let mut map = predictor.prediction_map()?;
+        let mut placements = placements_in(&map);
+        let shift = self.horizontal_shift(&map, &placements);
+        if shift != 0 {
+            map = map.shifted_left(shift);
+            placements = placements_in(&map);
+        }
+        let evidence: f32 = placements.iter().map(|chain| chain.evidence).sum();
+        (evidence > 0.0).then_some((evidence, map, placements))
+    }
+
+    fn horizontal_shift(&self, map: &PredictionMap, chains: &[ChainPlacements<'_>]) -> isize {
+        const MAX_SHIFT: isize = 2;
+
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let shifts = -MAX_SHIFT..=MAX_SHIFT;
+        let placed: Vec<(&PieceChain, usize)> = chains
+            .iter()
+            .filter_map(|ChainPlacements { chain, all, .. }| {
+                let best = all
+                    .iter()
+                    .max_by(|one, other| one.best_evidence().total_cmp(&other.best_evidence()))?;
+                Some((*chain, best.first_mcu))
+            })
+            .collect();
+        let evidence_of = |shift: isize| -> f32 {
+            let map = map.shifted_left(shift);
+            let shown = |levels: &[Level], first_mcu: usize| -> f32 {
+                let bands = self.evidence_bands(&map, levels, first_mcu, 1);
+                let best =
+                    |band: RowBand| band.evidence_by_shift.into_iter().fold(f32::MIN, f32::max);
+                bands.into_iter().flatten().map(best).sum()
+            };
+            let of_known = self
+                .known
+                .iter()
+                .map(|(first, levels)| shown(levels, *first));
+            let of_placed = placed.iter().map(|(chain, first_mcu)| {
+                shifts
+                    .clone()
+                    .filter_map(|other_shift| first_mcu.checked_add_signed(other_shift))
+                    .map(|first_mcu| {
+                        let of_pieces =
+                            chain.pieces.iter().map(|ChainedPiece { piece, offset }| {
+                                shown(&piece.window_levels, first_mcu + offset.mcus)
+                            });
+                        of_pieces.sum::<f32>() + chain.column_score(first_mcu, mcus_per_row)
+                    })
+                    .fold(f32::MIN, f32::max)
+            });
+            of_known.chain(of_placed).sum()
+        };
+        let best = shifts
+            .clone()
+            .map(|shift| (evidence_of(shift), shift))
+            .max_by(|one, other| {
+                let is_nearer = other.1.abs().cmp(&one.1.abs());
+                one.0.total_cmp(&other.0).then(is_nearer)
+            });
+        best.map_or(0, |(_, shift)| shift)
+    }
+
+    fn find_placements(
+        &self,
+        predictor: &Predictor<'_>,
+        map: &PredictionMap,
+        chain: &PieceChain,
+    ) -> Option<(f32, Vec<Placement>)> {
+        const MAX_ASKED: usize = 20;
+
+        let possible = self.possible_first_mcus(chain)?;
+        let mut all: Vec<Placement> = self
+            .likely_columns(map, chain, &possible)
+            .into_iter()
+            .flat_map(|first_mcu| self.placements_in_column(map, chain, first_mcu..possible.end))
+            .collect();
+        all.sort_by(|one, other| (other.unshifted_evidence()).total_cmp(&one.unshifted_evidence()));
+        let required = MIN_END_EVIDENCE + to_f32(all.len()).ln();
+        let evidence = all
+            .iter()
+            .take(MAX_ASKED)
+            .filter_map(|placement| chain.thumbnail_evidence(predictor, placement.first_mcu))
+            .find(|evidence| *evidence >= required)?;
+
+        let best = all
+            .iter()
+            .map(Placement::best_evidence)
+            .fold(NO_EVIDENCE, f32::max);
+        for placement in &mut all {
+            placement.column_score -= best;
+        }
+        let min_evidence = -UNPLACED_PENALTY * PICTURE_EVIDENCE_DIVISOR;
+        all.retain(|placement| placement.best_evidence() > min_evidence);
+        Some((evidence, all))
+    }
+
+    fn possible_first_mcus(&self, chain: &PieceChain) -> Option<Range<usize>> {
+        let known = self.gap.mcu_index;
+        let first = &chain.first().piece.data;
+        let bytes = usize::try_from(first.start().checked_sub(self.gap.offset)?).ok()?;
+        let rate = self
+            .gap
+            .expected_rate(first.bytes_per_mcu_at_start)
+            .max(1.0);
+        let expected = to_f32(bytes) / rate;
+        let start = known + 1 + floor_to_usize(expected * (-MAX_EXCESS).exp());
+        let end = known
+            + floor_to_usize(expected * (-self.gap.min_excess()).exp())
+            + 2 * self.photograph.mcus_per_row();
+        let behind = self
+            .end
+            .map_or(self.photograph.mcu_count(), |end| end.first_mcu);
+        let last = behind.checked_sub(chain.end().mcus)?;
+        Some(if chain.ends_image() {
+            start.max(last)..end.min(last + 1)
+        } else {
+            start..end.min(last)
+        })
+    }
+
+    fn likely_columns(
+        &self,
+        map: &PredictionMap,
+        chain: &PieceChain,
+        possible: &Range<usize>,
+    ) -> Vec<usize> {
+        const MAX_COLUMNS: usize = 4;
+        const MAX_WINDOWS: usize = 128;
+
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let ChainedPiece { piece, offset } = chain.longest();
+        let step = piece.window_levels.len().div_ceil(MAX_WINDOWS).max(1);
+        let levels: Vec<Level> = piece.window_levels.iter().copied().step_by(step).collect();
+        let mut best_fits = vec![NO_EVIDENCE; mcus_per_row];
+        for first_mcu in possible.clone() {
+            let best = &mut best_fits[first_mcu % mcus_per_row];
+            if let Some((fit, _)) = map.fit(&levels, step * WINDOW_MCUS, first_mcu + offset.mcus) {
+                *best = best.max(fit * to_f32(step));
+            }
+        }
+        let mut columns: Vec<(f32, usize)> = possible
+            .clone()
+            .take(mcus_per_row)
+            .filter(|first_mcu| {
+                (*first_mcu..possible.end)
+                    .step_by(mcus_per_row)
+                    .any(|first_mcu| self.can_begin_at(chain, first_mcu))
+            })
+            .map(|first_mcu| {
+                let fit = best_fits[first_mcu % mcus_per_row];
+                (fit + chain.column_score(first_mcu, mcus_per_row), first_mcu)
+            })
+            .collect();
+        columns.sort_by(|(one, _), (other, _)| other.total_cmp(one));
+        columns.truncate(MAX_COLUMNS);
+        columns
+            .into_iter()
+            .map(|(_, first_mcu)| first_mcu)
+            .collect()
+    }
+
+    fn placements_in_column(
+        &self,
+        map: &PredictionMap,
+        chain: &PieceChain,
+        column: Range<usize>,
+    ) -> Vec<Placement> {
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let rows = column.clone().step_by(mcus_per_row);
+        let bands: Vec<Vec<Vec<RowBand>>> = chain
+            .pieces
+            .iter()
+            .map(|ChainedPiece { piece, offset }| {
+                let first_mcu = column.start + offset.mcus;
+                self.evidence_bands(map, &piece.window_levels, first_mcu, rows.len())
+            })
+            .collect();
+        rows.enumerate()
+            .filter_map(|(row, first_mcu)| {
+                if !self.can_begin_at(chain, first_mcu) {
+                    return None;
+                }
+                let bands = bands
+                    .iter()
+                    .map(|rows| Some(rows.get(row)?.as_slice()))
+                    .collect::<Option<Vec<_>>>()?
+                    .concat();
+                Some(Placement {
+                    first_mcu,
+                    column_score: chain.column_score(first_mcu, mcus_per_row),
+                    bands,
+                })
+            })
+            .collect()
+    }
+
+    fn can_begin_at(&self, chain: &PieceChain, first_mcu: usize) -> bool {
+        let ChainedPiece { piece, offset } = chain.longest();
+        piece.can_begin_at(self.photograph.header(), first_mcu + offset.mcus)
+    }
+
+    fn evidence_bands(
+        &self,
+        map: &PredictionMap,
+        levels: &[Level],
+        first_mcu: usize,
+        rows: usize,
+    ) -> Vec<Vec<RowBand>> {
+        const BAND_ROWS: usize = 8;
+
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let windows_per_band = (BAND_ROWS * mcus_per_row / WINDOW_MCUS).max(1);
+        let band_count = (levels.len() / windows_per_band).max(1);
+        let mut bands_by_row: Vec<Vec<RowBand>> = vec![Vec::new(); rows];
+        for band in 0..band_count {
+            let first_window = band * windows_per_band;
+            let end = if band + 1 == band_count {
+                levels.len()
+            } else {
+                first_window + windows_per_band
+            };
+            let levels = &levels[first_window..end];
+            let first_mcu = first_mcu + first_window * WINDOW_MCUS;
+            let fits: Vec<Option<f32>> = (0..rows + 2 * MAX_ROW_SHIFT)
+                .map(|row| {
+                    let lowest = first_mcu + row * mcus_per_row;
+                    let first_mcu = lowest.checked_sub(MAX_ROW_SHIFT * mcus_per_row)?;
+                    Some(map.fit(levels, WINDOW_MCUS, first_mcu)?.0)
+                })
+                .collect();
+            let (first, last) = (
+                fits.iter().position(Option::is_some),
+                fits.iter().rposition(Option::is_some),
+            );
+            let Some((first, last)) = first.zip(last) else {
+                return Vec::new();
+            };
+            let middle = first_mcu + levels.len() * WINDOW_MCUS / 2;
+            for (row, bands) in bands_by_row.iter_mut().enumerate() {
+                let fit_at =
+                    |shift: usize| fits[(row + shift).clamp(first, last)].unwrap_or_default();
+                bands.push(RowBand {
+                    vertical_position: self.vertical_position(middle + row * mcus_per_row),
+                    evidence_by_shift: array::from_fn(fit_at),
+                });
+            }
+        }
+        bands_by_row
+    }
+
+    fn vertical_position(&self, mcu_index: usize) -> f32 {
+        to_f32(mcu_index) / to_f32(self.photograph.mcu_count())
+    }
+
+    fn most_likely_layout(
+        &self,
+        map: &PredictionMap,
+        chains: &[ChainPlacements<'_>],
+    ) -> Vec<Option<(usize, ThumbnailAlignment)>> {
+        let known: Vec<RowBand> = self
+            .known
+            .iter()
+            .flat_map(|(first_mcu, levels)| self.evidence_bands(map, levels, *first_mcu, 1))
+            .flatten()
+            .collect();
+        let mut layouts: Vec<Layout> = ThumbnailAlignment::all()
+            .map(|alignment| self.lay_out(alignment, &known, chains))
+            .collect();
+        layouts.sort_by(|one, other| other.evidence.total_cmp(&one.evidence));
+        let highest = layouts.first().map_or(0.0, |layout| layout.evidence);
+        let likelihoods: Vec<f32> = layouts
+            .iter()
+            .map(|layout| (layout.evidence - highest).exp())
+            .collect();
+        let half = likelihoods.iter().sum::<f32>() / 2.0;
+        (0..chains.len())
+            .map(|chain| {
+                let mut places: BTreeMap<usize, (f32, ThumbnailAlignment)> = BTreeMap::new();
+                for (likelihood, layout) in likelihoods.iter().zip(&layouts) {
+                    if let Some(first_mcu) = layout.first_mcus[chain] {
+                        let place = places.entry(first_mcu).or_insert((0.0, layout.alignment));
+                        place.0 += likelihood;
+                    }
+                }
+                places
+                    .into_iter()
+                    .find(|(_, (likelihood, _))| *likelihood > half)
+                    .map(|(first_mcu, (_, alignment))| (first_mcu, alignment))
+            })
+            .collect()
+    }
+
+    fn lay_out(
+        &self,
+        alignment: ThumbnailAlignment,
+        known: &[RowBand],
+        chains: &[ChainPlacements<'_>],
+    ) -> Layout {
+        let rows = self.photograph.mcu_count() / self.photograph.mcus_per_row();
+        let mut evidence =
+            alignment.log_prior(rows) + alignment.evidence(known) / PICTURE_EVIDENCE_DIVISOR;
+        let mut gap = SkippingGap::behind(self.gap);
+        let mut first_mcus = Vec::with_capacity(chains.len());
+        for ChainPlacements { chain, all, .. } in chains {
+            let first = &chain.first().piece.data;
+            let best = all
+                .iter()
+                .filter(|placement| placement.first_mcu > gap.start.mcu_index)
+                .map(|placement| {
+                    let shown = alignment.evidence(&placement.bands) + placement.column_score;
+                    let by_bytes = gap.log_likelihood(placement.first_mcu, first);
+                    let evidence = shown / PICTURE_EVIDENCE_DIVISOR + by_bytes;
+                    (evidence, placement.first_mcu)
+                })
+                .max_by(|(one, _), (other, _)| one.total_cmp(other))
+                .filter(|(evidence, _)| *evidence > -UNPLACED_PENALTY);
+            if let Some((shown, first_mcu)) = best {
+                evidence += shown;
+                gap = SkippingGap::behind(chain.gap_behind(first_mcu));
+            } else {
+                evidence -= UNPLACED_PENALTY;
+                gap.skipped_bytes += chain.last().piece.data.end - first.start();
+                gap.skipped_mcus += chain.end().mcus;
+            }
+            first_mcus.push(best.map(|(_, first_mcu)| first_mcu));
+        }
+        if let Some(end) = self.end {
+            evidence += gap.log_likelihood(end.first_mcu, &end.data);
+        }
+        Layout {
+            evidence,
+            alignment,
+            first_mcus,
+        }
+    }
+
+    fn offset_by_thumbnail(
+        &self,
+        map: &PredictionMap,
+        alignment: ThumbnailAlignment,
+        chain: &PieceChain,
+        first_mcu: usize,
+    ) -> Option<PictureOffset> {
+        let mcus_per_row = self.photograph.mcus_per_row();
+        let ChainedPiece { piece, offset } = chain.longest();
+        let mcus = first_mcu + offset.mcus;
+        let middle = self.vertical_position(mcus + piece.data.mcus.len() / 2);
+        let row = alignment.row_shift_at(middle) + to_f32(MAX_ROW_SHIFT);
+        let lowest = mcus + floor_to_usize(row.round()) * mcus_per_row;
+        let shift_at = |at: usize| Some(map.fit(&piece.window_levels, WINDOW_MCUS, at)?.1);
+        let shown_at = lowest.checked_sub(MAX_ROW_SHIFT * mcus_per_row);
+        let level_shift = shown_at.and_then(shift_at).or_else(|| shift_at(mcus))?;
+        Some(PictureOffset { mcus, level_shift } - *offset)
+    }
+}
+
+struct SkippingGap {
+    start: GapStart,
+    skipped_bytes: u64,
+    skipped_mcus: usize,
+}
+
+impl SkippingGap {
+    fn behind(start: GapStart) -> Self {
+        Self {
+            start,
+            skipped_bytes: 0,
+            skipped_mcus: 0,
+        }
+    }
+
+    fn log_likelihood(&self, first_mcu: usize, behind: &PieceData) -> f32 {
+        let end = behind.start();
+        let rate = behind.bytes_per_mcu_at_start;
+        let missing = first_mcu - self.start.mcu_index;
+        let all = self.start.log_likelihood(end, missing, rate);
+        if self.skipped_mcus == 0 {
+            return all;
+        }
+        let others = missing
+            .checked_sub(self.skipped_mcus)
+            .filter(|others| *others > 0);
+        let around = others.map_or(0.0, |others| {
+            let end = end.saturating_sub(self.skipped_bytes);
+            let surer = to_f32(missing) / to_f32(others);
+            self.start.log_likelihood(end, others, rate).exp() * surer
+        });
+        all.exp().midpoint(around).ln()
+    }
+}
+
+impl Placement {
+    fn unshifted_evidence(&self) -> f32 {
+        self.column_score + self.evidence_at(MAX_ROW_SHIFT)
+    }
+
+    fn best_evidence(&self) -> f32 {
+        let highest = (0..ROW_SHIFTS)
+            .map(|shift| self.evidence_at(shift))
+            .fold(f32::MIN, f32::max);
+        self.column_score + highest
+    }
+
+    fn evidence_at(&self, shift: usize) -> f32 {
+        self.bands
+            .iter()
+            .map(|band| band.evidence_by_shift[shift])
+            .sum()
+    }
+}
+
+impl ThumbnailAlignment {
+    fn all() -> impl Iterator<Item = Self> {
+        const STEPS_PER_ROW: usize = 4;
+
+        let max_shift = MAX_ROW_SHIFT - 1;
+        let shifts = move || {
+            let steps = 0..=2 * max_shift * STEPS_PER_ROW;
+            steps.map(move |step| to_f32(step) / to_f32(STEPS_PER_ROW) - to_f32(max_shift))
+        };
+        shifts().flat_map(move |top| shifts().map(move |bottom| Self { top, bottom }))
+    }
+
+    fn log_prior(self, rows: usize) -> f32 {
+        const THUMBNAIL_HEIGHT: f32 = 120.0;
+        const MIDDLE_DEVIATION: f32 = 0.3;
+        const STRETCH_DEVIATION: f32 = 0.3;
+
+        let pixel = to_f32(rows) / THUMBNAIL_HEIGHT;
+        let middle = self.row_shift_at(0.5) / (MIDDLE_DEVIATION * pixel);
+        let stretch = (self.bottom - self.top) / (STRETCH_DEVIATION * pixel);
+        -0.5 * middle * middle - (1.0 + stretch * stretch).ln()
+    }
+
+    fn row_shift_at(self, vertical_position: f32) -> f32 {
+        self.top + (self.bottom - self.top) * vertical_position
+    }
+
+    fn evidence(self, bands: &[RowBand]) -> f32 {
+        bands
+            .iter()
+            .map(|band| {
+                let row = self.row_shift_at(band.vertical_position) + to_f32(MAX_ROW_SHIFT);
+                let nearest = floor_to_usize(row.round()).clamp(1, ROW_SHIFTS - 2);
+                let off = row - to_f32(nearest);
+                let here = band.evidence_by_shift[nearest];
+                let above = band.evidence_by_shift[nearest - 1] - here;
+                let below = band.evidence_by_shift[nearest + 1] - here;
+                here + 0.5 * off * (below - above) + 0.5 * off * off * (above + below)
+            })
+            .sum()
+    }
 }
