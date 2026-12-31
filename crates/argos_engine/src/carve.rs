@@ -77,8 +77,11 @@ impl Detector {
             .filter(|&at| starts_with_jpeg(&window[at..]))
             .map(|at| candidate(at, Format::Jpeg));
         out.extend(jpeg_hits);
-        let png_hits = self.png_header.find_iter(window);
-        out.extend(png_hits.map(|at| candidate(at, Format::Png)));
+        let png_hits = self
+            .png_header
+            .find_iter(window)
+            .map(|at| candidate(at, Format::Png));
+        out.extend(png_hits);
         out[known..].sort_unstable();
         let had_room = out.len() <= cap;
         out.truncate(cap);
