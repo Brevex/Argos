@@ -330,17 +330,11 @@ impl NtfsVolume {
         (cluster, self.clusters_for(bytes.len() as u64))
     }
 
-    #[must_use]
-    pub fn store_content(&mut self, record: NtfsRecord, file: &FilePlan) -> NtfsRecord {
+    pub fn add_file(&mut self, record: NtfsRecord, file: &FilePlan) -> u64 {
         let cluster_bytes = self.layout.cluster;
         let write = |(at, piece)| self.write((at / cluster_bytes) as u64, piece);
         let runs: Vec<_> = file.pieces().map(write).collect();
-        record.stream("", &runs, file.content.len() as u64)
-    }
-
-    pub fn add_file(&mut self, record: NtfsRecord, file: &FilePlan) -> u64 {
-        let record = self.store_content(record, file);
-        self.add(record)
+        self.add(record.stream("", &runs, file.content.len() as u64))
     }
 
     #[must_use]
