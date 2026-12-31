@@ -800,6 +800,14 @@ mod tests {
     }
 
     const WRITTEN: Duration = Duration::from_secs(1_215_876_800);
+    const TAKEN: &str = "2008:07:12 12:33:15";
+
+    fn modified(since_epoch: Duration) -> Timestamps {
+        Timestamps {
+            modified: Some(UNIX_EPOCH + since_epoch),
+            ..Timestamps::default()
+        }
+    }
 
     fn file(name: &str, size: u64) -> KnownFile {
         KnownFile {
@@ -814,12 +822,8 @@ mod tests {
     }
 
     fn written(name: &str, size: u64) -> KnownFile {
-        let modified = Some(UNIX_EPOCH + WRITTEN);
         KnownFile {
-            timestamps: Timestamps {
-                modified,
-                ..Timestamps::default()
-            },
+            timestamps: modified(WRITTEN),
             ..file(name, size)
         }
     }
@@ -838,8 +842,8 @@ mod tests {
     }
 
     fn lost(inventory: Inventory) -> Vec<String> {
-        let lost = inventory.into_lost_files().into_iter();
-        lost.map(|file| file.name).collect()
+        let files = inventory.into_lost_files().into_iter();
+        files.map(|file| file.name).collect()
     }
 
     #[test]
@@ -881,56 +885,29 @@ mod tests {
 
     #[test]
     fn only_a_whole_image_without_a_name_is_probably_a_file() {
-        let text = "2008:07:12 12:33:15";
-        let changed = Capture {
-            modified: Some(text.to_owned()),
-            ..Capture::default()
-        };
-        let modified = Some(UNIX_EPOCH + WRITTEN);
         let with = |change: fn(&mut Finding)| {
             let mut finding = image();
             change(&mut finding);
             finding
         };
+        let named = with(|finding| finding.name = Some("other.jpg".into()));
+        let part = with(|finding| finding.confidence = Confidence::PartialOrThumbnail);
+        let png = with(|finding| finding.format = Format::Png);
+        let dated = with(|finding| finding.timestamps = modified(WRITTEN));
+        let changed = Capture {
+            modified: Some(TAKEN.to_owned()),
+            ..Capture::default()
+        };
+        let undated = Capture::default;
         for (case, finding, capture, name, is_its) in [
-            ("taken", image(), taken(text), "beach.jpg", true),
+            ("taken", image(), taken(TAKEN), "beach.jpg", true),
             ("changed then", image(), changed, "beach.jpg", true),
-            ("undated", image(), Capture::default(), "beach.jpg", false),
-            ("a film", image(), taken(text), "beach.mov", false),
-            (
-                "named",
-                with(|finding| finding.name = Some("other.jpg".into())),
-                taken(text),
-                "beach.jpg",
-                false,
-            ),
-            (
-                "a part",
-                with(|finding| finding.confidence = Confidence::PartialOrThumbnail),
-                taken(text),
-                "beach.jpg",
-                false,
-            ),
-            (
-                "of another format",
-                with(|finding| finding.format = Format::Png),
-                taken(text),
-                "beach.jpg",
-                false,
-            ),
-            (
-                "with times of its own",
-                Finding {
-                    timestamps: Timestamps {
-                        modified,
-                        ..Timestamps::default()
-                    },
-                    ..image()
-                },
-                Capture::default(),
-                "beach.jpg",
-                true,
-            ),
+            ("undated", image(), undated(), "beach.jpg", false),
+            ("a film", image(), taken(TAKEN), "beach.mov", false),
+            ("named", named, taken(TAKEN), "beach.jpg", false),
+            ("a part", part, taken(TAKEN), "beach.jpg", false),
+            ("another format", png, taken(TAKEN), "beach.jpg", false),
+            ("dated by itself", dated, undated(), "beach.jpg", true),
         ] {
             let mut inventory = Inventory::default();
             inventory.note(&written(name, 900));
@@ -956,8 +933,7 @@ mod tests {
         ] {
             let mut inventory = Inventory::default();
             inventory.note(&written("beach.jpg", 900));
-            let parts = [(4_096, 300), end];
-            let extents = parts.map(|(at, len)| ByteRange::new(ByteOffset::new(at), len));
+            let extents = [(4_096, 300), end].map(|(at, len): (u64, u64)| (at..at + len).into());
             let rest = ResumePoint {
                 extent: 1,
                 mcu_index: 70,
@@ -965,17 +941,15 @@ mod tests {
                 dc_values: [0; 4],
             };
             let finding = Finding {
+                stage: Stage::Reassembly,
+                confidence: Confidence::Rebuilt,
+                extents: Box::new(extents),
                 declared_size,
                 resume_points: Box::new([rest]),
-                ..Finding::new(
-                    Format::Jpeg,
-                    Stage::Reassembly,
-                    Confidence::Rebuilt,
-                    extents,
-                )
+                ..image()
             };
 
-            let file = inventory.find_probable_file(&finding, &taken("2008:07:12 12:33:15"));
+            let file = inventory.find_probable_file(&finding, &taken(TAKEN));
 
             assert_eq!(file.is_some(), is_its, "{case}");
         }
@@ -995,16 +969,14 @@ mod tests {
             });
         }
         inventory.note(&KnownFile {
-            timestamps: Timestamps {
-                modified: Some(UNIX_EPOCH + 2 * WRITTEN),
-                ..Timestamps::default()
-            },
+            timestamps: modified(2 * WRITTEN),
             ..file("another.jpg", 900)
         });
 
         for _ in 0..2 {
-            let file = inventory.find_probable_file(&image(), &taken("2008:07:12 12:33:15"));
-            let file = file.expect("one of them");
+            let file = inventory
+                .find_probable_file(&image(), &taken(TAKEN))
+                .expect("one of them");
             assert_eq!(file.name, "beach.jpg");
             assert_eq!(file.folder.as_deref(), Some("/Photos/2008"));
         }
@@ -1052,8 +1024,8 @@ mod tests {
                 ..file(name, 1)
             });
         }
-        let lost = inventory.into_lost_files();
-        let lost: Vec<_> = lost
+        let files = inventory.into_lost_files();
+        let listed: Vec<_> = files
             .iter()
             .map(|file| (file.folder.as_deref(), &*file.name))
             .collect();
@@ -1062,6 +1034,6 @@ mod tests {
             (Some("trip"), "c.jpg"),
             (None, "a.jpg"),
         ];
-        assert_eq!(lost, expected);
+        assert_eq!(listed, expected);
     }
 }
