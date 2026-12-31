@@ -176,8 +176,9 @@ Three things that a terminal can ask for are not offered. The scan of a range
 could be taken for that of the whole disk, a new search starts from the folder of
 an earlier scan, and the map of an image is found beside it.
 
-No message carries recovered bytes: pictures and previews are files in the
-folder of the scan. Numbers are exact up to 2^53, which takes a disk of nine
+No message carries recovered bytes or the record of a picture: these are files in
+the folder of the scan. The account at its end counts what was written apart from
+what was only recorded. Numbers are exact up to 2^53, which takes a disk of nine
 petabytes, and the manifest has them exactly in any case.
 
 ## What the window does by itself
@@ -459,7 +460,7 @@ session: they are places on the medium, and files that are not there.
 
 | Rule | Held by |
 | --- | --- |
-| Nothing writes to the medium | `Source` has no way to write. `mod read_only` in `argos_device/tests/device.rs` refuses any other way to open one, and `jobs.rs` refuses a destination on the disk being read |
+| Nothing writes to the medium | `Source` has no way to write. `mod read_only` in `argos_device/tests/device.rs` reads the code of the crate and refuses every spelling that asks a system for write access, though not a flag that is computed. `jobs.rs` refuses a destination on the disk being read |
 | `unsafe` is in `argos_device` alone | `forbid(unsafe_code)` in the other four, and Miri over that one |
 | Damaged or hostile data never breaks a scan | `argos_engine/tests/hostile.rs` damages the input of every reader |
 | A damaged field, or a sector that does not read, costs only the structure it is in | the reads in `argos_engine/src/fs.rs` return `Option`, and the same tests |
@@ -497,6 +498,19 @@ field and not the checksum. A reader may refuse and may find less. It may not pa
 go over its input more than eight times, take 20 seconds, hold 128 MiB, or report
 what its input cannot hold. The damage is the same on every run. `ARGOS_HOSTILE_ROUNDS`
 multiplies it, and CI does a hundred rounds.
+
+The volumes of `argos_engine/src/fixture/` follow the same descriptions as the
+readers, so they cannot tell what both have wrong. `argos/tests/real_volumes.rs`
+formats an ordinary file with the programs of Linux, mounts it, uses it as a person
+does, and scans it. Only an administrator can mount, so this runs when it is asked
+for. It needs `btrfs-progs`, `dosfstools`, `exfatprogs` and `ntfs-3g`, and has no
+APFS, which Linux writes only with a driver from elsewhere:
+
+```bash
+cargo test --config "target.'cfg(unix)'.runner='sudo'" -p argos --test real_volumes -- --ignored
+# the one about a format by Windows mounts nothing, so it needs no administrator
+cargo test -p argos --test real_volumes -- --ignored windows
+```
 
 How much comes back is printed by
 `cargo test -p argos_engine --test recovery_rate -- --nocapture`, for photographs in
