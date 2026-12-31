@@ -1321,22 +1321,22 @@ mod tests {
 
     use super::{
         Assembly, FirstPiece, MAX_READ_THROUGH_BYTES, MAX_WINDOW_BYTES, PhotographCandidate,
-        REGION_BYTES, Rebuilt, ResumePoint, allocation_grid, locate_leftovers, partial_findings,
-        plan_read_windows, plan_regions, sort_by_most_gain, unclaimed_prefix,
+        REGION_BYTES, Rebuilt, RegionPlan, ResumePoint, allocation_grid, locate_leftovers,
+        partial_findings, plan_read_windows, plan_regions, sort_by_most_gain, unclaimed_prefix,
     };
     use crate::carve::png::MAX_GAP_BYTES;
     use crate::carve::rebuild::Part;
     use crate::carve::{BLOCK_BYTES, BlockMap, BrokenImage, ClusterGrid};
-    use crate::finding::{ByteOffset, ByteRange, Confidence, Finding, Format, Spans, Stage};
+    use crate::finding::{ByteOffset, ByteRange, Confidence, Format, Spans, Stage};
     use crate::fs::{FsKind, Origin, Volume};
 
-    fn volume(first: u64, unit: u64, behind: u64) -> Volume {
+    fn volume(first_sector: u64, allocation_bytes: u64, allocation_offset: u64) -> Volume {
         Volume {
             kind: FsKind::Fat32,
             origin: Origin::Residual,
-            range: ByteRange::new(ByteOffset::new(first * 512), 64 << 20),
-            allocation_bytes: unit,
-            allocation_offset: behind,
+            range: ByteRange::new(ByteOffset::new(first_sector * 512), 64 << 20),
+            allocation_bytes,
+            allocation_offset,
             formatted: None,
         }
     }
@@ -1362,9 +1362,9 @@ mod tests {
             (&[volume(0, 32 * KIB, 0), new], 64 * KIB, 4 * KIB, 0),
             (&[volume(0, KIB, 0)], 3 * KIB, KIB, 0),
         ];
-        for (volumes, header, unit, origin) in cases {
+        for (volumes, header, cluster_bytes, origin) in cases {
             let grid = allocation_grid(volumes, ByteOffset::new(header));
-            let expected = NonZero::new(unit).map(|unit| ClusterGrid::new(unit, origin));
+            let expected = NonZero::new(cluster_bytes).map(|bytes| ClusterGrid::new(bytes, origin));
             assert_eq!(Some(grid), expected, "{header} in {volumes:?}");
         }
 
@@ -1390,15 +1390,23 @@ mod tests {
         }
     }
 
+    const MEDIUM_BYTES: u64 = 1 << 40;
+
+    fn broken_every(spacing: u64, count: u64, first: u64) -> Vec<BrokenImage> {
+        (0..count)
+            .map(|index| broken_at(first + index * spacing))
+            .collect()
+    }
+
+    fn bytes_read(plans: &[RegionPlan]) -> u64 {
+        plans.iter().map(|plan| plan.range.len).sum()
+    }
+
     #[test]
     fn clustered_headers_are_read_once_instead_of_once_each() {
-        let medium = 1 << 40;
-        let base = 100 * 1024 * 1024;
-        let broken: Vec<_> = (0..203)
-            .map(|index| broken_at(base + index * 40 * 1024))
-            .collect();
+        let broken = broken_every(40 * 1024, 203, 100 * 1024 * 1024);
 
-        let plans = plan_regions(&broken, medium);
+        let plans = plan_regions(&broken, MEDIUM_BYTES);
 
         assert_eq!(
             plans.len(),
@@ -1406,7 +1414,7 @@ mod tests {
             "one cluster is one sequential read: {plans:?}"
         );
         assert_eq!(plans[0].images, 0..203, "and it serves every header");
-        let read: u64 = plans.iter().map(|plan| plan.range.len).sum();
+        let read = bytes_read(&plans);
         let separate = broken.len() as u64 * 2 * MAX_GAP_BYTES;
         assert!(
             read * 50 < separate,
@@ -1416,12 +1424,9 @@ mod tests {
 
     #[test]
     fn every_header_gets_its_whole_reach_either_side() {
-        let medium = 1 << 40;
-        let broken: Vec<_> = (0..40)
-            .map(|index| broken_at(1_000_000_000 + index * 7 * 1024 * 1024))
-            .collect();
+        let broken = broken_every(7 * 1024 * 1024, 40, 1_000_000_000);
 
-        for plan in plan_regions(&broken, medium) {
+        for plan in plan_regions(&broken, MEDIUM_BYTES) {
             let (from, to) = (plan.range.start.get(), plan.range.end_saturating().get());
             for header in &broken[plan.images.clone()] {
                 let at = header.start.get();
@@ -1430,7 +1435,7 @@ mod tests {
                     "a header cannot search behind the region it was put in"
                 );
                 assert!(
-                    at.saturating_add(MAX_GAP_BYTES).min(medium) <= to,
+                    at.saturating_add(MAX_GAP_BYTES).min(MEDIUM_BYTES) <= to,
                     "a header cannot search ahead of the region it was put in"
                 );
             }
@@ -1439,24 +1444,15 @@ mod tests {
 
     #[test]
     fn a_region_holds_the_first_fragment_of_every_header_it_takes() {
-        let medium = 1 << 40;
-        let base = 2_000_000_000;
-        let broken: Vec<_> = (0..60)
-            .map(|index| BrokenImage {
-                start: ByteOffset::new(base + index * 2 * 1024 * 1024),
-                break_at: ByteOffset::new(
-                    base + index * 2 * 1024 * 1024
-                        + if index % 7 == 0 { 90 } else { 3 } * 1024 * 1024,
-                ),
-                format: Format::Jpeg,
-                declared_size: Some((1600, 1200)),
-                decoded_mcus: 100,
-                required_mcus: 300,
-                decoded_end: ByteOffset::new(base + index * 2 * 1024 * 1024),
-            })
-            .collect();
+        const MIB: u64 = 1024 * 1024;
+        let mut broken = broken_every(2 * MIB, 60, 2_000_000_000);
+        for (index, image) in broken.iter_mut().enumerate() {
+            let first_fragment_bytes = if index % 7 == 0 { 90 * MIB } else { 3 * MIB };
+            image.break_at = ByteOffset::new(image.start.get() + first_fragment_bytes);
+            image.decoded_end = image.start;
+        }
 
-        for plan in plan_regions(&broken, medium) {
+        for plan in plan_regions(&broken, MEDIUM_BYTES) {
             let to = plan.range.end_saturating().get();
             for candidate in &broken[plan.images.clone()] {
                 assert!(
@@ -1470,9 +1466,8 @@ mod tests {
 
     #[test]
     fn headers_further_apart_than_a_region_stay_separate() {
-        let medium = 1 << 40;
         let far = 8 * REGION_BYTES;
-        let plans = plan_regions(&[broken_at(far), broken_at(far * 4)], medium);
+        let plans = plan_regions(&[broken_at(far), broken_at(far * 4)], MEDIUM_BYTES);
         assert_eq!(plans.len(), 2, "{plans:?}");
         assert!(
             plans[0].range.end_saturating().get() <= plans[1].range.start.get(),
@@ -1482,18 +1477,12 @@ mod tests {
 
     #[test]
     fn the_medium_is_read_at_most_twice_over() {
-        let medium = 1 << 40;
-        let broken: Vec<_> = (0..500)
-            .map(|index| broken_at(1_000_000 + index * 3 * 1024 * 1024))
-            .collect();
+        let broken = broken_every(3 * 1024 * 1024, 500, 1_000_000);
 
-        let plans = plan_regions(&broken, medium);
-        let read: u64 = plans.iter().map(|plan| plan.range.len).sum();
-        let spanned = plans
-            .last()
-            .map(|last| last.range.end_saturating().get())
-            .unwrap_or_default()
-            - plans[0].range.start.get();
+        let plans = plan_regions(&broken, MEDIUM_BYTES);
+        let read = bytes_read(&plans);
+        let end = plans[plans.len() - 1].range.end_saturating();
+        let spanned = end.get() - plans[0].range.start.get();
 
         assert!(
             read <= spanned * 2,
@@ -1520,16 +1509,14 @@ mod tests {
 
     #[test]
     fn every_header_belongs_to_exactly_one_region() {
-        let medium = 1 << 40;
-        let broken: Vec<_> = (0..137)
-            .map(|index| broken_at(500_000 + index * 11 * 1024 * 1024))
-            .collect();
+        let broken = broken_every(11 * 1024 * 1024, 137, 500_000);
 
-        let plans = plan_regions(&broken, medium);
-        let covered: Vec<usize> = plans.iter().flat_map(|plan| plan.images.clone()).collect();
-        assert_eq!(
-            covered,
-            (0..broken.len()).collect::<Vec<_>>(),
+        let plans = plan_regions(&broken, MEDIUM_BYTES);
+        assert!(
+            plans
+                .into_iter()
+                .flat_map(|plan| plan.images)
+                .eq(0..broken.len()),
             "every header is searched, once"
         );
     }
@@ -1537,29 +1524,29 @@ mod tests {
     const BLOCK: u64 = BLOCK_BYTES as u64;
 
     fn blocks(runs: &[Range<u64>]) -> Vec<ByteRange> {
-        let runs = runs.iter();
-        runs.map(|run| ByteRange::from(run.start * BLOCK..run.end * BLOCK))
+        runs.iter()
+            .map(|run| ByteRange::from(run.start * BLOCK..run.end * BLOCK))
             .collect()
     }
 
     #[test]
-    fn a_medium_is_read_in_stretches_that_leave_nothing_out() {
+    fn a_medium_is_read_in_windows_that_leave_nothing_out() {
         let runs = [
             0..10,
             10 + MAX_READ_THROUGH_BYTES..20 + MAX_READ_THROUGH_BYTES,
             21 + 2 * MAX_READ_THROUGH_BYTES..3 * MAX_WINDOW_BYTES,
         ];
-        let divided = plan_read_windows(runs.iter().cloned());
-        for stretch in &divided {
-            let Range { start, end } = stretch.range;
-            assert!(end - start <= MAX_WINDOW_BYTES, "{stretch:?}");
-            assert_eq!(Some(start), stretch.runs.first().map(|run| run.start));
-            assert_eq!(Some(end), stretch.runs.last().map(|run| run.end));
+        let windows = plan_read_windows(runs.iter().cloned());
+        for window in &windows {
+            let Range { start, end } = window.range;
+            assert!(end - start <= MAX_WINDOW_BYTES, "{window:?}");
+            assert_eq!(Some(start), window.runs.first().map(|run| run.start));
+            assert_eq!(Some(end), window.runs.last().map(|run| run.end));
         }
-        assert_eq!(divided[0].runs, runs[..2]);
-        let read: Spans = divided
+        assert_eq!(windows[0].runs, runs[..2]);
+        let read: Spans = windows
             .into_iter()
-            .flat_map(|stretch| stretch.runs)
+            .flat_map(|window| window.runs)
             .map(ByteRange::from)
             .collect();
         assert_eq!(read, runs.into_iter().map(ByteRange::from).collect());
@@ -1568,58 +1555,47 @@ mod tests {
 
     #[test]
     fn what_is_left_reaches_into_the_blocks_beside_it() {
-        let surface = |jpeg: &[Range<u64>], blank: &[Range<u64>]| {
-            let mut surface = BlockMap::default();
-            (surface.jpeg, surface.blank) = (blocks(jpeg), blocks(blank));
-            surface
+        let leftovers = |jpeg: &[Range<u64>], blank: &[Range<u64>], taken: &Spans| {
+            let mut map = BlockMap::default();
+            (map.jpeg, map.blank) = (blocks(jpeg), blocks(blank));
+            locate_leftovers(&map, taken)
         };
-        let nobody = Spans::default();
-        let left = |surface: &BlockMap| locate_leftovers(surface, &nobody);
-
-        assert_eq!(left(&surface(&[10..12], &[])), blocks(&[9..13]));
-        assert_eq!(
-            left(&surface(&[0..2], &[])),
-            blocks(&[0..3]),
-            "nothing is in front"
-        );
-        assert_eq!(
-            left(&surface(&[10..12, 28..30], &[])),
-            blocks(&[9..31]),
-            "a flat part"
-        );
-        assert_eq!(
-            left(&surface(&[10..12, 29..30], &[])),
-            blocks(&[9..13, 28..31])
-        );
-        assert_eq!(
-            left(&surface(&[10..12, 28..30], &[15..16])),
-            blocks(&[9..13, 27..31])
-        );
+        for (jpeg, blank, expected) in [
+            (vec![10..12], vec![], vec![9..13]),
+            (vec![0..2], vec![], vec![0..3]),
+            (vec![10..12, 28..30], vec![], vec![9..31]),
+            (vec![10..12, 29..30], vec![], vec![9..13, 28..31]),
+            (vec![10..12, 28..30], vec![15..16], vec![9..13, 27..31]),
+        ] {
+            assert_eq!(
+                leftovers(&jpeg, &blank, &Spans::default()),
+                blocks(&expected),
+                "{jpeg:?}, {blank:?}"
+            );
+        }
 
         let taken: Spans = [ByteRange::from(11 * BLOCK..12 * BLOCK + 100)]
             .into_iter()
             .collect();
-        let mostly = surface(&[10..13], &[]);
-        assert_eq!(locate_leftovers(&mostly, &taken), blocks(&[9..11]));
+        assert_eq!(leftovers(&[10..13], &[], &taken), blocks(&[9..11]));
     }
 
-    fn left(pieces: &[Range<u64>], units: u32, weakest: f32) -> PhotographCandidate {
+    fn candidate(pieces: &[Range<u64>], mcus: u32, certainty: f32) -> PhotographCandidate {
         let extents = blocks(pieces);
-        let header = extents[0].start;
         PhotographCandidate {
-            start: header,
+            start: extents[0].start,
             mcu_count: 1000,
             first_piece: FirstPiece {
                 range: extents[0],
                 header_len: 100,
-                mcus: units,
+                mcus,
                 matches_thumbnail: true,
             },
             assembly: Assembly {
                 extents,
-                mcus: units,
+                mcus,
                 is_whole: false,
-                certainty: weakest,
+                certainty,
                 possible_continuations: Some([80, 90].map(|block| ByteOffset::new(block * BLOCK))),
             },
             rebuilt: None,
@@ -1630,43 +1606,41 @@ mod tests {
 
     #[test]
     fn those_with_most_to_gain_are_searched_for_first() {
-        let mut wanted = [(300, 0), (500, 10), (1000, 20), (500, 30)]
-            .map(|(units, start)| left(&[start..start + 4], units, f32::MAX));
-        wanted[2].contiguous = Some(wanted[2].assembly.extents[0]);
+        let mut candidates = [(300, 0), (500, 10), (1000, 20), (500, 30)]
+            .map(|(mcus, start)| candidate(&[start..start + 4], mcus, f32::MAX));
+        candidates[2].contiguous = Some(candidates[2].assembly.extents[0]);
         let mut order = [0, 1, 2, 3];
-        sort_by_most_gain(&mut order, &wanted, |which| *which);
+        sort_by_most_gain(&mut order, &candidates, |index| *index);
         assert_eq!(order, [1, 3, 0, 2]);
     }
 
     #[test]
-    fn a_photograph_is_looked_at_again_when_what_it_went_by_has_an_owner() {
-        let mut photograph = left(&[10..14, 40..44], 500, 31.0);
+    fn a_photograph_is_searched_for_again_when_bytes_it_relied_on_are_claimed() {
+        let mut photograph = candidate(&[10..14, 40..44], 500, 31.0);
         let is_open = |photograph: &PhotographCandidate, new: Range<u64>| {
             photograph.is_open_after(&blocks(&[new]).into_iter().collect())
         };
         assert!(is_open(&photograph, 43..50));
         assert!(is_open(&photograph, 80..81), "one of the two places");
         assert!(is_open(&photograph, 85..95), "the other");
-        assert!(!is_open(&photograph, 14..40), "nothing that it went by");
+        assert!(!is_open(&photograph, 14..40), "none of its bytes");
         assert!(!is_open(&photograph, 81..90));
         photograph.is_settled = true;
         assert!(!is_open(&photograph, 43..50));
     }
 
     #[test]
-    fn a_part_has_no_byte_of_one_that_is_surer() {
-        let doubtful = left(&[10..14, 40..44], 500, 31.0);
-        let sure = left(&[20..24, 40..46], 600, 90.0);
+    fn a_part_has_no_byte_of_a_more_certain_one() {
+        let doubtful = candidate(&[10..14, 40..44], 500, 31.0);
+        let sure = candidate(&[20..24, 40..46], 600, 90.0);
         let taken = &mut Spans::default();
-        let parts = partial_findings(Vec::from([doubtful, sure]), taken);
-        let of = |part: &Finding| {
-            (
-                part.extents.to_vec(),
-                part.stage,
-                part.possible_continuations.is_some(),
-            )
-        };
-        let parts: Vec<_> = parts.iter().map(of).collect();
+        let parts: Vec<_> = partial_findings(vec![doubtful, sure], taken)
+            .into_iter()
+            .map(|part| {
+                let can_go_on = part.possible_continuations.is_some();
+                (part.extents.into_vec(), part.stage, can_go_on)
+            })
+            .collect();
         assert_eq!(
             parts,
             [
@@ -1682,9 +1656,9 @@ mod tests {
 
     #[test]
     fn a_part_that_shows_next_to_nothing_is_none() {
-        let count = |units, taken: &[Range<u64>]| {
+        let count = |mcus, taken: &[Range<u64>]| {
             let taken = &mut blocks(taken).into_iter().collect();
-            partial_findings(Vec::from([left(&[10..20], units, f32::MAX)]), taken).len()
+            partial_findings(vec![candidate(&[10..20], mcus, f32::MAX)], taken).len()
         };
         assert_eq!(count(50, &[]), 1);
         assert_eq!(count(49, &[]), 0);
@@ -1693,17 +1667,17 @@ mod tests {
     }
 
     #[test]
-    fn what_was_found_by_a_beginning_goes_with_it() {
-        let parts = |units, taken: &[Range<u64>]| {
-            let part = |run: Range<u64>, unit, units| Part {
+    fn the_parts_found_for_a_first_piece_are_added_to_it() {
+        let parts = |mcus, taken: &[Range<u64>]| {
+            let part = |run: Range<u64>, mcu_index, mcus| Part {
                 range: blocks(&[run])[0],
                 resume_point: ResumePoint {
                     extent: 0,
-                    mcu_index: unit,
+                    mcu_index,
                     skipped_bits: 3,
                     dc_values: [7, 0, 0, 0],
                 },
-                mcus: units,
+                mcus,
             };
             let rebuilt = Rebuilt {
                 first_piece_len: 6 * BLOCK,
@@ -1712,21 +1686,21 @@ mod tests {
             };
             let photograph = PhotographCandidate {
                 rebuilt: Some(rebuilt),
-                ..left(&[10..14, 20..24], units, 31.0)
+                ..candidate(&[10..14, 20..24], mcus, 31.0)
             };
-            partial_findings(
-                Vec::from([photograph]),
-                &mut blocks(taken).into_iter().collect(),
-            )
+            partial_findings(vec![photograph], &mut blocks(taken).into_iter().collect())
         };
         let [part] = &*parts(20, &[]) else {
-            panic!("50 units of 1,000 are enough");
+            panic!("50 MCUs of 1,000 are enough");
         };
         assert_eq!(*part.extents, blocks(&[10..14, 20..22, 40..44, 60..70]));
         assert_eq!(part.confidence, Confidence::Rebuilt);
-        let rests = part.resume_points.iter();
-        let rests = rests.map(|rest| (rest.extent, rest.mcu_index, rest.skipped_bits));
-        assert_eq!(rests.collect::<Vec<_>>(), [(2, 600, 3), (3, 980, 3)]);
+        let resume_points: Vec<_> = part
+            .resume_points
+            .iter()
+            .map(|point| (point.extent, point.mcu_index, point.skipped_bits))
+            .collect();
+        assert_eq!(resume_points, [(2, 600, 3), (3, 980, 3)]);
         assert_eq!(parts(19, &[]), []);
 
         let [part] = &*parts(500, &[22..30]) else {
@@ -1738,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_ends_where_somebody_else_has_the_next_byte() {
+    fn a_part_ends_where_another_file_has_the_next_byte() {
         let pieces = blocks(&[10..12, 20..24]);
         let taken = |run: Range<u64>| -> Spans { blocks(&[run]).into_iter().collect() };
         assert_eq!(unclaimed_prefix(&pieces, 100, &Spans::default()), pieces);
