@@ -6,12 +6,12 @@ use argos_engine::fixture::images::{
     Disk, Noise, SampleKind, icon_png, photo_jpeg, photo_jpeg_with_quality, png_from_scanlines,
     sample, update_png_checksums,
 };
-use argos_engine::fixture::{Collected, Collector};
+use argos_engine::fixture::{self, Collected};
 use argos_engine::triage::{
     Decision, Evidence, NEAR_DUPLICATE_DISTANCE, RULES_VERSION, Standing, TriageLabel, TriageScore,
     decide, hamming, perceptual_hash, standing,
 };
-use argos_engine::{Discard, MIN_CHUNK_BYTES, Medium, ScanConfig, ScanReport, ScanSession};
+use argos_engine::{MIN_CHUNK_BYTES, ScanConfig, ScanReport};
 
 const CHUNK: usize = MIN_CHUNK_BYTES;
 
@@ -40,13 +40,7 @@ fn scan(disk: &[u8], triage: bool, min_long_side: u32) -> (Vec<Collected>, ScanR
         .min_long_side(min_long_side)
         .build()
         .expect("a valid configuration");
-    let views = vec![Cursor::new(disk.to_vec()); 2];
-    let medium = Medium::new(views, disk.len() as u64).expect("a medium");
-    let mut sink = Collector::new();
-    let report = ScanSession::new(config)
-        .start(medium, &mut sink, &Discard)
-        .expect("a scan");
-    (sink.artifacts().to_vec(), report)
+    fixture::scan(&Cursor::new(disk), disk.len() as u64, config)
 }
 
 #[test]

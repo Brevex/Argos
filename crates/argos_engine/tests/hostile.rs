@@ -24,12 +24,12 @@ use argos_engine::fixture::volumes::{
     self, ApfsContainer, BtrfsVolume, EXT4_BLOCK, Ext4Volume, FatVolume, FilePlan, NtfsLayout,
     NtfsRecord, NtfsVolume,
 };
-use argos_engine::fixture::{self, NO_BAD_SECTORS};
+use argos_engine::fixture::{self, NO_BAD_SECTORS, bytes_in, put, range};
 use argos_engine::fs::ntfs::{FolderCatalog, IndexEntry};
 use argos_engine::fs::{self, Files, KnownFile, Layout, Origin, apfs, btrfs, ext4, fat, ntfs};
 use argos_engine::store::{Folder, Manifest};
 
-use damage::{BoundedReader, Checksum, Input, assert_withstands, put};
+use damage::{BoundedReader, Checksum, Input, assert_withstands};
 
 const START: ByteOffset = ByteOffset::new(0);
 const KIB: usize = 1024;
@@ -127,7 +127,7 @@ fn read_ntfs_orphans(src: &mut BoundedReader<&[u8]>, medium: &[u8], folders: &mu
         cluster_bytes: 4096,
     };
 
-    let whole = ByteRange::new(START, medium.len() as u64);
+    let whole = range(0, medium.len());
     let (mut census, mut described) = (ntfs::Census::default(), 0);
     ntfs::for_each_orphan(src, whole, &mut census, folders, |orphan| {
         described += 1;
@@ -374,7 +374,7 @@ fn read_fat(medium: &[u8]) {
     let mut some_length = |_: &mut BoundedReader<_>, extents: &[ByteRange]| {
         extents.iter().map(|extent| extent.len).reduce(|a, b| a ^ b)
     };
-    let whole_medium = [ByteRange::new(START, medium.len() as u64)];
+    let whole_medium = [range(0, medium.len())];
     for origin in ORIGINS {
         let lookup = fat::ImageLookup {
             starts: &every_cluster,
@@ -391,7 +391,7 @@ fn read_fat(medium: &[u8]) {
 fn read_card_by_its_folders(medium: &[u8]) {
     const FAMILIES: usize = 2;
 
-    let whole = ByteRange::new(START, medium.len() as u64);
+    let whole = range(0, medium.len());
     let mut listed = Vec::new();
     let clues = fat::layout_clues(&mut BoundedReader::new(medium), whole, &mut listed);
     let room = medium.len() / 32 * FAMILIES;
@@ -505,7 +505,7 @@ fn fat_and_exfat_volumes_without_a_boot_sector() {
 }
 
 fn read_apfs(medium: &[u8]) {
-    let whole_medium = [ByteRange::new(START, medium.len() as u64)];
+    let whole_medium = [range(0, medium.len())];
     let src = &mut BoundedReader::new(medium);
     let located = apfs::Apfs::locate(src, START);
     let without_superblock = apfs::Apfs::from_objects(src, &whole_medium, &Spans::default());
@@ -864,16 +864,6 @@ fn assert_whole_image(extents: &[ByteRange], format: Format, medium: &[u8]) {
     );
 }
 
-fn bytes_in(extents: &[ByteRange], medium: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for extent in extents {
-        let start = usize::try_from(extent.start.get()).expect("an offset");
-        let len = usize::try_from(extent.len).expect("a length");
-        bytes.extend_from_slice(&medium[start..][..len]);
-    }
-    bytes
-}
-
 fn decodable_runs(
     src: &mut BoundedReader<&[u8]>,
     medium_len: u64,
@@ -1073,7 +1063,7 @@ fn rebuild_around_gaps(medium: &[u8]) -> usize {
         .collect();
     let resume_points: Vec<_> = parts.map(|part| part.resume_point).collect();
     assert_on_medium_once(&extents, medium);
-    let data = bytes_in(&extents, medium);
+    let data = bytes_in(medium, &extents);
     let is_one = is_one_photograph(None, &data, &extents, &resume_points);
     assert!(is_one, "{rebuilt:?} is no photograph");
     let (last, others) = resume_points.split_last().expect("a part");
@@ -1139,7 +1129,7 @@ fn graft_orphans(medium: &[u8]) -> usize {
             for graft in &grafts {
                 let header = Some(&*graft.donated_header.bytes);
                 let (extents, resume_points) = ([graft.range], [graft.resume_point]);
-                let data = bytes_in(&extents, medium);
+                let data = bytes_in(medium, &extents);
                 let is_one = is_one_photograph(header, &data, &extents, &resume_points);
                 assert!(is_one, "{graft:?}");
             }
@@ -1182,7 +1172,7 @@ fn scan(medium: &[u8]) {
     let view = BoundedReader::new(medium);
     let (artifacts, _) = fixture::scan(&view, medium.len() as u64, config);
     for artifact in artifacts {
-        let content = bytes_in(&artifact.finding.extents, medium);
+        let content = bytes_in(medium, &artifact.finding.extents);
         let composed = artifact.composed_from(&content);
         let composed = composed.expect("the parts of one image");
         assert_eq!(
@@ -1379,7 +1369,7 @@ mod damage {
                     if matches!(order, Big) {
                         field[..width].reverse();
                     }
-                    put(bytes, at, &field[..width]);
+                    put_what_fits(bytes, at, &field[..width]);
                     at
                 }
                 Damage::Copied {
@@ -1389,7 +1379,7 @@ mod damage {
                 } => {
                     let end = (from + count).min(bytes.len());
                     let stretch = bytes[from.min(end)..end].to_vec();
-                    put(bytes, to, &stretch);
+                    put_what_fits(bytes, to, &stretch);
                     to
                 }
                 Damage::Several { seed } => {
@@ -1409,7 +1399,7 @@ mod damage {
         }
     }
 
-    pub fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    fn put_what_fits(bytes: &mut [u8], at: usize, value: &[u8]) {
         let room = bytes.len().saturating_sub(at).min(value.len());
         bytes[at..][..room].copy_from_slice(&value[..room]);
     }

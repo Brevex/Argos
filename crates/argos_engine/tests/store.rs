@@ -3,9 +3,10 @@ use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use argos_engine::finding::{
-    Artifact, ArtifactSink, ByteOffset, ByteRange, Capture, Confidence, Digest, Finding, Format,
-    LostFile, ResumePoint, Stage, Timestamps,
+    Artifact, ArtifactSink, ByteOffset, Capture, Confidence, Digest, Finding, Format, LostFile,
+    ResumePoint, Stage, Timestamps,
 };
+use argos_engine::fixture::range;
 use argos_engine::fs::{FsKind, Origin, Volume};
 use argos_engine::store::{Ceiling, Coverage, Folder, Manifest, Store};
 use argos_engine::triage::{Annotation, Decision, Standing, TriageLabel, TriageScore};
@@ -17,16 +18,13 @@ fn digest(bytes: &[u8]) -> Digest {
     Digest::new(sha2::Sha256::digest(bytes).into())
 }
 
-fn finding(extents: &[(u64, u64)]) -> Finding {
-    let extents: Vec<ByteRange> = extents
-        .iter()
-        .map(|&(start, len)| ByteRange::new(ByteOffset::new(start), len))
-        .collect();
+fn finding(extents: &[(usize, usize)]) -> Finding {
+    let extents = extents.iter().map(|&(start, len)| range(start, len));
     Finding::new(
         Format::Jpeg,
         Stage::Carve,
         Confidence::ContiguousCarve,
-        extents,
+        extents.collect::<Vec<_>>(),
     )
 }
 
@@ -97,7 +95,7 @@ fn finding_of_a_deleted_file() -> Finding {
 fn report_of_a_damaged_medium() -> ScanReport {
     ScanReport {
         rejected_candidates: 7,
-        unreadable: vec![ByteRange::new(ByteOffset::new(4096), 512)],
+        unreadable: vec![range(4096, 512)],
         coverage: Coverage {
             bytes_swept: 1 << 20,
             dropped_unreadable: 2,
@@ -109,7 +107,7 @@ fn report_of_a_damaged_medium() -> ScanReport {
         volumes: vec![Volume {
             kind: FsKind::Ntfs,
             origin: Origin::Residual,
-            range: ByteRange::new(ByteOffset::new(1_048_576), 1 << 30),
+            range: range(1 << 20, 1 << 30),
             allocation_bytes: 4096,
             allocation_offset: 0,
             formatted: Some(UNIX_EPOCH + Duration::from_secs(1_230_076_805)),
