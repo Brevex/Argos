@@ -294,7 +294,8 @@ The map beside the image is the text that `ddrescue` writes (its manual, "Mapfil
 structure", from version 1.6 on), so either program can go on with a copy of the
 other. It is read strictly, because a map that was read wrong would have the
 zeros of a copy pass for data. For the same reason one that says that its gaps
-were filled in is refused.
+were filled in is refused. An image without a map is never written over, because it
+may be all that is left of another disk.
 
 The map is saved every 30 seconds while the disk is read on
 ([jobs.rs](../crates/argos/src/jobs.rs)). First the image goes to the disk it is
@@ -405,6 +406,10 @@ this:
   by what its folders say.
 - A file can have been given blocks that it did not write yet. What a deleted file
   left there is still its own when its images end where the file did.
+- A place is given to another file only after the one that had it is gone. So of two
+  files that lead to one picture the later one has it.
+- A volume that is made smaller leaves copies of its first sectors behind its new
+  end. They lead to the files that it still has, and none of these is lost.
 - Windows XP began the first partition at sector 63, and every version since begins
   it at 2048. So the table of an earlier NTFS volume can lie inside the one of today,
   where its records would say something else.
@@ -483,7 +488,7 @@ session: they are places on the medium, and files that are not there.
 | `fs`, `carve` and `triage` know `finding` and not each other | a test in `argos_engine/src/lib.rs` reads their imports |
 | What is written goes to the account that asked, and never through a link that somebody left | `Folder` in `argos_engine/src/store.rs`, and the tests of links in `argos_engine/tests/store.rs`. The window, `sudo` and `pkexec` say who asked, each in its own variables (`invoking_user` in `argos/src/jobs.rs`) |
 | A pause is announced once however many threads it stops, and wakes all of them | the tests at the end of `argos_engine/src/lib.rs` |
-| The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any |
+| The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any. Every run numbers its files from zero, and those of the earlier one may be the only copies left |
 | What an export copies is what the scan recorded | `export` in `argos/src/jobs.rs` hashes every picture again while it copies it and leaves out one that changed. A manifest that names a file outside its session is refused, because anybody can edit one |
 | Nothing of an ordinary account reaches a process of root unless it is on a list | `FORWARDED_VARIABLES` in `argos_ui/src/elevate.rs`, and the tests beside it |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
