@@ -145,7 +145,10 @@ of hours can be followed, and one that was killed still tells how far it came.
 **To learn the code,** read
 [finding.rs](../crates/argos_engine/src/finding.rs) first, because it holds the
 words everything else uses. Then `lib.rs`, `pipeline.rs`, and the stage you care
-about.
+about. The code has no comments: a name says what a thing is, and this page says why.
+The few that are left do something. A lint asks for `// SAFETY:`, the `///` in
+[main.rs](../crates/argos/src/main.rs) are the text of `--help`, and `svelte-ignore`
+speaks to a compiler.
 
 ## What the engine and the window say to each other
 
@@ -491,6 +494,7 @@ session: they are places on the medium, and files that are not there.
 | The results of one run are never written over by another | `scan`, `reassemble` and `export` refuse a folder that holds any. Every run numbers its files from zero, and those of the earlier one may be the only copies left |
 | What an export copies is what the scan recorded | `export` in `argos/src/jobs.rs` hashes every picture again while it copies it and leaves out one that changed. A manifest that names a file outside its session is refused, because anybody can edit one |
 | Nothing of an ordinary account reaches a process of root unless it is on a list | `FORWARDED_VARIABLES` in `argos_ui/src/elevate.rs`, and the tests beside it |
+| A function does one thing | [clippy.toml](../clippy.toml) allows it 50 lines, five arguments and a cognitive complexity of 15, and CI takes a warning for an error |
 | Both ends speak the same protocol | the window's types are generated from `argos_ipc/src/lib.rs`, and CI compares them |
 
 Every reader of bytes that nobody vouches for has a test in
