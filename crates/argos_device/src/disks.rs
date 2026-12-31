@@ -664,8 +664,7 @@ mod tests {
         );
 
         let devices = |node: &str, info| -> Vec<String> {
-            let devices = macos_backing_devices(Path::new(node), info);
-            devices
+            macos_backing_devices(Path::new(node), info)
                 .iter()
                 .map(|node| node.display().to_string())
                 .collect()

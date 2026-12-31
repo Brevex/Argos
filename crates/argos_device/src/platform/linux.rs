@@ -591,7 +591,7 @@ nothing that a table has
         root: PathBuf,
         table: String,
         targets: Vec<PathBuf>,
-        held: bool,
+        is_in_use: bool,
     }
 
     impl Machine {
@@ -603,7 +603,7 @@ nothing that a table has
                 root,
                 table: String::new(),
                 targets: Vec::new(),
-                held: true,
+                is_in_use: true,
             }
         }
 
@@ -700,7 +700,7 @@ nothing that a table has
                 sys: &self.root.join("sys"),
                 mount_table: &self.table,
                 mount_id_of: &mount_of,
-                is_not_in_use: &|_| !self.held,
+                is_not_in_use: &|_| !self.is_in_use,
             })
         }
 
@@ -738,12 +738,8 @@ nothing that a table has
         assert_eq!(machine.overlap("sda1", &out), machine.shared("sda"));
         assert_eq!(machine.overlap("sdb", &out), Overlap::Separate);
 
-        for (device, mounts) in [("sda", 1), ("sda2", 1), ("sda1", 0), ("sdb", 0)] {
-            assert_eq!(
-                machine.mounts(device),
-                vec![out.clone(); mounts],
-                "{device}"
-            );
+        for (device, count) in [("sda", 1), ("sda2", 1), ("sda1", 0), ("sdb", 0)] {
+            assert_eq!(machine.mounts(device), vec![out.clone(); count], "{device}");
         }
     }
 
@@ -790,16 +786,10 @@ nothing that a table has
         assert_eq!(machine.overlap("sdb", &out), machine.shared("sdb"));
         assert_eq!(machine.overlap("sdc", &out), Overlap::Separate);
 
-        let it = slice::from_ref(&out);
-        for (device, mounts) in [
-            ("sda", it),
-            ("sda2", it),
-            ("sdb", it),
-            ("sdb1", it),
-            ("sdc", &[]),
-        ] {
-            assert_eq!(machine.mounts(device), mounts, "{device}");
+        for device in ["sda", "sda2", "sdb", "sdb1"] {
+            assert_eq!(machine.mounts(device), slice::from_ref(&out), "{device}");
         }
+        assert_eq!(machine.mounts("sdc").len(), 0);
     }
 
     #[test]
@@ -929,9 +919,9 @@ nothing that a table has
             "overlay overlay rw,upperdir=/out/of/sight/here",
         ] {
             let out = machine.mount_with("0:70", mounted, "out");
-            machine.held = true;
+            machine.is_in_use = true;
             assert_eq!(machine.overlap("sda", &out), Overlap::Unknown, "{mounted}");
-            machine.held = false;
+            machine.is_in_use = false;
             assert_eq!(machine.overlap("sda", &out), Overlap::Separate, "{mounted}");
         }
     }
@@ -944,7 +934,7 @@ nothing that a table has
             .disk("sda")
             .device("nbd0", "sys/devices/virtual/block/nbd0")
             .number("nbd0", "43:0");
-        machine.held = false;
+        machine.is_in_use = false;
         for (number, kind, source) in [
             ("0:80", "fuse.mergerfs", "1:2"),
             ("43:0", "ext4", "/dev/nbd0"),

@@ -795,7 +795,7 @@ impl CopyMapError {
 mod tests {
     use super::{CopyMap, RegionState};
 
-    fn plain(map: &CopyMap) -> Vec<RegionState> {
+    fn state_of_each_byte(map: &CopyMap) -> Vec<RegionState> {
         let mut states = Vec::new();
         for (run, state) in map.runs() {
             assert_eq!(run.start, states.len() as u64, "no gap and no overlap");
@@ -809,42 +809,36 @@ mod tests {
         const SIZE: usize = 24;
         let mut map = CopyMap::new(SIZE as u64);
         let mut states = vec![RegionState::Untried; SIZE];
-        let mut drawn = 1_usize;
+        let mut random = 1_usize;
         for _ in 0..if cfg!(miri) { 20 } else { 4_000 } {
-            drawn = drawn * 7 % 5_003;
-            let start = drawn % SIZE;
-            let end = start + 1 + drawn / SIZE % (SIZE - start);
-            let state = RegionState::ALL[drawn % RegionState::ALL.len()];
+            random = random * 7 % 5_003;
+            let start = random % SIZE;
+            let end = start + 1 + random / SIZE % (SIZE - start);
+            let state = RegionState::ALL[random % RegionState::ALL.len()];
             map.set(start as u64..end as u64, state);
             states[start..end].fill(state);
 
-            assert_eq!(plain(&map), states);
+            assert_eq!(state_of_each_byte(&map), states);
             let runs: Vec<_> = map.runs().collect();
             assert!(runs.windows(2).all(|pair| pair[0].1 != pair[1].1));
             for state in RegionState::ALL {
                 let count = states.iter().filter(|was| **was == state).count();
                 assert_eq!(map.bytes_in(state), count as u64);
-                for at in 0..=SIZE {
-                    let cut = |run: &(std::ops::Range<u64>, RegionState), before: bool| {
-                        let (start, end) = (run.0.start, run.0.end);
-                        let at = at as u64;
-                        if before {
-                            start..end.min(at)
-                        } else {
-                            start.max(at)..end
-                        }
-                    };
-                    let mut own = runs.iter().filter(|(_, was)| *was == state);
-                    let behind = own
+                let in_state = runs
+                    .iter()
+                    .filter(|(_, was)| *was == state)
+                    .map(|(run, _)| run);
+                for at in 0..=SIZE as u64 {
+                    let next = in_state
                         .clone()
-                        .map(|run| cut(run, false))
+                        .map(|run| run.start.max(at)..run.end)
                         .find(|run| !run.is_empty());
-                    assert_eq!(map.next_run_in(state, at as u64), behind);
-                    let before = own.rfind(|run| !cut(run, true).is_empty());
-                    assert_eq!(
-                        map.previous_run_in(state, at as u64),
-                        before.map(|run| cut(run, true))
-                    );
+                    assert_eq!(map.next_run_in(state, at), next);
+                    let previous = in_state
+                        .clone()
+                        .map(|run| run.start..run.end.min(at))
+                        .rfind(|run| !run.is_empty());
+                    assert_eq!(map.previous_run_in(state, at), previous);
                 }
             }
             for at in 0..=SIZE {

@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn answers_reach_their_calls_and_the_rest_is_passed_on_until_the_end() {
-        let said = concat!(
+        let lines = concat!(
             r#"{"method":"stored","params":{"artifacts":3,"bytes":4096}}"#,
             "\n",
             r#"{"jsonrpc":"2.0","id":7,"result":{"done":true}}"#,
@@ -326,9 +326,9 @@ mod tests {
         );
         let (first, second) = (mpsc::sync_channel(1), mpsc::sync_channel(1));
         let pending_calls = Mutex::new(Some(HashMap::from([(7, first.0), (8, second.0)])));
-        let told = RefCell::new(Vec::new());
-        dispatch_messages(said.as_bytes(), &pending_calls, |notification| {
-            told.borrow_mut().push(notification);
+        let received = RefCell::new(Vec::new());
+        dispatch_messages(lines.as_bytes(), &pending_calls, |notification| {
+            received.borrow_mut().push(notification);
         });
 
         assert!(matches!(first.1.recv(), Ok(Outcome::Result(_))));
@@ -336,7 +336,7 @@ mod tests {
             matches!(second.1.recv(), Ok(Outcome::Error(failure)) if failure.message == "busy")
         );
         assert!(matches!(
-            told.borrow().as_slice(),
+            received.borrow().as_slice(),
             [Notification::Stored(stored), Notification::Warning(_), Notification::State(state)]
                 if stored.artifacts == 3 && state.state == "failed"
         ));
@@ -346,17 +346,18 @@ mod tests {
         );
 
         dispatch_messages(&b""[..], &pending_calls, |notification| {
-            told.borrow_mut().push(notification);
+            received.borrow_mut().push(notification);
         });
-        assert_eq!(told.borrow().len(), 3);
+        assert_eq!(received.borrow().len(), 3);
     }
 
     #[test]
     fn a_program_that_is_not_the_engine_is_refused_and_not_waited_for() {
-        let mut stranger = Command::new(std::env::current_exe().expect("own path"));
-        stranger.arg("--list");
-        let refused = Engine::start(stranger, |_said| {});
-        let reason = refused.err().expect("nothing shook hands");
+        let mut another_program = Command::new(std::env::current_exe().expect("own path"));
+        another_program.arg("--list");
+        let reason = Engine::start(another_program, |_| {})
+            .err()
+            .expect("nothing shook hands");
         assert!(reason.contains("recovery engine"), "{reason}");
     }
 }

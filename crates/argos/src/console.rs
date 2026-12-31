@@ -1241,8 +1241,10 @@ mod tests {
                 [year, month + 1, 1],
                 [year + 1, 1, 1],
             ];
-            let step = expected.iter().position(|day| *day == next);
-            let step = step.unwrap_or_else(|| panic!("{next:?} is not behind {before:?}"));
+            let step = expected
+                .iter()
+                .position(|day| *day == next)
+                .unwrap_or_else(|| panic!("{next:?} does not follow {before:?}"));
             assert!(
                 step == 0 || last >= 28,
                 "{before:?} was the last of its month"

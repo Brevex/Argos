@@ -1325,24 +1325,25 @@ mod tests {
         let mut bytes: Vec<u8> = (0..SECTORS)
             .flat_map(|sector| std::iter::repeat_n(mark(sector), SECTOR))
             .collect();
-        let end = bytes.len() - 3 * 1024 * 1024;
-        bytes[end..].fill(0);
+        let blank_from = bytes.len() - 3 * 1024 * 1024;
+        bytes[blank_from..].fill(0);
         bytes
     }
 
     fn planted(medium: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
-        let paths = ["source.img", "copy.img"].map(|name| dir.path().join(name));
-        let [source, to] = paths;
+        let [source, to] = ["source.img", "copy.img"].map(|name| dir.path().join(name));
         fs::write(&source, medium).expect("write the source medium");
         (dir, source, to)
     }
 
     fn copy(source: &Path, to: &Path) -> (FinishedAcquisition, Vec<AcquisitionProgress>) {
-        let mut heard = Vec::new();
-        let copy = Acquisition::open(source, to, 1).expect("open both");
-        let copied = copy.run(|advance| heard.push(advance), &|| false);
-        (copied.expect("nothing refuses to be written"), heard)
+        let mut progress = Vec::new();
+        let copied = Acquisition::open(source, to, 1)
+            .expect("open both")
+            .run(|advance| progress.push(advance), &|| false)
+            .expect("nothing refuses to be written");
+        (copied, progress)
     }
 
     fn sha256(bytes: &[u8]) -> Digest {
@@ -1350,39 +1351,40 @@ mod tests {
     }
 
     fn map_of(image: &Path) -> MapFile {
-        let map = MapFile::find_beside(image).expect("it reads");
-        map.expect("a copy leaves a map")
+        MapFile::find_beside(image)
+            .expect("it reads")
+            .expect("a copy leaves a map")
     }
 
     #[test]
-    fn an_acquisition_tells_its_caller_what_it_passed_and_what_it_recovered() {
-        let planted_bytes = medium();
-        let (_dir, source, to) = planted(&planted_bytes);
-        let copy_of = Acquisition::open(&source, &to, 1).expect("open a healthy image file");
-        assert_eq!((copy_of.sectors, copy_of.already_copied), (SECTORS, 0));
-        assert!(copy_of.warnings.is_empty(), "{:?}", copy_of.warnings);
-        drop(copy_of);
+    fn an_acquisition_reports_what_it_passed_and_what_it_recovered() {
+        let bytes = medium();
+        let (_dir, source, to) = planted(&bytes);
+        let opened = Acquisition::open(&source, &to, 1).expect("open a healthy image file");
+        assert_eq!((opened.sectors, opened.already_copied), (SECTORS, 0));
+        assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+        drop(opened);
 
-        let (copied, heard) = copy(&source, &to);
+        let (copied, progress) = copy(&source, &to);
         assert!(
-            fs::read(&to).expect("the acquired image") == planted_bytes,
+            fs::read(&to).expect("the acquired image") == bytes,
             "an acquisition that is not bit-identical is not evidence"
         );
-        let last = heard
+        let last = progress
             .last()
             .expect("the pass over the medium reports itself");
         assert_eq!(
             (last.phase, last.done, last.total),
             ("sweep", SECTORS, SECTORS)
         );
-        assert!(heard.iter().all(|advance| advance.done <= advance.total));
+        assert!(progress.iter().all(|advance| advance.done <= advance.total));
 
         assert_eq!((copied.sectors(), copied.recovered()), (SECTORS, SECTORS));
         assert_eq!(
             (copied.not_attempted(), copied.unreadable().count()),
             (0, 0)
         );
-        assert_eq!(copied.digest, Some(sha256(&planted_bytes)));
+        assert_eq!(copied.digest, Some(sha256(&bytes)));
         assert_eq!(map_of(&to).digest, copied.digest);
     }
 
@@ -1390,12 +1392,11 @@ mod tests {
     fn what_a_medium_refuses_is_zeros_in_its_copy_and_named_in_its_map() {
         let mut bytes = medium();
         let (_dir, source, to) = planted(&bytes);
-        let holes = "0 + 1\n 0 0x100000 +\n 0x100000 0x600 -\n 0x100600 0x3FFA00 +\n \
-                     0x500000 0x300000 ?";
-        let text = format!("# Mapfile. Created by GNU ddrescue version 1.30\n{holes}");
-        fs::write(source.with_extension("map"), text).expect("write the map");
+        let map = "# Mapfile. Created by GNU ddrescue version 1.30\n0 + 1\n 0 0x100000 +\n \
+                   0x100000 0x600 -\n 0x100600 0x3FFA00 +\n 0x500000 0x300000 ?";
+        fs::write(source.with_extension("map"), map).expect("write the map");
 
-        let (copied, heard) = copy(&source, &to);
+        let (copied, progress) = copy(&source, &to);
         let run = |start, sectors| SectorRange::new(Lba::new(start), sectors);
         let unreadable: Vec<_> = copied.unreadable().collect();
         assert_eq!(unreadable, [run(2_048, 3), run(10_240, 6_144)]);
@@ -1409,13 +1410,12 @@ mod tests {
             "only what was read, and in its place"
         );
         assert_eq!(copied.digest, Some(sha256(&bytes)));
-        for part in ["sweep", "refine", "retry", "checksum"] {
-            let ended = |advance: &&AcquisitionProgress| {
-                advance.phase == part && advance.done == advance.total
-            };
+        for phase in ["refine", "retry", "checksum"] {
             assert!(
-                part == "sweep" || heard.iter().any(|advance| ended(&advance)),
-                "{part}"
+                progress
+                    .iter()
+                    .any(|advance| advance.phase == phase && advance.done == advance.total),
+                "{phase}"
             );
         }
     }
@@ -1426,52 +1426,56 @@ mod tests {
         let (_dir, source, to) = planted(&bytes);
         let mut copied = 0;
         for steps in [0, 1, 2] {
-            let stopping = Acquisition::open(&source, &to, 1).expect("open both");
-            assert_eq!(stopping.already_copied, copied, "after {steps} steps more");
+            let opened = Acquisition::open(&source, &to, 1).expect("open both");
+            assert_eq!(opened.already_copied, copied, "after {steps} steps more");
             let asked = Cell::new(0);
-            let stopped = stopping.run(|_| {}, &|| asked.replace(asked.get() + 1) == steps);
-            let stopped = stopped.expect("a stop is no failure");
+            let stopped = opened
+                .run(|_| {}, &|| asked.replace(asked.get() + 1) == steps)
+                .expect("a stop is no failure");
             copied += steps * 2_048;
             assert_eq!(stopped.recovered(), copied);
             assert_eq!(stopped.not_attempted(), SECTORS - copied);
             assert_eq!((stopped.unreadable().count(), stopped.digest), (0, None));
         }
-        let (over, _) = copy(&source, &to);
+        let (finished, _) = copy(&source, &to);
         assert!(fs::read(&to).expect("the copy") == bytes, "in three parts");
-        assert_eq!(over.digest, Some(sha256(&bytes)));
+        assert_eq!(finished.digest, Some(sha256(&bytes)));
 
-        let (again, heard) = copy(&source, &to);
-        assert_eq!((again.digest, again.recovered()), (over.digest, SECTORS));
-        assert_eq!(heard, [], "there was nothing left to do");
+        let (again, progress) = copy(&source, &to);
+        assert_eq!(
+            (again.digest, again.recovered()),
+            (finished.digest, SECTORS)
+        );
+        assert_eq!(progress, [], "there was nothing left to do");
     }
 
     #[test]
     fn the_map_of_a_copy_that_goes_on_is_true_of_what_the_image_has_by_then() {
         let bytes = medium();
         let (_dir, source, to) = planted(&bytes);
-        let mut copy_of = Acquisition::open(&source, &to, 0).expect("open both");
-        copy_of.save_interval = Duration::ZERO;
-        let seen = Cell::new(0);
-        let look = || {
+        let mut acquisition = Acquisition::open(&source, &to, 0).expect("open both");
+        acquisition.save_interval = Duration::ZERO;
+        let most_mapped = Cell::new(0);
+        let compare_map_and_image = || {
             let MapFile { map, digest, .. } = map_of(&to);
             assert_eq!(digest, None);
-            let held = fs::read(&to).expect("the image");
+            let image = fs::read(&to).expect("the image");
             for (run, _) in map.runs().filter(|(_, state)| *state == RegionState::Read) {
                 let range = usize::try_from(run.start).expect("small")
                     ..usize::try_from(run.end).expect("small");
                 assert!(
-                    held[range.clone()] == bytes[range],
+                    image[range.clone()] == bytes[range],
                     "{run:?} is not in the image"
                 );
             }
-            seen.set(seen.get().max(map.bytes_in(RegionState::Read)));
+            most_mapped.set(most_mapped.get().max(map.bytes_in(RegionState::Read)));
             thread::sleep(Duration::from_millis(20));
             false
         };
-        copy_of
-            .run(|_| {}, &look)
+        acquisition
+            .run(|_| {}, &compare_map_and_image)
             .expect("nothing refuses to be written");
-        assert!(seen.get() > 0, "no map was written before the end");
+        assert!(most_mapped.get() > 0, "no map was written before the end");
     }
 
     #[test]
@@ -1479,8 +1483,10 @@ mod tests {
         let bytes = medium();
         let (dir, source, to) = planted(&bytes);
         let refusal = || {
-            let refused = Acquisition::open(&source, &to, 0);
-            format!("{:#}", refused.err().expect("it must be refused"))
+            let error = Acquisition::open(&source, &to, 0)
+                .err()
+                .expect("it must be refused");
+            format!("{error:#}")
         };
         let map_path = dir.path().join("copy.img.map");
 
@@ -1536,8 +1542,9 @@ mod tests {
         let at = |name: &str| dir.path().join(name);
         let write = |name: &str, text: &str| fs::write(at(name), text).expect("write a file");
         let found = || {
-            let map = MapFile::find_beside(&at("hd.img")).expect("no map is damaged");
-            map.map(|map| map.path)
+            MapFile::find_beside(&at("hd.img"))
+                .expect("no map is damaged")
+                .map(|map| map.path)
         };
         write("hd.img", "");
         assert_eq!(found(), None);
