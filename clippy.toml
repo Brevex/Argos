@@ -1,2 +1,6 @@
 # `rustix`, `tempfile` and `clap` use older versions of these, which hold no code.
 allowed-duplicate-crates = ["windows-link", "windows-sys"]
+
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 50
