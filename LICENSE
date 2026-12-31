@@ -27,3 +27,6 @@ Third-party components retain their own licenses:
 - The Selawik typeface in `crates/argos_ui/ui/src/fonts/` is Copyright (c) 2015
   Microsoft Corporation, SIL Open Font License 1.1. Its text is beside it, in
   `LICENSE-Selawik.txt`.
+- The IBM Plex Mono typeface in `crates/argos_ui/ui/src/fonts/` is Copyright (c)
+  2017 IBM Corp. with Reserved Font Name "Plex", SIL Open Font License 1.1. Its
+  text is beside it, in `LICENSE-IBMPlexMono.txt`.
