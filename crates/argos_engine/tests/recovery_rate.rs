@@ -211,14 +211,20 @@ fn recover(pattern: &Pattern) -> Recovery {
             has_beginning[source] = true;
         }
     }
-    let left = photographs.iter().flat_map(|photograph| {
-        let pieces = photograph.extents.iter().enumerate();
-        pieces.filter(|(piece, _)| pattern.overwritten_piece != Some(*piece))
-    });
+    let left = photographs
+        .iter()
+        .flat_map(|photograph| {
+            photograph
+                .extents
+                .iter()
+                .enumerate()
+                .filter(|(piece, _)| pattern.overwritten_piece != Some(*piece))
+        })
+        .map(|(_, piece)| *piece);
     Recovery {
         whole,
         beginnings: has_beginning.into_iter().filter(|has| *has).count(),
-        shown_percent: percent_covered(&shown, left.map(|(_, piece)| *piece)),
+        shown_percent: percent_covered(&shown, left),
         wrong,
         took,
     }
@@ -672,8 +678,11 @@ mod disk_history {
             let mut content = self.bytes.as_slice();
             for &(at, len) in parts {
                 let (part, rest) = content.split_at(len);
-                let sectors = part.chunks(SECTOR).zip(volume[at..][..len].chunks(SECTOR));
-                is_sector_intact.extend(sectors.map(|(was, is)| was == is));
+                let sectors = part
+                    .chunks(SECTOR)
+                    .zip(volume[at..][..len].chunks(SECTOR))
+                    .map(|(was, is)| was == is);
+                is_sector_intact.extend(sectors);
                 content = rest;
             }
             self.mcu_boundaries
@@ -726,8 +735,9 @@ mod disk_history {
             (0..4).all(|channel| {
                 let level = |of: &PixelImage, at: usize| i32::from(of.rgba()[at + channel]);
                 let levels = || {
-                    let offsets = self.pixel_offsets(own).zip(self.pixel_offsets(mcu));
-                    offsets.map(|(own, at)| (level(&self.pixels, own), level(picture, at)))
+                    self.pixel_offsets(own)
+                        .zip(self.pixel_offsets(mcu))
+                        .map(|(own, at)| (level(&self.pixels, own), level(picture, at)))
                 };
                 let is_unclipped = |level: i32| (1..255).contains(&level);
                 let errors = levels()
@@ -745,8 +755,10 @@ mod disk_history {
                 .map(|at| &picture.rgba()[at..at + 4]);
             let first = pixels.next().expect("an MCU has pixels");
             pixels.all(|pixel| {
-                let mut levels = pixel.iter().zip(first);
-                levels.all(|(level, first)| i32::from(level.abs_diff(*first)) <= DECODER_TOLERANCE)
+                pixel
+                    .iter()
+                    .zip(first)
+                    .all(|(level, first)| i32::from(level.abs_diff(*first)) <= DECODER_TOLERANCE)
             })
         }
 
@@ -1025,8 +1037,9 @@ mod disk_history {
     }
 
     fn holds(file: &FilePlan, at: usize) -> bool {
-        let mut parts = file.parts.iter();
-        parts.any(|&(start, len)| (start..start + len).contains(&at))
+        file.parts
+            .iter()
+            .any(|&(start, len)| (start..start + len).contains(&at))
     }
 
     fn offset_in_volume(artifact: &Collected) -> usize {
@@ -1046,8 +1059,9 @@ mod disk_history {
             report: &ScanReport,
         ) -> usize {
             let is_put_together_by_its_volume = |artifact: &Collected| {
-                let mut files = self.files_of_today.iter();
-                files.any(|file| file.parts.len() > 1 && artifact.bytes == file.content)
+                self.files_of_today
+                    .iter()
+                    .any(|file| file.parts.len() > 1 && artifact.bytes == file.content)
             };
             let recovered = artifacts
                 .iter()
@@ -1094,14 +1108,16 @@ mod disk_history {
                 ..Self::default()
             };
             for file in &disk.files_of_today {
-                let mut photos = others.iter();
-                if let Some(photo) = photos.find(|photo| photo.bytes.starts_with(&file.content)) {
+                let photo = others
+                    .iter()
+                    .find(|photo| photo.bytes.starts_with(&file.content));
+                if let Some(photo) = photo {
                     let in_file = |artifact: &&Collected| holds(file, offset_in_volume(artifact));
                     outcome.compare(photo, artifacts.iter().filter(in_file));
                 }
             }
             for (photo, file) in album.iter().zip(&disk.album_files) {
-                let of_photo = artifacts.iter().filter(|artifact| {
+                let mut of_photo = artifacts.iter().filter(|artifact| {
                     holds(file, offset_in_volume(artifact)) && !disk.is_in_a_file_of_today(artifact)
                 });
                 let is_back = outcome.compare(photo, of_photo.clone());
@@ -1109,8 +1125,8 @@ mod disk_history {
                 outcome.whole_left += usize::from(is_left.iter().all(|is_left| *is_left));
                 outcome.mcus_left += count_true(&is_left);
                 outcome.mcus_back += count_true(&is_back);
-                let mut whole = of_photo.filter(|artifact| artifact.bytes == photo.bytes);
-                if let Some(artifact) = whole.next_back() {
+                let whole = of_photo.rfind(|artifact| artifact.bytes == photo.bytes);
+                if let Some(artifact) = whole {
                     let finding = &artifact.finding;
                     let is_named = finding.name.as_deref() == Some(photo.name.as_str());
                     let times = &finding.timestamps;
@@ -1158,8 +1174,8 @@ mod disk_history {
     }
 
     fn print_row(name: &str, cells: [impl Display; 9]) {
-        let cells = cells.map(|cell| format!("{cell:>9}"));
-        println!("{name:<30}{}", cells.concat());
+        let cells = cells.map(|cell| format!("{cell:>9}")).concat();
+        println!("{name:<30}{cells}");
     }
 
     struct Overwrite {
@@ -1178,8 +1194,12 @@ mod disk_history {
     }
 
     fn another_below_its_sky(offset_in_photo: usize, len: usize, another: &[u8]) -> Vec<u8> {
-        let data = another[another.len() / 2 + offset_in_photo % CLUSTER..].iter();
-        data.cycle().take(len).copied().collect()
+        another[another.len() / 2 + offset_in_photo % CLUSTER..]
+            .iter()
+            .cycle()
+            .take(len)
+            .copied()
+            .collect()
     }
 
     impl Overwrite {

@@ -296,8 +296,11 @@ fn ext4_volume_with_shared_tree(extent_blocks: u32) -> Vec<u8> {
             [0, extent_blocks, child]
         };
         let entries = entry.repeat(entries.into()).into_iter();
-        let header = header.into_iter().flat_map(u16::to_le_bytes);
-        header.chain(entries.flat_map(u32::to_le_bytes)).collect()
+        header
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .chain(entries.flat_map(u32::to_le_bytes))
+            .collect()
     };
     let file = blank_file(&[(40 * EXT4_BLOCK, EXT4_BLOCK)]);
     let mut volume = volumes::ext4_volume(64 * EXT4_BLOCK, &file);
@@ -332,8 +335,9 @@ fn ext4_volume_with_looping_folders() -> Vec<u8> {
     let directory_at = |inode: usize| {
         let inode = u32::try_from(inode).expect("a small number");
         let entry_of_itself = [inode, 0x0201_000C].map(u32::to_le_bytes).concat();
-        let mut blocks = bytes.chunks(EXT4_BLOCK);
-        let index = blocks.position(|block| block.starts_with(&entry_of_itself));
+        let index = bytes
+            .chunks(EXT4_BLOCK)
+            .position(|block| block.starts_with(&entry_of_itself));
         index.expect("a directory") * EXT4_BLOCK
     };
     let [root, other] = [volumes::EXT4_ROOT, other].map(directory_at);
@@ -1034,8 +1038,11 @@ fn forged_resume_points(point: ResumePoint) -> Vec<ResumePoint> {
         ..point
     });
     let extents = [0, 2, 3, u32::MAX].map(|extent| ResumePoint { extent, ..point });
-    let forged = mcus.into_iter().chain(bits).chain(values).chain(extents);
-    forged.collect()
+    mcus.into_iter()
+        .chain(bits)
+        .chain(values)
+        .chain(extents)
+        .collect()
 }
 
 fn rebuild_around_gaps(medium: &[u8]) -> usize {
@@ -1438,17 +1445,22 @@ mod damage {
             .collect();
         if let [only] = stretches.as_slice() {
             let eighth = only.len().div_ceil(8);
-            let starts = only.clone().step_by(eighth);
-            stretches = starts.map(|at| at..at + eighth).collect();
+            stretches = only
+                .clone()
+                .step_by(eighth)
+                .map(|at| at..at + eighth)
+                .collect();
         }
-        let copies = stretches.iter().flat_map(|from| {
-            stretches.iter().map(|to| Damage::Copied {
-                from: from.start,
-                to: to.start,
-                bytes: from.len(),
+        stretches
+            .iter()
+            .flat_map(|from| {
+                stretches.iter().map(|to| Damage::Copied {
+                    from: from.start,
+                    to: to.start,
+                    bytes: from.len(),
+                })
             })
-        });
-        copies.collect()
+            .collect()
     }
 
     fn draw(state: &mut u64) -> u64 {

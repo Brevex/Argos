@@ -224,7 +224,6 @@ impl Volume {
     fn read_artifact(&self, record: &Value, session: &Path) -> Artifact {
         let text = |field: &str| record[field].as_str().map(str::to_owned);
         let file = session.join(text("name").expect("a file name"));
-        let extents = list(&record["extents"]).iter();
         Artifact {
             bytes: fs::read(file).expect("a file of the session"),
             name: text("recovered_name"),
@@ -234,7 +233,10 @@ impl Volume {
             share: match record["confidence"].as_str().expect("a tier") {
                 "partial-or-thumbnail" => Share::UpToWhereItStopsDecoding,
                 "rebuilt" | "grafted" => Share::PiecesOnTheVolume(
-                    extents.map(|extent| self.read_extent(extent)).collect(),
+                    list(&record["extents"])
+                        .iter()
+                        .map(|extent| self.read_extent(extent))
+                        .collect(),
                 ),
                 _ => Share::Whole,
             },
@@ -313,8 +315,7 @@ impl Photo {
     fn has_in_this_order(&self, pieces: &[Vec<u8>]) -> bool {
         let mut rest = self.bytes.as_slice();
         pieces.iter().all(|piece| {
-            let mut places = rest.windows(piece.len());
-            let Some(at) = places.position(|place| place == piece) else {
+            let Some(at) = rest.windows(piece.len()).position(|place| place == piece) else {
                 return false;
             };
             rest = &rest[at + piece.len()..];

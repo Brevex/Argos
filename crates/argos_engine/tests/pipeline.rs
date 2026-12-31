@@ -151,19 +151,23 @@ fn only_photograph(artifacts: &[Collected]) -> &Collected {
 
 #[track_caller]
 fn find_by_name<'a>(artifacts: &'a [Collected], name: &str) -> &'a Collected {
-    let mut artifacts = artifacts.iter();
-    let found = artifacts.find(|found| found.finding.name.as_deref() == Some(name));
+    let found = artifacts
+        .iter()
+        .find(|found| found.finding.name.as_deref() == Some(name));
     found.unwrap_or_else(|| panic!("nothing is called {name}"))
 }
 
 fn find_by_start(artifacts: &[Collected], at: usize) -> Option<&Collected> {
-    let mut artifacts = artifacts.iter();
-    artifacts.find(|found| found.finding.start() == offset(at))
+    artifacts
+        .iter()
+        .find(|found| found.finding.start() == offset(at))
 }
 
 fn names_of(artifacts: &[Collected]) -> Vec<Option<&str>> {
-    let names = artifacts.iter().map(|found| found.finding.name.as_deref());
-    names.collect()
+    artifacts
+        .iter()
+        .map(|found| found.finding.name.as_deref())
+        .collect()
 }
 
 fn lost_names(report: &ScanReport) -> Vec<&str> {
@@ -171,8 +175,11 @@ fn lost_names(report: &ScanReport) -> Vec<&str> {
 }
 
 fn volumes_of(report: &ScanReport) -> Vec<(FsKind, Origin)> {
-    let volumes = report.volumes.iter();
-    volumes.map(|volume| (volume.kind, volume.origin)).collect()
+    report
+        .volumes
+        .iter()
+        .map(|volume| (volume.kind, volume.origin))
+        .collect()
 }
 
 fn without_grafted(mut artifacts: Vec<Collected>) -> Vec<Collected> {
@@ -181,8 +188,10 @@ fn without_grafted(mut artifacts: Vec<Collected>) -> Vec<Collected> {
 }
 
 fn position_in(image: &[u8], part: &[u8]) -> usize {
-    let mut windows = image.windows(part.len());
-    windows.position(|bytes| bytes == part).expect("the part")
+    image
+        .windows(part.len())
+        .position(|bytes| bytes == part)
+        .expect("the part")
 }
 
 fn is_whole_jpeg(bytes: &[u8]) -> bool {
@@ -1403,8 +1412,11 @@ mod lost_volumes {
             assert_eq!(finding.stage, Stage::Filesystem, "{kind:?}");
             assert!(finding.source_object.is_some(), "{kind:?}");
             assert_eq!(recovered.bytes, jpeg, "{kind:?}");
-            let volumes = report.volumes.iter();
-            let of_that_kind: Vec<_> = volumes.filter(|volume| volume.kind == kind).collect();
+            let of_that_kind: Vec<_> = report
+                .volumes
+                .iter()
+                .filter(|volume| volume.kind == kind)
+                .collect();
             let older = only(&of_that_kind);
             assert_eq!(older.origin, Origin::Residual, "{kind:?}");
             assert_eq!(older.range, range(0, image.len()), "{kind:?}");
@@ -2339,8 +2351,11 @@ mod lost_files {
             (FsKind::Apfs, apfs_with_files(files)),
         ];
         let fat12 = (FsKind::Fat12, FatVolume::fat16(4 << 20, FAT_CLUSTER));
-        let cards = cards().into_iter().chain([fat12]);
-        volumes.extend(cards.map(|(kind, card)| (kind, card_with_files(card, files))));
+        let cards = cards()
+            .into_iter()
+            .chain([fat12])
+            .map(|(kind, card)| (kind, card_with_files(card, files)));
+        volumes.extend(cards);
         volumes
     }
 
@@ -2541,8 +2556,10 @@ mod lost_files {
         let (artifacts, report) = scan(&volume.into_bytes());
 
         for (name, photo) in &photos {
-            let mut artifacts = artifacts.iter();
-            let artifact = artifacts.find(|found| found.bytes == *photo).expect(name);
+            let artifact = artifacts
+                .iter()
+                .find(|found| found.bytes == *photo)
+                .expect(name);
             assert_eq!(artifact.finding.name, None, "nothing leads to its bytes");
             assert!(artifact.finding.timestamps.is_empty());
             let probable = artifact.probable_file.as_ref();
@@ -2598,11 +2615,13 @@ mod lost_files {
         let names = ["beach.jpg", "notes.txt", "party.avi"];
         let the_last_whose_entry_loses_its_number = RECORD + 2;
         for removed in [None, Some(the_last_whose_entry_loses_its_number)] {
-            let entries = (0..).zip(names).map(|(index, name)| {
-                let entry = ntfs_file_name(name, AFTER_THE_SYSTEM + index, 9000);
-                (RECORD + index, entry)
-            });
-            let entries = entries.collect();
+            let entries = (0..)
+                .zip(names)
+                .map(|(index, name)| {
+                    let entry = ntfs_file_name(name, AFTER_THE_SYSTEM + index, 9000);
+                    (RECORD + index, entry)
+                })
+                .collect();
 
             let lost = names_lost_by_indexes(&[Index { entries, removed }], None);
 
@@ -2887,8 +2906,10 @@ mod output {
         };
         assert!(photograph.bytes == there_as_well, "{photograph:?}");
         assert_eq!(thumbnail.finding.parent, Some(offset(CHUNK)));
-        let mut parts_of_it = gone.windows(thumbnail.bytes.len());
-        assert!(parts_of_it.any(|bytes| bytes == thumbnail.bytes));
+        let is_in_it = gone
+            .windows(thumbnail.bytes.len())
+            .any(|bytes| bytes == thumbnail.bytes);
+        assert!(is_in_it);
         let capture = &thumbnail.capture;
         assert_eq!(capture.model.as_deref(), Some("Compact"));
         assert_eq!(capture.taken.as_deref(), Some(TAKEN));
@@ -3794,16 +3815,17 @@ mod session {
     }
 
     fn progress_of(wanted: Stage, seen: &[ScanEvent]) -> Vec<(Unit, u64, u64)> {
-        let progress = seen.iter().filter_map(|event| match event {
-            ScanEvent::StageProgress {
-                stage,
-                unit,
-                done,
-                total,
-            } if *stage == wanted => Some((*unit, *done, *total)),
-            _ => None,
-        });
-        progress.collect()
+        seen.iter()
+            .filter_map(|event| match event {
+                ScanEvent::StageProgress {
+                    stage,
+                    unit,
+                    done,
+                    total,
+                } if *stage == wanted => Some((*unit, *done, *total)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -3911,11 +3933,13 @@ mod session {
 
         let (seen, report) = events_of_a_scan(&image);
 
-        let stored = seen.iter().filter_map(|event| match event {
-            ScanEvent::ArtifactStored { artifacts, bytes } => Some((*artifacts, *bytes)),
-            _ => None,
-        });
-        let (counts, bytes): (Vec<u64>, Vec<u64>) = stored.unzip();
+        let (counts, bytes): (Vec<u64>, Vec<u64>) = seen
+            .iter()
+            .filter_map(|event| match event {
+                ScanEvent::ArtifactStored { artifacts, bytes } => Some((*artifacts, *bytes)),
+                _ => None,
+            })
+            .unzip();
         let planted_bytes: usize = planted.iter().map(Vec::len).sum();
         assert_eq!(report.artifacts, planted.len() as u64);
         assert_eq!(counts, (1..=report.artifacts).collect::<Vec<_>>());
@@ -3966,8 +3990,8 @@ mod reassembly {
     }
 
     fn with_confidence(artifacts: &[Collected], confidence: Confidence) -> Vec<&Collected> {
-        let artifacts = artifacts.iter();
         artifacts
+            .iter()
             .filter(|found| found.finding.confidence == confidence)
             .collect()
     }
@@ -4197,8 +4221,11 @@ mod reassembly {
 
         let (artifacts, report) = scan_with(&disk, config(2));
 
-        let whole = artifacts.iter().filter(|found| found.bytes == photo);
-        assert_eq!(whole.count(), 1, "{artifacts:?}");
+        let whole = artifacts
+            .iter()
+            .filter(|found| found.bytes == photo)
+            .count();
+        assert_eq!(whole, 1, "{artifacts:?}");
         let Coverage {
             reassembly_attempted,
             reassembled,
@@ -4444,8 +4471,11 @@ mod reassembly {
         for step in 0..=4 {
             let artifacts = scan_stopped_at(step, &turns.disk);
 
-            let extents = artifacts.iter().flat_map(|found| &*found.finding.extents);
-            let reported: Spans = extents.copied().collect();
+            let reported: Spans = artifacts
+                .iter()
+                .flat_map(|found| &*found.finding.extents)
+                .copied()
+                .collect();
             let end = reported.next_uncovered(whole.start.get());
             let all_of_it = whole.end_saturating().get();
             assert!(end >= all_of_it, "step {step}: {end} of {whole}");
@@ -4521,8 +4551,12 @@ mod reassembly {
         let finding = &found.finding;
         assert_eq!(finding.confidence, Confidence::Rebuilt);
         assert_eq!((report.coverage.rebuilt, report.coverage.grafted), (1, 0));
-        let resumed = finding.resume_points.iter().map(|point| point.extent);
-        assert_eq!(resumed.collect::<Vec<_>>(), [1, 2, 3], "{finding:?}");
+        let resumed: Vec<_> = finding
+            .resume_points
+            .iter()
+            .map(|point| point.extent)
+            .collect();
+        assert_eq!(resumed, [1, 2, 3], "{finding:?}");
         assert_eq!(finding.extents.len(), 4);
         let left = [
             0..10 * BLOCK,

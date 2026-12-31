@@ -228,15 +228,16 @@ fn windows_scanned_in_any_order_give_one_sweep() {
     assert_eq!(whole.fat_folders.len(), 1, "it lies in two windows");
     assert_eq!(whole.apfs_objects.len(), 3, "two checkpoints and the trees");
 
-    let starts = (0..image.len()).step_by(WINDOW - fs::WINDOW_OVERLAP_BYTES);
-    let windows = starts.map(|at| {
-        let window = &image[at..image.len().min(at + WINDOW)];
-        let mut found = FsStructures::default();
-        let start = ByteOffset::new(at as u64);
-        assert!(fs::scan_window(window, start, &mut found));
-        found
-    });
-    let windows: Vec<_> = windows.collect();
+    let windows: Vec<_> = (0..image.len())
+        .step_by(WINDOW - fs::WINDOW_OVERLAP_BYTES)
+        .map(|at| {
+            let window = &image[at..image.len().min(at + WINDOW)];
+            let mut found = FsStructures::default();
+            let start = ByteOffset::new(at as u64);
+            assert!(fs::scan_window(window, start, &mut found));
+            found
+        })
+        .collect();
 
     assert_eq!(merge(windows.iter().cloned()), whole);
     assert_eq!(merge(windows.into_iter().rev()), whole);
@@ -325,11 +326,13 @@ fn what_no_file_system_wrote_leaves_no_residue() {
     let zeros = vec![0; BYTES];
     let erased_to_ones_whose_apfs_checksum_is_right = vec![0xFF; BYTES];
     let pattern: Vec<u8> = (0..251_u8).collect();
-    let patterned = (0..BYTES).map(|at| pattern[(at * 37 + 11) % pattern.len()]);
+    let patterned = (0..BYTES)
+        .map(|at| pattern[(at * 37 + 11) % pattern.len()])
+        .collect();
     for region in [
         zeros,
         erased_to_ones_whose_apfs_checksum_is_right,
-        patterned.collect(),
+        patterned,
     ] {
         let found = structures_in(&region);
         assert_eq!(found, FsStructures::default(), "{}", region[0]);
@@ -1209,8 +1212,11 @@ mod ntfs {
 
     fn read_journal<R: Read + Seek>(mut src: R) -> Vec<String> {
         let volume = Ntfs::locate(&mut src, START).expect("an NTFS volume");
-        let deletions = volume.change_journal(&mut src).into_iter();
-        deletions.map(|deletion| deletion.name).collect()
+        volume
+            .change_journal(&mut src)
+            .into_iter()
+            .map(|deletion| deletion.name)
+            .collect()
     }
 
     #[test]
@@ -1243,8 +1249,10 @@ mod ntfs {
 
         let found = read_journal(UnreadableSector::at(&image, second_sector));
 
-        let kept = [0..lost.start, lost.end..JOURNAL_ENTRIES].map(deleted_names);
-        assert_eq!(found, kept.concat());
+        let kept = [0..lost.start, lost.end..JOURNAL_ENTRIES]
+            .map(deleted_names)
+            .concat();
+        assert_eq!(found, kept);
     }
 
     #[test]
@@ -1356,8 +1364,11 @@ mod ntfs {
 
             let found = ntfs::index_entries(&index, at);
 
-            let names = found.iter().map(|entry| entry.name.name.as_str());
-            let found_names: Vec<_> = names.zip(record_numbers(&found)).collect();
+            let found_names: Vec<_> = found
+                .iter()
+                .map(|entry| entry.name.name.as_str())
+                .zip(record_numbers(&found))
+                .collect();
             assert_eq!(found_names, expected, "{removed:?} removed");
             for entry in &found {
                 let name = &entry.name;
@@ -1570,8 +1581,9 @@ mod ntfs {
         };
         let with_the_same_reference = |second| {
             let of_two_volumes = [folder(5, "Album", 0..10), second];
-            let entries = of_two_volumes.map(|folder| index_entries(&[(30, folder)], &[]));
-            entries.concat()
+            of_two_volumes
+                .map(|folder| index_entries(&[(30, folder)], &[]))
+                .concat()
         };
 
         let moved_to_the_second = 12..25;
@@ -2019,9 +2031,11 @@ mod ext4 {
     fn blocks_in_use(image: &[u8]) -> Vec<usize> {
         let files = files(image, Origin::Current);
         let used = units_in_use(&files, EXT4_BLOCK, image);
-        let last_bytes = (EXT4_BLOCK - 1..image.len()).step_by(EXT4_BLOCK);
-        let used_to_the_end = last_bytes.filter(|&at| files.in_use.contains(at as u64));
-        assert_eq!(used_to_the_end.count(), used.len());
+        let used_to_the_end = (EXT4_BLOCK - 1..image.len())
+            .step_by(EXT4_BLOCK)
+            .filter(|&at| files.in_use.contains(at as u64))
+            .count();
+        assert_eq!(used_to_the_end, used.len());
         used
     }
 
@@ -2409,11 +2423,15 @@ mod ext4 {
 
     fn directory_that_names(image: &[u8], name: &str) -> usize {
         let holds_the_name = |block: &[u8; EXT4_BLOCK]| {
-            let mut parts = block.windows(name.len());
-            parts.any(|part| part == name.as_bytes())
+            block
+                .windows(name.len())
+                .any(|part| part == name.as_bytes())
         };
-        let mut blocks = image.as_chunks::<EXT4_BLOCK>().0.iter();
-        let block = blocks.position(holds_the_name);
+        let block = image
+            .as_chunks::<EXT4_BLOCK>()
+            .0
+            .iter()
+            .position(holds_the_name);
         block.expect("a directory with the name") * EXT4_BLOCK
     }
 
@@ -2755,8 +2773,10 @@ mod fat {
 
     fn content(len: usize, mark: u8) -> Vec<u8> {
         let plan = FilePlan::new("", 0, len);
-        let marked = plan.content.iter().map(|byte| byte.wrapping_add(mark));
-        marked.collect()
+        plan.content
+            .iter()
+            .map(|byte| byte.wrapping_add(mark))
+            .collect()
     }
 
     fn with_a_deleted_photo(mut volume: FatVolume, len: usize) -> (Vec<u8>, FatFile) {
@@ -2844,8 +2864,10 @@ mod fat {
         let starts: Vec<_> = pictures.iter().map(start).collect();
         let whole_len = |_: &mut R, extents: &[ByteRange]| {
             let content = bytes_in(image, extents);
-            let mut pictures = pictures.iter().map(|picture| picture.bytes);
-            let whole = pictures.find(|picture| content.starts_with(picture))?;
+            let whole = pictures
+                .iter()
+                .map(|picture| picture.bytes)
+                .find(|picture| content.starts_with(picture))?;
             Some(whole.len() as u64)
         };
         let images = ImageLookup {
@@ -3670,8 +3692,11 @@ mod fat {
                 .iter()
                 .map(|clue| (clue.kind, clue.folder, clue.size))
                 .collect();
-            let sizes = expected.iter().map(|(size, _)| (kind, folder, *size));
-            assert_eq!(found, sizes.collect::<Vec<_>>());
+            let sizes: Vec<_> = expected
+                .iter()
+                .map(|(size, _)| (kind, folder, *size))
+                .collect();
+            assert_eq!(found, sizes);
             let layout = locate(&photos.image).volume().layout();
             for (clue, (_, at)) in clues.iter().zip(expected) {
                 let first_cluster = ByteOffset::new(at as u64);
@@ -3790,10 +3815,10 @@ mod fat {
                 let (at, _) = self.split.plan.parts[piece];
                 let cluster = (at - self.end_of_tables()) / SECTOR + 2;
                 let sector = cluster * 4 / SECTOR * SECTOR;
-                let tables = self.tables.iter();
-                let sectors =
-                    tables.map(|table| table.start + sector..table.start + sector + SECTOR);
-                sectors.collect()
+                self.tables
+                    .iter()
+                    .map(|table| table.start + sector..table.start + sector + SECTOR)
+                    .collect()
             })
         }
 
@@ -3964,8 +3989,8 @@ mod fat {
     }
 
     fn extents_of_files_called<'a>(files: &'a [KnownFile], name: &str) -> Vec<&'a [ByteRange]> {
-        let files = files.iter();
         files
+            .iter()
             .filter(|file| file.name.as_deref() == Some(name))
             .map(|file| file.extents.as_slice())
             .collect()
@@ -4399,8 +4424,10 @@ mod fat {
         let first_cluster = volume.offset_of(folder);
         let mut image = volume.reformatted(SECTOR).into_bytes();
         image[first_cluster..][..SECTOR].fill(0);
-        let found = deleted_files(&image, &[]).into_iter();
-        found.map(|file| file.name.expect("a name")).collect()
+        deleted_files(&image, &[])
+            .into_iter()
+            .map(|file| file.name.expect("a name"))
+            .collect()
     }
 
     #[test]
@@ -4614,8 +4641,9 @@ mod fat {
             let folder = volume.folder(ROOT, "DCIM", 1);
             volume.write(folder, "a photograph of 2023.jpg", &content(5000, 1));
             let older = volume.into_bytes();
-            let mut volumes = volumes_of_each_kind(64).into_iter();
-            let other = volumes.find(|(other, _)| is_exfat(*other) != is_exfat(kind));
+            let other = volumes_of_each_kind(64)
+                .into_iter()
+                .find(|(other, _)| is_exfat(*other) != is_exfat(kind));
             let (_, later) = other.expect("one of the other family");
             let written = later.offset_of(ROOT) + FAT_CLUSTER;
             let image = [&later.into_bytes()[..written], &older[written..]].concat();
@@ -4912,8 +4940,10 @@ mod apfs {
 
     fn files(image: &[u8]) -> Files {
         let found = structures_in(image);
-        let mut headers = found.headers.iter();
-        let header = headers.find(|header| header.kind == FsKind::Apfs);
+        let header = found
+            .headers
+            .iter()
+            .find(|header| header.kind == FsKind::Apfs);
         let mut src = Cursor::new(image);
         let container = header
             .and_then(|header| Apfs::locate(&mut src, header.at))
@@ -5239,8 +5269,8 @@ mod apfs {
         let found = deleted_files(&image);
 
         assert_eq!(names_of(&found), [Some("long.jpg"), Some("short.jpg")]);
-        let extents = found.iter().map(|file| file.extents.len());
-        assert_eq!(extents.collect::<Vec<_>>(), [1, 2]);
+        let extents: Vec<_> = found.iter().map(|file| file.extents.len()).collect();
+        assert_eq!(extents, [1, 2]);
     }
 
     fn container_with_a_file_deleted_from_its_folder() -> (ApfsContainer, ApfsFile) {
@@ -5578,8 +5608,10 @@ mod apfs {
             .copied()
             .filter(|at| !superblocks.contains(at));
         let kept_at = APFS_DATA_AT + FILE_BYTES;
-        let in_use = objects.chain([kept_at, kept_at + APFS_BLOCK]);
-        let mut expected: Vec<usize> = in_use.map(|at| at / APFS_BLOCK).collect();
+        let mut expected: Vec<usize> = objects
+            .chain([kept_at, kept_at + APFS_BLOCK])
+            .map(|at| at / APFS_BLOCK)
+            .collect();
         expected.sort_unstable();
         let image = container.into_bytes();
 
@@ -6235,8 +6267,10 @@ mod btrfs {
             &[&[&one], &[&two], &[&three], &[&four]],
         ];
         let deleted_from_any_tree = |volume: BtrfsVolume| -> HashSet<_> {
-            let files = deleted_files(&volume.into_bytes()).into_iter();
-            files.map(|file| (file.name, file.extents)).collect()
+            deleted_files(&volume.into_bytes())
+                .into_iter()
+                .map(|file| (file.name, file.extents))
+                .collect()
         };
         let expected = HashSet::from([(Some("gone.jpg".to_owned()), vec![place_of(1)])]);
         for (leaves, [before, after]) in [
@@ -6791,8 +6825,11 @@ mod btrfs {
         let mut image = [vec![0; VOLUME_AT], volume.into_bytes()].concat();
         image[VOLUME_AT + BTRFS_SUPERBLOCK_AT..FIRST_COPY].fill(0);
         let start = |image: &[u8], partitions: &[usize]| {
-            let partitions = partitions.iter().map(|at| ByteOffset::new(*at as u64));
-            let found = volumes_without_superblocks(image, &partitions.collect::<Vec<_>>());
+            let partitions: Vec<_> = partitions
+                .iter()
+                .map(|at| ByteOffset::new(*at as u64))
+                .collect();
+            let found = volumes_without_superblocks(image, &partitions);
             assert_eq!(found.len(), 1);
             let (volume, _) = &found[0];
             usize::try_from(volume.range.start.get()).expect("within the image")
@@ -6940,11 +6977,14 @@ mod btrfs {
     fn a_btrfs_volume_can_have_more_trees_than_one_leaf_tells_of() {
         let mut volume = BtrfsVolume::new(VOLUME_BYTES);
         let names: Vec<String> = (0..12).map(|index| format!("{index:02}.jpg")).collect();
-        let files_by_name = names.iter().enumerate().map(|(index, name)| {
-            let at = BTRFS_DATA_AT + index * FILE_BYTES;
-            volume.add(&FilePlan::new(name, at, FILE_BYTES))
-        });
-        let files_by_name: Vec<_> = files_by_name.collect();
+        let files_by_name: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let at = BTRFS_DATA_AT + index * FILE_BYTES;
+                volume.add(&FilePlan::new(name, at, FILE_BYTES))
+            })
+            .collect();
         let [first, second, third, others @ ..] = files_by_name.as_slice() else {
             panic!("twelve files")
         };
@@ -7028,9 +7068,10 @@ mod btrfs {
         let mut src = Cursor::new(&image);
         let first = Btrfs::locate(&mut src, ANCHOR, &blocks).expect("the first");
         let others = Btrfs::from_blocks(&mut src, &blocks, &[&first], &[]);
-        let starts = others
+        let starts: Vec<_> = others
             .iter()
-            .map(|volume| volume.volume().range.start.get());
-        assert_eq!(starts.collect::<Vec<_>>(), [second_at]);
+            .map(|volume| volume.volume().range.start.get())
+            .collect();
+        assert_eq!(starts, [second_at]);
     }
 }

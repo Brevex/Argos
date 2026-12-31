@@ -19,12 +19,15 @@ fn digest(bytes: &[u8]) -> Digest {
 }
 
 fn finding(extents: &[(usize, usize)]) -> Finding {
-    let extents = extents.iter().map(|&(start, len)| range(start, len));
+    let extents: Vec<_> = extents
+        .iter()
+        .map(|&(start, len)| range(start, len))
+        .collect();
     Finding::new(
         Format::Jpeg,
         Stage::Carve,
         Confidence::ContiguousCarve,
-        extents.collect::<Vec<_>>(),
+        extents,
     )
 }
 

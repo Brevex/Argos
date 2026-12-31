@@ -139,14 +139,16 @@ fn a_jpeg_begins_with_a_marker_that_a_segment_follows() {
     assert_eq!(hits(&cut_by_the_window), [1]);
 
     let photo = photo_jpeg(64, 48, 0xDECD_0002);
-    let whole = (0..=0xFF).filter(|&code| {
-        let (start, rest) = photo.split_at(2);
-        let image = [start, &[0xFF, code, 0, 4, 0, 0], rest].concat();
-        let is_whole = matches!(verdict(Format::Jpeg, &image), Verdict::Whole(_));
-        assert!(!is_whole || !hits(&image).is_empty(), "{code:#x}");
-        is_whole
-    });
-    assert!(whole.count() > 16, "application data and more");
+    let whole = (0..=0xFF)
+        .filter(|&code| {
+            let (start, rest) = photo.split_at(2);
+            let image = [start, &[0xFF, code, 0, 4, 0, 0], rest].concat();
+            let is_whole = matches!(verdict(Format::Jpeg, &image), Verdict::Whole(_));
+            assert!(!is_whole || !hits(&image).is_empty(), "{code:#x}");
+            is_whole
+        })
+        .count();
+    assert!(whole > 16, "application data and more");
 }
 
 #[test]
@@ -607,9 +609,13 @@ fn every_png_colour_type_decodes_to_the_colours_it_stores() {
         if let Some(image) = raster::decode_rgba(Format::Png, &lacking_three_of_four_rows) {
             let (held, lacking) = image.rgba().split_at(expected.len());
             assert_eq!(held, expected, "colour type {colour}, {depth} bits");
-            let mut lacking = lacking.as_chunks::<4>().0.iter();
+            let is_black = lacking
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[r, g, b, _]| [r, g, b] == [&0; 3]);
             assert!(
-                lacking.all(|[r, g, b, _]| [r, g, b] == [&0; 3]),
+                is_black,
                 "colour type {colour}, {depth} bits, with one row of four"
             );
         }

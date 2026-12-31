@@ -533,8 +533,10 @@ impl NtfsRecord {
 
     fn clusters_in_use(&self) -> impl Iterator<Item = (u64, u64)> {
         let is_live = self.flags & Self::IN_USE != 0;
-        let runs = self.runs.iter().copied();
-        runs.filter(move |&(first, _)| is_live && first != NTFS_HOLE)
+        self.runs
+            .iter()
+            .copied()
+            .filter(move |&(first, _)| is_live && first != NTFS_HOLE)
     }
 
     #[must_use]
@@ -742,10 +744,11 @@ pub fn ntfs_index_buffer(entries: &[(u64, Vec<u8>)], removed: &[u64]) -> Vec<u8>
     let end_entry = structure(16, &[(8, &[16]), (12, &[IS_LAST])]);
     let mut buffer = vec![0; 4096];
     let mut write_list = |listed: &[&(u64, Vec<u8>)]| {
-        let entries = listed
+        let list: Vec<u8> = listed
             .iter()
-            .flat_map(|(record, key)| ntfs_index_entry(*record, key));
-        let list: Vec<u8> = entries.chain(end_entry.clone()).collect();
+            .flat_map(|(record, key)| ntfs_index_entry(*record, key))
+            .chain(end_entry.clone())
+            .collect();
         put(&mut buffer, FIRST_ENTRY_AT, &list);
         FIRST_ENTRY_AT + list.len() - HEADER_AT
     };
@@ -1431,8 +1434,11 @@ impl FatVolume {
 
     fn link(&mut self, clusters: &[u32]) {
         for (index, &cluster) in clusters.iter().enumerate() {
-            let next = clusters.get(index + 1).copied();
-            self.table[cluster as usize] = next.unwrap_or(self.end_of_chain());
+            let next = clusters
+                .get(index + 1)
+                .copied()
+                .unwrap_or(self.end_of_chain());
+            self.table[cluster as usize] = next;
         }
     }
 
@@ -1601,8 +1607,10 @@ impl FatVolume {
     pub fn tables(&self) -> Vec<Range<usize>> {
         let (first, copies) = table_area(self.kind);
         let len = (self.data_at - root_area_bytes(self.kind) - first) / copies;
-        let starts = (0..copies).map(|copy| first + copy * len);
-        starts.map(|start| start..start + len).collect()
+        (0..copies)
+            .map(|copy| first + copy * len)
+            .map(|start| start..start + len)
+            .collect()
     }
 
     fn encoded_table(&self) -> Vec<u8> {
@@ -1818,8 +1826,12 @@ fn fat_long_name_entries(name: &str, short: [u8; 11]) -> Vec<FatEntry> {
         }
         entry
     };
-    let parts = units.chunks(UNITS_PER_ENTRY).enumerate().rev();
-    parts.map(encode).collect()
+    units
+        .chunks(UNITS_PER_ENTRY)
+        .enumerate()
+        .rev()
+        .map(encode)
+        .collect()
 }
 
 fn exfat_entries(
@@ -1861,11 +1873,13 @@ fn exfat_entries(
 
 #[must_use]
 pub fn exfat_checksum(set: &[[u8; 32]]) -> u16 {
-    let bytes = set.as_flattened().iter().enumerate();
-    let covered = bytes.filter(|(at, _)| !(2..4).contains(at));
-    covered.fold(0_u16, |sum, (_, byte)| {
-        sum.rotate_right(1).wrapping_add(u16::from(*byte))
-    })
+    set.as_flattened()
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !(2..4).contains(at))
+        .fold(0_u16, |sum, (_, byte)| {
+            sum.rotate_right(1).wrapping_add(u16::from(*byte))
+        })
 }
 
 pub const APFS_BLOCK: usize = 4096;
@@ -1931,8 +1945,8 @@ impl ApfsFile {
             records.push((apfs_key(APFS_INODE, self.number), self.inode()));
             records.push((apfs_key(APFS_STREAM, self.stream), reference_count));
         }
-        let extents = self.extents.iter();
-        records.extend(extents.map(|extent| extent.record(self.stream)));
+        let extents = self.extents.iter().map(|extent| extent.record(self.stream));
+        records.extend(extents);
         records
     }
 
@@ -1974,8 +1988,10 @@ impl ApfsExtent {
         let mut key = apfs_key(APFS_EXTENT, stream);
         key.extend(self.at.to_le_bytes());
         let len_and_flags = self.len | u64::from(self.flags) << 56;
-        let value = [len_and_flags, self.block, self.key].map(u64::to_le_bytes);
-        (key, value.concat())
+        let value = [len_and_flags, self.block, self.key]
+            .map(u64::to_le_bytes)
+            .concat();
+        (key, value)
     }
 }
 
@@ -2220,12 +2236,13 @@ impl ApfsContainer {
 
     fn write_volume(&mut self, number: u64, volume: &mut ApfsVolume) -> Option<ApfsRecord> {
         const IS_UNENCRYPTED: u64 = 1;
-        let nodes = volume
+        let entries = volume
             .nodes
             .iter()
-            .map(|(&number, node)| node.entry(number));
-        let entries = nodes.chain(volume.snapshot_entries.iter().cloned());
-        let has_changed = self.write_object_map(&mut volume.map, entries.collect());
+            .map(|(&number, node)| node.entry(number))
+            .chain(volume.snapshot_entries.iter().cloned())
+            .collect();
+        let has_changed = self.write_object_map(&mut volume.map, entries);
         if has_changed || volume.superblock.is_none() {
             let superblock = structure(
                 APFS_BLOCK - APFS_HEADER,
@@ -2347,16 +2364,18 @@ impl ApfsContainer {
         } else {
             root + 1..=root + APFS_NODES_PER_LEVEL
         };
-        let leaves = nodes.range(leaves);
-        leaves
+        nodes
+            .range(leaves)
             .map(|(_, node)| node.block as usize * APFS_BLOCK)
             .collect()
     }
 
     #[must_use]
     pub fn object_map_offsets(&self, volume: u64) -> Vec<usize> {
-        let nodes = self.volumes[&volume].map.nodes.iter();
-        nodes
+        self.volumes[&volume]
+            .map
+            .nodes
+            .iter()
             .map(|(_, block)| *block as usize * APFS_BLOCK)
             .collect()
     }
@@ -2450,8 +2469,9 @@ fn apfs_node(level: u16, is_root: bool, has_fixed_sizes: bool, records: &[ApfsRe
             records.len()
         );
         let fields = [key_at, key.len(), value_at, value.len()];
-        let stated = fields.iter().step_by(if has_fixed_sizes { 2 } else { 1 });
-        let entry: Vec<u8> = stated
+        let entry: Vec<u8> = fields
+            .iter()
+            .step_by(if has_fixed_sizes { 2 } else { 1 })
             .flat_map(|&field| (field as u16).to_le_bytes())
             .collect();
         put_fields(
@@ -2674,8 +2694,8 @@ impl BtrfsChunk {
                 (24, &(len as u64).to_le_bytes()),
             ],
         );
-        let stripes = self.stripes().into_iter();
-        stripes
+        self.stripes()
+            .into_iter()
             .map(|(device, at)| ((device, BTRFS_DEVICE_EXTENT, at as u64), extent.clone()))
             .collect()
     }
@@ -2767,11 +2787,12 @@ impl BtrfsVolume {
 
     pub fn add_chunk(&mut self, kind: u64, at: usize, len: usize) {
         const FIRST_ADDRESS: u64 = 1 << 32;
-        let ends = self
+        let address = self
             .chunks
             .iter()
-            .map(|chunk| chunk.address + chunk.len as u64);
-        let address = ends.max().unwrap_or(FIRST_ADDRESS);
+            .map(|chunk| chunk.address + chunk.len as u64)
+            .max()
+            .unwrap_or(FIRST_ADDRESS);
         let (len, copies) = if kind & BTRFS_DUP == 0 {
             (len, vec![at])
         } else {
@@ -2854,8 +2875,10 @@ impl BtrfsVolume {
             let has_it = chunk.kind & BTRFS_DATA != 0 && skip < chunk.len;
             has_it.then_some(chunk.address + skip as u64)
         };
-        let mut chunks = self.chunks.iter();
-        chunks.find_map(find).expect("a chunk for the content")
+        self.chunks
+            .iter()
+            .find_map(find)
+            .expect("a chunk for the content")
     }
 
     fn offset_of(&self, address: u64) -> usize {
@@ -2863,8 +2886,10 @@ impl BtrfsVolume {
             let skip = address.checked_sub(chunk.address)? as usize;
             (skip < chunk.len).then(|| chunk.copies[0] + skip)
         };
-        let mut chunks = self.chunks.iter();
-        chunks.find_map(find).expect("a chunk with the address")
+        self.chunks
+            .iter()
+            .find_map(find)
+            .expect("a chunk with the address")
     }
 
     pub fn write(&mut self, tree: u64, leaves: &[&[&BtrfsFile]]) {
@@ -2879,11 +2904,16 @@ impl BtrfsVolume {
             let items: Vec<BtrfsItem> = files.iter().flat_map(|file| file.items()).collect();
             written.push(self.write_leaf(tree, &items, previous.get(index)));
         }
-        let files = leaves.iter().copied().flatten();
+        let extents = leaves
+            .iter()
+            .copied()
+            .flatten()
+            .flat_map(|file| file.extents.clone())
+            .collect();
         let written = BtrfsTree {
             root: self.write_nodes(tree, &written),
             leaves: written,
-            extents: files.flat_map(|file| file.extents.clone()).collect(),
+            extents,
             references: 1,
         };
         self.trees.insert(tree, written);
@@ -2909,8 +2939,10 @@ impl BtrfsVolume {
     }
 
     pub fn relocate_trees(&mut self, at: usize, len: usize) {
-        let mut chunks = self.chunks.iter();
-        let previous = chunks.find(|chunk| chunk.kind & BTRFS_METADATA != 0);
+        let previous = self
+            .chunks
+            .iter()
+            .find(|chunk| chunk.kind & BTRFS_METADATA != 0);
         self.remove_chunk(previous.expect("a chunk for trees").copies[0]);
         self.add_chunk(BTRFS_METADATA, at, len);
         for (number, mut tree) in std::mem::take(&mut self.trees) {
@@ -2942,10 +2974,13 @@ impl BtrfsVolume {
     fn extent_items(&self) -> Vec<BtrfsItem> {
         const REFERENCES: u64 = 1;
         const IS_DATA: u64 = 1;
-        let extents = self.trees.values().flat_map(|tree| &tree.extents);
-        let allocated = extents.filter(|extent| extent.address > 0);
-        let by_address: BTreeMap<u64, &BtrfsExtent> =
-            allocated.map(|extent| (extent.address, extent)).collect();
+        let by_address: BTreeMap<u64, &BtrfsExtent> = self
+            .trees
+            .values()
+            .flat_map(|tree| &tree.extents)
+            .filter(|extent| extent.address > 0)
+            .map(|extent| (extent.address, extent))
+            .collect();
         let encode = |(address, extent): (u64, &BtrfsExtent)| {
             let item = structure(
                 24,
@@ -2991,8 +3026,12 @@ impl BtrfsVolume {
     }
 
     fn device_count(&self) -> u64 {
-        let stripes = self.chunks.iter().flat_map(BtrfsChunk::stripes);
-        stripes.map(|(device, _)| device).max().unwrap_or(1)
+        self.chunks
+            .iter()
+            .flat_map(BtrfsChunk::stripes)
+            .map(|(device, _)| device)
+            .max()
+            .unwrap_or(1)
     }
 
     fn write_chunk_and_device_trees(&mut self) -> [BtrfsPointer; 2] {
@@ -3092,8 +3131,11 @@ impl BtrfsVolume {
 
     #[must_use]
     pub fn leaf_offsets(&self, tree: u64) -> Vec<usize> {
-        let leaves = self.trees[&tree].leaves.iter();
-        leaves.map(|leaf| self.offset_of(leaf.at.0)).collect()
+        self.trees[&tree]
+            .leaves
+            .iter()
+            .map(|leaf| self.offset_of(leaf.at.0))
+            .collect()
     }
 
     #[must_use]
@@ -3125,8 +3167,10 @@ impl BtrfsVolume {
         let (root, generation) = self.roots[self.roots.len() - 1];
         let [(chunk_root, _), _] = self.chunk_and_device_trees.expect("a chunk tree");
         let len = (self.bytes.len() as u64).to_le_bytes();
-        let mut chunks = self.chunks.iter();
-        let system = chunks.rfind(|chunk| chunk.kind & BTRFS_SYSTEM != 0);
+        let system = self
+            .chunks
+            .iter()
+            .rfind(|chunk| chunk.kind & BTRFS_SYSTEM != 0);
         let (key, chunk) = system.expect("a chunk for the chunk tree").item();
         let system_chunks = [btrfs_key(key), chunk].concat();
         let mut superblock = structure(

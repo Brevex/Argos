@@ -899,8 +899,8 @@ fn scanned_photographs_of_two_cameras() -> Case {
 }
 
 fn lines_from_the_cameras_on(printed: &str) -> Vec<&str> {
-    let lines = printed.lines();
-    lines
+    printed
+        .lines()
         .skip_while(|line| !line.starts_with("cameras"))
         .collect()
 }
@@ -1595,8 +1595,8 @@ mod serve {
 
     #[test]
     fn the_final_account_never_reports_an_unwritten_artifact_as_recovered() {
-        let icons = (0..8).map(|seed| icon_png(96, seed));
-        let medium = icons
+        let medium = (0..8)
+            .map(|seed| icon_png(96, seed))
             .chain([photo_jpeg(96, 96, 0x1234)])
             .enumerate()
             .fold(Disk::noisy(2 << 20, 0x5EED_0F0F), |disk, (index, image)| {
@@ -1618,8 +1618,7 @@ mod serve {
         assert!(!omitted.is_empty(), "{manifest}");
         assert_eq!(account["artifacts"], written.len(), "{account}");
         assert_eq!(account["omitted"], omitted.len(), "{account}");
-        let lengths = written.iter().map(|record| record["length"].as_u64());
-        let stored: Option<u64> = lengths.sum();
+        let stored: Option<u64> = written.iter().map(|record| record["length"].as_u64()).sum();
         assert_eq!(account["bytes"].as_u64(), stored, "{account}");
     }
 }
@@ -2048,8 +2047,9 @@ mod same_as_the_baseline {
         if names(&before) != names(&now) {
             return Some(format!("{:#?} and {:#?}", names(&before), names(&now)));
         }
-        let mut pairs = before.iter().zip(&now);
-        pairs
+        before
+            .iter()
+            .zip(&now)
             .find(|(before, now)| before != now)
             .map(|((name, before), (_, now))| {
                 let [was, is] = [before, now].map(|bytes| String::from_utf8_lossy(bytes));
@@ -2079,8 +2079,10 @@ mod same_as_the_baseline {
                 files.insert(path.display().to_string(), bytes);
             }
             let entries = fs::read_dir(&folder).expect("a folder");
-            let paths = entries.map(|entry| entry.expect("an entry").path());
-            folders.extend(paths.filter(|path| path.is_dir()));
+            let paths = entries
+                .map(|entry| entry.expect("an entry").path())
+                .filter(|path| path.is_dir());
+            folders.extend(paths);
         }
         outcome.extend(files);
         fs::remove_dir_all(results).expect("a folder of this test");

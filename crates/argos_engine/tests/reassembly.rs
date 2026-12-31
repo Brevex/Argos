@@ -774,9 +774,11 @@ fn a_join_that_decodes_but_shows_is_no_file() {
     for column in [at_the_start_of_a_row, late_in_a_row] {
         let marker = (30 * MCUS_PER_ROW + column) / usize::from(RESTART_INTERVAL);
         let end_of_marker = |image: &[u8]| {
-            let mut markers = (0..image.len() - 1)
-                .filter(|&at| image[at] == 0xFF && (0xD0..=0xD7).contains(&image[at + 1]));
-            markers.nth(marker - 1).expect("a marker there") + 2
+            (0..image.len() - 1)
+                .filter(|&at| image[at] == 0xFF && (0xD0..=0xD7).contains(&image[at + 1]))
+                .nth(marker - 1)
+                .expect("a marker there")
+                + 2
         };
         let own = with_comment_aligning(&own, end_of_marker(&own), BLOCK);
         let held = end_of_marker(&own);
@@ -1106,10 +1108,14 @@ mod rebuild {
             let beginning = range(self.start, inside(rebuilt.first_piece_len));
             let parts = rebuilt.parts.iter().map(|part| part.range);
             let extents: Vec<ByteRange> = iter::once(beginning).chain(parts).collect();
-            let data = extents.iter().flat_map(|extent| {
-                &self.disk[inside(extent.start.get())..inside(extent.end_saturating().get())]
-            });
-            (data.copied().collect(), extents)
+            let data = extents
+                .iter()
+                .flat_map(|extent| {
+                    &self.disk[inside(extent.start.get())..inside(extent.end_saturating().get())]
+                })
+                .copied()
+                .collect();
+            (data, extents)
         }
 
         fn compose(&self, rebuilt: &Rebuilt) -> Composed {
@@ -1121,8 +1127,10 @@ mod rebuild {
         }
 
         fn left_behind_gaps(&self) -> Vec<Range<usize>> {
-            let next_gaps = self.gaps[1..].iter().map(|gap| gap.start);
-            let ends = next_gaps.chain([self.image.len()]);
+            let ends = self.gaps[1..]
+                .iter()
+                .map(|gap| gap.start)
+                .chain([self.image.len()]);
             iter::zip(&self.gaps, ends)
                 .map(|(gap, end)| gap.end..end)
                 .filter(|left| !left.is_empty())
@@ -1288,8 +1296,9 @@ mod rebuild {
         let mut image = picture(Camera::COMPACT, 0x0A_0001);
         let gap = 10..30;
         let from = gap.end * BLOCK + 1024;
-        let mut pairs = image[from..].windows(2);
-        let stuffed_byte = pairs.position(|pair| pair == [0xFF, 0x00]);
+        let stuffed_byte = image[from..]
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0x00]);
         let filled = from + stuffed_byte.expect("a stuffed byte");
         image.insert(filled, FILL);
         assert_is_whole_jpeg(&image);
@@ -1881,8 +1890,9 @@ mod graft {
 
         let full_rows = (empty_rows + 1) * mcu_height..made.height() - mcu_height;
         let sampled = full_rows.step_by(SAMPLED_EVERY).flat_map(|row| {
-            let columns = (0..made.width()).step_by(SAMPLED_EVERY);
-            columns.map(move |column| (row, column))
+            (0..made.width())
+                .step_by(SAMPLED_EVERY)
+                .map(move |column| (row, column))
         });
         let is_neither_black_nor_white = |level: f64| (2.0..=253.0).contains(&level);
         let compare_below = |rows_above: u32| {
@@ -1908,8 +1918,9 @@ mod graft {
     fn brightness(picture: &PixelImage, row: u32, column: u32) -> f64 {
         let at = (row as usize * picture.width() as usize + column as usize)
             * PixelImage::BYTES_PER_PIXEL;
-        let channels = picture.rgba()[at..].iter().zip([0.299, 0.587, 0.114]);
-        channels
+        picture.rgba()[at..]
+            .iter()
+            .zip([0.299, 0.587, 0.114])
             .map(|(level, share)| f64::from(*level) * share)
             .sum()
     }
@@ -1922,8 +1933,9 @@ mod graft {
 
     fn redder_and_bluer_than_grey(picture: &PixelImage, graft: &Graft) -> [f64; 2] {
         let first_full_row = graft.resume_point.mcu_index / 64 * 16 + 16;
-        let rows = (first_full_row..picture.height()).step_by(4);
-        let sampled = rows.flat_map(|row| (0..picture.width()).step_by(4).map(move |x| (row, x)));
+        let sampled = (first_full_row..picture.height())
+            .step_by(4)
+            .flat_map(|row| (0..picture.width()).step_by(4).map(move |x| (row, x)));
         [0, 2].map(|channel| {
             mean(sampled.clone().map(|(row, column)| {
                 let at = (row * picture.width() + column) as usize * PixelImage::BYTES_PER_PIXEL;
@@ -2335,8 +2347,8 @@ mod graft {
     }
 
     fn last_marker(image: &[u8], kind: u8) -> usize {
-        let mut pairs = image.windows(2);
-        pairs
+        image
+            .windows(2)
             .rposition(|pair| pair == [0xFF, kind])
             .expect("such a marker")
     }

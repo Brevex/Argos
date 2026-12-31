@@ -183,8 +183,11 @@ fn the_rules_keep_their_precision_and_recall() {
 
 fn drawn(side: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 4]) -> PixelImage {
     let at = |index: u32| (index % side, index / side);
-    let rgba = (0..side * side).map(at).flat_map(|(x, y)| pixel(x, y));
-    PixelImage::new(side, side, rgba.collect())
+    let rgba = (0..side * side)
+        .map(at)
+        .flat_map(|(x, y)| pixel(x, y))
+        .collect();
+    PixelImage::new(side, side, rgba)
 }
 
 fn shade(level: u32) -> u8 {
@@ -236,15 +239,20 @@ fn half_as_large(image: &PixelImage) -> PixelImage {
 }
 
 fn encoded_again(image: &PixelImage, noise: &mut Noise) -> PixelImage {
-    let pixels = image.rgba().as_chunks::<4>().0.iter();
-    let rgba = pixels.flat_map(|[red, green, blue, alpha]| {
-        let mut near = |level: u8| {
-            let off = u8::try_from(noise.below(13)).expect("below thirteen");
-            level.saturating_add(off).saturating_sub(6)
-        };
-        [near(*red), near(*green), near(*blue), *alpha]
-    });
-    PixelImage::new(image.width(), image.height(), rgba.collect())
+    let rgba = image
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|[red, green, blue, alpha]| {
+            let mut near = |level: u8| {
+                let off = u8::try_from(noise.below(13)).expect("below thirteen");
+                level.saturating_add(off).saturating_sub(6)
+            };
+            [near(*red), near(*green), near(*blue), *alpha]
+        })
+        .collect();
+    PixelImage::new(image.width(), image.height(), rgba)
 }
 
 #[test]
