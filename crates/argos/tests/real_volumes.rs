@@ -1,25 +1,3 @@
-//! What comes back from volumes that Linux wrote.
-//!
-//! The other tests read volumes that `argos_engine::fixture` builds. It follows
-//! the same descriptions of the formats as the readers do, so it cannot tell
-//! what both have wrong. These format an ordinary file, mount it, and use it as
-//! a person does.
-//!
-//! Only the administrator can mount, so these run when they are asked for:
-//!
-//! ```sh
-//! cargo test --config "target.'cfg(unix)'.runner='sudo'" \
-//!     -p argos --test real_volumes -- --ignored
-//! ```
-//!
-//! They need `btrfs-progs`, `dosfstools`, `exfatprogs` and `ntfs-3g`. There is no
-//! APFS here, because Linux cannot write it without a driver from elsewhere.
-//!
-//! The one about Windows mounts nothing, and so runs for anybody:
-//!
-//! ```sh
-//! cargo test -p argos --test real_volumes -- --ignored windows
-//! ```
 #![cfg(target_os = "linux")]
 
 use std::collections::HashSet;
@@ -35,120 +13,133 @@ use argos_engine::fixture::images::{Disk, noisy_png, photo_jpeg};
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// Bytes of a volume. No system here makes a much smaller one.
 const VOLUME_BYTES: u64 = 128 << 20;
-
 const SECTOR: usize = 512;
 
-/// The one photograph that nobody deletes.
 const KEPT: &str = "keep this one.jpg";
-
-/// The one that is a PNG.
 const SCREENSHOT: &str = "DCIM/screenshot.png";
 
-/// A file system, and the program that writes it.
+const PATHS_AND_WIDTHS: [(&str, u16); 10] = [
+    (KEPT, 640),
+    ("IMG_0042.JPG", 960),
+    ("beach.jpg", 640),
+    ("childhood birthday party 1998.jpg", 1600),
+    ("férias de natal.jpg", 800),
+    ("small.jpg", 320),
+    (SCREENSHOT, 240),
+    ("DCIM/100CANON/IMG_0001.JPG", 640),
+    ("DCIM/100CANON/IMG_0002.JPG", 720),
+    ("DCIM/100CANON/a long name for a photograph.jpeg", 800),
+];
+
 struct System {
-    /// What `mount` calls it.
-    kind: &'static str,
-    options: &'static str,
-    /// Formats the file whose path follows. What the file has stays in it, as
-    /// it does on a disk that knows no TRIM.
-    format: &'static [&'static str],
-    /// Whether the name of a file stays on the volume when it is deleted.
-    keeps_names: bool,
+    mount_type: &'static str,
+    mount_options: &'static str,
+    mkfs: &'static [&'static str],
+    keeps_names_of_deleted: bool,
 }
 
 const SYSTEMS: [System; 8] = [
     System {
-        kind: "ext4",
-        options: "loop",
-        format: &["mkfs.ext4", "-q", "-F", "-E", "nodiscard"],
-        keeps_names: true,
+        mount_type: "ext4",
+        mount_options: "loop",
+        mkfs: &["mkfs.ext4", "-q", "-F", "-E", "nodiscard"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "ntfs3",
-        options: "loop",
-        format: &["mkfs.ntfs", "-Q", "-F", "-q"],
-        keeps_names: false,
+        mount_type: "ntfs3",
+        mount_options: "loop",
+        mkfs: &["mkfs.ntfs", "-Q", "-F", "-q"],
+        keeps_names_of_deleted: false,
     },
     System {
-        kind: "ntfs-3g",
-        options: "loop",
-        format: &["mkfs.ntfs", "-Q", "-F", "-q"],
-        keeps_names: true,
+        mount_type: "ntfs-3g",
+        mount_options: "loop",
+        mkfs: &["mkfs.ntfs", "-Q", "-F", "-q"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "vfat",
-        options: "loop,utf8",
-        format: &["mkfs.vfat", "-F", "32"],
-        keeps_names: true,
+        mount_type: "vfat",
+        mount_options: "loop,utf8",
+        mkfs: &["mkfs.vfat", "-F", "32"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "vfat",
-        options: "loop,utf8",
-        format: &["mkfs.vfat", "-F", "16"],
-        keeps_names: true,
+        mount_type: "vfat",
+        mount_options: "loop,utf8",
+        mkfs: &["mkfs.vfat", "-F", "16"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "vfat",
-        options: "loop,utf8",
-        format: &["mkfs.vfat", "-F", "12"],
-        keeps_names: true,
+        mount_type: "vfat",
+        mount_options: "loop,utf8",
+        mkfs: &["mkfs.vfat", "-F", "12"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "exfat",
-        options: "loop",
-        format: &["mkfs.exfat"],
-        keeps_names: true,
+        mount_type: "exfat",
+        mount_options: "loop",
+        mkfs: &["mkfs.exfat"],
+        keeps_names_of_deleted: true,
     },
     System {
-        kind: "btrfs",
-        options: "loop,nodiscard",
-        format: &["mkfs.btrfs", "-q", "-K", "-f"],
-        keeps_names: true,
+        mount_type: "btrfs",
+        mount_options: "loop,nodiscard",
+        mkfs: &["mkfs.btrfs", "-q", "-K", "-f"],
+        keeps_names_of_deleted: true,
     },
 ];
 
 impl System {
-    /// The first of those that `mount` calls `kind`.
-    fn of(kind: &str) -> &'static Self {
-        let mut systems = SYSTEMS.iter();
-        systems.find(|system| system.kind == kind).expect(kind)
+    fn mounted_as(mount_type: &str) -> &'static Self {
+        let system = SYSTEMS
+            .iter()
+            .find(|system| system.mount_type == mount_type);
+        system.expect(mount_type)
     }
 
-    /// What tells it from the others in a message.
-    fn name(&self) -> String {
-        format!("{} by {}", self.kind, self.format.join(" "))
+    fn description(&self) -> String {
+        format!("{} by {}", self.mount_type, self.mkfs.join(" "))
     }
 }
 
-/// Runs what has to succeed.
 fn run(program: &mut Command) {
-    let output = program.output();
-    let output = output.unwrap_or_else(|error| panic!("{program:?}: {error}"));
+    let output = program
+        .output()
+        .unwrap_or_else(|error| panic!("{program:?}: {error}"));
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{program:?}: {said}");
 }
 
-/// Has the systems write what they still hold in memory.
 fn sync() {
     run(&mut Command::new("sync"));
 }
 
-/// An image file with a volume in it.
+struct Mount(PathBuf);
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        let status = Command::new("umount").arg(&self.0).status();
+        let is_unmounted = status.is_ok_and(|status| status.success());
+        let path = self.0.display();
+        assert!(is_unmounted || thread::panicking(), "{path} stays mounted");
+    }
+}
+
 struct Volume(TempDir);
 
 impl Volume {
     fn of(system: &System) -> Self {
         let volume = Self::blank(VOLUME_BYTES);
-        volume.format(system);
+        volume.format(system, &[]);
         volume
     }
 
     fn blank(len: u64) -> Self {
         let volume = Self(tempfile::tempdir().expect("a temporary folder"));
-        let image = File::create(volume.image()).expect("an image file");
-        image.set_len(len).expect("room for a volume");
+        File::create(volume.image())
+            .and_then(|image| image.set_len(len))
+            .expect("room for a volume");
         volume
     }
 
@@ -156,82 +147,64 @@ impl Volume {
         self.0.path().join("volume.img")
     }
 
-    fn format(&self, system: &System) {
-        self.format_with(system, &[]);
-    }
-
-    fn format_with(&self, system: &System, more: &[&OsStr]) {
-        let [program, options @ ..] = system.format else {
-            panic!("{} has no program", system.kind)
+    fn format(&self, system: &System, more_options: &[&OsStr]) {
+        let [program, options @ ..] = system.mkfs else {
+            panic!("{} has no program", system.mount_type)
         };
-        run(Command::new(program)
-            .args(options)
-            .args(more)
-            .arg(self.image()));
+        let mut mkfs = Command::new(program);
+        run(mkfs.args(options).args(more_options).arg(self.image()));
     }
 
-    /// Formats the volume with the `photos` on it, which is not mounted for that.
-    fn format_holding<'a>(&self, system: &System, photos: impl Iterator<Item = &'a Photo>) {
+    fn format_without_a_mount<'a>(
+        &self,
+        system: &System,
+        photos: impl IntoIterator<Item = &'a Photo>,
+    ) {
         let folder = tempfile::tempdir().expect("a folder for the photographs");
-        let photos: Vec<_> = photos.inspect(|photo| photo.write(folder.path())).collect();
-        let with_folder = |option: &str| {
-            self.format_with(system, &[OsStr::new(option), folder.path().as_os_str()]);
-        };
-        match system.kind {
-            "ext4" => with_folder("-d"),
-            "btrfs" => with_folder("--rootdir"),
+        let photos: Vec<&Photo> = photos.into_iter().collect();
+        for photo in &photos {
+            photo.write(folder.path());
+        }
+        let with_the_folder =
+            |option: &str| self.format(system, &[option.as_ref(), folder.path().as_ref()]);
+        match system.mount_type {
+            "ext4" => with_the_folder("-d"),
+            "btrfs" => with_the_folder("--rootdir"),
             "ntfs3" => {
-                self.format(system);
-                for photo in photos {
-                    // It makes no folders.
+                self.format(system, &[]);
+                for Photo { path, .. } in photos {
                     let mut copy = Command::new("ntfscp");
                     copy.env("LC_ALL", "C.UTF-8").arg("-q").arg(self.image());
-                    run(copy.arg(folder.path().join(photo.path)).arg(photo.path));
+                    run(copy.arg(folder.path().join(path)).arg(path));
                 }
             }
-            kind => panic!("nothing here fills {kind}"),
+            other => panic!("nothing here fills {other}"),
         }
     }
 
-    /// Lets `act` use the volume. Afterwards everything is on it.
     fn mounted(&self, system: &System, act: impl FnOnce(&Path)) {
-        /// Unmounts also when a test fails.
-        struct Mounted(PathBuf);
-
-        impl Drop for Mounted {
-            fn drop(&mut self) {
-                let ended = Command::new("umount").arg(&self.0).status();
-                let is_free = ended.is_ok_and(|status| status.success());
-                assert!(
-                    is_free || thread::panicking(),
-                    "{} stays mounted",
-                    self.0.display()
-                );
-            }
-        }
-
         let at = self.0.path().join("mounted");
         fs::create_dir_all(&at).expect("a folder to mount on");
-        let how = ["-t", system.kind, "-o", system.options];
-        run(Command::new("mount").args(how).arg(self.image()).arg(&at));
-        let mounted = Mounted(at);
-        act(&mounted.0);
+        let mut mount = Command::new("mount");
+        mount.args(["-t", system.mount_type, "-o", system.mount_options]);
+        run(mount.arg(self.image()).arg(&at));
+        let mount = Mount(at);
+        act(&mount.0);
         sync();
     }
 
-    /// Those of the `photos` that are still in the volume, wherever that is.
-    /// What a system writes about itself can take the place of a deleted file.
-    fn left<'a>(&self, photos: &'a [Photo]) -> Vec<&'a Photo> {
+    fn not_written_over<'a>(&self, photos: &'a [Photo]) -> Vec<&'a Photo> {
         let image = fs::read(self.image()).expect("the volume");
         let sectors: HashSet<_> = image.as_chunks::<SECTOR>().0.iter().collect();
-        let is_left = |photo: &&Photo| {
-            let (whole, _) = photo.bytes.as_chunks::<SECTOR>();
-            whole.iter().all(|sector| sectors.contains(sector))
-        };
-        photos.iter().filter(is_left).collect()
+        photos
+            .iter()
+            .filter(|photo| {
+                let (of_the_photo, _) = photo.bytes.as_chunks::<SECTOR>();
+                of_the_photo.iter().all(|sector| sectors.contains(sector))
+            })
+            .collect()
     }
 
-    /// Everything that a scan of the volume brings back.
     fn scan(&self, options: &[&str]) -> Vec<Artifact> {
         let session = tempfile::tempdir_in(self.0.path()).expect("a folder for the session");
         let mut scan = Command::new(env!("CARGO_BIN_EXE_argos"));
@@ -239,38 +212,53 @@ impl Volume {
         scan.arg("--out").arg(session.path());
         run(scan.args(["--min-long-side", "0"]).args(options));
 
-        let read = |name: &str| fs::read(session.path().join(name)).expect("a file of the session");
-        let manifest: Value = serde_json::from_slice(&read("manifest.json")).expect("JSON");
-        assert_formatted(manifest["volumes"].as_array().expect("a list"));
-        let artifacts = manifest["artifacts"].as_array().expect("a list");
-        let text = |value: &Value| value.as_str().map(str::to_owned);
-        let image = File::open(self.image()).expect("the volume");
-        let on_volume = |extent: &Value| {
-            let number = |key: &str| extent[key].as_u64().expect("a number");
-            let mut bytes = vec![0; usize::try_from(number("length")).expect("a length")];
-            let read = image.read_exact_at(&mut bytes, number("offset"));
-            read.expect("an extent inside the volume");
-            bytes
-        };
-        artifacts
+        let manifest = fs::read(session.path().join("manifest.json")).expect("a manifest");
+        let manifest: Value = serde_json::from_slice(&manifest).expect("JSON");
+        assert_formatted_during_this_test(list(&manifest["volumes"]));
+        list(&manifest["artifacts"])
             .iter()
-            .map(|artifact| Artifact {
-                bytes: read(artifact["name"].as_str().expect("a file name")),
-                name: text(&artifact["recovered_name"]),
-                folder: text(&artifact["recovered_folder"]),
-                is_dated: artifact["modified_unix"].is_i64(),
-                is_from_metadata: artifact["stage"] == "filesystem",
-                share: match artifact["confidence"].as_str().expect("a tier") {
-                    "partial-or-thumbnail" => Share::Beginning,
-                    "rebuilt" | "grafted" => {
-                        let extents = artifact["extents"].as_array().expect("a list");
-                        Share::Pieces(extents.iter().map(on_volume).collect())
-                    }
-                    _ => Share::Whole,
-                },
-            })
+            .map(|record| self.read_artifact(record, session.path()))
             .collect()
     }
+
+    fn read_artifact(&self, record: &Value, session: &Path) -> Artifact {
+        let text = |field: &str| record[field].as_str().map(str::to_owned);
+        let file = session.join(text("name").expect("a file name"));
+        let extents = list(&record["extents"]).iter();
+        Artifact {
+            bytes: fs::read(file).expect("a file of the session"),
+            name: text("recovered_name"),
+            folder: text("recovered_folder"),
+            is_dated: record["modified_unix"].is_i64(),
+            is_from_metadata: record["stage"] == "filesystem",
+            share: match record["confidence"].as_str().expect("a tier") {
+                "partial-or-thumbnail" => Share::UpToWhereItStopsDecoding,
+                "rebuilt" | "grafted" => Share::PiecesOnTheVolume(
+                    extents.map(|extent| self.read_extent(extent)).collect(),
+                ),
+                _ => Share::Whole,
+            },
+        }
+    }
+
+    fn read_extent(&self, extent: &Value) -> Vec<u8> {
+        let number = |field: &str| extent[field].as_u64().expect("a number");
+        let mut bytes = vec![0; usize::try_from(number("length")).expect("a length")];
+        File::open(self.image())
+            .and_then(|image| image.read_exact_at(&mut bytes, number("offset")))
+            .expect("an extent inside the volume");
+        bytes
+    }
+}
+
+fn list(value: &Value) -> &[Value] {
+    value.as_array().expect("a list")
+}
+
+enum Share {
+    Whole,
+    UpToWhereItStopsDecoding,
+    PiecesOnTheVolume(Vec<Vec<u8>>),
 }
 
 struct Artifact {
@@ -282,193 +270,153 @@ struct Artifact {
     share: Share,
 }
 
-/// How much of a photograph an artifact is.
-enum Share {
-    Whole,
-    Beginning,
-    /// What is left of it around what was written over, as the volume has it. The
-    /// artifact has other bytes: grey for what is gone, and perhaps the header of
-    /// another photograph.
-    Pieces(Vec<Vec<u8>>),
-}
-
-/// A photograph, and where it is on a volume.
 struct Photo {
-    path: &'static str,
+    path: String,
     bytes: Vec<u8>,
 }
 
 impl Photo {
-    fn name(&self) -> &'static str {
-        self.path.rsplit('/').next().unwrap_or(self.path)
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
     }
 
-    /// The same in no folder.
     fn in_the_root(self) -> Self {
-        let path = self.name();
+        let path = self.name().to_owned();
         Self { path, ..self }
     }
 
-    /// Whether it was called `name`. FAT writes the mark of a deleted file over
-    /// the first letter of a name that has no more than eight and an extension.
-    /// Such a name is there in capitals too, which are what is left of it when the
-    /// entry before, with the small letters, was written over.
     fn is_called(&self, name: &str) -> bool {
         let own = self.name();
-        let is_marked = own.len() == name.len() && name.starts_with('_') && own[1..] == name[1..];
-        own == name || is_marked || own.to_ascii_uppercase() == name
+        let is_deleted_from_fat =
+            own.len() == name.len() && name.starts_with('_') && own[1..] == name[1..];
+        let is_short_name_of_fat = own.to_ascii_uppercase() == name;
+        own == name || is_deleted_from_fat || is_short_name_of_fat
     }
 
-    /// Whether it was in `folder`, a path that begins with a slash when all of it
-    /// is known.
     fn is_in(&self, folder: &str) -> bool {
         let own = self.path.rsplit_once('/').map_or("", |(own, _)| own);
         let own = format!("/{own}");
-        let is_end = || own.ends_with(&format!("/{folder}"));
-        own == folder || !folder.starts_with('/') && is_end()
+        let is_known_from_the_root = folder.starts_with('/');
+        own == folder || !is_known_from_the_root && own.ends_with(&format!("/{folder}"))
     }
 
-    /// Whether `artifact` is it, or a part of it and of nothing else.
     fn is_source_of(&self, artifact: &Artifact) -> bool {
         match &artifact.share {
             Share::Whole => self.bytes == artifact.bytes,
-            // Where a beginning ends is where it no longer decodes, which is not
-            // right behind the last byte that is its own.
-            Share::Beginning => self.bytes.get(..SECTOR) == artifact.bytes.get(..SECTOR),
-            Share::Pieces(pieces) => {
-                let mut rest = self.bytes.as_slice();
-                pieces.iter().all(|piece| {
-                    let mut parts = rest.windows(piece.len());
-                    let Some(at) = parts.position(|part| part == piece) else {
-                        return false;
-                    };
-                    rest = &rest[at + piece.len()..];
-                    true
-                })
+            Share::UpToWhereItStopsDecoding => {
+                self.bytes.get(..SECTOR) == artifact.bytes.get(..SECTOR)
             }
+            Share::PiecesOnTheVolume(pieces) => self.has_in_this_order(pieces),
         }
     }
 
+    fn has_in_this_order(&self, pieces: &[Vec<u8>]) -> bool {
+        let mut rest = self.bytes.as_slice();
+        pieces.iter().all(|piece| {
+            let mut places = rest.windows(piece.len());
+            let Some(at) = places.position(|place| place == piece) else {
+                return false;
+            };
+            rest = &rest[at + piece.len()..];
+            true
+        })
+    }
+
     fn write(&self, root: &Path) {
-        let path = root.join(self.path);
+        let path = root.join(&self.path);
         let folder = path.parent().expect("a folder");
         fs::create_dir_all(folder).expect("a folder on the volume");
         fs::write(path, &self.bytes).expect("room on the volume");
     }
 
-    /// The artifact that is the whole photograph.
-    ///
-    /// # Panics
-    ///
-    /// When there is none, or more than one.
-    fn found<'a>(&self, artifacts: &'a [Artifact], case: &str) -> &'a Artifact {
+    fn find_whole<'a>(&self, artifacts: &'a [Artifact], case: &str) -> &'a Artifact {
+        let path = &self.path;
         let mut whole = artifacts.iter().filter(|found| found.bytes == self.bytes);
-        let (first, second) = (whole.next(), whole.next());
-        assert!(
-            second.is_none(),
-            "{} came back twice from {case}",
-            self.path
-        );
-        first.unwrap_or_else(|| panic!("{} did not come back from {case}", self.path))
+        let first = whole.next();
+        assert!(whole.next().is_none(), "{path} came back twice from {case}");
+        first.unwrap_or_else(|| panic!("{path} did not come back from {case}"))
     }
 }
 
-/// Ten photographs as a person keeps them. `batch` tells those of one test from
-/// each other.
 fn photos(batch: u64) -> Vec<Photo> {
-    let paths = [
-        KEPT,
-        "IMG_0042.JPG",
-        "beach.jpg",
-        "childhood birthday party 1998.jpg",
-        "férias de natal.jpg",
-        "small.jpg",
-        SCREENSHOT,
-        "DCIM/100CANON/IMG_0001.JPG",
-        "DCIM/100CANON/IMG_0002.JPG",
-        "DCIM/100CANON/a long name for a photograph.jpeg",
-    ];
-    let sizes = [640, 960, 640, 1600, 800, 320, 240, 640, 720, 800];
-    (0..)
-        .zip(paths.into_iter().zip(sizes))
-        .map(|(index, (path, width))| {
-            let seed = batch * 100 + index;
-            let bytes = if path == SCREENSHOT {
+    (batch * 100..)
+        .zip(PATHS_AND_WIDTHS)
+        .map(|(seed, (path, width))| Photo {
+            path: path.to_owned(),
+            bytes: if path == SCREENSHOT {
                 noisy_png(width.into(), 180, seed)
             } else {
                 photo_jpeg(width, width / 4 * 3, seed)
-            };
-            Photo { path, bytes }
+            },
         })
         .collect()
 }
 
-/// The first of a `batch`, with other paths.
-fn photos_at<const N: usize>(paths: [&'static str; N], batch: u64) -> Vec<Photo> {
-    let photos = photos(batch).into_iter().zip(paths);
-    photos
+fn photos_at(paths: impl IntoIterator<Item = String>, batch: u64) -> Vec<Photo> {
+    photos(batch)
+        .into_iter()
+        .zip(paths)
         .map(|(photo, path)| Photo { path, ..photo })
         .collect()
 }
 
-/// Asserts that every artifact is one of the `photos`, or what is left of one, and
-/// that none has the name or the folder of another.
-fn assert_true<'a>(
+fn assert_nothing_is_invented<'a>(
     artifacts: &[Artifact],
     photos: impl IntoIterator<Item = &'a Photo>,
     case: &str,
 ) {
-    let photos: Vec<_> = photos.into_iter().collect();
+    let photos: Vec<&Photo> = photos.into_iter().collect();
     for artifact in artifacts {
-        let Artifact {
-            bytes,
-            name,
-            folder,
-            ..
-        } = artifact;
-        let photo = photos.iter().find(|photo| photo.is_source_of(artifact));
-        let photo = photo.unwrap_or_else(|| {
-            let len = bytes.len();
+        let (name, folder) = (artifact.name.as_deref(), artifact.folder.as_deref());
+        let source = photos.iter().find(|photo| photo.is_source_of(artifact));
+        let photo = source.unwrap_or_else(|| {
+            let len = artifact.bytes.len();
             panic!("{case}: {len} bytes, called {name:?}, are no photograph")
         });
-        let is_right = name.as_deref().is_none_or(|name| photo.is_called(name));
-        assert!(is_right, "{case}: {} is called {name:?}", photo.path);
-        let is_there = folder.as_deref().is_none_or(|folder| photo.is_in(folder));
-        assert!(is_there, "{case}: {} is in {folder:?}", photo.path);
+        let path = &photo.path;
+        let is_its_name = name.is_none_or(|name| photo.is_called(name));
+        assert!(is_its_name, "{case}: {path} is called {name:?}");
+        let is_its_folder = folder.is_none_or(|folder| photo.is_in(folder));
+        assert!(is_its_folder, "{case}: {path} is in {folder:?}");
     }
 }
 
-/// Asserts that all of the `photos` that were deleted and are `left` were found
-/// by what the volume says of them, and that they are most.
-fn assert_deleted(artifacts: &[Artifact], left: &[&Photo], system: &System) {
-    let name = system.name();
-    assert!(left.len() > 7, "{name} left {} of 10", left.len());
-    for photo in left.iter().filter(|photo| photo.path != KEPT) {
-        let found = photo.found(artifacts, &name);
-        let case = format!("{} on {name}", photo.path);
+fn assert_deleted_are_found_by_metadata(
+    artifacts: &[Artifact],
+    not_written_over: &[&Photo],
+    system: &System,
+) {
+    let (system_name, count) = (system.description(), not_written_over.len());
+    assert!(count > 7, "{system_name} left {count} of 10");
+    for photo in not_written_over.iter().filter(|photo| photo.path != KEPT) {
+        let found = photo.find_whole(artifacts, &system_name);
+        let case = format!("{} on {system_name}", photo.path);
         assert!(found.is_from_metadata, "{case}");
-        assert!(found.name.is_some() || !system.keeps_names, "{case}");
+        assert!(
+            found.name.is_some() || !system.keeps_names_of_deleted,
+            "{case}"
+        );
     }
 }
 
-/// Asserts that no volume says that it was formatted at any time but in this test,
-/// and that those of today say it when their system records it.
-fn assert_formatted(volumes: &[Value]) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.expect("a clock").as_secs();
+fn assert_formatted_during_this_test(volumes: &[Value]) {
+    const LONGER_THAN_A_TEST_TAKES: u64 = 3600;
+
+    let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = since_1970.expect("a clock").as_secs();
     for volume in volumes {
-        let formatted = volume["formatted_unix"].as_u64();
-        let records_it =
-            ["ntfs", "ext4", "btrfs"].contains(&volume["kind"].as_str().expect("a kind"));
-        let says_it = records_it && volume["origin"] == "current";
-        let is_right = formatted.map_or(!says_it, |at| (now - 3600..=now).contains(&at));
+        let kind = volume["kind"].as_str().expect("a kind");
+        let has_to_say_when =
+            ["ntfs", "ext4", "btrfs"].contains(&kind) && volume["origin"] == "current";
+        let is_right = match volume["formatted_unix"].as_u64() {
+            Some(formatted) => (now - LONGER_THAN_A_TEST_TAKES..=now).contains(&formatted),
+            None => !has_to_say_when,
+        };
         assert!(is_right, "at {now}: {volume}");
     }
 }
 
-/// Writes files of `len` bytes that are no picture until the volume is full, and
-/// says how many there was room for. Their names are numbers.
-fn fill(folder: &Path, len: usize) -> usize {
+fn fill_with_numbered_files(folder: &Path, len: usize) -> usize {
     let content = Disk::noisy(len, 0x0005_EED0).into_bytes();
     let mut count = 0;
     while fs::write(folder.join(count.to_string()), &content).is_ok() {
@@ -477,16 +425,26 @@ fn fill(folder: &Path, len: usize) -> usize {
     count
 }
 
+fn leave_room_only_between_files(root: &Path) {
+    let others = root.join("others");
+    fs::create_dir(&others).expect("a folder on the volume");
+    let count = fill_with_numbered_files(&others, 24 * 1024);
+    sync();
+    for number in (1..count).step_by(2) {
+        fs::remove_file(others.join(number.to_string())).expect("a file on the volume");
+    }
+    sync();
+}
+
 fn write(photos: &[Photo], root: &Path) {
     for photo in photos {
         photo.write(root);
     }
 }
 
-/// Deletes the `photos`, but not the one that is kept.
-fn delete(photos: &[Photo], root: &Path) {
+fn delete_all_but_the_kept(photos: &[Photo], root: &Path) {
     for photo in photos.iter().filter(|photo| photo.path != KEPT) {
-        fs::remove_file(root.join(photo.path)).expect("a file on the volume");
+        fs::remove_file(root.join(&photo.path)).expect("a file on the volume");
     }
 }
 
@@ -504,17 +462,18 @@ fn deleted_photographs_come_back_with_their_names() {
             write(&photos, root);
         });
         volume.mounted(system, |root| {
-            delete(&photos, root);
+            delete_all_but_the_kept(&photos, root);
             sync();
             fs::remove_dir_all(root.join("DCIM")).expect("a folder on the volume");
         });
 
         let artifacts = volume.scan(&[]);
 
-        let case = system.name();
-        assert_true(&artifacts, &photos, &case);
-        assert_deleted(&artifacts, &volume.left(&photos), system);
-        let kept = photos[0].found(&artifacts, &case);
+        let case = system.description();
+        assert_nothing_is_invented(&artifacts, &photos, &case);
+        let not_written_over = volume.not_written_over(&photos);
+        assert_deleted_are_found_by_metadata(&artifacts, &not_written_over, system);
+        let kept = photos[0].find_whole(&artifacts, &case);
         assert!(!kept.is_from_metadata, "it exists on {case}");
     }
 }
@@ -526,71 +485,52 @@ fn photographs_that_lay_in_pieces_come_back_whole() {
     for system in &SYSTEMS {
         let volume = Volume::of(system);
         volume.mounted(system, |root| {
-            // The only room there is lies between files.
-            let others = root.join("others");
-            fs::create_dir(&others).expect("a folder on the volume");
-            let count = fill(&others, 24 * 1024);
-            sync();
-            for index in (1..count).step_by(2) {
-                fs::remove_file(others.join(index.to_string())).expect("a file on the volume");
-            }
-            sync();
+            leave_room_only_between_files(root);
             write(&photos, root);
         });
-        volume.mounted(system, |root| delete(&photos, root));
+        volume.mounted(system, |root| delete_all_but_the_kept(&photos, root));
 
         let artifacts = volume.scan(&[]);
 
-        assert_true(&artifacts, &photos, &system.name());
-        assert_deleted(&artifacts, &volume.left(&photos), system);
+        assert_nothing_is_invented(&artifacts, &photos, &system.description());
+        let not_written_over = volume.not_written_over(&photos);
+        assert_deleted_are_found_by_metadata(&artifacts, &not_written_over, system);
     }
 }
 
 #[test]
 #[ignore = "mounts image files, which only the administrator can"]
 fn a_place_that_two_photographs_had_is_that_of_the_last() {
-    const PATHS: [&str; 10] = [
-        "new 0.jpg",
-        "new 1.jpg",
-        "new 2.jpg",
-        "new 3.jpg",
-        "new 4.jpg",
-        "new 5.jpg",
-        "new 6.jpg",
-        "new 7.jpg",
-        "new 8.jpg",
-        "new 9.jpg",
-    ];
-
     let old = photos(3);
-    let new = photos_at(PATHS, 4);
+    let new = photos_at((0..10).map(|number| format!("new {number}.jpg")), 4);
+    let leave_only_the_room_of_the_old = |root: &Path| {
+        write(&old, root);
+        sync();
+        fill_with_numbered_files(root, 1 << 20);
+        delete_all_but_the_kept(&old, root);
+    };
+    let write_and_delete_the_new = |root: &Path| {
+        let has_room = |photo: &&Photo| fs::write(root.join(&photo.path), &photo.bytes).is_ok();
+        let written: Vec<_> = new.iter().take_while(has_room).collect();
+        sync();
+        for photo in written {
+            fs::remove_file(root.join(&photo.path)).expect("a file on the volume");
+        }
+    };
+
     for system in &SYSTEMS {
         let volume = Volume::of(system);
-        volume.mounted(system, |root| {
-            write(&old, root);
-            sync();
-            // The new ones only have the room that the old ones leave.
-            fill(root, 1 << 20);
-            delete(&old, root);
-        });
-        volume.mounted(system, |root| {
-            let is_written =
-                |photo: &&Photo| fs::write(root.join(photo.path), &photo.bytes).is_ok();
-            let written: Vec<_> = new.iter().take_while(is_written).collect();
-            sync();
-            for photo in written {
-                fs::remove_file(root.join(photo.path)).expect("a file on the volume");
-            }
-        });
+        volume.mounted(system, leave_only_the_room_of_the_old);
+        volume.mounted(system, write_and_delete_the_new);
 
         let artifacts = volume.scan(&["--no-reassemble"]);
 
-        let case = system.name();
-        assert_true(&artifacts, old.iter().chain(&new), &case);
-        let left = volume.left(&new);
-        assert!(!left.is_empty(), "{case} left none");
-        for photo in left {
-            photo.found(&artifacts, &case);
+        let case = system.description();
+        assert_nothing_is_invented(&artifacts, old.iter().chain(&new), &case);
+        let not_written_over = volume.not_written_over(&new);
+        assert!(!not_written_over.is_empty(), "{case} left none");
+        for photo in not_written_over {
+            photo.find_whole(&artifacts, &case);
         }
     }
 }
@@ -598,31 +538,31 @@ fn a_place_that_two_photographs_had_is_that_of_the_last() {
 #[test]
 #[ignore = "mounts image files, which only the administrator can"]
 fn photographs_come_back_after_another_system_was_formatted_over_them() {
+    const MORE_THAN_A_FORMAT_WRITES_BEFORE_THE_MIDDLE: usize = 30 << 20;
+
     let photos = photos(5);
     for system in &SYSTEMS {
         let volume = Volume::of(system);
         volume.mounted(system, |root| {
-            // The first blocks of a volume are those that a format takes. The
-            // journal of ext4 has up to 16 MiB of them. NTFS and btrfs keep copies
-            // in the middle, and this ends before it also with the gaps that FAT
-            // leaves in a long file, which can be as long as the file.
-            fs::write(root.join("first"), vec![0; 30 << 20]).expect("room on the volume");
+            let zeros = vec![0; MORE_THAN_A_FORMAT_WRITES_BEFORE_THE_MIDDLE];
+            fs::write(root.join("first"), zeros).expect("room on the volume");
             sync();
             write(&photos, root);
         });
         let used = fs::read(volume.image()).expect("the volume");
-        for other in SYSTEMS.iter().filter(|other| other.format != system.format) {
+        for other in SYSTEMS.iter().filter(|other| other.mkfs != system.mkfs) {
             fs::write(volume.image(), &used).expect("room for the volume");
-            volume.format(other);
+            volume.format(other, &[]);
 
             let artifacts = volume.scan(&["--no-reassemble"]);
 
-            let case = format!("{} under {}", system.name(), other.name());
-            assert_true(&artifacts, &photos, &case);
-            let left = volume.left(&photos);
-            assert!(left.len() > 5, "{case} left {} of 10", left.len());
-            for photo in left {
-                photo.found(&artifacts, &case);
+            let case = format!("{} under {}", system.description(), other.description());
+            assert_nothing_is_invented(&artifacts, &photos, &case);
+            let not_written_over = volume.not_written_over(&photos);
+            let count = not_written_over.len();
+            assert!(count > 5, "{case} left {count} of 10");
+            for photo in not_written_over {
+                photo.find_whole(&artifacts, &case);
             }
         }
     }
@@ -631,77 +571,70 @@ fn photographs_come_back_after_another_system_was_formatted_over_them() {
 #[test]
 #[ignore = "mounts image files, which only the administrator can"]
 fn btrfs_photographs_come_back_after_a_snapshot_and_a_balance() {
-    let system = System::of("btrfs");
-    let btrfs = |command: &[&str], path: &Path| {
-        run(Command::new("btrfs").args(command).arg(path));
+    let system = System::mounted_as("btrfs");
+    let btrfs = |command: &[&str], paths: &[&Path]| {
+        run(Command::new("btrfs").args(command).args(paths));
     };
     let photos = photos(6);
     let volume = Volume::of(system);
     volume.mounted(system, |root| {
-        let [home, snapshot] = ["home", "snapshot"].map(|name| root.join(name));
-        btrfs(&["subvolume", "create"], &home);
-        write(&photos, &home);
+        let [home, snapshot] = &["home", "snapshot"].map(|name| root.join(name));
+        btrfs(&["subvolume", "create"], &[home]);
+        write(&photos, home);
         sync();
-        let mut take = Command::new("btrfs");
-        run(take
-            .args(["subvolume", "snapshot"])
-            .args([&home, &snapshot]));
-        delete(&photos, &home);
+        btrfs(&["subvolume", "snapshot"], &[home, snapshot]);
+        delete_all_but_the_kept(&photos, home);
         sync();
-        btrfs(&["subvolume", "delete"], &snapshot);
-        btrfs(&["subvolume", "sync"], root);
-        btrfs(&["balance", "start", "-f", "-m"], root);
+        btrfs(&["subvolume", "delete"], &[snapshot]);
+        btrfs(&["subvolume", "sync"], &[root]);
+        btrfs(&["balance", "start", "-f", "-m"], &[root]);
     });
 
     let artifacts = volume.scan(&[]);
 
-    assert_true(&artifacts, &photos, system.kind);
-    assert_deleted(&artifacts, &volume.left(&photos), system);
-    let kept = photos[0].found(&artifacts, system.kind);
+    assert_nothing_is_invented(&artifacts, &photos, "btrfs");
+    let not_written_over = volume.not_written_over(&photos);
+    assert_deleted_are_found_by_metadata(&artifacts, &not_written_over, system);
+    let kept = photos[0].find_whole(&artifacts, "btrfs");
     assert!(!kept.is_from_metadata, "it exists in a subvolume");
 }
 
-/// The format of Windows marks nothing as deleted, and writes over little.
 #[test]
 #[ignore = "needs the programs that make file systems"]
 fn windows_leaves_the_names_of_what_a_disk_had() {
-    // Those that come first are where the ones of today are, and so are the
-    // records that said so.
-    let first = photos_at(["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"], 7);
-    let today = photos_at(["today.jpg", "and another.jpg"], 9);
-    let windows = System::of("ntfs3");
-    for before in ["ntfs3", "ext4", "btrfs"].map(System::of) {
-        let old = photos(8).into_iter();
-        let old: Vec<_> = match before.kind {
-            "ntfs3" => old.map(Photo::in_the_root).collect(),
-            _ => old.collect(),
-        };
-        // The mirror of an NTFS volume of half the size would be where btrfs
-        // has the only copy of its superblock.
-        let volume = Volume::blank(2 * VOLUME_BYTES);
-        volume.format_holding(before, first.iter().chain(&old));
-        volume.format_holding(windows, today.iter());
+    const BTRFS_SUPERBLOCK_COPY_IS_NOT_IN_THE_MIDDLE: u64 = 2 * VOLUME_BYTES;
+
+    let under_those_of_today = photos_at((1..=5).map(|number| format!("{number}.jpg")), 7);
+    let today = photos_at(["today.jpg", "and another.jpg"].map(str::to_owned), 9);
+    for before in ["ntfs3", "ext4", "btrfs"] {
+        let mut old = photos(8);
+        if before == "ntfs3" {
+            old = old.into_iter().map(Photo::in_the_root).collect();
+        }
+        let first_life = || under_those_of_today.iter().chain(&old);
+        let volume = Volume::blank(BTRFS_SUPERBLOCK_COPY_IS_NOT_IN_THE_MIDDLE);
+        volume.format_without_a_mount(System::mounted_as(before), first_life());
+        volume.format_without_a_mount(System::mounted_as("ntfs3"), &today);
 
         let artifacts = volume.scan(&[]);
 
-        let all = first.iter().chain(&old).chain(&today);
-        assert_true(&artifacts, all, before.kind);
-        let left = volume.left(&old);
-        let count = left.len();
-        assert!(count > 5, "{} left {count} of 10", before.kind);
-        for photo in left {
-            let found = photo.found(&artifacts, before.kind);
-            let case = format!("{} on {}", photo.path, before.kind);
+        assert_nothing_is_invented(&artifacts, first_life().chain(&today), before);
+        let not_written_over = volume.not_written_over(&old);
+        let count = not_written_over.len();
+        assert!(count > 5, "{before} left {count} of 10");
+        for photo in not_written_over {
+            let found = photo.find_whole(&artifacts, before);
+            let case = format!("{} on {before}", photo.path);
             assert!(found.name.is_some() && found.is_dated, "{case}");
-            let folder = found.folder.as_deref();
+            let is_from_the_root = |folder: &str| folder.starts_with('/');
             assert!(
-                folder.is_some_and(|folder| folder.starts_with('/')),
+                found.folder.as_deref().is_some_and(is_from_the_root),
                 "{case}"
             );
         }
         for photo in &today {
-            let found = photo.found(&artifacts, before.kind);
-            assert_eq!(found.name, None, "it exists on {}", before.kind);
+            let found = photo.find_whole(&artifacts, before);
+            assert_eq!(found.name, None, "it exists on {before}");
         }
     }
 }
